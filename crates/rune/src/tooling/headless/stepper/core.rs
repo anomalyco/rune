@@ -83,12 +83,11 @@ pub(super) fn create_headless_gpu_and_renderer(
         let _ = has_comp;
         comp_features
     };
-    let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+    Gpu::for_headless_setup(features, |gpu| {
         Renderer::try_new_classified(&gpu.device, plan.render_format)
             .map_err(crate::render::SurfaceSetupError::from_shader)
     })
-    .map_err(|e| e.message)?;
-    Ok((Arc::new(gpu), renderer))
+    .map_err(|e| e.message)
 }
 
 #[inline(never)]
@@ -150,6 +149,10 @@ pub(super) fn init_gpu_stepper_core(
     let target_format = plan.render_format;
     let srgb_blend = plan.srgb_blend;
     let hdr_encode = plan.needs_hdr_pass;
+    if !rt_core.has_memory_clipboard() {
+        let clipboard = rune_transfer::clipboard::memory();
+        rt_core.use_clipboard(&clipboard);
+    }
     rt_core.set_window_key(Some(args.window_key));
     rt_core.headless_chrome(args.chrome, args.titlebar, args.borderless);
     rt_core.transparent = args.transparent;

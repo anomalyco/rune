@@ -9,7 +9,7 @@ mod invalidation;
 mod records;
 
 pub(super) use invalidation::{mark_focus_dirty, mark_links_dirty, prepare_lifted, sync_focus_stamp};
-pub(super) use records::unmark_after;
+pub(super) use records::{classify_unfit_node, unmark_after};
 
 /// Still image placed by the current node's `El::pixels`, consumed by `keep_painted`.
 #[derive(Clone, Copy, Default)]
@@ -39,7 +39,8 @@ fn fold_layer_snap(base: u64, pixel_snap: &pixel_snap::Glides, snap_layer: u32) 
 pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
     let (inh, inh_base) = inh_keys(p, m, c, is_default_cold, clips);
     if !has_sticky && c.snap_layer == 0 { return (inh, inh_base); }
-    let mut base = fold_layer_snap(inh_base, pixel_snap, c.snap_layer);
+    let gb_mix = shift::contain::mix_growth_bottom(c.growth_bottom);
+    let mut base = fold_layer_snap(inh_base ^ gb_mix, pixel_snap, c.snap_layer);
     if has_sticky {
         let band = nodes[i].parent().map_or([f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY], |pr| {
             let sf = sticky_frame[pr];
@@ -50,8 +51,9 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
         bits(&mut h, &band);
         base = h.finish();
     }
+    base ^= gb_mix;
     let lx = pixel_snap.layer_snap_x(c.snap_layer);
-    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
+    (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], lx[0], lx[1]], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
 /// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
@@ -127,18 +129,20 @@ pub(super) fn cached_inh_keys(
             Some((k, base)) if k == key => base,
             _ => {
                 let (_, base) = inh_keys(p, pmod, pcold, is_default, clips);
-                let raw_base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
-                let base = if has_sticky { fold_sticky(raw_base) } else { raw_base };
+                let gb_mix = if has_sticky || pcold.snap_layer != 0 { shift::contain::mix_growth_bottom(pcold.growth_bottom) } else { 0 };
+                let raw_base = fold_layer_snap(base ^ gb_mix, pixel_snap, pcold.snap_layer);
+                let base = (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ gb_mix;
                 *cache = Some((key, base));
                 base
             }
         }
     } else {
-        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
-        if has_sticky { fold_sticky(raw_base) } else { raw_base }
+        let gb_mix = if has_sticky || pcold.snap_layer != 0 { shift::contain::mix_growth_bottom(pcold.growth_bottom) } else { 0 };
+        let raw_base = fold_layer_snap(inh_keys(p, pmod, pcold, is_default, clips).1 ^ gb_mix, pixel_snap, pcold.snap_layer);
+        (if has_sticky { fold_sticky(raw_base) } else { raw_base }) ^ gb_mix
     };
     let lx = pixel_snap.layer_snap_x(pcold.snap_layer);
-    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
+    let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.snap_shift_int, [pcold.snap_steady[0], pcold.snap_contain[0], lx[0], lx[1]], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]
     debug_assert_eq!((full, inh_base), inh_keys_for(nodes, has_sticky, sticky_frame, pixel_snap, i, p, pmod, clips, pcold, is_default));
     (full, inh_base)
@@ -341,6 +345,19 @@ impl SameTopoState {
 impl PaintKeep {
     #[inline(always)]
     pub(in crate::runtime) fn matches_cur_nodes_gen(&self, nodes_gen: u64) -> bool { self.cur_nodes_gen == Some(nodes_gen) }
+    #[inline]
+    pub(in crate::runtime) fn subtree_end_for_gen(&self, o: usize, nodes_len: usize, nodes_gen: u64) -> Option<usize> {
+        let end = if self.cur_nodes_gen == Some(nodes_gen) && self.recs.len() == nodes_len {
+            self.recs.get(o)?.end
+        } else if self.end_nodes_gen == Some(nodes_gen) && self.end.len() == nodes_len {
+            *self.end.get(o)?
+        } else if self.prev_nodes_gen == Some(nodes_gen) && self.prev.len() == nodes_len {
+            self.prev.get(o)?.end
+        } else {
+            return None;
+        };
+        Some(end as usize)
+    }
 
     #[inline]
     pub(in crate::runtime) fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
@@ -626,7 +643,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
         vc.backdrop_blur <= 0.0
             && !vc.clip_in_scroll
             && !vc.clip_fade_while_moving
-            && vc.effect.is_none()
+            && vc.effect.is_none_or(|e| !e.backdrop_bounded)
             && vc.shader.is_none() && vc.mask.is_none() && vc.motion_blur.is_none() && vc.alpha_cast == 0
             && vc.web_image.is_none()
     }) && !n.scroll_edges.fade_style.has_blur();
@@ -642,7 +659,6 @@ pub(super) fn static_ok(n: &Node) -> bool {
         && !n.vis_flags.raise()
         && n.static_scale == 1.0
         && !n.scale_track()
-        && n.vis.mark == 0
         && node_cold_ok
         && vis_cold_ok
         && text_cold_ok
@@ -679,7 +695,7 @@ impl state::PaintState {
 
     #[inline]
     pub(in crate::runtime) fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        !self.keep.off_once
+        (!self.keep.off_once || (self.fast.headless_step && self.fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self

@@ -11,7 +11,7 @@ use super::*;
 mod indices;
 mod reflow;
 pub(in crate::runtime) use indices::LiveSizeScratch;
-pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length};
+pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length, outside_baseline_alignment};
 
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
 /// arithmetic accurate even at 4× display scale without overflowing Taffy or pixel snapping.
@@ -69,6 +69,8 @@ impl RuntimeCore {
         if self.frame.live_size_patches.is_empty() && self.frame.live_text_reflows.is_empty() {
             return LiveSizeResult::default();
         }
+        let captured_reflow = self.edit.reflow_caret.is_none();
+        self.capture_reflow_caret_live();
         let mut patches = std::mem::take(&mut self.frame.live_size_patches);
         let mut reflows = std::mem::take(&mut self.frame.live_text_reflows);
         let mut res = self.run_live_size_patches(app, &patches, &reflows);
@@ -76,6 +78,9 @@ impl RuntimeCore {
         reflows.clear();
         self.frame.live_size_patches = patches;
         self.frame.live_text_reflows = reflows;
+        if captured_reflow && !res.relaid_out {
+            self.edit.reflow_caret = None;
+        }
         if res.relaid_out && !self.commit.layout_seen.is_empty() && self.layout_reads_moved() {
             self.commit.dirty = true;
             res.layout_reads_moved = true;
@@ -85,6 +90,8 @@ impl RuntimeCore {
 
     /// Reads active `P_LIVE_W` / `P_LIVE_H` smoothed spring values after `Scene::frame()` ticks
     /// and applies any changed dimensions in place.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn apply_animated_live_sizes(&mut self, app: &dyn ViewDriver) -> LiveSizeResult {
         if !self.frame.live_size_springs {
             return LiveSizeResult::default();
@@ -497,7 +504,7 @@ impl RuntimeCore {
                         let Some(p) = all_nodes[j].parent() else { break };
                         if p < ci { break; }
                         if p != ci || !all_nodes[j].in_flow() { continue; }
-                        let m = taffy::style::CoreStyle::margin(taffy.style(all_nodes[j].taffy));
+                        let m = CoreStyle::margin(taffy.style(all_nodes[j].taffy));
                         let (mt, mt_auto) = apply::resolve_margin_len(m.top.into_raw(), margin_basis);
                         let (mb, mb_auto) = apply::resolve_margin_len(m.bottom.into_raw(), margin_basis);
                         if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {

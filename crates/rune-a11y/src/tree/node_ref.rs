@@ -170,11 +170,13 @@ impl<'a> NodeRef<'a> {
     pub fn bounding_box(&self) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.transform().transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub fn bounding_box_in_coordinate_space(&self, other: &NodeRef<'_>) -> Option<Rect> {
         self.raw_bounds()
             .map(|rect| self.relative_transform(other).transform_rect_bbox(rect))
+            .filter(Rect::is_finite)
     }
 
     pub(crate) fn hit_test(
@@ -182,6 +184,9 @@ impl<'a> NodeRef<'a> {
         point: Point,
         filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> Option<(NodeRef<'a>, Point)> {
+        if !point.is_finite() {
+            return None;
+        }
         enum Frame<'n> {
             Visit(NodeRef<'n>, Point),
             Test(NodeRef<'n>, Point),
@@ -203,9 +208,17 @@ impl<'a> NodeRef<'a> {
                     if res == FilterResult::Include {
                         stack.push(Frame::Test(node, pt));
                     }
-                    for child in node.children() {
+                    for (idx, &child_id) in node.node.children().iter().enumerate() {
+                        let Some(child) = node.tree.node_by_id(child_id) else {
+                            continue;
+                        };
+                        if child.parent != Some((node.id, idx)) {
+                            continue;
+                        }
                         let child_pt = child.direct_transform().inverse() * pt;
-                        stack.push(Frame::Visit(child, child_pt));
+                        if child_pt.is_finite() {
+                            stack.push(Frame::Visit(child, child_pt));
+                        }
                     }
                 }
             }
@@ -256,8 +269,6 @@ impl<'a> NodeRef<'a> {
     }
 
     #[inline] pub fn is_required(&self) -> bool { self.node.is_required() }
-
-    #[inline] pub fn is_live_atomic(&self) -> bool { self.node.is_live_atomic() }
 
     #[inline] pub fn is_modal(&self) -> bool { self.node.is_modal() }
 
@@ -321,7 +332,6 @@ impl<'a> NodeRef<'a> {
                     | Role::ListBox
                     | Role::MenuItemCheckBox
                     | Role::MenuItemRadio
-                    | Role::MenuListPopup
                     | Role::RadioButton
                     | Role::RadioGroup
                     | Role::Slider
@@ -337,11 +347,9 @@ impl<'a> NodeRef<'a> {
                 | Role::Definition
                 | Role::DescriptionList
                 | Role::Document
-                | Role::GraphicsDocument
                 | Role::Image
                 | Role::List
                 | Role::ListItem
-                | Role::PdfRoot
                 | Role::ProgressIndicator
                 | Role::RootWebArea
                 | Role::Term
@@ -355,13 +363,9 @@ impl<'a> NodeRef<'a> {
     pub fn supports_action(
         &self,
         action: Action,
-        filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
+        _filter: &impl Fn(&NodeRef<'_>) -> FilterResult,
     ) -> bool {
-        if self.node.supports_action(action) {
-            return true;
-        }
-        self.filtered_parent(filter)
-            .is_some_and(|parent| parent.node.child_supports_action(action))
+        self.node.supports_action(action)
     }
 
     #[inline]
@@ -380,10 +384,7 @@ impl<'a> NodeRef<'a> {
             || self.node.is_expanded().is_some()
             || matches!(
                 self.role(),
-                Role::ComboBox
-                    | Role::EditableComboBox
-                    | Role::DisclosureTriangle
-                    | Role::TreeItem
+                Role::ComboBox | Role::EditableComboBox | Role::TreeItem
             )
     }
 
@@ -438,10 +439,8 @@ impl<'a> NodeRef<'a> {
                 | Role::EditableComboBox
                 | Role::Grid
                 | Role::ListBox
-                | Role::ListGrid
                 | Role::Menu
                 | Role::MenuBar
-                | Role::MenuListPopup
                 | Role::RadioGroup
                 | Role::TabList
                 | Role::Toolbar
@@ -478,9 +477,7 @@ impl<'a> NodeRef<'a> {
 
     #[inline]
     pub fn live(&self) -> Live {
-        self.node
-            .live()
-            .unwrap_or_else(|| self.parent().map_or(Live::Off, |p| p.live()))
+        self.fetch_inherited_property(Node::live).unwrap_or(Live::Off)
     }
 
     #[inline]
@@ -524,8 +521,6 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn max_numeric_value(&self) -> Option<f64> { self.node.max_numeric_value() }
 
-    #[inline] pub fn numeric_value_jump(&self) -> Option<f64> { self.node.numeric_value_jump() }
-
     #[inline] pub fn scroll_x(&self) -> Option<f64> { self.node.scroll_x() }
 
     #[inline] pub fn scroll_x_min(&self) -> Option<f64> { self.node.scroll_x_min() }
@@ -544,18 +539,6 @@ impl<'a> NodeRef<'a> {
 
     #[inline] pub fn author_id(&self) -> Option<&'a str> { self.node.author_id() }
 
-    #[inline] pub fn html_id(&self) -> Option<&'a str> { self.node.html_id() }
-
-    #[inline] pub fn has_html_id(&self) -> bool { self.node.html_id().is_some() }
-
-    #[inline] pub fn braille_label(&self) -> Option<&'a str> { self.node.braille_label() }
-
-    #[inline] pub fn has_braille_label(&self) -> bool { self.node.braille_label().is_some() }
-
-    #[inline] pub fn braille_role_description(&self) -> Option<&'a str> { self.node.braille_role_description() }
-
-    #[inline] pub fn has_braille_role_description(&self) -> bool { self.node.braille_role_description().is_some() }
-
     #[inline] pub fn raw_value(&self) -> Option<&'a str> { self.node.value() }
 
     #[inline]
@@ -571,14 +554,7 @@ impl<'a> NodeRef<'a> {
 
     #[inline]
     pub fn supports_url(&self) -> bool {
-        matches!(
-            self.role(),
-            Role::Link
-                | Role::DocBackLink
-                | Role::DocBiblioRef
-                | Role::DocGlossRef
-                | Role::DocNoteRef
-        ) && self.url().is_some()
+        self.role() == Role::Link && self.url().is_some()
     }
 
     #[inline] pub fn description(&self) -> Option<String> { self.node.description().map(str::to_owned) }

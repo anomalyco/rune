@@ -97,7 +97,7 @@ fn drag_snap_edges(
     }
 }
 
-fn build_diffs_and_validate(
+pub(crate) fn build_diffs_and_validate(
     tracks: &[TimelineTrack],
     clips: &[TimelineClip],
     clip: &TimelineClip,

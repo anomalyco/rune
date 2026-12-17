@@ -81,6 +81,12 @@ impl LongPressState {
         self.active_drag.as_ref().map(|a| a.path.as_str())
     }
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(in crate::runtime) fn active_drag_velocity(&self) -> Option<&DragVelocity> {
+        self.active_drag.as_ref().map(|a| a.vel.as_ref())
+    }
+
     #[inline]
     pub(super) fn is_active(&self) -> bool {
         self.mouse_armed.is_some() || self.active_drag.is_some()
@@ -430,6 +436,7 @@ impl RuntimeCore {
             press_mods,
             velocity,
             time,
+            frame_id: self.frame.active_frame_id(),
             telemetry,
         }
     }
@@ -615,6 +622,7 @@ impl RuntimeCore {
                     screen: self.screen_at(x, y),
                     velocity: [0.0; 2],
                     time,
+                    frame_id: self.frame.active_frame_id(),
                     telemetry,
                     ..active.last_drag
                 }
@@ -674,6 +682,7 @@ impl RuntimeCore {
                     screen: self.screen_at(pos.0, pos.1),
                     velocity: [0.0; 2],
                     time,
+                    frame_id: self.frame.active_frame_id(),
                     telemetry,
                     ..active.last_drag
                 }
@@ -747,6 +756,7 @@ impl RuntimeCore {
         if d.phase == Phase::Move {
             one.commit = one.commit.instant();
         }
+        d.frame_id = one.frame_id;
         d.data = if d.phase == Phase::Down { 0.0 } else { self.pointer.long_press.drag_data };
         d.data_xy = if d.phase == Phase::Down { [0.0; 2] } else { self.pointer.long_press.drag_data_xy };
         d.data_rect = if d.phase == Phase::Down { [0.0; 4] } else { self.pointer.long_press.drag_data_rect };

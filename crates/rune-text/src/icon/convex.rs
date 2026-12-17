@@ -1,7 +1,7 @@
 //! The paths Chromium's GPU raster (Skia's Ganesh) draws with its own geometry rather than by
 //! scan converting a mask, ported step for step: closed convex strokes (`tess`, the convex
 //! tessellator), convex fills (`fill`) and hairlines (`hair`), each a mesh of triangles the GPU
-//! shades (`raster`). Skia's paths keep conics, so these take Skia's path elements, not zeno's.
+//! shades (`raster`). Skia's paths keep conics, so these take Skia's path elements, not `Command`.
 
 mod fill;
 mod geom;
@@ -9,13 +9,162 @@ mod hair;
 mod raster;
 mod tess;
 
+#[cfg(test)]
 pub(super) use fill::fill;
 pub(super) use geom::V;
 use geom::nearly_zero;
+#[cfg(test)]
+pub(super) use hair::mesh as hairline_mesh;
 pub(super) use hair::render as hairline;
+#[cfg(test)]
 pub(super) use raster::{fill_quad_edges, fill_triangles};
-pub(super) use tess::stroke;
-use zeno::Transform;
+#[cfg(test)]
+pub(super) use tess::{Mesh, stroke};
+use rune_svg::{Join, Transform};
+
+/// Reusable thread-local scratch buffers for convex path fills, hairlines, and stroke meshes.
+#[derive(Default)]
+pub(super) struct ConvexScratch {
+    acc_f32: Vec<f32>,
+    snapped: Vec<Option<[i64; 2]>>,
+    edge_mesh: fill::EdgeMesh,
+    fill_segs: Vec<fill::Segment>,
+    hair_pts: Vec<[f32; 2]>,
+    hair_attr: Vec<(hair::Kind, [f32; 3])>,
+    hair_indices: Vec<usize>,
+    hair_lines: Vec<V>,
+    hair_quads: Vec<V>,
+    hair_conics: Vec<hair::Conic>,
+    tess_mesh: tess::Mesh,
+    tess_work: tess::TessScratch,
+    quad_scratch: Vec<V>,
+}
+
+impl ConvexScratch {
+    /// Clears transient scratch buffers and shrinks any buffer above `max_cap`.
+    /// `acc_f32` stays all-zero between normal calls (each rasterization zeroes its own dirty
+    /// AABB on exit), so it is only cleared on unwind (`reset_acc`) or when shrunk.
+    pub(super) fn clear_and_shrink(&mut self, max_cap: usize, reset_acc: bool) {
+        if reset_acc || self.acc_f32.capacity() > max_cap {
+            self.acc_f32.clear();
+            if self.acc_f32.capacity() > max_cap {
+                self.acc_f32.shrink_to(max_cap / 4);
+            }
+        }
+        shrink_vec(&mut self.snapped, max_cap);
+        shrink_vec(&mut self.edge_mesh.verts, max_cap);
+        shrink_vec(&mut self.edge_mesh.indices, max_cap);
+        shrink_vec(&mut self.fill_segs, max_cap);
+        shrink_vec(&mut self.hair_pts, max_cap);
+        shrink_vec(&mut self.hair_attr, max_cap);
+        shrink_vec(&mut self.hair_indices, max_cap);
+        shrink_vec(&mut self.hair_lines, max_cap);
+        shrink_vec(&mut self.hair_quads, max_cap);
+        shrink_vec(&mut self.hair_conics, max_cap);
+        shrink_vec(&mut self.tess_mesh.pts, max_cap);
+        shrink_vec(&mut self.tess_mesh.coverage, max_cap);
+        shrink_vec(&mut self.tess_mesh.indices, max_cap);
+        self.tess_work.clear_and_shrink(max_cap);
+        shrink_vec(&mut self.quad_scratch, max_cap);
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        cap_bytes(&self.acc_f32)
+            + cap_bytes(&self.snapped)
+            + cap_bytes(&self.edge_mesh.verts)
+            + cap_bytes(&self.edge_mesh.indices)
+            + cap_bytes(&self.fill_segs)
+            + cap_bytes(&self.hair_pts)
+            + cap_bytes(&self.hair_attr)
+            + cap_bytes(&self.hair_indices)
+            + cap_bytes(&self.hair_lines)
+            + cap_bytes(&self.hair_quads)
+            + cap_bytes(&self.hair_conics)
+            + cap_bytes(&self.tess_mesh.pts)
+            + cap_bytes(&self.tess_mesh.coverage)
+            + cap_bytes(&self.tess_mesh.indices)
+            + self.tess_work.retained_bytes()
+            + cap_bytes(&self.quad_scratch)
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_snapshot(&self, out: &mut Vec<(usize, usize)>) {
+        push_vec_snap(&self.acc_f32, out);
+        push_vec_snap(&self.snapped, out);
+        push_vec_snap(&self.edge_mesh.verts, out);
+        push_vec_snap(&self.edge_mesh.indices, out);
+        push_vec_snap(&self.fill_segs, out);
+        push_vec_snap(&self.hair_pts, out);
+        push_vec_snap(&self.hair_attr, out);
+        push_vec_snap(&self.hair_indices, out);
+        push_vec_snap(&self.hair_lines, out);
+        push_vec_snap(&self.hair_quads, out);
+        push_vec_snap(&self.hair_conics, out);
+        push_vec_snap(&self.tess_mesh.pts, out);
+        push_vec_snap(&self.tess_mesh.coverage, out);
+        push_vec_snap(&self.tess_mesh.indices, out);
+        self.tess_work.push_snapshot(out);
+        push_vec_snap(&self.quad_scratch, out);
+    }
+}
+
+pub(super) fn shrink_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    v.clear();
+    if v.capacity() > max_cap {
+        v.shrink_to(max_cap / 4);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn cap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * std::mem::size_of::<T>()
+}
+
+#[cfg(test)]
+pub(super) fn push_vec_snap<T>(v: &Vec<T>, out: &mut Vec<(usize, usize)>) {
+    out.push((v.as_ptr() as usize, v.capacity()));
+}
+
+/// Fills a convex `path` (winding `dir`) into `out` reusing `scratch`, returning the written
+/// half-open dirty rectangle `[x0, y0, x1, y1]`.
+pub(super) fn fill_with_scratch(
+    path: &[El],
+    ctm: Transform,
+    dir: i32,
+    origin: [f32; 2],
+    px: u32,
+    out: &mut [u8],
+    scratch: &mut ConvexScratch,
+) -> Option<[u32; 4]> {
+    let ConvexScratch { acc_f32, snapped, edge_mesh, fill_segs, quad_scratch, .. } = scratch;
+    if fill::fill_into(path, ctm, dir, fill_segs, quad_scratch, edge_mesh) {
+        raster::fill_quad_edges_with_scratch(edge_mesh, origin, px, out, acc_f32, snapped)
+    } else {
+        None
+    }
+}
+
+/// Tessellates and rasterizes a closed convex stroke reusing `scratch`. Returns `None` when
+/// Ganesh declines the stroke (caller falls back to AAA), or `Some(dirty_rect)` when handled.
+pub(super) fn stroke_with_scratch(
+    path: &[El],
+    ctm: Transform,
+    width: f32,
+    join: Join,
+    miter_limit: f32,
+    origin: [f32; 2],
+    px: u32,
+    out: &mut [u8],
+    scratch: &mut ConvexScratch,
+) -> Option<Option<[u32; 4]>> {
+    let ConvexScratch { acc_f32, snapped, tess_mesh, tess_work, quad_scratch, .. } = scratch;
+    if tess::stroke_into(path, ctm, width, join, miter_limit, tess_work, quad_scratch, tess_mesh) {
+        Some(raster::fill_triangles_with_scratch(tess_mesh, origin, px, out, acc_f32, snapped))
+    } else {
+        None
+    }
+}
 
 /// A path element as Skia keeps it, conics and all, in user units.
 #[derive(Clone, Copy, PartialEq)]
@@ -28,24 +177,47 @@ pub(super) enum El {
     Close,
 }
 
+/// Stack-allocated points appended by a single [`El`] (at most three, for a cubic).
+#[derive(Clone, Copy)]
+struct ElPoints {
+    pts: [V; 3],
+    len: u8,
+}
+
+impl ElPoints {
+    fn as_slice(&self) -> &[V] {
+        &self.pts[..self.len as usize]
+    }
+}
+
+impl IntoIterator for ElPoints {
+    type Item = V;
+    type IntoIter = std::iter::Take<std::array::IntoIter<V, 3>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.pts.into_iter().take(self.len as usize)
+    }
+}
+
 impl El {
     /// The points it adds after the one it starts from.
-    fn points(&self) -> Vec<V> {
+    fn points(&self) -> ElPoints {
+        let z = V::default();
         match *self {
-            El::Move(a) | El::Line(a) => vec![a],
-            El::Quad(a, b) | El::Conic(a, b, _) => vec![a, b],
-            El::Cubic(a, b, c) => vec![a, b, c],
-            El::Close => vec![],
+            El::Move(a) | El::Line(a) => ElPoints { pts: [a, z, z], len: 1 },
+            El::Quad(a, b) | El::Conic(a, b, _) => ElPoints { pts: [a, b, z], len: 2 },
+            El::Cubic(a, b, c) => ElPoints { pts: [a, b, c], len: 3 },
+            El::Close => ElPoints { pts: [z, z, z], len: 0 },
         }
     }
 }
 
 /// An oval as `SkPath::addOval` builds it: clockwise from its right end, four quarter conics.
-pub(super) fn oval(center: V, radii: V) -> Vec<El> {
+pub(super) fn oval(center: V, radii: V) -> [El; 6] {
     let (l, t, r, b) = (center.x - radii.x, center.y - radii.y, center.x + radii.x, center.y + radii.y);
     let w = std::f32::consts::FRAC_1_SQRT_2;
     let (cx, cy) = (l * 0.5 + r * 0.5, t * 0.5 + b * 0.5);
-    vec![
+    [
         El::Move(V::new(r, cy)),
         El::Conic(V::new(r, b), V::new(cx, b), w),
         El::Conic(V::new(l, b), V::new(l, cy), w),
@@ -56,15 +228,19 @@ pub(super) fn oval(center: V, radii: V) -> Vec<El> {
 }
 
 pub(super) fn map(ctm: Transform, p: V) -> V {
-    let q = ctm.transform_point(zeno::Point::new(p.x, p.y));
+    let q = ctm.transform_point(rune_svg::Point::new(p.x, p.y));
     V::new(q.x, q.y)
 }
 
-/// `SkAutoConicToQuads` at a quarter pixel: each quad's control and end, in pairs.
-pub(super) fn conic_quads(p: [V; 3], w: f32) -> Vec<V> {
-    let pt = |v: V| zeno::Point::new(v.x, v.y);
-    let Some(q) = crate::path_stroke::geom::AutoConicToQuads::compute(pt(p[0]), pt(p[1]), pt(p[2]), w, 0.25) else { return vec![p[1], p[2]] };
-    q.points[1..1 + 2 * q.len as usize].iter().map(|a| V::new(a.x, a.y)).collect()
+/// `SkAutoConicToQuads` at a quarter pixel: writes each quad's control and end in pairs into `out`.
+pub(super) fn conic_quads_into(p: [V; 3], w: f32, out: &mut Vec<V>) {
+    out.clear();
+    let pt = |v: V| rune_svg::Point::new(v.x, v.y);
+    let Some(q) = crate::path_stroke::geom::AutoConicToQuads::compute(pt(p[0]), pt(p[1]), pt(p[2]), w, 0.25) else {
+        out.extend([p[1], p[2]]);
+        return;
+    };
+    out.extend(q.points[1..1 + 2 * q.len as usize].iter().map(|a| V::new(a.x, a.y)));
 }
 
 
@@ -79,15 +255,14 @@ pub(super) fn closed_convex(path: &[El]) -> bool {
 /// `SkPathPriv::ComputeConvexity`, for a path in user units: None if it isn't convex, else its
 /// winding (1 clockwise, -1 counter, 0 unknown: a line or a point).
 pub(super) fn direction(path: &[El]) -> Option<i32> {
-    let points: Vec<V> = path.iter().flat_map(El::points).collect();
-    if concave_by_sign(&points) {
+    if concave_by_sign(path) {
         return None;
     }
     let mut state = Convexicator::default();
     let mut contours = 0;
     let mut needs_close = false;
     for cmd in path {
-        let pts: Vec<V> = match *cmd {
+        let pts = match *cmd {
             El::Move(a) => {
                 if contours == 1 {
                     if !state.close() {
@@ -134,12 +309,16 @@ pub(super) fn direction(path: &[El]) -> Option<i32> {
 }
 
 /// `Convexicator::IsConcaveBySign`: the direction's signs flip more than three times.
-fn concave_by_sign(points: &[V]) -> bool {
-    if points.len() <= 3 {
+fn concave_by_sign(path: &[El]) -> bool {
+    if path.iter().map(|el| el.points().as_slice().len()).sum::<usize>() <= 3 {
         return false;
     }
+    let mut iter = path.iter().flat_map(El::points);
+    let Some(first) = iter.next() else {
+        return false;
+    };
     let (mut dxes, mut dyes, mut last_sx, mut last_sy) = (0, 0, 2, 2);
-    let mut cur = points[0];
+    let mut cur = first;
     let mut step = |q: V| {
         let v = q - cur;
         if v.x != 0.0 || v.y != 0.0 {
@@ -157,7 +336,7 @@ fn concave_by_sign(points: &[V]) -> bool {
         cur = q;
         false
     };
-    points[1..].iter().any(|&q| step(q)) || step(points[0])
+    iter.any(&mut step) || step(first)
 }
 
 /// `Convexicator`, for one contour: `first_dir` 1 clockwise, -1 counter, 0 unknown.

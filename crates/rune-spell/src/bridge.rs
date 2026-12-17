@@ -690,6 +690,17 @@ pub(crate) fn load_dict_fallback(
     Ok(handle)
 }
 
+pub(crate) fn read_stamped_spell_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let map = js_sys::Reflect::get(&window, &JsValue::from_str("__runeAssetUrls")).ok()?;
+    if !map.is_object() {
+        return None;
+    }
+    js_sys::Reflect::get(&map, &JsValue::from_str("spell.wasm"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
 pub(crate) fn browser_preferred_languages() -> Vec<String> {
     let navigator = js_sys::Reflect::get(&js_sys::global(), &"navigator".into()).ok();
     let languages = navigator.and_then(|n| js_sys::Reflect::get(&n, &"languages".into()).ok());

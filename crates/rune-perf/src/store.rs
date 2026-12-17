@@ -1,8 +1,8 @@
 use std::{fs::{File, OpenOptions, TryLockError}, io::{self, BufWriter, Write}, path::Path,
     sync::{atomic::Ordering::Relaxed, mpsc::{Receiver, RecvTimeoutError}}, time::{Duration, Instant}};
-use serde_json::{Value, json};
+use rune_json::{JsonSink, JsonWriter, Value};
 use procwatch::Usage;
-use crate::{Config, LARGE_BYTES, SLOW_MS, Sample, incident::{Detector, Finding}, now, now_ms, recorder::Health, stats::Stats};
+use crate::{Config, LARGE_BYTES, SLOW_MS, Sample, incident::{Detector, Finding}, kv, now, now_ms, obj, recorder::Health, stats::Stats};
 
 const LOG_BYTES: u64 = 4 << 20;
 const INCIDENT_BYTES: usize = 256 << 10;
@@ -144,7 +144,11 @@ impl<'a> Writer<'a> {
 
     fn accept(&mut self, s: Sample) {
         if self.stats.accept(s) {
-            self.lines.push(json!({"kind": "frame", "launch": self.launch, "frame": s.json()}));
+            self.lines.push(obj([
+                kv("kind", "frame"),
+                kv("launch", self.launch.as_str()),
+                kv("frame", s.json()),
+            ]));
             self.due = Some(crate::now() + QUIET);
             if self.lines.len() >= MAX_LINES { self.flush(); }
         }
@@ -153,11 +157,21 @@ impl<'a> Writer<'a> {
 
     fn incident(&mut self, now: u64, f: Finding) {
         if !self.detector.admit(now, &f) { return; }
-        let value = json!({"schema": 1, "app": self.config.app, "build": self.config.build,
-            "launch": self.launch, "pid": std::process::id(), "created_at_ms": now_ms(),
-            "rule": f.rule.id(), "window": f.window, "source": f.source, "evidence": f.evidence,
-            "history": self.stats.recent.iter().map(|s| s.json()).collect::<Vec<_>>(),
-            "dropped_samples": self.health.dropped.load(Relaxed)});
+        let history: Vec<Value> = self.stats.recent.iter().map(|s| s.json()).collect();
+        let value = obj([
+            kv("schema", 1_u64),
+            kv("app", self.config.app.as_str()),
+            kv("build", self.config.build.as_str()),
+            kv("launch", self.launch.as_str()),
+            kv("pid", std::process::id()),
+            kv("created_at_ms", now_ms()),
+            kv("rule", f.rule.id()),
+            kv("window", f.window),
+            kv("source", f.source),
+            kv("evidence", f.evidence),
+            kv("history", history),
+            kv("dropped_samples", self.health.dropped.load(Relaxed)),
+        ]);
         let name = format!("perf-incident-{:02}.json", self.incidents % 16);
         self.incidents += 1;
         // A later incident in the same slot replaces this one before it's written: its
@@ -173,7 +187,7 @@ impl<'a> Writer<'a> {
     /// snapshot beside them. Nothing when nothing was found; memory lines alone wait.
     fn flush(&mut self) {
         self.due = None;
-        let findings = self.lines.iter().any(|l| l["kind"] != "memory") || !self.found.is_empty();
+        let findings = self.lines.iter().any(|l| !is_memory_line(l)) || !self.found.is_empty();
         if !findings { return; }
         self.wrote = true;
         for line in std::mem::take(&mut self.lines) {
@@ -208,9 +222,14 @@ impl<'a> Writer<'a> {
         let memory = procwatch::usage();
         for f in self.detector.process(now, memory) { self.incident(now, f); }
         if now >= self.memory_at {
-            let memory_lines = self.lines.iter().filter(|l| l["kind"] == "memory").count();
-            if memory_lines >= MEMORY_LINES && let Some(i) = self.lines.iter().position(|l| l["kind"] == "memory") { self.lines.remove(i); }
-            self.lines.push(json!({"kind": "memory", "at_ms": now, "launch": self.launch, "memory": usage_json(memory)}));
+            let memory_lines = self.lines.iter().filter(|l| is_memory_line(l)).count();
+            if memory_lines >= MEMORY_LINES && let Some(i) = self.lines.iter().position(is_memory_line) { self.lines.remove(i); }
+            self.lines.push(obj([
+                kv("kind", "memory"),
+                kv("at_ms", now),
+                kv("launch", self.launch.as_str()),
+                kv("memory", usage_json(memory)),
+            ]));
             self.memory_at = now + 30_000;
         }
     }
@@ -220,18 +239,37 @@ impl<'a> Writer<'a> {
         let now = self.start.elapsed().as_millis() as u64;
         let memory = procwatch::usage();
         let frames = self.stats.json();
-        let snapshot = json!({"schema": 1, "recorder_version": env!("CARGO_PKG_VERSION"),
-            "app": self.config.app, "version": self.config.build, "launch": self.launch,
-            "pid": std::process::id(), "started_at_ms": self.started_at, "updated_at_ms": now_ms(), "uptime_ms": now,
-            "scope": "work_ms = update + compositor wall time; input_to_frame_ms ends at encoding, not presentation; allocation requests are not retained heap",
-            "slow_ms": SLOW_MS, "large_bytes": LARGE_BYTES, "memory": usage_json(memory),
-            "capabilities": {"process_memory": memory.resident.is_some(), "file_descriptors": memory.fds.is_some(),
-                "ui_allocations": !frames["ui_allocated_bytes"].is_null(),
-                "input_to_frame": !frames["input_to_frame_ms"].is_null(), "gpu_timestamps": !frames["gpu_ms"].is_null(),
-                "presentation": false},
-            "dropped_samples": self.health.dropped.load(Relaxed), "write_errors": self.health.errors.load(Relaxed),
-            "incidents": self.incidents, "incidents_suppressed": self.detector.suppressed,
-            "incident_notifications_dropped": self.hook_dropped, "frames": frames});
+        let has_metric = |k: &str| frames.get(k).is_some_and(|v| !v.is_null());
+        let capabilities = obj([
+            kv("process_memory", memory.resident.is_some()),
+            kv("file_descriptors", memory.fds.is_some()),
+            kv("ui_allocations", has_metric("ui_allocated_bytes")),
+            kv("input_to_frame", has_metric("input_to_frame_ms")),
+            kv("gpu_timestamps", has_metric("gpu_ms")),
+            kv("presentation", false),
+        ]);
+        let snapshot = obj([
+            kv("schema", 1_u64),
+            kv("recorder_version", env!("CARGO_PKG_VERSION")),
+            kv("app", self.config.app.as_str()),
+            kv("version", self.config.build.as_str()),
+            kv("launch", self.launch.as_str()),
+            kv("pid", std::process::id()),
+            kv("started_at_ms", self.started_at),
+            kv("updated_at_ms", now_ms()),
+            kv("uptime_ms", now),
+            kv("scope", "work_ms = update + compositor wall time; input_to_frame_ms ends at encoding, not presentation; allocation requests are not retained heap"),
+            kv("slow_ms", SLOW_MS),
+            kv("large_bytes", LARGE_BYTES),
+            kv("memory", usage_json(memory)),
+            kv("capabilities", capabilities),
+            kv("dropped_samples", self.health.dropped.load(Relaxed)),
+            kv("write_errors", self.health.errors.load(Relaxed)),
+            kv("incidents", self.incidents),
+            kv("incidents_suppressed", self.detector.suppressed),
+            kv("incident_notifications_dropped", self.hook_dropped),
+            kv("frames", frames),
+        ]);
         self.error(atomic_json(&self.config.directory, "perf.json", &snapshot, INCIDENT_BYTES));
     }
 
@@ -241,9 +279,39 @@ impl<'a> Writer<'a> {
     }
 }
 
+fn is_memory_line(line: &Value) -> bool {
+    line.get("kind").and_then(Value::as_str) == Some("memory")
+}
+
 fn usage_json(u: Usage) -> Value {
-    json!({"resident_bytes": u.resident, "footprint_bytes": u.footprint,
-        "peak_footprint_bytes": u.footprint_peak, "open_fds": u.fds})
+    obj([
+        kv("resident_bytes", u.resident),
+        kv("footprint_bytes", u.footprint),
+        kv("peak_footprint_bytes", u.footprint_peak),
+        kv("open_fds", u.fds),
+    ])
+}
+
+/// Latches the first I/O error and drops subsequent writes until the caller checks `error`.
+struct IoJsonSink<W> {
+    writer: W,
+    error: Option<io::Error>,
+}
+
+impl<W: Write> JsonSink for IoJsonSink<W> {
+    fn push_str(&mut self, s: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(err) = self.writer.write_all(s.as_bytes()) {
+            self.error = Some(err);
+        }
+    }
+
+    fn push_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf));
+    }
 }
 
 struct BoundedWriter<W> {
@@ -279,13 +347,26 @@ fn atomic_json(dir: &Path, name: &str, value: &Value, limit: usize) -> io::Resul
     let tmp = dir.join([".", name, ".tmp"].concat());
     let write_res = (|| -> io::Result<()> {
         let file = File::create(&tmp)?;
-        let mut writer = BoundedWriter {
-            inner: BufWriter::new(file),
-            written: 0,
-            limit,
+        let mut sink = IoJsonSink {
+            writer: BoundedWriter {
+                inner: BufWriter::new(file),
+                written: 0,
+                limit,
+            },
+            error: None,
         };
-        serde_json::to_writer(&mut writer, value)?;
-        writer.flush()
+        let json_res = {
+            let mut writer = JsonWriter::compact(&mut sink);
+            match writer.value(value) {
+                Ok(()) => writer.finish(),
+                Err(err) => Err(err),
+            }
+        };
+        if let Some(err) = sink.error {
+            return Err(err);
+        }
+        json_res.map_err(io::Error::other)?;
+        sink.writer.flush()
     })();
     if let Err(e) = write_res {
         std::fs::remove_file(&tmp).ok();
@@ -298,7 +379,7 @@ fn atomic_json(dir: &Path, name: &str, value: &Value, limit: usize) -> io::Resul
 struct Log<'a> { dir: &'a Path, file: Option<File>, size: u64, limit: u64 }
 impl Log<'_> {
     fn append(&mut self, value: &Value) -> io::Result<()> {
-        let mut line = serde_json::to_vec(value)?;
+        let mut line = rune_json::to_vec(value).map_err(io::Error::other)?;
         line.push(b'\n');
         if line.len() as u64 > self.limit { return Err(over_limit("performance record exceeds log limit")); }
         // The path is built only to open or rotate the log, not for every line appended to it.

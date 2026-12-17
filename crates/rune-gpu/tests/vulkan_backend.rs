@@ -6,7 +6,7 @@
 //! (such as Mesa Lavapipe) is present on the host, and skip cleanly on ICD-less runners.
 
 #![cfg(all(
-    feature = "direct-vulkan",
+    not(feature = "test-gpu-noop"),
     any(target_os = "linux", target_os = "android")
 ))]
 
@@ -16,11 +16,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ash::vk;
+use rune_gpu::vk;
 use rune_gpu::vulkan::descriptors::{VulkanBindGroupEntry, VulkanBindResource};
 use rune_gpu::vulkan::device::supports_dedicated_allocation;
 use rune_gpu::vulkan::pipeline::is_valid_pipeline_cache_blob;
-use rune_gpu::vulkan::swapchain::select_present_mode;
+use rune_gpu::vulkan::swapchain::{select_pre_transform, select_present_mode};
 use rune_gpu::vulkan::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
     DeviceDescriptor, Extent3d, InstanceFlags, LoadOp, MapMode, Operations, Origin3d, PollType,
@@ -31,7 +31,7 @@ use rune_gpu::vulkan::{
     BufferMapState, COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN, COOLDOWN_RESETS, ColorAttachment,
     ComputePipelineDesc, DEDICATED_THRESHOLD, MAX_DEDICATED_DEVICE_IMAGES,
     MAX_DEDICATED_HOST_BUFFERS, PoolTrimEffect, PoolTrimEvent, PoolTrimState, PresentRects,
-    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TimelineSource, TlsfPool,
+    PresentRectsMode, RenderPassDesc, RetainedObject, RetainedResources, TlsfPool,
     VulkanError, VulkanInstance, VulkanPhysicalProperties, VulkanSync, clamp_present_rect,
     compute_non_coherent_range, dedicated_device_image_cap, dedicated_host_buffer_cap,
     with_direct_drivers,
@@ -131,7 +131,7 @@ fn dedicated_allocation_caps_and_support_matrix() {
     assert_eq!(dedicated_device_image_cap(4096), MAX_DEDICATED_DEVICE_IMAGES);
     assert!(dedicated_host_buffer_cap(4096) + dedicated_device_image_cap(4096) < 4096);
 
-    let with_ext = [ash::khr::dedicated_allocation::NAME];
+    let with_ext = [vk::KHR_DEDICATED_ALLOCATION_NAME];
     assert!(supports_dedicated_allocation(&with_ext, vk::API_VERSION_1_0, vk::API_VERSION_1_0));
     assert!(supports_dedicated_allocation(&[], vk::API_VERSION_1_1, vk::API_VERSION_1_1));
     assert!(!supports_dedicated_allocation(&[], vk::API_VERSION_1_0, vk::API_VERSION_1_1));
@@ -228,6 +228,46 @@ fn retained_resources_fifo_serial_retirement_and_present_modes() {
     assert_eq!(select_present_mode(PresentMode::Mailbox, &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]), vk::PresentModeKHR::MAILBOX);
     assert_eq!(select_present_mode(PresentMode::Immediate, &[vk::PresentModeKHR::FIFO]), vk::PresentModeKHR::FIFO);
     with_direct_drivers(vec![PathBuf::from("/nonexistent/icd.so")], || {});
+}
+
+#[test]
+fn select_pre_transform_prefers_identity_and_preserves_vuid_01279() {
+    type T = vk::SurfaceTransformFlagsKHR;
+
+    // Android rotated surface: request IDENTITY so the compositor rotates on present.
+    let android_all = T::IDENTITY | T::ROTATE_90 | T::ROTATE_180 | T::ROTATE_270 | T::INHERIT;
+    for current in [T::IDENTITY, T::ROTATE_90, T::ROTATE_180, T::ROTATE_270] {
+        assert_eq!(select_pre_transform(android_all, current), T::IDENTITY);
+    }
+
+    // Surface without IDENTITY support: keep a valid single-bit current transform.
+    let rotated_only = T::ROTATE_90 | T::ROTATE_270;
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_270), T::ROTATE_270);
+    assert_eq!(select_pre_transform(rotated_only, T::ROTATE_90), T::ROTATE_90);
+
+    // Malformed multi-bit or empty current without IDENTITY: isolate lowest supported bit.
+    let picked_multi = select_pre_transform(rotated_only, T::ROTATE_90 | T::ROTATE_270);
+    assert_eq!(picked_multi, T::ROTATE_90);
+    assert_eq!(picked_multi.as_raw().count_ones(), 1);
+    assert!(rotated_only.contains(picked_multi));
+
+    let picked_empty_cur = select_pre_transform(T::ROTATE_180 | T::HORIZONTAL_MIRROR, T::empty());
+    assert_eq!(picked_empty_cur, T::ROTATE_180);
+    assert_eq!(picked_empty_cur.as_raw().count_ones(), 1);
+
+    // Unsupported single-bit current without IDENTITY: isolate lowest supported bit.
+    let supported_hi = T::ROTATE_180 | T::INHERIT;
+    let picked_unsup = select_pre_transform(supported_hi, T::ROTATE_90);
+    assert_eq!(picked_unsup, T::ROTATE_180);
+    assert_eq!(picked_unsup.as_raw().count_ones(), 1);
+    assert!(supported_hi.contains(picked_unsup));
+
+    // Degenerate empty or high-bit-only supported mask: never panic, always single bit.
+    let picked_empty = select_pre_transform(T::empty(), T::ROTATE_90);
+    assert_eq!(picked_empty, T::IDENTITY);
+    assert_eq!(picked_empty.as_raw().count_ones(), 1);
+    let high_bit = T::from_raw(0x8000_0000);
+    assert_eq!(select_pre_transform(high_bit, T::ROTATE_90), high_bit);
 }
 
 #[test]
@@ -442,13 +482,13 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
         view_formats: &[],
     }).expect("rt");
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
     {
         let mut abandoned = device.create_command_encoder().expect("abandoned");
         abandoned.transition_texture(&tex, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("trans");
         drop(abandoned);
     }
-    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
 
     // P2-2: mismatched render-pass attachment extents must be rejected.
     let small_tex = device.create_texture(&TextureDescriptor {
@@ -514,7 +554,7 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
     for h in handles { h.join().expect("thread ok"); }
 
     // P0-8: FenceRing fallback initializes cleanly without timeline semaphores.
-    let fence_sync = VulkanSync::new(device.raw(), TimelineSource::None).expect("fence sync");
+    let fence_sync = VulkanSync::new_fence_ring();
     assert!(!fence_sync.uses_timeline_semaphore());
 
     // Shader header validation + typed CreateSurfaceError + raw swizzle drop callback.
@@ -554,4 +594,129 @@ fn live_vulkan_render_pass_concurrent_submits_abandoned_encoder_and_fence_fallba
         let _v = wrapped.create_view(&TextureViewDescriptor::default()).expect("view");
     }
     assert!(cb_ran.load(Ordering::SeqCst));
+}
+
+#[test]
+fn live_vulkan_reordered_submit_assumed_undefined_fixup_no_vuid_01198() {
+    let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
+    let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+    let desc: TextureDescriptor<_, &[TextureFormat]> = TextureDescriptor {
+        label: Some("reordered_undef"),
+        size: extent,
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    };
+    let backing = device.create_texture(&desc).expect("backing");
+    queue.submit(vec![]).expect("flush init");
+    device.poll(PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(5)) }).expect("poll init");
+    // SAFETY: `backing` stays alive for this test and is idle after the poll above.
+    #[allow(unsafe_code)]
+    let tex = unsafe {
+        device.texture_from_raw_with_layout(
+            backing.raw(), &desc, None, vk::ComponentMapping::default(), vk::ImageLayout::UNDEFINED,
+        )
+    };
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("reordered_rb"), size: 16 * 16 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+    }).expect("readback");
+
+    // Record `cb_later` first while `tex` is globally `UNDEFINED` (assumed_initial = UNDEFINED).
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::UNDEFINED);
+    let mut enc_later = device.create_command_encoder().expect("enc_later");
+    {
+        let _rp = enc_later.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::GREEN), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp_later");
+    }
+    enc_later
+        .copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &readback, 0, 16 * 4, 16, extent)
+        .expect("copy_later");
+    let cb_later = enc_later.finish().expect("finish_later");
+
+    // Submit `cb_earlier` first so `tex` moves to `COLOR_ATTACHMENT_OPTIMAL` with write access.
+    let mut enc_earlier = device.create_command_encoder().expect("enc_earlier");
+    {
+        let _rp = enc_earlier.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp_earlier");
+    }
+    queue.submit(vec![enc_earlier.finish().expect("finish_earlier")]).expect("submit_earlier");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+
+    // Submitting `cb_later` must synchronize via `VkMemoryBarrier` (never `newLayout = UNDEFINED`).
+    queue.submit(vec![cb_later]).expect("submit_later");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+
+    readback.map_sync(MapMode::Read, 0..(16 * 16 * 4), Some(Duration::from_secs(5))).expect("map");
+    {
+        let px = readback.get_mapped_range(0..(16 * 16 * 4)).expect("lease");
+        assert!(px.chunks_exact(4).all(|c| c == [0, 255, 0, 255]));
+    }
+    readback.unmap().expect("unmap");
+}
+
+#[test]
+fn live_vulkan_interleaved_multi_cb_batch_layout_fixups() {
+    let Some((_inst, _adapter, device, queue)) = try_open_device() else { return };
+    let extent = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+    let tex = device.create_texture(&TextureDescriptor {
+        label: Some("interleaved_batch"),
+        size: extent,
+        mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    }).expect("tex");
+    let view = tex.create_view(&TextureViewDescriptor::default()).expect("view");
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("interleaved_rb"), size: 16 * 16 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
+    }).expect("readback");
+
+    // Seed `tex` into `TRANSFER_DST_OPTIMAL` (blue) so both CBs snapshot `TRANSFER_DST_OPTIMAL`.
+    let blue: Vec<u8> = [0u8, 0, 255, 255].repeat(16 * 16);
+    queue.write_texture(&tex, 0, Origin3d::ZERO, &blue, 16 * 4, 16, extent).expect("seed_blue");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+    // `cb0` renders red (`TRANSFER_DST_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL`).
+    let mut enc0 = device.create_command_encoder().expect("enc0");
+    {
+        let _rp = enc0.begin_render_pass(&RenderPassDesc {
+            color_attachments: &[ColorAttachment {
+                view: &view, resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::RED), store: StoreOp::Store },
+            }],
+            depth_stencil_attachment: None,
+        }).expect("rp0");
+    }
+    let cb0 = enc0.finish().expect("finish0");
+
+    // `cb1` is recorded before `cb0` submits, so it assumes `TRANSFER_DST_OPTIMAL` and copies out.
+    let mut enc1 = device.create_command_encoder().expect("enc1");
+    enc1.copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &readback, 0, 16 * 4, 16, extent)
+        .expect("copy1");
+    let cb1 = enc1.finish().expect("finish1");
+
+    // Interleaved batch fixup must transition `cb0`'s `COLOR_ATTACHMENT_OPTIMAL` output for `cb1`.
+    queue.submit(vec![cb0, cb1]).expect("submit_batch");
+    assert_eq!(tex.committed_layout(0, 0), vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+
+    readback.map_sync(MapMode::Read, 0..(16 * 16 * 4), Some(Duration::from_secs(5))).expect("map");
+    {
+        let px = readback.get_mapped_range(0..(16 * 16 * 4)).expect("lease");
+        assert!(px.chunks_exact(4).all(|c| c == [255, 0, 0, 255]));
+    }
+    readback.unmap().expect("unmap");
 }

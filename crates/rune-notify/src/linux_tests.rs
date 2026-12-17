@@ -570,71 +570,64 @@ fn permission_change_delivery_catches_panics_and_reports_updates() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_dbus_hints_errors_and_portal_vardict_behave_as_expected() {
-    use crate::linux::{classify_zbus_error, fdo_hints, portal_activation_token, portal_notification};
-    use std::collections::HashMap;
-    use zbus::zvariant::{OwnedValue, Value};
+    use crate::linux::{classify_dbus_error, fdo_hints, portal_activation_token, portal_notification};
+    use rune_dbus::{Error, Value, VarDict};
+
+    let method_err = |name: &str, msg: &str| Error::MethodError {
+        name: name.to_owned(),
+        message: Some(msg.to_owned()),
+    };
 
     assert_eq!(
-        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
-            "denied".into()
-        )))),
+        classify_dbus_error(&method_err("org.freedesktop.DBus.Error.AccessDenied", "denied")),
         DbusErrorKind::AccessDenied
     );
     assert_eq!(
-        classify_zbus_error(&zbus::Error::FDO(Box::new(
-            zbus::fdo::Error::InteractiveAuthorizationRequired("auth".into())
-        ))),
+        classify_dbus_error(&method_err(
+            "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired",
+            "auth"
+        )),
         DbusErrorKind::AccessDenied
     );
     assert_eq!(
-        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
-            "missing".into()
-        )))),
+        classify_dbus_error(&method_err("org.freedesktop.DBus.Error.ServiceUnknown", "missing")),
         DbusErrorKind::ServiceUnavailable
     );
     assert_eq!(
-        classify_zbus_error(&zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
-            "gone".into()
-        )))),
+        classify_dbus_error(&method_err("org.freedesktop.DBus.Error.NameHasNoOwner", "gone")),
         DbusErrorKind::ServiceUnavailable
     );
-    assert_eq!(
-        classify_zbus_error(&zbus::Error::Failure("other".into())),
-        DbusErrorKind::Other
-    );
+    assert_eq!(classify_dbus_error(&Error::Protocol("other".into())), DbusErrorKind::Other);
 
     let silent = Notification::new("n-1", "Silent");
     let hints = fdo_hints(&silent, Some("com.example.App"));
-    assert_eq!(bool::try_from(hints.get("suppress-sound").unwrap()), Ok(true));
+    assert_eq!(hints.get("suppress-sound").and_then(Value::as_bool), Some(true));
     assert!(!hints.contains_key("sound-name"));
-    assert_eq!(<&str>::try_from(hints.get("desktop-entry").unwrap()), Ok("com.example.App"));
+    assert_eq!(hints.get("desktop-entry").and_then(Value::as_str), Some("com.example.App"));
 
     let loud = Notification::new("n-2", "Loud").body("Ping").action("open", "Open").sound(true);
     let hints = fdo_hints(&loud, None);
     assert!(!hints.contains_key("suppress-sound"));
-    assert_eq!(<&str>::try_from(hints.get("sound-name").unwrap()), Ok("message-new-instant"));
+    assert_eq!(hints.get("sound-name").and_then(Value::as_str), Some("message-new-instant"));
     assert!(!hints.contains_key("desktop-entry"));
 
     let v1 = portal_notification(&loud, 1);
-    assert_eq!(<&str>::try_from(v1.get("title").unwrap()), Ok("Loud"));
-    assert_eq!(<&str>::try_from(v1.get("body").unwrap()), Ok("Ping"));
-    assert_eq!(<&str>::try_from(v1.get("default-action").unwrap()), Ok("default"));
-    assert_eq!(v1.get("buttons").unwrap().value_signature(), "aa{sv}");
+    assert_eq!(v1.get("title").and_then(Value::as_str), Some("Loud"));
+    assert_eq!(v1.get("body").and_then(Value::as_str), Some("Ping"));
+    assert_eq!(v1.get("default-action").and_then(Value::as_str), Some("default"));
+    assert_eq!(v1.get("buttons").unwrap().value_signature().unwrap().as_str(), "aa{sv}");
     assert!(!v1.contains_key("sound"));
 
     let v2 = portal_notification(&loud, 2);
-    assert_eq!(<&str>::try_from(v2.get("sound").unwrap()), Ok("default"));
+    assert_eq!(v2.get("sound").and_then(Value::as_str), Some("default"));
     let v2_silent = portal_notification(&silent, 2);
-    assert_eq!(<&str>::try_from(v2_silent.get("sound").unwrap()), Ok("silent"));
+    assert_eq!(v2_silent.get("sound").and_then(Value::as_str), Some("silent"));
     assert!(!v2_silent.contains_key("body"));
     assert!(!v2_silent.contains_key("buttons"));
 
-    let mut platform_data: HashMap<String, OwnedValue> = HashMap::new();
-    platform_data.insert("activation-token".into(), Value::from("xdg-tok-1").try_to_owned().unwrap());
-    let params = vec![
-        Value::from("ignored-target").try_to_owned().unwrap(),
-        OwnedValue::try_from(Value::from(platform_data)).unwrap(),
-    ];
+    let mut platform_data = VarDict::new();
+    platform_data.insert("activation-token".into(), Value::from("xdg-tok-1"));
+    let params = vec![Value::from("ignored-target"), Value::from(platform_data)];
     assert_eq!(portal_activation_token(&params).as_deref(), Some("xdg-tok-1"));
     assert_eq!(portal_activation_token(&[]), None);
 }
@@ -746,35 +739,36 @@ fn fdo_expire_timeout_clamps_and_defaults_to_server_policy() {
 #[test]
 fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
     use crate::linux::{fdo_hints, portal_notification};
+    use rune_dbus::Value;
 
     let grouped = Notification::new("n-g", "Deploy")
         .group("ci.builds")
         .urgency(Urgency::TimeSensitive)
         .sound(true);
     let hints = fdo_hints(&grouped, None);
-    assert_eq!(u8::try_from(hints.get("urgency").unwrap()), Ok(2));
-    assert_eq!(<&str>::try_from(hints.get("category").unwrap()), Ok("ci.builds"));
+    assert_eq!(hints.get("urgency").and_then(Value::as_u8), Some(2));
+    assert_eq!(hints.get("category").and_then(Value::as_str), Some("ci.builds"));
     assert_eq!(
-        <&str>::try_from(hints.get("x-canonical-private-synchronous").unwrap()),
-        Ok("ci.builds")
+        hints.get("x-canonical-private-synchronous").and_then(Value::as_str),
+        Some("ci.builds")
     );
 
     let low = Notification::new("n-low", "Info")
         .urgency(Urgency::Low)
         .sound(true);
     let low_hints = fdo_hints(&low, None);
-    assert_eq!(u8::try_from(low_hints.get("urgency").unwrap()), Ok(0));
-    assert_eq!(bool::try_from(low_hints.get("suppress-sound").unwrap()), Ok(true));
+    assert_eq!(low_hints.get("urgency").and_then(Value::as_u8), Some(0));
+    assert_eq!(low_hints.get("suppress-sound").and_then(Value::as_bool), Some(true));
     assert!(!low_hints.contains_key("category"));
     assert!(!low_hints.contains_key("x-canonical-private-synchronous"));
 
     let v1 = portal_notification(&grouped, 1);
-    assert_eq!(<&str>::try_from(v1.get("priority").unwrap()), Ok("high"));
+    assert_eq!(v1.get("priority").and_then(Value::as_str), Some("high"));
     assert!(!v1.contains_key("category"));
 
     let v2 = portal_notification(&grouped, 2);
-    assert_eq!(<&str>::try_from(v2.get("priority").unwrap()), Ok("high"));
-    assert_eq!(<&str>::try_from(v2.get("category").unwrap()), Ok("ci.builds"));
+    assert_eq!(v2.get("priority").and_then(Value::as_str), Some("high"));
+    assert_eq!(v2.get("category").and_then(Value::as_str), Some("ci.builds"));
 }
 
 #[cfg(target_os = "linux")]
@@ -782,20 +776,52 @@ fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
 fn fdo_hints_attaches_image_data_for_rgba_and_image_path_for_encoded() {
     use crate::NotificationImage;
     use crate::linux::fdo_hints;
+    use rune_dbus::Value;
 
     let rgba_note = Notification::new("n-img", "Photo")
         .avatar(NotificationImage::rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]));
     let hints = fdo_hints(&rgba_note, None);
     let data = hints.get("image-data").expect("RGBA sets image-data hint");
-    assert_eq!(data.value_signature(), "(iiibiiay)");
+    assert_eq!(data.value_signature().unwrap().as_str(), "(iiibiiay)");
     assert!(!hints.contains_key("image-path"));
 
     let png_note = Notification::new("n-png", "Avatar")
         .image(NotificationImage::png(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
     let hints = fdo_hints(&png_note, None);
-    let path = <&str>::try_from(hints.get("image-path").expect("PNG sets image-path hint"))
+    let path = hints
+        .get("image-path")
+        .and_then(Value::as_str)
         .expect("image-path is a string");
     assert!(path.ends_with(".png"));
     assert!(std::path::Path::new(path).exists());
     std::fs::remove_file(path).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn initial_auto_activation_owner_change_does_not_wipe_shown_notifications() {
+    use crate::linux::session::should_apply_owner_change;
+
+    let mut shown = FdoShown::new();
+    shown.record("n-1".into(), 77, vec![("msg".into(), "hi".into())]);
+    let active_owner = Some(":1.42");
+
+    // Stale Acquired emitted during D-Bus auto-activation for the same owner is ignored.
+    assert!(!should_apply_owner_change(active_owner, "", ":1.42", OwnerChange::Acquired));
+    // Stale Replaced naming the already-connected owner is ignored.
+    assert!(!should_apply_owner_change(active_owner, ":1.10", ":1.42", OwnerChange::Replaced));
+    // Stale Lost for a previous owner does not clear the live backend.
+    assert!(!should_apply_owner_change(active_owner, ":1.10", "", OwnerChange::Lost));
+    // Ignored transitions never reprobe.
+    assert!(!should_apply_owner_change(active_owner, ":1.42", ":1.42", OwnerChange::Ignored));
+    assert_eq!(shown.replaces_id("n-1"), 77);
+    assert_eq!(shown.take_click(77, "open").unwrap().id, "n-1");
+
+    // Genuine owner loss or replacement to a new unique owner triggers reprobe/clear.
+    assert!(should_apply_owner_change(active_owner, ":1.42", "", OwnerChange::Lost));
+    assert!(should_apply_owner_change(active_owner, ":1.42", ":1.99", OwnerChange::Replaced));
+    assert!(should_apply_owner_change(active_owner, "", ":1.99", OwnerChange::Acquired));
+    // When no backend is connected yet (owner None), any non-ignored transition applies.
+    assert!(should_apply_owner_change(None, "", ":1.42", OwnerChange::Acquired));
+    assert!(should_apply_owner_change(None, ":1.42", "", OwnerChange::Lost));
 }

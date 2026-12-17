@@ -116,9 +116,12 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         }
     }
 
-    /// Creates an inactive pacer bound to `wake` (`WakeEvent::DisplayTick(slot)`).
-    pub(crate) fn with_wake(wake: Waker) -> Self {
-        Self::with_clock(C::default(), Some(wake))
+    /// Creates an inactive pacer bound to `wake` (`WakeEvent::DisplayTick(slot)`) and seeded
+    /// with the window's initial `monitor` so the first same-monitor move/resize hits the cache.
+    pub(crate) fn with_wake(wake: Waker, monitor: MonitorKey) -> Self {
+        let mut this = Self::with_clock(C::default(), Some(wake));
+        this.monitor = monitor;
+        this
     }
 
     /// Creates a pacer configured immediately for `(present_mode, backend, display_hz, monitor)`.
@@ -209,7 +212,6 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.active_clock
     }
 
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn monitor(&self) -> MonitorKey {
         self.monitor
@@ -373,6 +375,16 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         now: Instant,
         display_hz: Option<f64>,
     ) -> CompositorAdmission {
+        self.claim_frame_inner(from_display_tick, false, now, display_hz)
+    }
+
+    fn claim_frame_inner(
+        &mut self,
+        from_display_tick: bool,
+        bypass_target_gap: bool,
+        now: Instant,
+        display_hz: Option<f64>,
+    ) -> CompositorAdmission {
         self.deferred_quiet = false;
         self.pacer.set_display_hz(display_hz);
         if self.poll_clock_health() || !self.is_enabled_and_usable() {
@@ -382,7 +394,16 @@ impl<C: ClockSource> CompositorPaceInner<C> {
             return CompositorAdmission::Wait(CompositorSkip::Fallback);
         }
         let tick_seq = self.clock.counters(self.active_clock, self.monitor).tick_seq;
-        let (admission, rollback) = self.pacer.claim(tick_seq, from_display_tick, now);
+        let (mut admission, rollback) = self.pacer.claim(tick_seq, from_display_tick, now);
+        if bypass_target_gap && admission == CompositorAdmission::Wait(CompositorSkip::TargetGap) {
+            // `TargetGap` is only returned once `tick_seq` has advanced past `last_claimed_tick`.
+            // Advance the pacer onto this tick while keeping the pre-claim rollback snapshot
+            // (without a latched urgent flag) so `unclaim_frame` stays exact.
+            self.pacer.unclaim(rollback);
+            self.pacer.admit_once();
+            let _ = self.pacer.claim(tick_seq, from_display_tick, now);
+            admission = CompositorAdmission::Tick { tick_seq };
+        }
         match admission {
             CompositorAdmission::Wait(_) => {
                 self.pending_rollback = None;
@@ -515,6 +536,51 @@ impl<C: ClockSource> CompositorPaceInner<C> {
         self.current_frame_admitted = false;
         self.deferred_quiet = false;
     }
+
+    /// Evaluates compositor/vblank admission for [`Win::gate_compositor_pace`].
+    ///
+    /// Modal resize drags (`(resizing || pending_resize) && in_size_move`) route through
+    /// [`Self::claim_frame`] so the first `WM_SIZE` in a vblank tick claims and draws immediately
+    /// while subsequent events in the same tick return [`CompositorGateOutcome::Wait`] with the
+    /// clock subscribed; the following `DisplayTick` bypasses `CompositorSkip::TargetGap` once
+    /// `tick_seq` advances so late-in-vblank drags flush on the very next vblank. Non-modal and
+    /// post-drag resizes (`(resizing || pending_resize) && !in_size_move`) stay on immediate
+    /// [`Self::begin_unpaced_or_resize_frame`].
+    pub(in crate::window) fn gate(
+        &mut self,
+        hidden: bool,
+        resizing: bool,
+        pending_resize: bool,
+        in_size_move: bool,
+        from_display_tick: bool,
+        quiet_timer: bool,
+        now: Instant,
+        display_hz: Option<f64>,
+    ) -> CompositorGateOutcome {
+        if hidden || !self.is_enabled() {
+            return CompositorGateOutcome::Bypass;
+        }
+        if self.poll_clock_health() || !self.is_enabled_and_usable() {
+            return CompositorGateOutcome::Bypass;
+        }
+        let has_resize = resizing || pending_resize;
+        if has_resize && !in_size_move {
+            self.begin_unpaced_or_resize_frame(now, display_hz);
+            return CompositorGateOutcome::Admitted { urgent: false };
+        }
+        if !has_resize && quiet_timer && !from_display_tick && self.defers_start(now) {
+            self.deferred_quiet = true;
+            return CompositorGateOutcome::DeferredQuiet;
+        }
+        let bypass_target_gap = from_display_tick && has_resize;
+        match self.claim_frame_inner(from_display_tick, bypass_target_gap, now, display_hz) {
+            CompositorAdmission::Wait(CompositorSkip::Fallback) => CompositorGateOutcome::Bypass,
+            CompositorAdmission::Wait(_) => CompositorGateOutcome::Wait,
+            adm => CompositorGateOutcome::Admitted {
+                urgent: adm.urgent_admitted(),
+            },
+        }
+    }
 }
 
 impl Win {
@@ -551,30 +617,20 @@ impl Win {
             return CompositorGateOutcome::Bypass;
         }
         let hz = self.cached_display_hz();
-        if resizing {
-            self.native
-                .compositor_pace
-                .begin_unpaced_or_resize_frame(now, hz);
-            return CompositorGateOutcome::Admitted { urgent: false };
-        }
-        if self.timer_frame.quiet()
-            && !from_display_tick
-            && self.native.compositor_pace.defers_start(now)
-        {
-            self.native.compositor_pace.deferred_quiet = true;
-            return CompositorGateOutcome::DeferredQuiet;
-        }
-        match self
-            .native
-            .compositor_pace
-            .claim_frame(from_display_tick, now, hz)
-        {
-            CompositorAdmission::Wait(CompositorSkip::Fallback) => CompositorGateOutcome::Bypass,
-            CompositorAdmission::Wait(_) => CompositorGateOutcome::Wait,
-            adm => CompositorGateOutcome::Admitted {
-                urgent: adm.urgent_admitted(),
-            },
-        }
+        let pending_resize = self.has_pending_surface_resize();
+        let in_size_move =
+            (resizing || pending_resize) && crate::platform::win32::in_size_move(&self.window);
+        let quiet_timer = self.timer_frame.quiet();
+        self.native.compositor_pace.gate(
+            false,
+            resizing,
+            pending_resize,
+            in_size_move,
+            from_display_tick,
+            quiet_timer,
+            now,
+            hz,
+        )
     }
 
     /// Admits a previously deferred quiet timer frame once quiet-step proves it must draw.

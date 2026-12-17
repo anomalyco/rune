@@ -474,4 +474,27 @@ impl CompactGlyphGpu {
         }
         rolled_back
     }
+
+    /// Incrementally packs `instances` from `first_dirty` under `allow_lcd`, reconciles grayscale
+    /// LCD fallbacks via [`Self::finalize_lcd_plan`], and uploads only the changed compact glyph
+    /// vertex and style ranges.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::draw::compact_glyph) fn pack_and_upload(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        uber_key: UberKey,
+        uber_bgl: &rune_gpu::BindGroupLayout,
+        extra: &[(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)],
+        instances: &[crate::Instance],
+        first_dirty: usize,
+        want_lcd: bool,
+        allow_lcd: bool,
+    ) -> (u64, u64) {
+        let mut retained_glyphs = self.plan.pack_from_with_lcd(instances, first_dirty, allow_lcd);
+        if self.finalize_lcd_plan(device, uber_key, uber_bgl, extra, instances, want_lcd) {
+            retained_glyphs = 0;
+        }
+        self.upload_delta_from(device, staging, retained_glyphs)
+    }
 }

@@ -242,7 +242,7 @@ fn accelerator_matching_respects_keys_first_enabled_and_layouts() {
 #[test]
 #[allow(unsafe_code)]
 fn win32_hmenu_tree_builds_popups_labels_flags_and_command_ids() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, GetSubMenu, MF_BYPOSITION,
         MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
     };
@@ -405,10 +405,11 @@ fn plan_menu_bar_applies_top_level_item_and_submenu_access_keys() {
 #[allow(unsafe_code)]
 fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
     use crate::{App, AppSpec, el};
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetMenu, IsWindowVisible, SetMenu, WS_OVERLAPPEDWINDOW,
+    use rune_win32::Win32::Foundation::HWND;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, GetMenu, IsWindowVisible, SetMenu, WS_OVERLAPPEDWINDOW,
     };
+    use winit::platform::windows::create_standalone_hwnd;
 
     struct HiddenWindow(HWND);
     impl Drop for HiddenWindow {
@@ -420,25 +421,8 @@ fn windows_has_native_menubar_tracks_actual_attached_hmenu() {
         }
     }
 
-    let class = super::wide("STATIC");
-    // SAFETY: hidden top-level STATIC window on this thread, destroyed on Drop.
-    let hwnd = unsafe {
-        CreateWindowExW(
-            0,
-            class.as_ptr(),
-            std::ptr::null(),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            200,
-            100,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        )
-    };
-    assert!(!hwnd.is_null(), "CreateWindowExW failed");
+    let hwnd = create_standalone_hwnd(WS_OVERLAPPEDWINDOW, 0, [0, 0, 200, 100], false)
+        .expect("create_standalone_hwnd failed") as HWND;
     // SAFETY: `hwnd` is a live window just created on this thread.
     assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
     let win = HiddenWindow(hwnd);

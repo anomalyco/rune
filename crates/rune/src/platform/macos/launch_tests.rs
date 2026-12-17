@@ -91,7 +91,7 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled() {
 }
 
 fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_main(
-    _mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
     struct Restore {
         role: Option<i32>,
@@ -310,7 +310,8 @@ fn begin_promotes_main_thread_foreground_when_parallel_launch_is_disabled_on_mai
 /// registered it, the app's defaults answer yes, and a window server session isn't needed to ask.
 #[test]
 fn the_launch_ignores_appkits_saved_windows() {
-    use objc2_foundation::{NSString, NSUserDefaults};
+    use rune_objc::NSString;
+    use rune_objc::foundation::NSUserDefaults;
     ignore_saved_windows();
-    assert!(NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(IGNORE_SAVED_WINDOWS)));
+    assert!(NSUserDefaults::standard_user_defaults().bool_for_key(&NSString::from_str(IGNORE_SAVED_WINDOWS)));
 }

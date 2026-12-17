@@ -36,7 +36,7 @@ impl<T: 'static> OverlaySpec<T> {
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
             frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
-            on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None,
+            on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None, rest_after: crate::window::rest::REST_AFTER,
             renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
             outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
@@ -92,6 +92,25 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`AppHandle::lock_session`](crate::AppHandle::lock_session) lock on the targeted output and
         /// fails cleanly without falling back to XWayland, a toplevel, or a regular window off Wayland.
         wayland(surface: WaylandSurface) => wayland_surface;
+        /// How long this overlay stays idle after presenting a frame before giving back unused
+        /// renderer and runtime caches (default `2 s`), like [`App::rest_after`](crate::App::rest_after).
+        ///
+        /// Increase this on overlays that redraw on a multi-second cadence (for example every
+        /// 3–5 s) so Rune does not wake between redraws to tear down and reallocate warm caches
+        /// on every cycle. Under OS low-memory pressure, idle rest still clamps to at most `1 s`,
+        /// sustained active drawing still trims every `30 s`, and hiding or full occlusion still
+        /// gives back everything immediately. Ignored on web (web in-canvas overlays do not
+        /// schedule idle rest timers).
+        ///
+        /// ```no_run
+        /// use std::time::Duration;
+        /// use rune::{OverlayOptions, OverlaySpec, el};
+        ///
+        /// let _overlay = OverlaySpec::new("status", (240.0, 64.0), |_: &(), _| el())
+        ///     .options(OverlayOptions::default())
+        ///     .rest_after(Duration::from_secs(10));
+        /// ```
+        rest_after(after: std::time::Duration) => rest_after;
         /// Composite this overlay's translucent fills, blurs, shadows, images, video and text in
         /// sRGB (gamma) space instead of linear light, matching CSS and Core Animation (on by
         /// default). With a `Compositor`, `Frame::srgb_blend` says which encoding its passes must
@@ -273,7 +292,7 @@ impl<T: 'static> OverlaySpec<T> {
         /// [`ExclusiveZone::Reserve`](crate::ExclusiveZone::Reserve) (positive zone), overlay-local
         /// holes are ignored while `bands` still apply. Ignored on other platforms.
         outside_hole_frame(frame: crate::OutsideHoleFrame) => outside_hole_frame;
-        /// Named review states, as [`AppSpec::scenes`](crate::tooling::AppSpec::scenes):
+        /// Named review states, as [`AppSpec::scenes`](crate::app::AppSpec::scenes):
         /// `--window <overlay key> --scene NAME` shows the overlay with this state applied before its
         /// first frame.
         scenes(scenes: &'static [(&'static str, fn(&mut T))]) => scenes;
@@ -471,7 +490,7 @@ impl<T: 'static> OverlaySpec<T> {
     /// compositor. `Frame::draw_ui` keeps the overlay's transparent clear. Runtime-only
     /// hidden timer updates do not render or call the compositor.
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<T>) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }

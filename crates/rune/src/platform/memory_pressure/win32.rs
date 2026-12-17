@@ -52,7 +52,7 @@ impl Win32State {
 static STATE: Mutex<Win32State> = Mutex::new(Win32State::new());
 
 fn query_low_memory() -> bool {
-    use windows_sys::Win32::System::Memory::{
+    use rune_win32::Win32::System::Memory::{
         CreateMemoryResourceNotification, LowMemoryResourceNotification,
         QueryMemoryResourceNotification,
     };

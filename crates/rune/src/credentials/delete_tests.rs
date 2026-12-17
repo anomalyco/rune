@@ -63,7 +63,7 @@ fn memory_concurrent_deletes_report_true_exactly_once() {
 #[cfg(target_os = "windows")]
 #[test]
 fn windows_delete_result_maps_not_found_and_errors() {
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND,
     };
 
@@ -116,16 +116,22 @@ fn secret_service_error_names_distinguish_missing_and_unknown_method() {
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[test]
-fn secret_service_dbus_error_classifiers_match_fdo_variants() {
-    use zbus::fdo;
+fn secret_service_dbus_error_classifiers_match_method_errors() {
+    use rune_dbus::Error;
 
     use super::secret_service::{is_missing_object, is_unknown_method};
 
-    let unknown_obj = zbus::Error::FDO(Box::new(fdo::Error::UnknownObject("gone".into())));
-    let unknown_method = zbus::Error::FDO(Box::new(fdo::Error::UnknownMethod("no object".into())));
-    let unavailable = zbus::Error::FDO(Box::new(fdo::Error::ServiceUnknown("absent".into())));
-    let denied = zbus::Error::FDO(Box::new(fdo::Error::AccessDenied("no".into())));
+    let err = |name: &str, msg: &str| Error::MethodError {
+        name: name.to_owned(),
+        message: Some(msg.to_owned()),
+    };
+    let unknown_obj = err("org.freedesktop.DBus.Error.UnknownObject", "gone");
+    let no_such_obj = err("org.freedesktop.Secret.Error.NoSuchObject", "gone");
+    let unknown_method = err("org.freedesktop.DBus.Error.UnknownMethod", "no object");
+    let unavailable = err("org.freedesktop.DBus.Error.ServiceUnknown", "absent");
+    let denied = err("org.freedesktop.DBus.Error.AccessDenied", "no");
     assert!(is_missing_object(&unknown_obj));
+    assert!(is_missing_object(&no_such_obj));
     assert!(!is_missing_object(&unknown_method));
     assert!(!is_missing_object(&unavailable));
     assert!(!is_missing_object(&denied));

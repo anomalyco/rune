@@ -1,6 +1,8 @@
 //! Core contract types for Phase 1 independent presentation (`CommittedScene`, `ScenePatch`,
 //! `PresentedFrame`, `RetainedLayerId`, `LayerSample`, and `PopulatedRange`).
 
+use std::sync::{Arc, OnceLock};
+
 use rune_motion::{Decay, Vec2};
 
 use super::geom::{PopulatedRange, PresentRect};
@@ -369,6 +371,20 @@ impl ScrollConfig {
     const_setters! { with_decay(decay: Decay), with_reset_on_snapshot(reset_on_snapshot: bool) }
 }
 
+/// Shared empty slice avoiding heap allocation for layers without hit regions.
+#[inline]
+pub(crate) fn empty_hit_regions() -> Arc<[HitRegion]> {
+    static EMPTY: OnceLock<Arc<[HitRegion]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+/// Shared empty slice avoiding heap allocation for layers without resource fences.
+#[inline]
+pub(crate) fn empty_resource_fences() -> Arc<[ResourceFence]> {
+    static EMPTY: OnceLock<Arc<[ResourceFence]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
 /// Committed description of a Phase 1 opt-in retained 2D subtree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetainedLayerDesc {
@@ -388,9 +404,9 @@ pub struct RetainedLayerDesc {
     pub pinned_for_composition: bool,
     pub scroll: Option<ScrollConfig>,
     /// Interactive regions inside this layer in back-to-front painter order.
-    pub hit_regions: Vec<HitRegion>,
+    pub hit_regions: Arc<[HitRegion]>,
     /// Resource lifetime tokens kept alive until no scene or retained frame uses this layer.
-    pub resource_fences: Vec<ResourceFence>,
+    pub resource_fences: Arc<[ResourceFence]>,
     /// Feature flags verified against Phase 1 eligibility rules.
     pub traits: LayerTraits,
 }
@@ -414,8 +430,8 @@ impl RetainedLayerDesc {
             force_isolated: false,
             pinned_for_composition: false,
             scroll: None,
-            hit_regions: Vec::new(),
-            resource_fences: Vec::new(),
+            hit_regions: empty_hit_regions(),
+            resource_fences: empty_resource_fences(),
             traits: LayerTraits::SUPPORTED_2D,
         }
     }
@@ -439,17 +455,26 @@ impl RetainedLayerDesc {
     }
 
     pub fn with_hit_region(mut self, region: HitRegion) -> Self {
-        self.hit_regions.push(region);
+        let mut regions = self.hit_regions.to_vec();
+        regions.push(region);
+        self.hit_regions = Arc::from(regions);
         self
     }
 
-    pub fn with_hit_regions(mut self, regions: Vec<HitRegion>) -> Self {
-        self.hit_regions = regions;
+    pub fn with_hit_regions(mut self, regions: impl Into<Arc<[HitRegion]>>) -> Self {
+        self.hit_regions = regions.into();
         self
     }
 
     pub fn with_resource_fence(mut self, fence: ResourceFence) -> Self {
-        self.resource_fences.push(fence);
+        let mut fences = self.resource_fences.to_vec();
+        fences.push(fence);
+        self.resource_fences = Arc::from(fences);
+        self
+    }
+
+    pub fn with_resource_fences(mut self, fences: impl Into<Arc<[ResourceFence]>>) -> Self {
+        self.resource_fences = fences.into();
         self
     }
 }

@@ -11,10 +11,6 @@ mod rebreak_reuse;
 /// paragraphs via the pooled `Vec<Paragraph>` copy-on-write splice path.
 pub(super) const INPLACE_SPLICE_MIN_PARAS: usize = 256;
 
-pub(crate) fn clear_paragraph_scratch() {
-    keying::clear_edit_hints();
-    splice::clear_dirty_scratch();
-}
 
 #[cfg(test)]
 thread_local! {
@@ -185,8 +181,9 @@ impl TextSystem {
         self.follow_family_features();
         let whole = spec.shape_key.unwrap_or_else(|| spec.fresh_shape_key_with_proof(effective_proof, scale));
         let whole = hash::mix_family_features_hash(whole, self.family_features_hash);
-        // Lines with no strong character take the element's flow, so it keys the whole too.
+        // Lines with no strong character take the element's flow; plaintext resolves each line separately.
         let whole = if forced.unwrap_or(spec.plaintext_flow()) == Flow::Rtl { whole ^ 0x3c6e_f372_fe94_f82b } else { whole };
+        let whole = if forced.is_none() { whole ^ 0xa54f_f53a_5f1d_36f1 } else { whole };
         let blocks = spec.blocks;
         let indented = blocks.iter().any(|&b| b != Block::Paragraph).then_some(blocks);
         let pretty = spec.by_line && spec.pretty && !input && max_width.is_some() && !matches!(spec.style.family, Family::Mono | Family::SystemMono);
@@ -221,7 +218,9 @@ impl TextSystem {
             if let Some(refreshed) = self.try_refresh_cached_hit_across_fallback(key, &mut prev, spec, effective_proof, input, scale, max_width, align, trimmed_ll, whole, g) {
                 return TextLayout::Paragraphs(refreshed);
             }
-            let _ = self.paragraphs.remove(&key);
+            if let Some(old) = self.paragraphs.remove(&key) {
+                self.retire_paragraph_layout(old.value);
+            }
         }
         let same_ll = |p: &ParagraphLayout| crate::layout::indent::same_line_layouts(&p.line_layouts, trimmed_ll);
         let same_params = |p: &ParagraphLayout| {
@@ -287,11 +286,17 @@ impl TextSystem {
         let (mut raw_built, was_promoted) = self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_prev, prev_poisoned, other.as_deref());
         let cost = raw_built.resolve_and_seed_cache_cost();
         let built = Rc::new(raw_built);
-        if let Some(old_last) = self.last_paragraphs.replace(built.clone())
-            && let Ok(old_pl) = Rc::try_unwrap(old_last)
-            && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
-        {
-            types::recycle_paragraph_vec(v);
+        if let Some(old_last) = self.last_paragraphs.replace(built.clone()) {
+            if Rc::strong_count(&old_last) == 1
+                && Rc::strong_count(&old_last.paragraphs) == 1
+                && old_last.shaped_record_hint() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP
+            {
+                self.retire_paragraph_layout(old_last);
+            } else if let Ok(old_pl) = Rc::try_unwrap(old_last)
+                && let Ok(v) = Rc::try_unwrap(old_pl.paragraphs)
+            {
+                types::recycle_paragraph_vec(v);
+            }
         }
         if let Some(k) = built.keyed.as_ref() {
             k.cost_units.set(cost.min(u32::MAX as usize) as u32);
@@ -306,10 +311,11 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     fn lay_out_paragraphs(&mut self, spec: &TextInput<'_>, proof: SpanProof, input: bool, scale: f32, max_width: Option<f32>, align: Alignment, (whole, cache_key): (u64, u64), mut prev_rc: Option<Rc<ParagraphLayout>>, take_prev: TakePrev, prev_poisoned: bool, other: Option<&ParagraphLayout>) -> (ParagraphLayout, bool) {
         let (content, style) = (spec.content, spec.style);
+        let forced = spec.paragraphs_flow();
         let style_key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order()).hash(&mut h);
-            h.finish()
+            (hash::text_hash("", &[], style, scale, None), spec.wrap_anywhere, spec.element_features, spec.mono_tab_columns, spec.line_height_mode, spec.is_byte_order(), forced).hash(&mut h);
+            hash::mix_language(h.finish(), spec.language)
         };
         // An edit without pills, boxes, indent or non-paragraph blocks keys only the paragraphs it
         // touched: those before it and after it keep their keys (`reuse_keys`), so a keystroke or
@@ -318,14 +324,13 @@ impl TextSystem {
         let span_proof = SpanProof::from_resolved(layout_spans.is_empty(), disjoint_spans);
         let trimmed_ll = crate::layout::indent::trim_line_layouts(spec.line_layouts);
         let no_pills_or_blocks = trimmed_ll.is_empty() && spec.pills.is_empty() && spec.span_boxes.is_empty() && spec.inline_boxes.is_empty() && spec.line_widgets.is_empty() && spec.no_wrap_ranges.is_empty() && spec.span_styles.is_empty() && spec.text_indent == 0.0 && spec.blocks.iter().all(|&b| b == Block::Paragraph);
-        let forced = spec.paragraphs_flow();
         let start_flow = forced.unwrap_or(spec.plaintext_flow());
         let raw_hint = no_pills_or_blocks.then(|| lookup_edit_hint(content)).flatten();
         let valid_hint = keying::validate_hint(raw_hint, content, spec.shape_key);
         let keyed_hint = valid_hint.map(|(h, _)| h);
         let rebreak = prev_rc.as_deref().is_some_and(|p| p.max_width != max_width || p.align != align || p.hanging_indent != spec.hanging_indent);
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
-        let can_defer = no_pills_or_blocks && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
+        let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
         let mut bounds = {
             let prev = prev_rc.as_deref();
@@ -342,6 +347,7 @@ impl TextSystem {
             && prev_rc.is_some()
             && !rebreak
             && !rebreak_first
+            && (b.byte_delta != 0 || b.head_len < prev_rc.as_deref().map_or(0, |p| p.paragraphs.len()))
         {
             let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
             match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
@@ -361,8 +367,10 @@ impl TextSystem {
                 (Some(_), Some(b)) => (b.head_len, b.tail_start, b.byte_delta, b.entering),
                 _ => (0, old.len(), 0isize, start_flow),
             };
-            let (head, cand_tail) = (&old[..hl], &old[ts..]);
-            (hl, ts, delta, ent, head.last().map_or(start_flow, Paragraph::flow), head.last().map_or(0, |q| next_line_start(bytes, q.end_byte())), cand_tail.first().map(|q| (q.start_byte() as isize + delta) as usize))
+            let head_flow = if hl > 0 { old[hl - 1].flow() } else { start_flow };
+            let at = if hl == 0 { 0 } else if hl >= old.len() { content.len() } else { next_line_start(bytes, source.end_byte(hl - 1)) };
+            let tail_first = (ts < old.len()).then(|| (source.start_byte(ts) as isize + delta) as usize);
+            (hl, ts, delta, ent, head_flow, at, tail_first)
         };
         // A long paste's plain ASCII lines that fit on one line, away from the edit's ends, wait
         // as runs: one record each, at their exact height, for `fill_paragraphs`.
@@ -381,7 +389,21 @@ impl TextSystem {
         // deferring all earlier eligible ASCII lines until `fill_visible_by_line` shapes visible rows;
         // editable inputs keep `(EAGER_START, EAGER_END)` because `fill_visible_by_line` skips inputs.
         let (eager_s, eager_e) = if spec.by_line && !input { (0, 1) } else { (EAGER_START, EAGER_END) };
-        let runs = ascii.as_ref().and_then(|a| a.as_deref()).map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e) });
+        let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
+        let can_fw_now = allow_fw && layout_spans.is_empty() && max_width.is_some_and(|w| w.is_finite() && w > 0.0) && scale.is_finite() && scale > 0.0;
+        let fw_cfg = |m: &AsciiLine| can_fw_now.then(|| lazy::FixedWrapCfg::from_ascii(m, style.family, scale, max_width, spec.mono_tab_columns, spec.wrap_anywhere)).flatten();
+        let pair_cache = lazy::AsciiPairCache::default();
+        let mut wrap_stage = lazy::WrapStage::for_existing(
+            source.prev()
+                .filter(|p| !rebreak_first && can_fw_now && !spec.by_line && bounds.is_some() && p.shaped_epoch.get() == self.shaped_epoch)
+                .and_then(|p| p.lazy.as_deref().filter(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow)))
+                .and_then(|l| l.wrap_cache.as_ref()),
+            None,
+        );
+        let runs = if let Some(m) = ascii.as_ref().and_then(|a| a.as_deref()) {
+            let fw = fw_cfg(m);
+            Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+        } else { None };
         let mut mid: Vec<Found> = Vec::new();
         let tail_len: usize = match tail_first_start {
             Some(t) => {
@@ -393,23 +415,21 @@ impl TextSystem {
                 if mid_flow == entering {
                     source.old_slice().len() - cand_tail_start
                 } else {
-                    let tail_runs = if can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN) {
-                        ascii
-                            .get_or_insert_with(|| {
-                                self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)
-                                    .filter(|a| !spec.by_line || a.fixed_pitch)
-                            })
-                            .as_deref()
-                            .map(|m| Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e) })
-                    } else {
-                        None
-                    };
+                    let tail_ascii = if can_defer && (measuring || content.len().saturating_sub(t) > LAZY_MIN && count_newlines(&bytes[t..]) >= LAZY_MIN) {
+                        ascii.get_or_insert_with(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
+                    } else { None };
+                    let tail_runs = if let Some(m) = tail_ascii {
+                        let fw = fw_cfg(m);
+                        Some(Runs { ascii: m, max_width, edit: true, eager: (eager_s.saturating_sub(head_len + mid.len()), eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup: None })
+                    } else { None };
                     key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, t, content.len(), mid_flow, forced, tail_runs, &mut self.line_scan, &mut mid);
                     0
                 }
             }
             None => {
-                key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, at, content.len(), head_flow, forced, runs, &mut self.line_scan, &mut mid);
+                if head_len == 0 || head_len < source.old_slice().len() {
+                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, at, content.len(), head_flow, forced, runs, &mut self.line_scan, &mut mid);
+                }
                 0
             }
         };
@@ -430,35 +450,22 @@ impl TextSystem {
         let mid_kept = if prev_poisoned && before < n.saturating_sub(after) && before < old_mid_end {
             self.match_poisoned_mid_and_retire(&mid, source.old_slice(), before, after)
         } else {
-            for superseded in &source.old_slice()[before..old_mid_end] {
-                if superseded.start < superseded.end { self.glyph_cache.retire_superseded(&superseded.layout); }
-            }
             Vec::new()
         };
         let line = style.line_px() * scale;
-        let can_keep_waiting_runs = rebreak
-            && !rebreak_first
-            && can_defer
-            && !spec.by_line
-            && layout_spans.is_empty()
-            && line.fract() == 0.0
+        let can_rebreak_waiting = rebreak && !rebreak_first && can_defer && !spec.by_line && layout_spans.is_empty()
             && source.prev().is_some_and(|p| {
-                p.shaped_epoch.get() == self.shaped_epoch
-                    && p.text_indent == 0.0
-                    && p.hanging_indent == spec.hanging_indent
-                    && p.line_layouts.is_empty()
-                    && p.line_widgets.is_empty()
-                    && p.lazy.as_deref().is_some_and(|l| {
-                        l.has_config_parity(spec, scale, style_key, forced, start_flow)
-                            && !l.ascii.narrow(p.max_width)
-                            && !l.ascii.narrow(max_width)
-                            && l.ascii.height.fract() == 0.0
-                    })
+                p.shaped_epoch.get() == self.shaped_epoch && p.text_indent == 0.0 && p.hanging_indent == spec.hanging_indent && p.line_layouts.is_empty() && p.line_widgets.is_empty()
+                    && p.lazy.as_deref().is_some_and(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow) && !l.ascii.narrow(p.max_width) && !l.ascii.narrow(max_width))
             });
+        let can_keep_waiting_runs = can_rebreak_waiting && line.fract() == 0.0
+            && source.prev().and_then(|p| p.lazy.as_deref()).is_some_and(|l| l.ascii.height.fract() == 0.0);
+        let can_rebreak_fw_cached = can_rebreak_waiting && can_fw_now
+            && source.prev().and_then(|p| p.lazy.as_deref()).is_some_and(|l| l.wrap_cache.is_some());
 
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let mut waiting = 0usize;
+        let (mut waiting, mut has_fixed_wrap_runs) = (0usize, false);
         let active_blocks = &spec.blocks[..n.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
         // Widgets sharing a line keep their declared order (stable sort); already-sorted input
@@ -476,17 +483,20 @@ impl TextSystem {
         let mut exact_int_y = code_vgap == 0.0 && sorted_widgets.is_empty();
         let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.pills.is_empty() && spec.inline_boxes.is_empty();
         let primary_face = fallback_retain::resolve_layout_primary_face(self, no_pills_or_blocks, style);
-        let epoch_start = self.shaped_epoch;
+        let (epoch_start, family_features_hash) = (self.shaped_epoch, self.family_features_hash);
         let prev_primary_matches = prev_poisoned || source.prev().and_then(|p| p.keyed.as_ref()).and_then(|k| k.primary_face) == primary_face;
         let mut unclean_shaped = 0u32;
         let (mut shaped_bytes, mut shaped_count, mut has_shaped_blank) = (0usize, 0usize, false);
         {
             let mut w_cursor = 0usize;
             let mut line_offset = 0u32;
-            let mut shared_blank: Option<(Rc<Layout<Ink>>, f32, [f32; 2])> = None;
+            let mut shared_blank: Option<(Rc<BrokenParagraph>, f32, [f32; 2])> = None;
             let mut rebreak_reuse = rebreak_reuse::RebreakReuseCache::default();
             let mut again: Vec<Found> = Vec::new();
             let mut last_placed_flow = start_flow;
+            let prev_wrap_cache = can_rebreak_fw_cached.then(|| source.prev().and_then(|p| p.lazy.as_deref()).and_then(|l| l.wrap_cache.clone())).flatten();
+            let prev_doc_len = source.prev().and_then(|p| p.keyed.as_ref()).map_or(0, |k| k.doc_len);
+            let mut wrap_cursor = lazy::WrapCacheCursor::default();
             let mut place_one = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, f: Found, kept_idx: Option<usize>| {
                 let (a, b, flow, key, isolates, run) = f;
                 let k = paragraphs.len();
@@ -501,22 +511,23 @@ impl TextSystem {
                 let blocks: &[Block] = if block == Block::Paragraph { &[] } else { std::slice::from_ref(&block) };
                 // A waiting record kept at the same width stays as it was; a run found here waits.
                 let wait = match (kept_idx.map(|oi| &source.old_slice()[oi]), run) {
-                    (Some(o), _) if !o.is_shaped() && can_defer => ascii
+                    (Some(o), _) if !o.is_shaped() && can_defer && (!o.is_fixed_wrap() || can_fw_now) => ascii
                         .get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))
                         .as_deref()
-                        .map(|m| (m.height, o.height, o.widths[0], o.lines, o.layout.clone(), o.is_run())),
-                    (None, Some((height, w, lines))) => ascii
+                        .map(|m| (m.height, o.height, o.widths, o.lines, o.layout.clone(), o.is_run(), o.is_fixed_wrap())),
+                    (None, Some(r)) => ascii
                         .get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch))
                         .as_deref()
-                        .map(|m| (m.height, height, w, lines, m.empty.clone(), true)),
+                        .map(|m| (m.height, r.height, r.widths, r.lines, m.empty.clone(), true, r.fixed_wrap)),
                     _ => None,
                 };
-                if let Some((line_h, height, w, lines, layout, run)) = wait {
+                if let Some((line_h, height, widths, lines, layout, run, fixed_wrap)) = wait {
                     waiting += 1;
+                    has_fixed_wrap_runs |= fixed_wrap;
                     exact_int_y &= line_h.fract() == 0.0 && height.fract() == 0.0;
-                    width_top2.push(w);
-                    full_width_top2.push(w);
-                    let para = Paragraph::waiting_record(a, b, y, height, w, key, Paragraph::pack_extra(isolates, pad), layout, lines, line_offset, flow, run);
+                    width_top2.push(widths[0]);
+                    full_width_top2.push(widths[1]);
+                    let para = Paragraph::waiting_record(a, b, y, height, widths[0], key, Paragraph::pack_extra(isolates, pad), layout, lines, line_offset, flow, run).with_waiting_meta(widths[1], fixed_wrap);
                     line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                     paragraphs.push(para);
                     y = lazy::advance_waiting_y(y, lines, line_h);
@@ -578,16 +589,16 @@ impl TextSystem {
                     } else {
                         let mut l = if kept_is_again && a < b && !rebreak_shareable {
                             let oi = kept_idx.expect("checked Some");
-                            source.take_unique_layout(oi, &mut ts.glyph_cache).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
+                            source.take_unique_layout(oi).unwrap_or_else(|| source.old_slice()[oi].layout.clone())
                         } else if kept_is_again {
                             source.old_slice()[kept_idx.expect("checked Some")].layout.clone()
                         } else {
                             twin.expect("checked Some").layout.clone()
                         };
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
-                        line_break::rebreak(Rc::make_mut(&mut l), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align);
+                        line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         // Re-broken, in place or as a copy: the lines it draws now are new.
-                        ts.layout_ids.build(&l);
+                        crate::layout::id::stamp(&l);
                         let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                         if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                         if rebreak_shareable && (l.len() <= 1 || ((y - y.floor()) as f32).abs() <= 1e-5) {
@@ -621,8 +632,9 @@ impl TextSystem {
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, ..TextInput::plain(&text, &spans, style) };
-                    let l = ts.layout_input(&para_in, scale, max_width, align, Keep::Owned);
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(&text, &spans, style) };
+                    let prev_hint = if old_len == n && before + 1 + after == n && k == before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
+                    let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
                     if blank_eligible && l.len() <= 1 { shared_blank = Some((l.clone(), h, w)); }
                     (l, h, w)
@@ -630,9 +642,11 @@ impl TextSystem {
                 let resolved_widgets = rebreak_reuse::resolve_para_widgets(&layout, para_widgets, &isolates, a, b, scale);
                 let want_frac = if layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
                 if (want_frac - have_frac).abs() > 1e-5 || (!reused_exact && !resolved_widgets.interior_gaps.is_empty()) {
+                    let old_id = crate::layout::id::of(&layout);
                     let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
-                    line_break::rebreak_at_y_with_gaps(Rc::make_mut(&mut layout), &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
-                    ts.layout_ids.build(&layout);
+                    line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut layout, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac), &resolved_widgets.interior_gaps);
+                    let new_id = crate::layout::id::stamp(&layout);
+                    if resolved_widgets.interior_gaps.is_empty() && let Some(old_id) = old_id { ts.rebind_incremental_layout_id(old_id, new_id); }
                     let base_h = if a == b { layout.height().max(line) } else { layout.height() };
                     (height, widths) = (base_h + resolved_widgets.total_interior_gap as f32, [layout.width(), layout.full_width()]);
                 }
@@ -654,7 +668,7 @@ impl TextSystem {
                     primary_face.is_some_and(|pf| fallback_retain::is_paragraph_base_clean(&layout, words, pf, no_para_overrides))
                 };
                 if !base_clean { unclean_shaped = unclean_shaped.saturating_add(1); }
-                let para = Paragraph { start: Paragraph::sat_u32(a), end: Paragraph::sat_u32(b), y: py, y_frac: want_frac, height, widths, key, extra: Paragraph::pack_extra(isolates, pad), layout, lines: 1, line_offset, flags: Paragraph::pack_flags_clean(flow, true, false, base_clean) };
+                let para = Paragraph::shaped_record(a, b, py, want_frac, height, widths, key, Paragraph::pack_extra(isolates, pad), layout, line_offset, flow, base_clean);
                 line_offset = line_offset.saturating_add(flow::para_visual_lines(&para).min(u32::MAX as usize) as u32);
                 paragraphs.push(para);
                 y += f64::from(height);
@@ -663,29 +677,46 @@ impl TextSystem {
             };
             // Stream each retained or newly keyed record directly into placement. A waiting run
             // whose widest line still fits at `max_width` stays as-is; otherwise it is keyed again.
-            let mut process_record = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, idx: usize, f: Found, in_bounds: bool| {
+            let mut process_record = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, idx: usize, f: Found, old_span: Option<(usize, usize, isize)>| {
                 let kept_idx = if idx < before { Some(idx) } else if idx >= n - after { Some(old_len - (n - idx)) } else if !mid_kept.is_empty() { mid_kept[idx - before] } else { None };
                 let waiting_rebreak = kept_idx.and_then(|oi| {
                     let old = source.old_slice();
                     let o = &old[oi];
-                    (!o.is_shaped() && rebreak).then(|| (o.is_run(), o.height, o.widths[0], oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
+                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| (o.is_run(), o.is_fixed_wrap(), o.height, o.widths[0], o.lines, o.key, oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
                 });
-                if let Some((is_run, o_height, o_width, prev_from)) = waiting_rebreak {
+                if let Some((is_run, is_fixed_wrap, o_height, o_width, o_lines, o_key, prev_from)) = waiting_rebreak {
                     let from = last_placed_flow;
-                    if can_keep_waiting_runs && in_bounds && is_run && o_height.fract() == 0.0 && from == prev_from && lazy::AsciiLine::fits_one_line(o_width, max_width) {
+                    if !is_fixed_wrap && can_keep_waiting_runs && old_span.is_some() && is_run && o_height.fract() == 0.0 && from == prev_from && lazy::AsciiLine::fits_one_line(o_width, max_width) {
                         let flow = f.2;
                         place_one(ts, ascii, source, f, kept_idx);
                         last_placed_flow = flow;
                         return;
                     }
-                    let m = if can_defer {
-                        ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
-                    } else {
-                        None
-                    };
                     again.clear();
-                    note_rebreak_run_rescan();
-                    key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, m.map(|m| Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e) }), &mut ts.line_scan, &mut again);
+                    let (mut cached_ok, mut wc_borrow) = (false, None);
+                    if can_rebreak_fw_cached
+                        && let Some((old_a, old_b, delta)) = old_span
+                        && let Some(prev_wc) = prev_wrap_cache.as_ref()
+                        && let Some(m) = ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
+                        && let Some(fw) = fw_cfg(m)
+                        && let Ok(wc) = prev_wc.try_borrow()
+                    {
+                        let stamp = lazy::WrapCacheStamp::from_ascii_cfg(prev_doc_len, style_key, epoch_start, family_features_hash, m, fw);
+                        if is_run && (is_fixed_wrap || from == prev_from) {
+                            cached_ok = lazy::try_rebreak_fixed_wrap_run(&wc, &stamp, &mut wrap_cursor, m, fw, content, old_a, old_b, delta, o_lines, o_key, from, forced, style_key, Some(&pair_cache), &mut wrap_stage, &mut again);
+                        }
+                        if !cached_ok && wc.matches_stamp(&stamp) { wc_borrow = Some(wc); }
+                    }
+                    if !cached_ok {
+                        let m = if can_defer { ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref() } else { None };
+                        let rebreak_runs = if let Some(m) = m {
+                            let fw = fw_cfg(m);
+                            let wrap_lookup = wc_borrow.as_deref().zip(old_span).filter(|_| fw.is_some()).map(|(wc, (old_a, _, _))| lazy::WrapCacheLookup::new(wc, &mut wrap_cursor, old_a, f.0));
+                            Some(Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup })
+                        } else { None };
+                        note_rebreak_run_rescan();
+                        key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, rebreak_runs, &mut ts.line_scan, &mut again);
+                    }
                     for rf in again.drain(..) {
                         let flow = rf.2;
                         place_one(ts, ascii, source, rf, None);
@@ -697,22 +728,28 @@ impl TextSystem {
                     last_placed_flow = flow;
                 }
             };
+            let prev_shifts = source.shifts_cloned();
+            let mut head_cur = prev_shifts.cursor_at(0);
             for idx in 0..head_len {
-                let f = { let q = &source.old_slice()[idx]; (q.start_byte(), q.end_byte(), q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines))) };
-                process_record(self, &mut ascii, &mut source, idx, f, true);
+                let (f, os) = { let q = &source.old_slice()[idx]; let (qs, qe) = q.byte_range_shifted(head_cur.delta_at(idx)); ((qs, qe, q.flow(), q.key, Box::default(), q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() })), (qs, qe, 0isize)) };
+                process_record(self, &mut ascii, &mut source, idx, f, Some(os));
             }
             let mid_len = mid.len();
             for (j, f) in mid.into_iter().enumerate() {
-                process_record(self, &mut ascii, &mut source, head_len + j, f, false);
+                process_record(self, &mut ascii, &mut source, head_len + j, f, None);
             }
+            let mut tail_cur = prev_shifts.cursor_at(old_tail_start);
             for m in 0..tail_len {
-                let f = {
-                    let q = &source.old_slice()[old_tail_start + m];
-                    ((q.start_byte() as isize + tail_delta) as usize, (q.end_byte() as isize + tail_delta) as usize, q.flow(), q.key, Box::default(), q.is_run().then_some((q.height, q.widths[0], q.lines)))
+                let oi = old_tail_start + m;
+                let (f, os) = {
+                    let q = &source.old_slice()[oi];
+                    let (qs, qe) = q.byte_range_shifted(tail_cur.delta_at(oi));
+                    (((qs as isize + tail_delta) as usize, (qe as isize + tail_delta) as usize, q.flow(), q.key, Box::default(), q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() })), (qs, qe, tail_delta))
                 };
-                process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, true);
+                process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, Some(os));
             }
         }
+        drop(pair_cache);
         debug_assert!(!active_blocks.contains(&Block::Code) || paragraphs.len() == n);
         let (newline, blank_box) = fallback_retain::expected_blank_metrics(self, style, scale);
         let (stamped_epoch, final_primary_face) = fallback_retain::finish_build_epoch(self, epoch_start, primary_face, style);
@@ -720,8 +757,10 @@ impl TextSystem {
         exact_int_y &= y < 16_777_216.0;
         let prev = source.prev();
         // Share unchanged content/spans across widths and commits; omit full-doc `Rc<str>` copy when `TextEdit` rev hint is present.
-        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, width_top2, full_width_top2, exact_int_y));
+        let mut keyed = no_pills_or_blocks.then(|| Keyed::new(Keyed::snapshot_source(self.last_paragraphs.as_deref(), prev, whole), content, keyed_hint, &layout_spans, layout_disjoint, style_key, start_flow, forced, width_top2, full_width_top2, exact_int_y));
         if let Some(k) = keyed.as_mut() {
+            if input && can_defer { k.set_evict_meta(prev.and_then(|p| p.keyed.as_ref()).and_then(|pk| pk.lazy_meta.as_ref()), cache_key, spec, forced, allow_fw); }
+            if let (Some(p), Some(b)) = (prev, bounds) { k.inherit_narrow_width(p, b, old_len, whole, self.shaped_epoch, rebreak, rebreak_first, max_width, align, spec.hanging_indent); }
             k.set_fallback_summary(final_primary_face, unclean_shaped);
             if !has_shaped_blank { k.cost_shaped.set(Some((shaped_bytes, shaped_count))); }
             #[cfg(debug_assertions)]
@@ -735,34 +774,19 @@ impl TextSystem {
             .then(|| ascii.take().flatten().or_else(|| self.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features)))
             .flatten();
         let lazy = lazy_ascii.map(|ascii| {
-            let lazy_content = if let Some(rc) = Keyed::reuse_whole_rc(keyed.as_ref(), self.last_paragraphs.as_deref(), prev, whole, content) {
-                lazy::LazyContent::whole(rc.clone())
-            } else if let (Some(p), Some(b)) = (prev, bounds)
-                && let (Some(pl), Some(pk)) = (p.lazy.as_deref(), p.keyed.as_ref())
-            {
-                let old_ps = source.old_slice();
-                let t_new = tail_first_start.unwrap_or(content.len());
-                let t_old = if b.tail_start < old_ps.len() { old_ps[b.tail_start].start_byte() } else { pk.doc_len };
-                if at <= t_old && at <= t_new && t_new - at <= lazy::MAX_SPLICE_INSERT {
-                    pl.content
-                        .splice_checked(pk.doc_len, at, t_old, &content[at..t_new], content, b.certified)
-                        .unwrap_or_else(|| lazy::LazyContent::whole(Rc::from(content)))
-                } else {
-                    lazy::LazyContent::whole(Rc::from(content))
-                }
-            } else {
-                lazy::LazyContent::whole(Rc::from(content))
-            };
-            Rc::new(Lazy {
-                content: lazy_content,
-                spans: keyed.as_ref().and_then(|k| k.spans.clone()).unwrap_or_else(|| if layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(layout_spans.as_slice()) }),
-                disjoint_spans: layout_disjoint,
-                style, scale, wrap_anywhere: spec.wrap_anywhere, cache_key, style_key, forced, start_flow, element_features: Box::from(spec.element_features), mono_tab_columns: spec.mono_tab_columns, byte_order: spec.is_byte_order(), ascii,
-                cost_stats: if has_shaped_blank { (types::ParagraphLayoutId::next(), 0, 0) } else { (id, shaped_bytes, shaped_count) },
-                waiting_stats: (id, waiting),
-            })
+            rebreak_reuse::finish_layout_lazy(
+                rebreak_reuse::LayoutLazyCtx {
+                    spec, scale, max_width, whole, cache_key, style_key, forced, start_flow,
+                    layout_spans: &layout_spans, layout_disjoint, can_fw_now,
+                    inherit_wrap: !rebreak_first && can_defer && !spec.by_line && layout_spans.is_empty(),
+                    epoch_start, stamped_epoch, family_features_hash, id, has_shaped_blank,
+                    shaped_bytes, shaped_count, waiting, has_fixed_wrap_runs, bounds, at,
+                    tail_first_start, tail_len, old_tail_start, tail_delta,
+                },
+                keyed.as_ref(), self.last_paragraphs.as_deref(), &mut source, ascii, wrap_stage,
+            )
         });
-        source.finish(&mut self.layouts, &mut self.layout_ids, &mut self.glyph_cache);
+        source.finish(&mut self.layouts);
         let text_indent_px = line_break::indent_px(spec.text_indent, scale);
         let stored_ll: Box<[LineLayout]> = if trimmed_ll.is_empty() { Box::default() } else { trimmed_ll.iter().map(|ll| ll.normalized()).collect() };
         (ParagraphLayout { id, paragraphs: Rc::new(paragraphs), line_widgets: placed_widgets, width, full_width, height: y as f32, max_width, align, text_indent: spec.text_indent, text_indent_px, hanging_indent: spec.hanging_indent, line_layouts: stored_ll, scale, code_block: spec.code_block, whole, shaped_epoch: std::cell::Cell::new(stamped_epoch), newline, blank_box, disjoint_spans, span_proof, keyed, lazy }, was_promoted)

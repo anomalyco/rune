@@ -3,12 +3,11 @@ use super::super::*;
 use super::TimingPool;
 use super::damage::TrackedSurfaceDraw;
 use super::{Prepared, SurfaceRenderer};
-use bytemuck::{Pod, Zeroable};
 use rune_core::Blend;
 use rune_gpu::util::DeviceExt;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct Uniforms {
     viewport: [f32; 4],
     node: [f32; 4],
@@ -29,6 +28,25 @@ struct Uniforms {
     hdr: [f32; 4],
     // Clean-aperture crop rectangle [x, y, width, height] in coded buffer pixels.
     crop: [f32; 4],
+}
+
+impl Uniforms {
+    #[inline]
+    const fn to_words(&self) -> [u32; 44] {
+        [
+            self.viewport[0].to_bits(), self.viewport[1].to_bits(), self.viewport[2].to_bits(), self.viewport[3].to_bits(),
+            self.node[0].to_bits(), self.node[1].to_bits(), self.node[2].to_bits(), self.node[3].to_bits(),
+            self.image[0].to_bits(), self.image[1].to_bits(), self.image[2].to_bits(), self.image[3].to_bits(),
+            self.radii[0].to_bits(), self.radii[1].to_bits(), self.radii[2].to_bits(), self.radii[3].to_bits(),
+            self.clip[0].to_bits(), self.clip[1].to_bits(), self.clip[2].to_bits(), self.clip[3].to_bits(),
+            self.fade[0], self.fade[1], self.fade[2], self.fade[3],
+            self.color[0].to_bits(), self.color[1].to_bits(), self.color[2].to_bits(), self.color[3].to_bits(),
+            self.sampling[0].to_bits(), self.sampling[1].to_bits(), self.sampling[2].to_bits(), self.sampling[3].to_bits(),
+            self.orient[0].to_bits(), self.orient[1].to_bits(), self.orient[2].to_bits(), self.orient[3].to_bits(),
+            self.hdr[0].to_bits(), self.hdr[1].to_bits(), self.hdr[2].to_bits(), self.hdr[3].to_bits(),
+            self.crop[0].to_bits(), self.crop[1].to_bits(), self.crop[2].to_bits(), self.crop[3].to_bits(),
+        ]
+    }
 }
 
 const _: () = {
@@ -280,7 +298,7 @@ impl SurfaceRenderer {
                 ),
                 crop: display.crop_pixel_rect(),
             };
-            let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
+            let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before with the same filter.
             if let Some(p) = self.draws.get_mut(count).filter(|p| {
@@ -426,6 +444,10 @@ impl SurfaceRenderer {
             }
             self.draws.retain(|p| p.surface.key() != key);
             tracked.retain(|t| t.key != key);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.draws.is_empty() && !self.importer.has_pending_submit() {
+            self.completion.retire_when_idle();
         }
         let should_trim = {
             let ex = self.staging.get_or_insert_with(Default::default);
@@ -660,42 +682,17 @@ fn bind_group(
     })
 }
 
-#[cfg(test)]
-#[cfg(all(not(target_arch = "wasm32"), any(not(target_vendor = "apple"), feature = "wgpu-metal-fallback")))]
+#[cfg(all(test, feature = "wgsl-compiler"))]
 mod abi_tests {
     use super::Uniforms;
 
     #[test]
     fn wgsl_video_uniforms_layout_matches_rust() {
-        use rune_gpu::naga::{
-            TypeInner,
-            front::wgsl,
-            proc::Layouter,
-            valid::{Capabilities, ValidationFlags, Validator},
-        };
-
         let source = include_str!("../video.wgsl");
-        let module =
-            wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
-        Validator::new(ValidationFlags::all(), Capabilities::default())
-            .validate(&module)
-            .expect("validate video.wgsl");
-        let mut layouter = Layouter::default();
-        layouter.update(module.to_ctx()).expect("layout video.wgsl");
-
-        let (handle, ty) = module
-            .types
-            .iter()
-            .find(|(_, t)| t.name.as_deref() == Some("Uniforms"))
+        let module = rune_gpu::wgsl::parse_and_validate(source).expect("validate video.wgsl");
+        let layout = rune_gpu::wgsl::struct_layout(&module, "Uniforms")
             .expect("WGSL struct Uniforms not found");
-        assert_eq!(
-            layouter[handle].size as usize,
-            std::mem::size_of::<Uniforms>()
-        );
-        let TypeInner::Struct { members, span } = &ty.inner else {
-            panic!("Uniforms is not a struct")
-        };
-        assert_eq!(*span as usize, std::mem::size_of::<Uniforms>());
+        assert_eq!(layout.size as usize, std::mem::size_of::<Uniforms>());
         let expected: &[(&str, usize)] = &[
             ("viewport", std::mem::offset_of!(Uniforms, viewport)),
             ("node", std::mem::offset_of!(Uniforms, node)),
@@ -709,9 +706,9 @@ mod abi_tests {
             ("hdr", std::mem::offset_of!(Uniforms, hdr)),
             ("crop", std::mem::offset_of!(Uniforms, crop)),
         ];
-        assert_eq!(members.len(), expected.len());
-        for (member, &(field, offset)) in members.iter().zip(expected) {
-            assert_eq!(member.name.as_deref(), Some(field), "Uniforms.{field} name");
+        assert_eq!(layout.fields.len(), expected.len());
+        for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+            assert_eq!(member.name.as_str(), field, "Uniforms.{field} name");
             assert_eq!(member.offset as usize, offset, "Uniforms.{field} offset");
         }
     }

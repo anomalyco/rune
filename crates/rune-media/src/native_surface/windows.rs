@@ -23,10 +23,9 @@ mod device;
 pub(crate) mod format;
 mod shared;
 
-pub use ::windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+pub use rune_gpu::win_com::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D12Resource,
 };
-pub use ::windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 pub use d3d11::D3d11FrameBridge;
 pub use device::adapter_luid;
 pub(crate) use device::{DecodedPlanes, note_adapter, release_decoded, release_removed_device};
@@ -36,20 +35,17 @@ pub use shared::SharedTexture;
 
 use super::*;
 #[cfg(test)]
-use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
-use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-use ::windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 #[cfg(test)]
-use ::windows::core::HSTRING;
-use ::windows::core::Interface;
+use rune_gpu::win_com::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, wide_nul};
+use rune_gpu::win_com::{DxWrapper, ID3D12Fence};
 use cache::{CachedFence, CachedTexture, RetainedFence, retire_fences_on};
 #[cfg(test)]
 use cache::{STALE_IMPORTS, TextureKey};
 use std::collections::VecDeque;
 use std::sync::Weak;
 
-use rune_gpu::hal::api::Dx12;
 
 /// Owned copy targets kept per active surface: enough to avoid stalling against in-flight
 /// swapchain frames while capping VRAM well below `KEPT_BINDS`.
@@ -122,9 +118,8 @@ impl Drop for Importer {
 
 impl Importer {
     pub fn new(device: &rune_gpu::Device) -> Result<Self, String> {
-        // SAFETY: only checks the backend.
-        if unsafe { device.as_hal::<Dx12>() }.is_none() {
-            return Err("shared textures need wgpu's D3D12 backend".into());
+        if device.try_raw_d3d12_device().is_none() {
+            return Err("shared textures need Rune's D3D12 backend".into());
         }
         Ok(Self {
             device: device.clone(),
@@ -160,13 +155,13 @@ impl Importer {
         planes: &Arc<DecodedPlanes>,
         value: u64,
     ) -> Result<[rune_gpu::Texture; 2], String> {
-        // SAFETY: only the raw device is compared.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("decoded video needs wgpu's D3D12 backend")?;
-        if hal.raw_device().as_raw() as usize != planes.device {
+        let raw_dev = self
+            .device
+            .try_raw_d3d12_device()
+            .ok_or("decoded video needs Rune's D3D12 backend")?;
+        if raw_dev.as_raw() as usize != planes.device {
             return Err("the video was decoded for another GPU device".into());
         }
-        drop(hal);
         let key = planes.resource.as_raw() as usize;
         let textures = match self
             .planes
@@ -178,27 +173,12 @@ impl Importer {
                 let [w, h] = planes.size;
                 let wrap = |format, width, height, plane| {
                     let desc = pipeline::descriptor(width, height, format);
-                    // SAFETY: the resource is a 2D, single-mip NV12 texture of `planes.size` on this
-                    // device; plane 0 is `w`x`h` R8, plane 1 is half that in RG8.
-                    let hal = unsafe {
-                        rune_gpu::hal::dx12::Device::texture_from_raw(
-                            planes.resource.clone(),
-                            format,
-                            desc.dimension,
-                            desc.size,
-                            1,
-                            1,
-                        )
-                    }
-                    .with_plane_slice(plane);
-                    // SAFETY: as above; it is only ever sampled.
-                    unsafe {
-                        self.device.create_texture_from_hal::<Dx12>(
-                            hal,
-                            &desc,
-                            rune_gpu::TextureUses::RESOURCE,
-                        )
-                    }
+                    self.device.texture_from_d3d12_plane(
+                        planes.resource.clone(),
+                        &desc,
+                        rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        plane,
+                    )
                 };
                 let textures = [
                     wrap(rune_gpu::TextureFormat::R8Unorm, w, h, 0),
@@ -210,11 +190,8 @@ impl Importer {
                 textures
             }
         };
-        // SAFETY: the raw queue only gets a wait, ordered before the work that samples the planes.
-        let raw =
-            unsafe { queue.as_hal::<Dx12>() }.ok_or("decoded video needs wgpu's D3D12 backend")?;
-        // SAFETY: as above; the fence is live and opened on this device.
-        unsafe { raw.as_raw().Wait(&planes.fences.ready, value) }
+        queue
+            .wait_d3d12_fence(&planes.fences.ready, value)
             .map_err(|e| format!("wait for the decoder: {e}"))?;
         Ok(textures)
     }
@@ -428,18 +405,15 @@ impl Importer {
         }
         let mut post_signal_retire = Vec::new();
         if !signals.is_empty() {
-            // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
-            let raw_queue = queue.as_ref().and_then(|q| unsafe { q.as_hal::<Dx12>() });
             for sig in signals {
-                let Some(hal) = raw_queue.as_ref() else {
+                let Some(q) = queue.as_ref() else {
                     errors.push((
                         sig.surface,
-                        "shared textures need wgpu's D3D12 backend".into(),
+                        "shared textures need Rune's D3D12 backend".into(),
                     ));
                     continue;
                 };
-                // SAFETY: `sig.fence` is a live shared fence opened on this device.
-                if let Err(e) = unsafe { hal.as_raw().Signal(&sig.fence, sig.value) } {
+                if let Err(e) = q.signal_d3d12_fence(&sig.fence, sig.value) {
                     errors.push((sig.surface, format!("signal release fence: {e}")));
                     continue;
                 }

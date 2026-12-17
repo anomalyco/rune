@@ -53,9 +53,23 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
     for (i, e) in s.events.iter().enumerate() {
         match e {
             Event::Message(m) if m.from != m.to => need.push((m.from.min(m.to), m.from.max(m.to), width_of(i) + 32.0 + number)),
-            Event::Message(m) if m.from + 1 < n => need.push((m.from, m.from + 1, width_of(i) + 48.0)),
+            Event::Message(m) if m.from + 1 < n => need.push((m.from, m.from + 1, width_of(i) + 48.0 + number)),
             Event::Note(NotePos::Right(a), _) if a + 1 < n => need.push((*a, a + 1, width_of(i) + 40.0)),
             Event::Note(NotePos::Left(a), _) if *a > 0 => need.push((a - 1, *a, width_of(i) + 40.0)),
+            Event::Note(NotePos::Over(a, b), _) => {
+                let (lo, hi) = ((*a).min(*b), (*a).max(*b));
+                if lo < hi {
+                    need.push((lo, hi, (width_of(i) - 20.0).max(0.0)));
+                } else {
+                    let half = width_of(i) / 2.0 + 22.0;
+                    if lo > 0 {
+                        need.push((lo - 1, lo, half + boxes[lo - 1][0] / 2.0));
+                    }
+                    if lo + 1 < n {
+                        need.push((lo, lo + 1, half + boxes[lo + 1][0] / 2.0));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -114,16 +128,16 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                 if m.activate {
                     active[m.to].push(y + t.size[1] + 6.0);
                 }
-                let line_y;
-                if m.from == m.to {
+                let (sx, line_y) = if m.from == m.to {
                     let x = edge_x(&active, m.from, true);
                     front.label_at(t, [x + 8.0, y], small, paint.muted, Align::Start);
-                    line_y = y + t.size[1] + 6.0;
+                    let line_y = y + t.size[1] + 6.0;
                     let pts = vec![[x, line_y], [x + 30.0, line_y], [x + 30.0, line_y + 18.0], [x + 2.0 + tip_len(m.tip), line_y + 18.0]];
                     stroke(&mut front, pts, m.dotted, paint);
                     tip(&mut front, m.tip, [x, line_y + 18.0], [-1.0, 0.0], paint);
                     touch(&mut frames, cx[m.from] - BAR, (x + 30.0).max(x + 8.0 + t.size[0]));
                     y = line_y + 18.0 + 16.0;
+                    (x, line_y)
                 } else {
                     let right = m.to > m.from;
                     let sx = edge_x(&active, m.from, right);
@@ -132,22 +146,23 @@ pub(crate) fn draw(s: &Sequence, paint: &DiagramStyle) -> Option<Scene> {
                     let mid = (sx + ex) / 2.0;
                     let has_text = !t.text.is_empty();
                     front.label(t, [mid, y + t.size[1] / 2.0], small, paint.muted, Align::Center);
-                    line_y = y + if has_text { t.size[1] + 6.0 } else { 4.0 };
+                    let line_y = y + if has_text { t.size[1] + 6.0 } else { 4.0 };
                     let a = if m.both { sx + dir * tip_len(m.tip) } else { sx };
                     stroke(&mut front, vec![[a, line_y], [ex - dir * tip_len(m.tip), line_y]], m.dotted, paint);
                     tip(&mut front, m.tip, [ex, line_y], [dir, 0.0], paint);
                     if m.both {
                         tip(&mut front, m.tip, [sx, line_y], [-dir, 0.0], paint);
                     }
-                    if let Some((k, step)) = &mut number {
-                        let m = measure(&k.to_string(), num_font);
-                        front.shape(rounded_rect(sx - (m.size[0] / 2.0 + 4.0).max(8.0), line_y - 8.0, sx + (m.size[0] / 2.0 + 4.0).max(8.0), line_y + 8.0, 8.0), paint.line, paint.line, 1.0);
-                        front.label(&m, [sx, line_y], num_font, paint.surface, Align::Center);
-                        *k = k.saturating_add(*step);
-                    }
                     let (lo, hi) = (cx[m.from].min(cx[m.to]) - BAR, cx[m.from].max(cx[m.to]) + BAR);
                     touch(&mut frames, lo.min(mid - t.size[0] / 2.0), hi.max(mid + t.size[0] / 2.0));
                     y = line_y + 16.0;
+                    (sx, line_y)
+                };
+                if let Some((k, step)) = &mut number {
+                    let m = measure(&k.to_string(), num_font);
+                    front.shape(rounded_rect(sx - (m.size[0] / 2.0 + 4.0).max(8.0), line_y - 8.0, sx + (m.size[0] / 2.0 + 4.0).max(8.0), line_y + 8.0, 8.0), paint.line, paint.line, 1.0);
+                    front.label(&m, [sx, line_y], num_font, paint.surface, Align::Center);
+                    *k = k.saturating_add(*step);
                 }
                 if m.deactivate {
                     close_bar(&mut bars, &mut active, m.from, line_y);

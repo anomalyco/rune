@@ -97,7 +97,7 @@ pub(crate) fn statements(line: &str) -> Vec<&str> {
             '"' => quoted = true,
             '[' | '(' | '{' => brackets += 1,
             ']' | ')' | '}' => brackets = brackets.saturating_sub(1),
-            ';' if brackets == 0 => {
+            ';' if brackets == 0 && !ends_with_entity(&line[start..i]) => {
                 out.push(&line[start..i]);
                 start = i + 1;
             }
@@ -106,6 +106,70 @@ pub(crate) fn statements(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out.into_iter().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%%")).collect()
+}
+
+/// Whether `before_semi` ends with a Mermaid or HTML entity head (the part before `;`), such as
+/// `&amp`, `#quot`, or a 1–6 digit `#59` numeric reference.
+///
+/// Numeric `#digits` tails are excluded inside `style`, `classDef`, and `linkStyle` directives and
+/// after CSS colour properties (for 3-, 4-, or 6-digit hex values) so `fill:#333;` still ends its
+/// statement.
+fn ends_with_entity(before_semi: &str) -> bool {
+    const NAMED: &[&[u8]] = &[b"&amp", b"&lt", b"&gt", b"&quot", b"&apos", b"#quot", b"#apos"];
+    let bytes = before_semi.as_bytes();
+    if NAMED.iter().any(|ent| {
+        bytes
+            .len()
+            .checked_sub(ent.len())
+            .and_then(|at| bytes.get(at..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ent))
+    }) {
+        return true;
+    }
+    if is_style_directive(before_semi) {
+        return false;
+    }
+    let digits = bytes.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    if !(1..=6).contains(&digits) {
+        return false;
+    }
+    let Some(hash) = bytes.len().checked_sub(digits + 1) else {
+        return false;
+    };
+    if bytes[hash] != b'#' {
+        return false;
+    }
+    !(matches!(digits, 3 | 4 | 6) && after_css_color_prop(&before_semi[..hash]))
+}
+
+/// Whether `frag` starts with a Mermaid CSS directive (`style`, `classDef`, or `linkStyle`)
+/// followed by whitespace (ASCII case-insensitive).
+fn is_style_directive(frag: &str) -> bool {
+    const DIRECTIVES: &[&[u8]] = &[b"style", b"classdef", b"linkstyle"];
+    let trimmed = frag.trim_start();
+    let bytes = trimmed.as_bytes();
+    DIRECTIVES.iter().any(|kw| {
+        bytes.get(..kw.len()).is_some_and(|head| head.eq_ignore_ascii_case(kw))
+            && trimmed[kw.len()..].starts_with(char::is_whitespace)
+    })
+}
+
+/// Whether `before_hash` immediately follows a CSS colour property (`fill:`, `stroke:`, `color:`,
+/// `background:`, or `background-color:`), allowing whitespace around `:`.
+fn after_css_color_prop(before_hash: &str) -> bool {
+    const PROPS: &[&[u8]] = &[b"fill", b"stroke", b"color", b"background", b"background-color"];
+    let Some(before_colon) = before_hash.trim_end().strip_suffix(':') else {
+        return false;
+    };
+    let name = before_colon.trim_end();
+    let bytes = name.as_bytes();
+    PROPS.iter().any(|prop| {
+        let Some(at) = bytes.len().checked_sub(prop.len()) else {
+            return false;
+        };
+        bytes[at..].eq_ignore_ascii_case(prop)
+            && name[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-')
+    })
 }
 
 /// A byte cursor over one statement.

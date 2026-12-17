@@ -458,6 +458,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
 
     struct State {
         multi: TextEdit,
+        after_h: f32,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -487,13 +488,13 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
                                 .on_edit(|st: &mut State| &mut st.multi),
                         ),
                 )
-                .child(col().key("after_row").w_full().h(24.0).fill(BADGE_BG)),
+                .child(col().key("after_row").w_full().h(s.after_h).fill(BADGE_BG)),
         )
     }
 
     let make = |secret: &str| {
         let multi = TextEdit::new(secret).secure().revealed(true);
-        Runtime::with_text(State { multi }, view, (360.0, 240.0), Env::new(true, 1.0), inter_ts())
+        Runtime::with_text(State { multi, after_h: 16.0 }, view, (360.0, 240.0), Env::new(true, 1.0), inter_ts())
     };
 
     let node_idx = |rt: &Runtime<State>, key: &str| {
@@ -533,9 +534,13 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     let mut rt_short = make(SHORT_SECRET);
     let mut rt_long = make(MULTI_LONG);
 
-    // 1. Run a live frame first so growth rows populate live `row_dy`/`row_h` and `inh_scratch`.
+    // 1. Run a live frame and animate `after_row` so growth rows actively populate `row_dy`/`row_h`.
     let _ = rt_short.frame(0.0);
     let _ = rt_long.frame(0.0);
+    rt_short.update(|s, _| s.after_h = 24.0);
+    rt_long.update(|s, _| s.after_h = 24.0);
+    let _ = rt_short.frame(1.0 / 60.0);
+    let _ = rt_long.frame(1.0 / 60.0);
 
     let stack_s = node_idx(&rt_short, "stack");
     let stack_l = node_idx(&rt_long, "stack");
@@ -612,6 +617,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     // 4. Mid-growth transition (active spring `row_dy`/`row_h`/`row_mask` on one runtime vs
     //    settled on the other) must STILL produce byte-for-byte identical snapshot JSON.
     let mut rt_growing = make(SHORT_SECRET);
+    rt_growing.update(|s, _| s.after_h = 24.0);
     let _ = rt_growing.frame(0.0);
     rt_growing.update(|s, _| s.multi = TextEdit::new(MULTI_LONG).secure().revealed(true));
     let _ = rt_growing.frame(1.0 / 60.0);

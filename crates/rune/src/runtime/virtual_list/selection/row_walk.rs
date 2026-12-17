@@ -1,7 +1,7 @@
 //! Collects selectable texts and `selection_copy` providers from built virtual rows,
 //! expanding nested `RowSource` lists on demand when walking an unmounted outer row.
 
-use taffy::style::{CompactLength, Display, FlexDirection};
+use rune_layout::prelude::{CompactLength, Display, FlexDirection};
 
 use super::{MAX_VIRTUAL_COPY_ROWS, OffscreenText, Pins};
 use crate::el::{ClipAxes, El, SelectionCopy, TextSpec};
@@ -128,7 +128,7 @@ pub(crate) fn collect_virtual_row_selection(
     let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
     walk_row_el(
         row_el, list_path, row_key, row_index, &row_path, "",
-        list_group, list_inert, list_selection_off, &mut order_in_row, texts, copy_providers, None,
+        list_group, list_inert, list_selection_off, false, &mut order_in_row, texts, copy_providers, None,
     );
 }
 
@@ -144,6 +144,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
     list_group: Option<&str>,
     list_inert: bool,
     list_selection_off: bool,
+    list_in_secure: bool,
     state: crate::states::StatesRef<'_>,
     max_nested_rows: usize,
     texts: &mut Vec<OffscreenText>,
@@ -159,7 +160,7 @@ pub(crate) fn collect_virtual_row_selection_with_state(
     };
     walk_row_el(
         row_el, list_path, row_key, row_index, &row_path, "",
-        list_group, list_inert, list_selection_off, &mut order_in_row, texts, copy_providers,
+        list_group, list_inert, list_selection_off, list_in_secure, &mut order_in_row, texts, copy_providers,
         Some(&mut nested),
     );
     (nested.built_rows, nested.truncated)
@@ -198,12 +199,13 @@ pub(crate) fn collect_row_into_pins_with_state(
     list_group: Option<&str>,
     list_inert: bool,
     list_selection_off: bool,
+    list_in_secure: bool,
     state: crate::states::StatesRef<'_>,
 ) {
     if let Some((texts, providers)) = pins.text_buffers() {
         let _ = collect_virtual_row_selection_with_state(
             row_el, list_path, row_key, row_index, list_group, list_inert, list_selection_off,
-            state, MAX_VIRTUAL_COPY_ROWS, texts, providers,
+            list_in_secure, state, MAX_VIRTUAL_COPY_ROWS, texts, providers,
         );
     }
 }
@@ -219,6 +221,7 @@ fn walk_row_el<'a>(
     parent_group: Option<&'a str>,
     parent_inert: bool,
     parent_selection_off: bool,
+    parent_in_secure: bool,
     order_in_row: &mut usize,
     texts: &mut Vec<OffscreenText>,
     copy_providers: &mut Vec<(String, SelectionCopy)>,
@@ -229,6 +232,11 @@ fn walk_row_el<'a>(
     }
     let inert = parent_inert || el.flags.has(crate::el::ElFlags::INERT);
     let selection_off = crate::el::selection_off(el.cold.selection_enabled, parent_selection_off);
+    let in_secure = parent_in_secure
+        || el.cold.get().is_some_and(|c| {
+            c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
+        })
+        || el.text.as_deref().is_some_and(|t| t.redacted);
     let group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { parent_group };
     if !inert && let Some(f) = el.handlers.get().and_then(|h| h.selection_copy.as_ref()) {
         copy_providers.push((path.to_owned(), f.clone()));
@@ -236,26 +244,41 @@ fn walk_row_el<'a>(
     let is_row = el.style.display() == Display::Flex
         && matches!(el.style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse);
     let mut had_child_text = false;
-    if !inert && !selection_off && el.cold.input.is_none() && let Some(t) = &el.text && t.selectable && !t.redacted && !is_offscreen_self_clipped(el, t) {
-        let mut spec = TextSpec::clone(t);
-        if spec.positioned().is_none() {
-            spec.apply_isolates();
-            spec.apply_case();
-        }
-        texts.push(OffscreenText {
-            list_path: list_path.to_owned(),
-            row_key: row_key.to_owned(),
-            row_index,
-            order_in_row: *order_in_row,
-            rel_path: rel_path.to_owned(),
-            path: path.to_owned(),
-            key: el.key.to_string_opt(),
-            group_path: group.map(str::to_owned),
-            spec,
-            tab_before: false,
+    if !inert && !selection_off && !in_secure && let Some(t) = &el.text {
+        let demoted = el.cold.input.as_deref().filter(|inp| {
+            crate::runtime::flatten::demote_input::should_demote_input(inp, t, in_secure)
         });
-        *order_in_row += 1;
-        had_child_text = true;
+        let eligible = demoted.is_some() || (el.cold.input.is_none() && t.selectable && !t.redacted);
+        if eligible {
+            let mut spec = TextSpec::clone(t);
+            if let Some(inp) = demoted {
+                crate::runtime::flatten::demote_input::demote_text_spec(
+                    inp,
+                    &mut spec,
+                    el.handlers.cursor.is_none(),
+                );
+            }
+            if !is_offscreen_self_clipped(el, &spec) {
+                if spec.positioned().is_none() {
+                    spec.apply_isolates();
+                    spec.apply_case();
+                }
+                texts.push(OffscreenText {
+                    list_path: list_path.to_owned(),
+                    row_key: row_key.to_owned(),
+                    row_index,
+                    order_in_row: *order_in_row,
+                    rel_path: rel_path.to_owned(),
+                    path: path.to_owned(),
+                    key: el.key.to_string_opt(),
+                    group_path: group.map(str::to_owned),
+                    spec,
+                    tab_before: false,
+                });
+                *order_in_row += 1;
+                had_child_text = true;
+            }
+        }
     }
     if el.children.is_empty()
         && let Some(inner_rows) = el.cold.virtual_rows.as_ref()
@@ -278,7 +301,7 @@ fn walk_row_el<'a>(
             let before_len = texts.len();
             walk_row_el(
                 &inner_row, list_path, row_key, row_index, &child_path, &child_rel,
-                group, inert, selection_off, order_in_row, texts, copy_providers, Some(&mut *nw),
+                group, inert, selection_off, in_secure, order_in_row, texts, copy_providers, Some(&mut *nw),
             );
             if texts.len() > before_len {
                 if had_child_text {
@@ -295,7 +318,7 @@ fn walk_row_el<'a>(
         let before_len = texts.len();
         walk_row_el(
             child, list_path, row_key, row_index, &child_path, &child_rel,
-            group, inert, selection_off, order_in_row, texts, copy_providers, nested.as_deref_mut(),
+            group, inert, selection_off, in_secure, order_in_row, texts, copy_providers, nested.as_deref_mut(),
         );
         if texts.len() > before_len {
             if had_child_text {

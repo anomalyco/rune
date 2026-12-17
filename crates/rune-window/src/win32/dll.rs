@@ -5,22 +5,23 @@
 //! can never hijack an optional OS API lookup.
 
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
-use windows::Win32::Graphics::Gdi::HMONITOR;
-use windows::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{HANDLE, HMODULE, HWND, NTSTATUS, RECT};
+use rune_win32::Win32::Graphics::Gdi::HMONITOR;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::HiDpi::{
+use rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW;
+use rune_win32::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS,
 };
-use windows::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::Pointer::{POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SYSTEM_METRICS_INDEX, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows::core::{BOOL, HRESULT, PCSTR, PCWSTR};
+use rune_win32::core::{BOOL, HRESULT};
 
 /// Undocumented `SetWindowCompositionAttribute` payload for dark-mode title bar tinting.
 #[repr(C)]
@@ -37,7 +38,7 @@ pub(crate) const WCA_USEDARKMODECOLORS: u32 = 26;
 pub(crate) type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> NTSTATUS;
 pub(crate) type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
-pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> bool;
+pub(crate) type ShouldAppsUseDarkModeFn = unsafe extern "system" fn() -> u8;
 pub(crate) type SetProcessDpiAwarenessContextFn =
     unsafe extern "system" fn(DPI_AWARENESS_CONTEXT) -> BOOL;
 pub(crate) type SetProcessDpiAwarenessFn =
@@ -51,6 +52,7 @@ pub(crate) type AdjustWindowRectExForDpiFn =
     unsafe extern "system" fn(*mut RECT, WINDOW_STYLE, BOOL, WINDOW_EX_STYLE, u32) -> BOOL;
 pub(crate) type GetSystemMetricsForDpiFn =
     unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+pub(crate) type GetPointerInfoFn = unsafe extern "system" fn(u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type GetPointerFrameInfoHistoryFn =
     unsafe extern "system" fn(u32, *mut u32, *mut u32, *mut POINTER_INFO) -> BOOL;
 pub(crate) type SkipPointerFrameMessagesFn = unsafe extern "system" fn(u32) -> BOOL;
@@ -65,31 +67,32 @@ pub(crate) fn load_system32_dll(dll_name: &str) -> Option<HMODULE> {
     let wide: Vec<u16> = dll_name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `wide` is NUL-terminated UTF-16 and `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts
     // resolution strictly to the OS System32 directory.
-    unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+    let m = unsafe { LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    (!m.is_null()).then_some(m)
 }
 
 fn user32() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("user32.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("user32.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn shcore() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("shcore.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("shcore.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn uxtheme() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("uxtheme.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("uxtheme.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn ntdll() -> Option<HMODULE> {
     static MOD: OnceLock<Option<isize>> = OnceLock::new();
-    (*MOD.get_or_init(|| load_system32_dll("ntdll.dll").map(|m| m.0 as isize)))
-        .map(|raw| HMODULE(std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize)))
+    (*MOD.get_or_init(|| load_system32_dll("ntdll.dll").map(|m| m as isize)))
+        .map(|raw| std::ptr::with_exposed_provenance_mut::<c_void>(raw as usize))
 }
 
 fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c_void> {
@@ -97,14 +100,14 @@ fn proc_by_name(module: Option<HMODULE>, name: &'static [u8]) -> Option<*const c
     let module = module?;
     // SAFETY: `module` is a live System32 HMODULE kept loaded for the process lifetime and
     // `name` is a NUL-terminated ASCII symbol name.
-    let f = unsafe { GetProcAddress(module, PCSTR(name.as_ptr())) }?;
+    let f = unsafe { GetProcAddress(module, name.as_ptr()) }?;
     Some(f as *const c_void)
 }
 
 fn proc_by_ordinal(module: Option<HMODULE>, ordinal: u16) -> Option<*const c_void> {
     let module = module?;
     // SAFETY: `MAKEINTRESOURCEA(ordinal)` passes an integer ordinal in the low 16 bits of PCSTR.
-    let f = unsafe { GetProcAddress(module, PCSTR::from_raw(std::ptr::without_provenance::<u8>(ordinal as usize))) }?;
+    let f = unsafe { GetProcAddress(module, std::ptr::without_provenance::<u8>(ordinal as usize)) }?;
     Some(f as *const c_void)
 }
 
@@ -161,6 +164,7 @@ cached_proc!(
     b"GetSystemMetricsForDpi\0",
     GetSystemMetricsForDpiFn
 );
+cached_proc!(get_pointer_info, user32, b"GetPointerInfo\0", GetPointerInfoFn);
 cached_proc!(
     get_pointer_frame_info_history,
     user32,
@@ -188,7 +192,17 @@ pub(crate) fn should_apps_use_dark_mode_fn() -> Option<ShouldAppsUseDarkModeFn> 
     *PROC.get_or_init(|| {
         const UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL: u16 = 132;
         let ptr = proc_by_ordinal(uxtheme(), UXTHEME_SHOULD_APPS_USE_DARK_MODE_ORDINAL)?;
-        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) is `bool __stdcall ()`.
+        // SAFETY: ordinal 132 in `uxtheme.dll` (Win10 >= 17763) takes no arguments and returns a
+        // raw byte in `AL` whose bit 0 encodes dark mode while bits 1..=7 may be unmasked.
+        // Returning `u8` instead of `bool` avoids Rust `bool` validity UB when any upper bit is
+        // set; callers must inspect `(raw & 1) != 0`.
         Some(unsafe { std::mem::transmute::<*const c_void, ShouldAppsUseDarkModeFn>(ptr) })
     })
+}
+
+/// Returns whether this process is running under Wine or Proton (`ntdll.dll` exports
+/// `wine_get_version`).
+pub(crate) fn is_wine() -> bool {
+    static IS_WINE: OnceLock<bool> = OnceLock::new();
+    *IS_WINE.get_or_init(|| proc_by_name(ntdll(), b"wine_get_version\0").is_some())
 }

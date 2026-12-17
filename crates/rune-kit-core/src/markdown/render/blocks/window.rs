@@ -49,7 +49,7 @@ const BLOCK_KEYS: [&str; 64] = [
 ];
 
 #[inline]
-fn default_block_key_cow(i: usize) -> Cow<'static, str> {
+pub(super) fn default_block_key_cow(i: usize) -> Cow<'static, str> {
     BLOCK_KEYS.get(i).map_or_else(|| Cow::Owned(format!("b{i}")), |&s| Cow::Borrowed(s))
 }
 

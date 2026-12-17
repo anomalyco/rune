@@ -26,8 +26,6 @@
 
 include!("uber/metallib_hash.rs");
 
-#[cfg(any(any(test, feature = "test-hooks"), all(target_os = "macos", feature = "wgpu-metal-fallback")))]
-pub const UBER_METALLIB: &[u8] = super::uber_wgsl::UBER_METALLIB_BYTES;
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
 pub const UBER_NATIVE_METALLIB: &[u8] = super::uber_wgsl::UBER_NATIVE_METALLIB_BYTES;
 
@@ -309,13 +307,11 @@ pub fn native(device: &rune_gpu::Device) -> bool {
 #[cfg(target_os = "macos")]
 fn uber_metallib(device: &rune_gpu::Device) -> &'static [u8] {
     #[cfg(feature = "metal-backend")]
-    if native(device) { return UBER_NATIVE_METALLIB; }
-    #[cfg(not(feature = "metal-backend"))]
+    if native(device) {
+        return UBER_NATIVE_METALLIB;
+    }
     let _ = device;
-    #[cfg(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback"))]
-    { UBER_METALLIB }
-    #[cfg(not(any(any(test, feature = "test-hooks"), feature = "wgpu-metal-fallback")))]
-    { &[] }
+    &[]
 }
 
 /// Whether the libraries were built for this build's uber layout.
@@ -324,12 +320,17 @@ const ABI_MATCHES: bool = uber_abi_hash() == UBER_ABI_FNV64;
 #[cfg(all(
     target_os = "macos",
     any(feature = "metal-backend", feature = "wgpu-metal-fallback"),
-    rune_require_precompiled_shaders
 ))]
-const _: () = assert!(
-    ABI_MATCHES,
-    "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
-);
+const _: () = if super::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+    assert!(
+        ABI_MATCHES,
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled for another pipeline layout: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+    assert!(
+        super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, UBER_WGSL_BLAKE3),
+        "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and uber.metallib was compiled from other WGSL: run scripts/precompile-metal-shaders.sh on a Mac"
+    );
+};
 
 #[cfg(target_os = "macos")]
 fn emit_metallib_fallback(message: &str) {
@@ -350,16 +351,15 @@ pub fn try_uber_metallib<T>(
     expected_wgsl_hash: &str,
     make_pipeline: impl FnOnce(&rune_gpu::ShaderModule) -> T,
 ) -> Option<(rune_gpu::ShaderModule, T)> {
-    // Rune's backend takes a metallib without the feature, which promises arbitrary passthrough.
-    if !native(device) && !device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS) {
+    if !native(device) {
         return None;
     }
     if metallib.is_empty() || metallib != uber_metallib(device) || !ABI_MATCHES {
         emit_metallib_fallback("uber.metallib does not match this build's layout; compiling uber shader from WGSL");
         return None;
     }
-    // The build hashed the WGSL it joined (render/uber_wgsl.rs), so nothing is hashed here.
-    if !super::uber_wgsl::same(super::uber_wgsl::CLASSIC_BLAKE3, expected_wgsl_hash) {
+    // Compare against the lazily cached live BLAKE3 of the embedded WGSL sources.
+    if super::uber_wgsl::classic_blake3() != expected_wgsl_hash {
         emit_metallib_fallback("uber.metallib WGSL hash is stale; compiling uber shader from WGSL");
         return None;
     }
@@ -374,22 +374,18 @@ pub fn try_uber_metallib<T>(
     // No storage/workgroup arrays or specialization constants are used (HAL cannot reflect those
     // from passthrough). Unsupported OS/GPU libraries and pipeline linkage failures are caught
     // before any draw. Pixel equivalence and regeneration tests check the committed artifact.
-    let shader = unsafe {
-        device.create_shader_module_passthrough(rune_gpu::ShaderModuleDescriptorPassthrough {
-            label: Some("uber"),
-            entry_points: std::borrow::Cow::Borrowed(&[
-                rune_gpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("vs"),
-                    workgroup_size: (0, 0, 0),
-                },
-                rune_gpu::PassthroughShaderEntryPoint {
-                    name: std::borrow::Cow::Borrowed("fs"),
-                    workgroup_size: (0, 0, 0),
-                },
-            ]),
-            metallib: Some(std::borrow::Cow::Borrowed(metallib)),
-            ..Default::default()
-        })
+    let Ok(shader) = device.create_shader_metallib(
+        Some("uber"),
+        metallib,
+        &[("vs", [0; 3]), ("fs", [0; 3])],
+    ) else {
+        let _ = (
+            rune_core::task::block_on(internal_scope.pop()),
+            rune_core::task::block_on(memory_scope.pop()),
+            rune_core::task::block_on(validation_scope.pop()),
+        );
+        emit_metallib_fallback("uber_native.metallib didn't load; compiling uber shader from WGSL");
+        return None;
     };
     // Rune's backend keeps passthrough library load status on the module, so check it has both functions.
     #[cfg(feature = "metal-backend")]
@@ -430,185 +426,6 @@ pub fn with_metallib_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Translates `uber_wgsl()` to MSL for the `vs` and `fs` entry points with the exact resource
-/// bindings, vertex-pulling transform (`buffer(30)`), and runtime check policies that `wgpu-hal`
-/// uses on Metal for `Renderer::new`.
-#[cfg(all(
-    target_os = "macos",
-    any(
-        test,
-        all(
-            feature = "test-hooks",
-            any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler"),
-        ),
-    ),
-))]
-pub fn uber_msl(wgsl_src: &str, attrs: &[rune_gpu::VertexAttribute], stride: u32) -> (String, String, u64) {
-    uber_msl_with(wgsl_src, &uber_bind_entries(), attrs, stride)
-}
-
-/// [`uber_msl`] for another uber variant's bindings (render/variant.rs).
-#[cfg(all(
-    target_os = "macos",
-    any(
-        test,
-        all(
-            feature = "test-hooks",
-            any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler"),
-        ),
-    ),
-))]
-pub fn uber_msl_with(wgsl_src: &str, bind_entries: &[rune_gpu::BindGroupLayoutEntry], attrs: &[rune_gpu::VertexAttribute], stride: u32) -> (String, String, u64) {
-    #[cfg(all(test, not(feature = "wgpu-metal-fallback"), not(feature = "metal-wgsl-compiler")))]
-    use ::naga::{
-        self,
-        back::{msl, pipeline_constants::process_overrides},
-        front::wgsl,
-        proc::{BoundsCheckPolicies, BoundsCheckPolicy},
-        valid::{Capabilities, SubgroupOperationSet, ValidationFlags, Validator},
-    };
-    #[cfg(any(feature = "wgpu-metal-fallback", feature = "metal-wgsl-compiler"))]
-    use rune_gpu::naga::{
-        self,
-        back::{msl, pipeline_constants::process_overrides},
-        front::wgsl,
-        proc::{BoundsCheckPolicies, BoundsCheckPolicy},
-        valid::{Capabilities, SubgroupOperationSet, ValidationFlags, Validator},
-    };
-
-    let module = wgsl::parse_str(wgsl_src).expect("parse uber WGSL");
-    let info = Validator::new(
-        ValidationFlags::all(),
-        Capabilities::default(),
-    )
-    .subgroup_stages(naga::valid::ShaderStages::all())
-    .subgroup_operations(SubgroupOperationSet::all())
-    .validate(&module)
-    .expect("validate uber WGSL");
-
-    // Follow HAL's per-stage allocation, using the renderer's actual entries. Fail closed if
-    // the shader gains storage/arrays: passthrough cannot provide their sized-binding metadata.
-    let resources = |stage: rune_gpu::ShaderStages| {
-        let groups = [None];
-        let layout = uber_pipeline_layout(&groups);
-        assert_eq!(layout.immediate_size, 0, "audit Metal immediate-data mapping before precompiling");
-        let mut result = msl::EntryPointResources::default();
-        let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
-        let mut entries = bind_entries.to_vec();
-        entries.sort_unstable_by_key(|entry| entry.binding);
-        for entry in entries {
-            if !entry.visibility.contains(stage) { continue; }
-            assert!(entry.count.is_none(), "passthrough binding arrays need an audit");
-            let mut target = msl::BindTarget::default();
-            match entry.ty {
-                rune_gpu::BindingType::Buffer { ty: rune_gpu::BufferBindingType::Uniform, .. } => {
-                    target.buffer = Some(buffer);
-                    buffer += 1;
-                }
-                rune_gpu::BindingType::Texture { .. } => {
-                    target.texture = Some(texture);
-                    texture += 1;
-                }
-                rune_gpu::BindingType::Sampler(_) => {
-                    target.sampler = Some(msl::BindSamplerTarget::Resource(sampler));
-                    sampler += 1;
-                }
-                _ => panic!("audit new uber binding type before precompiling"),
-            }
-            result.resources.insert(naga::ResourceBinding { group: 0, binding: entry.binding }, target);
-        }
-        if stage == rune_gpu::ShaderStages::VERTEX { result.sizes_buffer = Some(buffer); }
-        result
-    };
-    let vs_resources = resources(rune_gpu::ShaderStages::VERTEX);
-    let fs_resources = resources(rune_gpu::ShaderStages::FRAGMENT);
-
-    let attributes = attrs
-        .iter()
-        .map(|attr| msl::AttributeMapping {
-            shader_location: attr.shader_location,
-            offset: attr.offset as u32,
-            format: attr.format,
-        })
-        .collect();
-    let vbm = msl::VertexBufferMapping {
-        id: 30,
-        stride,
-        step_mode: match uber_vertex_layout().step_mode {
-            rune_gpu::VertexStepMode::Instance => msl::VertexBufferStepMode::ByInstance,
-            rune_gpu::VertexStepMode::Vertex => msl::VertexBufferStepMode::ByVertex,
-        },
-        attributes,
-    };
-
-    let limits = rune_gpu::Limits::default();
-    let translate = |stage: naga::ShaderStage,
-                     ep: &str,
-                     resources: msl::EntryPointResources,
-                     vertex_buffer_mappings: Vec<msl::VertexBufferMapping>| {
-        let (ep_module, ep_info) =
-            process_overrides(&module, &info, Some((stage, ep)), &Default::default())
-                .expect("process overrides");
-        let options = msl::Options {
-            lang_version: (2, 3),
-            inline_samplers: Default::default(),
-            spirv_cross_compatibility: false,
-            fake_missing_bindings: false,
-            per_entry_point_map: msl::EntryPointResourceMap::from([(ep.to_owned(), resources)]),
-            bounds_check_policies: BoundsCheckPolicies {
-                index: BoundsCheckPolicy::Restrict,
-                buffer: BoundsCheckPolicy::Restrict,
-                image_load: BoundsCheckPolicy::Restrict,
-                binding_array: BoundsCheckPolicy::Unchecked,
-            },
-            zero_initialize_workgroup_memory: true,
-            force_loop_bounding: true,
-            task_dispatch_limits: Some(naga::back::TaskDispatchLimits {
-                max_mesh_workgroups_per_dim: limits.max_mesh_workgroups_per_dimension,
-                max_mesh_workgroups_total: limits.max_mesh_workgroup_total_count,
-            }),
-            mesh_shader_primitive_indices_clamp: true,
-            emit_int_div_checks: true,
-            ray_query_initialization_tracking: true,
-        };
-        let pipeline_options = msl::PipelineOptions {
-            entry_point: Some((stage, ep.to_owned())),
-            allow_and_force_point_size: uber_primitive().topology == rune_gpu::PrimitiveTopology::PointList,
-            vertex_pulling_transform: true,
-            vertex_buffer_mappings,
-            binding_array_length_map: Default::default(),
-        };
-        let (msl, translation_info) =
-            msl::write_string(&ep_module, &ep_info, &options, &pipeline_options)
-                .expect("translate uber WGSL to MSL");
-        let Some(entry_point) = translation_info.entry_point_names.first() else {
-            panic!("translate uber WGSL to MSL: no entry point named");
-        };
-        assert_eq!(
-            entry_point.as_deref(),
-            Ok(ep),
-            "MSL entry point name must match WGSL entry point"
-        );
-        // Resource maps are ordered; the binding-array map is empty (arrays rejected above).
-        (msl, format!("{options:?}\n{pipeline_options:?}"))
-    };
-
-    let (vs_msl, vs_options) = translate(naga::ShaderStage::Vertex, "vs", vs_resources, vec![vbm]);
-    let (fs_msl, fs_options) = translate(naga::ShaderStage::Fragment, "fs", fs_resources, Vec::new());
-    (vs_msl, fs_msl, fnv1a64(format!("{vs_options}\n{fs_options}").as_bytes()))
-}
-
-#[cfg(all(any(test, feature = "test-hooks"), target_os = "macos"))]
-pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> rune_core::blake3::Hash {
-    let mut hasher = rune_core::blake3::Hasher::new();
-    hasher.update(METAL_COMPILE_FLAGS.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(vs_msl.as_bytes());
-    hasher.update(&[0]);
-    hasher.update(fs_msl.as_bytes());
-    hasher.finalize()
-}
-
 /// The MSL Rune's Metal backend compiles the uber shader to, which `uber_native.metallib` holds.
 #[cfg(all(
     any(test, feature = "test-hooks"),
@@ -617,7 +434,8 @@ pub fn uber_msl_hash(vs_msl: &str, fs_msl: &str) -> rune_core::blake3::Hash {
     feature = "metal-wgsl-compiler",
 ))]
 pub fn native_uber_msl(wgsl: &str) -> [String; 2] {
-    rune_gpu::metal::render_msl(wgsl, &uber_bind_entries(), NATIVE_MSL_VERSION)
+    let (vs, fs) = rune_gpu::metal::render_msl(wgsl, &[&uber_bind_entries()], NATIVE_MSL_VERSION).expect("render_msl");
+    [vs, fs]
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]

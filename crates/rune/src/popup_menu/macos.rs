@@ -6,24 +6,32 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::{Cell, RefCell}, ptr::NonNull, rc::Rc, sync::Arc};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel, rc::Retained,
-    runtime::{AnyClass, AnyObject}};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSView};
-use objc2_foundation::{NSObject, NSPoint, NSProcessInfo, NSString};
+use std::{
+    cell::{Cell, RefCell, UnsafeCell},
+    ffi::c_void,
+    marker::{PhantomData, PhantomPinned},
+    mem,
+    ptr::{self, NonNull},
+    rc::Rc,
+    sync::{Arc, OnceLock},
+};
+
+use rune_objc::app_kit::{
+    NSApplication, NSEvent, NSEventMask, NSEventType, NSMenu, NSMenuItem, NSView,
+};
+use rune_objc::cf::kCFRunLoopDefaultMode;
+use rune_objc::foundation::{NSProcessInfo, NSThread};
+use rune_objc::{
+    AnyObject, BOOL, Class, Imp, NSInteger, NSPoint, NSSize, NSString, ObjcObject, RcBlock,
+    RefType, Retained, Sel, class, from_objc_bool, ivar_ptr_mut, lookup_class, msg_send,
+    msg_send_super, register_once, sel,
+};
 use winit::window::Window;
 
 use super::{PopupEntry, PopupMenu, Session, Show};
 use crate::runtime::Waker;
 
 pub(super) const SUPPORTED: bool = true;
-
-#[link(name = "Foundation", kind = "framework")]
-unsafe extern "C" {
-    // SAFETY: `NSDefaultRunLoopMode` is an immutable, non-null global `NSString * const`
-    // exported by Foundation (toll-free bridged to `kCFRunLoopDefaultMode`).
-    static NSDefaultRunLoopMode: &'static NSString;
-}
 
 /// The menu while it tracks, paired with its window number so cancellation clears any pending
 /// repost suppression for that window.
@@ -35,7 +43,7 @@ pub(crate) struct Tracking {
 /// Stops the menu's tracking.
 pub(super) fn stop(tracking: Tracking) {
     clear_pending_for_window(tracking.window_number);
-    tracking.menu.cancelTrackingWithoutAnimation();
+    tracking.menu.cancel_tracking_without_animation();
 }
 
 /// winit's run-loop observers keep running while a menu tracks, so nothing asks for turns.
@@ -71,9 +79,9 @@ impl AnchorBounds {
         if ![x, y, w, h].into_iter().all(f32::is_finite) || w <= 0.0 || h <= 0.0 {
             return None;
         }
-        let p0 = view.convertPoint_toView(NSPoint::new(f64::from(x), f64::from(y)), None);
-        let p1 = view.convertPoint_toView(NSPoint::new(f64::from(x + w), f64::from(y + h)), None);
-        Self::from_corners(p0, p1, view.isFlipped())
+        let p0 = view.convert_point_to_view(NSPoint::new(f64::from(x), f64::from(y)), None);
+        let p1 = view.convert_point_to_view(NSPoint::new(f64::from(x + w), f64::from(y + h)), None);
+        Self::from_corners(p0, p1, view.is_flipped())
     }
 
     /// Half-open hit test matching Rune's view-space `[x, x + w) x [y, y + h)`.
@@ -111,16 +119,18 @@ struct LeftMouseDownInfo {
 
 impl LeftMouseDownInfo {
     fn from_event(event: &NSEvent) -> Option<Self> {
-        if event.r#type() != NSEventType::LeftMouseDown {
+        if event.event_type() != NSEventType::LeftMouseDown {
             return None;
         }
-        let loc = event.locationInWindow();
+        let loc = event.location_in_window();
+        // SAFETY: `event` is a live `NSEventType::LeftMouseDown` event; `-eventNumber` returns `NSInteger`.
+        let event_number: NSInteger = unsafe { msg_send![event, eventNumber] };
         Some(Self {
-            window_number: event.windowNumber(),
+            window_number: event.window_number(),
             x: loc.x,
             y: loc.y,
             timestamp: event.timestamp(),
-            event_number: event.eventNumber(),
+            event_number,
         })
     }
 
@@ -209,8 +219,12 @@ thread_local! {
     static MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
 }
 
-fn current_left_mouse_down(mtm: MainThreadMarker) -> Option<MouseEventStamp> {
-    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+fn current_left_mouse_down() -> Option<MouseEventStamp> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+    let event = unsafe { NSApplication::shared_application() }.current_event()?;
     LeftMouseDownInfo::from_event(&event).map(LeftMouseDownInfo::stamp)
 }
 
@@ -270,9 +284,9 @@ fn unwatch_if_idle() {
         return;
     }
     if let Some(token) = MONITOR.with(|m| m.borrow_mut().take()) {
-        // SAFETY: `token` came from `addLocalMonitorForEventsMatchingMask_handler` on the main
+        // SAFETY: `token` came from `NSEvent::add_local_monitor` on the main
         // thread and is removed once here after the monitor callback has returned.
-        unsafe { NSEvent::removeMonitor(&token) };
+        unsafe { NSEvent::remove_monitor(&token) };
     }
 }
 
@@ -281,12 +295,12 @@ fn arm_dismiss_monitor(dismissed: DismissedAnchor) {
         if m.borrow().is_some() {
             return true;
         }
-        let handler = block2::RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
+        let handler = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
             let raw = event.as_ptr();
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: AppKit passes a live `NSEvent` pointer to the local monitor on main.
                 let ev = unsafe { event.as_ref() };
-                if on_local_left_mouse_down(ev) { std::ptr::null_mut() } else { raw }
+                if on_local_left_mouse_down(ev) { ptr::null_mut() } else { raw }
             }))
             .unwrap_or_else(|_| {
                 eprintln!("rune: pop-up menu dismiss monitor panicked");
@@ -294,10 +308,8 @@ fn arm_dismiss_monitor(dismissed: DismissedAnchor) {
             })
         });
         // SAFETY: Main thread; `handler` returns either the incoming `NSEvent` pointer or null,
-        // and AppKit retains the block until `unwatch_if_idle` calls `NSEvent::removeMonitor`.
-        let token = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler)
-        };
+        // and AppKit retains the block until `unwatch_if_idle` calls `NSEvent::remove_monitor`.
+        let token = unsafe { NSEvent::add_local_monitor(NSEventMask::LeftMouseDown, &handler) };
         let ok = token.is_some();
         *m.borrow_mut() = token;
         ok
@@ -308,23 +320,21 @@ fn arm_dismiss_monitor(dismissed: DismissedAnchor) {
 /// Drops an already-queued reposted `leftMouseDown` over `dismissed`'s anchor before
 /// `[NSApp sendEvent:]` runs, or arms a one-shot local monitor when no `leftMouseDown` is queued
 /// yet so a deferred repost is still swallowed while clicks elsewhere pass through untouched.
-fn suppress_or_arm_repost(mtm: MainThreadMarker, dismissed: DismissedAnchor) {
-    let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation global `NSString` constant.
-    let mode = unsafe { NSDefaultRunLoopMode };
-    if let Some(queued) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-        NSEventMask::LeftMouseDown,
-        None,
-        mode,
-        false,
-    ) {
+fn suppress_or_arm_repost(dismissed: DismissedAnchor) {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+    let app = unsafe { NSApplication::shared_application() };
+    // SAFETY: `kCFRunLoopDefaultMode` is an immutable CoreFoundation `CFStringRef` global
+    // toll-free bridged to `NSDefaultRunLoopMode`.
+    let mode = unsafe { NSString::retain_ptr(kCFRunLoopDefaultMode.cast::<AnyObject>()) }
+        .expect("kCFRunLoopDefaultMode");
+    if let Some(queued) =
+        app.next_event_matching_mask(NSEventMask::LeftMouseDown, None, &mode, false)
+    {
         if LeftMouseDownInfo::from_event(&queued).is_some_and(|info| dismissed.matches(info)) {
-            drop(app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                NSEventMask::LeftMouseDown,
-                None,
-                mode,
-                true,
-            ));
+            drop(app.next_event_matching_mask(NSEventMask::LeftMouseDown, None, &mode, true));
         }
         clear_pending_dismiss();
         return;
@@ -333,86 +343,192 @@ fn suppress_or_arm_repost(mtm: MainThreadMarker, dismissed: DismissedAnchor) {
 }
 
 /// Every item's id, by tag, and the one picked.
-struct Picks { ids: Vec<String>, picked: RefCell<Option<String>> }
+struct Picks {
+    ids: Vec<String>,
+    picked: RefCell<Option<String>>,
+}
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RunePopupMenuTarget"]
-    #[ivars = Picks]
-    struct Target;
+#[repr(C)]
+struct Target {
+    _priv: [u8; 0],
+    _opaque: UnsafeCell<PhantomData<(*const UnsafeCell<()>, PhantomPinned)>>,
+}
 
-    impl Target {
-        #[unsafe(method(runePopupPick:))]
-        fn pick(&self, sender: &NSMenuItem) {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let tag = sender.tag();
-                if let Some(id) = usize::try_from(tag).ok().and_then(|i| self.ivars().ids.get(i)) {
-                    *self.ivars().picked.borrow_mut() = Some(id.clone());
-                }
-            }))
-            .is_err()
-            {
-                eprintln!("rune: pop-up menu target panicked");
+// SAFETY: `Target` is a `#[repr(C)]` align-1 zero-sized opaque Objective-C wrapper.
+unsafe impl RefType for Target {}
+// SAFETY: `Target` represents a live instance of `RunePopupMenuTarget`.
+unsafe impl ObjcObject for Target {}
+
+impl Target {
+    fn class() -> &'static Class {
+        static CLS: OnceLock<&'static Class> = OnceLock::new();
+        register_once(&CLS, class!(NSObject), c"RunePopupMenuTarget", |builder| {
+            // SAFETY: `_state` holds a `Box<Picks>` raw pointer (`^v`), zero-initialized by `alloc`
+            // and reclaimed once in `dealloc`.
+            assert!(unsafe { builder.add_ivar::<*mut c_void>(c"_state", c"^v") });
+            // SAFETY: function pointer signatures match their Objective-C selector encodings.
+            unsafe {
+                let pick = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(target_pick);
+                let dealloc = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(
+                    target_dealloc,
+                );
+                assert!(builder.add_method(sel!(runePopupPick:), pick, c"v@:@"));
+                assert!(builder.add_method(sel!(dealloc), dealloc, c"v@:"));
             }
+        })
+    }
+
+    fn new(picks: Picks) -> Retained<Self> {
+        let cls = Self::class();
+        // SAFETY: `cls` is a registered `NSObject` subclass; `alloc`/`init` returns `+1` or null.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        let target: Retained<Self> = unsafe { Retained::from_retained(raw.cast::<Self>()) }
+            .expect("RunePopupMenuTarget alloc/init returned NULL");
+        let boxed = Box::into_raw(Box::new(picks)).cast::<c_void>();
+        // SAFETY: `_state` is a registered `*mut c_void` ivar, initially null; `dealloc` frees it once.
+        unsafe {
+            let slot = ivar_ptr_mut::<*mut c_void>(target.as_ptr().cast::<AnyObject>(), c"_state")
+                .expect("missing _state ivar");
+            ptr::write(slot, boxed);
+        }
+        target
+    }
+
+    fn ivars(&self) -> &Picks {
+        // SAFETY: `_state` is written once in `new` before `self` is exposed and remains immutable
+        // until `dealloc` runs after the final release.
+        unsafe {
+            let slot = ivar_ptr_mut::<*mut c_void>(ptr::from_ref(self).cast_mut().cast(), c"_state")
+                .expect("missing _state ivar");
+            let raw = ptr::read(slot);
+            assert!(!raw.is_null(), "RunePopupMenuTarget _state was null");
+            &*raw.cast::<Picks>()
         }
     }
-);
+
+    fn as_any_object(&self) -> &AnyObject {
+        // SAFETY: `Self` and `AnyObject` are both align-1 zero-sized opaque Objective-C wrappers.
+        unsafe { &*ptr::from_ref(self).cast::<AnyObject>() }
+    }
+}
+
+unsafe extern "C-unwind" fn target_pick(this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject) {
+    if this.is_null() || sender.is_null() {
+        return;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: AppKit invokes `runePopupPick:` on a live `RunePopupMenuTarget` with a live `NSMenuItem`.
+        let (target, sender) =
+            unsafe { (&*this.cast::<Target>(), &*sender.cast::<NSMenuItem>()) };
+        let tag = sender.tag();
+        if let Some(id) = usize::try_from(tag).ok().and_then(|i| target.ivars().ids.get(i)) {
+            *target.ivars().picked.borrow_mut() = Some(id.clone());
+        }
+    }))
+    .is_err()
+    {
+        eprintln!("rune: pop-up menu target panicked");
+    }
+}
+
+unsafe extern "C-unwind" fn target_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    // SAFETY: `dealloc` runs once on a `RunePopupMenuTarget` whose retain count reached zero;
+    // null the ivar before dropping `Picks`, then forward to `-[NSObject dealloc]`.
+    unsafe {
+        if let Some(slot) = ivar_ptr_mut::<*mut c_void>(this, c"_state") {
+            let raw = ptr::replace(slot, ptr::null_mut());
+            if !raw.is_null() {
+                drop(Box::from_raw(raw.cast::<Picks>()));
+            }
+        }
+        let (): () = msg_send_super![this, class!(NSObject), dealloc];
+    }
+}
 
 /// Opens `show` over `window` once the current winit handler returns. The answer lands in
 /// `session` and `wake` brings the host to read it. False when the window has no AppKit view.
 /// A session cancelled before then never opens; one whose window was hidden by then answers
 /// `None`.
-pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Session>, wake: Option<Waker>) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else { return false };
+pub(super) fn show(
+    window: &Arc<Window>,
+    show: Show,
+    _dark: bool,
+    session: Rc<Session>,
+    wake: Option<Waker>,
+) -> bool {
+    if !NSThread::is_main_thread() {
+        return false;
+    }
     let Some(view) = crate::platform::macos::content_view(window) else { return false };
     let mut ids = Vec::new();
     collect_ids(&show.menu, &mut ids);
-    // SAFETY: NSObject initialization follows set_ivars, on the main thread.
-    let target: Retained<Target> = unsafe { msg_send![super(mtm.alloc().set_ivars(Picks { ids, picked: RefCell::default() })), init] };
+    let target = Target::new(Picks { ids, picked: RefCell::default() });
     let mut positioned = None;
-    let menu = build(mtm, &show.menu, &target, &mut 0, show.positioned.as_deref(), &mut positioned);
+    let menu = build(&show.menu, &target, &mut 0, show.positioned.as_deref(), &mut positioned);
     let owned = OwnedMenu { menu, positioned, target };
-    owned.menu.setMinimumWidth(show.min_width.max(0.0) as f64);
+    let min_width = show.min_width.max(0.0) as f64;
+    // SAFETY: main-thread `NSMenu`; `-setMinimumWidth:` takes `CGFloat` (`f64`).
+    unsafe {
+        let (): () = msg_send![&owned.menu, setMinimumWidth: min_width];
+    }
     // AppKit puts the menu's (or its positioned item's) top left at the point. Right to left it
     // opens leftward from a point and lines up with its anchor's right edge, as a right-to-left
     // localization's menus do.
     let x = match (crate::labels::rtl(), show.element) {
         (false, _) => show.at.0 as f64,
-        (true, Some([x, _, w, _])) => (x + w) as f64 - owned.menu.size().width,
-        (true, None) => show.at.0 as f64 - owned.menu.size().width,
+        (true, Some([x, _, w, _])) => {
+            // SAFETY: main-thread `NSMenu`; `-size` returns `NSSize`.
+            let size: NSSize = unsafe { msg_send![&owned.menu, size] };
+            (x + w) as f64 - size.width
+        }
+        (true, None) => {
+            // SAFETY: main-thread `NSMenu`; `-size` returns `NSSize`.
+            let size: NSSize = unsafe { msg_send![&owned.menu, size] };
+            show.at.0 as f64 - size.width
+        }
     };
     let at = NSPoint::new(x, show.at.1 as f64);
     let anchor_element = show.element;
     crate::platform::macos::run_later("pop-up menu", move || {
-        let Some(mtm) = MainThreadMarker::new() else { return };
+        if !NSThread::is_main_thread() {
+            return;
+        }
         let dismissed = run_menu(owned, &session, wake, |menu, positioned, target| {
             // A close or hide in the same turn as the request, after the host handed it over.
-            let Some(win) = view.window().filter(|w| w.isVisible()) else {
+            let Some(win) = view.window().filter(|w| w.is_visible()) else {
                 return MenuOutcome { picked: None, dismissed: None };
             };
-            let window_number = win.windowNumber();
+            let window_number = win.window_number();
             clear_pending_dismiss();
-            let open_event = current_left_mouse_down(mtm);
+            let open_event = current_left_mouse_down();
             session.tracking(Some(Tracking { menu: menu.clone(), window_number }));
             // winit's view is flipped, so `at` is in window points from the top-left, the
             // coordinates Rune lays out in; AppKit maps them through the view to the screen at
             // its backing scale.
-            let chose = menu.popUpMenuPositioningItem_atLocation_inView(positioned, at, Some(&view));
+            let chose = menu.pop_up_menu(positioned, at, Some(&view));
             session.tracking(None);
             let picked = target.ivars().picked.borrow_mut().take();
-            if chose && picked.is_none() { eprintln!("rune: pop-up menu reported a pick without its action"); }
+            if chose && picked.is_none() {
+                eprintln!("rune: pop-up menu reported a pick without its action");
+            }
             let dismissed = if !chose
                 && picked.is_none()
                 && let Some(element) = anchor_element
-                && let Some(win) = view.window().filter(|w| w.isVisible())
-                && win.windowNumber() > 0
+                && let Some(win) = view.window().filter(|w| w.is_visible())
+                && win.window_number() > 0
                 && let Some(bounds) = AnchorBounds::from_view_rect(&view, element)
             {
-                let dismiss_uptime = NSProcessInfo::processInfo().systemUptime();
-                let current_on_close = current_left_mouse_down(mtm);
+                let dismiss_uptime = NSProcessInfo::process_info().system_uptime();
+                let current_on_close = current_left_mouse_down();
                 Some(DismissedAnchor::new(
-                    win.windowNumber(),
+                    win.window_number(),
                     bounds,
                     dismiss_uptime,
                     open_event,
@@ -424,7 +540,7 @@ pub(super) fn show(window: &Arc<Window>, show: Show, _dark: bool, session: Rc<Se
             MenuOutcome { picked, dismissed }
         });
         if let Some(dismissed) = dismissed {
-            suppress_or_arm_repost(mtm, dismissed);
+            suppress_or_arm_repost(dismissed);
         }
     });
     true
@@ -441,7 +557,7 @@ struct OwnedMenu {
 
 impl Drop for OwnedMenu {
     fn drop(&mut self) {
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             clear_targets(&self.menu);
         }
     }
@@ -458,11 +574,15 @@ fn run_menu(
     wake: Option<Waker>,
     open: impl FnOnce(&Retained<NSMenu>, Option<&NSMenuItem>, &Target) -> MenuOutcome,
 ) -> Option<DismissedAnchor> {
-    if !session.begin() { return None; }
+    if !session.begin() {
+        return None;
+    }
     let outcome = open(&owned.menu, owned.positioned.as_deref(), &owned.target);
     drop(owned);
     if session.resolve(outcome.picked, None) {
-        if let Some(wake) = wake { wake(); }
+        if let Some(wake) = wake {
+            wake();
+        }
         outcome.dismissed
     } else {
         None
@@ -475,47 +595,68 @@ fn collect_ids(menu: &PopupMenu, ids: &mut Vec<String>) {
             PopupEntry::Item(item) => ids.push(item.id.clone()),
             PopupEntry::Submenu { menu, .. } => collect_ids(menu, ids),
             PopupEntry::Separator => {}
+            _ => {}
         }
     }
 }
 
 /// Builds the menu in `collect_ids` order, so an item's tag indexes its id.
-fn build(mtm: MainThreadMarker, menu: &PopupMenu, target: &Target, tag: &mut isize, positioned: Option<&str>,
-    found: &mut Option<Retained<NSMenuItem>>) -> Retained<NSMenu> {
-    let ns_menu = NSMenu::new(mtm);
-    let object: &AnyObject = target;
-    // SAFETY: main-thread AppKit objects this function owns. Items don't retain their target;
-    // `show` keeps it alive until the menu closes and clears it then.
-    unsafe {
-        ns_menu.setAutoenablesItems(false);
-        crate::native_menu::set_layout_direction(&ns_menu);
-        for entry in &menu.entries {
-            match entry {
-                PopupEntry::Item(item) => {
-                    let ns_item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(),
-                        &NSString::from_str(&item.title), Some(sel!(runePopupPick:)), &NSString::from_str(""));
-                    ns_item.setTarget(Some(object));
-                    ns_item.setTag(*tag);
-                    *tag += 1;
-                    ns_item.setEnabled(item.enabled);
-                    ns_item.setState(if item.checked { 1 } else { 0 });
-                    crate::native_menu::set_key_equivalent(&ns_item, item.key_equivalent.as_ref());
-                    if let Some(symbol) = &item.symbol { set_symbol(&ns_item, symbol); }
-                    if positioned == Some(item.id.as_str()) { *found = Some(ns_item.clone()); }
-                    ns_menu.addItem(&ns_item);
+fn build(
+    menu: &PopupMenu,
+    target: &Target,
+    tag: &mut isize,
+    positioned: Option<&str>,
+    found: &mut Option<Retained<NSMenuItem>>,
+) -> Retained<NSMenu> {
+    // SAFETY: caller guarantees main-thread execution.
+    let ns_menu = unsafe { NSMenu::new() };
+    let object = target.as_any_object();
+    ns_menu.set_autoenables_items(false);
+    crate::native_menu::set_layout_direction(&ns_menu);
+    for entry in &menu.entries {
+        match entry {
+            PopupEntry::Item(item) => {
+                // SAFETY: main-thread `NSMenuItem`; `show` keeps `target` alive until the menu
+                // closes and clears every target in `OwnedMenu::drop`.
+                let ns_item = unsafe {
+                    NSMenuItem::with_title_action_key_equivalent(
+                        &NSString::from_str(&item.title),
+                        Some(sel!(runePopupPick:)),
+                        &NSString::from_str(""),
+                    )
+                };
+                // SAFETY: `object` implements `runePopupPick:` and outlives this item binding.
+                unsafe { ns_item.set_target(Some(object)) };
+                ns_item.set_tag(*tag);
+                *tag += 1;
+                ns_item.set_enabled(item.enabled);
+                ns_item.set_state(if item.checked { 1 } else { 0 });
+                crate::native_menu::set_key_equivalent(&ns_item, item.key_equivalent.as_ref());
+                if let Some(symbol) = &item.symbol {
+                    set_symbol(&ns_item, symbol);
                 }
-                PopupEntry::Separator => ns_menu.addItem(&NSMenuItem::separatorItem(mtm)),
-                PopupEntry::Submenu { title, menu, enabled } => {
-                    let title = NSString::from_str(title);
-                    let submenu = build(mtm, menu, target, tag, None, found);
-                    submenu.setTitle(&title);
-                    let ns_item = NSMenuItem::new(mtm);
-                    ns_item.setTitle(&title);
-                    ns_item.setSubmenu(Some(&submenu));
-                    ns_item.setEnabled(*enabled);
-                    ns_menu.addItem(&ns_item);
+                if positioned == Some(item.id.as_str()) {
+                    *found = Some(ns_item.clone());
                 }
+                ns_menu.add_item(&ns_item);
             }
+            PopupEntry::Separator => {
+                // SAFETY: caller guarantees main-thread execution.
+                let sep = unsafe { NSMenuItem::separator_item() };
+                ns_menu.add_item(&sep);
+            }
+            PopupEntry::Submenu { title, menu, enabled } => {
+                let title = NSString::from_str(title);
+                let submenu = build(menu, target, tag, None, found);
+                submenu.set_title(&title);
+                // SAFETY: caller guarantees main-thread execution.
+                let ns_item = unsafe { NSMenuItem::new() };
+                ns_item.set_title(&title);
+                ns_item.set_submenu(Some(&submenu));
+                ns_item.set_enabled(*enabled);
+                ns_menu.add_item(&ns_item);
+            }
+            _ => {}
         }
     }
     ns_menu
@@ -526,30 +667,41 @@ const IMAGE_VISIBILITY_VISIBLE: isize = 1;
 
 /// An SF Symbol image, on macOS 11 and later.
 fn set_symbol(item: &NSMenuItem, name: &str) {
-    let Some(class) = AnyClass::get(c"NSImage") else { return };
+    let Some(class) = lookup_class(c"NSImage") else { return };
     let selector = sel!(imageWithSystemSymbolName:accessibilityDescription:);
-    if class.class_method(selector).is_none() { return; }
+    // SAFETY: `class` is the live `NSImage` class; `-respondsToSelector:` checks class methods.
+    let supports_symbol: BOOL = unsafe { msg_send![class, respondsToSelector: selector] };
+    if !from_objc_bool(supports_symbol) {
+        return;
+    }
+    let ns_name = NSString::from_str(name);
     // SAFETY: the class responds to this selector, which takes (NSString*, NSString* nullable)
-    // and returns an autoreleased NSImage* or nil; `setImage:` retains it. On macOS 27+,
-    // `respondsToSelector:` guards `setPreferredImageVisibility:`, which takes an `NSInteger`.
+    // and returns a `+0` autoreleased `NSImage*` or nil; `setImage:` retains it.
+    let raw: *mut AnyObject = unsafe {
+        msg_send![
+            class,
+            imageWithSystemSymbolName: ns_name.as_objc_ptr(),
+            accessibilityDescription: ptr::null::<AnyObject>()
+        ]
+    };
+    // SAFETY: `raw` is null or a live `NSImage *`.
+    let Some(image) = (unsafe { Retained::retain_raw(raw) }) else { return };
+    // SAFETY: `item` is a live `NSMenuItem` and `image` is a live `NSImage *`.
     unsafe {
-        let image: Option<Retained<AnyObject>> = msg_send![class, imageWithSystemSymbolName: &*NSString::from_str(name),
-            accessibilityDescription: std::ptr::null::<NSString>()];
-        let Some(image) = image else { return };
-        let _: () = msg_send![item, setImage: &*image];
+        let (): () = msg_send![item, setImage: image.as_ptr()];
         // From macOS 27, AppKit hides menu item images under the default `.automatic` visibility.
         let set_visibility = sel!(setPreferredImageVisibility:);
-        let supports_visibility: bool = msg_send![item, respondsToSelector: set_visibility];
-        if supports_visibility {
-            let _: () = msg_send![item, setPreferredImageVisibility: IMAGE_VISIBILITY_VISIBLE];
+        let supports_visibility: BOOL = msg_send![item, respondsToSelector: set_visibility];
+        if from_objc_bool(supports_visibility) {
+            let (): () = msg_send![item, setPreferredImageVisibility: IMAGE_VISIBILITY_VISIBLE];
         }
     }
 }
 
 /// AppKit may keep a closed menu's items alive (autoreleased) after the target is gone.
 fn clear_targets(menu: &NSMenu) {
-    for i in 0..menu.numberOfItems() {
-        let Some(item) = menu.itemAtIndex(i) else { continue };
+    for i in 0..menu.number_of_items() {
+        let Some(item) = menu.item_at_index(i) else { continue };
         // SAFETY: main-thread items of a menu this module built; shared with `native_menu::macos`.
         unsafe { crate::native_menu::macos::clear_item_targets(&item) };
     }

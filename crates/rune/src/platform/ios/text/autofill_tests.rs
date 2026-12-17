@@ -112,7 +112,7 @@ fn ios_editing_objc_bridge_links_every_mapped_content_type_symbol() {
     assert!(src.contains("sel!(textContentType)"));
     for (_, symbol) in ALL_VARIANTS {
         if let Some(sym) = symbol {
-            let decl = format!("static {sym}: &'static NSString;");
+            let decl = format!("static {sym}: *const AnyObject;");
             assert!(
                 src.contains(&decl),
                 "editing.rs must link UIKit extern static `{sym}`",

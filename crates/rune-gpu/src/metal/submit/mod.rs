@@ -13,11 +13,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
-use objc2_quartz_core::CAMetalDrawable;
+use rune_objc::metal::{MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus};
+use rune_objc::quartz_core::CAMetalDrawable;
 use rune_core::sync::MutexGuard;
-use wgpu::custom::*;
+pub(in crate::metal) type BufferMapCallback = Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + 'static>;
+pub(in crate::metal) type BoxSubmittedWorkDoneCallback = Box<dyn FnOnce() + Send + 'static>;
+pub(in crate::metal) type BoxDeviceLostCallback = Box<dyn FnOnce(crate::types::DeviceLostReason, String) + Send + 'static>;
 
 use self::pace::PaceWaiter;
 use super::pool::{SubmitPool, SubmitSlots};
@@ -457,24 +458,22 @@ impl Drop for Keep {
 pub(super) enum Callback {
     Map(BufferMapCallback),
     Done(BoxSubmittedWorkDoneCallback),
-    #[cfg(feature = "metal-ray-query")]
-    BlasCompact(Arc<super::ray_query::BlasRaw>, u64, BlasCompactCallback),
     /// The device's loss, heard before the callbacks of what failed.
-    Lost(BoxDeviceLostCallback, wgpu::DeviceLostReason, String),
+    Lost(BoxDeviceLostCallback, crate::types::DeviceLostReason, String),
 }
 
 /// A committed command buffer and the resources it references without retaining.
 pub(super) struct Pending {
     pub(super) value: u64,
-    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) keep: Keep,
-    pub(super) drawable: Option<Obj<dyn CAMetalDrawable>>,
+    pub(super) drawable: Option<Obj<CAMetalDrawable>>,
     pub(super) has_external_wait: bool,
 }
 
 /// A frame's command buffer waiting for `present` so `presentDrawable` lands on the same buffer.
 pub(super) struct Held {
-    pub(super) cb: Obj<dyn MTLCommandBuffer>,
+    pub(super) cb: Obj<MTLCommandBuffer>,
     pub(super) value: u64,
     pub(super) keep: Keep,
     pub(super) has_external_wait: bool,
@@ -483,14 +482,14 @@ pub(super) struct Held {
 /// Lazy render-pass clears queued since the last submit, committed before `uploads` and any
 /// submitted command buffers, with no blit encoder.
 struct Clears {
-    cb: Obj<dyn MTLCommandBuffer>,
+    cb: Obj<MTLCommandBuffer>,
     keep: Keep,
 }
 
 /// Writes staged since the last submit, committed ahead of it.
 struct Uploads {
-    blit: Obj<dyn MTLBlitCommandEncoder>,
-    cb: Obj<dyn MTLCommandBuffer>,
+    blit: Obj<MTLBlitCommandEncoder>,
+    cb: Obj<MTLCommandBuffer>,
     keep: Keep,
 }
 
@@ -580,17 +579,17 @@ fn value_retired(value: u64, retired: u64, signaled: u64, oldest_pending: Option
 /// `cb`'s error, when it ended with one: the device is lost, whatever the error, as in Dawn and
 /// WebGPU ("lose the device"). Work that failed, a buffer the GPU discarded while recovering from a
 /// hang included, didn't run, and a GPU that timed out on a queue ignores what it commits after.
-fn failed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<String> {
+fn failed(cb: &MTLCommandBuffer) -> Option<String> {
     if cb.status() != MTLCommandBufferStatus::Error {
         return None;
     }
     Some(cb.error().map_or_else(
         || "a Metal command buffer failed".to_owned(),
-        |e| e.localizedDescription().to_string(),
+        |e| super::error_string(Some(e)),
     ))
 }
 
-fn completed(cb: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
+fn completed(cb: &MTLCommandBuffer) -> bool {
     matches!(
         cb.status(),
         MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
@@ -645,7 +644,7 @@ impl Shared {
     /// Records an unknown device loss while holding `st`, releases the lock, and dispatches
     /// loss/pending callbacks when this call transitioned the device into lost state.
     fn fail_locked(&self, mut st: MutexGuard<'_, State>, message: &str) {
-        let lost = self.record_lost(&mut st, wgpu::DeviceLostReason::Unknown, message.to_owned());
+        let lost = self.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, message.to_owned());
         drop(st);
         if lost {
             self.dispatch();

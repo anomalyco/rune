@@ -2,7 +2,7 @@ use super::*;
 use crate::Block;
 
 /// Every line's range and metrics, and every glyph and inline box with its position, as bits.
-fn geometry(l: &Layout<Ink>) -> Vec<Vec<u32>> {
+fn geometry(l: &BrokenParagraph) -> Vec<Vec<u32>> {
     let mut out = vec![vec![l.full_width().to_bits(), l.width().to_bits(), l.height().to_bits(), l.len() as u32]];
     for line in l.lines() {
         let m = line.metrics();
@@ -10,12 +10,12 @@ fn geometry(l: &Layout<Ink>) -> Vec<Vec<u32>> {
         out.push(vec![r.start as u32, r.end as u32, m.offset.to_bits(), m.baseline.to_bits(), m.advance.to_bits(), m.inline_min_coord.to_bits()]);
         for item in line.items() {
             match item {
-                PositionedLayoutItem::GlyphRun(run) => {
+                PositionedItem::GlyphRun(run) => {
                     let mut g = vec![run.run().font().index, run.run().font_size().to_bits(), run.baseline().to_bits(), run.offset().to_bits()];
                     g.extend(run.positioned_glyphs().flat_map(|p| [p.id, p.x.to_bits(), p.y.to_bits()]));
                     out.push(g);
                 }
-                PositionedLayoutItem::InlineBox(b) => out.push(vec![b.id as u32, b.x.to_bits(), b.y.to_bits()]),
+                PositionedItem::InlineBox(b) => out.push(vec![b.id as u32, b.x.to_bits(), b.y.to_bits()]),
             }
         }
     }
@@ -73,7 +73,7 @@ fn cases() -> Vec<Case> {
     ]
 }
 
-fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<Layout<Ink>> {
+fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<BrokenParagraph> {
     ts.layout_blocks_inner(&c.text, &c.spans, &c.blocks, &c.pills, c.style, 2.0, width, c.align, c.wrap_anywhere, true)
 }
 
@@ -92,12 +92,12 @@ fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
             assert_eq!((ts.shaped, ts.rebroken), (shaped, rebroken + 1), "{} at {width:?}: re-broken, not shaped", c.name);
             assert_eq!(geometry(&wide), wide_geom, "{}: re-breaking a new width must not mutate an earlier layout in place", c.name);
             // The same text shaped from scratch at this width, both in `ts` and in a separate TextSystem.
-            let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shapes));
+            let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shape_index));
             let f = lay(&mut ts, &c, width);
             assert_eq!(ts.shaped, shaped + 1);
-            (ts.layouts, ts.shapes) = cached;
+            (ts.layouts, ts.shape_index) = cached;
             fresh.layouts.clear();
-            fresh.shapes.clear();
+            fresh.shape_index.clear();
             let f_other = lay(&mut fresh, &c, width);
             let (a, b, b_other) = (geometry(&l), geometry(&f), geometry(&f_other));
             let first = a.iter().zip(&b).position(|(x, y)| x != y);
@@ -152,8 +152,8 @@ fn the_rebreak_index_keeps_to_the_layout_cache() {
         ts.layout_rich(&format!("filler label {i} with a few words"), &[], style, 2.0, Some(300.0));
         ts.end_commit();
     }
-    assert!(ts.shapes.len() <= ts.layouts.len());
-    assert!(ts.shapes.values().all(|k| ts.layouts.contains_key(k)));
+    assert!(ts.shape_index.len() <= ts.layouts.len());
+    assert!(ts.shape_index.values().all(|k| ts.layouts.contains_key(k)));
 }
 
 /// A width change re-breaks a layout no one holds, from an earlier commit, in place: it moves
@@ -186,4 +186,21 @@ fn a_layout_nothing_holds_rebreaks_in_place_at_a_new_width() {
     let other = ts.layout_rich(text, &[], style, 2.0, Some(150.0));
     assert!(!Rc::ptr_eq(&other, &narrower));
     assert_eq!(geometry(&narrower), before);
+}
+
+#[test]
+fn weak_reference_held_across_resize_does_not_panic() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(15.0, 400.0);
+    let text = "a paragraph long enough to wrap cleanly when resized while an external Weak survives";
+    let wide = ts.layout_rich(text, &[], style, 2.0, Some(400.0));
+    let weak = Rc::downgrade(&wide);
+    drop(wide);
+    ts.end_commit();
+
+    // Resizing while an external `Weak` is alive must fall back to a fresh Stage-2 target instead
+    // of panicking inside `Rc::get_mut`.
+    let narrow = ts.layout_rich(text, &[], style, 2.0, Some(220.0));
+    assert!(narrow.len() >= 2);
+    assert!(weak.upgrade().is_none());
 }

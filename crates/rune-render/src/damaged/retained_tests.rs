@@ -712,19 +712,17 @@ fn low_fill_rate_uma_and_standard_release_behind_after_16_frames_across_target_s
     let Some(device) = test_device() else { return };
     assert_eq!(BEHIND_RELEASE_FRAMES, 16);
     assert_eq!(APPLE_TBDR_BEHIND_RELEASE_FRAMES, 16);
-    let fhd_size = (1920u32, 1080u32);
-    let hd_size = (1280u32, 720u32);
-    let make_retained = |size, label| test_retained(&device, size, label);
-
-    for (policy, size, label) in [
-        (RetainedDamagePolicy::LowFillRateUma, fhd_size, "uma-1080p-behind-16"),
-        (RetainedDamagePolicy::LowFillRateUma, hd_size, "uma-720p-behind-16"),
-        (RetainedDamagePolicy::Standard, fhd_size, "std-1080p-behind-16"),
-        (RetainedDamagePolicy::AppleTbdr, fhd_size, "tbdr-1080p-behind-16"),
-        (RetainedDamagePolicy::MobileTbdr, (1220, 2712), "mobile-tbdr-behind-16"),
+    let fmt = rune_gpu::TextureFormat::Rgba8Unorm;
+    for (policy, size, shortens, label) in [
+        (RetainedDamagePolicy::LowFillRateUma, (1920, 1080), true, "uma-1080p-behind-16"),
+        (RetainedDamagePolicy::LowFillRateUma, (1280, 720), false, "uma-720p-behind-16"),
+        (RetainedDamagePolicy::Standard, (1920, 1080), false, "std-1080p-behind-16"),
+        (RetainedDamagePolicy::AppleTbdr, (1920, 1080), false, "tbdr-1080p-behind-16"),
+        (RetainedDamagePolicy::MobileTbdr, (1220, 2712), true, "mobile-tbdr-behind-16"),
     ] {
+        assert_eq!(policy.shortens_behind_release_for(size, fmt), shortens, "{label}");
         let mut st = RetainedState::Cold;
-        st.install(make_retained(size, label));
+        st.install(test_retained(&device, (64, 64), label));
         st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
         for expected in 1..BEHIND_RELEASE_FRAMES {
             let (_, retired) = st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy);

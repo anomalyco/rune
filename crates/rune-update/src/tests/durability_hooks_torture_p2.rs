@@ -52,7 +52,7 @@ mod win_thin_tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use sha2::{Digest as _, Sha256};
+    use rune_sha::Sha256;
 
     use super::tmp_dir;
     use crate::config::UpdaterConfig;
@@ -150,6 +150,7 @@ mod win_thin_tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         let mut cfg = UpdaterConfig::new("Acme", "1.0.0")
+            .with_channels(BuildChannel::Dev, "dev")
             .with_companion_dll("acme.dll")
             .with_updates_dir(&updates);
         cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;

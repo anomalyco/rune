@@ -651,7 +651,7 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
     let mut rest = Rest::default();
     let mut damage = Damage::default();
     let trace_path = std::env::temp_dir().join(format!("rune_drag_sync_trace_{}.json", std::process::id()));
-    let mut trace = Some(crate::tooling::Trace::open_clock(&trace_path, (240.0, 160.0), 239.0, 1.0, "wall"));
+    let mut trace: Option<crate::window::tooling_hooks::TraceHandle> = Some(Box::new(crate::tooling::Trace::open_clock(&trace_path, (240.0, 160.0), 239.0, 1.0, "wall")));
     let mut trace_frames = 0usize;
     let mut idle = true;
     let mut sync = DragResizeSync::default();
@@ -666,7 +666,7 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
         frame_reports: &mut FrameReports,
         rest: &mut Rest,
         damage: &mut Damage,
-        trace: &mut Option<crate::tooling::Trace>,
+        trace: &mut Option<crate::window::tooling_hooks::TraceHandle>,
         trace_frames: &mut usize,
         idle: &mut bool,
         seam: &mut FakeSeam,
@@ -681,6 +681,7 @@ fn drag_frame_feeds_every_presented_frame_consumer_behind_seam() {
                 frame_reports,
                 observability: None,
                 rest,
+                rest_after: crate::window::state::rest::REST_AFTER,
                 damage,
                 trace,
                 trace_start: Some(now),

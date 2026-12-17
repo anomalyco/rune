@@ -1,0 +1,589 @@
+//! CSS Grid track expansion (`repeat(auto-fit/auto-fill)`), negative line resolution, implicit
+//! tracks, multi-span placement, and sparse/dense occupancy bitset auto-placement.
+
+use crate::geom::Line;
+use crate::length::{
+    AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, MAX_GRID_TRACKS, TrackDef,
+};
+use crate::scratch::{GridItemState, GridTrackState, SolverScratch};
+use crate::solver::LayoutSolver;
+use crate::solver::aspect::resolve_grid_child_sizing;
+use crate::store::SlotId;
+use crate::types::{AlignSelf, BoxGenerationMode, GridAutoFlow};
+
+const MAX_GRID_TRACKS_I32: i32 = MAX_GRID_TRACKS as i32;
+const MAX_OCC_WORDS: usize = (MAX_GRID_TRACKS * MAX_GRID_TRACKS).div_ceil(64);
+
+/// Expanded track list summary for one grid axis before implicit track expansion.
+pub(super) struct ExpandedAxis {
+    pub(super) tracks: Vec<GridTrack>,
+    pub(super) is_auto_fit: bool,
+}
+
+/// Expands a [`TrackDef`] into explicit tracks, computing repeat count for `auto-fit`/`auto-fill`.
+pub(super) fn expand_axis(
+    def: Option<&TrackDef>,
+    inner_size: Option<f32>,
+    min_inner: Option<f32>,
+    max_inner: Option<f32>,
+    gap: f32,
+) -> ExpandedAxis {
+    match def {
+        None => ExpandedAxis { tracks: Vec::new(), is_auto_fit: false },
+        Some(TrackDef::Explicit(tracks)) => {
+            let len = tracks.len().min(MAX_GRID_TRACKS);
+            ExpandedAxis { tracks: tracks[..len].to_vec(), is_auto_fit: false }
+        }
+        Some(TrackDef::AutoRepeat { mode, min_px, share }) => {
+            let track_min = if min_px.is_finite() && *min_px > 0.0 { *min_px } else { 0.0 };
+            let count_min = track_min.max(1.0);
+            let stride = (count_min + gap.max(0.0)).max(1.0);
+            let count = if let Some(avail) = inner_size.or(max_inner) {
+                if avail.is_finite() {
+                    ((avail + gap.max(0.0)) / stride).floor().max(1.0) as usize
+                } else {
+                    1
+                }
+            } else if let Some(mn) = min_inner {
+                if mn.is_finite() {
+                    ((mn + gap.max(0.0)) / stride).ceil().max(1.0) as usize
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            let track = GridTrack::from_min_share(track_min, *share);
+            ExpandedAxis {
+                tracks: vec![track; count.min(MAX_GRID_TRACKS)],
+                is_auto_fit: *mode == AutoRepeatMode::AutoFit,
+            }
+        }
+    }
+}
+
+#[inline]
+fn clamp_signed_interval(s: i32, e: i32) -> (i32, i32) {
+    let e = e.clamp(-MAX_GRID_TRACKS_I32 + 1, MAX_GRID_TRACKS_I32);
+    let s = s.clamp(-MAX_GRID_TRACKS_I32, e - 1);
+    (s, e)
+}
+
+#[inline]
+fn clamp_cell_range(s: i32, e: i32, min_line: i32) -> (usize, usize) {
+    let raw_start = i64::from(s) - i64::from(min_line);
+    let raw_end = i64::from(e) - i64::from(min_line);
+    let end = raw_end.clamp(1, MAX_GRID_TRACKS as i64) as usize;
+    let start = raw_start.clamp(0, (end - 1) as i64) as usize;
+    (start, end)
+}
+
+/// Resolves a CSS Grid line placement against `explicit_count` explicit tracks.
+/// Returns `Some((start_cell, end_cell))` in signed coordinates where explicit track 0 is `0..1`,
+/// clamped to `[-MAX_GRID_TRACKS, MAX_GRID_TRACKS]` with `start < end`, or `None` if auto-placed.
+#[inline]
+fn resolve_definite_axis(p: Line<GridPlacement>, explicit_count: i32) -> Option<(i32, i32)> {
+    let explicit_count = explicit_count.clamp(0, MAX_GRID_TRACKS_I32);
+    let resolve_line = |v: i16| -> i32 {
+        let v = i32::from(v);
+        if v > 0 {
+            v - 1
+        } else if v < 0 {
+            explicit_count.saturating_add(1).saturating_add(v)
+        } else {
+            0
+        }
+    };
+    let (s, e) = match (p.start, p.end) {
+        (GridPlacement::Line(a), GridPlacement::Line(b)) => {
+            let s = resolve_line(a.as_i16());
+            let e = resolve_line(b.as_i16());
+            if s == e {
+                (s, s.saturating_add(1))
+            } else if s < e {
+                (s, e)
+            } else {
+                (e, s)
+            }
+        }
+        (GridPlacement::Line(a), GridPlacement::Span(n)) => {
+            let s = resolve_line(a.as_i16());
+            let sp = i32::from(n).clamp(1, MAX_GRID_TRACKS_I32);
+            (s, s.saturating_add(sp))
+        }
+        (GridPlacement::Span(n), GridPlacement::Line(b)) => {
+            let e = resolve_line(b.as_i16());
+            let sp = i32::from(n).clamp(1, MAX_GRID_TRACKS_I32);
+            (e.saturating_sub(sp), e)
+        }
+        (GridPlacement::Line(a), GridPlacement::Auto) => {
+            let s = resolve_line(a.as_i16());
+            (s, s.saturating_add(1))
+        }
+        (GridPlacement::Auto, GridPlacement::Line(b)) => {
+            let e = resolve_line(b.as_i16());
+            (e.saturating_sub(1), e)
+        }
+        _ => return None,
+    };
+    Some(clamp_signed_interval(s, e))
+}
+
+#[inline]
+fn span_of(p: Line<GridPlacement>) -> usize {
+    match (p.start, p.end) {
+        (GridPlacement::Span(n), _) | (_, GridPlacement::Span(n)) => {
+            usize::from(n).clamp(1, MAX_GRID_TRACKS)
+        }
+        _ => 1,
+    }
+}
+
+/// Dynamic 2D occupancy grid stored in `scratch.grid_occ` (`primary` = row when row-flow, col when col-flow).
+struct Occupancy<'a> {
+    bits: &'a mut Vec<u64>,
+    stride: usize,
+    rows: usize,
+}
+
+fn reserve_occ_words(bits: &mut Vec<u64>, words: usize) {
+    let cap = bits.capacity();
+    if words > cap {
+        let target = words.max(cap.saturating_mul(2)).min(MAX_OCC_WORDS);
+        bits.reserve_exact(target - bits.len());
+    }
+}
+
+impl<'a> Occupancy<'a> {
+    fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
+        bits.clear();
+        let stride = cols.clamp(1, MAX_GRID_TRACKS);
+        let rows = rows.min(MAX_GRID_TRACKS);
+        let words = stride.saturating_mul(rows).div_ceil(64);
+        if bits.capacity() > MAX_OCC_WORDS {
+            *bits = Vec::new();
+        }
+        reserve_occ_words(bits, words);
+        bits.resize(words, 0);
+        Self { bits, stride, rows }
+    }
+
+    fn ensure(&mut self, need_cols: usize, need_rows: usize) {
+        let need_cols = need_cols.min(MAX_GRID_TRACKS);
+        let need_rows = need_rows.min(MAX_GRID_TRACKS);
+        if need_cols > self.stride {
+            let new_stride = need_cols.max(self.stride.saturating_mul(2)).min(MAX_GRID_TRACKS);
+            let old_stride = self.stride;
+            let new_rows = self.rows.max(need_rows);
+            let mut next = vec![0u64; new_stride.saturating_mul(new_rows).div_ceil(64)];
+            for r in 0..self.rows {
+                for c in 0..old_stride {
+                    let oi = r * old_stride + c;
+                    if (self.bits[oi >> 6] & (1u64 << (oi & 63))) != 0 {
+                        let ni = r * new_stride + c;
+                        next[ni >> 6] |= 1u64 << (ni & 63);
+                    }
+                }
+            }
+            *self.bits = next;
+            self.stride = new_stride;
+            self.rows = new_rows;
+        } else if need_rows > self.rows {
+            self.rows = need_rows;
+            let words = self.stride.saturating_mul(self.rows).div_ceil(64);
+            if words > self.bits.len() {
+                reserve_occ_words(self.bits, words);
+                self.bits.resize(words, 0);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
+        if r1 > self.rows || c1 > self.stride {
+            for r in r0..r1.min(self.rows) {
+                for c in c0..c1.min(self.stride) {
+                    let idx = r * self.stride + c;
+                    if (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let idx = r * self.stride + c;
+                if (self.bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
+        self.ensure(c1, r1);
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let idx = r * self.stride + c;
+                self.bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+}
+
+pub(super) struct PlacedGridCounts {
+    pub(super) col_neg_implicit: u16,
+    pub(super) col_explicit: u16,
+    pub(super) col_count: u16,
+    pub(super) row_neg_implicit: u16,
+    pub(super) row_explicit: u16,
+    pub(super) row_count: u16,
+}
+
+/// Collects in-flow grid items, runs CSS Grid §8.5 auto-placement, and emits alternating
+/// gutter/content track vectors into `scratch.grid_cols` and `scratch.grid_rows`.
+pub(super) fn collect_and_place(
+    solver: &mut LayoutSolver<'_, '_>,
+    node: SlotId,
+    exp_cols: &[GridTrack],
+    exp_rows: &[GridTrack],
+    auto_cols: &[GridTrack],
+    auto_rows: &[GridTrack],
+    flow: GridAutoFlow,
+    col_gap: LengthPercentage,
+    row_gap: LengthPercentage,
+) -> PlacedGridCounts {
+    let m = solver.store.meta[node.0 as usize];
+    let c_start = m.child_start as usize;
+    let count = m.child_len() as usize;
+    let (align_items, justify_items) = {
+        let st = &solver.store.styles[node.0 as usize];
+        (st.align_items(), st.justify_items())
+    };
+    let item_base = solver.store.scratch.grid_items.len();
+    solver.store.scratch.grid_items.reserve(count);
+    let mut any_order = false;
+    for order in 0..count {
+        let child = SlotId(solver.store.curr_children[c_start + order]);
+        let cs = &solver.store.styles[child.0 as usize];
+        if cs.position().is_out_of_flow() || cs.box_generation_mode() == BoxGenerationMode::None {
+            continue;
+        }
+        let sizing = resolve_grid_child_sizing(cs);
+        let css_order = cs.order();
+        if css_order != 0 {
+            any_order = true;
+        }
+        let justify_self = cs.justify_self().unwrap_or(justify_items);
+        let align_self = cs.align_self().unwrap_or(align_items);
+        solver.store.scratch.grid_items.push(GridItemState {
+            node: child.to_node(),
+            order: order as u32,
+            css_order,
+            col_start: u16::MAX,
+            col_end: u16::MAX,
+            row_start: u16::MAX,
+            row_end: u16::MAX,
+            row_place: cs.grid_row(),
+            col_place: cs.grid_column(),
+            size: sizing.size,
+            min_size: sizing.min_size,
+            max_size: sizing.max_size,
+            aspect_ratio: sizing.aspect_ratio,
+            padding: cs.padding(),
+            border: cs.border(),
+            margin: cs.margin(),
+            overflow: cs.overflow(),
+            contain: cs.contain(),
+            scrollbar_width: cs.scrollbar_width(),
+            box_sizing: cs.box_sizing(),
+            position: cs.position(),
+            justify_self: AlignSelf { keyword: justify_self.keyword, safety: justify_self.safety },
+            align_self: AlignSelf { keyword: align_self.keyword, safety: align_self.safety },
+            min_content_cache: crate::geom::Size::NONE,
+            max_content_cache: crate::geom::Size::NONE,
+            minimum_cache: crate::geom::Size::NONE,
+            cache_other_size: crate::geom::Size::NONE,
+            baseline: None,
+            y_position: 0.0,
+        });
+    }
+    let item_end = solver.store.scratch.grid_items.len();
+    if any_order {
+        solver.store.scratch.grid_items[item_base..item_end].sort_by_key(|it| it.css_order);
+    }
+
+    let exp_cols = &exp_cols[..exp_cols.len().min(MAX_GRID_TRACKS)];
+    let exp_rows = &exp_rows[..exp_rows.len().min(MAX_GRID_TRACKS)];
+    let n_exp_cols = exp_cols.len() as i32;
+    let n_exp_rows = exp_rows.len() as i32;
+    let mut min_c = 0i32;
+    let mut max_c = n_exp_cols.max(0);
+    let mut min_r = 0i32;
+    let mut max_r = n_exp_rows.max(0);
+
+    let items = &solver.store.scratch.grid_items[item_base..item_end];
+    let mut def_cols: Vec<Option<(i32, i32)>> = Vec::with_capacity(items.len());
+    let mut def_rows: Vec<Option<(i32, i32)>> = Vec::with_capacity(items.len());
+    let mut max_col_span = 1usize;
+    let mut max_row_span = 1usize;
+    for it in items {
+        let dc = resolve_definite_axis(it.col_place, n_exp_cols);
+        let dr = resolve_definite_axis(it.row_place, n_exp_rows);
+        if let Some((s, e)) = dc {
+            min_c = min_c.min(s);
+            max_c = max_c.max(e);
+        } else {
+            max_col_span = max_col_span.max(span_of(it.col_place));
+        }
+        if let Some((s, e)) = dr {
+            min_r = min_r.min(s);
+            max_r = max_r.max(e);
+        } else {
+            max_row_span = max_row_span.max(span_of(it.row_place));
+        }
+        def_cols.push(dc);
+        def_rows.push(dr);
+    }
+
+    let neg_c = (-i64::from(min_c)).clamp(0, MAX_GRID_TRACKS as i64) as usize;
+    let neg_r = (-i64::from(min_r)).clamp(0, MAX_GRID_TRACKS as i64) as usize;
+    let span_c = (i64::from(max_c) - i64::from(min_c)).clamp(0, MAX_GRID_TRACKS as i64) as usize;
+    let span_r = (i64::from(max_r) - i64::from(min_r)).clamp(0, MAX_GRID_TRACKS as i64) as usize;
+    let mut total_cols = span_c.max(if items.is_empty() { 0 } else { max_col_span }).min(MAX_GRID_TRACKS);
+    let mut total_rows = span_r.max(if items.is_empty() { 0 } else { max_row_span }).min(MAX_GRID_TRACKS);
+    if flow.is_row() && !items.is_empty() && total_cols == 0 {
+        total_cols = 1;
+    }
+    if !flow.is_row() && !items.is_empty() && total_rows == 0 {
+        total_rows = 1;
+    }
+
+    let is_row = flow.is_row();
+    let is_dense = flow.is_dense();
+    let sc = &mut solver.store.scratch;
+    let (items, occ_bits) = (&mut sc.grid_items[item_base..item_end], &mut sc.grid_occ);
+    let mut occ = Occupancy::new(occ_bits, total_cols.max(1), total_rows.max(1));
+
+    // Step 1: items with definite position on both axes.
+    for k in 0..items.len() {
+        if let (Some((cs, ce)), Some((rs, re))) = (def_cols[k], def_rows[k]) {
+            let (c0, c1) = clamp_cell_range(cs, ce, min_c);
+            let (r0, r1) = clamp_cell_range(rs, re, min_r);
+            occ.mark(c0, c1, r0, r1);
+            items[k].col_start = c0 as u16;
+            items[k].col_end = c1 as u16;
+            items[k].row_start = r0 as u16;
+            items[k].row_end = r1 as u16;
+            total_cols = total_cols.max(c1);
+            total_rows = total_rows.max(r1);
+        }
+    }
+
+    // Step 2: items locked to the primary axis (row in row-flow, col in col-flow).
+    let mut locked_cursors: Vec<usize> = Vec::new();
+    for k in 0..items.len() {
+        if items[k].col_start != u16::MAX {
+            continue;
+        }
+        if is_row {
+            if let Some((rs, re)) = def_rows[k] {
+                let (r0, r1) = clamp_cell_range(rs, re, min_r);
+                let sp = span_of(items[k].col_place);
+                let max_c_pos = MAX_GRID_TRACKS - sp;
+                if locked_cursors.len() <= r0 {
+                    locked_cursors.resize(r0 + 1, 0);
+                }
+                let mut c = if is_dense { 0 } else { locked_cursors[r0].min(max_c_pos) };
+                while c < max_c_pos && !occ.is_free(c, c + sp, r0, r1) {
+                    c += 1;
+                }
+                occ.mark(c, c + sp, r0, r1);
+                items[k].col_start = c as u16;
+                items[k].col_end = (c + sp) as u16;
+                items[k].row_start = r0 as u16;
+                items[k].row_end = r1 as u16;
+                locked_cursors[r0] = c + sp;
+                total_cols = total_cols.max(c + sp);
+                total_rows = total_rows.max(r1);
+            }
+        } else if let Some((cs, ce)) = def_cols[k] {
+            let (c0, c1) = clamp_cell_range(cs, ce, min_c);
+            let sp = span_of(items[k].row_place);
+            let max_r_pos = MAX_GRID_TRACKS - sp;
+            if locked_cursors.len() <= c0 {
+                locked_cursors.resize(c0 + 1, 0);
+            }
+            let mut r = if is_dense { 0 } else { locked_cursors[c0].min(max_r_pos) };
+            while r < max_r_pos && !occ.is_free(c0, c1, r, r + sp) {
+                r += 1;
+            }
+            occ.mark(c0, c1, r, r + sp);
+            items[k].col_start = c0 as u16;
+            items[k].col_end = c1 as u16;
+            items[k].row_start = r as u16;
+            items[k].row_end = (r + sp) as u16;
+            locked_cursors[c0] = r + sp;
+            total_cols = total_cols.max(c1);
+            total_rows = total_rows.max(r + sp);
+        }
+    }
+
+    // Step 3: remaining auto-placed items (and secondary-axis-locked items).
+    let (mut cur_r, mut cur_c) = (0usize, 0usize);
+    for k in 0..items.len() {
+        if items[k].col_start != u16::MAX {
+            continue;
+        }
+        let sp_c = span_of(items[k].col_place);
+        let sp_r = span_of(items[k].row_place);
+        if is_row {
+            let minor_limit = total_cols.max(sp_c).min(MAX_GRID_TRACKS);
+            let max_r_pos = MAX_GRID_TRACKS - sp_r;
+            if let Some((cs, ce)) = def_cols[k] {
+                let (c0, c1) = clamp_cell_range(cs, ce, min_c);
+                if is_dense {
+                    cur_r = 0;
+                } else if c0 < cur_c {
+                    cur_r = cur_r.saturating_add(1);
+                }
+                cur_r = cur_r.min(max_r_pos);
+                while cur_r < max_r_pos && !occ.is_free(c0, c1, cur_r, cur_r + sp_r) {
+                    cur_r += 1;
+                }
+                occ.mark(c0, c1, cur_r, cur_r + sp_r);
+                items[k].col_start = c0 as u16;
+                items[k].col_end = c1 as u16;
+                items[k].row_start = cur_r as u16;
+                items[k].row_end = (cur_r + sp_r) as u16;
+                total_rows = total_rows.max(cur_r + sp_r);
+                cur_c = c1;
+            } else {
+                if is_dense {
+                    cur_r = 0;
+                    cur_c = 0;
+                }
+                loop {
+                    if cur_c.saturating_add(sp_c) > minor_limit {
+                        cur_c = 0;
+                        cur_r = cur_r.saturating_add(1);
+                    }
+                    if cur_r > max_r_pos {
+                        cur_r = max_r_pos;
+                        cur_c = 0;
+                        break;
+                    }
+                    if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
+                        break;
+                    }
+                    cur_c += 1;
+                }
+                occ.mark(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r);
+                items[k].col_start = cur_c as u16;
+                items[k].col_end = (cur_c + sp_c) as u16;
+                items[k].row_start = cur_r as u16;
+                items[k].row_end = (cur_r + sp_r) as u16;
+                total_cols = total_cols.max(cur_c + sp_c);
+                total_rows = total_rows.max(cur_r + sp_r);
+                cur_c += sp_c;
+            }
+        } else {
+            let minor_limit = total_rows.max(sp_r).min(MAX_GRID_TRACKS);
+            let max_c_pos = MAX_GRID_TRACKS - sp_c;
+            if let Some((rs, re)) = def_rows[k] {
+                let (r0, r1) = clamp_cell_range(rs, re, min_r);
+                if is_dense {
+                    cur_c = 0;
+                } else if r0 < cur_r {
+                    cur_c = cur_c.saturating_add(1);
+                }
+                cur_c = cur_c.min(max_c_pos);
+                while cur_c < max_c_pos && !occ.is_free(cur_c, cur_c + sp_c, r0, r1) {
+                    cur_c += 1;
+                }
+                occ.mark(cur_c, cur_c + sp_c, r0, r1);
+                items[k].col_start = cur_c as u16;
+                items[k].col_end = (cur_c + sp_c) as u16;
+                items[k].row_start = r0 as u16;
+                items[k].row_end = r1 as u16;
+                total_cols = total_cols.max(cur_c + sp_c);
+                cur_r = r1;
+            } else {
+                if is_dense {
+                    cur_r = 0;
+                    cur_c = 0;
+                }
+                loop {
+                    if cur_r.saturating_add(sp_r) > minor_limit {
+                        cur_r = 0;
+                        cur_c = cur_c.saturating_add(1);
+                    }
+                    if cur_c > max_c_pos {
+                        cur_c = max_c_pos;
+                        cur_r = 0;
+                        break;
+                    }
+                    if occ.is_free(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r) {
+                        break;
+                    }
+                    cur_r += 1;
+                }
+                occ.mark(cur_c, cur_c + sp_c, cur_r, cur_r + sp_r);
+                items[k].col_start = cur_c as u16;
+                items[k].col_end = (cur_c + sp_c) as u16;
+                items[k].row_start = cur_r as u16;
+                items[k].row_end = (cur_r + sp_r) as u16;
+                total_cols = total_cols.max(cur_c + sp_c);
+                total_rows = total_rows.max(cur_r + sp_r);
+                cur_r += sp_r;
+            }
+        }
+    }
+
+    push_track_vec(&mut solver.store.scratch, true, total_cols, neg_c, exp_cols, auto_cols, col_gap);
+    push_track_vec(&mut solver.store.scratch, false, total_rows, neg_r, exp_rows, auto_rows, row_gap);
+    PlacedGridCounts {
+        col_neg_implicit: neg_c as u16,
+        col_explicit: exp_cols.len() as u16,
+        col_count: total_cols as u16,
+        row_neg_implicit: neg_r as u16,
+        row_explicit: exp_rows.len() as u16,
+        row_count: total_rows as u16,
+    }
+}
+
+fn push_track_vec(
+    sc: &mut SolverScratch,
+    is_col: bool,
+    total: usize,
+    neg: usize,
+    explicit: &[GridTrack],
+    auto_tracks: &[GridTrack],
+    gap: LengthPercentage,
+) {
+    let dst = if is_col { &mut sc.grid_cols } else { &mut sc.grid_rows };
+    dst.reserve(total * 2 + 1);
+    dst.push(GridTrackState::gutter(LengthPercentage::ZERO));
+    let auto_len = auto_tracks.len() as isize;
+    for i in 0..total {
+        let signed = i as isize - neg as isize;
+        let def = if signed >= 0 && (signed as usize) < explicit.len() {
+            explicit[signed as usize]
+        } else if auto_len > 0 {
+            let idx = if signed < 0 {
+                signed.rem_euclid(auto_len)
+            } else {
+                (signed - explicit.len() as isize).rem_euclid(auto_len)
+            };
+            auto_tracks[idx as usize]
+        } else {
+            GridTrack::AUTO
+        };
+        dst.push(GridTrackState::track(def.min_raw(), def.max_raw()));
+        let g = if i + 1 < total { gap } else { LengthPercentage::ZERO };
+        dst.push(GridTrackState::gutter(g));
+    }
+}

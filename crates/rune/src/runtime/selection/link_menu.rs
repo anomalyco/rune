@@ -27,17 +27,7 @@ pub(crate) fn link_address(spec: &TextSpec, l: &crate::Link) -> Option<String> {
 }
 
 /// Opt-in image menu state under the secondary gesture ([`El::image_menu`](crate::El::image_menu)).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ImageMenuTarget {
-    /// `Save Image As…` is offered (source bytes or path supplied, and not on `wasm32`).
-    pub has_save: bool,
-    /// The image finished decoding with no error (enables `Save Image As…`).
-    pub ready: bool,
-    /// `Copy Image` is enabled (`ready` and dimensions within 64 megapixels).
-    pub copy_enabled: bool,
-    /// `Copy Image Address` is offered (`address` supplied and passes `open_url::check`).
-    pub has_address: bool,
-}
+pub(crate) use rune_el::runtime::image_menu::ImageMenuTarget;
 
 /// What sits under the secondary gesture for Rune's built-in link, image and selectable-text
 /// context menu.

@@ -1,0 +1,591 @@
+//! Hunspell word validation: `ICONV`, capitalization folding, 1- & 2-fold affix stripping
+//! (with `CIRCUMFIX`, `NEEDAFFIX`, `FORBIDDENWORD`, `KEEPCASE`, `NOSUGGEST`), `BREAK` splitting,
+//! and bounded `COMPOUND` checking.
+
+use alloc::string::String;
+
+use crate::Dictionary;
+use crate::aff::AffixRule;
+use crate::aff::BreakAnchor;
+use crate::aff::CompoundPos;
+use crate::aff::strip_ignored;
+use crate::error::MAX_WORD_BYTES;
+use crate::flags::Flag;
+use crate::flags::contains_flag;
+
+/// Maximum recursion depth when splitting a word on `BREAK` patterns.
+const MAX_BREAK_DEPTH: usize = 10;
+/// Maximum total `BREAK` split probes per `check` call.
+const MAX_BREAK_STEPS: usize = 64;
+/// Maximum number of parts in a compound word (`Begin` + up to 2 `Middle` + `End`).
+const MAX_COMPOUND_PARTS: usize = 4;
+/// Maximum total compound split probes per single-word check.
+const MAX_COMPOUND_STEPS: usize = 256;
+/// Maximum total 2-fold affix pair probes per single-word check.
+const MAX_AFFIX_STEPS: usize = 4_096;
+
+/// Capitalization pattern of a checked word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaseKind {
+    /// All cased characters are lowercase (or the word has no cased characters).
+    Lower,
+    /// First character is uppercase; all later cased characters are lowercase.
+    InitCap,
+    /// At least one uppercase character and no lowercase characters.
+    AllCap,
+    /// Any other mix (such as `iPhone` or `camelCase`).
+    Mixed,
+}
+
+/// Classifies the capitalization shape of `word`.
+pub(crate) fn classify_case(word: &str) -> CaseKind {
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut first_upper = false;
+    let mut later_upper = false;
+    for (idx, ch) in word.chars().enumerate() {
+        if ch.is_uppercase() {
+            has_upper = true;
+            if idx == 0 {
+                first_upper = true;
+            } else {
+                later_upper = true;
+            }
+        } else if ch.is_lowercase() {
+            has_lower = true;
+        }
+    }
+    if !has_upper {
+        CaseKind::Lower
+    } else if !has_lower {
+        CaseKind::AllCap
+    } else if first_upper && !later_upper {
+        CaseKind::InitCap
+    } else {
+        CaseKind::Mixed
+    }
+}
+
+/// Converts `word` to title case (first scalar uppercased, remainder lowercased).
+pub(crate) fn to_title_case(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut chars = word.chars();
+    if let Some(first) = chars.next() {
+        for ch in first.to_uppercase() {
+            out.push(ch);
+        }
+        for ch in chars {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Result of probing a single word without `BREAK` splitting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckHit {
+    Miss,
+    Valid,
+    Forbidden,
+}
+
+/// Controls flag restrictions during a single-word check.
+#[derive(Clone, Copy, Debug)]
+struct CheckOpts {
+    reject_keepcase: bool,
+    for_suggest: bool,
+    compound: CompoundPos,
+    allow_compound: bool,
+}
+
+impl CheckOpts {
+    const fn standalone(reject_keepcase: bool, for_suggest: bool) -> Self {
+        Self { reject_keepcase, for_suggest, compound: CompoundPos::Standalone, allow_compound: true }
+    }
+}
+
+impl Dictionary {
+    /// Validates `word` after applying `ICONV`, case folding, affixes, compounds, and `BREAK`.
+    pub(crate) fn check_word(&self, word: &str) -> bool {
+        if word.is_empty() || word.len() > MAX_WORD_BYTES {
+            return false;
+        }
+        let Some(conv) = self.aff.iconv.apply(word) else {
+            return false;
+        };
+        let cleaned = strip_ignored(&conv, &self.aff.ignore_chars);
+        if cleaned.is_empty() || cleaned.len() > MAX_WORD_BYTES {
+            return false;
+        }
+        self.check_converted(&cleaned, false)
+    }
+
+    /// Validates an already-`ICONV`-converted word for suggestion emission (honors `NOSUGGEST` and
+    /// `FORBIDDENWORD`).
+    pub(crate) fn check_for_suggest(&self, word: &str) -> bool {
+        !word.is_empty() && word.len() <= MAX_WORD_BYTES && self.check_converted(word, true)
+    }
+
+    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
+        let mut steps = MAX_BREAK_STEPS;
+        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps) == CheckHit::Valid
+    }
+
+    /// Applies Hunspell capitalization folding: exact -> Title -> lower for `ALLCAPS`,
+    /// exact -> lower for `InitCap`, and exact only for `Lower`/`Mixed`.
+    fn check_with_case(&self, word: &str, for_suggest: bool) -> CheckHit {
+        let exact = self.check_single(word, CheckOpts::standalone(false, for_suggest));
+        if exact != CheckHit::Miss {
+            return exact;
+        }
+        let folded = CheckOpts::standalone(true, for_suggest);
+        match classify_case(word) {
+            CaseKind::Lower | CaseKind::Mixed => CheckHit::Miss,
+            CaseKind::InitCap => {
+                let lower = word.to_lowercase();
+                if lower.as_str() == word {
+                    CheckHit::Miss
+                } else {
+                    self.check_single(&lower, folded)
+                }
+            }
+            CaseKind::AllCap => {
+                let title = to_title_case(word);
+                if title.as_str() != word {
+                    let hit = self.check_single(&title, folded);
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
+                }
+                let lower = word.to_lowercase();
+                if lower.as_str() != word && lower != title {
+                    self.check_single(&lower, folded)
+                } else {
+                    CheckHit::Miss
+                }
+            }
+        }
+    }
+
+    fn check_break(
+        &self,
+        word: &str,
+        for_suggest: bool,
+        allow_start: bool,
+        allow_end: bool,
+        depth: usize,
+        steps: &mut usize,
+    ) -> CheckHit {
+        if self.aff.breaks.is_empty() || depth >= MAX_BREAK_DEPTH || *steps == 0 || word.is_empty() {
+            return CheckHit::Miss;
+        }
+        // Check Start, then End, then Anywhere so outer breaks uncover FORBIDDENWORD stems first.
+        for (enabled, anchor) in [(allow_start, BreakAnchor::Start), (allow_end, BreakAnchor::End)] {
+            if !enabled {
+                continue;
+            }
+            for rule in self.aff.breaks.iter().filter(|r| r.anchor == anchor) {
+                let rest = if anchor == BreakAnchor::Start {
+                    word.strip_prefix(&*rule.pattern)
+                } else {
+                    word.strip_suffix(&*rule.pattern)
+                };
+                if let Some(rest) = rest {
+                    if !rest.is_empty() && *steps > 0 {
+                        *steps -= 1;
+                        match self.eval_break_piece(rest, for_suggest, allow_start, allow_end, depth + 1, steps) {
+                            CheckHit::Miss => {}
+                            hit => return hit,
+                        }
+                    }
+                }
+            }
+        }
+        for rule in self.aff.breaks.iter().filter(|r| r.anchor == BreakAnchor::Anywhere) {
+            let pat = &*rule.pattern;
+            for (idx, _) in word.match_indices(pat) {
+                let (left, right) = (&word[..idx], &word[idx + pat.len()..]);
+                if left.is_empty() || right.is_empty() {
+                    continue;
+                }
+                if *steps == 0 {
+                    return CheckHit::Miss;
+                }
+                *steps -= 1;
+                let left_hit = match self.check_with_case(left, for_suggest) {
+                    CheckHit::Miss if allow_start => {
+                        self.check_break(left, for_suggest, true, false, depth + 1, steps)
+                    }
+                    hit => hit,
+                };
+                match left_hit {
+                    CheckHit::Valid => {}
+                    CheckHit::Forbidden => return CheckHit::Forbidden,
+                    CheckHit::Miss => continue,
+                }
+                match self.eval_break_piece(right, for_suggest, false, allow_end, depth + 1, steps) {
+                    CheckHit::Miss => {}
+                    hit => return hit,
+                }
+            }
+        }
+        CheckHit::Miss
+    }
+
+    #[inline]
+    fn eval_break_piece(
+        &self,
+        piece: &str,
+        for_suggest: bool,
+        allow_start: bool,
+        allow_end: bool,
+        depth: usize,
+        steps: &mut usize,
+    ) -> CheckHit {
+        match self.check_with_case(piece, for_suggest) {
+            CheckHit::Miss => self.check_break(piece, for_suggest, allow_start, allow_end, depth, steps),
+            hit => hit,
+        }
+    }
+
+    fn check_single(&self, word: &str, opts: CheckOpts) -> CheckHit {
+        // 1. Direct stem lookup (`FORBIDDENWORD` on exact stem overrides any affix derivation).
+        let direct = self.check_bare_stem(word, opts);
+        if direct != CheckHit::Miss {
+            return direct;
+        }
+
+        // 2. 1-fold prefix and suffix stripping.
+        let mut stem = String::new();
+        for is_prefix in [true, false] {
+            match self.check_one_affix(word, is_prefix, opts, &mut stem) {
+                CheckHit::Miss => {}
+                hit => return hit,
+            }
+        }
+
+        // 3. 2-fold affix stripping: PFX+SFX (cross-product/circumfix), SFX+SFX, PFX+PFX.
+        let mut mid = String::new();
+        let mut budget = MAX_AFFIX_STEPS;
+        let ps_hit = self.check_pfx_sfx(word, opts, &mut mid, &mut stem, &mut budget);
+        if ps_hit != CheckHit::Miss {
+            return ps_hit;
+        }
+        for (enabled, is_prefix) in [(self.aff.has_sfx_cont, false), (self.aff.has_pfx_cont, true)] {
+            if enabled {
+                match self.check_same_twofold(word, is_prefix, opts, &mut mid, &mut stem, &mut budget) {
+                    CheckHit::Miss => {}
+                    hit => return hit,
+                }
+            }
+        }
+
+        // 4. Bounded compound decomposition.
+        if opts.allow_compound && self.aff.has_compound() {
+            let mut cpd_steps = MAX_COMPOUND_STEPS;
+            if self.check_compound(word, 0, opts.reject_keepcase, opts.for_suggest, &mut cpd_steps) {
+                return CheckHit::Valid;
+            }
+        }
+
+        CheckHit::Miss
+    }
+
+    fn check_bare_stem(&self, word: &str, opts: CheckOpts) -> CheckHit {
+        let mut hit = CheckHit::Miss;
+        self.words.for_each_flags(word, |flags| {
+            if self.aff.is_forbidden(flags) {
+                hit = CheckHit::Forbidden;
+                return true;
+            }
+            if !self.aff.is_needaffix(flags) && self.stem_flags_allowed(flags, &[], &[], opts) {
+                hit = CheckHit::Valid;
+            }
+            false
+        });
+        hit
+    }
+
+    #[inline]
+    fn edge_byte(word: &str, is_prefix: bool) -> Option<u8> {
+        let bytes = word.as_bytes();
+        if is_prefix {
+            bytes.first().copied()
+        } else {
+            bytes.last().copied()
+        }
+    }
+
+    /// Strips `rule` from `word` (checking `FULLSTRIP` and optionally `rule.cond`) and writes the
+    /// reconstructed stem into `out`.
+    fn strip_rule(
+        &self,
+        word: &str,
+        rule: AffixRule,
+        is_prefix: bool,
+        check_cond: bool,
+        out: &mut String,
+    ) -> bool {
+        let add = self.aff.rule_add(rule);
+        let strip = self.aff.rule_strip(rule);
+        if is_prefix {
+            let Some(rest) = word.strip_prefix(add) else {
+                return false;
+            };
+            if rest.is_empty() && !strip.is_empty() && !self.aff.fullstrip {
+                return false;
+            }
+            if check_cond && !self.aff.conditions.matches_prefix_parts(rule.cond, strip, rest) {
+                return false;
+            }
+            out.clear();
+            out.push_str(strip);
+            out.push_str(rest);
+        } else {
+            let Some(rest) = word.strip_suffix(add) else {
+                return false;
+            };
+            if rest.is_empty() && !strip.is_empty() && !self.aff.fullstrip {
+                return false;
+            }
+            if check_cond && !self.aff.conditions.matches_suffix_parts(rule.cond, rest, strip) {
+                return false;
+            }
+            out.clear();
+            out.push_str(rest);
+            out.push_str(strip);
+        }
+        true
+    }
+
+    fn check_one_affix(
+        &self,
+        word: &str,
+        is_prefix: bool,
+        opts: CheckOpts,
+        stem: &mut String,
+    ) -> CheckHit {
+        let (primary, empty) = self.aff.table(is_prefix).candidates(Self::edge_byte(word, is_prefix));
+        for &rule in primary.iter().chain(empty.iter()) {
+            let cont = self.words.flags().get(rule.cont_flags);
+            if self.aff.is_circumfix(cont) || self.aff.is_needaffix(cont) {
+                continue;
+            }
+            if opts.for_suggest && self.aff.is_nosuggest(cont) {
+                continue;
+            }
+            if !self.strip_rule(word, rule, is_prefix, true, stem) {
+                continue;
+            }
+            let hit = self.match_stem(stem, cont, &[], opts, |sf| contains_flag(sf, rule.flag));
+            if hit != CheckHit::Miss {
+                return hit;
+            }
+        }
+        CheckHit::Miss
+    }
+
+    fn check_pfx_sfx(
+        &self,
+        word: &str,
+        opts: CheckOpts,
+        mid: &mut String,
+        stem: &mut String,
+        budget: &mut usize,
+    ) -> CheckHit {
+        let (p_pri, p_emp) = self.aff.prefixes.candidates(Self::edge_byte(word, true));
+        for &pfx in p_pri.iter().chain(p_emp.iter()) {
+            if !pfx.cross {
+                continue;
+            }
+            let p_cont = self.words.flags().get(pfx.cont_flags);
+            if opts.for_suggest && self.aff.is_nosuggest(p_cont) {
+                continue;
+            }
+            if !self.strip_rule(word, pfx, true, false, mid) {
+                continue;
+            }
+            let p_cf = self.aff.is_circumfix(p_cont);
+            let p_need = self.aff.is_needaffix(p_cont);
+            let (s_pri, s_emp) = self.aff.suffixes.candidates(Self::edge_byte(mid, false));
+            for &sfx in s_pri.iter().chain(s_emp.iter()) {
+                if !sfx.cross {
+                    continue;
+                }
+                if *budget == 0 {
+                    return CheckHit::Miss;
+                }
+                *budget -= 1;
+                let s_cont = self.words.flags().get(sfx.cont_flags);
+                let s_need = self.aff.is_needaffix(s_cont);
+                if (p_need && s_need) || p_cf != self.aff.is_circumfix(s_cont) {
+                    continue;
+                }
+                if opts.for_suggest && self.aff.is_nosuggest(s_cont) {
+                    continue;
+                }
+                if !self.strip_rule(mid, sfx, false, true, stem) {
+                    continue;
+                }
+                let p_outer = !p_need && self.aff.conditions.matches_prefix(pfx.cond, mid);
+                let s_outer = !s_need && self.aff.conditions.matches_prefix(pfx.cond, stem);
+                if !p_outer && !s_outer {
+                    continue;
+                }
+                let s_has_p = contains_flag(s_cont, pfx.flag);
+                let p_has_s = contains_flag(p_cont, sfx.flag);
+                let hit = self.match_stem(stem, p_cont, s_cont, opts, |sf| {
+                    let has_p = contains_flag(sf, pfx.flag);
+                    let has_s = contains_flag(sf, sfx.flag);
+                    (p_outer && has_s && (s_has_p || has_p))
+                        || (s_outer && has_p && (p_has_s || has_s))
+                });
+                if hit != CheckHit::Miss {
+                    return hit;
+                }
+            }
+        }
+        CheckHit::Miss
+    }
+
+    fn check_same_twofold(
+        &self,
+        word: &str,
+        is_prefix: bool,
+        opts: CheckOpts,
+        mid: &mut String,
+        stem: &mut String,
+        budget: &mut usize,
+    ) -> CheckHit {
+        let table = self.aff.table(is_prefix);
+        let (o_pri, o_emp) = table.candidates(Self::edge_byte(word, is_prefix));
+        for &outer in o_pri.iter().chain(o_emp.iter()) {
+            let o_cont = self.words.flags().get(outer.cont_flags);
+            if self.aff.is_circumfix(o_cont) || self.aff.is_needaffix(o_cont) {
+                continue;
+            }
+            if opts.for_suggest && self.aff.is_nosuggest(o_cont) {
+                continue;
+            }
+            if !self.strip_rule(word, outer, is_prefix, true, mid) {
+                continue;
+            }
+            let (i_pri, i_emp) = table.candidates(Self::edge_byte(mid, is_prefix));
+            for &inner in i_pri.iter().chain(i_emp.iter()) {
+                if *budget == 0 {
+                    return CheckHit::Miss;
+                }
+                *budget -= 1;
+                let i_cont = self.words.flags().get(inner.cont_flags);
+                if !contains_flag(i_cont, outer.flag) || self.aff.is_circumfix(i_cont) {
+                    continue;
+                }
+                if opts.for_suggest && self.aff.is_nosuggest(i_cont) {
+                    continue;
+                }
+                if !self.strip_rule(mid, inner, is_prefix, true, stem) {
+                    continue;
+                }
+                let hit =
+                    self.match_stem(stem, i_cont, o_cont, opts, |sf| contains_flag(sf, inner.flag));
+                if hit != CheckHit::Miss {
+                    return hit;
+                }
+            }
+        }
+        CheckHit::Miss
+    }
+
+    fn match_stem(
+        &self,
+        stem: &str,
+        cont_a: &[Flag],
+        cont_b: &[Flag],
+        opts: CheckOpts,
+        linked: impl Fn(&[Flag]) -> bool,
+    ) -> CheckHit {
+        let mut hit = CheckHit::Miss;
+        self.words.for_each_flags(stem, |sflags| {
+            if !linked(sflags) {
+                return false;
+            }
+            if self.aff.is_forbidden(sflags)
+                || self.aff.is_forbidden(cont_a)
+                || self.aff.is_forbidden(cont_b)
+            {
+                hit = CheckHit::Forbidden;
+                return true;
+            }
+            if self.stem_flags_allowed(sflags, cont_a, cont_b, opts) {
+                hit = CheckHit::Valid;
+            }
+            false
+        });
+        hit
+    }
+
+    #[inline]
+    fn stem_flags_allowed(
+        &self,
+        sflags: &[Flag],
+        cont_a: &[Flag],
+        cont_b: &[Flag],
+        opts: CheckOpts,
+    ) -> bool {
+        if opts.for_suggest && self.aff.is_nosuggest(sflags) {
+            return false;
+        }
+        if opts.reject_keepcase && self.aff.is_keepcase(sflags) {
+            return false;
+        }
+        self.aff.compound_ok_multi(sflags, cont_a, cont_b, opts.compound)
+    }
+
+    fn check_compound(
+        &self,
+        word: &str,
+        depth: usize,
+        reject_keepcase: bool,
+        for_suggest: bool,
+        steps: &mut usize,
+    ) -> bool {
+        let min_len = self.aff.compound_min;
+        let total_chars = word.chars().count();
+        if total_chars < min_len.saturating_mul(2) {
+            return false;
+        }
+        let left_pos = if depth == 0 {
+            CompoundPos::Begin
+        } else {
+            CompoundPos::Middle
+        };
+        let mut char_idx = 0usize;
+        for (byte_idx, _) in word.char_indices() {
+            if char_idx >= min_len && total_chars - char_idx >= min_len {
+                if *steps == 0 {
+                    return false;
+                }
+                *steps -= 1;
+                let left = &word[..byte_idx];
+                let right = &word[byte_idx..];
+                let mut part_opts = CheckOpts { reject_keepcase, for_suggest, compound: left_pos, allow_compound: false };
+                if self.check_single(left, part_opts) == CheckHit::Valid {
+                    part_opts.compound = CompoundPos::End;
+                    if self.check_single(right, part_opts) == CheckHit::Valid {
+                        return true;
+                    }
+                    if depth + 2 < MAX_COMPOUND_PARTS
+                        && total_chars - char_idx >= min_len.saturating_mul(2)
+                        && self.check_compound(right, depth + 1, reject_keepcase, for_suggest, steps)
+                    {
+                        return true;
+                    }
+                }
+            }
+            char_idx += 1;
+        }
+        false
+    }
+}

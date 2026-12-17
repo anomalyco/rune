@@ -1,14 +1,13 @@
 //! Win32 keyboard layout translation cache (`ToUnicodeEx` 256-VK table) and modifier queries.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use bitflags::bitflags;
-use windows::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use rune_alloc::bitflags;
+use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
     VIRTUAL_KEY, VK_ACCEPT, VK_ADD, VK_APPS, VK_ATTN, VK_BACK, VK_BROWSER_BACK,
     VK_BROWSER_FAVORITES, VK_BROWSER_FORWARD, VK_BROWSER_HOME, VK_BROWSER_REFRESH,
@@ -44,27 +43,33 @@ pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
 /// avoiding an 8–10 ms stall on the first key or mouse event.
 pub(crate) fn warm_layout(thread_id: u32) {
     // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for current thread).
-    let hkl = unsafe { GetKeyboardLayout(thread_id) }.0 as usize as u64;
-    if layout_cache().lock().unwrap_or_else(|e| e.into_inner()).layouts.contains_key(&hkl) {
+    let hkl = unsafe { GetKeyboardLayout(thread_id) } as usize as u64;
+    let cached = layout_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .layouts
+        .contains_key(&hkl);
+    if cached {
         return;
     }
-    let layout = LayoutCache::prepare_layout(hkl);
-    layout_cache().lock().unwrap_or_else(|e| e.into_inner()).layouts.entry(hkl).or_insert(layout);
+    let layout = Arc::new(LayoutCache::prepare_layout(hkl));
+    let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.layouts.entry(hkl).or_insert(layout);
 }
 
 #[inline]
 pub(crate) fn hkl_from_u64(locale_id: u64) -> HKL {
-    HKL(std::ptr::without_provenance_mut::<c_void>(locale_id as usize))
+    std::ptr::without_provenance_mut::<c_void>(locale_id as usize)
 }
 
 fn key_pressed(vkey: VIRTUAL_KEY) -> bool {
     // SAFETY: `GetKeyState` queries the thread's synchronous key state table.
-    unsafe { (GetKeyState(i32::from(vkey.0)) as u16 & 0x8000) != 0 }
+    unsafe { (GetKeyState(i32::from(vkey)) as u16 & 0x8000) != 0 }
 }
 
 fn key_toggled(vkey: VIRTUAL_KEY) -> bool {
     // SAFETY: `GetKeyState` queries the thread's synchronous toggle bit.
-    unsafe { (GetKeyState(i32::from(vkey.0)) & 0x01) != 0 }
+    unsafe { (GetKeyState(i32::from(vkey)) & 0x01) != 0 }
 }
 
 const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
@@ -101,7 +106,7 @@ bitflags! {
 
 impl WindowsModifiers {
     pub(crate) fn active_modifiers(key_state: &[u8; 256]) -> Self {
-        let down = |vk: VIRTUAL_KEY| (key_state[usize::from(vk.0)] & 0x80) != 0;
+        let down = |vk: VIRTUAL_KEY| (key_state[usize::from(vk)] & 0x80) != 0;
         let mut result = Self::empty();
         if down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT) {
             result.insert(Self::SHIFT);
@@ -112,7 +117,7 @@ impl WindowsModifiers {
         if down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU) {
             result.insert(Self::ALT);
         }
-        if (key_state[usize::from(VK_CAPITAL.0)] & 0x01) != 0 {
+        if (key_state[usize::from(VK_CAPITAL)] & 0x01) != 0 {
             result.insert(Self::CAPS_LOCK);
         }
         result
@@ -120,30 +125,30 @@ impl WindowsModifiers {
 
     pub(crate) fn apply_to_kbd_state(self, key_state: &mut [u8; 256]) {
         if self.intersects(Self::SHIFT) {
-            key_state[usize::from(VK_SHIFT.0)] |= 0x80;
+            key_state[usize::from(VK_SHIFT)] |= 0x80;
         } else {
-            key_state[usize::from(VK_SHIFT.0)] &= !0x80;
-            key_state[usize::from(VK_LSHIFT.0)] &= !0x80;
-            key_state[usize::from(VK_RSHIFT.0)] &= !0x80;
+            key_state[usize::from(VK_SHIFT)] &= !0x80;
+            key_state[usize::from(VK_LSHIFT)] &= !0x80;
+            key_state[usize::from(VK_RSHIFT)] &= !0x80;
         }
         if self.intersects(Self::CONTROL) {
-            key_state[usize::from(VK_CONTROL.0)] |= 0x80;
+            key_state[usize::from(VK_CONTROL)] |= 0x80;
         } else {
-            key_state[usize::from(VK_CONTROL.0)] &= !0x80;
-            key_state[usize::from(VK_LCONTROL.0)] &= !0x80;
-            key_state[usize::from(VK_RCONTROL.0)] &= !0x80;
+            key_state[usize::from(VK_CONTROL)] &= !0x80;
+            key_state[usize::from(VK_LCONTROL)] &= !0x80;
+            key_state[usize::from(VK_RCONTROL)] &= !0x80;
         }
         if self.intersects(Self::ALT) {
-            key_state[usize::from(VK_MENU.0)] |= 0x80;
+            key_state[usize::from(VK_MENU)] |= 0x80;
         } else {
-            key_state[usize::from(VK_MENU.0)] &= !0x80;
-            key_state[usize::from(VK_LMENU.0)] &= !0x80;
-            key_state[usize::from(VK_RMENU.0)] &= !0x80;
+            key_state[usize::from(VK_MENU)] &= !0x80;
+            key_state[usize::from(VK_LMENU)] &= !0x80;
+            key_state[usize::from(VK_RMENU)] &= !0x80;
         }
         if self.intersects(Self::CAPS_LOCK) {
-            key_state[usize::from(VK_CAPITAL.0)] |= 0x01;
+            key_state[usize::from(VK_CAPITAL)] |= 0x01;
         } else {
-            key_state[usize::from(VK_CAPITAL.0)] &= !0x01;
+            key_state[usize::from(VK_CAPITAL)] &= !0x01;
         }
     }
 
@@ -172,7 +177,7 @@ impl Layout {
         vkey: VIRTUAL_KEY,
         physical_key: &PhysicalKey,
     ) -> Key {
-        let native_code = NativeKey::Windows(vkey.0);
+        let native_code = NativeKey::Windows(vkey);
         if vkey != VK_MENU {
             let non_char =
                 vkey_to_non_char_key(vkey, native_code.clone(), self.hkl, self.has_alt_graph);
@@ -181,10 +186,10 @@ impl Layout {
             }
         }
         if num_lock_on {
-            if let Some(key) = self.numlock_on_keys.get(&vkey.0) {
+            if let Some(key) = self.numlock_on_keys.get(&vkey) {
                 return key.clone();
             }
-        } else if let Some(key) = self.numlock_off_keys.get(&vkey.0) {
+        } else if let Some(key) = self.numlock_off_keys.get(&vkey) {
             return key.clone();
         }
         if let PhysicalKey::Code(code) = physical_key {
@@ -200,47 +205,34 @@ impl Layout {
 
 #[derive(Default)]
 pub(crate) struct LayoutCache {
-    pub(crate) layouts: HashMap<u64, Layout>,
+    pub(crate) layouts: HashMap<u64, Arc<Layout>>,
 }
 
 impl LayoutCache {
-    pub(crate) fn get_current_layout(&mut self) -> (u64, &Layout) {
+    /// Returns the cached keyboard [`Layout`] for the calling thread without holding
+    /// [`layout_cache`] across any Win32 call (`GetKeyboardLayout`, `MapVirtualKeyExW`,
+    /// `ToUnicodeEx`).
+    pub(crate) fn current_layout() -> Arc<Layout> {
         // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active HKL.
-        let locale_id = unsafe { GetKeyboardLayout(0) }.0 as usize as u64;
-        match self.layouts.entry(locale_id) {
-            Entry::Occupied(entry) => (locale_id, entry.into_mut()),
-            Entry::Vacant(entry) => {
-                let layout = Self::prepare_layout(locale_id);
-                (locale_id, entry.insert(layout))
-            }
+        let locale_id = unsafe { GetKeyboardLayout(0) } as usize as u64;
+        let cached = layout_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .layouts
+            .get(&locale_id)
+            .cloned();
+        if let Some(layout) = cached {
+            return layout;
         }
+        let prepared = Arc::new(Self::prepare_layout(locale_id));
+        let mut cache = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(cache.layouts.entry(locale_id).or_insert(prepared))
     }
 
     /// Reads current modifier and lock states (`SHIFT`, `CONTROL`, `ALT`, `SUPER`, `CAPS_LOCK`,
     /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`) without holding `LAYOUT_CACHE` across Win32 calls.
     pub(crate) fn current_mods() -> ModifiersState {
-        // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active HKL without locking.
-        let locale_id = unsafe { GetKeyboardLayout(0) }.0 as usize as u64;
-        let cached_altgr = layout_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .layouts
-            .get(&locale_id)
-            .map(|l| l.has_alt_graph);
-        let has_alt_graph = match cached_altgr {
-            Some(v) => v,
-            None => {
-                let prepared = Self::prepare_layout(locale_id);
-                let v = prepared.has_alt_graph;
-                layout_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .layouts
-                    .entry(locale_id)
-                    .or_insert(prepared);
-                v
-            }
-        };
+        let has_alt_graph = Self::current_layout().has_alt_graph;
         let filter_out_altgr = has_alt_graph && key_pressed(VK_RMENU);
         let mut mods = ModifiersState::empty();
         mods.set(ModifiersState::SHIFT, key_pressed(VK_SHIFT));
@@ -267,30 +259,30 @@ impl LayoutCache {
 
         for vk in 0..256u32 {
             // SAFETY: valid VK, map type, and HKL handle.
-            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl) };
             if scancode == 0 {
                 continue;
             }
             let PhysicalKey::Code(keycode) = from_win32_scancode(scancode) else { continue };
-            let vkey = VIRTUAL_KEY(vk as u16);
+            let vkey = vk as u16;
             if !is_numpad_specific(vkey) && numpad_keycodes().contains(&keycode) {
                 let map_vkey = keycode_to_vkey(keycode, locale_id);
-                if map_vkey.0 == 0 {
+                if map_vkey == 0 {
                     continue;
                 }
-                let val = vkey_to_non_char_key(vkey, NativeKey::Windows(vkey.0), locale_id, false);
+                let val = vkey_to_non_char_key(vkey, NativeKey::Windows(vkey), locale_id, false);
                 if !matches!(val, Key::Unidentified(_)) {
-                    layout.numlock_off_keys.insert(map_vkey.0, val);
+                    layout.numlock_off_keys.insert(map_vkey, val);
                 }
             }
         }
 
         for &vkey in &NUMPAD_VKEYS {
-            let vk = u32::from(vkey.0);
+            let vk = u32::from(vkey);
             // SAFETY: valid VK, map type, and HKL handle.
-            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+            let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl) };
             if let ToUnicodeResult::Str(s) = Self::to_unicode_string(&key_state, vk, scancode, hkl) {
-                layout.numlock_on_keys.insert(vkey.0, Key::Character(SmolStr::new(s)));
+                layout.numlock_on_keys.insert(vkey, Key::Character(SmolStr::new(s)));
             }
         }
 
@@ -302,14 +294,14 @@ impl LayoutCache {
 
             for vk in 0..256u32 {
                 // SAFETY: valid VK, map type, and HKL handle.
-                let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, Some(hkl)) };
+                let scancode = unsafe { MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, hkl) };
                 if scancode == 0 {
                     continue;
                 }
                 let PhysicalKey::Code(key_code) = from_win32_scancode(scancode) else { continue };
-                let vkey = VIRTUAL_KEY(vk as u16);
+                let vkey = vk as u16;
                 let preliminary =
-                    vkey_to_non_char_key(vkey, NativeKey::Windows(vkey.0), locale_id, false);
+                    vkey_to_non_char_key(vkey, NativeKey::Windows(vkey), locale_id, false);
                 if !matches!(preliminary, Key::Unidentified(_)) {
                     keys_for_mod.insert(key_code, preliminary);
                     continue;
@@ -356,16 +348,31 @@ impl LayoutCache {
         layout
     }
 
-    fn to_unicode_string(key_state: &[u8; 256], vkey: u32, scancode: u32, hkl: HKL) -> ToUnicodeResult {
+    pub(super) fn to_unicode_string(
+        key_state: &[u8; 256],
+        vkey: u32,
+        scancode: u32,
+        hkl: HKL,
+    ) -> ToUnicodeResult {
         let mut buf = [0u16; 8];
+        let preserve_state = preserves_dead_key_state();
+        let flags = if preserve_state { 0x0000_0004 } else { 0 };
         // SAFETY: `key_state` is 256 bytes and `buf` is an 8-element writable UTF-16 slice.
-        let mut len = unsafe { ToUnicodeEx(vkey, scancode, key_state, &mut buf, 0, Some(hkl)) };
+        let mut len = unsafe {
+            ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, flags, hkl)
+        };
         if len < 0 {
-            // Consume the dead key by calling `ToUnicodeEx` again.
+            if preserve_state {
+                return decode_dead_key(&buf, len);
+            }
+            // Consume the dead key by calling `ToUnicodeEx` again on builds lacking `0x4`.
             // SAFETY: same buffer and keyboard state.
-            len = unsafe { ToUnicodeEx(vkey, scancode, key_state, &mut buf, 0, Some(hkl)) };
+            len = unsafe {
+                ToUnicodeEx(vkey, scancode, key_state.as_ptr(), buf.as_mut_ptr(), buf.len() as i32, 0, hkl)
+            };
             if len > 0 {
-                if let Ok(s) = OsString::from_wide(&buf[..len as usize]).into_string() {
+                let count = (len as usize).min(buf.len());
+                if let Ok(s) = OsString::from_wide(&buf[..count]).into_string() {
                     if let Some(ch) = s.chars().next() {
                         return ToUnicodeResult::Dead(Some(ch));
                     }
@@ -374,7 +381,8 @@ impl LayoutCache {
             return ToUnicodeResult::Dead(None);
         }
         if len > 0 {
-            if let Ok(s) = OsString::from_wide(&buf[..len as usize]).into_string() {
+            let count = (len as usize).min(buf.len());
+            if let Ok(s) = OsString::from_wide(&buf[..count]).into_string() {
                 return ToUnicodeResult::Str(s);
             }
         }
@@ -382,10 +390,34 @@ impl LayoutCache {
     }
 }
 
-enum ToUnicodeResult {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(super) enum ToUnicodeResult {
     Str(String),
     Dead(Option<char>),
     None,
+}
+
+pub(super) fn decode_dead_key(buf: &[u16], len: i32) -> ToUnicodeResult {
+    let count = (len.unsigned_abs() as usize).min(buf.len());
+    let ch = char::decode_utf16(buf[..count].iter().copied()).next().and_then(Result::ok);
+    ToUnicodeResult::Dead(ch)
+}
+
+/// Returns whether `ToUnicodeEx` honors `wFlags` bit 2 (`0x4`) without mutating the calling
+/// thread's kernel dead-key state.
+///
+/// Windows 10 Anniversary Update (build 14393) introduced `0x4`; Wine reports build 14393+ while
+/// not reliably honoring bit 2, so fall back to the dead-key-clearing path under Wine.
+#[inline]
+pub(super) fn preserves_dead_key_state_for(build: Option<u32>, is_wine: bool) -> bool {
+    build.is_some_and(|b| b >= 14393) && !is_wine
+}
+
+pub(super) fn preserves_dead_key_state() -> bool {
+    preserves_dead_key_state_for(
+        crate::win32::dark_mode::win10_build_version(),
+        crate::win32::dll::is_wine(),
+    )
 }
 
 fn is_numpad_specific(vk: VIRTUAL_KEY) -> bool {
@@ -499,7 +531,7 @@ fn keycode_to_vkey(keycode: KeyCode, hkl: u64) -> VIRTUAL_KEY {
         KeyCode::F22 => VK_F22,
         KeyCode::F23 => VK_F23,
         KeyCode::F24 => VK_F24,
-        _ => VIRTUAL_KEY(0),
+        _ => 0,
     }
 }
 

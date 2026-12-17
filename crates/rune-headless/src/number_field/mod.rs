@@ -6,6 +6,7 @@ mod codec;
 mod controlled;
 mod decimal;
 mod draft;
+mod grouping;
 mod handles;
 mod integers;
 mod scrub;
@@ -15,13 +16,17 @@ mod wiring;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{BoolHandler, El, KeyEvent, KeyHandler, TextEdit, TextStyle, Tx, row, text_input};
+use rune::{
+    Autofill, BoolHandler, Direction, El, InputBudget, InputMode, KeyEvent, KeyHandler, TextEdit,
+    TextStyle, Tx, row, text_input,
+};
 
 pub use self::codec::{
     CodecCommitOutcome, CodecDraft, NumberFieldCodec, apply_codec_input_change, apply_codec_scrub,
     commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
 };
 pub use self::decimal::FixedDecimalCodec;
+pub use rune::DecimalSymbols;
 pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
 pub use self::handles::{
     NumberFieldLens, NumberFieldScrubHandler, NumberFieldScrubTextHandler, NumberFieldTextHandler,
@@ -54,6 +59,7 @@ pub struct NumberFieldState {
     pub(super) draft: DraftState,
     pub(super) scrub: ScrubState,
     pub(super) codec_scrub: CodecScrubState,
+    last_controlled: Option<self::controlled::Controlled>,
 }
 
 impl NumberFieldState {
@@ -72,6 +78,7 @@ impl NumberFieldState {
             draft: DraftState::Synced,
             scrub: ScrubState::Idle,
             codec_scrub: CodecScrubState::Idle,
+            last_controlled: None,
         }
     }
 
@@ -89,6 +96,7 @@ impl NumberFieldState {
             draft: DraftState::Synced,
             scrub: ScrubState::Idle,
             codec_scrub: CodecScrubState::Idle,
+            last_controlled: None,
         }
     }
 
@@ -160,6 +168,15 @@ impl NumberFieldState {
     /// outside configured bounds before commit.
     pub fn is_invalid(&self) -> bool {
         self.draft.is_invalid()
+    }
+
+    /// Whether `self.value` is authoritative and `self.edit.text` has not been edited since
+    /// construction or the last settled value (so locale switches never misparse stale ASCII
+    /// `"1.5"` under a dot-grouped locale like `de-DE`).
+    pub(super) fn is_pristine(&self) -> bool {
+        matches!(self.draft, DraftState::Synced)
+            && self.value.is_some()
+            && self.committed_text.as_deref() == Some(self.edit.text.as_str())
     }
 
     /// Programmatically sets the value and updates the editor text to match, clearing any draft
@@ -304,15 +321,22 @@ pub struct NumberField {
     decimals: Option<u8>,
     fixed_decimals: bool,
     allow_empty: bool,
+    preserve_invalid_draft: bool,
     decimal_separator: char,
     alternate_decimal_separator: Option<char>,
+    grouping_separator: Option<char>,
     controlled: Option<self::controlled::Controlled>,
     select_all_on_focus: Option<bool>,
+    input_budget: Option<InputBudget>,
+    input_mode: Option<InputMode>,
+    autofill: Option<Autofill>,
+    dir: Option<Direction>,
     label: Option<String>,
     placeholder: Option<String>,
     description: Option<String>,
     invalid: bool,
     read_only: bool,
+    required: Option<bool>,
     disabled: bool,
     scrub: bool,
     scrub_rate: f32,
@@ -345,15 +369,22 @@ impl NumberField {
             decimals: None,
             fixed_decimals: false,
             allow_empty: true,
+            preserve_invalid_draft: false,
             decimal_separator: '.',
             alternate_decimal_separator: None,
+            grouping_separator: None,
             controlled: None,
             select_all_on_focus: None,
+            input_budget: None,
+            input_mode: None,
+            autofill: None,
+            dir: None,
             label: None,
             placeholder: None,
             description: None,
             invalid: false,
             read_only: false,
+            required: None,
             disabled: false,
             scrub: false,
             scrub_rate: DEFAULT_SCRUB_RATE,
@@ -428,6 +459,26 @@ impl NumberField {
         self
     }
 
+    /// Sets the optional thousands-grouping separator formatted on commit/step/scrub/idle sync
+    /// and accepted during input (default `None`).
+    pub fn grouping_separator(mut self, sep: Option<char>) -> Self {
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(sep);
+        self
+    }
+
+    /// Applies both decimal and grouping separators from `symbols`.
+    pub fn decimal_symbols(mut self, symbols: DecimalSymbols) -> Self {
+        self.decimal_separator = self::spec::sanitize_decimal_separator(symbols.decimal);
+        self.grouping_separator = self::grouping::sanitize_grouping_separator(symbols.grouping);
+        self
+    }
+
+    /// Derives decimal and grouping separators from a BCP 47 or POSIX locale tag via
+    /// [`DecimalSymbols::from_locale`].
+    pub fn locale(self, locale: &str) -> Self {
+        self.decimal_symbols(DecimalSymbols::from_locale(locale))
+    }
+
     /// Binds a canonical external numeric value while leaving app-owned [`NumberFieldState`]
     /// explicit: renders `value` while unfocused and not scrubbing, and lazily syncs state before
     /// focus, edit, step, scrub, or assistive updates without overwriting active drafts.
@@ -453,6 +504,20 @@ impl NumberField {
         page_step(step: f64);
         /// Sets the maximum fractional decimal places (0 for integers).
         decimals(decimals: u8);
+        /// Marks the spinbutton as required before submitting (`aria-required`,
+        /// [`El::required`](rune::El::required)). Unset by default.
+        required(required: bool);
+        /// Sets an explicit length budget on the inner editor
+        /// ([`El::input_budget`](rune::El::input_budget)).
+        input_budget(budget: InputBudget);
+        /// Sets the virtual keyboard layout / input mode hint on the inner editor
+        /// ([`El::input_mode`](rune::El::input_mode)).
+        input_mode(mode: InputMode);
+        /// Sets the browser and OS autofill hint on the inner editor
+        /// ([`El::autofill`](rune::El::autofill)).
+        autofill(hint: Autofill);
+        /// Sets the text direction on the inner editor ([`El::dir`](rune::El::dir)).
+        dir(dir: Direction);
         /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
         /// leaving pointer clicks to place the caret where clicked. Off by default.
         select_all_on_focus(on: bool);
@@ -475,6 +540,11 @@ impl NumberField {
         fixed_decimals(fixed: bool);
         /// Whether clearing the field yields `None` (default `true`).
         allow_empty(allow: bool);
+        /// When `true`, committing an invalid, disallowed-empty, out-of-bounds, excess-decimals,
+        /// or non-committable intermediate (`"-"`, `"."`) draft on blur or `Enter` keeps the
+        /// user's text untouched and marks the field invalid instead of clamping or reverting.
+        /// Default `false`.
+        preserve_invalid_draft(preserve: bool);
         /// Marks the field invalid (combined with [`NumberFieldState::is_invalid`] when enabled).
         invalid(invalid: bool);
         /// Marks the field read-only (focusable/selectable, no editing/stepping/scrubbing handlers).
@@ -572,9 +642,19 @@ impl NumberField {
     /// layouts.
     pub fn wiring(self) -> NumberFieldWiring {
         let spec = self.spec();
+        let grouping = self.grouping_separator;
         let mut state = self.state;
         if let Some(ctrl) = &self.controlled {
-            self::controlled::sync_if_idle(&mut state, ctrl, spec, self.codec.as_deref());
+            self::controlled::sync_if_idle(
+                &mut state,
+                ctrl,
+                spec,
+                grouping,
+                self.codec.as_deref(),
+                self.preserve_invalid_draft,
+            );
+        } else if self.codec.is_none() && !state.is_focused() && !state.is_scrubbing() {
+            spec.sync_pristine_with_grouping(&mut state, grouping);
         }
         let (value, at_min, at_max, a11y_bounds, a11y_step) = match &self.codec {
             Some(codec) => {
@@ -596,8 +676,8 @@ impl NumberField {
             }
             None => (
                 state.value,
-                spec.at_min(&state),
-                spec.at_max(&state),
+                spec.at_min_with_grouping(&state, grouping),
+                spec.at_max_with_grouping(&state, grouping),
                 spec.finite_bounds(),
                 Some(spec.step),
             ),
@@ -605,10 +685,16 @@ impl NumberField {
         let invalid = (self.invalid || state.is_invalid()) && !self.disabled;
         NumberFieldWiring {
             spec,
+            grouping_separator: grouping,
             codec: self.codec,
             display_edit: state.edit,
             controlled: self.controlled,
+            preserve_invalid_draft: self.preserve_invalid_draft,
             select_all_on_focus: self.select_all_on_focus,
+            input_budget: self.input_budget,
+            input_mode: self.input_mode,
+            autofill: self.autofill,
+            dir: self.dir,
             value,
             a11y_bounds,
             a11y_step,
@@ -616,6 +702,7 @@ impl NumberField {
             at_max,
             invalid,
             read_only: self.read_only,
+            required: self.required,
             disabled: self.disabled,
             scrub: self.scrub,
             scrub_rate: normalize_scrub_rate(self.scrub_rate),
@@ -685,3 +772,7 @@ mod controlled_tests;
 #[cfg(test)]
 #[path = "opt_tests.rs"]
 mod opt_tests;
+
+#[cfg(test)]
+#[path = "locale_tests.rs"]
+mod locale_tests;

@@ -1,0 +1,1 @@
+- Avoid pushing and dropping three per-frame WebGPU error scopes inside `WebGpuSurface::get_current_texture`, eliminating 3 promise/microtask allocations per frame and allowing post-configure `acquire_texture` scopes and `uncapturederror` watches to observe swapchain errors directly.

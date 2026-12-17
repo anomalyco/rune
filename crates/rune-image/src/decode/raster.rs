@@ -1,5 +1,5 @@
-//! Still raster image decoding directly through format codecs (`png`, `zune-jpeg`, `image-webp`,
-//! `gif`, pure-Rust `bmp`/`ico`, plus opt-in `image/exr`), disabled-codec error reporting, and
+//! Still raster image decoding directly through first-party format codecs (`rune-codecs`,
+//! `rune-jpeg`, `rune-webp`, pure-Rust `bmp`/`ico`, plus opt-in `rune-exr`), disabled-codec error
 //! single-format PNG decode helpers.
 
 #[cfg(all(
@@ -88,6 +88,16 @@ impl std::ops::Index<usize> for RgbaPixel {
     }
 }
 
+#[inline]
+pub(crate) fn checked_pixel_offset(width: u32, height: u32, x: u32, y: u32) -> Option<usize> {
+    if x >= width || y >= height {
+        return None;
+    }
+    let pixel = u64::from(y).checked_mul(u64::from(width))?.checked_add(u64::from(x))?;
+    let byte = pixel.checked_mul(4)?;
+    usize::try_from(byte).ok()
+}
+
 impl RgbaImage {
     #[inline]
     #[allow(dead_code)]
@@ -121,9 +131,23 @@ impl RgbaImage {
     }
 
     #[inline]
+    #[track_caller]
     pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
-        let off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
-        RgbaPixel([self.data[off], self.data[off + 1], self.data[off + 2], self.data[off + 3]])
+        let Some(off) = checked_pixel_offset(self.width, self.height, x, y) else {
+            panic!(
+                "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",
+                self.width, self.height
+            );
+        };
+        let Some(px) = off.checked_add(4).and_then(|end| self.data.get(off..end)) else {
+            panic!(
+                "pixel buffer too short ({} bytes) for coordinates ({x}, {y}) in {}x{} image",
+                self.data.len(),
+                self.width,
+                self.height
+            );
+        };
+        RgbaPixel([px[0], px[1], px[2], px[3]])
     }
 
     #[inline]
@@ -278,6 +302,34 @@ pub(super) fn decode_still_raster_with_limits(
     )))
 }
 
+/// Cross-platform decoder for embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG
+/// documents (works identically on native and browser `wasm32` when `svg-raster` is enabled).
+#[cfg(feature = "svg-raster")]
+pub(crate) fn decode_svg_embedded_raster(
+    bytes: &[u8],
+    budget: ImageLimits,
+) -> Result<DecodedRgba, ImageError> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return super::png::decode_png_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return super::jpeg::decode_jpeg_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return super::webp::decode_webp_alive(bytes, budget, None, &|| true)
+            .expect("always alive")
+            .map(StillRaster::into_rgba);
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return super::gif::decode_gif(bytes, budget, None);
+    }
+    Err(ImageError("unsupported or unrecognized embedded SVG raster format".into()))
+}
+
 #[cfg(any(
     feature = "png",
     all(
@@ -427,84 +479,28 @@ fn decode_exr_still_alive(
     resize: Option<ResizeTarget>,
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<StillRaster, ImageError>> {
-    use ::image::{self as image, ImageDecoder};
-
     if !alive() {
         return None;
     }
-    let exr_budget = if resize.is_some() { budget.for_source_decode() } else { budget };
-    if let Err(e) = crate::exr::dimensions_with_limits(bytes, exr_budget) {
-        return Some(Err(e));
-    }
-
-    let error = |e: image::ImageError| ImageError(e.to_string());
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::OpenExr);
-    let source_side = if resize.is_some() { budget.max_source_side() } else { budget.max_side() };
-    let source_alloc = if resize.is_some() { budget.max_source_alloc() } else { budget.max_alloc() };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(source_side);
-    limits.max_image_height = Some(source_side);
-    limits.max_alloc = Some(source_alloc);
-    reader.limits(limits.clone());
-
-    let mut decoder = match reader.into_decoder().map_err(error) {
+    let decoded = match crate::exr::decode_f32(bytes, budget, resize) {
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    let (dw, dh) = decoder.dimensions();
-    let total_bytes = decoder.total_bytes();
-    if let Some(target) = resize {
-        if !budget.source_fits_dimensions(dw, dh) {
-            return Some(Err(over_budget()));
-        }
-        let (tw, th) = target.dimensions(dw, dh);
-        if !budget.fits(tw, th, 4) || !budget.source_fits_alloc(dw, dh, 4) || total_bytes > source_alloc {
-            return Some(Err(over_budget()));
-        }
-    } else if !budget.fits(dw, dh, 4) || total_bytes > source_alloc {
-        return Some(Err(over_budget()));
-    }
-    if let Err(e) = limits.reserve(total_bytes).map_err(error) {
-        return Some(Err(e));
-    }
-    if let Err(e) = decoder.set_limits(limits).map_err(error) {
-        return Some(Err(e));
-    }
     if !alive() {
         return None;
     }
-
-    let img = match image::DynamicImage::from_decoder(decoder).map_err(error) {
-        Ok(i) => i,
-        Err(e) => return Some(Err(e)),
-    };
-    if !alive() {
-        return None;
-    }
-    let (w, h) = (img.width(), img.height());
+    let (w, h) = (decoded.width, decoded.height);
     let (tw, th) = resize.map_or((w, h), |r| r.dimensions(w, h));
     let intrinsic = resize.filter(|r| r.preserve_intrinsic).map(|_| [w as f32, h as f32]);
     if (tw, th) != (w, h) {
-        let (sw, sh, rgba) = match img {
-            image::DynamicImage::ImageRgb32F(rgb) => {
-                match crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw(), tw, th) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            image::DynamicImage::ImageRgba32F(rgba) => {
-                match crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw(), tw, th) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            other => {
-                let raw = other.into_rgba8().into_raw();
-                match mips::downsample_rgba_to_with_max_source_alive(w, h, raw, tw, th, source_side, alive)? {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
+        let res = if decoded.has_alpha {
+            crate::exr::downsample_linear_rgba32f_to_srgb_rgba(w, h, &decoded.samples, tw, th)
+        } else {
+            crate::exr::downsample_linear_rgb32f_to_srgb_rgba(w, h, &decoded.samples, tw, th)
+        };
+        let (sw, sh, rgba) = match res {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
         if !budget.fits(sw, sh, 4) {
             return Some(Err(over_budget()));
@@ -514,20 +510,14 @@ fn decode_exr_still_alive(
         if !budget.fits(w, h, 4) {
             return Some(Err(over_budget()));
         }
-        let raw = match img {
-            image::DynamicImage::ImageRgb32F(rgb) => {
-                match crate::exr::linear_rgb32f_to_srgb_rgba(w, h, rgb.as_raw()) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            image::DynamicImage::ImageRgba32F(rgba) => {
-                match crate::exr::linear_rgba32f_to_srgb_rgba(w, h, rgba.as_raw()) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            other => other.into_rgba8().into_raw(),
+        let res = if decoded.has_alpha {
+            crate::exr::linear_rgba32f_to_srgb_rgba(w, h, &decoded.samples)
+        } else {
+            crate::exr::linear_rgb32f_to_srgb_rgba(w, h, &decoded.samples)
+        };
+        let raw = match res {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
         };
         Some(Ok(StillRaster { width: w, height: h, rgba: raw, gamut: ColorGamut::Srgb, intrinsic }))
     }

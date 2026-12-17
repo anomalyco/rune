@@ -501,3 +501,353 @@ fn frame0_prefix_bootstrap_skips_heterogeneous_heights_and_hydrates_lazy_lists_a
         "once hydrated, VirtualFill::Lazy must stop idle overscan fills"
     );
 }
+
+#[test]
+fn frame0_prefix_bootstrap_scroll_into_view_and_center_hydrate_beyond_prefix_only() {
+    const COUNT: usize = 1000;
+    const VIEW_H: f32 = 300.0;
+    const ROW_H: f32 = 30.0;
+    let path = "vp/rows";
+
+    #[derive(Clone, Copy)]
+    enum MountReveal {
+        IntoView(&'static str),
+        Center(&'static str),
+    }
+
+    fn mount_view(mode: &MountReveal, _: &mut Cx<MountReveal>) -> El {
+        let mode = *mode;
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &MountReveal, i| Cow::Owned(format!("r-{i}")),
+                |_: &MountReveal, _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            );
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_mount(move |_: &mut MountReveal, tx| {
+                match mode {
+                    MountReveal::IntoView(key) => tx.scroll_into_view(key),
+                    MountReveal::Center(key) => tx.scroll_center(key),
+                }
+                tx.live_only();
+            })
+            .child(list)
+    }
+
+    // 1. Frame-0 `on_mount` `live_only` + `scroll_into_view("r-500")` hydrates and mounts row 500.
+    let mut rt_view = Runtime::new(
+        MountReveal::IntoView("r-500"),
+        mount_view,
+        (320.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt_view.frame(0.0);
+    let v = &rt_view.core().commit.virtuals[path];
+    assert_eq!(v.keys.len(), COUNT, "scroll_into_view beyond prefix must hydrate all keys");
+    assert!(!v.has_unhydrated_prefix());
+    assert!(v.range.contains(&500), "row 500 must be mounted: {:?}", v.range);
+    let r500 = rt_view
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-500"))
+        .expect("r-500 mounted");
+    assert!(r500.rect[1] >= -0.5 && r500.rect[3] <= VIEW_H + 0.5, "r-500 visible: {:?}", r500.rect);
+
+    // 2. Frame-0 `on_mount` `live_only` + `scroll_center("r-500")` hydrates and centers row 500.
+    let mut rt_center = Runtime::new(
+        MountReveal::Center("r-500"),
+        mount_view,
+        (320.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    rt_center.frame(0.0);
+    assert_eq!(
+        rt_center.core().commit.virtuals[path].keys.len(),
+        COUNT,
+        "scroll_center beyond prefix must hydrate all keys on Frame 0",
+    );
+    assert!(!rt_center.core().commit.virtuals[path].has_unhydrated_prefix());
+    while rt_center.frame(1.0 / 120.0) {}
+    let v_c = &rt_center.core().commit.virtuals[path];
+    assert!(v_c.range.contains(&500), "row 500 must be mounted: {:?}", v_c.range);
+    let r500_c = rt_center
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("r-500"))
+        .expect("r-500 centered");
+    let expected_top = (VIEW_H - ROW_H) * 0.5;
+    assert!(
+        (r500_c.rect[1] - expected_top).abs() < 1.0,
+        "r-500 must be centered at y={expected_top}, got {:?}",
+        r500_c.rect,
+    );
+
+    // 3. In-prefix reveals (both stationary "r-0" and scrolling "r-10" starting below the 300 pt
+    //    viewport yet mounted inside the Frame-0 prefix guard) keep the prefix unhydrated.
+    for (target, want_offset) in [("r-0", 0.0_f64), ("r-10", 30.0_f64)] {
+        let mut rt_prefix = Runtime::new(
+            MountReveal::IntoView(target),
+            mount_view,
+            (320.0, VIEW_H),
+            Env::new(true, 1.0),
+        );
+        rt_prefix.frame(0.0);
+        let v_p = &rt_prefix.core().commit.virtuals[path];
+        assert!(v_p.has_unhydrated_prefix(), "in-prefix reveal {target} must keep Frame-0 prefix unhydrated");
+        assert!(v_p.keys.len() < 64, "prefix key count for {target} must stay small, got {}", v_p.keys.len());
+        let vp_id = rt_prefix.core().tree.path_ids["vp"];
+        let off = rt_prefix.core().scroll.scrolls[&vp_id].offset;
+        assert!((off - want_offset).abs() < 0.5, "in-prefix reveal {target} expected offset {want_offset}, got {off}");
+        let elem = rt_prefix
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(target))
+            .expect("in-prefix target mounted");
+        assert!(elem.rect[1] >= -0.5 && elem.rect[3] <= VIEW_H + 0.5, "{target} visible: {:?}", elem.rect);
+    }
+
+    // 4. `.virtual_rows_version(1)` + pre-route `update_if(..., false)` hydrates on both reveal and keyed offset.
+    fn versioned_view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            )
+            .virtual_rows_version(1);
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(list)
+    }
+
+    for use_key_offset in [false, true] {
+        let mut rt_ver = Runtime::new((), versioned_view, (320.0, VIEW_H), Env::new(true, 1.0));
+        rt_ver.frame(0.0);
+        assert!(rt_ver.core().commit.virtuals[path].has_unhydrated_prefix());
+        rt_ver.update_if(|_, tx| {
+            if use_key_offset {
+                tx.scroll_key_to("r-500", 30.0);
+            } else {
+                tx.scroll_into_view("r-500");
+            }
+            false
+        });
+        rt_ver.frame(1.0 / 120.0);
+        let vv = &rt_ver.core().commit.virtuals[path];
+        assert_eq!(vv.keys.len(), COUNT, "versioned list (key_offset={use_key_offset}) must hydrate");
+        assert!(!vv.has_unhydrated_prefix());
+        assert!(vv.range.contains(&500), "versioned row 500 must be mounted: {:?}", vv.range);
+    }
+}
+
+#[test]
+fn sibling_resize_preserves_relayout_hysteresis_and_deferred_overscan_budgets() {
+    fn settle<S: 'static>(rt: &mut Runtime<S>) {
+        rt.frame(0.0);
+        for _ in 0..120 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
+
+    fn pinned_relayout_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                20.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(0.5, 0.25);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(40.0))
+    }
+
+    let mut pinned = Runtime::new((), pinned_relayout_view, (300.0, 440.0), Env::new(true, 1.0));
+    settle(&mut pinned);
+    let (rebuilds0, relayouts0) = (pinned.stats.rebuilds, pinned.stats.relayouts);
+    pinned.set_viewport((300.0, 360.0), 1.0);
+    pinned.frame(1.0 / 60.0);
+    assert_eq!(pinned.stats.rebuilds, rebuilds0, "pure viewport shrink must stay on Relayout");
+    assert_eq!(pinned.stats.relayouts, relayouts0 + 1);
+    let vp = pinned.core().commit.virtuals.values().next().expect("pinned list");
+    assert!((vp.viewport - 320.0).abs() < 0.5);
+    assert_eq!(vp.range, 70..100, "Relayout hysteresis keeps the existing overscan range");
+
+    fn unpinned_relayout_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(1.0, 0.5);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(rows),
+            )
+            .child(el().w_full().h(40.0))
+    }
+
+    let mut unpinned = Runtime::new((), unpinned_relayout_view, (300.0, 440.0), Env::new(true, 1.0));
+    unpinned.frame(0.0);
+    unpinned.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 1000.0));
+    settle(&mut unpinned);
+    let (rebuilds0, relayouts0) = (unpinned.stats.rebuilds, unpinned.stats.relayouts);
+    unpinned.set_viewport((300.0, 360.0), 1.0);
+    unpinned.frame(1.0 / 60.0);
+    assert_eq!(unpinned.stats.rebuilds, rebuilds0, "unpinned Relayout must stay within hysteresis");
+    assert_eq!(unpinned.stats.relayouts, relayouts0 + 1);
+    let vu = unpinned.core().commit.virtuals.values().next().expect("unpinned list");
+    assert_eq!(vu.range, 30..90);
+
+    struct Deferred {
+        tab: u8,
+        footer: f32,
+    }
+
+    fn deferred_view(s: &Deferred, _: &mut Cx<Deferred>) -> El {
+        if s.tab == 0 {
+            return col().key("empty").w_full().h_full();
+        }
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &Deferred, i| Cow::Owned(format!("r-{i}")),
+                |_: &Deferred, _| el().w_full().h(20.0),
+            )
+            .virtual_overscan(2.0, 1.75);
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                col()
+                    .key("vp")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::stick_bottom())
+                    .child(rows),
+            )
+            .child(el().w_full().h(s.footer))
+    }
+
+    let mut deferred = Runtime::new(
+        Deferred { tab: 0, footer: 0.0 },
+        deferred_view,
+        (300.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    deferred.frame(0.0);
+    deferred.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let anim1 = deferred.frame(1.0 / 120.0);
+    let v1 = deferred.core().commit.virtuals.values().next().expect("deferred list");
+    assert!(anim1 && v1.has_deferred_overscan_fill(), "fresh pinned tab must defer overscan");
+    assert!(v1.range.len() <= 24, "expected viewport-first mount, got {:?}", v1.range);
+
+    deferred.update(|s, _| s.footer = 80.0);
+    let anim2 = deferred.frame(1.0 / 120.0);
+    let v2 = deferred.core().commit.virtuals.values().next().expect("deferred list after resize");
+    assert!((v2.viewport - 320.0).abs() < 0.5);
+    assert!(anim2 && v2.has_deferred_overscan_fill(), "sibling resize must keep deferred fill active");
+    assert!(
+        v2.range.len() < 40,
+        "sibling resize must stay within PinnedFill budget (full target is 48 rows), got {:?}",
+        v2.range,
+    );
+
+    for _ in 0..30 {
+        if !deferred.frame(1.0 / 120.0) && deferred.wake_deadline().is_none() {
+            break;
+        }
+    }
+    let v3 = deferred.core().commit.virtuals.values().next().expect("settled list");
+    assert!(!v3.has_deferred_overscan_fill());
+    assert_eq!(v3.range, 152..200);
+}
+
+#[test]
+fn target_settled_row_range_matches_eager_undershoot_and_restores_state() {
+    use crate::el::virtual_list::{SelectBudget, VirtualList};
+
+    let mut v = VirtualList::default();
+    v.indexed = true;
+    v.sole_scroll_child = true;
+    v.viewport = 100.0;
+    v.set_estimate(100.0);
+    v.set_overscan(Some((1.0, 0.5)));
+    v.set_fill_mode(crate::VirtualFill::Eager);
+    let _ = v.set_keys((0..50usize).map(|i| format!("r-{i}")).collect(), 1, None);
+    v.select_with(0.0, false, SelectBudget::None, true);
+    v.commit_mounted();
+    v.set_height("r-0", 20.0);
+    v.set_height("r-1", 20.0);
+    v.viewport = 120.0;
+
+    let raw = v.overscan(0.0);
+    let snapshot = |v: &VirtualList| {
+        (
+            v.range.clone(),
+            v.before_f64.to_bits(),
+            v.after_f64.to_bits(),
+            v.layout_gen(),
+            v.anchor.as_ref().map(|(k, o)| (k.as_str().to_owned(), o.to_bits())),
+            v.anchor_offset.map(f64::to_bits),
+        )
+    };
+    let before = snapshot(&v);
+    let probed = super::super::resize_proportion::target_settled_row_range(&mut v, 0.0, false);
+    assert_eq!(snapshot(&v), before, "probe must restore mutated VirtualList fields");
+    assert_eq!(probed, 0..13, "expected eager undershoot projection past {raw:?}");
+    assert!(probed.end > raw.1, "expected eager undershoot expansion past {raw:?}, got {probed:?}");
+    v.select_with(0.0, false, SelectBudget::None, false);
+    assert_eq!(probed, v.mounted_row_range());
+    assert_ne!(v.layout_gen(), before.3);
+}

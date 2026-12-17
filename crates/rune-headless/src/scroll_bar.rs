@@ -29,6 +29,14 @@ impl ThumbGeometry {
     }
 }
 
+fn nonneg_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn nonneg_finite_f64(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 /// Computes the thumb's start offset and length along a track `track_len` points long.
 ///
 /// When `device_pixels > 0.0`, snaps length and position to whole device pixels following
@@ -42,9 +50,15 @@ pub fn thumb_geometry(
     min_thumb: f32,
     device_pixels: f32,
 ) -> ThumbGeometry {
-    if device_pixels > 0.0 {
+    let shown = nonneg_finite(shown);
+    let max = nonneg_finite(max);
+    let offset = nonneg_finite(offset);
+    let track_len = nonneg_finite(track_len);
+    let min_thumb = nonneg_finite(min_thumb);
+    let total = (f64::from(shown) + f64::from(max)).max(1.0);
+    if device_pixels.is_finite() && device_pixels > 0.0 && (track_len * device_pixels).is_finite() {
         let track = (track_len * device_pixels).round();
-        let len = (track * shown / (shown + max).max(1.0))
+        let len = ((f64::from(track) * f64::from(shown) / total) as f32)
             .round()
             .max((min_thumb * device_pixels).round())
             .min(track);
@@ -54,9 +68,14 @@ pub fn thumb_geometry(
             0.0
         };
         let pos = if pos > 0.0 && pos < 1.0 { 1.0 } else { pos.trunc() };
-        return ThumbGeometry { offset: pos / device_pixels, length: len / device_pixels };
+        let snapped = ThumbGeometry { offset: pos / device_pixels, length: len / device_pixels };
+        if snapped.offset.is_finite() && snapped.length.is_finite() {
+            return snapped;
+        }
     }
-    let len = (track_len * shown / (shown + max).max(1.0)).max(min_thumb).min(track_len);
+    let len = ((f64::from(track_len) * f64::from(shown) / total) as f32)
+        .max(min_thumb)
+        .min(track_len);
     let top = if max > 0.0 {
         (track_len - len) * (offset / max).clamp(0.0, 1.0)
     } else {
@@ -73,6 +92,9 @@ pub fn thumb_along(
     axis: usize,
     device_pixels: f32,
 ) -> ThumbGeometry {
+    if axis >= 2 {
+        return ThumbGeometry::default();
+    }
     thumb_geometry(pos.viewport[axis], pos.max[axis], pos.offset[axis], track_len, min_thumb, device_pixels)
 }
 
@@ -89,11 +111,22 @@ pub fn offset_from_thumb(
     min_thumb: f32,
     device_pixels: f32,
 ) -> f32 {
-    let travel = track_len - thumb_geometry(shown, max, current_offset, track_len, min_thumb, device_pixels).length;
-    if travel <= 0.0 {
-        return current_offset;
+    let current = if current_offset.is_finite() { current_offset } else { 0.0 };
+    let track_len = nonneg_finite(track_len);
+    let max = nonneg_finite(max);
+    let travel = track_len
+        - thumb_geometry(shown, max, current, track_len, min_thumb, device_pixels).length;
+    if !travel.is_finite() || travel <= 0.0 {
+        return current;
     }
-    (thumb_offset / travel * max).clamp(0.0, max)
+    if !thumb_offset.is_finite() {
+        return current.clamp(0.0, max);
+    }
+    let next = f64::from(thumb_offset) / f64::from(travel) * f64::from(max);
+    if !next.is_finite() {
+        return current.clamp(0.0, max);
+    }
+    (next as f32).clamp(0.0, max)
 }
 
 /// Maps a desired thumb leading-edge `thumb_offset` back to a clamped scroll offset along `axis`
@@ -106,6 +139,9 @@ pub fn offset_along(
     axis: usize,
     device_pixels: f32,
 ) -> f32 {
+    if axis >= 2 {
+        return 0.0;
+    }
     offset_from_thumb(
         pos.viewport[axis],
         pos.max[axis],
@@ -174,11 +210,19 @@ pub fn classify_track_press(
 /// - During continuous dragging, steps under `0.5 * pitch` move linearly; larger steps snap to
 ///   `(round(|to - shown| / pitch - 0.25) + 0.25) * pitch` in the drag direction.
 pub fn steer_drag(shown: f32, to: f32, last_to: f32, dt: f64, max: f32, pitch: f32) -> f32 {
-    if pitch <= 0.0 || to <= 0.0 || to >= max {
+    let max = nonneg_finite(max);
+    let shown = if shown.is_finite() { shown.clamp(0.0, max) } else { 0.0 };
+    if !to.is_finite() {
+        return shown;
+    }
+    let to = to.clamp(0.0, max);
+    if !pitch.is_finite() || pitch <= 0.0 || to <= 0.0 || to >= max {
         return to;
     }
     if dt >= NUDGE_REST_SECS {
-        return (shown + (to - last_to)).clamp(0.0, max);
+        let last_to = if last_to.is_finite() { last_to } else { to };
+        let next = f64::from(shown) + (f64::from(to) - f64::from(last_to));
+        return next.clamp(0.0, f64::from(max)) as f32;
     }
     let delta = to - shown;
     if delta.abs() < 0.5 * pitch {
@@ -201,8 +245,19 @@ pub fn page_step(visible: f32, pitch: f32) -> Option<f32> {
 
 /// Next clamped scroll offset after paging by one step (`toward`: `-1` toward start, `1` toward end).
 pub fn page_offset(current: f32, max: f32, visible: f32, pitch: f32, toward: i32) -> f32 {
-    let step = page_step(visible, pitch).unwrap_or_else(|| (visible * 0.9).max(1.0));
-    (current + step * toward as f32).clamp(0.0, max.max(0.0))
+    let max = nonneg_finite(max);
+    let current = if current.is_finite() { current.clamp(0.0, max) } else { 0.0 };
+    let visible = nonneg_finite(visible);
+    let pitch = if pitch.is_finite() { pitch } else { 0.0 };
+    let step = page_step(visible, pitch)
+        .filter(|s| s.is_finite())
+        .unwrap_or_else(|| (visible * 0.9).max(1.0));
+    let next = f64::from(current) + f64::from(step) * f64::from(toward);
+    if next.is_finite() {
+        next.clamp(0.0, f64::from(max)) as f32
+    } else {
+        current
+    }
 }
 
 /// WAI-ARIA `scrollbar` attribute descriptor (`aria-orientation`, `aria-valuenow`,
@@ -220,11 +275,13 @@ pub struct ScrollBarAria<'a> {
 impl<'a> ScrollBarAria<'a> {
     /// Creates an ARIA descriptor spanning `0.0..=value_max` at `value_now`.
     pub fn new(orientation: Orientation, value_now: f64, value_max: f64) -> Self {
+        let value_max = nonneg_finite_f64(value_max);
+        let value_now = if value_now.is_finite() { value_now.clamp(0.0, value_max) } else { 0.0 };
         Self {
             orientation,
             value_now,
             value_min: 0.0,
-            value_max: value_max.max(0.0),
+            value_max,
             controls: None,
             label: None,
         }
@@ -236,8 +293,12 @@ impl<'a> ScrollBarAria<'a> {
             Orientation::Horizontal => 0,
             Orientation::Vertical => 1,
         };
-        let max = f64::from(pos.max[axis].max(0.0));
-        let now = f64::from(pos.offset[axis]).clamp(0.0, max);
+        let max = f64::from(nonneg_finite(pos.max[axis]));
+        let now = if pos.offset[axis].is_finite() {
+            f64::from(pos.offset[axis]).clamp(0.0, max)
+        } else {
+            0.0
+        };
         Self::new(orientation, now, max)
     }
 
@@ -381,5 +442,56 @@ mod tests {
         assert_eq!(node["name"], "Document scroll");
         assert_eq!(node["controls"], serde_json::json!(["content-viewport"]));
         assert_eq!(node["range"], serde_json::json!([150.0, 0.0, 600.0, null]));
+    }
+
+    #[test]
+    fn scroll_bar_sanitizes_axis_and_non_finite_inputs() {
+        let mut pos = ScrollPos::default();
+        pos.viewport = [f32::NAN, f32::INFINITY];
+        pos.max = [f32::NEG_INFINITY, f32::NAN];
+        pos.offset = [f32::INFINITY, f32::NAN];
+        assert_eq!(thumb_along(pos, 200.0, 20.0, 2, 1.0), ThumbGeometry::default());
+        assert_eq!(thumb_along(pos, 200.0, 20.0, usize::MAX, 1.0), ThumbGeometry::default());
+        assert_eq!(offset_along(pos, 200.0, 10.0, 20.0, 2, 1.0), 0.0);
+
+        let g_inf = thumb_geometry(200.0, 600.0, 300.0, 200.0, 24.0, f32::INFINITY);
+        assert!((g_inf.length - 50.0).abs() < 1e-4);
+        assert!((g_inf.offset - 75.0).abs() < 1e-4);
+        let g_ovf = thumb_geometry(200.0, 600.0, 300.0, 1e30, 24.0, 1e20);
+        assert!(g_ovf.length.is_finite() && g_ovf.offset.is_finite());
+        let g_nan = thumb_geometry(
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::NAN,
+            f32::NAN,
+        );
+        assert_eq!(g_nan, ThumbGeometry::default());
+        let g_max = thumb_geometry(f32::MAX, f32::MAX, f32::MAX, 200.0, 20.0, 1.0);
+        assert!(g_max.length.is_finite() && g_max.offset.is_finite());
+
+        assert_eq!(offset_from_thumb(0.0, -10.0, 0.0, 200.0, 10.0, 0.0, 0.0), 0.0);
+        assert_eq!(offset_from_thumb(0.0, f32::NAN, 0.0, 200.0, 10.0, 0.0, 0.0), 0.0);
+        assert_eq!(offset_from_thumb(200.0, 600.0, 15.0, 200.0, f32::NAN, 24.0, 0.0), 15.0);
+        assert_eq!(offset_from_thumb(200.0, 600.0, 15.0, 200.0, f32::INFINITY, 24.0, 0.0), 15.0);
+        assert_eq!(offset_from_thumb(200.0, 600.0, f32::NAN, f32::NAN, 10.0, 24.0, 0.0), 0.0);
+
+        assert_eq!(steer_drag(10.0, f32::NAN, 10.0, 0.016, -5.0, 20.0), 0.0);
+        assert_eq!(steer_drag(10.0, 50.0, 10.0, 0.016, f32::NAN, 20.0), 0.0);
+        assert_eq!(steer_drag(10.0, f32::INFINITY, 10.0, 0.016, 500.0, 20.0), 10.0);
+        assert_eq!(steer_drag(10.0, 50.0, 10.0, 0.016, 500.0, f32::NAN), 50.0);
+        assert_eq!(steer_drag(10.0, 50.0, f32::NAN, 0.2, 500.0, 20.0), 10.0);
+
+        assert!(page_offset(f32::NAN, f32::NAN, f32::INFINITY, f32::NAN, 1).is_finite());
+        assert_eq!(page_offset(f32::NAN, -10.0, 100.0, 20.0, 1), 0.0);
+        assert_eq!(page_offset(40.0, 200.0, f32::NAN, f32::INFINITY, 1), 41.0);
+
+        let a = ScrollBarAria::new(Orientation::Vertical, f64::NAN, f64::INFINITY);
+        assert_eq!((a.value_now, a.value_max), (0.0, 0.0));
+        let b = ScrollBarAria::from_scroll_pos(pos, Orientation::Horizontal);
+        assert_eq!((b.value_now, b.value_max), (0.0, 0.0));
+        let c = ScrollBarAria::from_scroll_pos(pos, Orientation::Vertical);
+        assert_eq!((c.value_now, c.value_max), (0.0, 0.0));
     }
 }

@@ -77,9 +77,14 @@ impl<S: 'static> SharedCtx<S> {
             }
             TimelineKeyAction::Escape => {
                 if !matches!(tl.phase(), TimelinePhase::Idle) {
+                    let before = tl.playhead();
                     let txs = tl.cancel_interaction(tx);
+                    let after = tl.playhead();
                     tx.announce("Cancelled timeline edit", LiveRegion::Polite);
                     self.emit_transactions(state, txs, tx);
+                    if after != before {
+                        self.emit_playhead(state, after, tx);
+                    }
                     true
                 } else if tl.clear_selection() {
                     tx.announce("Cleared clip selection", LiveRegion::Polite);

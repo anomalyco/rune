@@ -1,5 +1,5 @@
-use crate::{RECENT, Sample, WINDOW_MS};
-use serde_json::{Value, json};
+use crate::{RECENT, Sample, WINDOW_MS, kv, obj};
+use rune_json::Value;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -65,16 +65,25 @@ impl Stats {
         let ui_allocated_bytes = metric(|s| s.frame.allocated_bytes.map(|n| n as f64));
         let input_to_frame_ms = metric(|s| s.frame.input_to_frame_ms);
         let gpu_ms = metric(|s| s.frame.gpu_ms);
-        json!({"total": self.total, "anomalies": self.anomalies, "log_suppressed": self.suppressed,
-            "lifetime_max_work_ms": self.max_work, "lifetime_max_ui_allocated_bytes": self.max_bytes,
-            "recent_count": self.recent.len(), "timed_count": self.recent.iter().filter(|s| s.frame.work_ms().is_some()).count(),
-            "window_ms": WINDOW_MS, "capacity": RECENT,
-            "work_ms": work_ms,
-            "ui_allocated_bytes": ui_allocated_bytes,
-            "input_to_frame_ms": input_to_frame_ms,
-            "gpu_ms": gpu_ms,
-            "latest": self.recent.back().map(|s| s.json()),
-            "recent_anomalies": self.recent.iter().rev().filter(|s| s.anomaly()).take(20).map(|s| s.json()).collect::<Vec<_>>()})
+        let timed_count = self.recent.iter().filter(|s| s.frame.work_ms().is_some()).count();
+        let recent_anomalies: Vec<Value> = self.recent.iter().rev().filter(|s| s.anomaly()).take(20).map(|s| s.json()).collect();
+        obj([
+            kv("total", self.total),
+            kv("anomalies", self.anomalies),
+            kv("log_suppressed", self.suppressed),
+            kv("lifetime_max_work_ms", self.max_work),
+            kv("lifetime_max_ui_allocated_bytes", self.max_bytes),
+            kv("recent_count", self.recent.len()),
+            kv("timed_count", timed_count),
+            kv("window_ms", WINDOW_MS),
+            kv("capacity", RECENT),
+            kv("work_ms", work_ms),
+            kv("ui_allocated_bytes", ui_allocated_bytes),
+            kv("input_to_frame_ms", input_to_frame_ms),
+            kv("gpu_ms", gpu_ms),
+            kv("latest", self.recent.back().map(|s| s.json())),
+            kv("recent_anomalies", recent_anomalies),
+        ])
     }
 }
 
@@ -89,5 +98,10 @@ fn percentiles_slice(values: &mut [f64]) -> Value {
     }
     values.sort_unstable_by(f64::total_cmp);
     let p = |q: f64| values[((values.len() as f64 * q).ceil() as usize).saturating_sub(1)];
-    json!({"p50": p(0.5), "p95": p(0.95), "max": values.last(), "count": values.len()})
+    obj([
+        kv("p50", p(0.5)),
+        kv("p95", p(0.95)),
+        kv("max", values.last().copied()),
+        kv("count", values.len()),
+    ])
 }

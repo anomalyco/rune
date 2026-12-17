@@ -387,7 +387,7 @@ fn is_valid_ready_dir_name(name: &str, sha256: &str) -> bool {
         && !name.contains("..")
 }
 
-fn parse_pid_prefix(rest: &str) -> Option<u32> {
+pub(super) fn parse_pid_prefix(rest: &str) -> Option<u32> {
     rest.split_once('-')?.0.parse().ok()
 }
 
@@ -628,10 +628,17 @@ pub fn sweep_old_stages(stage_root: &Path, updates_dir: &Path) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !entry
-            .file_type()
-            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-        {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            super::env::sweep_staged_helper_if_dead(&entry.path(), name_str);
+            continue;
+        }
+        if !ft.is_dir() {
             continue;
         }
         let sweep = if let Some(rest) = name_str.strip_prefix("stage-") {

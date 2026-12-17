@@ -112,7 +112,7 @@ impl InstallLock {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn retry_io_eintr<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     loop {
         match op() {
@@ -122,7 +122,7 @@ fn retry_io_eintr<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Res
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open_unix_lock(path: &Path) -> Result<File, UpdateError> {
     use std::io::ErrorKind;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -156,118 +156,7 @@ fn open_unix_lock(path: &Path) -> Result<File, UpdateError> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn retry_rustix_eintr<T>(mut op: impl FnMut() -> rustix::io::Result<T>) -> rustix::io::Result<T> {
-    loop {
-        match op() {
-            Err(rustix::io::Errno::INTR) => continue,
-            other => return other,
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    use rustix::fs::{FlockOperation, flock};
-
-    let file = open_unix_lock(path)?;
-    let op = if blocking {
-        FlockOperation::LockExclusive
-    } else {
-        FlockOperation::NonBlockingLockExclusive
-    };
-    retry_rustix_eintr(|| flock(&file, op)).map_err(|e| {
-        UpdateError::handoff(format!("acquiring install lock {}: {e}", path.display()))
-    })?;
-
-    let fd_meta = retry_io_eintr(|| file.metadata())
-        .map_err(|e| UpdateError::io(format!("fstat install lock {}: {e}", path.display())))?;
-    let path_meta = retry_io_eintr(|| std::fs::symlink_metadata(path))
-        .map_err(|e| UpdateError::io(format!("lstat install lock {}: {e}", path.display())))?;
-    if !fd_meta.is_file()
-        || !path_meta.file_type().is_file()
-        || fd_meta.dev() != path_meta.dev()
-        || fd_meta.ino() != path_meta.ino()
-    {
-        return Err(UpdateError::verification(format!(
-            "install lock inode mismatch or symlink detected at {}",
-            path.display()
-        )));
-    }
-    Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-fn acquire_at_os(
-    dir: &File,
-    lock_name: &std::ffi::CStr,
-    blocking: bool,
-) -> Result<File, UpdateError> {
-    use rustix::fs::{
-        AtFlags, FileType, FlockOperation, Mode, OFlags, flock, fstat, openat, statat,
-    };
-    use rustix::io::Errno;
-
-    let rw_flags = OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mode = Mode::from_raw_mode(0o644);
-    let owned = match retry_rustix_eintr(|| openat(dir, lock_name, rw_flags, mode)) {
-        Ok(fd) => fd,
-        Err(Errno::ACCESS) => {
-            let ro_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            retry_rustix_eintr(|| openat(dir, lock_name, ro_flags, Mode::empty())).map_err(|e| {
-                UpdateError::io(format!(
-                    "openat(O_RDONLY) install lock {:?}: {e}",
-                    lock_name.to_string_lossy()
-                ))
-            })?
-        }
-        Err(e) => {
-            return Err(UpdateError::io(format!(
-                "openat install lock {:?}: {e}",
-                lock_name.to_string_lossy()
-            )));
-        }
-    };
-    let file = File::from(owned);
-    let op = if blocking {
-        FlockOperation::LockExclusive
-    } else {
-        FlockOperation::NonBlockingLockExclusive
-    };
-    retry_rustix_eintr(|| flock(&file, op)).map_err(|e| {
-        UpdateError::handoff(format!(
-            "acquiring install lock {:?}: {e}",
-            lock_name.to_string_lossy()
-        ))
-    })?;
-
-    let fd_st = retry_rustix_eintr(|| fstat(&file)).map_err(|e| {
-        UpdateError::io(format!(
-            "fstat install lock {:?}: {e}",
-            lock_name.to_string_lossy()
-        ))
-    })?;
-    let at_st =
-        retry_rustix_eintr(|| statat(dir, lock_name, AtFlags::SYMLINK_NOFOLLOW)).map_err(|e| {
-            UpdateError::io(format!(
-                "fstatat install lock {:?}: {e}",
-                lock_name.to_string_lossy()
-            ))
-        })?;
-    let fd_is_reg = FileType::from_raw_mode(fd_st.st_mode) == FileType::RegularFile;
-    let at_is_reg = FileType::from_raw_mode(at_st.st_mode) == FileType::RegularFile;
-    if !fd_is_reg || !at_is_reg || fd_st.st_dev != at_st.st_dev || fd_st.st_ino != at_st.st_ino {
-        return Err(UpdateError::verification(format!(
-            "install lock inode mismatch or symlink detected at {:?}",
-            lock_name.to_string_lossy()
-        )));
-    }
-    Ok(file)
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn retry_libc_eintr(mut op: impl FnMut() -> libc::c_int) -> std::io::Result<libc::c_int> {
     loop {
         let rc = op();
@@ -282,7 +171,7 @@ fn retry_libc_eintr(mut op: impl FnMut() -> libc::c_int) -> std::io::Result<libc
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     use std::os::fd::AsRawFd as _;
@@ -294,8 +183,11 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
-    // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
-    retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), op) }).map_err(|err| {
+    retry_libc_eintr(|| {
+        // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file`.
+        unsafe { libc::flock(file.as_raw_fd(), op) }
+    })
+    .map_err(|err| {
         UpdateError::handoff(format!("acquiring install lock {}: {err}", path.display()))
     })?;
 
@@ -316,43 +208,71 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     Ok(file)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 fn acquire_at_os(
     dir: &File,
     lock_name: &std::ffi::CStr,
     blocking: bool,
 ) -> Result<File, UpdateError> {
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        any(target_env = "gnu", target_env = "uclibc")
+    ))]
+    use libc::{fstat64 as fstat, fstatat64 as fstatat, openat64 as openat};
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        any(target_env = "gnu", target_env = "uclibc")
+    )))]
+    use libc::{fstat, fstatat, openat};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        any(target_env = "gnu", target_env = "uclibc")
+    ))]
+    type Stat = libc::stat64;
+    #[cfg(not(all(
+        target_os = "linux",
+        target_pointer_width = "32",
+        any(target_env = "gnu", target_env = "uclibc")
+    )))]
+    type Stat = libc::stat;
 
     let dir_fd = dir.as_raw_fd();
-    // SAFETY: `dir_fd` is a live directory fd owned by `dir`, and `lock_name` is a valid NUL-terminated C string.
-    let raw_fd = match retry_libc_eintr(|| unsafe {
-        libc::openat(
-            dir_fd,
-            lock_name.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o644 as libc::c_uint,
-        )
+    let raw_fd = match retry_libc_eintr(|| {
+        // SAFETY: `dir_fd` is a live directory fd owned by `dir`, and `lock_name` is a valid
+        // NUL-terminated C string.
+        unsafe {
+            openat(
+                dir_fd,
+                lock_name.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o644 as libc::c_uint,
+            )
+        }
     }) {
         Ok(fd) => fd,
-        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
-            // SAFETY: Same live `dir_fd` and valid `lock_name`; read-only fallback for multi-admin `flock`.
-            retry_libc_eintr(|| unsafe {
-                libc::openat(
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => retry_libc_eintr(|| {
+            // SAFETY: Same live `dir_fd` and valid `lock_name`; read-only fallback for
+            // multi-admin `flock`.
+            unsafe {
+                openat(
                     dir_fd,
                     lock_name.as_ptr(),
                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                     0 as libc::c_uint,
                 )
-            })
-            .map_err(|ro_err| {
-                UpdateError::io(format!(
-                    "openat(O_RDONLY) install lock {:?}: {ro_err}",
-                    lock_name.to_string_lossy()
-                ))
-            })?
-        }
+            }
+        })
+        .map_err(|ro_err| {
+            UpdateError::io(format!(
+                "openat(O_RDONLY) install lock {:?}: {ro_err}",
+                lock_name.to_string_lossy()
+            ))
+        })?,
         Err(err) => {
             return Err(UpdateError::io(format!(
                 "openat install lock {:?}: {err}",
@@ -367,32 +287,40 @@ fn acquire_at_os(
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
-    // SAFETY: `file` owns the live file descriptor passed to `flock`.
-    retry_libc_eintr(|| unsafe { libc::flock(file.as_raw_fd(), op) }).map_err(|err| {
+    retry_libc_eintr(|| {
+        // SAFETY: `file` owns the live file descriptor passed to `flock`.
+        unsafe { libc::flock(file.as_raw_fd(), op) }
+    })
+    .map_err(|err| {
         UpdateError::handoff(format!(
             "acquiring install lock {:?}: {err}",
             lock_name.to_string_lossy()
         ))
     })?;
-    // SAFETY: `libc::stat` is a plain C struct initialized by `fstat`/`fstatat`.
-    let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `file` owns a live fd and `fd_st` is valid writable storage.
-    retry_libc_eintr(|| unsafe { libc::fstat(file.as_raw_fd(), &mut fd_st) }).map_err(|err| {
+    // SAFETY: `Stat` is a plain C struct initialized by `fstat`/`fstatat`.
+    let mut fd_st: Stat = unsafe { std::mem::zeroed() };
+    retry_libc_eintr(|| {
+        // SAFETY: `file` owns a live fd and `fd_st` is valid writable storage.
+        unsafe { fstat(file.as_raw_fd(), &mut fd_st) }
+    })
+    .map_err(|err| {
         UpdateError::io(format!(
             "fstat install lock {:?}: {err}",
             lock_name.to_string_lossy()
         ))
     })?;
-    // SAFETY: `libc::stat` is a plain C struct initialized by `fstatat`.
-    let mut at_st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is live, `lock_name` is a valid C string, and `at_st` is writable.
-    retry_libc_eintr(|| unsafe {
-        libc::fstatat(
-            dir_fd,
-            lock_name.as_ptr(),
-            &mut at_st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+    // SAFETY: `Stat` is a plain C struct initialized by `fstatat`.
+    let mut at_st: Stat = unsafe { std::mem::zeroed() };
+    retry_libc_eintr(|| {
+        // SAFETY: `dir_fd` is live, `lock_name` is a valid C string, and `at_st` is writable.
+        unsafe {
+            fstatat(
+                dir_fd,
+                lock_name.as_ptr(),
+                &mut at_st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
     })
     .map_err(|err| {
         UpdateError::io(format!(
@@ -417,7 +345,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
 
-    use windows_sys::Win32::Storage::FileSystem::{
+    use rune_win32::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
         LockFileEx,
     };
@@ -437,7 +365,7 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
     };
     // SAFETY: A zeroed `OVERLAPPED` targets byte offset 0 with no event handle, which is a
     // valid all-zeros representation for synchronous `LockFileEx`.
-    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    let mut overlapped: rune_win32::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
     // SAFETY: `file` owns a live OS handle for the duration of the synchronous `LockFileEx`
     // call, and `overlapped` points to valid initialized stack storage.
     let ok = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut overlapped) };
@@ -449,6 +377,17 @@ fn acquire_os(path: &Path, blocking: bool) -> Result<File, UpdateError> {
         )));
     }
     Ok(file)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn acquire_at_os(
+    _dir: &File,
+    _lock_name: &std::ffi::CStr,
+    _blocking: bool,
+) -> Result<File, UpdateError> {
+    Err(UpdateError::unsupported(
+        "InstallLock is unsupported on this OS",
+    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

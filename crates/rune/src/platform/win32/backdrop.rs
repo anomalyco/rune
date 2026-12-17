@@ -240,6 +240,7 @@ pub(crate) const fn dwm_backdrop_value(backdrop: WindowBackdrop) -> i32 {
         WindowBackdrop::Mica => DWMSBT_MAINWINDOW,
         WindowBackdrop::MicaAlt => DWMSBT_TABBEDWINDOW,
         WindowBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
+        _ => DWMSBT_NONE,
     }
 }
 
@@ -282,8 +283,8 @@ pub(crate) struct RealBackdropSeam;
 #[allow(unsafe_code)]
 impl BackdropSeam for RealBackdropSeam {
     fn set_system_backdrop(&mut self, hwnd: isize, value: i32) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `value` is a
         // 4-byte `DWM_SYSTEMBACKDROP_TYPE` (`i32`) matching `DWMWA_SYSTEMBACKDROP_TYPE`.
         unsafe {
@@ -297,9 +298,9 @@ impl BackdropSeam for RealBackdropSeam {
     }
 
     fn set_immersive_dark_mode(&mut self, hwnd: isize, dark: bool) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::core::BOOL;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::core::BOOL;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
         let enabled: BOOL = i32::from(dark);
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `enabled` is a
         // 4-byte Win32 `BOOL` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`.
@@ -314,8 +315,8 @@ impl BackdropSeam for RealBackdropSeam {
     }
 
     fn set_nc_rendering_policy(&mut self, hwnd: isize, policy: i32) -> i32 {
-        use windows_sys::Win32::Foundation::HWND;
-        use windows_sys::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
+        use rune_win32::Win32::Foundation::HWND;
+        use rune_win32::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
         // SAFETY: `hwnd` is a live top-level window handle owned by this thread; `policy` is a
         // 4-byte `DWMNCRENDERINGPOLICY` (`i32`) matching `DWMWA_NCRENDERING_POLICY`.
         unsafe {

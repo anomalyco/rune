@@ -1,7 +1,7 @@
 //! Shared XDG desktop portal helpers for Linux D-Bus clients (`portal_appearance`,
 //! `shortcuts::wayland`, `file_dialog::portal`): monotonic request tokens, Request object path
 //! construction, host app-id registration, portal availability classification,
-//! subscribe-before-call Request/Response round-trips, and a shared background worker runtime for
+//! subscribe-before-call Request/Response round-trips, and a shared background worker for
 //! one-shot portal calls.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,17 +74,13 @@ pub(crate) fn is_unavailable_error_name(name: &str) -> bool {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus {
     use std::collections::HashMap;
-    use std::future::Future;
-    use std::pin::{Pin, pin};
-    use std::sync::OnceLock;
+    use std::os::fd::BorrowedFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use async_executor::LocalExecutor;
-    use async_io::Timer;
-    use futures_lite::{FutureExt, StreamExt};
-    use zbus::{
-        Connection, Proxy, fdo,
-        zvariant::{OwnedObjectPath, OwnedValue, Type, Value},
+    use rune_dbus::{
+        Connection, EncodeBody, Error, MatchRule, ObjectPath, SubscriptionId, Value, VarDict,
+        Wakeup,
     };
 
     use super::{
@@ -93,6 +89,36 @@ mod dbus {
     };
 
     pub(crate) const DEST: &str = "org.freedesktop.portal.Desktop";
+    const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
+    const REGISTRY_TIMEOUT: Duration = Duration::from_secs(5);
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_CONCURRENT_JOBS: usize = 32;
+
+    /// Thread-safe cancellation latch paired with a pollable [`Wakeup`] FD so callers can check
+    /// cancellation before issuing an RPC without a syscall and abort an in-flight wait at once.
+    pub(crate) struct CancelToken {
+        cancelled: AtomicBool,
+        wakeup: Wakeup,
+    }
+
+    impl CancelToken {
+        pub(crate) fn new() -> std::io::Result<Self> {
+            Ok(Self { cancelled: AtomicBool::new(false), wakeup: Wakeup::new()? })
+        }
+
+        pub(crate) fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Release);
+            self.wakeup.wake();
+        }
+
+        pub(crate) fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+            self.wakeup.as_fd()
+        }
+    }
 
     /// Timeouts for an XDG portal `Request`/`Response` round-trip.
     pub(crate) struct RequestTimeouts {
@@ -102,190 +128,221 @@ mod dbus {
 
     /// Failure from [`request`].
     pub(crate) enum RequestError {
-        Dbus(zbus::Error),
+        Dbus(Error),
         Unavailable,
         TimedOut,
         Disconnected,
         Cancelled,
     }
 
-    /// Awaits `future`, returning `None` if `limit` elapses first.
-    pub(crate) async fn timeout<T>(limit: Duration, future: impl Future<Output = T>) -> Option<T> {
-        async { Some(future.await) }
-            .or(async {
-                Timer::after(limit).await;
-                None
-            })
-            .await
+    struct SubGuard<'a> {
+        conn: &'a Connection,
+        sub: Option<SubscriptionId>,
     }
 
-    async fn or_cancel<T, C: Future<Output = ()>>(
-        cancel: Pin<&mut C>,
-        future: impl Future<Output = Result<T, RequestError>>,
-    ) -> Result<T, RequestError> {
-        async {
-            cancel.await;
-            Err(RequestError::Cancelled)
+    impl<'a> SubGuard<'a> {
+        fn new(conn: &'a Connection, sub: SubscriptionId) -> Self {
+            Self { conn, sub: Some(sub) }
         }
-        .or(future)
-        .await
+
+        fn replace(&mut self, next: SubscriptionId) {
+            if let Some(prev) = self.sub.replace(next) {
+                self.conn.unsubscribe(prev);
+            }
+        }
+
+        fn id(&self) -> SubscriptionId {
+            self.sub.expect("SubGuard holds active subscription")
+        }
+    }
+
+    impl Drop for SubGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(sub) = self.sub.take() {
+                self.conn.unsubscribe(sub);
+            }
+        }
+    }
+
+    fn map_rpc_error(err: Error) -> RequestError {
+        match err {
+            Error::TimedOut => RequestError::TimedOut,
+            Error::Cancelled => RequestError::Cancelled,
+            other => RequestError::Dbus(other),
+        }
+    }
+
+    fn close_request(conn: &Connection, req_path: &str, rpc_timeout: Duration) {
+        conn.call::<_, ()>(
+            Some(DEST),
+            req_path,
+            Some(REQUEST_INTERFACE),
+            "Close",
+            &(),
+            rpc_timeout,
+        )
+        .ok();
+    }
+
+    fn response_rule(req_path: &str) -> MatchRule {
+        MatchRule::signal()
+            .sender(DEST)
+            .path(req_path)
+            .interface(REQUEST_INTERFACE)
+            .member("Response")
     }
 
     /// Registers the process's application id (`rune::set_app_id`) with
     /// `org.freedesktop.host.portal.Registry.Register` on a freshly opened portal connection.
     /// Must run before any other portal call on `conn`; errors (older portals without `Registry`,
     /// or sandboxed / systemd-scoped apps that already carry an app id) are ignored.
-    pub(crate) async fn register_app_id(conn: &Connection) {
-        let Some(app_id) = registry_app_id(crate::tooling::app_id()) else { return };
-        let options: HashMap<&str, Value<'_>> = HashMap::new();
-        conn
-            .call_method(Some(DEST), PATH, Some(REGISTRY_INTERFACE), REGISTRY_METHOD, &(app_id, options))
-            .await
-            .ok();
+    pub(crate) fn register_app_id(conn: &Connection) {
+        let Some(app_id) = registry_app_id(crate::app::app_id()) else { return };
+        let options: HashMap<&str, Value> = HashMap::new();
+        conn.call::<_, ()>(
+            Some(DEST),
+            PATH,
+            Some(REGISTRY_INTERFACE),
+            REGISTRY_METHOD,
+            &(app_id, options),
+            REGISTRY_TIMEOUT,
+        )
+        .ok();
     }
 
     /// Whether `e` indicates that the XDG desktop portal or D-Bus service, object, interface, or
-    /// method is absent or failed D-Bus activation on this desktop. Matches both `Error::FDO` and
-    /// `Error::MethodError` returned by untyped `Proxy::call` / `Connection::call_method`.
-    pub(crate) fn is_unavailable(e: &zbus::Error) -> bool {
-        match e {
-            zbus::Error::FDO(fdo) => matches!(
-                **fdo,
-                fdo::Error::ServiceUnknown(_)
-                    | fdo::Error::NameHasNoOwner(_)
-                    | fdo::Error::UnknownInterface(_)
-                    | fdo::Error::UnknownMethod(_)
-                    | fdo::Error::UnknownObject(_)
-                    | fdo::Error::SpawnExecFailed(_)
-                    | fdo::Error::SpawnForkFailed(_)
-                    | fdo::Error::SpawnChildExited(_)
-                    | fdo::Error::SpawnChildSignaled(_)
-                    | fdo::Error::SpawnFailed(_)
-                    | fdo::Error::SpawnServiceNotFound(_)
-                    | fdo::Error::SpawnFileInvalid(_)
-                    | fdo::Error::SpawnPermissionsInvalid(_)
-            ),
-            zbus::Error::MethodError(name, _, _) => is_unavailable_error_name(name.as_str()),
-            _ => false,
-        }
+    /// method is absent or failed D-Bus activation on this desktop.
+    pub(crate) fn is_unavailable(e: &Error) -> bool {
+        e.error_name().is_some_and(is_unavailable_error_name)
     }
 
-    /// Runs a standard XDG portal `Request`/`Response` round-trip: subscribes to the predicted
-    /// `org.freedesktop.portal.Request::Response` signal before invoking `method`, falls back to
-    /// the returned path on pre-`handle_token` portals, honours `cancel` at every step, and calls
-    /// `Request::Close` on cancellation or timeout.
-    pub(crate) async fn request<B, C>(
+    /// Runs a standard XDG portal `Request`/`Response` round-trip synchronously: subscribes to the
+    /// predicted `org.freedesktop.portal.Request::Response` signal before invoking `method`, falls
+    /// back to the returned path on pre-`handle_token` portals, honours `cancel_fd` at every step,
+    /// and calls `Request::Close` on cancellation or timeout.
+    pub(crate) fn request<B: EncodeBody>(
         conn: &Connection,
-        portal: &Proxy<'_>,
+        interface: &str,
         token: &str,
         method: &str,
         body: &B,
         timeouts: RequestTimeouts,
-        cancel: C,
-    ) -> Result<(u32, HashMap<String, OwnedValue>), RequestError>
-    where
-        B: serde::Serialize + Type,
-        C: Future<Output = ()>,
-    {
-        let mut cancel = pin!(cancel);
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u32, VarDict), RequestError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(RequestError::Cancelled);
+        }
+        let cancel_fd = cancel.map(CancelToken::as_fd);
+        let close_timeout = timeouts.rpc.min(CLOSE_TIMEOUT);
         let unique = conn.unique_name().ok_or(RequestError::Unavailable)?;
-        let path = request_path(unique.as_str(), token).ok_or(RequestError::Unavailable)?;
-        let (request, mut responses) = timeout(timeouts.rpc, async {
-            let mut request = Proxy::new(conn, DEST, path.clone(), "org.freedesktop.portal.Request")
-                .await
-                .map_err(RequestError::Dbus)?;
-            // Subscribe before calling: a portal can emit `Response` before the method returns.
-            let mut responses = or_cancel(cancel.as_mut(), async {
-                request.receive_signal("Response").await.map_err(RequestError::Dbus)
-            })
-            .await?;
-            let handle: OwnedObjectPath = match or_cancel(cancel.as_mut(), async {
-                portal.call::<_, _, OwnedObjectPath>(method, body).await.map_err(RequestError::Dbus)
-            })
-            .await
-            {
-                Ok(handle) => handle,
-                Err(RequestError::Cancelled) => {
-                    let _ = timeout(timeouts.rpc, request.call::<_, _, ()>("Close", &())).await;
-                    return Err(RequestError::Cancelled);
-                }
-                Err(e) => return Err(e),
-            };
-            if handle.as_str() != path {
-                // Portals older than `handle_token` support pick their own request object path.
-                request = Proxy::new(conn, DEST, handle.as_str().to_owned(), "org.freedesktop.portal.Request")
-                    .await
-                    .map_err(RequestError::Dbus)?;
-                responses = match or_cancel(cancel.as_mut(), async {
-                    request.receive_signal("Response").await.map_err(RequestError::Dbus)
-                })
-                .await
-                {
-                    Ok(responses) => responses,
-                    Err(RequestError::Cancelled) => {
-                        let _ = timeout(timeouts.rpc, request.call::<_, _, ()>("Close", &())).await;
-                        return Err(RequestError::Cancelled);
-                    }
-                    Err(e) => return Err(e),
-                };
-            }
-            Ok::<_, RequestError>((request, responses))
-        })
-        .await
-        .unwrap_or(Err(RequestError::TimedOut))?;
+        let mut req_path = request_path(unique, token).ok_or(RequestError::Unavailable)?;
 
-        let wait = or_cancel(cancel.as_mut(), async {
-            match responses.next().await {
-                Some(message) => message
-                    .body()
-                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
-                    .map_err(RequestError::Dbus),
-                None => Err(RequestError::Disconnected),
+        // Subscribe before calling: a portal can emit `Response` before the method returns.
+        let initial_sub = conn
+            .subscribe(response_rule(&req_path), timeouts.rpc)
+            .map_err(map_rpc_error)?;
+        let mut sub_guard = SubGuard::new(conn, initial_sub);
+
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(RequestError::Cancelled);
+        }
+        let handle: ObjectPath = match conn.call_with_options(
+            Some(DEST),
+            PATH,
+            Some(interface),
+            method,
+            body,
+            timeouts.rpc,
+            cancel_fd,
+            false,
+        ) {
+            Ok(handle) => handle,
+            Err(Error::Cancelled) => {
+                close_request(conn, &req_path, close_timeout);
+                return Err(RequestError::Cancelled);
             }
-        });
-        let result = match timeouts.response {
-            Some(limit) => timeout(limit, wait).await.unwrap_or(Err(RequestError::TimedOut)),
-            None => wait.await,
+            Err(Error::TimedOut) => {
+                close_request(conn, &req_path, close_timeout);
+                return Err(RequestError::TimedOut);
+            }
+            Err(err) => return Err(map_rpc_error(err)),
         };
-        if result.is_err() {
-            let _ = timeout(timeouts.rpc, request.call::<_, _, ()>("Close", &())).await;
+
+        if handle.as_str() != req_path {
+            // Portals older than `handle_token` support pick their own request object path.
+            req_path = handle.into_inner();
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                close_request(conn, &req_path, close_timeout);
+                return Err(RequestError::Cancelled);
+            }
+            let fallback_sub = match conn.subscribe(response_rule(&req_path), timeouts.rpc) {
+                Ok(sub) => sub,
+                Err(err) => {
+                    close_request(conn, &req_path, close_timeout);
+                    return Err(map_rpc_error(err));
+                }
+            };
+            sub_guard.replace(fallback_sub);
+        }
+
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            drop(sub_guard);
+            close_request(conn, &req_path, close_timeout);
+            return Err(RequestError::Cancelled);
+        }
+        let result = match conn.wait_signal(sub_guard.id(), timeouts.response, cancel_fd) {
+            Ok(message) => message.decode_body::<(u32, VarDict)>().map_err(RequestError::Dbus),
+            Err(Error::TimedOut) => Err(RequestError::TimedOut),
+            Err(Error::Cancelled) => Err(RequestError::Cancelled),
+            Err(err) if err.is_disconnect() => Err(RequestError::Disconnected),
+            Err(err) => Err(RequestError::Dbus(err)),
+        };
+        drop(sub_guard);
+        if result.is_err() && !matches!(result, Err(RequestError::Disconnected)) {
+            close_request(conn, &req_path, close_timeout);
         }
         result
     }
 
-    /// Runs a one-shot portal future on a single lazily-started background `LocalExecutor`
-    /// thread instead of spawning an unjoined thread per call.
-    pub(crate) fn spawn<F, Fut>(make: F) -> Result<(), String>
+    /// Runs a one-shot blocking portal job on its own short-lived background thread (bounded to
+    /// [`MAX_CONCURRENT_JOBS`]) so an unanswered portal chooser (such as `OpenURI`) never stalls
+    /// subsequent open or reveal requests, and zero threads stay parked while idle.
+    pub(crate) fn spawn<F>(job: F) -> Result<(), String>
     where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + 'static,
+        F: FnOnce() + Send + 'static,
     {
-        type Job = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
-        static WORKER: OnceLock<Result<async_channel::Sender<Job>, String>> = OnceLock::new();
-        let tx = WORKER
-            .get_or_init(|| {
-                let (tx, rx) = async_channel::unbounded::<Job>();
-                std::thread::Builder::new()
-                    .name("rune-portal-worker".into())
-                    .spawn(move || {
-                        let local = LocalExecutor::new();
-                        async_io::block_on(local.run(async {
-                            while let Ok(job) = rx.recv().await {
-                                local.spawn(job()).detach();
-                            }
-                        }));
-                    })
-                    .map_err(|e| e.to_string())?;
-                Ok(tx)
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        tx.try_send(Box::new(move || Box::pin(make()))).map_err(|_| "portal worker stopped".to_owned())
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let reserved = ACTIVE.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONCURRENT_JOBS).then_some(n + 1)
+        });
+        if reserved.is_err() {
+            return Err("too many concurrent portal requests".to_owned());
+        }
+        let spawned = std::thread::Builder::new()
+            .name("rune-portal-worker".into())
+            .spawn(move || {
+                let _guard = ActiveGuard;
+                job();
+            });
+        if let Err(err) = spawned {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            return Err(err.to_string());
+        }
+        Ok(())
     }
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) use dbus::{DEST, RequestError, RequestTimeouts, is_unavailable, register_app_id, request, spawn, timeout};
+pub(crate) use dbus::{
+    CancelToken, DEST, RequestError, RequestTimeouts, is_unavailable, register_app_id, request,
+    spawn,
+};
 
 #[cfg(test)]
 #[path = "portal_tests.rs"]

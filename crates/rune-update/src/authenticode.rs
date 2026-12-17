@@ -11,8 +11,8 @@
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Security::Cryptography::{
+use rune_win32::Win32::Foundation::HANDLE;
+use rune_win32::Win32::Security::Cryptography::{
     CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT, CERT_CHAIN_PARA, CERT_CONTEXT,
     CERT_INFO, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
     CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_TRUST_CTL_IS_NOT_TIME_VALID,
@@ -22,7 +22,7 @@ use windows_sys::Win32::Security::Cryptography::{
     CertGetNameStringW, CertGetSubjectCertificateFromStore, CryptMsgClose, CryptMsgGetParam,
     CryptQueryObject, HCERTSTORE,
 };
-use windows_sys::Win32::Security::WinTrust::{
+use rune_win32::Win32::Security::WinTrust::{
     WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
     WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
     WTD_STATEACTION_VERIFY, WTD_UI_NONE, WTHelperGetProvSignerFromChain,

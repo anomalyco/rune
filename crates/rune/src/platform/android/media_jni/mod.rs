@@ -16,7 +16,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jbyte, jbyteArray, jclass, jint, jlong, jmethodID, jobject,
     jsize, jvalue,
 };

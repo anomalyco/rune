@@ -563,3 +563,428 @@ fn bounds_in_parent_text_action_gate_and_active_descendant_focus() {
     assert_eq!(adapter.virtual_view_id_for_node(item_id), Some(item_vvid));
     assert_eq!(adapter.virtual_view_id_for_node(root_id), Some(HOST_VIEW_ID));
 }
+
+fn full_update(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
+    TreeUpdate {
+        nodes,
+        tree: Some(TreeInfo::new(root)),
+        tree_id: TreeId::ROOT,
+        focus,
+        kind: UpdateKind::Full,
+    }
+}
+
+fn inc_update(focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
+    TreeUpdate {
+        nodes,
+        tree: None,
+        tree_id: TreeId::ROOT,
+        focus,
+        kind: UpdateKind::Incremental,
+    }
+}
+
+fn click_btn(rect: Rect) -> Node {
+    let mut n = Node::new(Role::Button);
+    n.set_bounds(rect);
+    n.add_action(Action::Click);
+    n
+}
+
+fn assert_pruned_focus_hover(
+    ev: &[QueuedEvent],
+    adapter: &mut Adapter,
+    actions: &mut RecordingActions,
+    id: NodeId,
+    vvid: i32,
+) {
+    assert!(ev.contains(&QueuedEvent::InvalidateHost));
+    assert!(ev.contains(&QueuedEvent::Simple {
+        virtual_view_id: vvid,
+        event_type: EVENT_VIEW_ACCESSIBILITY_FOCUS_CLEARED,
+    }));
+    assert!(ev.contains(&QueuedEvent::Simple {
+        virtual_view_id: vvid,
+        event_type: EVENT_VIEW_HOVER_EXIT,
+    }));
+    assert_eq!(adapter.accessibility_focus_for_test(), None);
+    assert_eq!(adapter.hover_target_for_test(), None);
+    assert_eq!(adapter.node_id_for_virtual_view(vvid), None);
+    assert_eq!(adapter.virtual_view_id_for_node(id), None);
+    assert!(adapter.perform_action(actions, vvid, &PlatformAction::simple(ACTION_CLICK)).is_none());
+    assert!(adapter.perform_action(actions, vvid, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).is_none());
+    assert!(actions.0.is_empty());
+}
+
+#[test]
+fn placeholder_adapter_ignores_incremental_update_until_initial_tree() {
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(None);
+    adapter.activate_for_test(&mut act);
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), None);
+
+    let incremental = inc_update(NodeId(0), vec![(NodeId(2), Node::new(Role::Button))]);
+    assert!(adapter.update_if_active(|| incremental).is_none());
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), None);
+
+    let root_id = NodeId(10);
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(11)]);
+    let initial = full_update(root_id, root_id, vec![(root_id, root), (NodeId(11), Node::new(Role::Button))]);
+    let ev = adapter.update_if_active(|| initial).expect("full initial tree promotes Placeholder -> Active");
+    assert!(!ev.events().is_empty());
+    assert_eq!(adapter.node_id_for_virtual_view(HOST_VIEW_ID), Some(root_id));
+}
+
+#[test]
+fn hiding_node_and_subtree_prunes_clears_focus_hover_and_refuses_actions() {
+    let (root_id, btn_id, group_id, nested_btn_id) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 400.0, 400.0));
+    root.set_children(vec![btn_id, group_id]);
+    let mut group = Node::new(Role::Group);
+    group.set_bounds(Rect::new(0.0, 100.0, 200.0, 200.0));
+    group.set_children(vec![nested_btn_id]);
+
+    let initial = full_update(
+        root_id,
+        root_id,
+        vec![
+            (root_id, root),
+            (btn_id, click_btn(Rect::new(0.0, 0.0, 100.0, 50.0))),
+            (group_id, group),
+            (nested_btn_id, click_btn(Rect::new(0.0, 100.0, 100.0, 150.0))),
+        ],
+    );
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0).expect("hover btn");
+    let btn_vvid = adapter.virtual_view_id_for_node(btn_id).expect("btn mapped");
+    let mut actions = RecordingActions::default();
+    let _focus = adapter.perform_action(&mut actions, btn_vvid, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("focus btn");
+
+    let mut hidden_btn = click_btn(Rect::new(0.0, 0.0, 100.0, 50.0));
+    hidden_btn.set_hidden();
+    let hide_ev = adapter.update_if_active(|| inc_update(root_id, vec![(btn_id, hidden_btn)])).expect("hide events");
+    assert_pruned_focus_hover(hide_ev.events(), &mut adapter, &mut actions, btn_id, btn_vvid);
+
+    let _hover2 = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 120.0).expect("hover nested");
+    let nested_vvid = adapter.virtual_view_id_for_node(nested_btn_id).expect("nested mapped");
+    let _focus2 = adapter.perform_action(&mut actions, nested_vvid, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("focus nested");
+
+    let mut hidden_group = Node::new(Role::Group);
+    hidden_group.set_bounds(Rect::new(0.0, 100.0, 200.0, 200.0));
+    hidden_group.set_children(vec![nested_btn_id]);
+    hidden_group.set_hidden();
+    let subtree_ev = adapter.update_if_active(|| inc_update(root_id, vec![(group_id, hidden_group)])).expect("subtree hide events");
+    assert_pruned_focus_hover(subtree_ev.events(), &mut adapter, &mut actions, nested_btn_id, nested_vvid);
+}
+
+#[test]
+fn scroll_clip_exclusion_prunes_focus_hover_and_refuses_actions() {
+    let (root_id, scroll_id, item0, item1, item2, item3) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6));
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 200.0, 400.0));
+    root.set_children(vec![scroll_id]);
+    let mut scroll = Node::new(Role::Group);
+    scroll.set_clips_children();
+    scroll.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    scroll.set_children(vec![item0, item1, item2, item3]);
+
+    let initial = full_update(
+        root_id,
+        root_id,
+        vec![
+            (root_id, root),
+            (scroll_id, scroll),
+            (item0, click_btn(Rect::new(0.0, 0.0, 100.0, 50.0))),
+            (item1, click_btn(Rect::new(0.0, 50.0, 100.0, 100.0))),
+            (item2, click_btn(Rect::new(0.0, 100.0, 100.0, 150.0))),
+            (item3, click_btn(Rect::new(0.0, 200.0, 100.0, 250.0))),
+        ],
+    );
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0).expect("hover item0");
+    let vvid0 = adapter.virtual_view_id_for_node(item0).expect("item0 mapped");
+    let vvid1 = adapter.register_virtual_view_for_test(item1);
+    let mut actions = RecordingActions::default();
+    let _focus = adapter.perform_action(&mut actions, vvid0, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("focus item0");
+
+    let mut moved_scroll = Node::new(Role::Group);
+    moved_scroll.set_clips_children();
+    moved_scroll.set_bounds(Rect::new(0.0, 200.0, 100.0, 300.0));
+    moved_scroll.set_children(vec![item0, item1, item2, item3]);
+    let clip_ev = adapter.update_if_active(|| inc_update(root_id, vec![(scroll_id, moved_scroll)])).expect("scroll clip events");
+    assert_pruned_focus_hover(clip_ev.events(), &mut adapter, &mut actions, item0, vvid0);
+    assert_eq!(adapter.node_id_for_virtual_view(vvid1), None);
+    assert_eq!(adapter.virtual_view_id_for_node(item1), None);
+    assert!(adapter.perform_action(&mut actions, vvid1, &PlatformAction::simple(ACTION_CLICK)).is_none());
+    assert!(adapter.perform_action(&mut actions, vvid1, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).is_none());
+    assert!(actions.0.is_empty());
+}
+
+#[test]
+fn input_focused_node_hidden_or_clipped_is_pruned_and_refused() {
+    let (root_id, scroll_id, item0, item1, item2, ok_btn) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6));
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 300.0, 400.0));
+    root.set_children(vec![scroll_id, ok_btn]);
+    let mut scroll = Node::new(Role::Group);
+    scroll.set_clips_children();
+    scroll.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    scroll.set_children(vec![item0, item1, item2]);
+
+    // Input focus coincides with accessibility focus and hover on item0.
+    let initial = full_update(
+        root_id,
+        item0,
+        vec![
+            (root_id, root),
+            (scroll_id, scroll),
+            (item0, click_btn(Rect::new(0.0, 0.0, 100.0, 50.0))),
+            (item1, click_btn(Rect::new(0.0, 50.0, 100.0, 100.0))),
+            (item2, click_btn(Rect::new(0.0, 200.0, 100.0, 250.0))),
+            (ok_btn, click_btn(Rect::new(150.0, 0.0, 250.0, 50.0))),
+        ],
+    );
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0).expect("hover item0");
+    let vvid0 = adapter.virtual_view_id_for_node(item0).expect("item0 mapped");
+    let mut actions = RecordingActions::default();
+    let _focus = adapter.perform_action(&mut actions, vvid0, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("a11y focus item0");
+
+    // 1. Scroll-clip item0 while it STILL holds input focus (focus stays item0).
+    let mut moved_scroll = Node::new(Role::Group);
+    moved_scroll.set_clips_children();
+    moved_scroll.set_bounds(Rect::new(0.0, 200.0, 100.0, 300.0));
+    moved_scroll.set_children(vec![item0, item1, item2]);
+    let clip_ev = adapter.update_if_active(|| inc_update(item0, vec![(scroll_id, moved_scroll)])).expect("clipped focused node pruned");
+    assert_pruned_focus_hover(clip_ev.events(), &mut adapter, &mut actions, item0, vvid0);
+
+    // 2. Visible input-focused ok_btn remains exposed and actionable until hidden in-place.
+    let _ev_focus = adapter.update_if_active(|| inc_update(ok_btn, Vec::new()));
+    let _hover_ok = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 180.0, 10.0).expect("hover ok_btn");
+    let ok_vvid = adapter.virtual_view_id_for_node(ok_btn).expect("ok_btn exposed while focused");
+    let _focus_ok = adapter.perform_action(&mut actions, ok_vvid, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("a11y focus ok_btn");
+    let _click_ok = adapter.perform_action(&mut actions, ok_vvid, &PlatformAction::simple(ACTION_CLICK)).expect("click ok_btn");
+    assert_eq!(actions.0.len(), 1);
+    actions.0.clear();
+
+    // Hide ok_btn in-place while it STILL holds input focus.
+    let mut hidden_ok = click_btn(Rect::new(150.0, 0.0, 250.0, 50.0));
+    hidden_ok.set_hidden();
+    let hide_ev = adapter.update_if_active(|| inc_update(ok_btn, vec![(ok_btn, hidden_ok)])).expect("hidden focused node pruned");
+    assert_pruned_focus_hover(hide_ev.events(), &mut adapter, &mut actions, ok_btn, ok_vvid);
+}
+
+#[test]
+fn generic_container_between_clipped_or_hidden_ancestor_and_focused_descendant() {
+    let (root_id, scroll_id, row0, wrap0, btn0, row1, row2, panel_id, wrap_p, btn_p) = (
+        NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5),
+        NodeId(6), NodeId(7), NodeId(8), NodeId(9), NodeId(10),
+    );
+    let mut root = Node::new(Role::Window);
+    root.set_bounds(Rect::new(0.0, 0.0, 300.0, 400.0));
+    root.set_children(vec![scroll_id, panel_id]);
+
+    let mut scroll = Node::new(Role::Group);
+    scroll.set_clips_children();
+    scroll.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    scroll.set_children(vec![row0, row1, row2]);
+
+    let mut r0 = Node::new(Role::Group);
+    r0.set_bounds(Rect::new(0.0, 0.0, 100.0, 50.0));
+    r0.set_children(vec![wrap0]);
+    let mut w0 = Node::new(Role::GenericContainer);
+    w0.set_children(vec![btn0]);
+
+    let mut panel = Node::new(Role::Group);
+    panel.set_bounds(Rect::new(150.0, 0.0, 250.0, 100.0));
+    panel.set_children(vec![wrap_p]);
+    let mut wp = Node::new(Role::GenericContainer);
+    wp.set_children(vec![btn_p]);
+
+    let initial = full_update(
+        root_id,
+        btn0,
+        vec![
+            (root_id, root),
+            (scroll_id, scroll),
+            (row0, r0),
+            (wrap0, w0),
+            (btn0, click_btn(Rect::new(0.0, 0.0, 100.0, 50.0))),
+            (row1, click_btn(Rect::new(0.0, 50.0, 100.0, 100.0))),
+            (row2, click_btn(Rect::new(0.0, 200.0, 100.0, 250.0))),
+            (panel_id, panel),
+            (wrap_p, wp),
+            (btn_p, click_btn(Rect::new(150.0, 0.0, 250.0, 50.0))),
+        ],
+    );
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    let _hover0 = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 10.0, 10.0).expect("hover btn0");
+    let vvid0 = adapter.virtual_view_id_for_node(btn0).expect("btn0 mapped");
+    let mut actions = RecordingActions::default();
+    let _focus0 = adapter.perform_action(&mut actions, vvid0, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("a11y focus btn0");
+
+    // 1. Scroll-clip row0 (ancestor above GenericContainer wrap0) while btn0 holds input + a11y focus + hover.
+    let mut moved_scroll = Node::new(Role::Group);
+    moved_scroll.set_clips_children();
+    moved_scroll.set_bounds(Rect::new(0.0, 200.0, 100.0, 300.0));
+    moved_scroll.set_children(vec![row0, row1, row2]);
+    let clip_ev = adapter.update_if_active(|| inc_update(btn0, vec![(scroll_id, moved_scroll)])).expect("nested clipped descendant pruned");
+    assert_pruned_focus_hover(clip_ev.events(), &mut adapter, &mut actions, btn0, vvid0);
+
+    // 2. Hide panel (ancestor above GenericContainer wrap_p) while btn_p holds input + a11y focus + hover.
+    let _ev_f = adapter.update_if_active(|| inc_update(btn_p, Vec::new()));
+    let _hover_p = adapter.on_hover_event(&mut act, MOTION_ACTION_HOVER_ENTER, 180.0, 10.0).expect("hover btn_p");
+    let vvid_p = adapter.virtual_view_id_for_node(btn_p).expect("btn_p mapped");
+    let _focus_p = adapter.perform_action(&mut actions, vvid_p, &PlatformAction::simple(ACTION_ACCESSIBILITY_FOCUS)).expect("a11y focus btn_p");
+
+    let mut hidden_panel = Node::new(Role::Group);
+    hidden_panel.set_bounds(Rect::new(150.0, 0.0, 250.0, 100.0));
+    hidden_panel.set_children(vec![wrap_p]);
+    hidden_panel.set_hidden();
+    let hide_ev = adapter.update_if_active(|| inc_update(btn_p, vec![(panel_id, hidden_panel)])).expect("nested hidden descendant pruned");
+    assert_pruned_focus_hover(hide_ev.events(), &mut adapter, &mut actions, btn_p, vvid_p);
+}
+
+#[test]
+fn text_run_and_generic_container_updates_propagate_deduped_text_changed() {
+    let (root_id, input_id, wrap_id, run1_id, run2_id) =
+        (NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![input_id]);
+    let mut input = Node::new(Role::MultilineTextInput);
+    input.set_children(vec![wrap_id]);
+    let mut wrap = Node::new(Role::GenericContainer);
+    wrap.set_children(vec![run1_id, run2_id]);
+    let make_run = |s: &str| {
+        let mut r = Node::new(Role::TextRun);
+        r.set_value(s);
+        r.set_character_lengths(vec![1u8; s.len()]);
+        r
+    };
+
+    let initial = full_update(
+        root_id,
+        input_id,
+        vec![
+            (root_id, root),
+            (input_id, input),
+            (wrap_id, wrap),
+            (run1_id, make_run("hello ")),
+            (run2_id, make_run("world")),
+        ],
+    );
+    let mut adapter = Adapter::default();
+    let mut act = StaticActivation(Some(initial));
+    adapter.activate_for_test(&mut act);
+    let input_vvid = adapter.register_virtual_view_for_test(input_id);
+
+    let text_changes = |ev: &[QueuedEvent]| -> Vec<QueuedEvent> {
+        ev.iter().filter(|e| matches!(e, QueuedEvent::TextChanged { .. })).cloned().collect()
+    };
+
+    // 1. Updating only a TextRun child propagates TextChanged to the exposed parent.
+    let ev1 = adapter.update_if_active(|| inc_update(input_id, vec![(run1_id, make_run("hi "))])).expect("TextRun update");
+    assert_eq!(
+        text_changes(ev1.events()),
+        vec![QueuedEvent::TextChanged { virtual_view_id: input_vvid, old: "hello world".into(), new: "hi world".into() }]
+    );
+
+    // 2. Updating both TextRuns, GenericContainer, and parent in one update emits exactly ONE TextChanged.
+    let mut wrap_same = Node::new(Role::GenericContainer);
+    wrap_same.set_children(vec![run1_id, run2_id]);
+    let mut input_same = Node::new(Role::MultilineTextInput);
+    input_same.set_children(vec![wrap_id]);
+    let ev2 = adapter
+        .update_if_active(|| {
+            inc_update(
+                input_id,
+                vec![
+                    (run1_id, make_run("hey ")),
+                    (run2_id, make_run("there")),
+                    (wrap_id, wrap_same),
+                    (input_id, input_same),
+                ],
+            )
+        })
+        .expect("batched update");
+    assert_eq!(
+        text_changes(ev2.events()),
+        vec![QueuedEvent::TextChanged { virtual_view_id: input_vvid, old: "hi world".into(), new: "hey there".into() }]
+    );
+
+    // 3. Updating only GenericContainer children (dropping run2) propagates TextChanged to parent.
+    let mut wrap_drop = Node::new(Role::GenericContainer);
+    wrap_drop.set_children(vec![run1_id]);
+    let ev3 = adapter.update_if_active(|| inc_update(input_id, vec![(wrap_id, wrap_drop)])).expect("GenericContainer update");
+    assert_eq!(
+        text_changes(ev3.events()),
+        vec![QueuedEvent::TextChanged { virtual_view_id: input_vvid, old: "hey there".into(), new: "hey ".into() }]
+    );
+}
+
+#[test]
+fn adapter_commit_shared_adopts_tree_and_emits_deltas() {
+    use crate::{DetachMode, SharedA11yTree};
+
+    struct PendingActivation;
+    impl ActivationHandler for PendingActivation {
+        fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            None
+        }
+    }
+
+    let mut adapter = Adapter::default();
+    let mut act = PendingActivation;
+    adapter.activate_for_test(&mut act);
+    assert!(adapter.active_tree().is_none());
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1)]);
+    let mut btn = Node::new(Role::Button);
+    btn.set_label("Run");
+
+    let mut shared = SharedA11yTree::empty();
+    let events = adapter.commit_shared_full(
+        &mut shared,
+        &mut |tree| {
+            tree.reset_full_with_prints(
+                TreeInfo::new(NodeId(0)),
+                TreeId::ROOT,
+                NodeId(1),
+                1,
+                vec![(NodeId(0), root.clone(), 1), (NodeId(1), btn.clone(), 2)],
+            );
+        },
+        &mut |_tree, _handler| unreachable!("Placeholder must use apply_reset"),
+    );
+    assert!(events.is_some());
+    assert!(adapter.active_tree().is_some_and(|t| t.ptr_eq(&shared)));
+    assert_eq!(adapter.focus_node_id(), Some(NodeId(1)));
+
+    let mut btn2 = Node::new(Role::Button);
+    btn2.set_label("Stop");
+    let delta_events = adapter.commit_shared_delta(&mut shared, &mut |tree, handler| {
+        tree.transact(
+            UpdateKind::Incremental,
+            DetachMode::Explicit,
+            NodeId(1),
+            |tx| {
+                let _ = tx.upsert(NodeId(1), btn2.clone(), 3, 2, false);
+            },
+            handler,
+        );
+    });
+    assert!(delta_events.is_some());
+    assert_eq!(
+        shared.read().entry(NodeId(1)).unwrap().node.label(),
+        Some("Stop")
+    );
+}

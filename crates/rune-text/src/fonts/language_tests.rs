@@ -124,7 +124,7 @@ fn mixed_script_paragraphs_isolate_han_language() {
 #[test]
 fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
 
-    use parley::PositionedLayoutItem;
+    use crate::PositionedItem;
     use crate::fonts::blob::FontBlob as Blob;
     use rune_core::tok::TextStyle;
     use skrifa::MetadataProvider;
@@ -154,11 +154,11 @@ fn multi_paragraph_shaping_isolates_japanese_and_traditional_chinese_han() {
     let mut para2_fam = None;
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let slice = &text[run.text_range()];
             let font = run.font();
-            let fam = skrifa::FontRef::from_index(font.data.as_ref(), font.index)
+            let fam = skrifa::FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| f.localized_strings(StringId::FAMILY_NAME).english_or_first())
                 .map(|s| s.to_string())
@@ -222,4 +222,44 @@ fn paragraph_languages_into_reuses_scratch_and_matches_owned() {
         let default = paragraph_languages_into(text, chosen, &mut scratch);
         assert_eq!((default, scratch.clone()), expected, "mismatch on {text:?}");
     }
+}
+#[test]
+fn language_size_mix_and_span_style_lang() {
+    assert_eq!(std::mem::size_of::<Language>(), 12);
+    let ja = Language::parse("ja").expect("ja");
+    let zht = Language::parse("zh_hant").expect("zh-Hant");
+    assert_eq!(zht.as_str(), "zh-Hant");
+    assert!(Language::parse("not_a_tag!!!").is_err());
+
+    let base = 0x1234_5678_9abc_def0u64;
+    assert_eq!(crate::mix_language(base, None), base);
+    let k_ja = crate::mix_language(base, Some(ja));
+    let k_zht = crate::mix_language(base, Some(zht));
+    assert_ne!(k_ja, base);
+    assert_ne!(k_ja, k_zht);
+
+    let empty = crate::SpanStyle::new(0, 4).lang("   ").lang("bad!!!");
+    assert!(!empty.has_effect());
+    assert_eq!(empty.span_lang(), None);
+    assert_eq!(crate::mix_span_styles(base, &[empty.clone()]), base);
+
+    let s = crate::SpanStyle::new(0, 6).lang("zh_hant");
+    assert!(s.has_effect());
+    assert_eq!(s.span_lang(), Some(zht));
+    assert_eq!(s.with_range(1, 3).span_lang(), Some(zht));
+    assert_eq!(s.for_text_input().unwrap().span_lang(), Some(zht));
+    assert_ne!(crate::mix_span_styles(base, &[s.clone()]), base);
+
+    let flat = crate::layout::span::flatten_span_styles(&[
+        crate::SpanStyle::new(0, 6).lang("ja"),
+        crate::SpanStyle::new(2, 4).lang("fr"),
+    ]);
+    assert_eq!(flat.len(), 3);
+    assert_eq!(flat[0].span_lang().map(|l| l.as_str().to_owned()), Some("ja".into()));
+    assert_eq!(flat[1].span_lang().map(|l| l.as_str().to_owned()), Some("fr".into()));
+    assert_eq!(flat[2].span_lang().map(|l| l.as_str().to_owned()), Some("ja".into()));
+
+    let opts = crate::RichLayoutOptions::new().language("ja").language("bad!!!");
+    assert_eq!(opts.language_value(), Some(ja));
+    assert_eq!(opts.language("").language_value(), None);
 }

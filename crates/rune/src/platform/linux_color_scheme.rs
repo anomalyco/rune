@@ -159,9 +159,9 @@ fn gnome_interface_string(key: &CStr) -> Option<String> {
     unsafe {
         crate::platform::preferences::with_gsettings(c"org.gnome.desktop.interface", key, |gio, settings, key_ptr| {
             let get = gio
-                .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(b"g_settings_get_string\0")
+                .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char>(c"g_settings_get_string")
                 .ok()?;
-            let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(b"g_free\0").ok()?;
+            let free = gio.get::<unsafe extern "C" fn(*mut c_void)>(c"g_free").ok()?;
             let raw = get(settings, key_ptr);
             if raw.is_null() {
                 return None;

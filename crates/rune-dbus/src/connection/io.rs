@@ -1,0 +1,306 @@
+//! Non-blocking frame I/O, `SCM_RIGHTS` descriptor bounds, and signal fan-out for [`Connection`].
+
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+
+use rune_core::time::Instant;
+
+use super::{
+    Connection, FrameReadState, MAX_METHOD_CALL_BATCH, MAX_SUBSCRIPTION_QUEUE, ReaderState,
+    SubscriptionEntry,
+};
+use crate::encode::wipe_bytes;
+use crate::error::{Error, Result};
+use crate::message::{Message, MessageType};
+use crate::sys::{self, POLLOUT, PollEntry};
+
+/// Cap initial allocation for an incoming frame body until the peer transmits payload bytes.
+const INITIAL_FRAME_BUF_CAP: usize = 64 * 1024;
+
+/// Scratch chunk size for incrementally streaming an incoming frame body.
+const FRAME_READ_CHUNK: usize = 16 * 1024;
+
+/// Maximum number of in-flight `SCM_RIGHTS` file descriptors buffered for a single frame.
+const MAX_FRAME_FDS: usize = 256;
+
+enum ReadStep {
+    NeedMore,
+    WouldBlock,
+    Frame(Vec<u8>),
+}
+
+impl Connection {
+    pub(crate) fn send_message_deadline(
+        &self,
+        msg: &Message,
+        deadline: Option<Instant>,
+        zeroize: bool,
+    ) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "D-Bus connection closed",
+            )));
+        }
+        if !msg.fds().is_empty() && !self.inner.unix_fd {
+            return Err(Error::Protocol("peer did not negotiate Unix FD passing".into()));
+        }
+        let mut wire = msg.to_wire_bytes()?;
+        let borrowed_fds: Vec<BorrowedFd<'_>> = msg.fds().iter().map(AsFd::as_fd).collect();
+        let _write_guard = self.inner.write_lock.lock().unwrap();
+        let mut offset = 0usize;
+        let mut fds_sent = false;
+        let res = loop {
+            if offset >= wire.len() {
+                break Ok(());
+            }
+            let fds_slice: &[BorrowedFd<'_>] = if fds_sent { &[] } else { &borrowed_fds };
+            match sys::send_with_fds(self.as_fd(), &wire[offset..], fds_slice) {
+                Ok(0) => {
+                    break Err(Error::Io(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "D-Bus socket closed on write",
+                    )));
+                }
+                Ok(n) => {
+                    offset += n;
+                    fds_sent = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let ms = match sys::remaining_poll_ms(deadline) {
+                        Ok(ms) => ms,
+                        Err(err) => break Err(err),
+                    };
+                    let mut entry = [PollEntry {
+                        fd: self.as_fd().as_raw_fd(),
+                        events: POLLOUT,
+                        revents: 0,
+                    }];
+                    match sys::poll_fds(&mut entry, ms) {
+                        Ok(0) => break Err(Error::TimedOut),
+                        Ok(_) => {}
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => break Err(Error::Io(err)),
+                    }
+                }
+                Err(e) => break Err(Error::Io(e)),
+            }
+        };
+        if res.is_err() && offset > 0 {
+            // A partial frame was already written to the byte stream; poison the connection so
+            // subsequent messages can never interleave onto a desynchronized stream.
+            self.close();
+        }
+        if zeroize {
+            wipe_bytes(&mut wire);
+        }
+        res
+    }
+
+    pub(super) fn read_and_route(
+        &self,
+        wait_serial: Option<u32>,
+    ) -> Result<(Option<Message>, Vec<Message>)> {
+        if self.is_closed() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "D-Bus connection closed",
+            )));
+        }
+        let mut reader = self.inner.reader.lock().unwrap();
+        let mut matched_reply = None;
+        let mut method_calls = Vec::new();
+        let mut recv_fds = Vec::new();
+        let mut scratch = [0u8; FRAME_READ_CHUNK];
+        let mut wake_other_waiters = false;
+
+        loop {
+            if method_calls.len() >= MAX_METHOD_CALL_BATCH {
+                break;
+            }
+            let step = {
+                let ReaderState { frame, pending_fds, .. } = &mut *reader;
+                self.read_frame_step(frame, pending_fds, &mut recv_fds, &mut scratch)
+            };
+            let raw = match step {
+                Ok(ReadStep::NeedMore) => continue,
+                Ok(ReadStep::WouldBlock) => break,
+                Ok(ReadStep::Frame(raw)) => raw,
+                Err(err) => {
+                    self.poison_reader(&mut reader);
+                    return Err(err);
+                }
+            };
+
+            let (hdr, _, _) = match Message::parse_header(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    self.poison_reader(&mut reader);
+                    return Err(err);
+                }
+            };
+            let need_fds = hdr.unix_fds as usize;
+            let have_fds = reader.pending_fds.len();
+            if have_fds != need_fds {
+                self.poison_reader(&mut reader);
+                return Err(Error::Protocol(format!(
+                    "D-Bus header declared {need_fds} Unix FDs, {have_fds} queued"
+                )));
+            }
+            let msg_fds: Vec<OwnedFd> = reader.pending_fds.drain(..need_fds).collect();
+            let msg = match Message::from_wire(&raw, msg_fds, false) {
+                Ok(msg) => msg,
+                Err(err) => {
+                    self.poison_reader(&mut reader);
+                    return Err(err);
+                }
+            };
+            match msg.header.msg_type {
+                MessageType::MethodCall => method_calls.push(msg),
+                MessageType::MethodReturn | MessageType::Error => {
+                    if let Some(rs) = msg.header.reply_serial {
+                        if wait_serial == Some(rs) && matched_reply.is_none() {
+                            matched_reply = Some(msg);
+                            break;
+                        } else if reader.in_flight.contains(&rs) {
+                            reader.pending_replies.insert(rs, msg);
+                            wake_other_waiters = true;
+                        }
+                    }
+                }
+                MessageType::Signal => route_signal(&mut reader.subscriptions, &raw, msg),
+            }
+        }
+        drop(reader);
+        if wake_other_waiters {
+            self.inner.reply_wakeup.wake();
+        }
+        Ok((matched_reply, method_calls))
+    }
+
+    fn read_frame_step(
+        &self,
+        frame: &mut FrameReadState,
+        pending_fds: &mut VecDeque<OwnedFd>,
+        recv_fds: &mut Vec<OwnedFd>,
+        scratch: &mut [u8; FRAME_READ_CHUNK],
+    ) -> Result<ReadStep> {
+        recv_fds.clear();
+        match frame {
+            FrameReadState::HeaderPrefix { buf, filled } => {
+                match sys::recv_with_fds(self.as_fd(), &mut buf[*filled..], recv_fds) {
+                    Ok(0) => Err(Error::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "D-Bus peer closed connection",
+                    ))),
+                    Ok(n) => {
+                        ingest_fds(self.inner.unix_fd, pending_fds, recv_fds)?;
+                        *filled += n;
+                        if *filled < 16 {
+                            return Ok(ReadStep::NeedMore);
+                        }
+                        let prefix = *buf;
+                        let (_hdr_len, total_len) = Message::parse_frame_lengths(&prefix)?;
+                        if total_len == 16 {
+                            *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
+                            Ok(ReadStep::Frame(prefix.to_vec()))
+                        } else {
+                            let mut full = Vec::with_capacity(total_len.min(INITIAL_FRAME_BUF_CAP));
+                            full.extend_from_slice(&prefix);
+                            *frame = FrameReadState::FrameBody { buf: full, total_len };
+                            Ok(ReadStep::NeedMore)
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(ReadStep::WouldBlock),
+                    Err(e) => Err(Error::Io(e)),
+                }
+            }
+            FrameReadState::FrameBody { buf, total_len } => {
+                let to_read = (*total_len - buf.len()).min(scratch.len());
+                match sys::recv_with_fds(self.as_fd(), &mut scratch[..to_read], recv_fds) {
+                    Ok(0) => Err(Error::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "D-Bus peer closed connection mid-frame",
+                    ))),
+                    Ok(n) => {
+                        ingest_fds(self.inner.unix_fd, pending_fds, recv_fds)?;
+                        buf.extend_from_slice(&scratch[..n]);
+                        if buf.len() < *total_len {
+                            return Ok(ReadStep::NeedMore);
+                        }
+                        let raw = core::mem::take(buf);
+                        *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
+                        Ok(ReadStep::Frame(raw))
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(ReadStep::WouldBlock),
+                    Err(e) => Err(Error::Io(e)),
+                }
+            }
+        }
+    }
+
+    fn poison_reader(&self, reader: &mut ReaderState) {
+        reader.frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
+        reader.pending_fds.clear();
+        self.close();
+    }
+}
+
+fn ingest_fds(
+    unix_fd_enabled: bool,
+    pending_fds: &mut VecDeque<OwnedFd>,
+    recv_fds: &mut Vec<OwnedFd>,
+) -> Result<()> {
+    if recv_fds.is_empty() {
+        return Ok(());
+    }
+    if !unix_fd_enabled {
+        recv_fds.clear();
+        return Err(Error::Protocol(
+            "unexpected Unix file descriptor received without NEGOTIATE_UNIX_FD".into(),
+        ));
+    }
+    if pending_fds.len().saturating_add(recv_fds.len()) > MAX_FRAME_FDS {
+        recv_fds.clear();
+        return Err(Error::Protocol(format!(
+            "incoming D-Bus frame exceeded maximum of {MAX_FRAME_FDS} Unix file descriptors"
+        )));
+    }
+    pending_fds.extend(recv_fds.drain(..));
+    Ok(())
+}
+
+fn route_signal(subs: &mut HashMap<u64, SubscriptionEntry>, raw: &[u8], msg: Message) {
+    let mut matching_ids = Vec::new();
+    for (&id, entry) in subs.iter() {
+        if entry.rule.matches(&msg) {
+            matching_ids.push(id);
+        }
+    }
+    if matching_ids.is_empty() {
+        return;
+    }
+    // Deliver original `msg` to the last subscriber; clone each attached `OwnedFd` via
+    // `try_clone()` (`F_DUPFD_CLOEXEC`) for every additional subscriber so FD-bearing signals
+    // work identically across all matching subscribers.
+    let last = matching_ids.pop().unwrap();
+    for id in matching_ids {
+        let dup_fds: io::Result<Vec<OwnedFd>> = msg.fds().iter().map(OwnedFd::try_clone).collect();
+        if let Ok(fds) = dup_fds
+            && let Ok(cloned) = Message::from_wire(raw, fds, false)
+            && let Some(entry) = subs.get_mut(&id)
+        {
+            if entry.queue.len() >= MAX_SUBSCRIPTION_QUEUE {
+                entry.queue.pop_front();
+            }
+            entry.queue.push_back(cloned);
+        }
+    }
+    if let Some(entry) = subs.get_mut(&last) {
+        if entry.queue.len() >= MAX_SUBSCRIPTION_QUEUE {
+            entry.queue.pop_front();
+        }
+        entry.queue.push_back(msg);
+    }
+}

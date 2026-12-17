@@ -11,7 +11,16 @@ impl ImageAtlas {
     /// Returns a lossless content tag `(pixels_id, upload_rev)` for a slot placed by
     /// `place_at*` on `pixels`, without locking `pixels`.
     #[doc(hidden)]
+    #[inline]
     pub fn placed_version(&self, pixels: &Pixels, placed: &Placed) -> (u64, u64) {
+        if !rune_core::render_used::image_used() {
+            return (pixels.id, 0);
+        }
+        self.placed_version_impl(pixels, placed)
+    }
+
+    #[inline(never)]
+    fn placed_version_impl(&self, pixels: &Pixels, placed: &Placed) -> (u64, u64) {
         for level in 0..16 {
             if let Some(slot) = self.slots.get(&(pixels.id, level))
                 && slot.page == placed.page
@@ -80,7 +89,14 @@ impl ImageAtlas {
     /// Whether placing the still image `held` describes would yield the same placement without
     /// copying or relocating, without touching the slot.
     #[doc(hidden)]
+    #[inline]
     pub fn can_hold(&self, held: &Held) -> bool {
+        if !rune_core::render_used::image_used() { return false; }
+        self.can_hold_impl(held)
+    }
+
+    #[inline(never)]
+    fn can_hold_impl(&self, held: &Held) -> bool {
         if max_side() != held.limit { return false; }
         let Some(slot) = self.slots.get(&(held.id, held.level)) else { return false; };
         slot.page == held.placed.page
@@ -95,7 +111,14 @@ impl ImageAtlas {
 
     /// Confirms `held` still sits unchanged in the atlas and marks its slot and page used this frame.
     #[doc(hidden)]
+    #[inline]
     pub fn hold(&mut self, held: &Held) -> bool {
+        if !rune_core::render_used::image_used() { return false; }
+        self.hold_impl(held)
+    }
+
+    #[inline(never)]
+    fn hold_impl(&mut self, held: &Held) -> bool {
         if !self.can_hold(held) { return false; }
         let Some(page) = self.touch_slot_key((held.id, held.level)) else { return false; };
         self.touch_held_budget_head(held.id, page, held.generation);
@@ -104,7 +127,14 @@ impl ImageAtlas {
 
     /// Confirms every still image in `held` and marks all used this frame, or touches none if any fails.
     #[doc(hidden)]
+    #[inline]
     pub fn hold_all(&mut self, held: &[Held]) -> bool {
+        if !rune_core::render_used::image_used() { return held.is_empty(); }
+        self.hold_all_impl(held)
+    }
+
+    #[inline(never)]
+    fn hold_all_impl(&mut self, held: &[Held]) -> bool {
         if !held.iter().all(|h| self.can_hold(h)) { return false; }
         for h in held {
             if let Some(page) = self.touch_slot_key((h.id, h.level)) {
@@ -131,7 +161,14 @@ impl ImageAtlas {
     /// generation AND budgeted GPU allocation identity, remains on frame 0 (static), and needs no
     /// overflow relocation.
     #[doc(hidden)]
+    #[inline]
     pub fn all_shown_current(&self) -> bool {
+        if !rune_core::render_used::image_used() { return true; }
+        self.all_shown_current_impl()
+    }
+
+    #[inline(never)]
+    fn all_shown_current_impl(&self) -> bool {
         self.shown_slots.iter().all(|&key @ (id, _)| {
             let Some(s) = self.slots.get(&key) else {
                 return true;
@@ -149,7 +186,19 @@ impl ImageAtlas {
 
     /// Drops every page, slot and animation start, freeing all CPU image buffers. Returns whether
     /// the atlas held any pages or slots.
+    #[inline]
     pub fn clear(&mut self) -> bool {
+        if !rune_core::render_used::image_used() {
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+            self.full_sync_epoch = self.full_sync_epoch.wrapping_add(1).max(1);
+            return false;
+        }
+        self.clear_impl()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_impl(&mut self) -> bool {
         let had = !self.pages.is_empty() || !self.slots.is_empty() || !self.starts.is_empty();
         let mut reloads = Vec::new();
         for slot in self.slots.values() {
@@ -201,7 +250,9 @@ impl ImageAtlas {
     /// Whether active GPU-backed page `index` has only freshly allocated virgin pending writes
     /// (allowing direct `write_shared_texture_disjoint` with zero waits and zero ring rotation).
     #[doc(hidden)]
+    #[inline]
     pub fn page_writes_all_disjoint(&self, index: usize) -> bool {
+        if !rune_core::render_used::image_used() { return false; }
         self.pages.get(index).is_some_and(|p| {
             p.is_active()
                 && p.data().is_empty()

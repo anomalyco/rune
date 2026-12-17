@@ -19,7 +19,7 @@ fn rect_bits(r: rune_motion::Rect) -> [u32; 4] {
 }
 
 #[inline]
-fn box_bits(b: rune_taffy::BoxLayout) -> ([u32; 4], [u32; 4]) {
+fn box_bits(b: rune_layout::BoxLayout) -> ([u32; 4], [u32; 4]) {
     (
         [b.x.to_bits(), b.y.to_bits(), b.w.to_bits(), b.h.to_bits()],
         b.inset.map(f32::to_bits),
@@ -97,7 +97,6 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             box_bits(ref_core.commit.layout.box_layout(b.taffy)),
             "{label}: taffy box_layout mismatch at {i} ({p:?})"
         );
-        #[cfg(not(feature = "baseline-taffy"))]
         assert_eq!(
             cand_core
                 .commit

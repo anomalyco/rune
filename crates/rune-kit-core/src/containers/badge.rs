@@ -1,6 +1,6 @@
 //! Badge / tag (`@opencode/ui` data-display/badge) and Divider (`layout/divider`).
 
-use rune::{Color, El, Icon, TextStyle, el, icon, row, text};
+use rune::{Color, Direction, El, Icon, TextStyle, el, icon, row, text};
 
 use crate::Kit;
 
@@ -34,12 +34,26 @@ enum BadgeLeading {
     El(El),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BadgeTextMode {
+    #[default]
+    SingleLine,
+    Truncate,
+    WrapAnywhere,
+}
+
 pub struct Badge {
     label: String,
     variant: BadgeVariant,
     standard: bool,
     high_contrast: bool,
     mono: bool,
+    font_override: Option<TextStyle>,
+    text_mode: BadgeTextMode,
+    dir: Option<Direction>,
+    role: Option<&'static str>,
+    a11y_label: Option<String>,
+    a11y_children: bool,
     leading: Option<BadgeLeading>,
     trailing: Option<El>,
     fill_override: Option<Color>,
@@ -55,6 +69,12 @@ impl Badge {
             standard: false,
             high_contrast: false,
             mono: false,
+            font_override: None,
+            text_mode: BadgeTextMode::SingleLine,
+            dir: None,
+            role: Some("status"),
+            a11y_label: None,
+            a11y_children: false,
             leading: None,
             trailing: None,
             fill_override: None,
@@ -83,14 +103,15 @@ impl Badge {
         self
     }
     /// Leading element before the label (a status dot, swatch, or custom glyph). Hidden from
-    /// assistive technology so the status node reads its label cleanly. Replaces any prior
-    /// [`Self::icon`].
+    /// assistive technology by default so the status node reads its label cleanly; pass
+    /// [`Self::a11y_children`] with `true` to expose it. Replaces any prior [`Self::icon`].
     pub fn leading(mut self, el: El) -> Self {
         self.leading = Some(BadgeLeading::El(el));
         self
     }
     /// Trailing element after the label (a count, dismiss button, or custom glyph). Hidden from
-    /// assistive technology so the status node reads its label cleanly.
+    /// assistive technology by default so the status node reads its label cleanly; pass
+    /// [`Self::a11y_children`] with `true` to expose interactive or semantic controls.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing = Some(el);
         self
@@ -123,6 +144,55 @@ impl Badge {
         self.mono = true;
         self
     }
+    /// Overrides the label's [`TextStyle`]. Reflected in both [`Self::size`] /
+    /// [`Self::measure_width`] and the built element.
+    pub fn font(mut self, style: TextStyle) -> Self {
+        self.font_override = Some(style);
+        self
+    }
+    /// Sets the badge's accessible role (default `Some("status")`). `None` or a blank string
+    /// removes the live status role so static tags do not announce as live regions.
+    pub fn role(mut self, role: Option<&'static str>) -> Self {
+        self.role = role.and_then(|r| (!r.trim().is_empty()).then_some(r));
+        self
+    }
+    /// Shorthand for `.role(None)`: removes the default live `role="status"` so static chips and
+    /// tags expose their text without live-region announcements.
+    pub fn non_live(mut self) -> Self {
+        self.role = None;
+        self
+    }
+    /// Overrides the badge's accessible label. Blank strings clear the override. When set, the
+    /// inner label text stays hidden from assistive technology to prevent duplicate announcements.
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.a11y_label = crate::nonblank(label);
+        self
+    }
+    /// Keeps custom [`Self::leading`] elements, [`Self::trailing`] controls, and the label text
+    /// visible to assistive technology (default `false`, where decorative slots stay hidden).
+    /// Leading vector [`Self::icon`] glyphs remain decorative and hidden.
+    pub fn a11y_children(mut self, exposed: bool) -> Self {
+        self.a11y_children = exposed;
+        self
+    }
+    /// Truncates the label with an ellipsis (`…`) on a single line when the badge is constrained
+    /// below its natural width.
+    pub fn truncate(mut self) -> Self {
+        self.text_mode = BadgeTextMode::Truncate;
+        self
+    }
+    /// Wraps long or unbroken labels across lines using [`El::wrap_anywhere`] and lets the badge
+    /// grow vertically past its minimum height.
+    pub fn wrap_anywhere(mut self) -> Self {
+        self.text_mode = BadgeTextMode::WrapAnywhere;
+        self
+    }
+    /// Sets the explicit layout direction ([`Direction::Ltr`], [`Direction::Rtl`], or
+    /// [`Direction::Auto`]) on the badge.
+    pub fn dir(mut self, dir: Direction) -> Self {
+        self.dir = Some(dir);
+        self
+    }
 
     fn layout_metrics(&self, k: &Kit) -> BadgeLayout {
         let bm = k.badge_metrics();
@@ -137,7 +207,9 @@ impl Badge {
                 k.text_size(12.0),
             )
         };
-        let font = if self.mono {
+        let font = if let Some(custom) = self.font_override {
+            custom
+        } else if self.mono {
             TextStyle {
                 size: base_font.size,
                 weight: base_font.weight,
@@ -152,7 +224,7 @@ impl Badge {
 
     /// Pre-layout `[width, height]` in logical points under `k` (honouring
     /// [`Kit::with_text_scale`], [`Kit::metrics`](crate::Kit::metrics)'s `badge`,
-    /// [`Self::standard`], [`Self::mono`], and [`Self::icon`]).
+    /// [`Self::standard`], [`Self::mono`], [`Self::font`], and [`Self::icon`]).
     ///
     /// Borders are inset and take no layout space. Custom [`Self::leading`] and [`Self::trailing`]
     /// elements have unknown pre-layout width and contribute `0.0` (while keeping the 4 pt gap
@@ -199,30 +271,54 @@ impl Badge {
         let ink = self.fg_override.unwrap_or(default_ink);
         let border = self.border_override.unwrap_or(default_border);
         let m = self.layout_metrics(k);
-        let mut e = row()
-            .role("status")
-            .label(self.label.clone())
-            .center()
-            .gap(BADGE_GAP)
-            .h(m.height)
-            .px(m.padding_x)
-            .radius(m.radius)
-            .fill(fill);
+        let mut e = row().center().gap(BADGE_GAP).px(m.padding_x).radius(m.radius).fill(fill);
+        e = match self.text_mode {
+            BadgeTextMode::SingleLine => e.h(m.height),
+            BadgeTextMode::Truncate => e.h(m.height).min_w(0.0),
+            BadgeTextMode::WrapAnywhere => {
+                e.min_h(m.height).min_w(0.0).py(((m.height - m.font.line_px()).max(0.0)) * 0.5)
+            }
+        };
+        if let Some(dir) = self.dir {
+            e = e.dir(dir);
+        }
+        if let Some(role) = self.role {
+            e = e.role(role);
+        }
+        // Prevent duplicate announcements and stop content-named roles (like `status`) from
+        // smashing exposed trailing button labels into the badge's own accessible name.
+        let outer_has_label =
+            self.a11y_label.is_some() || (self.role.is_some() && (!self.a11y_children || !self.label.is_empty()));
+        if let Some(a11y_label) = self.a11y_label {
+            e = e.label(a11y_label);
+        } else if outer_has_label {
+            e = e.label(self.label.clone());
+        }
         let has_leading = self.leading.is_some();
         let has_trailing = self.trailing.is_some();
-        // A status: assistive technology announces a change to its label, politely.
+        // Leading vector icons stay decorative; custom leading/trailing slots follow `a11y_children`.
         if let Some(leading) = self.leading {
             let lead_el = match leading {
                 BadgeLeading::Icon(i) => icon(i, m.icon_size).key("icon").color(ink).a11y_hidden(),
-                BadgeLeading::El(el) => el.a11y_hidden(),
+                BadgeLeading::El(el) => if self.a11y_children { el } else { el.a11y_hidden() },
             };
             e = e.child(lead_el);
         }
         if !self.label.is_empty() || (!has_leading && !has_trailing) {
-            e = e.child(text(self.label).key("label").font(m.font).color(ink).a11y_hidden());
+            let mut label_el = text(self.label).key("label").font(m.font).color(ink);
+            label_el = match self.text_mode {
+                BadgeTextMode::SingleLine => label_el,
+                BadgeTextMode::Truncate => label_el.truncate(),
+                BadgeTextMode::WrapAnywhere => label_el.wrap_anywhere().shrink().min_w(0.0),
+            };
+            if outer_has_label {
+                label_el = label_el.a11y_hidden();
+            }
+            e = e.child(label_el);
         }
         if let Some(trailing) = self.trailing {
-            e = e.child(trailing.a11y_hidden());
+            let trailing = if self.a11y_children { trailing } else { trailing.a11y_hidden() };
+            e = e.child(trailing);
         }
         match border {
             Some(b) if m.border_width > 0.0 && b.a > 0.0 => e.border(m.border_width, b),

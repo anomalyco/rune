@@ -1,7 +1,7 @@
 //! iOS notification backend built on `UNUserNotificationCenter` (`UserNotifications.framework`)
 //! and `UIApplication` (`UIKit.framework`).
 //!
-//! Mirrors `mac.rs` using `objc2` and `block2` directly with zero extra crate dependencies:
+//! Mirrors `mac.rs` using `rune-objc` directly with zero extra crate dependencies:
 //! - Only a bundled `.app` with a non-empty bundle identifier reports [`bundled`] = `true`; bare
 //!   test binaries return `false` so `currentNotificationCenter` never throws.
 //! - `prepare` or `on_click` installs `RuneIosNotificationDelegate` (idempotently, retained for
@@ -21,10 +21,10 @@ use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
-use block2::{Block, RcBlock};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{class, msg_send, sel};
+use rune_objc::{
+    AnyObject, BOOL, Block, RcBlock, Retained, autoreleasepool, class, from_objc_bool,
+    lookup_class, msg_send, sel,
+};
 
 use super::ios_format::{self, ACTIONS_MAX, AUTH_OPTIONS, CATEGORIES_MAX, CategoryRing};
 use super::{Action, Notification, Permission};
@@ -48,8 +48,8 @@ unsafe extern "C" {}
 pub(super) fn bundled() -> bool {
     // SAFETY: `NSBundle.mainBundle`, `bundleIdentifier`, and `bundlePath` are thread-safe
     // Foundation getters; `string` checks for null before messaging.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
+    autoreleasepool(|| unsafe {
+        let Some(bundle_cls) = lookup_class(c"NSBundle") else {
             return false;
         };
         let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
@@ -90,13 +90,16 @@ unsafe fn string(s: *mut AnyObject) -> Option<String> {
 unsafe fn request_authorization_with_options(
     center: *mut AnyObject,
     options: usize,
-    done: &Block<dyn Fn(Bool, *mut AnyObject)>,
+    done: &Block<dyn Fn(BOOL, *mut AnyObject)>,
 ) {
     // SAFETY: caller passes a live `UNUserNotificationCenter` and a valid ObjC completion block
     // matching `requestAuthorizationWithOptions:completionHandler:`.
     unsafe {
-        let _: () =
-            msg_send![center, requestAuthorizationWithOptions: options, completionHandler: done];
+        let _: () = msg_send![
+            center,
+            requestAuthorizationWithOptions: options,
+            completionHandler: done.as_ptr()
+        ];
     }
 }
 
@@ -107,7 +110,8 @@ unsafe fn get_notification_settings(
     // SAFETY: caller passes a live `UNUserNotificationCenter` and a valid ObjC completion block
     // matching `getNotificationSettingsWithCompletionHandler:`.
     unsafe {
-        let _: () = msg_send![center, getNotificationSettingsWithCompletionHandler: done];
+        let _: () =
+            msg_send![center, getNotificationSettingsWithCompletionHandler: done.as_ptr()];
     }
 }
 
@@ -122,7 +126,8 @@ unsafe fn permission_on(center: *mut AnyObject, cb: impl FnOnce(Permission) + Se
         cb(Permission::Unavailable);
         return;
     }
-    let cb = Mutex::new(Some(cb));
+    // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
+    let cb = Mutex::new(Some(Box::new(cb)));
     let done = RcBlock::new(move |settings: *mut AnyObject| {
         super::caught("a notification permission callback", (), || {
             let status = if settings.is_null() {
@@ -160,10 +165,11 @@ unsafe fn request_permission_on(
         cb(Permission::Unavailable);
         return;
     }
-    let cb = Mutex::new(Some(cb));
-    let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+    // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
+    let cb = Mutex::new(Some(Box::new(cb)));
+    let done = RcBlock::new(move |granted: BOOL, _error: *mut AnyObject| {
         super::caught("a notification permission callback", (), || {
-            let status = ios_format::permission_from_grant(granted.as_bool());
+            let status = ios_format::permission_from_grant(from_objc_bool(granted));
             let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(cb) = taken {
                 cb(status);
@@ -187,9 +193,9 @@ unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&No
         return;
     }
     let options = ios_format::auth_options(n.sound);
-    let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+    let done = RcBlock::new(move |granted: BOOL, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
-            if granted.as_bool() {
+            if from_objc_bool(granted) {
                 // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
                 unsafe { add_fn(&n) };
             }
@@ -205,9 +211,11 @@ unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&No
 unsafe fn add(n: &Notification) {
     // SAFETY: invoked inside an autorelease pool for a bundled app; every Foundation and
     // `UNUserNotificationCenter` message matches its Objective-C selector and signature.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let content: Retained<AnyObject> = msg_send![class!(UNMutableNotificationContent), new];
-        let content_ptr = Retained::as_ptr(&content).cast_mut();
+    autoreleasepool(|| unsafe {
+        let content_raw: *mut AnyObject = msg_send![class!(UNMutableNotificationContent), new];
+        let content = Retained::from_retained(content_raw)
+            .expect("UNMutableNotificationContent new returned NULL");
+        let content_ptr = content.as_ptr();
         let _: () = msg_send![content_ptr, setTitle: ns(&n.title)];
         let _: () = msg_send![content_ptr, setBody: ns(&n.body)];
         let _: () = msg_send![content_ptr, setUserInfo: dictionary(&n.info)];
@@ -218,9 +226,9 @@ unsafe fn add(n: &Notification) {
         if let Some(group) = &n.group {
             let _: () = msg_send![content_ptr, setThreadIdentifier: ns(group)];
         }
-        let supports_interruption: bool =
+        let supports_interruption: BOOL =
             msg_send![content_ptr, respondsToSelector: sel!(setInterruptionLevel:)];
-        if supports_interruption {
+        if from_objc_bool(supports_interruption) {
             let level = super::model::un_interruption_level(n.urgency);
             let _: () = msg_send![content_ptr, setInterruptionLevel: level];
         }
@@ -288,16 +296,17 @@ unsafe fn category(actions: &[Action]) -> Option<String> {
         let array: *mut AnyObject =
             msg_send![class!(NSArray), arrayWithObjects: made.as_ptr(), count: made.len()];
         let empty: *mut AnyObject = msg_send![class!(NSArray), array];
-        let category: Retained<AnyObject> = msg_send![
+        let category_raw: *mut AnyObject = msg_send![
             class!(UNNotificationCategory),
             categoryWithIdentifier: ns(&id),
             actions: array,
             intentIdentifiers: empty,
             options: 0usize
         ];
+        let category = Retained::retain_raw(category_raw)
+            .expect("UNNotificationCategory returned NULL");
         if kept.insert(id.clone(), Kept(category)) {
-            let all: Vec<*mut AnyObject> =
-                kept.values().map(|k| Retained::as_ptr(&k.0).cast_mut()).collect();
+            let all: Vec<*mut AnyObject> = kept.values().map(|k| k.0.as_ptr()).collect();
             let set: *mut AnyObject =
                 msg_send![class!(NSSet), setWithObjects: all.as_ptr(), count: all.len()];
             let _: () = msg_send![center(), setNotificationCategories: set];
@@ -331,7 +340,7 @@ pub(super) fn remove(ids: &[&str]) {
     crate::apple_media::cancel_expiry(ids);
     // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
     // live `NSString` pointers for `arrayWithObjects:count:`.
-    objc2::rc::autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
         let array: *mut AnyObject =
             msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];

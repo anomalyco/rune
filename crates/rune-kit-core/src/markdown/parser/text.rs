@@ -42,31 +42,32 @@ fn ensure_break_after_code(inl: &mut (super::builder::InlineKind, Inline, Vec<su
 }
 
 /// Appends plain inline `Event::Text` verbatim without rewriting line endings.
-pub(super) fn push_plain_inline_text(b: &mut Builder, t: &str, range: Range<usize>) {
+pub(super) fn push_plain_inline_text(b: &mut Builder, raw: &str, t: &str, range: Range<usize>) {
     let inl = b.inline();
     if let Some(next_ch) = t.chars().next() {
         ensure_break_after_code(inl, next_ch);
     }
     let start = inl.1.text.len();
     inl.1.text.push_str(t);
-    inl.3.push(range, start..inl.1.text.len());
+    inl.3.push_checked(range, start..inl.1.text.len(), raw.as_bytes(), inl.1.text.as_bytes());
 }
 
 /// Appends `Event::InlineHtml` as inline text, turning internal line breaks into `' '` or `'\n'`
 /// according to `hard_breaks` (matching `Event::SoftBreak`).
-pub(super) fn push_inline_html(b: &mut Builder, t: &str, range: Range<usize>, hard_breaks: bool) {
+pub(super) fn push_inline_html(b: &mut Builder, raw: &str, t: &str, range: Range<usize>, hard_breaks: bool) {
     let inl = b.inline();
     let line_break = if hard_breaks { '\n' } else { ' ' };
     if let Some(first) = t.chars().next() {
         let next_ch = if matches!(first, '\r' | '\n') { line_break } else { first };
         ensure_break_after_code(inl, next_ch);
     }
-    push_html_text(&mut inl.1.text, &mut inl.3, t, range, line_break);
+    push_html_text(raw, &mut inl.1.text, &mut inl.3, t, range, line_break);
 }
 
 /// Appends raw HTML text `t` to `text` and maps it into `map`, replacing every `\r\n`, `\n` or
 /// `\r` with `line_break`. Fast-paths when no line break in `t` needs rewriting.
 pub(super) fn push_html_text(
+    raw: &str,
     text: &mut String,
     map: &mut SpanMap,
     t: &str,
@@ -77,7 +78,7 @@ pub(super) fn push_html_text(
     if !needs_rewrite {
         let start = text.len();
         text.push_str(t);
-        map.push(range, start..text.len());
+        map.push_checked(range, start..text.len(), raw.as_bytes(), text.as_bytes());
         return;
     }
     let linear = range.len() == t.len();
@@ -88,7 +89,7 @@ pub(super) fn push_html_text(
             let start = text.len();
             text.push_str(&t[pos..]);
             let src_r = if linear { range.start + pos..range.end } else { range.clone() };
-            map.push(src_r, start..text.len());
+            map.push_checked(src_r, start..text.len(), raw.as_bytes(), text.as_bytes());
             break;
         };
         let br = pos + rel;
@@ -96,13 +97,13 @@ pub(super) fn push_html_text(
             let start = text.len();
             text.push_str(&t[pos..br]);
             let src_r = if linear { range.start + pos..range.start + br } else { range.clone() };
-            map.push(src_r, start..text.len());
+            map.push_checked(src_r, start..text.len(), raw.as_bytes(), text.as_bytes());
         }
         let br_len = if bytes[br] == b'\r' && bytes.get(br + 1) == Some(&b'\n') { 2 } else { 1 };
         let start = text.len();
         text.push(line_break);
         let src_r = if linear { range.start + br..range.start + br + br_len } else { range.clone() };
-        map.push(src_r, start..text.len());
+        map.push_checked(src_r, start..text.len(), raw.as_bytes(), text.as_bytes());
         pos = br + br_len;
     }
 }

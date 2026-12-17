@@ -18,11 +18,21 @@ mod wakes;
 pub(in crate::runtime) struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
+    pub open_with_paths: Vec<crate::open_path::OpenWithRequest>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
 
 impl EndOfFrameRequests {
+    #[inline]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.open_urls.is_empty()
+            && self.open_paths.is_empty()
+            && self.open_with_paths.is_empty()
+            && self.look_ups.is_empty()
+            && self.haptics.is_empty()
+    }
+
     #[inline]
     pub(in crate::runtime) fn take_from(tx: &mut Tx) -> Self {
         let Some(cold) = tx.cold.as_deref_mut() else {
@@ -31,6 +41,7 @@ impl EndOfFrameRequests {
         Self {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
+            open_with_paths: std::mem::take(&mut cold.open_with_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -43,6 +54,7 @@ impl EndOfFrameRequests {
         };
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
+        self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -50,6 +62,7 @@ impl EndOfFrameRequests {
     pub(in crate::runtime) fn extend(&mut self, other: Self) {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
+        self.open_with_paths.extend(other.open_with_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -57,6 +70,7 @@ impl EndOfFrameRequests {
     pub(in crate::runtime) fn restore_into(self, tx: &mut Tx) {
         if self.open_urls.is_empty()
             && self.open_paths.is_empty()
+            && self.open_with_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -65,6 +79,7 @@ impl EndOfFrameRequests {
         let cold = tx.cold_mut();
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
+        cold.open_with_paths.extend(self.open_with_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -338,7 +353,43 @@ impl RuntimeCore {
     /// the frame's time. Then everything, including what the commit started, steps `dt`. A late
     /// frame or a sleeping host's gap belongs to old tracks, never to targets first observed
     /// on this frame.
+    /// Begins an outer frame scope across both `FrameState` and `TextSystem` (suppressing
+    /// `TextSystem::end_commit` fallback retirement and capping retirement to one slice per
+    /// outer frame). Returns `true` when this call owns the scope.
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame_scope(&mut self) -> bool {
+        if !self.frame.begin_outer_frame() {
+            return false;
+        }
+        self.text.begin_runtime_frame();
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame_scope`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame_scope(&mut self) {
+        self.text.end_runtime_frame();
+        self.frame.end_outer_frame();
+    }
+
     pub(crate) fn frame_split(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
+        struct Guard<'a> {
+            core: &'a mut RuntimeCore,
+            owned: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.owned {
+                    self.core.end_outer_frame_scope();
+                }
+            }
+        }
+        let owned = self.begin_outer_frame_scope();
+        let guard = Guard { core: self, owned };
+        guard.core.frame_split_inner(app, catch_up, dt)
+    }
+
+    fn frame_split_inner(&mut self, app: &mut dyn AppDriver, catch_up: f64, dt: f64) -> bool {
         // Like a native shell: the logical clock follows host time (timers, poll), while
         // animations step by the frame's own dt, so idle time never lands on a fresh commit.
         let elapsed = catch_up + dt;
@@ -368,6 +419,7 @@ impl RuntimeCore {
                     Action::HoverChange(..)
                         | Action::PressingChange(..)
                         | Action::LinkHover(..)
+                        | Action::TextHoverOffset(..)
                         | Action::HoverFocus(..)
                         | Action::Layout(..)
                         | Action::ScreenLayout(..)
@@ -467,6 +519,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
+    #[inline(never)]
     pub(super) fn poll_frame_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -481,6 +534,8 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around the playground `poll()` pass.
+    #[cold]
+    #[inline(never)]
     pub(super) fn poll_playground_staged(
         &mut self,
         app: &mut dyn AppDriver,
@@ -503,6 +558,7 @@ impl RuntimeCore {
     }
 
     /// Brackets `FrameStage::Poll` around follow-up app `poll()` rounds when a follow-up poll is due.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn poll_follow_ups_staged(
         &mut self,
@@ -579,8 +635,31 @@ impl RuntimeCore {
     /// returned: ends pointer capture/hover without re-entrancy and delivers the cancelled
     /// `Phase::Up` drag and hover-leave actions in this same frame. Returns whether a held
     /// drag was cancelled.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn flush_cancel_pointer(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran: &mut bool,
+        ran_shared: &mut bool,
+        why: &mut u16,
+        handler_ran: &mut bool,
+        #[cfg(debug_assertions)] ran_other: &mut bool,
+    ) -> bool {
+        if tx.cold().is_none_or(|c| !c.cancel_pointer && c.handoff_drag_out.is_none()) {
+            return false;
+        }
+        self.flush_cancel_pointer_cold(
+            app, tx, ran, ran_shared, why, handler_ran,
+            #[cfg(debug_assertions)] ran_other,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn flush_cancel_pointer_cold(
         &mut self,
         app: &mut dyn AppDriver,
         tx: &mut Tx,
@@ -609,8 +688,9 @@ impl RuntimeCore {
             .press_held()
             .is_some_and(|h| h.drag_handler.is_some());
         let start = self.frame.queue.len();
-        self.cancel_pointer();
+        self.pointer.cancelled_gesture_owners = self.cancel_pointer_unended();
         self.pointer.mark_gesture_arena_cancelled_through();
+        self.pointer.cancel_pointer_seq = self.pointer.cancel_pointer_seq.wrapping_add(1);
         let queued = self.frame.queue.split_off(start);
         for q in queued {
             let _input = crate::input::time::scope(q.at);
@@ -646,6 +726,8 @@ impl RuntimeCore {
     /// Lands a host settle for the tree as it stands before this frame's input, then lets the
     /// input's own commit animate what it changes. `apply` clears the settle latch as this
     /// commit applies it: the settle is spent here, so nothing is deferred or dropped.
+    #[cold]
+    #[inline(never)]
     fn settle_before_input(&mut self, app: &mut dyn AppDriver, tx: &mut Tx, why: &mut u16) {
         let deferred = EndOfFrameRequests::take_from(tx);
         self.latch_requests(app, tx);
@@ -707,3 +789,7 @@ impl RuntimeCore {
         !self.tree.aspect_snap.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "frame/cold_outline_guard_tests.rs"]
+mod cold_outline_guard_tests;

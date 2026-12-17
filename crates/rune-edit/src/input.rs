@@ -1,7 +1,7 @@
 //! Keys, IME and paste on a [`TextEdit`].
 
-use rune_text::parley::Layout;
-use rune_text::{Flow, Ink, TextFlow};
+use rune_text::BrokenParagraph;
+use rune_text::{Flow, TextFlow};
 
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
@@ -9,9 +9,24 @@ use crate::display_map::{TransformShift, push_transform_shift};
 mod motion;
 mod paste;
 
+/// Steps `at` back by one byte when it lands strictly between `\r` and `\n`.
+#[inline]
+pub(super) fn snap_mid_crlf(bytes: &[u8], at: usize) -> usize {
+    if at > 0 && bytes.get(at - 1) == Some(&b'\r') && bytes.get(at) == Some(&b'\n') {
+        at - 1
+    } else {
+        at
+    }
+}
+
 pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
+    let bytes = s.as_bytes();
+    let at = snap_mid_crlf(bytes, s.floor_char_boundary(at.min(s.len())));
     if end {
-        s[at..].find('\n').map_or(s.len(), |i| at + i)
+        s[at..].find('\n').map_or(s.len(), |i| {
+            let nl = at + i;
+            if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl }
+        })
     } else {
         s[..at].rfind('\n').map_or(0, |i| i + 1)
     }
@@ -52,10 +67,12 @@ impl TextEdit {
         self.anchor = 0;
         self.focus = self.text.len();
         self.secondary.clear();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
     }
 
     pub(super) fn finish_vertical_move(&mut self, target: usize, down: bool, extend: bool, kept: Option<f32>) {
+        let target = Self::clamp_char_boundary(&self.text, target);
         if extend {
             self.focus = self.extend_out_of_rule(target, down);
             self.snap_to_pills();
@@ -65,6 +82,7 @@ impl TextEdit {
             let landed = self.out_of_rule(target, down);
             self.set_caret(landed);
         }
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.column = kept.map_or(Column::Free, Column::Kept);
     }
 
@@ -96,6 +114,7 @@ impl TextEdit {
 
     pub(super) fn set(&mut self, i: usize, extend: bool) {
         // A caret moving into a pill or horizontal rule steps over it, the way it was going.
+        let i = Self::clamp_char_boundary(&self.text, i);
         let forward = i > self.focus;
         let i = self.out_of_pill(i, forward);
         let i = self.out_of_display_transform(i, forward);
@@ -106,6 +125,7 @@ impl TextEdit {
         }
         self.snap_to_pills();
         self.snap_to_display_transforms();
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
         self.affinity = Affinity::Downstream;
     }
@@ -129,6 +149,7 @@ impl TextEdit {
         } else {
             self.set_with_affinity((i, side), extend);
         }
+        self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         self.typing = Typing::Inherited;
     }
 
@@ -145,7 +166,7 @@ impl TextEdit {
     }
 
     /// Applies one key. `layout` is the field's layout for the current text (device px).
-    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&Layout<Ink>>) -> EditOutcome {
+    pub fn key(&mut self, ev: &KeyEvent, layout: Option<&BrokenParagraph>) -> EditOutcome {
         self.key_in(ev, layout.map(TextFlow::Single))
     }
 
@@ -205,16 +226,18 @@ impl TextEdit {
                         self.insert("");
                         return out;
                     }
+                    if !self.secondary.is_empty() {
+                        self.multi_delete_to_end(layout, false);
+                        return out;
+                    }
                     let (a, b) = self.range();
-                    let end = if a == b { self.line_edge(layout, true) } else { b };
-                    let to = if end > a {
-                        end
-                    } else if a < self.text.len() && self.text.as_bytes()[a] == b'\n' {
-                        next_char(&self.text, a)
+                    let (from, to) = if a == b {
+                        let end = self.line_edge(layout, true);
+                        self.kill_to_end_range(a, end, true)
                     } else {
-                        a
+                        (a, b)
                     };
-                    if to > a { self.replace((a, to), "", EditKind::DeleteRun); }
+                    if to > from { self.replace((from, to), "", EditKind::DeleteRun); }
                     return out;
                 }
             };
@@ -302,7 +325,7 @@ impl TextEdit {
             Key::Tab => {
                 if !m.cmd && !m.alt && !m.ctrl && !self.secure && !self.is_single_line() {
                     if self.active_block() == Block::Code && !m.shift {
-                        self.replace(self.range(), "\t", EditKind::Text);
+                        self.insert_with("\t", EditKind::Text, EditOrigin::User);
                     } else if m.shift {
                         self.outdent_list();
                     } else {
@@ -434,6 +457,7 @@ impl TextEdit {
                 self.finish_vertical_move(i, down, m.shift, kept);
             }
             Key::Command(_) | Key::Function(_) | Key::ContextMenu | Key::Insert | Key::PrintScreen | Key::CapsLock | Key::NumLock | Key::ScrollLock | Key::ModeChange | Key::GroupNext | Key::Pause | Key::Media(_) | Key::BrowserBack | Key::BrowserForward | Key::Modifier { .. } => {}
+            _ => {}
         }
         out
     }

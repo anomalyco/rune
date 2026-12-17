@@ -179,7 +179,9 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     let now = renderer.uploads.stats();
     assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
     let direct = now.direct > before.direct;
-    let expected_page1_bytes = if renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC) {
+    let expected_page1_bytes = if renderer.core.allows_atlas_t2t_copy()
+        && renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         staged_rect_bytes(300 + 4, 300 + 4, direct)
     } else {
         staged_rect_bytes(160 + 4, 160 + 4, direct) + staged_rect_bytes(300 + 4, 300 + 4, direct)
@@ -487,7 +489,9 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0, "flat CPU shadow dropped");
-    let gpu_outline_backing = !cfg!(target_vendor = "apple") && !renderer.core.is_software_adapter();
+    let gpu_outline_backing = !cfg!(target_vendor = "apple")
+        && !renderer.core.uses_cpu_atlas_fills()
+        && renderer.core.allows_atlas_t2t_copy();
     if gpu_outline_backing {
         assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
         assert_eq!(text.atlas.outlines.cpu_texel_bytes(), 0, "outline CPU texel shadow dropped after upload");
@@ -500,7 +504,9 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
     #[cfg(not(target_arch = "wasm32"))]
-    if gpu.backend() != rune_gpu::Backend::Noop {
+    if gpu.backend() != rune_gpu::Backend::Noop
+        && renderer.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         assert_page_matches(device, queue, &renderer.atlas, &text.atlas, 0, "incremental GPU-backed upload");
     }
 
@@ -517,7 +523,9 @@ fn gpu_prepare_drops_flat_cpu_page_shadows_and_survives_invalidate() {
     recovered.submit_uploads();
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
     #[cfg(not(target_arch = "wasm32"))]
-    if gpu.backend() != rune_gpu::Backend::Noop {
+    if gpu.backend() != rune_gpu::Backend::Noop
+        && recovered.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+    {
         assert_page_matches(device, queue, &recovered.atlas, &text.atlas, 0, "recovered after invalidate");
     }
 }
@@ -632,7 +640,9 @@ fn emptied_and_oversized_glyph_and_outline_textures_shrink_cleanly() {
     assert_eq!(renderer.atlas_pages[0].0.height(), 1024, "prepare defers non-empty 4x shrink until trim/rest");
 
     let has_copy_src = renderer.atlas_pages[0].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
-    let can_shrink = (has_copy_src && !cfg!(target_vendor = "apple"))
+    let can_shrink = (renderer.core.allows_atlas_t2t_copy()
+        && has_copy_src
+        && !cfg!(target_vendor = "apple"))
         || rune_gpu::uses_shared_textures(device);
     renderer.trim_unused(&mut text.atlas.resident_caches, &images);
     if !can_shrink {
@@ -836,21 +846,24 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     renderer.submit_uploads();
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
-    let software = renderer.core.is_software_adapter();
-    if software {
+    let retains_cpu_outlines =
+        renderer.core.uses_cpu_atlas_fills() || !renderer.core.allows_atlas_t2t_copy();
+    if retains_cpu_outlines {
         assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Cpu);
     } else {
         assert_eq!(text.atlas.outlines.backing(), crate::text::OutlineBacking::Gpu);
     }
-    let before_px = (gpu.backend() != rune_gpu::Backend::Noop).then(|| read_page(device, queue, &renderer.atlas));
+    let before_px = (gpu.backend() != rune_gpu::Backend::Noop
+        && renderer.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC))
+    .then(|| read_page(device, queue, &renderer.atlas));
 
-    // Rest promotes Filled -> GpuMask and shrinks outlines back to MIN_ROWS on hardware GPUs;
-    // software adapters fill masks on CPU and retain CPU outlines.
+    // Rest promotes Filled -> GpuMask and shrinks outlines back to MIN_ROWS on T2T-capable GPU-fill
+    // adapters; CPU-filled and non-T2T-copy adapters retain CPU outlines instead.
     let images = ImageAtlas::default();
     text.rest();
     renderer.core.sync_outline_used_rows(text.atlas.outlines.rows());
     renderer.give_back(false, &mut text.atlas.resident_caches, &images);
-    if !software {
+    if !retains_cpu_outlines {
         assert_eq!(text.atlas.outlines.rows(), 0);
         assert_eq!(
             renderer.uber.outlines().expect("Windfoil outline texture").height(),
@@ -861,7 +874,7 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
         assert!(!text.atlas.has_gpu_masks_on_page(0));
     }
 
-    // Grow page 0 past ATLAS_PAGE0_START_ROWS without evicting promoted GpuMasks.
+    // Grow page 0 past ATLAS_PAGE0_START_ROWS without evicting settled Windfoil masks.
     let grow_icon = if ATLAS_PAGE0_START_ROWS >= 1024 { 1030 } else { 300 };
     let clock_before = text.atlas.clock();
     text.begin_frame();
@@ -870,7 +883,7 @@ fn gpu_mask_page_growth_preserves_promoted_texels_via_copy_src() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     renderer.submit_uploads();
     assert_eq!(renderer.atlas.height(), ATLAS_PAGE0_START_ROWS * 2);
-    if !software {
+    if !retains_cpu_outlines {
         assert!(text.atlas.has_gpu_masks_on_page(0), "copy_gpu growth must keep promoted GpuMasks");
     }
     assert_eq!(text.atlas.clock(), clock_before, "copy_gpu growth must not evict promoted GpuMasks");

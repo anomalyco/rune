@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::ffi::CString;
 use std::sync::{Arc, Mutex};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::descriptors::VulkanPipelineLayout;
@@ -34,6 +34,7 @@ pub enum ShaderError {
     InvalidHeader,
     UnalignedByteLength(usize),
     InvalidEntryPoint,
+    WgslCompile(String),
     Vulkan(vk::Result),
 }
 
@@ -46,6 +47,7 @@ impl fmt::Display for ShaderError {
             Self::InvalidHeader => f.write_str("invalid SPIR-V header version, bound, or schema"),
             Self::UnalignedByteLength(n) => write!(f, "SPIR-V byte length {n} is not a multiple of 4"),
             Self::InvalidEntryPoint => f.write_str("shader entry point contains interior NUL byte"),
+            Self::WgslCompile(msg) => write!(f, "WGSL compilation failed: {msg}"),
             Self::Vulkan(res) => write!(f, "vkCreateShaderModule failed: {res:?}"),
         }
     }
@@ -54,7 +56,7 @@ impl fmt::Display for ShaderError {
 impl core::error::Error for ShaderError {}
 
 /// Validates the 5-word SPIR-V header (P1-8) and creates a `vk::ShaderModule`.
-pub(crate) fn create_raw_shader_module(raw: &ash::Device, spirv: &[u32]) -> Result<vk::ShaderModule, ShaderError> {
+pub(crate) fn create_raw_shader_module(raw: &vk::Device, spirv: &[u32]) -> Result<vk::ShaderModule, ShaderError> {
     if spirv.is_empty() { return Err(ShaderError::EmptySpirv); }
     if spirv.len() < SPIRV_MIN_WORDS { return Err(ShaderError::TruncatedHeader(spirv.len())); }
     if spirv[0] != SPIRV_MAGIC { return Err(ShaderError::InvalidMagic(spirv[0])); }
@@ -62,18 +64,22 @@ pub(crate) fn create_raw_shader_module(raw: &ash::Device, spirv: &[u32]) -> Resu
     if (spirv[1] & 0xFF00_00FF) != 0 || spirv[3] == 0 || spirv[4] != 0 {
         return Err(ShaderError::InvalidHeader);
     }
-    let info = vk::ShaderModuleCreateInfo::default().code(spirv);
+    let info = vk::ShaderModuleCreateInfo {
+        code_size: core::mem::size_of_val(spirv),
+        p_code: spirv.as_ptr(),
+        ..Default::default()
+    };
     // SAFETY: `spirv` has a validated 5-word SPIR-V header and non-empty aligned `u32` slice.
-    unsafe { raw.create_shader_module(&info, None) }.map_err(ShaderError::Vulkan)
+    unsafe { raw.create_shader_module(&info) }.map_err(ShaderError::Vulkan)
 }
 
 struct ScopedShaderModule<'a> {
-    raw_device: &'a ash::Device,
+    raw_device: &'a vk::Device,
     module: vk::ShaderModule,
 }
 
 impl<'a> ScopedShaderModule<'a> {
-    fn new(raw_device: &'a ash::Device, spirv: &[u32]) -> Result<Self, ShaderError> {
+    fn new(raw_device: &'a vk::Device, spirv: &[u32]) -> Result<Self, ShaderError> {
         Ok(Self { raw_device, module: create_raw_shader_module(raw_device, spirv)? })
     }
 }
@@ -81,7 +87,7 @@ impl<'a> ScopedShaderModule<'a> {
 impl Drop for ScopedShaderModule<'_> {
     fn drop(&mut self) {
         // SAFETY: destroyed immediately after `vkCreate*Pipelines` returns (Vulkan spec 9.1).
-        unsafe { self.raw_device.destroy_shader_module(self.module, None) };
+        unsafe { self.raw_device.destroy_shader_module(self.module) };
     }
 }
 
@@ -116,7 +122,7 @@ impl VulkanShaderModule {
 impl Drop for VulkanShaderModule {
     fn drop(&mut self) {
         // SAFETY: `self.raw` belongs to `self.shared`.
-        unsafe { self.shared.raw.destroy_shader_module(self.raw, None) };
+        unsafe { self.shared.raw.destroy_shader_module(self.raw) };
     }
 }
 
@@ -149,10 +155,11 @@ impl VulkanPipelineCache {
     pub(crate) fn new(shared: &Arc<VulkanDeviceShared>, initial_data: Option<&[u8]>) -> Result<Self, VulkanError> {
         let mut info = vk::PipelineCacheCreateInfo::default();
         if let Some(bytes) = initial_data.filter(|b| is_valid_pipeline_cache_blob(b, &shared.physical_properties)) {
-            info = info.initial_data(bytes);
+            info.initial_data_size = bytes.len();
+            info.p_initial_data = bytes.as_ptr().cast();
         }
         // SAFETY: `info` references either empty data or a header-validated blob matching this device.
-        let raw = unsafe { shared.raw.create_pipeline_cache(&info, None) }
+        let raw = unsafe { shared.raw.create_pipeline_cache(&info) }
             .map_err(|e| VulkanError::from_vk("vkCreatePipelineCache", e))?;
         Ok(Self { shared: Arc::clone(shared), raw, sync_lock: Mutex::new(()) })
     }
@@ -187,7 +194,7 @@ impl VulkanPipelineCache {
 impl Drop for VulkanPipelineCache {
     fn drop(&mut self) {
         // SAFETY: `self.raw` belongs to `self.shared`.
-        unsafe { self.shared.raw.destroy_pipeline_cache(self.raw, None) };
+        unsafe { self.shared.raw.destroy_pipeline_cache(self.raw) };
     }
 }
 
@@ -241,32 +248,32 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
 
     for att in &key.color_attachments {
         let idx = descriptions.len() as u32;
-        descriptions.push(
-            vk::AttachmentDescription::default()
-                .format(super::texture_format_to_vk(att.format))
-                .samples(super::sample_count_to_vk(att.samples))
-                .load_op(vk_load_op(att.load_op))
-                .store_op(vk_store_op(att.store_op))
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(att.initial_layout)
-                .final_layout(att.final_layout),
-        );
+        descriptions.push(vk::AttachmentDescription {
+            format: super::texture_format_to_vk(att.format),
+            samples: super::sample_count_to_vk(att.samples),
+            load_op: vk_load_op(att.load_op),
+            store_op: vk_store_op(att.store_op),
+            stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
+            stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
+            initial_layout: att.initial_layout,
+            final_layout: att.final_layout,
+            ..Default::default()
+        });
         color_refs.push(vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL });
         if att.has_resolve {
             any_resolve = true;
             let ridx = descriptions.len() as u32;
-            descriptions.push(
-                vk::AttachmentDescription::default()
-                    .format(super::texture_format_to_vk(att.format))
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED)
-                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-            );
+            descriptions.push(vk::AttachmentDescription {
+                format: super::texture_format_to_vk(att.format),
+                samples: vk::SampleCountFlags::TYPE_1,
+                load_op: vk::AttachmentLoadOp::DONT_CARE,
+                store_op: vk::AttachmentStoreOp::STORE,
+                stencil_load_op: vk::AttachmentLoadOp::DONT_CARE,
+                stencil_store_op: vk::AttachmentStoreOp::DONT_CARE,
+                initial_layout: vk::ImageLayout::UNDEFINED,
+                final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                ..Default::default()
+            });
             resolve_refs.push(vk::AttachmentReference { attachment: ridx, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL });
         } else {
             resolve_refs.push(vk::AttachmentReference { attachment: vk::ATTACHMENT_UNUSED, layout: vk::ImageLayout::UNDEFINED });
@@ -275,52 +282,63 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
 
     let depth_ref = key.depth_stencil.map(|ds| {
         let idx = descriptions.len() as u32;
-        descriptions.push(
-            vk::AttachmentDescription::default()
-                .format(super::texture_format_to_vk(ds.format))
-                .samples(super::sample_count_to_vk(ds.samples))
-                .load_op(vk_load_op(ds.depth_load))
-                .store_op(vk_store_op(ds.depth_store))
-                .stencil_load_op(vk_load_op(ds.stencil_load))
-                .stencil_store_op(vk_store_op(ds.stencil_store))
-                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-        );
+        descriptions.push(vk::AttachmentDescription {
+            format: super::texture_format_to_vk(ds.format),
+            samples: super::sample_count_to_vk(ds.samples),
+            load_op: vk_load_op(ds.depth_load),
+            store_op: vk_store_op(ds.depth_store),
+            stencil_load_op: vk_load_op(ds.stencil_load),
+            stencil_store_op: vk_store_op(ds.stencil_store),
+            initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            ..Default::default()
+        });
         vk::AttachmentReference { attachment: idx, layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL }
     });
 
-    let mut subpass = vk::SubpassDescription::default()
-        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&color_refs);
-    if any_resolve { subpass = subpass.resolve_attachments(&resolve_refs); }
-    if let Some(ref dref) = depth_ref { subpass = subpass.depth_stencil_attachment(dref); }
+    let mut subpass = vk::SubpassDescription {
+        pipeline_bind_point: vk::PipelineBindPoint::GRAPHICS,
+        color_attachment_count: color_refs.len() as u32,
+        p_color_attachments: color_refs.as_ptr(),
+        ..Default::default()
+    };
+    if any_resolve { subpass.p_resolve_attachments = resolve_refs.as_ptr(); }
+    if let Some(ref dref) = depth_ref { subpass.p_depth_stencil_attachment = dref; }
 
     let subpasses = [subpass];
     let stages = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
         | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
-    let dep = vk::SubpassDependency::default()
-        .src_subpass(vk::SUBPASS_EXTERNAL)
-        .dst_subpass(0)
-        .src_stage_mask(stages)
-        .dst_stage_mask(stages)
-        .dst_access_mask(
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-        );
+    let dep = vk::SubpassDependency {
+        src_subpass: vk::SUBPASS_EXTERNAL,
+        dst_subpass: 0,
+        src_stage_mask: stages,
+        dst_stage_mask: stages,
+        dst_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+            | vk::AccessFlags::COLOR_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+        ..Default::default()
+    };
     let deps = [dep];
-    let info = vk::RenderPassCreateInfo::default().attachments(&descriptions).subpasses(&subpasses).dependencies(&deps);
+    let info = vk::RenderPassCreateInfo {
+        attachment_count: descriptions.len() as u32,
+        p_attachments: descriptions.as_ptr(),
+        subpass_count: subpasses.len() as u32,
+        p_subpasses: subpasses.as_ptr(),
+        dependency_count: deps.len() as u32,
+        p_dependencies: deps.as_ptr(),
+        ..Default::default()
+    };
     // SAFETY: all slices referenced by `info` remain live across `vkCreateRenderPass`.
-    let created = unsafe { shared.raw.create_render_pass(&info, None) }
+    let created = unsafe { shared.raw.create_render_pass(&info) }
         .map_err(|e| VulkanError::from_vk("vkCreateRenderPass", e))?;
 
     let mut cache = lock_unpoison(&shared.render_pass_cache);
     if let Some(&existing) = cache.get(key) {
         drop(cache);
         // SAFETY: duplicate race winner already inserted; destroy unused pass outside lock.
-        unsafe { shared.raw.destroy_render_pass(created, None) };
+        unsafe { shared.raw.destroy_render_pass(created) };
         return Ok(existing);
     }
     cache.insert(key.clone(), created);
@@ -364,6 +382,7 @@ pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) raw: vk::Pipeline,
     pub(crate) layout: Arc<VulkanPipelineLayout>,
     pub(crate) last_used_serial: AtomicU64,
+    _live: super::query::VkLive,
 }
 
 impl VulkanRenderPipelineInner {
@@ -398,74 +417,98 @@ impl VulkanRenderPipeline {
         let vert_cstr = CString::new(desc.vertex_entry).map_err(|_| ShaderError::InvalidEntryPoint)?;
         let frag_cstr = desc.fragment_entry.map(CString::new).transpose().map_err(|_| ShaderError::InvalidEntryPoint)?;
 
-        let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(vertex_module)
-            .name(&vert_cstr)];
+        let mut stages = vec![vk::PipelineShaderStageCreateInfo {
+            stage: vk::ShaderStageFlags::VERTEX,
+            module: vertex_module,
+            p_name: vert_cstr.as_ptr(),
+            ..Default::default()
+        }];
         if let (Some(fmod), Some(fname)) = (fragment_module, frag_cstr.as_ref()) {
-            stages.push(vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fmod)
-                .name(fname));
+            stages.push(vk::PipelineShaderStageCreateInfo {
+                stage: vk::ShaderStageFlags::FRAGMENT,
+                module: fmod,
+                p_name: fname.as_ptr(),
+                ..Default::default()
+            });
         }
 
         let mut bindings = Vec::with_capacity(desc.vertex_buffers.len());
         let mut attrs = Vec::new();
         for (slot, vb) in desc.vertex_buffers.iter().enumerate() {
-            bindings.push(vk::VertexInputBindingDescription::default()
-                .binding(slot as u32)
-                .stride(vb.array_stride as u32)
-                .input_rate(match vb.step_mode {
+            bindings.push(vk::VertexInputBindingDescription {
+                binding: slot as u32,
+                stride: vb.array_stride as u32,
+                input_rate: match vb.step_mode {
                     VertexStepMode::Vertex => vk::VertexInputRate::VERTEX,
                     VertexStepMode::Instance => vk::VertexInputRate::INSTANCE,
-                }));
+                },
+            });
             for attr in vb.attributes {
-                attrs.push(vk::VertexInputAttributeDescription::default()
-                    .location(attr.shader_location)
-                    .binding(slot as u32)
-                    .format(super::vertex_format_to_vk(attr.format))
-                    .offset(attr.offset as u32));
+                attrs.push(vk::VertexInputAttributeDescription {
+                    location: attr.shader_location,
+                    binding: slot as u32,
+                    format: super::vertex_format_to_vk(attr.format),
+                    offset: attr.offset as u32,
+                });
             }
         }
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(&bindings)
-            .vertex_attribute_descriptions(&attrs);
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo {
+            vertex_binding_description_count: bindings.len() as u32,
+            p_vertex_binding_descriptions: bindings.as_ptr(),
+            vertex_attribute_description_count: attrs.len() as u32,
+            p_vertex_attribute_descriptions: attrs.as_ptr(),
+            ..Default::default()
+        };
 
         let prim_restart = matches!(
             desc.primitive.topology,
             PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip
         ) && desc.primitive.strip_index_format.is_some();
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(super::topology_to_vk(desc.primitive.topology))
-            .primitive_restart_enable(prim_restart);
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo {
+            topology: super::topology_to_vk(desc.primitive.topology),
+            primitive_restart_enable: vk::Bool32::from(prim_restart),
+            ..Default::default()
+        };
+        let viewport_state = vk::PipelineViewportStateCreateInfo { viewport_count: 1, scissor_count: 1, ..Default::default() };
 
         let bias = desc.depth_stencil.as_ref().map(|d| d.bias);
-        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(desc.primitive.unclipped_depth)
-            .polygon_mode(super::polygon_mode_to_vk(desc.primitive.polygon_mode))
-            .cull_mode(super::cull_mode_to_vk(desc.primitive.cull_mode))
-            .front_face(super::front_face_to_vk(desc.primitive.front_face))
-            .depth_bias_enable(bias.is_some_and(|b| b.is_enabled()))
-            .depth_bias_constant_factor(bias.map_or(0.0, |b| b.constant as f32))
-            .depth_bias_clamp(bias.map_or(0.0, |b| b.clamp))
-            .depth_bias_slope_factor(bias.map_or(0.0, |b| b.slope_scale))
-            .line_width(1.0);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo {
+            depth_clamp_enable: vk::Bool32::from(desc.primitive.unclipped_depth),
+            polygon_mode: super::polygon_mode_to_vk(desc.primitive.polygon_mode),
+            cull_mode: super::cull_mode_to_vk(desc.primitive.cull_mode),
+            front_face: super::front_face_to_vk(desc.primitive.front_face),
+            depth_bias_enable: vk::Bool32::from(bias.is_some_and(|b| b.is_enabled())),
+            depth_bias_constant_factor: bias.map_or(0.0, |b| b.constant as f32),
+            depth_bias_clamp: bias.map_or(0.0, |b| b.clamp),
+            depth_bias_slope_factor: bias.map_or(0.0, |b| b.slope_scale),
+            line_width: 1.0,
+            ..Default::default()
+        };
 
         let sample_mask = [desc.multisample.mask as u32, (desc.multisample.mask >> 32) as u32];
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(super::sample_count_to_vk(desc.multisample.count))
-            .alpha_to_coverage_enable(desc.multisample.alpha_to_coverage_enabled)
-            .sample_mask(&sample_mask);
+        let multisample = vk::PipelineMultisampleStateCreateInfo {
+            rasterization_samples: super::sample_count_to_vk(desc.multisample.count),
+            alpha_to_coverage_enable: vk::Bool32::from(desc.multisample.alpha_to_coverage_enabled),
+            p_sample_mask: sample_mask.as_ptr(),
+            ..Default::default()
+        };
 
         let depth_stencil = desc.depth_stencil.as_ref().map(build_depth_stencil_state);
         let blend_attachments: Vec<_> = desc.targets.iter().map(build_color_blend_attachment).collect();
-        let color_blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let color_blend = vk::PipelineColorBlendStateCreateInfo {
+            attachment_count: blend_attachments.len() as u32,
+            p_attachments: blend_attachments.as_ptr(),
+            ..Default::default()
+        };
         let dynamic_states = [
             vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR,
             vk::DynamicState::BLEND_CONSTANTS, vk::DynamicState::STENCIL_REFERENCE,
         ];
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let dynamic_state = vk::PipelineDynamicStateCreateInfo {
+            dynamic_state_count: dynamic_states.len() as u32,
+            p_dynamic_states: dynamic_states.as_ptr(),
+            ..Default::default()
+        };
 
         let rp_key = RenderPassKey {
             color_attachments: desc.targets.iter().map(|t| ColorAttachmentKey {
@@ -481,23 +524,26 @@ impl VulkanRenderPipeline {
         };
         let render_pass = get_or_create_render_pass(shared, &rp_key)?;
 
-        let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&rasterizer)
-            .multisample_state(&multisample)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic_state)
-            .layout(desc.layout.raw)
-            .render_pass(render_pass);
-        if let Some(ref ds) = depth_stencil { gp_info = gp_info.depth_stencil_state(ds); }
+        let mut gp_info = vk::GraphicsPipelineCreateInfo {
+            stage_count: stages.len() as u32,
+            p_stages: stages.as_ptr(),
+            p_vertex_input_state: &vertex_input,
+            p_input_assembly_state: &input_assembly,
+            p_viewport_state: &viewport_state,
+            p_rasterization_state: &rasterizer,
+            p_multisample_state: &multisample,
+            p_color_blend_state: &color_blend,
+            p_dynamic_state: &dynamic_state,
+            layout: desc.layout.raw,
+            render_pass,
+            ..Default::default()
+        };
+        if let Some(ref ds) = depth_stencil { gp_info.p_depth_stencil_state = ds; }
 
         let cache = desc.cache.map_or(vk::PipelineCache::null(), |c| c.raw);
         let _cache_guard = desc.cache.map(|c| lock_unpoison(&c.sync_lock));
         // SAFETY: all state structs, stages, and handles are verified on `shared.raw`.
-        let raw = match unsafe { shared.raw.create_graphics_pipelines(cache, &[gp_info], None) } {
+        let raw = match unsafe { shared.raw.create_graphics_pipelines(cache, &[gp_info]) } {
             Ok(mut pipes) => pipes.pop().unwrap(),
             Err((partial, err)) => {
                 destroy_partial_pipelines(&shared.raw, partial);
@@ -511,6 +557,7 @@ impl VulkanRenderPipeline {
                 raw,
                 layout: Arc::clone(desc.layout),
                 last_used_serial: AtomicU64::new(0),
+                _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
         })
     }
@@ -568,15 +615,17 @@ impl VulkanComputePipeline {
         check_same_device(shared, &desc.layout.shared)?;
         if let Some(cache) = desc.cache { check_same_device(shared, &cache.shared)?; }
         let entry = CString::new(desc.entry_point).map_err(|_| ShaderError::InvalidEntryPoint)?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(module)
-            .name(&entry);
-        let cp_info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(desc.layout.raw);
+        let stage = vk::PipelineShaderStageCreateInfo {
+            stage: vk::ShaderStageFlags::COMPUTE,
+            module,
+            p_name: entry.as_ptr(),
+            ..Default::default()
+        };
+        let cp_info = vk::ComputePipelineCreateInfo { stage, layout: desc.layout.raw, ..Default::default() };
         let cache = desc.cache.map_or(vk::PipelineCache::null(), |c| c.raw);
         let _cache_guard = desc.cache.map(|c| lock_unpoison(&c.sync_lock));
         // SAFETY: `cp_info` and `module` are live and verified on `shared.raw`.
-        let raw = match unsafe { shared.raw.create_compute_pipelines(cache, &[cp_info], None) } {
+        let raw = match unsafe { shared.raw.create_compute_pipelines(cache, &[cp_info]) } {
             Ok(mut pipes) => pipes.pop().unwrap(),
             Err((partial, err)) => {
                 destroy_partial_pipelines(&shared.raw, partial);
@@ -608,32 +657,34 @@ impl VulkanComputePipeline {
     #[must_use] pub fn layout(&self) -> &Arc<VulkanPipelineLayout> { &self.inner.layout }
 }
 
-fn destroy_partial_pipelines(raw: &ash::Device, partial: Vec<vk::Pipeline>) {
+fn destroy_partial_pipelines(raw: &vk::Device, partial: Vec<vk::Pipeline>) {
     for p in partial {
         if p != vk::Pipeline::null() {
             // SAFETY: destroy partially created pipeline on error.
-            unsafe { raw.destroy_pipeline(p, None) };
+            unsafe { raw.destroy_pipeline(p) };
         }
     }
 }
 
-fn build_depth_stencil_state(ds: &DepthStencilState) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
-    let make_face = |f: crate::types::StencilFaceState| {
-        vk::StencilOpState::default()
-            .fail_op(super::stencil_op_to_vk(f.fail_op))
-            .pass_op(super::stencil_op_to_vk(f.pass_op))
-            .depth_fail_op(super::stencil_op_to_vk(f.depth_fail_op))
-            .compare_op(super::compare_fn_to_vk(f.compare))
-            .compare_mask(ds.stencil.read_mask)
-            .write_mask(ds.stencil.write_mask)
+fn build_depth_stencil_state(ds: &DepthStencilState) -> vk::PipelineDepthStencilStateCreateInfo {
+    let make_face = |f: crate::types::StencilFaceState| vk::StencilOpState {
+        fail_op: super::stencil_op_to_vk(f.fail_op),
+        pass_op: super::stencil_op_to_vk(f.pass_op),
+        depth_fail_op: super::stencil_op_to_vk(f.depth_fail_op),
+        compare_op: super::compare_fn_to_vk(f.compare),
+        compare_mask: ds.stencil.read_mask,
+        write_mask: ds.stencil.write_mask,
+        ..Default::default()
     };
-    vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(ds.is_depth_enabled())
-        .depth_write_enable(ds.depth_write_enabled.unwrap_or(false))
-        .depth_compare_op(super::compare_fn_to_vk(ds.depth_compare.unwrap_or(CompareFunction::Always)))
-        .stencil_test_enable(ds.stencil.is_enabled())
-        .front(make_face(ds.stencil.front))
-        .back(make_face(ds.stencil.back))
+    vk::PipelineDepthStencilStateCreateInfo {
+        depth_test_enable: vk::Bool32::from(ds.is_depth_enabled()),
+        depth_write_enable: vk::Bool32::from(ds.depth_write_enabled.unwrap_or(false)),
+        depth_compare_op: super::compare_fn_to_vk(ds.depth_compare.unwrap_or(CompareFunction::Always)),
+        stencil_test_enable: vk::Bool32::from(ds.stencil.is_enabled()),
+        front: make_face(ds.stencil.front),
+        back: make_face(ds.stencil.back),
+        ..Default::default()
+    }
 }
 
 fn build_color_blend_attachment(t: &ColorTargetDesc) -> vk::PipelineColorBlendAttachmentState {
@@ -643,17 +694,18 @@ fn build_color_blend_attachment(t: &ColorTargetDesc) -> vk::PipelineColorBlendAt
     if t.write_mask.contains(ColorWrites::BLUE) { mask |= vk::ColorComponentFlags::B; }
     if t.write_mask.contains(ColorWrites::ALPHA) { mask |= vk::ColorComponentFlags::A; }
     if let Some(blend) = t.blend {
-        vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(super::blend_factor_to_vk(blend.color.src_factor))
-            .dst_color_blend_factor(super::blend_factor_to_vk(blend.color.dst_factor))
-            .color_blend_op(super::blend_op_to_vk(blend.color.operation))
-            .src_alpha_blend_factor(super::blend_factor_to_vk(blend.alpha.src_factor))
-            .dst_alpha_blend_factor(super::blend_factor_to_vk(blend.alpha.dst_factor))
-            .alpha_blend_op(super::blend_op_to_vk(blend.alpha.operation))
-            .color_write_mask(mask)
+        vk::PipelineColorBlendAttachmentState {
+            blend_enable: vk::TRUE,
+            src_color_blend_factor: super::blend_factor_to_vk(blend.color.src_factor),
+            dst_color_blend_factor: super::blend_factor_to_vk(blend.color.dst_factor),
+            color_blend_op: super::blend_op_to_vk(blend.color.operation),
+            src_alpha_blend_factor: super::blend_factor_to_vk(blend.alpha.src_factor),
+            dst_alpha_blend_factor: super::blend_factor_to_vk(blend.alpha.dst_factor),
+            alpha_blend_op: super::blend_op_to_vk(blend.alpha.operation),
+            color_write_mask: mask,
+        }
     } else {
-        vk::PipelineColorBlendAttachmentState::default().blend_enable(false).color_write_mask(mask)
+        vk::PipelineColorBlendAttachmentState { blend_enable: vk::FALSE, color_write_mask: mask, ..Default::default() }
     }
 }
 pub const COMMAND_SPIKE_MIN: u32 = 512;

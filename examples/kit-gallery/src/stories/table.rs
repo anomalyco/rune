@@ -2,8 +2,8 @@
 //! - `rune-table--options`: `Table::row` (right-click context menu and custom selection accent),
 //!   `Table::stick_bottom`, and `Table::cursor_outline`.
 //! - `rune-table--wide`: `Table::scroll_wide`, column visibility (`TableState::hide_column` /
-//!   `show_column`), `Table::on_header_secondary_press`, `Table::on_column_fit`, and
-//!   `TableColumn` getters.
+//!   `show_column`), `Table::on_header_secondary_press`, `Table::fit_on_double_click`,
+//!   `Table::on_column_fit_with`, `Table::measure_column_fit`, and `TableColumn` getters.
 //! - `rune-table--overscan`: `Table::virtual_overscan` presets on a 10,000-row fixed-height
 //!   telemetry table (default `2.0 / 1.75`, tight `0.5 / 0.25`, viewport-only `0.0 / 0.0`).
 //! - `rune-table--virtual-columns`: `Table::virtual_columns` and `Table::frozen_columns` on a
@@ -172,19 +172,6 @@ fn wide_columns() -> Vec<TableColumn> {
     ]
 }
 
-fn fit_width_for(col: &str) -> f32 {
-    match col {
-        "id" => 76.0,
-        "status" => 92.0,
-        "region" => 112.0,
-        "latency" => 108.0,
-        "bytes" => 116.0,
-        "service" => 176.0,
-        "endpoint" => 260.0,
-        _ => 188.0,
-    }
-}
-
 pub(super) fn wide(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
     let scroll_wide = !s.is("wide-no-scroll");
@@ -192,6 +179,14 @@ pub(super) fn wide(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
     let region_shown = !s.table.is_column_hidden("region");
     let ok = c.success.fg;
     let warn = c.warning.fg;
+
+    let menu_state = s.table_menu.as_ref().filter(|(which, _, _)| *which == "wide");
+    let target_id = menu_state.map(|(_, id, _)| id.clone()).unwrap_or_default();
+    let target_title = cols
+        .iter()
+        .find(|col| col.id() == target_id)
+        .map_or(target_id.as_str(), TableColumn::title)
+        .to_owned();
 
     let mut t = Table::new(
         |s: &G| &s.table,
@@ -205,7 +200,7 @@ pub(super) fn wide(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
     for col in &cols {
         t = t.column(col.clone());
     }
-    let table = t
+    let t = t
         .cell(move |_: &G, i, col| match col {
             "id" => Cell::text(format!("{:04}", i + 1001)).mono().muted(),
             "status" => match i % 6 {
@@ -222,30 +217,22 @@ pub(super) fn wide(s: &G, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_header_secondary_press(|s: &mut G, col, press, _| {
             s.table_menu = Some(("wide", col.to_owned(), press));
         })
-        .on_column_fit(|s: &mut G, col, _| {
-            let w = fit_width_for(col);
-            s.table.set_column_width(col, w);
-            s.pick.insert("wide-last".into(), format!("Fitted {col} to {w:.0} pt"));
-        })
-        .build(s, k)
-        .grow(1.0)
-        .min_h(0.0);
+        .fit_on_double_click(true)
+        .on_column_fit_with(|s: &mut G, col, fit, _| {
+            s.pick.insert("wide-last".into(), format!("Fitted {col} to {:.0} pt", fit.suggested));
+        });
+    let menu_fit = (!target_id.is_empty()).then(|| t.measure_column_fit(s, k, &target_id)).flatten();
+    let table = t.build(s, k).grow(1.0).min_h(0.0);
 
-    let menu_state = s.table_menu.as_ref().filter(|(which, _, _)| *which == "wide");
-    let target_id = menu_state.map(|(_, id, _)| id.clone()).unwrap_or_default();
-    let target_title = cols
-        .iter()
-        .find(|col| col.id() == target_id)
-        .map_or(target_id.as_str(), TableColumn::title)
-        .to_owned();
     let fit_id = target_id.clone();
     let reset_id = target_id.clone();
     let hide_id = target_id.clone();
     let mut menu = context_menu("table-header-menu", table, menu_state.map(|(_, _, p)| *p))
         .item(MenuItem::new(format!("Fit {target_title} to content")).on_select(move |s: &mut G| {
-            let w = fit_width_for(&fit_id);
-            s.table.set_column_width(fit_id.clone(), w);
-            s.pick.insert("wide-last".into(), format!("Fitted {fit_id} to {w:.0} pt"));
+            if let Some(fit) = menu_fit {
+                s.table.set_column_width(fit_id.clone(), fit.suggested);
+                s.pick.insert("wide-last".into(), format!("Fitted {fit_id} to {:.0} pt", fit.suggested));
+            }
             s.table_menu = None;
         }))
         .item(MenuItem::new(format!("Reset {target_title} width")).on_select(move |s: &mut G| {

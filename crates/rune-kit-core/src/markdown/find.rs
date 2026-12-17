@@ -241,8 +241,8 @@ struct Seg {
 
 fn is_linear_seg(src: &str, vis: &str, s_seg: &Range<usize>, o_seg: &Range<usize>) -> bool {
     s_seg.len() == o_seg.len()
-        && (src.get(s_seg.clone()) == vis.get(o_seg.clone())
-            || !src.get(s_seg.clone()).is_some_and(|s| s.starts_with('&')))
+        && (s_seg.len() == 1
+            || src.get(s_seg.clone()).is_some_and(|s| vis.get(o_seg.clone()) == Some(s)))
 }
 
 /// A text's visible characters and the segments mapping them to `src`: the text itself when its
@@ -359,7 +359,11 @@ impl Rendered {
     /// touch; empty when they name nothing in `src`. `src` is the source this was made from.
     pub fn source_ranges(&self, src: &str, block: usize, range: Range<usize>) -> Vec<Range<usize>> {
         let Some(entry) = self.blocks.get(block) else { return Vec::new() };
-        if range.start >= range.end || range.end > entry.text.len() {
+        if range.start >= range.end
+            || range.end > entry.text.len()
+            || !entry.text.is_char_boundary(range.start)
+            || !entry.text.is_char_boundary(range.end)
+        {
             return Vec::new();
         }
         map_vis_range(src, &entry.segments, &mut 0, range)

@@ -868,7 +868,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
         .into_iter()
         .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None })
         .collect();
-    let layout = ts.layout_blocks(&w.text, &[], w.blocks(), &chips, style, 2.0, Some(220.0), rune_text::parley::Alignment::Start);
+    let layout = ts.layout_blocks(&w.text, &[], w.blocks(), &chips, style, 2.0, Some(220.0), rune_text::Alignment::Start);
     assert!(layout.len() >= 3, "wrapped into {} lines", layout.len());
     // Caret at end of line 0 ("hello world "), press Down onto the pill line: snaps to a pill edge on line 1, never jumps to EOF.
     w.set_caret(11);
@@ -891,7 +891,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
         .into_iter()
         .map(|(start, end, _)| rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None })
         .collect();
-    let ime_layout = ts.layout_blocks(&disp, &[], &[Block::Paragraph], &p_chips, style, 2.0, None, rune_text::parley::Alignment::Start);
+    let ime_layout = ts.layout_blocks(&disp, &[], &[Block::Paragraph], &p_chips, style, 2.0, None, rune_text::Alignment::Start);
     let (mut decos, mut icons) = (Vec::new(), Vec::new());
     rune_text::pill_chips(&ime_layout, &p_chips, 14.0, 2.0, [0.0, 0.0], Color::BLACK, &mut decos, &mut icons);
     let boxes = rune_text::range_boxes(&ime_layout, pa, pb, false);
@@ -901,7 +901,7 @@ fn pill_edge_cases_words_lines_bidi_and_direct_text_mutation() {
     // RTL pill and mixed RTL+LTR pill chips have positive width.
     for (txt, start, end) in [("דוד", 0u32, 6u32), ("שלום@maya", 8, 13), ("@e\u{0301}", 0, 4)] {
         let pc = [rune_text::PillChip { start, end, icon: None, icon_anim_rate: None, icon_playback: None, image: None, bg: None, fg: None, ring: None, radius: None, pad_x: None, margin_x: None, bare: None }];
-        let l = ts.layout_blocks(txt, &[], &[Block::Paragraph], &pc, style, 2.0, None, rune_text::parley::Alignment::Start);
+        let l = ts.layout_blocks(txt, &[], &[Block::Paragraph], &pc, style, 2.0, None, rune_text::Alignment::Start);
         let (mut d, mut ic) = (Vec::new(), Vec::new());
         rune_text::pill_chips(&l, &pc, 14.0, 2.0, [0.0, 0.0], Color::BLACK, &mut d, &mut ic);
         assert_eq!(d.len(), 1, "{txt:?}");

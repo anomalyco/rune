@@ -129,10 +129,10 @@ impl ParkedVirtualMeta {
 }
 
 /// Warm Taffy layout snapshot captured alongside a [`ParkedFlatCore`].
-/// Holds zero `Rc<Layout<Ink>>` references and zero Taffy overflow slab handles so
+/// Holds zero `Rc<BrokenParagraph>` references and zero Taffy overflow slab handles so
 /// `TextSystem::trim_unused` and `LayoutStore::finish_flatten` are never pinned.
 pub(super) struct ParkedLayoutSnap {
-    pub(super) slots: Box<[rune_taffy::ParkedSlotLayout]>,
+    pub(super) slots: Box<[rune_layout::ParkedSlotLayout]>,
     pub(super) locals: Box<[MRect]>,
 }
 
@@ -141,7 +141,7 @@ impl ParkedLayoutSnap {
     pub(super) fn estimated_bytes(&self) -> usize {
         self.slots
             .len()
-            .saturating_mul(size_of::<rune_taffy::ParkedSlotLayout>())
+            .saturating_mul(size_of::<rune_layout::ParkedSlotLayout>())
             .saturating_add(self.locals.len().saturating_mul(size_of::<MRect>()))
     }
 }
@@ -165,12 +165,13 @@ pub(crate) struct ParkedFlatCore {
     pub(super) children: Box<[u32]>,
     pub(super) motions: Box<[(u32, Spring)]>,
     pub(super) hover_withins: Box<[(u32, (Anim, Anim))]>,
+    pub(super) langs: Box<[(u32, crate::text::Language)]>,
     pub(super) nested_flats: Box<[NestedFlat]>,
     pub(super) virtuals: Arc<[ParkedVirtualMeta]>,
     pub(super) estimated_bytes: usize,
 }
 
-/// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoCache::park_staging`),
+/// Cold parked entry in [`super::ParkedSubtrees`] (or staged in `MemoReuseCache::park_staging`),
 /// sharing its immutable payload via [`Arc<ParkedFlatCore>`].
 #[derive(Clone)]
 pub(crate) struct ParkedFlatSubtree {
@@ -185,5 +186,10 @@ impl ParkedFlatSubtree {
     pub(super) fn new_pending(core: Arc<ParkedFlatCore>) -> Self {
         let root_id = core.root_id;
         Self { root_id, core, parked_at: ParkedAt::Pending, path_ids_resident: true }
+    }
+
+    #[inline]
+    pub(crate) fn built_id(&self) -> Option<u64> {
+        self.core.key.built_id()
     }
 }

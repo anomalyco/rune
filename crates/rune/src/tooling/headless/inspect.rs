@@ -70,6 +70,7 @@ impl HostedWindow {
             && !rt.animating
             && !rt.stale()
             && !rt.has_pending_input()
+            && !rt.has_pending_clipboard()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_after_presented()
             && !self.inspect.host.has_pending_virtual_dt()
@@ -121,12 +122,11 @@ pub(super) fn run(
             (gpu, renderer)
         }
         None => {
-            let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 Renderer::try_new_classified(&gpu.device, init_format)
                     .map_err(crate::render::SurfaceSetupError::from_shader)
             })
-            .map_err(|e| StartError::Headless(e.message))?;
-            (Arc::new(gpu), renderer)
+            .map_err(|e| StartError::Headless(e.message))?
         }
     };
     let mut initial_renderer = Some((init_format, init_renderer));

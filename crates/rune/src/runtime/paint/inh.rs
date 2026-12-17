@@ -338,6 +338,59 @@ impl InhCold {
         self.snap_parent = None;
     }
 
+    /// Bit-for-bit check that every field hashed into `inh_keys`'s base hash matches
+    /// `InhCold::DEFAULT` (ignoring `clip_spill`, `snap_steady[0]`, `snap_contain[0]`,
+    /// `group_rect`, `fade_origin`, and `paint_fade_origin`) without copying `self`.
+    #[inline]
+    pub(in crate::runtime) fn is_base_default_sans_clip_spill(&self) -> bool {
+        let f2_zero = |a: [f32; 2]| (a[0].to_bits() | a[1].to_bits()) == 0;
+        let f4_zero = |a: [f32; 4]| (a[0].to_bits() | a[1].to_bits() | a[2].to_bits() | a[3].to_bits()) == 0;
+        let Self {
+            first_fade, fade, fade_origin: _, paint_fade, paint_fade_origin: _, rounded, outer,
+            anchor, anchor_to, blur, brightness, color_matrix, smart_invert_exempt, cover,
+            pressed, press_to, group_rect: _, group_hidden, still, held, scale_target,
+            scale_lands_at_one, press_off_by, snap_steady, snap_contain, snap_offset,
+            snap_phase, snap_phase_err, snap_phase_exact, snap_shift_int: _, scroll_dy_err,
+            scroll_rigid_err, exact_anchor_y, exact_anchor_to_y, has_exact_anchor,
+            in_scroll, rigid_corr, rigid_gliding, snap_layer, snap_parent, growth_bottom: _,
+            screen_units, clip_spill: _,
+        } = self;
+        const ONE: u32 = 1.0f32.to_bits();
+        *snap_layer == 0
+            && !*group_hidden
+            && *scale_lands_at_one
+            && !*has_exact_anchor
+            && !*in_scroll
+            && !*smart_invert_exempt
+            && *rigid_gliding == [false; 2]
+            && *screen_units == crate::el::ScreenScale::NONE
+            && color_matrix.is_none()
+            && rounded.is_none()
+            && outer.is_none()
+            && press_to.is_none()
+            && snap_parent.is_none()
+            && first_fade.to_bits() == ONE
+            && blur.to_bits() == 0
+            && brightness.to_bits() == ONE
+            && pressed.to_bits() == 0
+            && scale_target.to_bits() == ONE
+            && snap_phase.to_bits() == 0
+            && f2_zero(*anchor)
+            && f2_zero(*anchor_to)
+            && f2_zero(*cover)
+            && f2_zero(*press_off_by)
+            && snap_steady[1].to_bits() == 0
+            && snap_contain[1].to_bits() == 0
+            && f2_zero(*snap_offset)
+            && f2_zero(*rigid_corr)
+            && f4_zero(*fade)
+            && f4_zero(*paint_fade)
+            && (snap_phase_err.to_bits() | snap_phase_exact.to_bits() | scroll_dy_err.to_bits()
+                | scroll_rigid_err.to_bits() | exact_anchor_y.to_bits() | exact_anchor_to_y.to_bits()) == 0
+            && still.0.to_bits() == ONE && f2_zero(still.1) && f2_zero(still.2)
+            && held.0.to_bits() == ONE && f2_zero(held.1) && f2_zero(held.2)
+    }
+
     /// True when every field except `clip_spill` matches `InhCold::DEFAULT` (resolved clips are
     /// hashed and compared explicitly so crossing the 65,534 clip spill boundary stays invariant).
     #[inline]
@@ -624,12 +677,7 @@ pub(in crate::runtime) fn inh_keys(
     h.write_u32(m.turn);
     h.write_u8(p.scale_motion as u8);
     h.write_u8(p.flags);
-    let base_default = is_default_cold || {
-        let mut b = *c;
-        (b.snap_steady[0], b.snap_contain[0]) = (0.0, 0.0);
-        (b.group_rect, b.fade_origin, b.paint_fade_origin) = (DEFAULT_GROUP_RECT, NO_CLIP, NO_CLIP);
-        b.eq_sans_clip_spill(&InhCold::DEFAULT)
-    };
+    let base_default = is_default_cold || c.is_base_default_sans_clip_spill();
     if base_default {
         h.write_u8(0);
     } else {
@@ -678,7 +726,6 @@ pub(in crate::runtime) fn inh_keys(
         for v in [c.snap_phase_err, c.snap_phase_exact, c.exact_anchor_y, c.exact_anchor_to_y] {
             h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
         }
-        h.write_i64(c.snap_shift_int);
         match c.rounded {
             Some((a, b)) => { h.write_u8(1); hash_f32s(&mut h, &a); hash_f32s(&mut h, &b); }
             None => h.write_u8(0),
@@ -707,14 +754,9 @@ pub(in crate::runtime) fn inh_keys(
             Some(sp) => { h.write_u8(1); sp.hash_bits(&mut h); }
             None => h.write_u8(0),
         }
-        match c.growth_bottom {
-            Some(gb) if gb.is_finite() => { h.write_u8(1); hash_f32s(&mut h, &[gb]); }
-            Some(gb) => { h.write_u8(2); hash_f32s(&mut h, &[gb]); }
-            None => h.write_u8(0),
-        }
     }
-    let base = h.finish();
-    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
+    let base = h.finish() ^ keep::mix_growth_bottom(c.growth_bottom);
+    let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int, [c.snap_steady[0], c.snap_contain[0], 0.0, 0.0], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin);
     (full, base)
 }
 

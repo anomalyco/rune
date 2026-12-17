@@ -33,7 +33,7 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(byte
 /// otherwise; animated AVIF and animated JPEG XL show their first frame on the web. Rejects
 /// oversized, zero-sized, malformed and non-Chrome formats so no unvalidated raster reaches
 /// `ImageDecoder` or `createImageBitmap`.
-#[cfg_attr(not(any(test, feature = "svg")), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> {
     check_with_limits(bytes, ImageLimits::new())
 }
@@ -183,43 +183,70 @@ fn check_jpeg(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageErro
     Err(invalid())
 }
 
+fn skip_gif_sub_blocks(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while let Some(&n) = bytes.get(i) {
+        i = i.checked_add(1)?;
+        if n == 0 {
+            return Some(i);
+        }
+        i = i.checked_add(usize::from(n)).filter(|&end| end <= bytes.len())?;
+    }
+    None
+}
+
 fn check_gif(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
     let invalid = || ImageError("invalid GIF header".into());
     let head = bytes.get(..10).ok_or_else(invalid)?;
     let w = u32::from(u16::from_le_bytes([head[6], head[7]]));
     let h = u32::from(u16::from_le_bytes([head[8], head[9]]));
     check_dimensions(w, h, limits)?;
-    let dims = (w, h);
-    // If the stream continues past the Logical Screen Descriptor, also bound the first image
-    // descriptor so a small logical screen cannot hide an oversized frame.
+    let mut dims = (w, h);
+    // Walk all reachable blocks past the Logical Screen Descriptor so a small logical screen or
+    // first frame cannot hide an oversized later frame.
     if bytes.len() < 13 { return Ok(dims); }
     let packed = bytes[10];
     let mut i = 13usize;
     if packed & 0x80 != 0 {
         let gct = 3usize << ((packed & 0x07) + 1);
-        i = match i.checked_add(gct) {
-            Some(next) if next <= bytes.len() => next,
-            _ => return Ok(dims),
+        let Some(next) = i.checked_add(gct).filter(|&end| end <= bytes.len()) else {
+            return Ok(dims);
         };
+        i = next;
     }
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(&introducer) = bytes.get(i) {
+        match introducer {
+            0x00 => i += 1,
             0x21 => {
-                i = match i.checked_add(2) { Some(next) => next, None => return Ok(dims) };
-                while i < bytes.len() {
-                    let n = usize::from(bytes[i]);
-                    i += 1;
-                    if n == 0 { break; }
-                    i = match i.checked_add(n) { Some(next) => next, None => return Ok(dims) };
-                }
+                let Some(next) = i.checked_add(2).and_then(|start| skip_gif_sub_blocks(bytes, start)) else {
+                    break;
+                };
+                i = next;
             }
             0x2c => {
                 let desc = i.checked_add(10).and_then(|end| bytes.get(i + 1..end)).ok_or_else(invalid)?;
                 let fw = u32::from(u16::from_le_bytes([desc[4], desc[5]]));
                 let fh = u32::from(u16::from_le_bytes([desc[6], desc[7]]));
                 check_dimensions(fw, fh, limits)?;
-                return Ok(max_dims(dims, (fw, fh)));
+                dims = max_dims(dims, (fw, fh));
+                let frame_packed = desc[8];
+                i += 10;
+                if frame_packed & 0x80 != 0 {
+                    let lct = 3usize << ((frame_packed & 0x07) + 1);
+                    let Some(next) = i.checked_add(lct).filter(|&end| end <= bytes.len()) else {
+                        break;
+                    };
+                    i = next;
+                }
+                let Some(next) = i
+                    .checked_add(1)
+                    .filter(|&start| start <= bytes.len())
+                    .and_then(|start| skip_gif_sub_blocks(bytes, start))
+                else {
+                    break;
+                };
+                i = next;
             }
+            // Stop on the GIF trailer (0x3b) or any unknown block introducer.
             _ => break,
         }
     }

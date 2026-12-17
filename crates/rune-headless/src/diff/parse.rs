@@ -1,15 +1,67 @@
 //! Parsing and exporting unified patches (`git diff`, `git show`, `git format-patch`,
 //! `diff -u`) as [`FileDiff`] values, including symmetric git C-escape path unquoting/quoting.
 
+use std::borrow::Cow;
 use std::fmt::{self, Write};
 
 use super::model::{FileDiff, FileStatus, Hunk, Line, LineKind, Side};
 use super::pairs;
 
+/// Strips ANSI CSI (`ESC [ ...`) and two-byte Fe (`ESC 0x40..=0x5f`) escape sequences from
+/// `patch`, returning [`Cow::Borrowed`] without allocating when no `ESC` (`0x1b`) byte is
+/// present.
+///
+/// Truncated escapes (such as a trailing `ESC` or an unterminated CSI sequence at EOF) are
+/// dropped without panicking. A bare `ESC` followed by a non-Fe byte (neither `[` nor
+/// `0x40..=0x5f`) is preserved verbatim. Every skipped byte is ASCII (`< 0x80`), so slicing stays
+/// on valid UTF-8 character boundaries when escapes appear beside or inside multi-byte text.
+pub fn strip_ansi(patch: &str) -> Cow<'_, str> {
+    let bytes = patch.as_bytes();
+    let Some(first) = bytes.iter().position(|&b| b == 0x1b) else {
+        return Cow::Borrowed(patch);
+    };
+    let mut out = String::with_capacity(patch.len());
+    let mut seg_start = 0;
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let end = match bytes.get(i + 1).copied() {
+            Some(b'[') => {
+                let mut j = i + 2;
+                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    j += 1;
+                }
+                j
+            }
+            Some(0x40..=0x5f) => i + 2,
+            None => i + 1,
+            Some(_) => {
+                i += 1;
+                continue;
+            }
+        };
+        out.push_str(&patch[seg_start..i]);
+        i = end;
+        seg_start = end;
+    }
+    out.push_str(&patch[seg_start..]);
+    Cow::Owned(out)
+}
+
 /// Every file in a unified diff, as `git diff`, `git show`, `git format-patch` or `diff -u`
 /// write them: renames, copies, mode changes, added and deleted files, binary files and
 /// `\ No newline at end of file` included. Text around the diffs (a commit message, a mail
-/// header) is skipped. Word changes are paired as [`FileDiff::from_texts`] pairs them.
+/// header) is skipped, and ANSI escape sequences (such as `color.ui=always` output) are stripped
+/// via [`strip_ansi`]. Word changes are paired as [`FileDiff::from_texts`] pairs them.
 ///
 /// Returned entries have [`DiffBacking::PatchOnly`](super::DiffBacking::PatchOnly) because full
 /// file texts are absent; call [`FileDiff::fold`] on a single full-context hunk to attach whole
@@ -42,8 +94,9 @@ pub fn parse_folded(patch: &str, context: u32) -> Vec<FileDiff> {
 }
 
 fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
+    let clean = strip_ansi(patch);
     let mut files: Vec<FileDiff> = Vec::new();
-    let lines: Vec<&str> = patch
+    let lines: Vec<&str> = clean
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();

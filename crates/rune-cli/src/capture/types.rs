@@ -1,6 +1,8 @@
 //! Typed `.runecap` v1 data structures for `rune-cli` offline inspection and diffing.
 
-use serde_json::{Map, Value, json};
+use rune_json::Value;
+
+use crate::json::{json, sorted_object};
 
 /// Validated binary header of a `.runecap` v1 file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,15 +228,14 @@ pub struct CliSemanticFlags {
 
 impl CliSemanticFlags {
     pub fn to_json(&self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("b".into(), json!(self.bits));
+        let mut obj = vec![("b".into(), json!(self.bits))];
         if let Some(exp) = self.expanded {
-            obj.insert("exp".into(), json!(exp));
+            obj.push(("exp".into(), json!(exp)));
         }
         if let Some(lvl) = self.level {
-            obj.insert("lvl".into(), json!(lvl));
+            obj.push(("lvl".into(), json!(lvl)));
         }
-        Value::Object(obj)
+        sorted_object(obj)
     }
 }
 
@@ -251,19 +252,20 @@ pub struct CliSemanticNode {
 
 impl CliSemanticNode {
     pub fn to_json(&self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("id".into(), json!(self.id));
+        let mut obj = vec![
+            ("id".into(), json!(self.id)),
+            ("role".into(), json!(self.role)),
+            ("r".into(), json!(self.rect_q)),
+            ("o".into(), json!(self.opacity_q)),
+            ("f".into(), self.flags.to_json()),
+        ];
         if let Some(p) = self.parent {
-            obj.insert("p".into(), json!(p));
+            obj.push(("p".into(), json!(p)));
         }
-        obj.insert("role".into(), json!(self.role));
         if let Some(name) = &self.static_name {
-            obj.insert("name".into(), json!(name));
+            obj.push(("name".into(), json!(name)));
         }
-        obj.insert("r".into(), json!(self.rect_q));
-        obj.insert("o".into(), json!(self.opacity_q));
-        obj.insert("f".into(), self.flags.to_json());
-        Value::Object(obj)
+        sorted_object(obj)
     }
 }
 

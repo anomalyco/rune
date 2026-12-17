@@ -1,0 +1,1 @@
+- Cap accumulated TrueType `glyf` points and contours per decoded glyph at 65,536 (returning `FontError::Overflow` instead of expanding composite DAGs into multi-gigabyte allocations), and reject non-finite values in `outline_glyph_scaled`, `ScaledSink`, `points_x_min`/`compute_bbox`, and `CFF`/`CFF2` BCD reals, `FontMatrix`, and `blend` calculations (`rune-font`).

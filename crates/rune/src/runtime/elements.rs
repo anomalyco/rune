@@ -7,7 +7,9 @@ mod occluders;
 mod overflow;
 mod queries;
 mod role_query;
+mod text_hit;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
+pub use text_hit::TextHit;
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
@@ -15,176 +17,7 @@ pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
-/// Resolved typography of a text element ([`ElementInfo::text_style`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedTextStyle {
-    /// The font family actually used after CSS family-list fallback (from the first visible
-    /// shaped run, or the first available family in the stack for empty or secure text).
-    pub family: Option<String>,
-    pub size: f32,
-    pub weight: f32,
-    /// Resolved line height in points ([`TextStyle::line_px`](crate::tok::TextStyle::line_px),
-    /// `1.25 * size` when auto).
-    pub line_height: f32,
-    pub tracking: f32,
-    pub italic: bool,
-}
-
-/// What tools see of one element.
-#[derive(Clone, Debug)]
-pub struct ElementInfo {
-    pub trace_name: Option<&'static str>,
-    pub trace_namespace: Option<(&'static str, &'static str)>,
-    pub loop_phase: Option<f64>,
-    pub focusable: bool,
-    pub focused: bool,
-    pub focus_visible: bool,
-    pub inert: bool,
-    /// Whether this element or an ancestor is disabled ([`El::disabled`](crate::El::disabled) or
-    /// [`El::aria_disabled`](crate::El::aria_disabled)).
-    pub disabled: bool,
-    /// Playing its exit transition, or inside an element that is. Lookups by key treat it
-    /// as gone; it stays listed so tools can watch the exit.
-    pub exiting: bool,
-    pub flying: bool,
-    pub path: String,
-    pub key: Option<String>,
-    /// Test selector identifier ([`El::test_id`](crate::El::test_id)).
-    pub test_id: Option<String>,
-    pub role: &'static str,
-    pub label: Option<String>,
-    /// Computed accessible name matching AccessKit (`None` for secure subtrees).
-    pub accessible_name: Option<String>,
-    /// What a text element shows (none for a secure field). An element of role `"text"` drawn
-    /// from several texts, such as rune-kit's `RollingText`, gives its label.
-    pub text: Option<String>,
-    pub rect: [f32; 4],
-    pub target: [f32; 4],
-    /// Effective opacity from [`El::opacity`], [`El::live_opacity`], [`El::group_opacity`],
-    /// presence transitions and fade loops, ancestors included. Does not include
-    /// [`El::layer_opacity`] (see [`Self::layer_opacity`]).
-    pub opacity: f32,
-    /// Effective static layer opacity ([`El::layer_opacity`]), this element's value multiplied
-    /// by its ancestors'. Static paint-only fade; `1.0` when unfaded.
-    pub layer_opacity: f32,
-    /// Effective uniform scale, including ancestors and the presence transition.
-    pub scale: f32,
-    /// Additive blur culling margin in logical points, including scaled ancestor sigmas.
-    /// Three times this value bounds filter support; it is not the equivalent Gaussian sigma.
-    pub blur: f32,
-    /// Presented backdrop blur standard deviation in logical points ([`El::backdrop_blur`]);
-    /// `0.0` when unset or disabled by [`Cx::system_reduced_transparency`](crate::Cx::system_reduced_transparency).
-    pub backdrop_blur: f32,
-    pub radius: f32,
-    pub fill: Color,
-    /// Effective resolved surface fill including `El::system_material` fallback,
-    /// `group_fill` / `hover_fill` / `press_fill`, and composited `focus_highlight` /
-    /// `focus_fill` / `hover` / `press` overlays (prior to element opacity). `None` when
-    /// no visible surface fill resolves.
-    pub effective_fill: Option<Color>,
-    /// Presented border colour, when this element has a non-zero border width.
-    pub border_color: Option<Color>,
-    pub text_color: Option<Color>,
-    /// Resolved typography for text, rich text and text input elements.
-    pub text_style: Option<ResolvedTextStyle>,
-    /// Padding plus border `[left, top, right, bottom]` in window points: text draws inside it.
-    pub inset: [f32; 4],
-    /// Authored margin `[left, top, right, bottom]` resolved to window points (`[0.0; 4]` on
-    /// exiting or synthetic entries). Matches [`Self::inset`]'s edge order, with horizontal edges
-    /// swapped for flowing children inside an RTL parent.
-    pub margin: [f32; 4],
-    /// Authored flex layout properties for live `Display::Flex` elements; `None` for grid, block,
-    /// hidden, exiting, and synthetic entries.
-    pub layout: Option<FlexInfo>,
-    /// Innermost enclosing [`memo`](crate::memo) or [`region`](crate::region) full nested path
-    /// (e.g. `"outer/inner"`) and env-mixed version hash. Internal `cached()` wrappers are omitted;
-    /// `None` outside any memo/region or on synthetic entries.
-    pub memo: Option<(String, u64)>,
-    /// Laid-out text `[width, height]` in window points (`None` for non-text elements and secure text).
-    pub text_size: Option<[f32; 2]>,
-    /// Whether this text element wraps lines ([`El::wrap`]).
-    pub wrap: bool,
-    /// Whether this text element truncates or line-clamps on purpose
-    /// ([`El::truncate`], [`El::truncate_fade`], or [`El::max_lines`]).
-    pub truncate: bool,
-    /// Whether truncation or line clamping cut or faded the text on the last frame
-    /// (`false` for secure text).
-    pub text_cut: bool,
-    /// Whether this element clips its descendants (a scroll viewport,
-    /// [`El::clip_soft`]/[`El::clip_rounded`]/[`El::clip_corners`]/[`El::clip_fade`], or an active scene mask).
-    pub clips: bool,
-    /// Axes this element scrolls along (`[x, y]`).
-    pub scroll_axes: [bool; 2],
-    /// Whether this element paints above siblings ([`El::raise`]).
-    pub raised: bool,
-    pub hover: f32,
-    pub press: f32,
-    pub moving: bool,
-    pub parent: Option<usize>,
-    /// The part of `rect` its ancestors' clips leave visible.
-    pub visible: [f32; 4],
-    /// Words of this text are still fading in.
-    pub revealing: bool,
-    /// Inside a growth row whose height is moving: its visible part is being revealed.
-    pub in_growing_row: bool,
-    /// This node is riding a scroll: a wheel or trackpad, its momentum, or a glide
-    /// (`Tx::scroll_to`, `scroll_to_with`, `scroll_to_bottom`).
-    pub scrolling: bool,
-    /// How far its scroll viewports' offsets carry it this frame, x and y in the window's points
-    /// (scaled and turned as `rect` is): `rect` sits this much left and up of where it would
-    /// unscrolled. Motion checks add it back, so they judge an element against the content it
-    /// scrolls with.
-    pub scrolled: [f32; 2],
-    /// Invisible estimated extent of a virtual list, not a drawable surface.
-    pub virtual_extent: bool,
-    /// Property-specific intentional cuts for 1:1 live bindings (never smoothed bindings).
-    pub live_intent: u32,
-    /// On the focused text field: its caret line in window points (see [`Cx::caret`]).
-    pub caret: Option<[f32; 4]>,
-    /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
-    /// of its text (equal for a caret).
-    pub edit_range: Option<[usize; 2]>,
-    /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
-    /// inside the field's display text (`None` when not composing).
-    pub preedit_range: Option<[usize; 2]>,
-    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
-    /// when un-scrolled, blurred, secure, or not a single-line field).
-    pub single_line_scroll: f32,
-    /// Dragging it starts an OS drag ([`El::drag_out`]).
-    pub drag_out: bool,
-    /// Its tooltip and accessibility help ([`El::help`]).
-    pub help: Option<String>,
-    /// Its explicit accessibility description ([`El::description`], [`El::description_static`]),
-    /// omitting empty strings. Separate from [`Self::help`].
-    pub description: Option<String>,
-    /// The part of this [`El::selectable`] text that is selected, as copying would take it.
-    pub selected: Option<String>,
-    /// Its outline depth ([`El::level`]).
-    pub level: Option<u32>,
-    /// Whether it is open ([`El::expanded`]); `None` when it can't open.
-    pub expanded: Option<bool>,
-    /// A selected item of a list, tree, table or group ([`El::focus_selected`]).
-    pub item_selected: bool,
-    /// Whether the element is still changing ([`El::busy`], ARIA `aria-busy`).
-    pub busy: bool,
-    /// How far [`El::sticky_top`], [`El::sticky_bottom`], [`El::sticky_left`] or
-    /// [`El::sticky_right`] moved it from where scrolling put it this frame, in points: vertical
-    /// shift when non-zero, otherwise horizontal shift (for backward compatibility; see
-    /// `stuck_xy` for simultaneous two-axis sticky shifts). `rect` already includes it.
-    pub stuck: f32,
-    /// Per-axis sticky shift `[dx, dy]` this frame, in points: positive `dx` shifts right
-    /// (`sticky_left` in LTR or `sticky_right` mirrored in RTL), negative `dx` shifts left
-    /// (`sticky_right` in LTR or `sticky_left` mirrored in RTL), positive `dy` shifts down
-    /// (`sticky_top`), negative `dy` shifts up (`sticky_bottom`). `[0.0, 0.0]` when not stuck.
-    /// `rect` already includes it.
-    pub stuck_xy: [f32; 2],
-    /// True when this visible [`El::system_material`](crate::El::system_material) element fell
-    /// back to its solid fallback fill on the last frame — either because it exceeded the window's
-    /// native material cap ([`App::max_native_materials`](crate::App::max_native_materials),
-    /// default [`MAX_NATIVE_MATERIALS`](crate::MAX_NATIVE_MATERIALS)) or during
-    /// [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
-    pub material_fallback: bool,
-}
+pub use rune_el::runtime::elements::{ElementInfo, ResolvedTextStyle};
 
 /// One `El::matched` handover completed on the last frame: `from` left the tree at `from_rect`
 /// as `to` took over on the same frame at `to_rect`.
@@ -232,7 +65,7 @@ impl Pose {
 impl RuntimeCore {
     /// Tracks the last tick sampled, by element path and property name: what spent this
     /// frame animating. Tracks of nodes no longer in the tree report their node id.
-    pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn touched_tracks(&self) -> Vec<(String, &'static str, bool)> {
         let store = self.scene.store();
         let mut out: Vec<_> = store.touched_tracks().map(|(track, node, p)| {
             let path = self.tree.node_by_id(node).map_or_else(|| format!("node:{}", node.0), |n| n.path.to_string());
@@ -311,10 +144,11 @@ impl RuntimeCore {
         }
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
-            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
+            || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
+        let menu_held = self.menu_held_input();
         let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
@@ -526,13 +360,13 @@ impl RuntimeCore {
                     scrolled,
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
-                    edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                     preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
                         let (p, _) = inp.edit.preedit()?;
                         let start = inp.edit.display_preedit_start();
                         Some([start, start + p.len()])
                     }),
-                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && !inp.edit.is_secure() && (inp.edit.focused || menu_held == Some(i))).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
                     help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                     description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
@@ -543,7 +377,7 @@ impl RuntimeCore {
                     level: n.a11y.level,
                     expanded: n.a11y.expanded,
                     item_selected: n.focus.selected,
-                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy),
+                    busy: n.a11y.more.as_deref().is_some_and(|m| m.busy()),
                     stuck: sticky::scalar_stuck(self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2])),
                     stuck_xy: self.scroll.stuck.get(i).copied().unwrap_or([0.0; 2]),
                     material_fallback: self.paint.material_fallback(n.id),
@@ -622,6 +456,8 @@ impl RuntimeCore {
                     P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
                     P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
                     P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextAtIn { within, x, y, nearest, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_at_in(&within, x, y, nearest); f(app.states(), v, out); },
+                    P::TextOffsetOnEdgeLine { key, top, x, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_on_edge_line(&key, top, x); f(app.states(), v, out); },
                     P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
                     P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
                     P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
@@ -629,6 +465,7 @@ impl RuntimeCore {
                     P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
                     P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
                     P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::Anchors { key, limit, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchors(&key, limit); f(app.states(), v, out); },
                     P::ScrollOffset { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.scroll_offset_snapshot(&key); f(app.states(), v, out); },
                     P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = crate::runtime::web_export::dispatch_static_html_snapshot(this, opts); f(app.states(), v, out); },
                 }
@@ -693,7 +530,7 @@ impl RuntimeCore {
 
     /// Presented shadows for every presented node that has at least one, keyed by element path,
     /// for `--tree` JSON.
-    pub(crate) fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn presented_shadows_by_path(&self) -> HashMap<String, Vec<crate::el::Shadow>> {
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;
             let shadows = self.presented_shadows_at(i);
@@ -703,7 +540,7 @@ impl RuntimeCore {
 
     /// Unscaled local first-baseline offset (layout points from the element's top border edge)
     /// for each presented node that produced one, keyed by element path, for `--tree` JSON.
-    pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn presented_baselines_by_path(&self) -> HashMap<String, f32> {
         let s = self.env.scale;
         self.tree.nodes.iter().enumerate().filter_map(|(i, n)| {
             self.scene.presented(n.id)?;

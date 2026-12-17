@@ -237,6 +237,9 @@ pub struct FrameEncoded {
     exec_path: FrameExecPath,
     pacing_code: FramePacingCode,
     paint_passes: u8,
+    present_frame_id: Option<crate::types::FrameId>,
+    drawable_seq: Option<u64>,
+    presented_translation: Option<rune_motion::Vec2>,
 }
 
 /// What a frame came to.
@@ -349,5 +352,14 @@ impl FrameEncoded {
         pacing_code: FramePacingCode;
         /// Number of paint passes executed for this frame (defaults to `1`).
         paint_passes: u8;
+        /// Presenter [`FrameId`](crate::types::FrameId) correlated with this `Drawn` frame when a
+        /// retained layer was composited or presented via an off-UI-thread lease; `None` otherwise.
+        present_frame_id: Option<crate::types::FrameId>;
+        /// Platform drawable sequence number correlated with this `Drawn` frame (for example
+        /// Metal's monotonic drawable sequence); `None` when unavailable or undrawn.
+        drawable_seq: Option<u64>;
+        /// Presented translation in logical points for the single tracked retained layer on this
+        /// `Drawn` frame; `None` when unavailable or undrawn.
+        presented_translation: Option<rune_motion::Vec2>;
     }
 }

@@ -262,7 +262,7 @@ fn window_spec_with_gpu_plumbs_external_device_into_virtual_desktop() {
     let dir = std::env::temp_dir().join(format!("rune-with-gpu-vdesktop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(96, 64, ::image::Rgba([40, 40, 40, 255]))
+    crate::tooling::test_png::RgbaImage::from_pixel(96, 64, [40, 40, 40, 255])
         .save(&backdrop)
         .unwrap();
 

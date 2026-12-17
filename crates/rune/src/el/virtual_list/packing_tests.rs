@@ -11,6 +11,7 @@ use super::*;
 fn packed_virtual_list_type_sizes() {
     assert!(size_of::<RowKey>() <= 24, "RowKey must stay <= 24 bytes, got {}", size_of::<RowKey>());
     assert_eq!(size_of::<OptExtent>(), 4, "OptExtent must pack into 4 bytes");
+    assert!(size_of::<heights::StampSlot>() <= 16, "StampSlot must box KnownHeightsStamp (<= 16 B)");
     assert_eq!(size_of::<(u32, u32)>() + 1, 9, "Places::by_hash bucket + ctrl byte must be 9 bytes");
 }
 
@@ -80,14 +81,23 @@ fn row_key_inline_and_spilled_utf8_round_trips_and_allocations() {
         let from_ref = RowKey::from(sample);
         let from_str = RowKey::from(sample.to_owned());
         let from_cow = RowKey::from(Cow::Owned(sample.to_owned()));
+        let rc_hdr = 2 * size_of::<usize>();
         assert!(!from_ref.is_inline(), "{sample:?} must spill");
         assert!(!from_str.is_inline());
-        assert_eq!(from_ref.heap_bytes(), sample.len());
-        assert_eq!(from_str.heap_bytes(), sample.len());
+        assert_eq!(from_ref.heap_bytes(), rc_hdr + sample.len());
+        assert_eq!(from_str.heap_bytes(), rc_hdr + sample.len());
         assert_eq!(from_ref, from_str);
         assert_eq!(from_ref, from_cow);
         assert_eq!(from_ref.as_str(), sample);
-        assert_eq!(from_ref.clone().as_str(), sample);
+        let clone_before = crate::tooling::test_alloc::allocs();
+        let cloned = from_ref.clone();
+        assert_eq!(
+            crate::tooling::test_alloc::allocs() - clone_before,
+            0,
+            "spilled RowKey::clone must bump Rc<str> refcount with zero heap allocations"
+        );
+        assert_eq!(cloned.as_ptr(), from_ref.as_ptr());
+        assert_eq!(cloned.as_str(), sample);
         assert_eq!(hasher.hash_one(&from_ref), hasher.hash_one(sample));
         assert_eq!(from_str.into_string(), sample);
     }
@@ -327,10 +337,11 @@ fn virtual_list_estimated_bytes_accounts_exactly_for_inline_spilled_opt_extent_a
         )
         .is_some()
     );
-    assert_eq!(v.places.keys_heap_bytes(), expected_spilled + extra_spilled.len());
+    let extra_spilled_bytes = 2 * size_of::<usize>() + extra_spilled.len();
+    assert_eq!(v.places.keys_heap_bytes(), expected_spilled + extra_spilled_bytes);
     let expected_after_append = v.keys.capacity() * size_of::<RowKey>()
         + expected_spilled
-        + extra_spilled.len()
+        + extra_spilled_bytes
         + v.places.estimated_bytes()
         + v.measured.capacity() * size_of::<OptExtent>()
         + v.known.capacity() * size_of::<OptExtent>()
@@ -338,6 +349,29 @@ fn virtual_list_estimated_bytes_accounts_exactly_for_inline_spilled_opt_extent_a
         + v.born.capacity() * size_of::<u64>()
         + v.extents.estimated_bytes();
     assert_eq!(v.estimated_bytes(), expected_after_append);
+
+    // 4. Shared spilled Rc<str> keys cloned into anchor/focused/selected/reveal must not double-count.
+    let shared_spilled = v.keys.back().unwrap().clone();
+    assert!(!shared_spilled.is_inline());
+    v.anchor = Some((shared_spilled.clone(), 0.0));
+    v.focused_row = Some(shared_spilled.clone());
+    v.selected_row = Some(shared_spilled.clone());
+    v.reveal_selected = Some(shared_spilled);
+    assert_eq!(
+        v.estimated_bytes(),
+        expected_after_append,
+        "spilled RowKeys shared with self.keys must not double-count in estimated_bytes"
+    );
+
+    // Non-keys spilled Rc<str> shared between selected_row and reveal_selected counts once.
+    let orphan = RowKey::from("orphan-spilled-virtual-row-key-outside-keys");
+    v.selected_row = Some(orphan.clone());
+    v.reveal_selected = Some(orphan.clone());
+    assert_eq!(
+        v.estimated_bytes(),
+        expected_after_append + orphan.heap_bytes(),
+        "orphan spilled RowKey shared across fields must count once"
+    );
 }
 
 #[test]

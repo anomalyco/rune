@@ -203,7 +203,7 @@ fn acquire_inner(scope: KeepAwakeScope, reason: &str) -> Result<GuardInner, Keep
     }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     {
-        let app = crate::tooling::app_id().unwrap_or("rune");
+        let app = crate::app::app_id().unwrap_or("rune");
         return linux::LinuxGuard::acquire_scope(scope, app, reason)
             .map(GuardInner::Linux)
             .map_err(|err| KeepAwakeError::Failed(err.to_owned()));

@@ -181,7 +181,7 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
     let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
     let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
     step_both(&mut rt_m, &mut rt_f, 0.0, "mount-tab-0", |_| {});
-    assert_eq!(rt_m.commit.memo.parked.len(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0);
 
     // Switch Tab 0 -> Tab 1: Tab 0 unmounts and parks with sentinel Taffy slots while
     // `layout.live_count() == tree.nodes.len()` stays exact.
@@ -191,16 +191,16 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
             s.active_tab = 1;
         });
     });
-    assert_eq!(rt_m.commit.memo.parked.len(), 1, "tab-0 parked on unmount");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1, "tab-0 parked on unmount");
     assert!(
-        rt_m.commit.memo.parked.total_nodes() >= MIN_PARK_LEN,
+        rt_m.commit.memo_reuse.parked.total_nodes() >= MIN_PARK_LEN,
         "parked node count reflects detached subtree"
     );
     assert!(
-        rt_m.commit.memo.parked.all_taffy_sentinels(),
+        rt_m.commit.memo_reuse.parked.all_taffy_sentinels(),
         "parked nodes must hold sentinel Taffy slots"
     );
-    assert_eq!(rt_m.commit.memo.parked.splice_count(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 0);
 
     // Switch back Tab 1 -> Tab 0: warm remount splices Tab 0 linearly from `ParkedSubtrees`
     // and parks Tab 1 instead, matching a fresh un-memoized build byte for byte.
@@ -217,12 +217,12 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         1,
         "remounting tab-0 must hit warm parked splice"
     );
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         1,
         "tab-0 removed on remount while tab-1 parked"
     );
@@ -232,7 +232,7 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         rt.update(|s, _| s.tick += 1);
     });
     assert!(
-        rt_m.commit.memo.last_reused_nodes >= MIN_PARK_LEN,
+        rt_m.commit.memo_reuse.last_reused_nodes >= MIN_PARK_LEN,
         "spliced tab re-enters live flattened cache"
     );
 
@@ -251,7 +251,7 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         },
     );
     assert!(
-        rt_m.commit.memo.last_reused_nodes >= 24,
+        rt_m.commit.memo_reuse.last_reused_nodes >= 24,
         "nested memos inside spliced tab remain live-reusable"
     );
 }
@@ -276,7 +276,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
             s.active_tab = 1;
         });
     });
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
 
     // Bump `text_epoch` while Tab 0 is parked.
     let (orig_sans, orig_mono) = {
@@ -305,7 +305,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         0,
         "text_epoch mismatch must invalidate parked entry"
     );
@@ -317,7 +317,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
             s.active_tab = 1;
         });
     });
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
     step_both(
         &mut rt_m,
         &mut rt_f,
@@ -340,7 +340,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         0,
         "scale change must invalidate parked entry"
     );
@@ -359,8 +359,8 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
             });
         },
     );
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
-    let splices_before_inert = rt_m.commit.memo.parked.splice_count();
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
+    let splices_before_inert = rt_m.commit.memo_reuse.parked.splice_count();
     step_both(
         &mut rt_m,
         &mut rt_f,
@@ -375,7 +375,7 @@ fn scale_and_text_epoch_mismatch_invalidate_parked_splice() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         splices_before_inert,
         "inherited flatten mismatch must invalidate parked entry"
     );
@@ -432,23 +432,23 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         });
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
-        assert!(rt.commit.memo.parked.len() <= MAX_PARKED_SUBTREES);
-        assert!(rt.commit.memo.parked.total_nodes() <= MAX_PARKED_NODES);
-        assert!(rt.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
-        assert!(rt.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
+        assert!(rt.commit.memo_reuse.parked.len() <= MAX_PARKED_SUBTREES);
+        assert!(rt.commit.memo_reuse.parked.total_nodes() <= MAX_PARKED_NODES);
+        assert!(rt.commit.memo_reuse.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+        assert!(rt.commit.memo_reuse.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
     }
-    assert_eq!(rt.commit.memo.parked.len(), MAX_PARKED_SUBTREES);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), MAX_PARKED_SUBTREES);
     if procwatch::gauges_enabled() {
-        let lease = rt.commit.memo.parked.lease_bytes();
+        let lease = rt.commit.memo_reuse.parked.lease_bytes();
         assert!(lease > 0, "parked lease tracks heap bytes");
         assert!(crate::memo::cold_gauge().get() >= lease as i64);
     }
 
     // `rest()` flushes all parked subtrees and releases lease bytes.
     rt.rest();
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
-    assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
 
     // Re-park one tab, then verify `clear_memo()` flushes it too.
     rt.update(|s, tx| {
@@ -456,13 +456,13 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
         s.active_tab = 0;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), blocks_per_tab);
     rt.commit.clear_memo();
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
-    assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
 
-    // Native `MemoCache::trim_unused(now_s)` expires parked subtrees aged `>= COLD_MAX_AGE_SECS`.
+    // Native `CommitState::trim_unused(now_s)` expires parked subtrees aged `>= COLD_MAX_AGE_SECS`.
     #[cfg(not(target_arch = "wasm32"))]
     {
         rt.update(|s, tx| {
@@ -475,26 +475,24 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             s.active_tab = 2;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.len(), blocks_per_tab);
+        assert_eq!(rt.commit.memo_reuse.parked.len(), blocks_per_tab);
         let now_s = rt.core().memo_cold_clock();
         rt.commit
-            .memo
             .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS - 1.0);
         assert_eq!(
-            rt.commit.memo.parked.len(),
+            rt.commit.memo_reuse.parked.len(),
             blocks_per_tab,
             "entry younger than COLD_MAX_AGE_SECS stays parked"
         );
         rt.commit
-            .memo
             .trim_unused(now_s + crate::memo::MemoCache::COLD_MAX_AGE_SECS + 1.0);
         assert_eq!(
-            rt.commit.memo.parked.len(),
+            rt.commit.memo_reuse.parked.len(),
             0,
             "entry aged >= COLD_MAX_AGE_SECS expires on trim_unused"
         );
-        assert_eq!(rt.commit.memo.parked.total_nodes(), 0);
-        assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
+        assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
+        assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
     }
 }
 
@@ -554,7 +552,7 @@ fn ineligible_small_and_input_subtrees_do_not_park() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         0,
         "input subtree must not park"
     );
@@ -573,7 +571,7 @@ fn ineligible_small_and_input_subtrees_do_not_park() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         0,
         "small subtree must not park"
     );
@@ -591,7 +589,7 @@ fn ineligible_small_and_input_subtrees_do_not_park() {
             });
         },
     );
-    assert_eq!(rt_m.commit.memo.parked.splice_count(), 0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 0);
 }
 
 #[test]
@@ -623,7 +621,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
         rt_m.tree.nodes.len() > rt_m.commit.memo.present_len,
         "animated unmount must retain exiting nodes in tree.nodes"
     );
-    assert_eq!(rt_m.commit.memo.parked.len(), 1);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
 
     // Step two frames mid-exit, then rapidly switch back to Tab 0 before exits finish.
     for f in 0..2 {
@@ -645,7 +643,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         1,
         "rapid remount mid-exit must warm-splice from ParkedSubtrees"
     );
@@ -707,7 +705,7 @@ fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
         },
     );
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         1,
         "Pass 1 -> Pass 2 retry must preserve staged parked snapshot for Tab 0"
     );
@@ -727,12 +725,12 @@ fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
         },
     );
     assert!(
-        rt_m.commit.memo.parked.splice_count() >= 2,
+        rt_m.commit.memo_reuse.parked.splice_count() >= 2,
         "Pass 2 retry must still warm-splice parked Tab 0 (got {})",
-        rt_m.commit.memo.parked.splice_count()
+        rt_m.commit.memo_reuse.parked.splice_count()
     );
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         1,
         "Tab 1 parked on retry switch"
     );
@@ -819,7 +817,7 @@ fn retained_sibling_range_parks_and_splices_across_tab_restore() {
         });
     });
     assert_eq!(
-        rt_m.commit.memo.parked.len(),
+        rt_m.commit.memo_reuse.parked.len(),
         1,
         "retained-sibling span must park on unmount"
     );
@@ -834,7 +832,7 @@ fn retained_sibling_range_parks_and_splices_across_tab_restore() {
         });
     });
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         1,
         "restoring tab with RetainedRegion must warm-splice parked sibling range"
     );
@@ -857,18 +855,18 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     );
     rt.frame(0.0);
 
-    // Park Tab 0, then verify `evict_memo_prefix` and direct `MemoCache::rest()` prune it.
+    // Park Tab 0, then verify `evict_memo_prefix` and direct `CommitState::rest()` prune it.
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 1;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), 1);
-    let single_accounted = rt.commit.memo.parked.accounted_bytes();
-    assert!(single_accounted > rt.commit.memo.parked.total_bytes());
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+    let single_accounted = rt.commit.memo_reuse.parked.accounted_bytes();
+    assert!(single_accounted > rt.commit.memo_reuse.parked.total_bytes());
     rt.commit.evict_memo_prefix("tab-0");
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         0,
         "evict_prefix prunes parked snapshot"
     );
@@ -876,46 +874,46 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     // Enforce tight byte budget including deque capacity: allows one tab, evicts oldest when
     // second tab parks, keeps lease_bytes() <= budget, and rejects oversized snapshots outright.
     let tight_budget = single_accounted.saturating_add(256);
-    rt.commit.memo.parked.set_max_bytes_for_test(Some(tight_budget));
+    rt.commit.memo_reuse.parked.set_max_bytes_for_test(Some(tight_budget));
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 2;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), 1);
-    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 1);
+    assert!(rt.commit.memo_reuse.parked.lease_bytes() <= tight_budget);
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 3;
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         1,
         "byte budget must evict oldest parked subtree"
     );
-    assert!(rt.commit.memo.parked.accounted_bytes() <= tight_budget);
-    assert!(rt.commit.memo.parked.lease_bytes() <= tight_budget);
+    assert!(rt.commit.memo_reuse.parked.accounted_bytes() <= tight_budget);
+    assert!(rt.commit.memo_reuse.parked.lease_bytes() <= tight_budget);
 
-    // Direct `MemoCache::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
-    rt.commit.memo.rest();
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.total_bytes(), 0);
-    assert_eq!(rt.commit.memo.parked.lease_bytes(), 0);
+    // Direct `CommitState::rest()` flushes parked subtrees even without calling `Runtime::rest()`.
+    rt.commit.rest();
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.total_bytes(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.lease_bytes(), 0);
 
     // Oversized snapshot (> byte budget) is rejected outright.
-    rt.commit.memo.parked.set_max_bytes_for_test(Some(1));
+    rt.commit.memo_reuse.parked.set_max_bytes_for_test(Some(1));
     rt.update(|s, tx| {
         tx.instant();
         s.active_tab = 4;
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         0,
         "oversized subtree must not park"
     );
-    rt.commit.memo.parked.set_max_bytes_for_test(None);
+    rt.commit.memo_reuse.parked.set_max_bytes_for_test(None);
 
     // Font/text epoch drift coinciding with unmount must refuse to snapshot stale outgoing nodes.
     let (orig_sans, orig_mono) = {
@@ -934,7 +932,7 @@ fn cold_eviction_byte_budget_and_unmount_epoch_drift_prune_parked() {
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         0,
         "stale outgoing text_epoch coinciding with unmount must not park"
     );
@@ -951,19 +949,19 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
             rt.update(|s, tx| { tx.instant(); s.active_tab = tab; });
         });
     }
-    assert_eq!(rt_m.commit.memo.parked.len(), 8);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 8);
     assert_eq!(
-        rt_m.commit.memo.parked.retained_text_layout_count(),
+        rt_m.commit.memo_reuse.parked.retained_text_layout_count(),
         0,
-        "parked subtrees must drop Rc<Layout<Ink>> clones so TextSystem::trim_unused is never pinned"
+        "parked subtrees must drop Rc<BrokenParagraph> clones so TextSystem::trim_unused is never pinned"
     );
-    assert!(rt_m.commit.memo.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
-    assert!(rt_m.commit.memo.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
-    let splices0 = rt_m.commit.memo.parked.splice_count();
+    assert!(rt_m.commit.memo_reuse.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
+    assert!(rt_m.commit.memo_reuse.parked.lease_bytes() <= super::MAX_PARKED_BYTES);
+    let splices0 = rt_m.commit.memo_reuse.parked.splice_count();
     step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm9-return-0", |rt| {
         rt.update(|s, tx| { tx.instant(); s.active_tab = 0; });
     });
-    assert!(rt_m.commit.memo.parked.splice_count() > splices0);
+    assert!(rt_m.commit.memo_reuse.parked.splice_count() > splices0);
 
     // Single-line `CustomTextLayout` also drops its layout on park while parking cleanly.
     use crate::text::{CaretSide, CaretStop, LineEnd, MeasuredLine, MeasuredText, TextMeasureRequest, TextMeasurer, VisualCluster};
@@ -993,6 +991,6 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     rt_c.frame(0.0);
     rt_c.update(|t, tx| { tx.instant(); *t = 1; });
     rt_c.frame(1.0 / 60.0);
-    assert_eq!(rt_c.commit.memo.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
-    assert_eq!(rt_c.commit.memo.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
+    assert_eq!(rt_c.commit.memo_reuse.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
+    assert_eq!(rt_c.commit.memo_reuse.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
 }

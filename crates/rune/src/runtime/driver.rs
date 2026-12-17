@@ -119,7 +119,7 @@ pub(crate) trait AppDriver: ViewDriver {
 
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runtime) enum HotSlotPoll {
+pub(crate) enum HotSlotPoll {
     /// No hot slot attached, no staged cdylib, or swap finished/ignored without requiring restart.
     Continue,
     /// State schema changed (`ReloadOutcome::RestartRequired`): skip re-running stale `setup`
@@ -233,7 +233,7 @@ impl<'a, S: 'static> AppRef<'a, S> {
         if let Some(slot) = &self.hooks.hot_slot {
             let root = match self.hooks.playground.as_deref() {
                 Some(playground) => {
-                    let view = if crate::hot::originals_only() {
+                    let view = if crate::runtime::tooling_hooks::hot_originals_only() {
                         slot.fallback_table().view
                     } else {
                         slot.table().view
@@ -241,7 +241,7 @@ impl<'a, S: 'static> AppRef<'a, S> {
                     playground.view(self.state, view, &mut cx, viewport)
                 }
                 None => {
-                    if crate::hot::originals_only() {
+                    if crate::runtime::tooling_hooks::hot_originals_only() {
                         (slot.fallback_table().view)(self.state, &mut cx)
                     } else {
                         slot.view(self.state, &mut cx)

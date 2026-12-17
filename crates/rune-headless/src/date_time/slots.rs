@@ -3,7 +3,7 @@
 
 use super::labels::DateLabels;
 use super::machine::{DateSegment, FormattedSegment, step_segment};
-use super::value::{DateValue, MAX_YEAR, MIN_YEAR, clamp_year};
+use super::value::{DateFieldFormat, DateValue, MAX_YEAR, MIN_YEAR, clamp_year};
 
 /// Default reference year used when stepping or formatting an empty year slot.
 pub(crate) const DEFAULT_STEP_YEAR: i32 = 2026;
@@ -40,6 +40,27 @@ impl DateSlots {
 
     pub(crate) fn assembled(&self) -> Option<DateValue> {
         DateValue::new(self.year?, self.month?, self.day?)
+    }
+
+    pub(crate) const fn has_any(&self) -> bool {
+        self.year.is_some() || self.month.is_some() || self.day.is_some()
+    }
+
+    pub(crate) const fn draft(&self, seg: DateSegment) -> Option<u32> {
+        match seg {
+            DateSegment::Year => match self.year {
+                Some(y) if y >= 0 => Some(y as u32),
+                _ => None,
+            },
+            DateSegment::Month => match self.month {
+                Some(m) => Some(m as u32),
+                None => None,
+            },
+            DateSegment::Day => match self.day {
+                Some(d) => Some(d as u32),
+                None => None,
+            },
+        }
     }
 
     pub(crate) fn max_day(&self) -> u8 {
@@ -128,17 +149,20 @@ impl DateSlots {
         self.clamp_day();
     }
 
-    /// Formats one date segment into visible text and spinbutton accessibility metadata.
+    /// Formats one date segment into visible text and spinbutton accessibility metadata,
+    /// respecting `format.pad_month()` / `format.pad_day()` while preserving a typed leading zero
+    /// during active digit entry.
     pub(crate) fn format_segment(
         &self,
         seg: DateSegment,
         typing: Option<(u32, u8)>,
+        format: &DateFieldFormat,
         labels: Option<&DateLabels>,
     ) -> FormattedSegment {
-        let (value, width, empty, (min, max, fallback)) = match seg {
+        let (value, pad_width, empty, (min, max, fallback)) = match seg {
             DateSegment::Year => (
                 self.year.map(i64::from),
-                4,
+                4usize,
                 "----",
                 (
                     f64::from(MIN_YEAR),
@@ -146,16 +170,31 @@ impl DateSlots {
                     f64::from(DEFAULT_STEP_YEAR),
                 ),
             ),
-            DateSegment::Month => (self.month.map(i64::from), 2, "--", (1.0, 12.0, 1.0)),
+            DateSegment::Month => (
+                self.month.map(i64::from),
+                if format.pad_month() { 2 } else { 1 },
+                "--",
+                (1.0, 12.0, 1.0),
+            ),
             DateSegment::Day => (
                 self.day.map(i64::from),
-                2,
+                if format.pad_day() { 2 } else { 1 },
                 "--",
                 (1.0, f64::from(self.max_day()), 1.0),
             ),
         };
-        match typing.map(|(buf, _)| i64::from(buf)).or(value) {
-            Some(v) => {
+        let shown = match typing {
+            Some((buf, digits)) => {
+                let width = match seg {
+                    DateSegment::Year => usize::from(digits).max(1),
+                    DateSegment::Month | DateSegment::Day => pad_width.max(usize::from(digits)),
+                };
+                Some((i64::from(buf), width))
+            }
+            None => value.map(|v| (v, pad_width)),
+        };
+        match shown {
+            Some((v, width)) => {
                 let display = format!("{v:0width$}");
                 FormattedSegment {
                     a11y_value: display.clone(),

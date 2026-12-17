@@ -3,6 +3,7 @@
 //! higher `paint_order` / `.raise()` elements, `Presented` invalidation, cutout geometry,
 //! rounded-corner hit testing, and overlapping boolean subtraction.
 
+use crate::native_view::NativeViewTestExt;
 use crate::{
     Align, BlendMode, Color, Cx, El, Env, NativeView, NativeViewPlacement, Occluder, Runtime, Side,
     el,

@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use parley::layout::Affinity;
+use crate::Affinity;
 
 use super::*;
 
@@ -42,11 +42,11 @@ fn build_doc(lines: &[String]) -> (String, Vec<(usize, usize)>) {
     (doc, ranges)
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -59,7 +59,7 @@ fn assert_full_parity(actual: &ParagraphLayout, expected: &ParagraphLayout, samp
     assert_eq!(actual.height.to_bits(), expected.height.to_bits(), "{label}: height");
     assert_eq!(actual.width.to_bits(), expected.width.to_bits(), "{label}: width");
     assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -81,8 +81,8 @@ fn assert_full_parity(actual: &ParagraphLayout, expected: &ParagraphLayout, samp
                 (ce.x0.to_bits(), ce.y0.to_bits(), ce.x1.to_bits(), ce.y1.to_bits()),
                 "{label}: caret at {at} ({side:?})",
             );
-            let ha = fa.hit(ca.x0 as f32 + 1.0, ((ca.y0 + ca.y1) * 0.5) as f32);
-            let he = fe.hit(ce.x0 as f32 + 1.0, ((ce.y0 + ce.y1) * 0.5) as f32);
+            let ha = fa.hit(ca.x0 + 1.0, (ca.y0 + ca.y1) * 0.5);
+            let he = fe.hit(ce.x0 + 1.0, (ce.y0 + ce.y1) * 0.5);
             assert_eq!((ha.index, ha.side, ha.before), (he.index, he.side, he.before), "{label}: hit at {at}");
         }
     }
@@ -251,7 +251,7 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
     ts_fb.set_glyph_inks(Color::WHITE, &[]);
     let mut quads = Vec::new();
     ts_fb.glyphs_in_band_cached(&pl_part.paragraphs[4].layout, [0.0, 0.0], 1.0, false, f32::NEG_INFINITY..f32::INFINITY, &mut quads);
-    assert_eq!(ts_fb.glyph_cache.len(), 1);
+    assert!(pl_part.paragraphs[4].layout.has_inline_mask_stamp());
     let mut prepended: Vec<String> = (0..10).map(|i| format!("inserted banner {i}")).collect();
     let mut fb_lines = lines.clone();
     fb_lines[4] = "INFO superseded first shared row".to_owned();
@@ -263,11 +263,11 @@ fn filled_repeated_lines_match_cold_non_deferred_parity_and_isolate_snapshots() 
         1.0,
         Some(640.0),
         Alignment::Start,
-        Some(&TextLayout::Paragraphs(pl_part)),
+        Some(&TextLayout::Paragraphs(pl_part.clone())),
     ));
     assert!(rebuilt.waiting());
     assert_eq!(rebuilt.cache_cost_fast(), rebuilt.cache_cost_parts_uncounted().0, "fallback rebuild cost_stats parity");
-    assert_eq!(ts_fb.glyph_cache.len(), 1, "retire_superseded must not evict glyph quads of surviving shared siblings");
+    assert!(pl_part.paragraphs[4].layout.has_inline_mask_stamp(), "surviving shared siblings keep inline glyph masks");
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn layout_tracker_charges_shared_fill_layouts_once_and_zeroes_on_evict_clear() {
     assert!(active_after_fill > 0, "filled ParagraphLayout must report active tracked bytes");
     assert_eq!(ts.paragraphs.detached_bytes(), 0, "active layout must have 0 detached bytes");
 
-    // Verify shared Rc<Layout<Ink>>s are charged ONCE, not 10x per group.
+    // Verify shared Rc<BrokenParagraph>s are charged ONCE, not 10x per group.
     let meta_bytes = std::mem::size_of::<ParagraphLayout>()
         + 2 * std::mem::size_of::<usize>()
         + pl.paragraphs.capacity() * std::mem::size_of::<Paragraph>();
@@ -490,7 +490,7 @@ fn assert_lines_and_selection_parity(
     sel_ranges: &[(usize, usize)],
     label: &str,
 ) {
-    for (i, (a, b)) in actual.paragraphs.iter().zip(expected.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in actual.resolved_paragraphs().zip(expected.resolved_paragraphs()).enumerate() {
         let la: Vec<_> = a.layout.lines().map(|l| l.text_range()).collect();
         let lb: Vec<_> = b.layout.lines().map(|l| l.text_range()).collect();
         assert_eq!(la, lb, "{label}: para {i} line ranges");
@@ -562,7 +562,7 @@ fn resize_retains_shared_layouts_across_width_sweeps_and_alignment() {
         for i in (4..12).chain(13..21) {
             assert!(Rc::ptr_eq(&consec_rc, &cur.paragraphs[i].layout), "width {width}: consec row {i}");
         }
-        let quad_rcs: [Rc<Layout<Ink>>; 4] = std::array::from_fn(|t| Rc::clone(&cur.paragraphs[22 + t].layout));
+        let quad_rcs: [Rc<BrokenParagraph>; 4] = std::array::from_fn(|t| Rc::clone(&cur.paragraphs[22 + t].layout));
         for t in 0..4 {
             assert!(!Rc::ptr_eq(&quad_rcs[t], &orig_snap.paragraphs[22 + t].layout), "width {width}: quad {t} detached");
             for u in (t + 1)..4 {

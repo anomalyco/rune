@@ -461,3 +461,59 @@ fn quote_aware_tag_scan_is_linear_on_hostile_unclosed_quotes() {
         assert!(t.elapsed().as_secs() < 10, "hostile input took {:?}", t.elapsed());
     }
 }
+
+#[test]
+fn rawtext_tags_with_multibyte_utf8_and_prefix_lookalikes_never_panic_or_close_early() {
+    let cases = [
+        ("a<script>const s = 'é🚀漢';</script>b", "ab"),
+        ("a<script>é</scripture>hidden</SCRIPT\t >b", "ab"),
+        ("a<script>é</scripté>hidden</script>b", "ab"),
+        ("a<script>é</script\u{00a0}>hidden</script>b", "ab"),
+        ("a<style>/*é🚀*/</stylex>hidden</StYlE/>b", "ab"),
+        ("a<head><title>café</title></header>hidden</HEAD foo>b", "ab"),
+        ("a<script>é🚀", "a"),
+        ("a<script>é</script", "a"),
+        ("a<script>é</script   ", "a"),
+        ("a<script>é</scripture>still", "a"),
+        ("a<script/>b", "ab"),
+        ("<script>é</script>", ""),
+    ];
+    for (html, expected) in cases {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, expected, "input: {html:?}");
+    }
+}
+
+#[test]
+fn pill_id_and_link_href_escape_control_chars_and_quotes_in_html_attributes() {
+    let raw_href = "https://ex.test/p?a=1&b='2'\"<3>\0\t\r\n4";
+    let raw_pill = "u:'1'\"<2>&\0\t\r\n";
+    let edit = TextEdit::from_parts(
+        "go @p",
+        vec![
+            MarkRange::new(0..2, Mark::Link(raw_href.to_owned())),
+            MarkRange::new(3..5, Mark::Pill(raw_pill.to_owned())),
+        ],
+        vec![Block::Paragraph],
+    );
+    let exported = edit.to_html();
+    assert_eq!(
+        exported,
+        concat!(
+            r#"<p><a href="https://ex.test/p?a=1&amp;b=&#39;2&#39;&quot;&lt;3&gt;&#9;&#13;&#10;4">go</a> "#,
+            r#"<span data-pill="u:&#39;1&#39;&quot;&lt;2&gt;&amp;&#9;&#13;&#10;">@p</span></p>"#,
+        )
+    );
+    assert!(!exported.contains(['\0', '\t', '\r', '\n']));
+
+    // `escape_html_attr` strips NUL and encodes `\t`/`\r`/`\n` plus HTML quotes and punctuation.
+    let round = TextEdit::from_html(&exported);
+    assert_eq!(round.text, "go @p");
+    assert_eq!(
+        round.marks(),
+        &[
+            MarkRange::new(0..2, Mark::Link("https://ex.test/p?a=1&b='2'\"<3>\t\r\n4".to_owned())),
+            MarkRange::new(3..5, Mark::Pill("u:'1'\"<2>&\t\r\n".to_owned())),
+        ]
+    );
+}

@@ -45,7 +45,7 @@ pub struct JniAttachArgs {
 
 /// Minimal JNI 1.6 `JavaVM` invocation operations (`GetEnv`, `AttachCurrentThreadAsDaemon`,
 /// `AttachCurrentThread`, `DetachCurrentThread`), abstracting over real
-/// `jni_sys::JNIInvokeInterface_` on Android and mock vtables in cross-platform tests.
+/// `crate::android_ffi::JNIInvokeInterface_` on Android and mock vtables in cross-platform tests.
 ///
 /// # Safety
 /// Implementations must uphold JNI 1.6 pointer and thread-affinity contracts for `vm`.
@@ -110,7 +110,7 @@ static DETACH_KEY: OnceLock<Option<libc::pthread_key_t>> = OnceLock::new();
 
 #[cfg(unix)]
 unsafe extern "C" fn detach_thread_on_exit(raw_slot: *mut c_void) {
-    if TLS_STATE.try_with(|state| state.set(STATE_TLS_TEARING_DOWN)).is_err() {}
+    let _ignored = TLS_STATE.try_with(|state| state.set(STATE_TLS_TEARING_DOWN));
     if raw_slot.is_null() {
         return;
     }
@@ -171,7 +171,7 @@ fn try_cache_attached_thread(vm: *mut c_void, detach: unsafe fn(*mut c_void)) ->
                 slot.vm = vm;
                 slot.detach = detach;
             }
-            if TLS_STATE.try_with(|state| state.set(STATE_ATTACHED_CACHED)).is_err() {}
+            let _ignored = TLS_STATE.try_with(|state| state.set(STATE_ATTACHED_CACHED));
             return true;
         }
         let boxed = Box::into_raw(Box::new(DetachSlot { vm, detach }));
@@ -182,7 +182,7 @@ fn try_cache_attached_thread(vm: *mut c_void, detach: unsafe fn(*mut c_void)) ->
             drop(unsafe { Box::from_raw(boxed) });
             return false;
         }
-        if TLS_STATE.try_with(|state| state.set(STATE_ATTACHED_CACHED)).is_err() {}
+        let _ignored = TLS_STATE.try_with(|state| state.set(STATE_ATTACHED_CACHED));
         true
     }
     #[cfg(not(unix))]

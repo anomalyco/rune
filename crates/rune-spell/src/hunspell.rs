@@ -1,12 +1,12 @@
 //! Shared Hunspell dictionary decoding, word filtering, checking and suggestions used by the
-//! Linux (`linux.rs`, direct `spellbook`) and browser web (`web.rs`, lazy `spell.wasm`) backends.
+//! Linux (`linux.rs`, direct `rune-hunspell`) and browser web (`web.rs`, lazy `spell.wasm`) backends.
 
 #![forbid(unsafe_code)]
 
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 use std::borrow::Cow;
 
-use unicode_segmentation::UnicodeSegmentation;
+use crate::word_bounds::split_word_bound_indices;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
@@ -34,11 +34,8 @@ pub(crate) fn misspelled_with(
         {
             continue;
         }
-        for (at, word) in chunk.split_word_bound_indices() {
-            if !checked(word) {
-                continue;
-            }
-            if !is_correct(word) {
+        for (at, word) in split_word_bound_indices(chunk) {
+            if checked(word) && !is_correct(word) {
                 out.push((chunk_at + at, chunk_at + at + word.len()));
             }
         }
@@ -49,7 +46,7 @@ pub(crate) fn misspelled_with(
 /// Misspelled word byte ranges in `text`: a word is misspelled when every active dictionary
 /// rejects it, matching Chromium's multilingual spell checking.
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
-pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn misspelled(dicts: &[&rune_hunspell::Dictionary], text: &str) -> Vec<(usize, usize)> {
     if dicts.is_empty() {
         return Vec::new();
     }
@@ -76,7 +73,7 @@ pub(crate) fn checked(word: &str) -> bool {
 
 /// Suggestions for `word` across `dicts`, deduplicated in dictionary order.
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
-pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<String> {
+pub(crate) fn suggest(dicts: &[&rune_hunspell::Dictionary], word: &str) -> Vec<String> {
     let mut out = Vec::new();
     // One scratch list, drained after each dictionary, rather than a new one per dictionary.
     let mut found = Vec::new();
@@ -91,7 +88,7 @@ pub(crate) fn suggest(dicts: &[&spellbook::Dictionary], word: &str) -> Vec<Strin
     out
 }
 
-/// Escapes a plain word for `spellbook::Dictionary::add`, which parses `.dic` lines where `/`
+/// Escapes a plain word for `rune_hunspell::Dictionary::add`, which parses `.dic` lines where `/`
 /// starts flags and `\\` escapes.
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 pub(crate) fn escape_dic_word(word: &str) -> Cow<'_, str> {
@@ -118,11 +115,11 @@ pub(crate) fn decode_pair(aff: &[u8], dic: &[u8]) -> Option<(String, String)> {
     Some((decode_bytes(aff, enc)?, decode_bytes(dic, enc)?))
 }
 
-/// Decodes and parses a Hunspell `.aff` / `.dic` byte pair into a `spellbook::Dictionary`.
+/// Decodes and parses a Hunspell `.aff` / `.dic` byte pair into a `rune_hunspell::Dictionary`.
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
-pub(crate) fn parse(aff: &[u8], dic: &[u8]) -> Option<spellbook::Dictionary> {
+pub(crate) fn parse(aff: &[u8], dic: &[u8]) -> Option<rune_hunspell::Dictionary> {
     let (aff_str, dic_str) = decode_pair(aff, dic)?;
-    spellbook::Dictionary::new(&aff_str, &dic_str).ok()
+    rune_hunspell::Dictionary::new(&aff_str, &dic_str).ok()
 }
 
 fn detect_encoding(aff: &[u8]) -> Encoding {

@@ -233,16 +233,14 @@ fn memo_gauges_track_tables_and_budget_cached_closures_in_cold_cap() {
     use super::{MEMO_LIVE_GAUGE, entry_cold_bytes};
 
     let mut cache = MemoCache::default();
-    cache.flattened.reserve(64);
-    cache.flattened_lists.reserve(32);
-    cache.flattened_siblings.reserve(32);
-    cache.pure_counts.reserve(32);
-    cache.split_scratch.reserve(256);
+    cache.pure_counts.reserve(128);
+    cache.nested_scratch.reserve(256);
+    cache.cold_evict_scratch.reserve(128);
     cache.sync_gauges();
     if procwatch::gauges_enabled() {
         let tables_before = cache.gauges.table_bytes();
-        let flat_entry = std::mem::size_of::<(u64, crate::runtime::memo_reuse::FlattenedMemo)>();
-        assert!(tables_before >= 64 * flat_entry);
+        let pure_entry = std::mem::size_of::<((u64, u64, u64, u64), u32)>();
+        assert!(tables_before >= 128 * pure_entry);
         assert!(MEMO_LIVE_GAUGE.get() >= tables_before as i64);
         cache.rest();
         assert!(cache.gauges.table_bytes() <= tables_before);
@@ -553,7 +551,7 @@ fn cold_slru_and_ghost_ring_resist_scans_promote_cyclic_tabs_and_flush_on_rest()
     drop(memo("live-now", 0u32, el));
     cache = g.finish().0;
     cache.keep_since_with_budget(since, 64, 5);
-    let cold_entries: Vec<&Entry> = cache.entries.values().filter(|e| e.cold_since != 0).collect();
+    let cold_entries: Vec<&Entry> = cache.entries.values().filter(|e| e.cold.cold_since != 0).collect();
     assert_eq!(cold_entries.len(), 5, "total cold entries must fill full 100% cap");
     let prot_left = cold_entries.iter().filter(|e| e.promoted).count();
     assert!(prot_left <= 4, "protected segment capped at 80% (got {prot_left})");
@@ -568,19 +566,10 @@ fn cold_slru_and_ghost_ring_resist_scans_promote_cyclic_tabs_and_flush_on_rest()
     assert!(!ring.contains(1));
     assert!(ring.contains(GHOST_RING_CAP as u64 + 64));
 
-    // 3. MemoCache::rest() flushes all cold entries to 0 B, clears the ghost ring, and releases
-    //    `park_staging` capacity (which `table_bytes()` accounts for while active).
-    cache.park_staging.reserve(64);
-    cache.sync_tables_gauge();
-    let staging_cap_bytes =
-        cache.park_staging.capacity() * std::mem::size_of::<crate::runtime::memo_reuse::ParkedFlatSubtree>();
-    if procwatch::gauges_enabled() {
-        assert!(cache.gauges.table_bytes() >= staging_cap_bytes);
-    }
+    // 3. MemoCache::rest() flushes all cold entries to 0 B and clears the ghost ring.
     cache.rest();
     assert_eq!(cache.cold_bytes(), 0, "rest() must flush cold bytes to 0 B");
     assert_eq!(cache.ghost.len(), 0, "rest() must clear ghost ring");
-    assert_eq!(cache.park_staging.capacity(), 0, "rest() must release park_staging capacity");
     assert_cold_gauge_exact(&cache);
 }
 
@@ -676,7 +665,7 @@ fn slru_enforces_parent_first_for_direct_wrappers_revisits_skipped_leaves_and_pr
     drop(memo("holder", 0u32, move || col().children([l0, l1, l2])));
     cache = g.finish().0;
     cache.keep_since_with_byte_budget(since, 64, 64, 64 * 1024);
-    assert!(cache.entries["holder"].nested.is_empty(), "externally embedded leaves are not in holder.nested");
+    assert!(cache.entries["holder"].cold.nested.is_empty(), "externally embedded leaves are not in holder.nested");
 
     // Promote only `"holder"` in commit 2 (leaves remain probationary because they weren't re-hit).
     let since = cache.next_pass();
@@ -803,11 +792,11 @@ fn virtual_row_cold_entries_use_isolated_budget_drop_on_removal_and_protect_tabs
         "cold entry whose virtual list dropped it must evict immediately",
     );
     assert!(
-        cache.entries.values().any(|e| e.virtual_row == tag_keep && e.cold_since != 0),
+        cache.entries.values().any(|e| e.virtual_row == tag_keep && e.cold.cold_since != 0),
         "scrolled-out virtual row not dropped by its list stays warm within budget",
     );
     assert!(
-        cache.entries.values().any(|e| e.virtual_row == tag_live && e.cold_since == 0),
+        cache.entries.values().any(|e| e.virtual_row == tag_live && e.cold.cold_since == 0),
         "still-live virtual row must never be dropped even if its tag was noted",
     );
     assert_cold_gauge_exact(&cache);

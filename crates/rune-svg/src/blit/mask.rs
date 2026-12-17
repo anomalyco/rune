@@ -1,18 +1,55 @@
-//! Non-recursive path coverage rasterization (`aaa` + `zeno` fallback + `crispEdges`),
+//! Non-recursive path coverage rasterization (`aaa` + analytic fallback + `crispEdges`),
 //! `<clipPath>` alpha masks, and `<mask>` luminance/alpha application.
 
-use zeno::{Command, Fill, Format, Mask as ZenoMask, Origin, Scratch, Transform, Vector};
-
-use crate::aaa::{self, Rule};
+use crate::aaa::{self, MAX_AAA_COORD, Mask, Rule, Scratch};
 use crate::blit::pixmap::{Pixmap, mul255};
 use crate::compile::ClipPlan;
 use crate::compile::defs::{MaskType, Units, bbox_to_user_tf};
 use crate::compile::shapes::{concat_tf, transform_rect_aabb};
+use crate::geom::{Fill, Format, Origin, Transform, Vector};
 use crate::limits::{CompileBudget, SvgError};
-use crate::path_stroke::{PathBuf, Segment};
+use crate::path_stroke::PathBuf;
 
-/// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, cleared first).
-pub(crate) fn rasterize_path_mask(
+/// Ensures a scratch coverage buffer holds at least `len` bytes without re-zeroing its existing
+/// prefix. Callers must preserve the invariant that retained bytes are already zeroed.
+#[inline]
+pub(crate) fn ensure_zeroed_mask(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+}
+
+/// Zeroes only the `[x0, y0, x1, y1]` rectangle inside a row-major mask slice with row `stride`,
+/// clamping safely against `stride` and `mask.len()`.
+#[inline]
+pub(crate) fn clear_mask_rect(mask: &mut [u8], stride: usize, rect: [u32; 4]) {
+    if stride == 0 || mask.is_empty() || rect[3] <= rect[1] {
+        return;
+    }
+    let x0 = (rect[0] as usize).min(stride);
+    let x1 = (rect[2] as usize).min(stride);
+    if x1 <= x0 {
+        return;
+    }
+    for y in rect[1] as usize..rect[3] as usize {
+        let Some(row) = y.checked_mul(stride) else {
+            break;
+        };
+        let Some(start) = row.checked_add(x0) else {
+            break;
+        };
+        if start >= mask.len() {
+            break;
+        }
+        let end = row.saturating_add(x1).min(mask.len());
+        mask[start..end].fill(0);
+    }
+}
+
+/// Rasterizes `path` (already in layer-local device pixels) into `out` (`w * h` bytes, assumed
+/// zeroed on entry), returning the clipped dirty rectangle `[x0, y0, x1, y1]` when any region may
+/// have been written. Pixels outside the returned rectangle are left untouched.
+pub(crate) fn rasterize_path_mask_bounded(
     path: &PathBuf,
     rule: Rule,
     w: usize,
@@ -20,103 +57,97 @@ pub(crate) fn rasterize_path_mask(
     crisp_edges: bool,
     scratch: &mut Scratch,
     out: &mut [u8],
-) {
-    out.fill(0);
-    if w == 0 || h == 0 || path.verbs().is_empty() {
-        return;
+) -> Option<[u32; 4]> {
+    let needed = w.checked_mul(h)?;
+    if w == 0 || h == 0 || out.len() < needed || path.verbs().is_empty() {
+        return None;
     }
     let b = path.bounds();
-    let max_coord = b
-        .left()
-        .abs()
-        .max(b.top().abs())
-        .max(b.right().abs())
-        .max(b.bottom().abs());
-    let ir_w = b.right().ceil() - b.left().floor();
-    let ir_h = b.bottom().ceil() - b.top().floor();
-    if !crisp_edges
-        && max_coord < 30_000.0
-        && ir_w > 0.0
-        && ir_h > 0.0
-        && ir_w <= 4096.0
-        && ir_h <= 4096.0
-        && (ir_w as u64) * (ir_h as u64) <= 4096 * 4096
-    {
-        aaa::fill(path, rule, w, h, out);
-        return;
+    let x0_f = f64::from(b.left()).floor();
+    let y0_f = f64::from(b.top()).floor();
+    let x1_f = f64::from(b.right()).ceil();
+    let y1_f = f64::from(b.bottom()).ceil();
+    if !(x0_f.is_finite() && y0_f.is_finite() && x1_f.is_finite() && y1_f.is_finite()) {
+        return None;
+    }
+    let max_x = f64::from(w.min(i32::MAX as usize) as u32);
+    let max_y = f64::from(h.min(i32::MAX as usize) as u32);
+    let x0 = x0_f.clamp(0.0, max_x) as usize;
+    let y0 = y0_f.clamp(0.0, max_y) as usize;
+    let x1 = x1_f.clamp(0.0, max_x) as usize;
+    let y1 = y1_f.clamp(0.0, max_y) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
     }
 
-    let mut cmds: Vec<Command> = Vec::with_capacity(path.verbs().len());
-    for seg in path.segments() {
-        match seg {
-            Segment::MoveTo(p) => cmds.push(Command::MoveTo([p.x, p.y].into())),
-            Segment::LineTo(p) => cmds.push(Command::LineTo([p.x, p.y].into())),
-            Segment::QuadTo(c, p) => {
-                cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into()))
-            }
-            Segment::CubicTo(c1, c2, p) => cmds.push(Command::CurveTo(
-                [c1.x, c1.y].into(),
-                [c2.x, c2.y].into(),
-                [p.x, p.y].into(),
-            )),
-            Segment::ConicTo(c, p, _) => {
-                cmds.push(Command::QuadTo([c.x, c.y].into(), [p.x, p.y].into()));
-            }
-            Segment::Close => cmds.push(Command::Close),
-        }
+    if !crisp_edges
+        && x1_f - x0_f <= 4096.0
+        && y1_f - y0_f <= 4096.0
+        && [b.left(), b.top(), b.right(), b.bottom()]
+            .iter()
+            .all(|v| v.abs() <= MAX_AAA_COORD)
+        && path
+            .points()
+            .iter()
+            .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
+    {
+        return aaa::fill_bounded(path, rule, w, h, &mut out[..needed]);
     }
+
+    let cw = (x1 - x0) as u32;
+    let ch = (y1 - y0) as u32;
     let style = match rule {
         Rule::NonZero => Fill::NonZero,
         Rule::EvenOdd => Fill::EvenOdd,
     };
-    ZenoMask::with_scratch(&cmds[..], scratch)
+    let placed = Mask::from_path(path, scratch)
         .style(style)
         .format(Format::Alpha)
         .origin(Origin::TopLeft)
-        .size(w as u32, h as u32)
-        .offset(Vector::new(0.0, 0.0))
-        .render_into(out, None);
-
-    if crisp_edges {
-        for a in out.iter_mut() {
-            *a = if *a >= 128 { 255 } else { 0 };
-        }
-    }
+        .offset(Vector::new(-(x0 as f32), -(y0 as f32)))
+        .size(cw, ch)
+        .crisp_edges(crisp_edges)
+        .render_into(&mut out[y0 * w + x0..needed], Some(w));
+    (placed.width > 0 && placed.height > 0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
 }
 
-/// Evaluates a [`ClipPlan`] (including chained `parent_clip`s iteratively) into a layer-sized alpha mask
-/// with live buffer charge & release.
-pub(crate) fn apply_clip_plan(
+/// Evaluates a [`ClipPlan`] (including chained `parent_clip`s and per-shape `child_clip`s)
+/// strictly iteratively, unioning siblings within each `<clipPath>` and intersecting nested clips.
+pub(crate) fn apply_clip_plan<'a>(
     layer: &mut Pixmap,
-    clip: &ClipPlan,
+    clip: &'a ClipPlan,
     layer_tf: Transform,
     scratch: &mut Scratch,
     budget: &mut CompileBudget,
 ) -> Result<(), SvgError> {
+    enum EvalTarget {
+        Root,
+        ChildShapeIntersect,
+        ParentClipIntersect,
+    }
+    struct ClipEvalFrame<'a> {
+        clip: &'a ClipPlan,
+        base_tf: Transform,
+        level_mask: Vec<u8>,
+        next_shape: usize,
+        pending_shape_mask: Option<Vec<u8>>,
+        parent_done: bool,
+        target: EvalTarget,
+    }
+
     let w = layer.width() as usize;
     let h = layer.height() as usize;
     let mask_bytes = (w as u64).saturating_mul(h as u64);
-    let mut combined: Option<Vec<u8>> = None;
-    let mut cur: Option<&ClipPlan> = Some(clip);
-    let mut depth = 0usize;
 
-    while let Some(c) = cur {
-        depth += 1;
-        if depth > budget.max_xml_depth {
-            if combined.is_some() {
-                budget.release_bytes(mask_bytes);
-            }
-            return Err(SvgError::new("SVG clip path nesting is too deep"));
-        }
-        if let Err(e) = budget.charge_bytes(mask_bytes * 2) {
-            if combined.is_some() {
-                budget.release_bytes(mask_bytes);
-            }
-            return Err(e);
-        }
-        let mut level_mask = vec![0u8; w * h];
-        let mut tmp_mask = vec![0u8; w * h];
-
+    let alloc_mask = |budget: &mut CompileBudget| -> Result<Vec<u8>, SvgError> {
+        budget.charge_bytes(mask_bytes)?;
+        Ok(vec![0u8; w * h])
+    };
+    let make_eval = |c: &'a ClipPlan,
+                     target: EvalTarget,
+                     budget: &mut CompileBudget|
+     -> Result<ClipEvalFrame<'a>, SvgError> {
+        let level_mask = alloc_mask(budget)?;
         let unit_tf = match (c.units, c.owner_bbox) {
             (Units::ObjectBoundingBox, Some(b)) => bbox_to_user_tf(b, Transform::IDENTITY),
             _ => Transform::IDENTITY,
@@ -125,41 +156,164 @@ pub(crate) fn apply_clip_plan(
             concat_tf(layer_tf, c.owner_ctm),
             concat_tf(c.clip_tf, unit_tf),
         );
+        Ok(ClipEvalFrame {
+            clip: c,
+            base_tf,
+            level_mask,
+            next_shape: 0,
+            pending_shape_mask: None,
+            parent_done: false,
+            target,
+        })
+    };
 
-        for sh in &c.shapes {
+    let release_all = |frames: Vec<ClipEvalFrame<'_>>, tmp: Option<Vec<u8>>, budget: &mut CompileBudget| {
+        if let Some(t) = tmp {
+            drop(t);
+            budget.release_bytes(mask_bytes);
+        }
+        for f in frames {
+            if let Some(p) = f.pending_shape_mask {
+                drop(p);
+                budget.release_bytes(mask_bytes);
+            }
+            drop(f.level_mask);
+            budget.release_bytes(mask_bytes);
+        }
+    };
+
+    let mut tmp_mask = alloc_mask(budget)?;
+    let root_frame = match make_eval(clip, EvalTarget::Root, budget) {
+        Ok(f) => f,
+        Err(e) => {
+            drop(tmp_mask);
+            budget.release_bytes(mask_bytes);
+            return Err(e);
+        }
+    };
+    let mut frames: Vec<ClipEvalFrame<'_>> = vec![root_frame];
+
+    while !frames.is_empty() {
+        let depth = frames.len();
+        let top = frames.last_mut().expect("non-empty frames");
+        if top.next_shape < top.clip.shapes.len() {
+            let sh = &top.clip.shapes[top.next_shape];
+            top.next_shape += 1;
             let mut p = sh.path.clone();
-            let tf = concat_tf(base_tf, sh.ctm);
+            let tf = concat_tf(top.base_tf, sh.ctm);
             if !p.transform_in_place(tf) {
                 continue;
             }
-            rasterize_path_mask(&p, sh.rule, w, h, false, scratch, &mut tmp_mask);
-            for (dst, &src) in level_mask.iter_mut().zip(tmp_mask.iter()) {
-                if src > *dst {
-                    *dst = src;
+            if let Some(sub_clip) = sh.child_clip.as_deref() {
+                if depth >= budget.max_xml_depth {
+                    release_all(frames, Some(tmp_mask), budget);
+                    return Err(SvgError::new("SVG clip path nesting is too deep"));
+                }
+                let mut shape_mask = match alloc_mask(budget) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        release_all(frames, Some(tmp_mask), budget);
+                        return Err(e);
+                    }
+                };
+                let _ = rasterize_path_mask_bounded(
+                    &p,
+                    sh.rule,
+                    w,
+                    h,
+                    false,
+                    scratch,
+                    &mut shape_mask,
+                );
+                top.pending_shape_mask = Some(shape_mask);
+                match make_eval(sub_clip, EvalTarget::ChildShapeIntersect, budget) {
+                    Ok(sub_frame) => frames.push(sub_frame),
+                    Err(e) => {
+                        release_all(frames, Some(tmp_mask), budget);
+                        return Err(e);
+                    }
+                }
+            } else if let Some([x0, y0, x1, y1]) =
+                rasterize_path_mask_bounded(&p, sh.rule, w, h, false, scratch, &mut tmp_mask)
+            {
+                let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+                for y in y0..y1 {
+                    let row = y * w;
+                    for (dst, src_slot) in top.level_mask[row + x0..row + x1]
+                        .iter_mut()
+                        .zip(&mut tmp_mask[row + x0..row + x1])
+                    {
+                        let src = std::mem::take(src_slot);
+                        if src > *dst {
+                            *dst = src;
+                        }
+                    }
                 }
             }
+            continue;
         }
-        drop(tmp_mask);
-        budget.release_bytes(mask_bytes);
 
-        match &mut combined {
-            Some(acc) => {
-                for (d, &s) in acc.iter_mut().zip(level_mask.iter()) {
-                    *d = mul255(*d, u16::from(s));
+        if !top.parent_done {
+            top.parent_done = true;
+            if let Some(parent_clip) = top.clip.parent_clip.as_deref() {
+                if depth >= budget.max_xml_depth {
+                    release_all(frames, Some(tmp_mask), budget);
+                    return Err(SvgError::new("SVG clip path nesting is too deep"));
                 }
-                drop(level_mask);
+                match make_eval(parent_clip, EvalTarget::ParentClipIntersect, budget) {
+                    Ok(p_frame) => frames.push(p_frame),
+                    Err(e) => {
+                        release_all(frames, Some(tmp_mask), budget);
+                        return Err(e);
+                    }
+                }
+                continue;
+            }
+        }
+
+        let done = frames.pop().expect("clip eval frame");
+        match done.target {
+            EvalTarget::Root => {
+                layer.apply_alpha_mask(&done.level_mask);
+                drop(done.level_mask);
+                budget.release_bytes(mask_bytes);
+                drop(tmp_mask);
+                budget.release_bytes(mask_bytes);
+                return Ok(());
+            }
+            EvalTarget::ChildShapeIntersect => {
+                let parent = frames.last_mut().expect("parent frame");
+                if let Some(mut shape_mask) = parent.pending_shape_mask.take() {
+                    for ((dst, sm), &sub_a) in parent
+                        .level_mask
+                        .iter_mut()
+                        .zip(shape_mask.iter_mut())
+                        .zip(done.level_mask.iter())
+                    {
+                        let clipped = mul255(*sm, u16::from(sub_a));
+                        if clipped > *dst {
+                            *dst = clipped;
+                        }
+                    }
+                    drop(shape_mask);
+                    budget.release_bytes(mask_bytes);
+                }
+                drop(done.level_mask);
                 budget.release_bytes(mask_bytes);
             }
-            None => combined = Some(level_mask),
+            EvalTarget::ParentClipIntersect => {
+                let parent = frames.last_mut().expect("parent frame");
+                for (d, &s) in parent.level_mask.iter_mut().zip(done.level_mask.iter()) {
+                    *d = mul255(*d, u16::from(s));
+                }
+                drop(done.level_mask);
+                budget.release_bytes(mask_bytes);
+            }
         }
-        cur = c.parent_clip.as_deref();
     }
 
-    if let Some(acc) = combined {
-        layer.apply_alpha_mask(&acc);
-        drop(acc);
-        budget.release_bytes(mask_bytes);
-    }
+    drop(tmp_mask);
+    budget.release_bytes(mask_bytes);
     Ok(())
 }
 
@@ -200,7 +354,7 @@ pub(crate) fn apply_rendered_mask(
             let factor = match mask_type {
                 MaskType::Alpha => pa,
                 MaskType::Luminance => {
-                    ((54 * u32::from(pr) + 183 * u32::from(pg) + 18 * u32::from(pb) + 128) >> 8)
+                    ((54 * u32::from(pr) + 183 * u32::from(pg) + 18 * u32::from(pb) + 127) / 255)
                         .min(255) as u8
                 }
             };

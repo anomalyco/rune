@@ -28,36 +28,48 @@ use crate::runtime::Waker;
 use crate::{Runtime, Shortcut};
 use crate::{PointerPress, Tx};
 
-mod field;
-mod menu;
-mod request;
-mod selection;
-mod style;
+pub(crate) use rune_el::popup_menu::field;
+pub(crate) use rune_el::popup_menu::menu;
+pub(crate) use rune_el::popup_menu::request;
+pub(crate) use rune_el::popup_menu::selection;
+pub(crate) use rune_el::popup_menu::style;
 pub use field::{FieldMenuContext, FieldMenuRequest};
 pub use menu::{PopupEntry, PopupItem, PopupMenu};
 pub use request::PopupMenuRequest;
 pub use selection::SelectionMenuContext;
 pub use style::PopupMenuStyle;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use macos as host;
 #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
-pub(crate) fn will_suppress_left_mouse_down(event: &objc2_app_kit::NSEvent) -> bool {
-    POPUP_MENU_HOOK
-        .get()
-        .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
+pub(crate) fn will_suppress_left_mouse_down(event: &rune_objc::app_kit::NSEvent) -> bool {
+    popup_menu_hooks().is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
 }
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod win32;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 use win32 as host;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
+pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+#[allow(dead_code)]
+mod win32 {
+    pub(crate) struct MenuLoopGuard;
+    pub(crate) struct Turns;
+    #[inline(always)]
+    pub(crate) fn enter_menu_loop() -> Option<MenuLoopGuard> { Some(MenuLoopGuard) }
+    #[inline(always)]
+    pub(crate) fn turns(_: rune_win32::Win32::Foundation::HWND) -> Turns { Turns }
+    #[inline(always)]
+    pub(crate) fn layout() -> rune_win32::Win32::UI::WindowsAndMessaging::TRACK_POPUP_MENU_FLAGS { 0 }
+}
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
 pub(crate) use win32::{Turns, enter_menu_loop, layout, turns};
 
 /// Platforms without native menus: nothing opens, so every request answers `None` at once.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows"))))]
 mod host {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     use super::{Arc, Rc, Session, Show, Waker, Window};
@@ -86,7 +98,7 @@ struct PopupMenuHooks {
     cancel: fn(&mut Presenter, &mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
     stop: fn(&mut Presenter),
     #[cfg(target_os = "macos")]
-    will_suppress_left_mouse_down: fn(&objc2_app_kit::NSEvent) -> bool,
+    will_suppress_left_mouse_down: fn(&rune_objc::app_kit::NSEvent) -> bool,
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -105,17 +117,34 @@ pub(crate) fn register_popup_menu() {
 #[cold]
 #[inline(never)]
 fn register_popup_menu_cold() {
-    POPUP_MENU_HOOK.register(PopupMenuHooks {
+    rune_render::layers::register_layer_effects(); POPUP_MENU_HOOK.register(PopupMenuHooks {
         start: host::start, answer: Presenter::answer_core_impl, open: Presenter::open_core_impl,
         cancel: Presenter::cancel_core_impl, stop: Presenter::stop_impl,
-        #[cfg(target_os = "macos")]
+        #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
         will_suppress_left_mouse_down: macos::will_suppress_left_mouse_down,
+        #[cfg(all(not(feature = "desktop-shell"), target_os = "macos"))]
+        will_suppress_left_mouse_down: |_| false,
     });
     if let Some(turn) = crate::sync::lock_unpoisoned(&PENDING_TURN).clone() { host::start(turn); }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[inline(always)]
+fn popup_menu_hooks() -> Option<&'static PopupMenuHooks> {
+    if let Some(h) = POPUP_MENU_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::popup_menu_used() {
+        register_popup_menu_cold();
+        return POPUP_MENU_HOOK.get();
+    }
+    None
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_some() }
+pub(crate) fn popup_menu_hook_registered() -> bool {
+    POPUP_MENU_HOOK.get().is_some() || crate::el::used::popup_menu_used()
+}
 
 /// The event loop starts. `turn` runs its idle turn (due timers, overlays), for a platform whose
 /// menus hold the event loop in a modal loop of their own while they track (including Win32
@@ -123,179 +152,13 @@ pub(crate) fn popup_menu_hook_registered() -> bool { POPUP_MENU_HOOK.get().is_so
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) fn start(turn: Waker) {
     *crate::sync::lock_unpoisoned(&PENDING_TURN) = Some(turn.clone());
-    if let Some(h) = POPUP_MENU_HOOK.get() { (h.start)(turn); }
+    if let Some(h) = popup_menu_hooks() { (h.start)(turn); }
 }
 
-/// Where a menu opens: over an element (by key, or a key path like `row-3/more`), or at a
-/// point in window points, such as a context menu's [`PointerPress`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum PopupAnchor {
-    Key(String),
-    Point(f32, f32),
-}
+pub use rune_el::popup_menu::{PopupAnchor, PopupMenuError};
+pub(crate) use rune_el::popup_menu::{Call, PickFn, Request};
 
-impl From<&str> for PopupAnchor { fn from(key: &str) -> Self { Self::Key(key.into()) } }
-impl From<String> for PopupAnchor { fn from(key: String) -> Self { Self::Key(key) } }
-impl From<&String> for PopupAnchor { fn from(key: &String) -> Self { Self::Key(key.clone()) } }
-impl From<PointerPress> for PopupAnchor { fn from(p: PointerPress) -> Self { Self::Point(p.x, p.y) } }
-impl From<(f32, f32)> for PopupAnchor { fn from((x, y): (f32, f32)) -> Self { Self::Point(x, y) } }
-
-/// Why [`crate::Runtime::resolve_popup`] could not answer a menu.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PopupMenuError {
-    NotOpen,
-    UnknownItem(String),
-    Disabled(String),
-}
-
-impl std::fmt::Display for PopupMenuError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotOpen => f.write_str("no pop-up menu is open"),
-            Self::UnknownItem(id) => write!(f, "the pop-up menu has no item {id:?}"),
-            Self::Disabled(id) => write!(f, "pop-up menu item {id:?} is disabled"),
-        }
-    }
-}
-impl std::error::Error for PopupMenuError {}
-
-pub(crate) type PickFn = Box<dyn FnOnce(crate::states::States<'_>, Option<&str>, &mut Tx)>;
-
-pub(crate) struct Request {
-    pub menu: PopupMenu,
-    pub anchor: PopupAnchor,
-    pub on_pick: PickFn,
-    /// A text field's own menu, whose picks the runtime acts on.
-    pub field: Option<Box<crate::runtime::field_menu::FieldMenu>>,
-    /// True for text-selection menus (a field's menu or selectable text's Copy menu) that a host
-    /// with `host.text_menus` takes through `take_text_menu`.
-    pub text_menu: bool,
-}
-
-impl Request {
-    pub(crate) fn validate(&self) -> Result<(), String> { self.menu.validate(&mut Default::default()) }
-}
-
-/// A `Tx`'s menu request. `Tx` is `Clone`; clones share the request and the runtime takes it once.
-#[derive(Clone)]
-pub(crate) struct Call(Rc<RefCell<Option<Request>>>);
-
-impl Call {
-    pub(crate) fn take(&self) -> Option<Request> { self.0.borrow_mut().take() }
-}
-
-impl std::fmt::Debug for Call {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let menu = self.0.borrow();
-        f.debug_tuple("PopupMenuCall").field(&menu.as_ref().map(|r| (&r.menu, &r.anchor))).finish()
-    }
-}
-
-impl Tx {
-    /// Open a native pop-up menu once this handler's frame is done. `on_pick` runs, as an
-    /// update would, with the picked item's id after the menu closes, or `None` when it's
-    /// dismissed or this platform has no native menu ([`popup_menu_supported`]). Exactly one
-    /// call per request. A menu asked for while another is open opens after it closes.
-    ///
-    /// ```
-    /// # use rune::{PopupMenu, Tx, el};
-    /// # struct Settings { theme: String }
-    /// # let _ = el()
-    /// .on_press(|_: &mut Settings, tx: &mut Tx| {
-    ///     let menu = PopupMenu::picker([("system", "System"), ("light", "Light"), ("dark", "Dark")], "system");
-    ///     tx.popup_menu(menu, "theme-button", |s: &mut Settings, picked, _| {
-    ///         if let Some(id) = picked { s.theme = id.into(); }
-    ///     });
-    /// })
-    /// # ;
-    /// ```
-    pub fn popup_menu<S: 'static>(
-        &mut self,
-        menu: PopupMenu,
-        anchor: impl Into<PopupAnchor>,
-        on_pick: impl FnOnce(&mut S, Option<&str>, &mut Tx) + 'static,
-    ) {
-        register_popup_menu();
-        let on_pick: PickFn = Box::new(move |s, picked, tx| {
-            // None once the playground has dropped the stage that asked.
-            if let Some(s) = s.cast::<S>() { on_pick(s, picked, tx); }
-        });
-        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
-        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
-    }
-
-    /// [`Self::popup_menu`] delivering the active state via [`StateAccess`](crate::StateAccess)
-    /// so non-generic handlers can open native pop-up menus without naming `S`.
-    ///
-    /// Preserves the exact take-once request cell semantics of [`Self::popup_menu`]: `on_pick`
-    /// runs at most once per request, receiving `Some(id)` on pick or `None` on dismissal or when
-    /// the menu cannot open. Call [`StateAccess::cast`](crate::StateAccess::cast) inside
-    /// `on_pick` to skip cleanly if a playground stage has been dropped.
-    pub fn popup_menu_erased(
-        &mut self,
-        menu: PopupMenu,
-        anchor: impl Into<PopupAnchor>,
-        on_pick: impl FnOnce(crate::states::StateAccess<'_>, Option<&str>, &mut Tx) + 'static,
-    ) {
-        register_popup_menu();
-        let on_pick: PickFn = Box::new(move |s, picked, tx| {
-            on_pick(crate::states::StateAccess::new(s), picked, tx);
-        });
-        let request = Request { menu, anchor: anchor.into(), on_pick, field: None, text_menu: false };
-        self.cold_mut().popups.push(Call(Rc::new(RefCell::new(Some(request)))));
-    }
-
-    /// Answers the pending text-field menu delivered to
-    /// [`App::on_field_menu`](crate::App::on_field_menu).
-    ///
-    /// Pass `Some(id)` with the picked [`PopupItem::id`] to run that field action (Cut, Copy,
-    /// Paste, Select All, a spelling suggestion, Learn Spelling, or a spellcheck setting), or
-    /// `None` to dismiss it. Unknown or disabled item ids are ignored, and calls with no
-    /// pending fallback menu do nothing.
-    ///
-    /// ```
-    /// use rune::{Tx, el};
-    ///
-    /// let _copy = el().on_press(|_: &mut (), tx: &mut Tx| {
-    ///     tx.resolve_field_menu(Some("copy"));
-    /// });
-    /// ```
-    pub fn resolve_field_menu(&mut self, id: Option<&str>) {
-        crate::runtime::hooks::register_edit();
-        self.cold_mut().field_menu_resolution = Some(id.map(str::to_owned));
-    }
-}
-
-/// What a host opens: the menu, where its positioned item (or its top-left corner) goes, in
-/// window points, and the narrowest it may be. `element` is the anchor element's rect, for a
-/// host that places menus its platform's way.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Show {
-    pub menu: PopupMenu,
-    pub at: (f32, f32),
-    pub positioned: Option<String>,
-    pub min_width: f32,
-    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
-    pub element: Option<[f32; 4]>,
-}
-
-impl Show {
-    /// Over an element with a selected item, that item covers the element's top-left, as a
-    /// pop-up button opens; without one, the menu drops down from the element's bottom-left.
-    /// Either way it is at least as wide as the element. At a point, the menu (or its selected
-    /// item) opens with its top-left corner there.
-    pub(crate) fn new(menu: PopupMenu, anchor: &PopupAnchor, rect: [f32; 4]) -> Self {
-        let positioned = menu.positioned().map(str::to_owned);
-        let [x, y, w, h] = rect;
-        let (at, min_width) = match anchor {
-            PopupAnchor::Key(_) if positioned.is_some() => ((x, y), w),
-            PopupAnchor::Key(_) => ((x, y + h), w),
-            PopupAnchor::Point(..) => ((x, y), 0.0),
-        };
-        let element = matches!(anchor, PopupAnchor::Key(_)).then_some(rect);
-        Self { menu, at, positioned, min_width, element }
-    }
-}
+pub(crate) use rune_el::popup_menu::Show;
 
 /// Where one native menu is. The presenter holds no session while it's closed; a handed-over
 /// menu is `Opening` until the platform puts it up, `Open` while it tracks, and ends
@@ -403,7 +266,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn answer_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) -> bool {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return false;
         };
         (h.answer)(self, rt, app)
@@ -447,7 +310,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn open_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver, window: Option<&Arc<Window>>, paints: bool) -> bool {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return false;
         };
         (h.open)(self, rt, app, window, paints)
@@ -495,7 +358,7 @@ impl Presenter {
 
     #[inline]
     pub(crate) fn cancel_core(&mut self, rt: &mut crate::runtime::RuntimeCore, app: &mut dyn crate::runtime::AppDriver) {
-        let Some(h) = POPUP_MENU_HOOK.get() else {
+        let Some(h) = popup_menu_hooks() else {
             return;
         };
         (h.cancel)(self, rt, app);
@@ -517,7 +380,7 @@ impl Presenter {
         if self.session.is_none() {
             return;
         }
-        if let Some(h) = POPUP_MENU_HOOK.get() {
+        if let Some(h) = popup_menu_hooks() {
             (h.stop)(self);
         }
     }
@@ -537,7 +400,7 @@ impl Drop for Presenter {
     fn drop(&mut self) { self.stop(); }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 pub(super) fn pending_turn() -> Option<Waker> {
     crate::sync::lock_unpoisoned(&PENDING_TURN).clone()
 }

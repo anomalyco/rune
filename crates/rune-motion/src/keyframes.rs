@@ -103,7 +103,7 @@ impl<T: Animatable> Keyframe<T> {
     pub fn duration(&self) -> f32 {
         match *self {
             Keyframe::Linear { duration, .. } | Keyframe::Spring { duration, .. } | Keyframe::Cubic { duration, .. } => {
-                duration.max(0.0)
+                if duration.is_finite() && duration > 0.0 { duration } else { 0.0 }
             }
             Keyframe::Move { .. } => 0.0,
         }
@@ -122,6 +122,7 @@ impl AnimationStore {
         let (t, created) = self.ensure(node, prop.id, prop.class, &init[..T::LANES]);
         let t = t as usize;
         let n = T::LANES;
+        let delay = if kf.delay.is_finite() { kf.delay.max(0.0) } else { 0.0 };
         if self.reduced_motion() && prop.class.reduce(Curve::Spring(Spring::SMOOTH)) != Curve::Spring(Spring::SMOOTH) {
             let target = lanes(&last);
             let has_spring = kf.frames.iter().any(|f| matches!(*f, Keyframe::Spring { spring, .. } if spring != Spring::NONE));
@@ -129,13 +130,13 @@ impl AnimationStore {
                 Curve::Spring(Spring::SMOOTH)
             } else {
                 let timed: f32 = kf.frames.iter().map(|f| match *f {
-                    Keyframe::Linear { duration, .. } | Keyframe::Cubic { duration, .. } => duration.max(0.0),
+                    Keyframe::Linear { .. } | Keyframe::Cubic { .. } => f.duration(),
                     Keyframe::Spring { .. } | Keyframe::Move { .. } => 0.0,
                 }).sum();
                 let total = timed * kf.repeat as f32;
-                if total > 0.0 { Curve::ease_in_out(total) } else { Curve::Instant }
+                if total.is_finite() && total > 0.0 { Curve::ease_in_out(total) } else { Curve::Instant }
             };
-            let anim = crate::Anim { delay: kf.delay, ..crate::Anim::new(curve) };
+            let anim = crate::Anim { delay, ..crate::Anim::new(curve) };
             let changed = self.animate_raw(t, &target[..n], anim, None);
             if created && !changed {
                 self.mark_set_touched(t);
@@ -145,7 +146,7 @@ impl AnimationStore {
             return Some(id);
         }
         self.cancel_track_pending(t);
-        let mut at = self.time_of(t) + kf.delay as f64;
+        let mut at = self.time_of(t) + f64::from(delay);
         let mut prev = init;
         let frames = &kf.frames;
         for _ in 0..kf.repeat {
@@ -157,7 +158,7 @@ impl AnimationStore {
                 let next_cubic = match *frame {
                     Keyframe::Cubic { .. } => {
                         match frames.get(k + 1).or_else(|| if kf.repeat > 1 { frames.first() } else { None }) {
-                            Some(Keyframe::Cubic { value, duration: d2 }) => Some((lanes(value), *d2)),
+                            Some(next @ Keyframe::Cubic { value, .. }) => Some((lanes(value), next.duration())),
                             _ => None,
                         }
                     }
@@ -165,13 +166,13 @@ impl AnimationStore {
                 };
                 for i in 0..n {
                     let (curve, vel) = match *frame {
-                        Keyframe::Linear { duration, easing, .. } => (Curve::Tween { duration, easing }, Some(0.0)),
+                        Keyframe::Linear { easing, .. } => (Curve::Tween { duration: dur, easing }, Some(0.0)),
                         Keyframe::Spring { spring, .. } => (Curve::Spring(spring), None),
                         Keyframe::Move { .. } => (Curve::Instant, None),
-                        Keyframe::Cubic { duration, .. } => {
+                        Keyframe::Cubic { .. } => {
                             // Catmull-Rom tangent at this keyframe's end, if the next one is cubic too.
-                            let m = next_cubic.as_ref().map_or(0.0, |(nv, d2)| (nv[i] - prev[i]) / (duration + d2).max(1e-6));
-                            (Curve::Hermite { duration, end_velocity: m }, None)
+                            let m = next_cubic.as_ref().map_or(0.0, |(nv, d2)| (nv[i] - prev[i]) / (dur + d2).max(1e-6));
+                            (Curve::Hermite { duration: dur, end_velocity: m }, None)
                         }
                     };
                     self.schedule(t, i, at, v[i], curve, Blend::Merge, vel);

@@ -403,6 +403,29 @@ pub(crate) use machine::UnpacedPresent;
 ))]
 use machine::{PresentTiming, SettlePaceAction};
 
+/// Converts a display refresh rate in Hz to rounded millihertz, rejecting non-finite,
+/// non-positive, or out-of-range values.
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ),
+))]
+pub(in crate::window) fn hz_to_millihertz(hz: f64) -> Option<u32> {
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    let mhz = (hz * 1000.0).round();
+    if !mhz.is_finite() || mhz <= 0.0 || mhz > f64::from(u32::MAX) {
+        return None;
+    }
+    Some(mhz as u32)
+}
+
 #[cfg(any(
     target_os = "windows",
     all(
@@ -421,10 +444,7 @@ fn sample_desktop_settle_grid(
 ) -> VSyncGrid {
     #[cfg(target_os = "windows")]
     {
-        let mhz = win
-            .window
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz());
+        let mhz = win.cached_display_hz().and_then(hz_to_millihertz);
         crate::platform::win32::vsync_grid(now, mhz, previous).unwrap_or(VSyncGrid {
             timebase: frame_start,
             interval: poll_pace::validated_refresh_interval(mhz),
@@ -609,7 +629,7 @@ impl WindowFrame<'_> {
             pace.cached_grid().unwrap_or(VSyncGrid {
                 timebase: frame_start,
                 interval: poll_pace::validated_refresh_interval(
-                    l.cached_display_hz().map(|hz| (hz * 1000.0).round() as u32),
+                    l.cached_display_hz().and_then(hz_to_millihertz),
                 ),
             })
         };
@@ -700,6 +720,68 @@ impl WindowFrame<'_> {
         )))]
         l.request_redraw();
     }
+
+    /// Whether an active input gesture should keep the platform display pacer active at `at`.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub(in crate::window::host::draw) fn gesture_keeps_pacing_active(&self, at: Instant) -> bool {
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))] { false }
+        #[cfg(any(target_os = "macos", target_os = "windows"))] {
+            if self.state.hidden || self.state.live_resize || !self.host.app.rt().input_gesture_active() { return false; }
+            let Some(l) = self.host.win.as_ref() else { return false; };
+            let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
+            #[cfg(target_os = "macos")]
+            let ok = l.native.pacing.is_some() && !macos_native_blocking(self.state.shown.is_some(),
+                l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync());
+            #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+            let native_mat = l.native.materials.native();
+            #[cfg(all(target_os = "windows", not(feature = "windows-system-material")))]
+            let native_mat = false;
+            #[cfg(target_os = "windows")]
+            let ok = l.native.compositor_pace.is_enabled_and_usable() && self.host.life.uncovered()
+                && !l.minimized() && !l.frame_cap_would_defer(at) && !native_mat;
+            gesture_pacing_eligible(true, false, false, async_pending, ok)
+        }
+    }
+
+    /// Skips an untouched idle `DisplayTick` (armed `PoseOnly` or compositor-backed window), keeping pacing active only while a gesture stays eligible.
+    pub(super) fn try_skip_idle_gesture_display_tick(&mut self, lg: crate::window::surface::LoopGate, urgent: bool, comp_own: bool, srgb_ok: bool, vclock: bool) -> bool {
+        let Some(w) = self.host.win.as_ref() else { return false; };
+        let ok = self.from_display_tick && lg.allowed() && !urgent && !vclock && srgb_ok
+            && w.surface_ok && self.may_skip_native_present(w)
+            && !self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending())
+            && !self.host.app.has_updates();
+        if !ok { return false; }
+        #[cfg(any(x11, target_os = "windows"))] if w.has_pending_surface_resize() { return false; }
+        #[cfg(all(target_os = "windows", feature = "media"))] if w.native.video_layers.needs_frame() { return false; }
+        let (rt, now) = (self.host.app.rt(), crate::time::now());
+        let armed_pose = !comp_own && rt.armed_pose_idle_unchanged();
+        if !armed_pose {
+            if !((comp_own || rt.paint.has_compositor_markers()) && self.host.idle && w.swap_generation() != 0
+                && !rt.has_uncomposited_retained_frame() && !rt.has_active_scroll_coast()
+                && Presented::runtime_idle(rt, rt.animating || rt.retained_present_animating(), w.next_tick(now))) { return false; }
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(w) = self.host.win.as_mut() { if armed_pose { w.redraw_step(RedrawEvent::DrewOutsidePaint); } w.unclaim_pacing(); }
+        let keep = self.gesture_keeps_pacing_active(now);
+        if keep {
+            self.schedule_quiet_keep_active(now, false);
+            if let Some(w) = self.host.win.as_ref() { self.host.meter.set_pacing(w.pacing_state(true)); }
+        } else if let Some(w) = self.host.win.as_mut() {
+            #[cfg(target_os = "macos")] w.coast_pacing();
+            #[cfg(not(target_os = "macos"))] w.stop_pacing();
+            self.host.meter.set_pacing(w.pacing_state(false));
+        }
+        #[cfg(target_os = "macos")] if !keep { self.settle_drawable_count_idle(); }
+        self.state.frame_scope.end();
+        true
+    }
+}
+
+/// Whether an active input gesture may hold platform display pacing active across idle ticks.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(in crate::window::host::draw) const fn gesture_pacing_eligible(gesture_active: bool, hidden: bool, live_resize: bool, async_pending: bool, platform_paced: bool) -> bool {
+    gesture_active && !hidden && !live_resize && !async_pending && platform_paced
 }
 
 #[cfg(test)]

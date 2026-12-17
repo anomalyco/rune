@@ -19,7 +19,7 @@ alloc-sites = []
 libc = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+rune-json = { workspace = true }
 
 [[test]]
 name = "no_allocator"

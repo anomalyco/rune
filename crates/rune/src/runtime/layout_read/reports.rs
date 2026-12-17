@@ -159,10 +159,21 @@ fn capture_all_scrolls(scrolls: &HashMap<NodeId, ScrollState>, out: &mut Vec<(No
 impl RuntimeCore {
     /// Queues `on_layout` and `on_screen_layout` for elements whose laid-out rect changed (or
     /// that were just laid out).
+    #[inline]
     pub(in crate::runtime) fn report_layout(&mut self) {
+        let lists = self.node_lists();
+        let has_layout = !lists.on_layout.is_empty() || !self.commit.layout_fired_empty(false);
+        let has_screen = !lists.on_screen_layout.is_empty() || !self.commit.layout_fired_empty(true);
+        if !has_layout && !has_screen {
+            return;
+        }
         let quiet = !self.layout_feedback_open();
-        self.report_rects(quiet, false);
-        self.report_rects(quiet, true);
+        if has_layout {
+            self.report_rects(quiet, false);
+        }
+        if has_screen {
+            self.report_rects(quiet, true);
+        }
     }
 
     /// The host's window content moved to `origin`, its top-left in global screen points.
@@ -224,14 +235,14 @@ impl RuntimeCore {
     /// its laid-out rect explains is layout feedback and falls quiet with the rest of it; one it
     /// doesn't (a live value) always reports, as scrolling reopens feedback. True when it queued
     /// any.
+    #[inline]
     pub(in crate::runtime) fn report_drawn(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() && self.commit.drawn_fired_empty() {
-            return false;
-        }
+        if (!self.tree.has_drawn_layout() || self.node_lists().on_drawn_layout.is_empty()) && self.commit.drawn_fired_empty() { return false; }
+        self.report_drawn_active()
+    }
+    #[inline(never)]
+    fn report_drawn_active(&mut self) -> bool {
         let observers = self.node_lists();
-        if observers.on_drawn_layout.is_empty() && self.commit.drawn_fired_empty() {
-            return false;
-        }
         let commit_gen = self.commit.commit_gen();
         let nodes_gen = self.tree.nodes_gen();
         let retained_splices = self.commit.retained.stats.splices;
@@ -418,6 +429,7 @@ impl RuntimeCore {
             || store.is_animating(id, prop::OFFSET)
             || store.is_animating(id, prop::SCALE)
             || store.is_animating(id, P_PRESS_SCALE)
+            || store.is_animating(id, P_PRESS_SCALE_Y)
             || store.is_animating(id, P_HOVER_SCALE)
             || store.is_animating(id, P_GROUP_SCALE)
             || store.is_animating(id, P_PRESS_OX)
@@ -587,6 +599,7 @@ impl RuntimeCore {
 
     /// Queues `on_layout`, or `on_screen_layout` when `screen`, for rects that moved (or, for
     /// `on_layout`, whose display scale changed); true when it queued any.
+    #[inline(never)]
     fn report_rects(&mut self, quiet: bool, screen: bool) -> bool {
         let lists = self.node_lists();
         let observers = if screen {

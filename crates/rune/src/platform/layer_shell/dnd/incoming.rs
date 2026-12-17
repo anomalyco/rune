@@ -5,10 +5,10 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::DndAction;
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::DndAction;
+use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::{DndState, LAYER_SEAT_ID, ReadReply};
 use crate::machine::Attempt;
@@ -235,7 +235,7 @@ impl Dispatch<WlDataDevice, ()> for State {
         }
     }
 
-    wayland_client::event_created_child!(State, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(State, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }

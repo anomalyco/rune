@@ -9,17 +9,17 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, Sel};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::CGPoint;
-use objc2_foundation::NSArray;
+use rune_objc::foundation::NSArray;
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, Class, NO, Retained, Sel, YES, class, ivar_ptr_mut, lookup_class,
+    msg_send, msg_send_super, objc_bool, sel,
+};
 
 use rune_transfer::drag_out::DragOutcome;
 
 use crate::platform::ios::display_link::WakeSlot;
 use crate::platform::ios::drag_drop;
-use crate::platform::ios::host::objc::rune_subclass;
+use crate::platform::ios::host::objc::{add_method, lookup_protocol, responds_to, rune_subclass};
 use crate::platform::ios::machine::Event;
 use crate::platform::ios::touch;
 
@@ -40,64 +40,49 @@ struct DragDelegateState {
     active: RefCell<Option<ActiveDragSession>>,
 }
 
-fn drag_delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn drag_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneIosDragDelegate", c"NSObject", |builder| {
-        builder.add_ivar::<*mut c_void>(DRAG_DELEGATE_IVAR);
-        if let Some(proto) = AnyProtocol::get(c"UIDragInteractionDelegate") {
+        if let Some(proto) = lookup_protocol(c"UIDragInteractionDelegate") {
             _ = builder.add_protocol(proto);
         }
-        // SAFETY: method encodings and signatures match `UIDragInteractionDelegate` ABI.
+        // SAFETY: ivar and method encodings match `UIDragInteractionDelegate` ABI.
         unsafe {
-            builder.add_method(
-                sel!(dragInteraction:itemsForBeginningSession:),
-                drag_items_for_beginning
-                    as extern "C" fn(
-                        *mut AnyObject,
-                        Sel,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                    ) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(dragInteraction:sessionAllowsMoveOperation:),
-                drag_session_allows_move
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> Bool,
-            );
-            builder.add_method(
-                sel!(dragInteraction:session:didEndWithOperation:),
-                drag_session_did_end
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, usize),
-            );
-            builder.add_method(
-                sel!(dealloc),
-                drag_dealloc as extern "C" fn(*mut AnyObject, Sel),
-            );
+            builder.add_ivar::<*mut c_void>(DRAG_DELEGATE_IVAR, c"^v");
+            add_method!(builder, sel!(dragInteraction:itemsForBeginningSession:), c"@@:@@", drag_items_for_beginning => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject);
+            add_method!(builder, sel!(dragInteraction:sessionAllowsMoveOperation:), c"B@:@@", drag_session_allows_move => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> BOOL);
+            add_method!(builder, sel!(dragInteraction:session:didEndWithOperation:), c"v@:@@Q", drag_session_did_end => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, usize));
+            add_method!(builder, sel!(dealloc), c"v@:", drag_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
     })
 }
 
 unsafe fn drag_state_ptr(obj: &AnyObject) -> *mut DragDelegateState {
-    let Some(ivar) = obj.class().instance_variable(DRAG_DELEGATE_IVAR) else {
+    // SAFETY: `_runeDragState` was registered as `*mut c_void` on `RuneIosDragDelegate`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DRAG_DELEGATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeDragState` was registered as `*mut c_void` on `RuneIosDragDelegate`.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-    raw.cast::<DragDelegateState>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<DragDelegateState>()
 }
 
-unsafe fn set_drag_state_ptr(obj: &AnyObject, ptr: *mut DragDelegateState) {
-    if let Some(ivar) = obj.class().instance_variable(DRAG_DELEGATE_IVAR) {
-        // SAFETY: `_runeDragState` was registered as `*mut c_void` on `RuneIosDragDelegate`.
-        unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+unsafe fn set_drag_state_ptr(obj: &AnyObject, value: *mut DragDelegateState) {
+    // SAFETY: `_runeDragState` was registered as `*mut c_void` on `RuneIosDragDelegate`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DRAG_DELEGATE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
 fn empty_drag_items_array() -> *mut AnyObject {
-    Retained::autorelease_return(NSArray::<AnyObject>::from_slice(&[])).cast::<AnyObject>()
+    NSArray::new().autorelease().cast::<AnyObject>()
 }
 
-extern "C" fn drag_items_for_beginning(
+extern "C-unwind" fn drag_items_for_beginning(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -124,7 +109,7 @@ unsafe fn drag_items_for_beginning_inner(
     // SAFETY: UIKit invokes `UIDragInteractionDelegate` on the main thread with live objects;
     // retaining `this` keeps `DragDelegateState` alive across runtime queries.
     let (_keep_delegate, state) = unsafe {
-        let Some(keep) = Retained::retain(this) else {
+        let Some(keep) = Retained::retain_raw(this) else {
             return empty_drag_items_array();
         };
         let ptr = drag_state_ptr(&*this);
@@ -136,7 +121,7 @@ unsafe fn drag_items_for_beginning_inner(
     let Some(view) = state.slot.upgrade() else {
         return empty_drag_items_array();
     };
-    let view_ptr = Retained::as_ptr(&view).cast_mut();
+    let view_ptr = view.as_ptr();
     // SAFETY: `session` and `view_ptr` are live UIKit objects on the main thread.
     let pt: CGPoint = unsafe { msg_send![session, locationInView: view_ptr] };
     let Some((x, y)) = touch::sanitize_point(pt.x as f32, pt.y as f32) else {
@@ -183,38 +168,40 @@ unsafe fn drag_items_for_beginning_inner(
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread; wake so
     // `El::on_drag_start` runs immediately.
     unsafe { step_view_retained(&view, Event::Wake) };
-    let arr = NSArray::from_retained_slice(&items);
-    Retained::autorelease_return(arr).cast::<AnyObject>()
+    let ptrs: Vec<*const AnyObject> = items.iter().map(|i| i.as_ptr().cast_const()).collect();
+    // SAFETY: every pointer in `ptrs` is kept alive and non-null by `items`.
+    let arr = unsafe { NSArray::from_ptrs(&ptrs) };
+    arr.autorelease().cast::<AnyObject>()
 }
 
-extern "C" fn drag_session_allows_move(
+extern "C-unwind" fn drag_session_allows_move(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
     _session: *mut AnyObject,
-) -> Bool {
+) -> BOOL {
     catch_unwind(AssertUnwindSafe(|| {
         if this.is_null() {
-            return Bool::NO;
+            return NO;
         }
         // SAFETY: UIKit invokes `dragInteraction:sessionAllowsMoveOperation:` on the main thread
         // with a live `RuneIosDragDelegate`.
         let allowed = unsafe {
             let ptr = drag_state_ptr(&*this);
             if ptr.is_null() {
-                return Bool::NO;
+                return NO;
             }
             (*ptr)
                 .active
                 .try_borrow()
                 .is_ok_and(|a| a.as_ref().is_some_and(|s| s.allows_move))
         };
-        Bool::new(allowed)
+        objc_bool(allowed)
     }))
-    .unwrap_or(Bool::NO)
+    .unwrap_or(NO)
 }
 
-extern "C" fn drag_session_did_end(
+extern "C-unwind" fn drag_session_did_end(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -228,7 +215,7 @@ extern "C" fn drag_session_did_end(
         // SAFETY: UIKit invokes `dragInteraction:session:didEndWithOperation:` on the main thread
         // with a live `RuneIosDragDelegate`.
         unsafe {
-            let Some(_keep_delegate) = Retained::retain(this) else {
+            let Some(_keep_delegate) = Retained::retain_raw(this) else {
                 return;
             };
             let ptr = drag_state_ptr(&*this);
@@ -259,7 +246,7 @@ extern "C" fn drag_session_did_end(
     }
 }
 
-extern "C" fn drag_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn drag_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -279,9 +266,7 @@ extern "C" fn drag_dealloc(this: *mut AnyObject, _cmd: Sel) {
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"NSObject") {
-                let () = msg_send![super(&*this, superclass), dealloc];
-            }
+            let () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }));
     if super_caught.is_err() {
@@ -295,18 +280,17 @@ pub(super) unsafe fn attach_drag_interaction(
     slot: Arc<WakeSlot>,
     shared: Arc<SharedDragDropState>,
 ) -> (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) {
-    let Some(cls) = AnyClass::get(c"UIDragInteraction") else {
+    let Some(cls) = lookup_class(c"UIDragInteraction") else {
         return (None, None);
     };
     let del_cls = drag_delegate_class();
     // SAFETY: UIKit main-thread allocation, enabling, and attachment of `UIDragInteraction`.
     unsafe {
-        let has_add: bool = msg_send![view, respondsToSelector: sel!(addInteraction:)];
-        if !has_add {
+        if !responds_to(ptr::from_ref(view), sel!(addInteraction:)) {
             return (None, None);
         }
         let raw_del: *mut AnyObject = msg_send![del_cls, new];
-        let Some(delegate) = Retained::from_raw(raw_del) else {
+        let Some(delegate) = Retained::from_retained(raw_del) else {
             return (None, None);
         };
         let state = Box::into_raw(Box::new(DragDelegateState {
@@ -314,18 +298,16 @@ pub(super) unsafe fn attach_drag_interaction(
             shared,
             active: RefCell::new(None),
         }));
-        set_drag_state_ptr(&*delegate, state);
+        set_drag_state_ptr(&delegate, state);
         let alloc: *mut AnyObject = msg_send![cls, alloc];
-        let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: &*delegate];
-        let Some(interaction) = Retained::from_raw(raw) else {
+        let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: delegate.as_ptr()];
+        let Some(interaction) = Retained::from_retained(raw) else {
             return (None, None);
         };
-        let has_enabled: bool =
-            msg_send![&*interaction, respondsToSelector: sel!(setEnabled:)];
-        if has_enabled {
-            let () = msg_send![&*interaction, setEnabled: true];
+        if responds_to(interaction.as_ptr(), sel!(setEnabled:)) {
+            let () = msg_send![&*interaction, setEnabled: YES];
         }
-        let () = msg_send![view, addInteraction: &*interaction];
+        let () = msg_send![view, addInteraction: interaction.as_ptr()];
         (Some(interaction), Some(delegate))
     }
 }

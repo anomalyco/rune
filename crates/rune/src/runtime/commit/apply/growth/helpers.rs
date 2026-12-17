@@ -3,17 +3,17 @@
 use super::*;
 
 #[inline]
-pub(in crate::runtime::commit) fn resolve_margin_len(raw: taffy::style::CompactLength, basis: f32) -> (f32, bool) {
+pub(in crate::runtime::commit) fn resolve_margin_len(raw: rune_layout::prelude::CompactLength, basis: f32) -> (f32, bool) {
     match raw.tag() {
-        taffy::style::CompactLength::LENGTH_TAG => {
+        rune_layout::prelude::CompactLength::LENGTH_TAG => {
             let v = raw.value();
             (if v.is_finite() { v } else { 0.0 }, false)
         }
-        taffy::style::CompactLength::PERCENT_TAG => {
+        rune_layout::prelude::CompactLength::PERCENT_TAG => {
             let v = raw.value() * basis;
             (if v.is_finite() { v } else { 0.0 }, false)
         }
-        taffy::style::CompactLength::AUTO_TAG => (0.0, true),
+        rune_layout::prelude::CompactLength::AUTO_TAG => (0.0, true),
         _ => (0.0, false),
     }
 }
@@ -49,7 +49,7 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
     let mut prev_bottom = 0.0f32;
     let mut prev_target_bottom = 0.0f32;
     for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let m = rune_layout::prelude::CoreStyle::margin(taffy.style(nodes[j].taffy));
         let (mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
         let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
         if mt != 0.0 || mb != 0.0 || mt_auto || mb_auto {
@@ -77,7 +77,7 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
     out.reserve(rows.len());
     let mut prev_mb_auto = false;
     for (k, &j) in rows.iter().enumerate() {
-        let m = taffy::style::CoreStyle::margin(taffy.style(nodes[j].taffy));
+        let m = rune_layout::prelude::CoreStyle::margin(taffy.style(nodes[j].taffy));
         let (mut mt, mt_auto) = resolve_margin_len(m.top.into_raw(), margin_basis);
         let (mb, mb_auto) = resolve_margin_len(m.bottom.into_raw(), margin_basis);
         if k > 0 {
@@ -105,6 +105,14 @@ pub(in crate::runtime::commit) fn resolve_stack_margins(
 /// Above this combined row count, `merge_growth_order` tracks emitted ids in `order_seen` to avoid
 /// O(R²) `Vec::contains` scans while preserving exact element order and duplicate semantics.
 const ORDER_SET_THRESHOLD: usize = 8;
+
+#[inline]
+fn order_contains(order: &[NodeId], seen: &Option<&mut HashSet<NodeId>>, id: NodeId) -> bool {
+    match seen {
+        Some(set) => set.contains(&id),
+        None => order.contains(&id),
+    }
+}
 
 #[inline]
 fn push_unique_order(order: &mut Vec<NodeId>, seen: &mut Option<&mut HashSet<NodeId>>, id: NodeId) {
@@ -140,12 +148,14 @@ pub(super) fn merge_growth_order(
     let mut ni = 0;
     for &old in old_order {
         if new_set.contains(&old) {
-            while ni < new_ids.len() && new_ids[ni] != old {
-                push_unique_order(order, &mut seen, new_ids[ni]);
+            if !order_contains(order, &seen, old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    push_unique_order(order, &mut seen, new_ids[ni]);
+                    ni += 1;
+                }
+                push_unique_order(order, &mut seen, old);
                 ni += 1;
             }
-            push_unique_order(order, &mut seen, old);
-            ni += 1;
         } else if on_removed(old, order.last().copied()) {
             if let Some(set) = seen.as_deref_mut() {
                 set.insert(old);

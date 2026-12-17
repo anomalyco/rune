@@ -1,0 +1,1 @@
+- Skip unnecessary retained auto-pose subtree walks and prevent pose-arming thrash during stationary commits, CPU rendering, and active pointer capture/drag/selection; reuse `PaintKeep::subtree_end_for_gen` in retained fallback scans and sanitize non-finite or negative `f64::clamp` bounds when sliding visible rows and previewing wheel-ease poses (`rune`).

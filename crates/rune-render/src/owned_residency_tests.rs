@@ -8,10 +8,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
+use rune_text::Atlas;
 
 use crate::upload::ImageSlotTexture;
 use crate::{
-    ATLAS_PAGE0_START_ROWS, Atlas, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
+    ATLAS_PAGE0_START_ROWS, ImageAtlas, Instance, KIND_BACKDROP_BLUR, KIND_LAYER_END, KIND_RECT,
     LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
 };
 
@@ -232,7 +233,7 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
 
         // Unbinding the first sibling keeps the shared `OwnedTexture` alive (`ref_count == 1`).
-        assert!(renderer.unbind_image_page(mip_hi.page));
+        assert!(renderer.unbind_image_page(mip_hi.page, &images));
         assert_eq!(
             renderer
                 .uploads
@@ -244,7 +245,7 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
 
         // Unbinding the final sibling drops the `BlockGpuTexture` and its sole `OwnedTexture`.
-        assert!(renderer.unbind_image_page(mip_lo.page));
+        assert!(renderer.unbind_image_page(mip_lo.page, &images));
         assert!(
             !renderer
                 .uploads
@@ -254,6 +255,53 @@ fn image_slot_ownership_distinguishes_shelf_owned_from_shared_multimip_siblings(
         );
     }
 
-    assert!(renderer.unbind_image_page(shelf_placed.page));
+    assert!(renderer.unbind_image_page(shelf_placed.page, &images));
     assert!(renderer.images[shelf_placed.page].is_none());
+}
+
+#[test]
+fn renderer_asymmetric_clipped_rect_orientation_and_readback() {
+    let Some((device, queue)) = test_gpu() else { return };
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let target = Offscreen::new(&device, 128, 128);
+    let inst = [Instance {
+        rect: [24.0, 32.0, 56.0, 40.0],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: [28.0, 36.0, 72.0, 64.0],
+        ..Zeroable::zeroed()
+    }];
+    renderer.prepare(&device, &queue, &mut atlas, &inst, (128, 128));
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [1.0, 1.0, 1.0, 1.0]);
+    target.copy(&mut enc);
+    renderer.submit(&queue, enc);
+
+    let pixels = target.read(&device);
+    assert_eq!(pixels.len(), 128 * 128 * 4);
+    let mut red_count = 0usize;
+    for y in 0..128usize {
+        for x in 0..128usize {
+            let off = (y * 128 + x) * 4;
+            let px = &pixels[off..off + 4];
+            if (36..64).contains(&y) && (28..72).contains(&x) {
+                assert_eq!(px, &[255, 0, 0, 255], "expected red at ({x}, {y}), got {px:?}");
+                red_count += 1;
+            } else if (64..96).contains(&y) {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "expected white in vertically mirrored band at ({x}, {y}), got {px:?}",
+                );
+            } else {
+                assert_eq!(
+                    px,
+                    &[255, 255, 255, 255],
+                    "expected white outside clipped rect at ({x}, {y}), got {px:?}",
+                );
+            }
+        }
+    }
+    assert_eq!(red_count, 1_232, "expected exact 44x28 = 1,232 red pixels");
 }

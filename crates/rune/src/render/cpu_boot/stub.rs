@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
 use crate::pixels::ImageAtlas;
-use crate::render::{BackdropFilterDraw, Instance};
+use crate::render::{BackdropFilterDraw, EffectBackdropDraw, Instance};
 use crate::text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =
@@ -141,6 +141,83 @@ pub(crate) struct UploadPlan<'a> {
     pub present_rects: &'a [[u32; 4]],
 }
 
+/// Pixel memory layout of [`CpuBackdrop`] and [`CpuEffectTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CpuPixelFormat {
+    Bgra8Premul,
+}
+
+/// Immutable backdrop snapshot view stub when `cpu-boot` is disabled.
+#[derive(Clone, Copy, Debug)]
+pub struct CpuBackdrop<'a> {
+    _marker: PhantomData<&'a [u8]>,
+}
+
+#[allow(dead_code)]
+impl<'a> CpuBackdrop<'a> {
+    pub const fn format(&self) -> CpuPixelFormat { CpuPixelFormat::Bgra8Premul }
+    pub const fn rect(&self) -> [u32; 4] { [0; 4] }
+    pub const fn width(&self) -> u32 { 0 }
+    pub const fn height(&self) -> u32 { 0 }
+    pub const fn stride(&self) -> usize { 0 }
+    pub const fn pixels(&self) -> &'a [u8] { &[] }
+    pub fn row(&self, _y: u32) -> Option<&'a [u8]> { None }
+    pub fn get_bgra(&self, _x: u32, _y: u32) -> Option<[u8; 4]> { None }
+    pub fn get_premul_rgba(&self, _x: u32, _y: u32) -> Option<[f32; 4]> { None }
+    pub fn sample_bgra_clamped(&self, _x: i32, _y: i32) -> [u8; 4] { [0; 4] }
+    pub fn sample_premul_rgba_clamped(&self, _x: i32, _y: i32) -> [f32; 4] { [0.0; 4] }
+}
+
+/// Mutable destination view stub when `cpu-boot` is disabled.
+pub struct CpuEffectTarget<'a> {
+    _marker: PhantomData<&'a mut [u8]>,
+}
+
+#[allow(dead_code)]
+impl<'a> CpuEffectTarget<'a> {
+    pub(crate) fn new(_pixels: &'a mut [u8], _stride: usize, _scissor: [u32; 4]) -> Self {
+        Self { _marker: PhantomData }
+    }
+    pub const fn format(&self) -> CpuPixelFormat { CpuPixelFormat::Bgra8Premul }
+    pub const fn scissor(&self) -> [u32; 4] { [0; 4] }
+    pub const fn stride(&self) -> usize { 0 }
+    pub fn row_mut(&mut self, _y: u32) -> Option<&mut [u8]> { None }
+    pub fn get_bgra(&self, _x: u32, _y: u32) -> Option<[u8; 4]> { None }
+    pub fn write_bgra(&mut self, _x: u32, _y: u32, _bgra: [u8; 4]) -> bool { false }
+    pub fn write_premul_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4]) -> bool { false }
+    pub fn blend_over_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4]) -> bool { false }
+    pub fn blend_mode_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4], _mode: crate::render::BlendMode) -> bool { false }
+}
+
+/// CPU effect site stub when `cpu-boot` is disabled.
+pub struct CpuEffectSite<'a> {
+    pub index: u32,
+    pub instance: &'a Instance,
+    pub mark: u32,
+    pub data: [f32; 4],
+    pub scale: f32,
+    pub opacity: f32,
+    pub slant: f32,
+    pub format: CpuPixelFormat,
+    pub origin: [f32; 2],
+    pub size: [u32; 2],
+    pub scissor: [u32; 4],
+    pub in_layer: bool,
+    pub srgb_blend: bool,
+    pub fade_stops: [f32; 2],
+    pub backdrop: Option<CpuBackdrop<'a>>,
+    pub target: CpuEffectTarget<'a>,
+}
+
+#[allow(dead_code)]
+impl CpuEffectSite<'_> {
+    pub fn clip_alpha(&self, _p: [f32; 2]) -> f32 { 0.0 }
+    pub fn box_coverage(&self, _p: [f32; 2]) -> f32 { 0.0 }
+    pub fn paint_fallback(&mut self) -> bool { false }
+}
+
+/// CPU effect hook callback type stub when `cpu-boot` is disabled.
+pub type CpuEffectHook<'h> = dyn FnMut(&mut CpuEffectSite<'_>) + 'h;
 /// An image atlas page stub when `cpu-boot` is disabled.
 #[derive(Clone, Default)]
 pub struct Image<'a> {
@@ -174,6 +251,14 @@ impl<'a> Scene<'a> {
         self
     }
 
+    pub fn effect_backdrops(self, _draws: &'a [EffectBackdropDraw]) -> Self {
+        self
+    }
+
+    pub fn effects_unchanged(self, _unchanged: bool) -> Self {
+        self
+    }
+
     pub fn srgb_blend(self, _on: bool) -> Self {
         self
     }
@@ -192,6 +277,11 @@ impl<'a> Scene<'a> {
 
     #[doc(hidden)]
     pub fn degraded(self, _allow: bool) -> Self {
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn dither(self, _on: bool) -> Self {
         self
     }
 
@@ -221,6 +311,15 @@ pub fn paint(
     _scene: &Scene<'_>,
     _target: &mut Target<'_>,
     _threads: usize,
+) -> Result<Report, NeedsGpu> {
+    Err(NeedsGpu::Target)
+}
+
+pub fn paint_with(
+    _scene: &Scene<'_>,
+    _target: &mut Target<'_>,
+    _threads: usize,
+    _hook: &mut CpuEffectHook<'_>,
 ) -> Result<Report, NeedsGpu> {
     Err(NeedsGpu::Target)
 }
@@ -327,6 +426,15 @@ impl CpuPainter {
         &mut self,
         _scene: &Scene<'_>,
         _target: &mut Target<'_>,
+    ) -> Result<Painted, NeedsGpu> {
+        Err(NeedsGpu::Target)
+    }
+
+    pub fn paint_with(
+        &mut self,
+        _scene: &Scene<'_>,
+        _target: &mut Target<'_>,
+        _hook: &mut CpuEffectHook<'_>,
     ) -> Result<Painted, NeedsGpu> {
         Err(NeedsGpu::Target)
     }

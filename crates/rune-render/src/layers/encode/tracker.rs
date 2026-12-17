@@ -318,11 +318,26 @@ impl EncodeTracker {
     /// reused backdrop-blur pyramid) so later writers allocate a fresh target while this encoder
     /// remains unsubmitted, preventing out-of-order submission overwrites.
     pub fn record_reader(&self, encoder: &mut rune_gpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
-        target.on_read();
+        self.record_readers(encoder, vec![target]);
+    }
+
+    /// Registers one encoder holding read dependencies on multiple physical targets in a single
+    /// pending token and completion guard (used by tiled cache compositing).
+    pub(crate) fn record_readers(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        readers: Vec<Arc<TargetEncodeSync>>,
+    ) {
+        if readers.is_empty() {
+            return;
+        }
+        for target in &readers {
+            target.on_read();
+        }
         let token = Arc::new(EncodeToken {
             encoder_key: EncoderKey::from_encoder(encoder),
             targets: Vec::new(),
-            readers: vec![target],
+            readers,
             state: AtomicU8::new(ENCODE_PENDING),
         });
         {

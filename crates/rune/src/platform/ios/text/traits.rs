@@ -2,7 +2,7 @@
 //! `EnterKeyHint`, `Autofill`, and `ImePurpose` to UIKit `UITextInputTraits` integer constants
 //! and `UITextContentType` symbols.
 
-use crate::{Autofill, EnterKeyHint, ImePurpose, InputMode};
+use crate::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode};
 
 // UIKit `UIKeyboardType` raw values.
 pub(crate) const UI_KEYBOARD_TYPE_DEFAULT: isize = 0;
@@ -23,14 +23,18 @@ pub(crate) const UI_RETURN_KEY_DONE: isize = 9;
 // UIKit `UITextAutocorrectionType` raw values.
 pub(crate) const UI_TEXT_AUTOCORRECTION_DEFAULT: isize = 0;
 pub(crate) const UI_TEXT_AUTOCORRECTION_NO: isize = 1;
+pub(crate) const UI_TEXT_AUTOCORRECTION_YES: isize = 2;
 
 // UIKit `UITextAutocapitalizationType` raw values.
 pub(crate) const UI_TEXT_AUTOCAPITALIZATION_NONE: isize = 0;
+pub(crate) const UI_TEXT_AUTOCAPITALIZATION_WORDS: isize = 1;
 pub(crate) const UI_TEXT_AUTOCAPITALIZATION_SENTENCES: isize = 2;
+pub(crate) const UI_TEXT_AUTOCAPITALIZATION_ALL_CHARACTERS: isize = 3;
 
 // UIKit `UITextSpellCheckingType` raw values.
 pub(crate) const UI_TEXT_SPELL_CHECKING_DEFAULT: isize = 0;
 pub(crate) const UI_TEXT_SPELL_CHECKING_NO: isize = 1;
+pub(crate) const UI_TEXT_SPELL_CHECKING_YES: isize = 2;
 
 // UIKit `UITextSmartQuotesType` / `UITextSmartDashesType` / `UITextSmartInsertDeleteType`.
 pub(crate) const UI_TEXT_SMART_DEFAULT: isize = 0;
@@ -100,8 +104,9 @@ impl TextTraits {
         }
     }
 
-    /// Maps a focused editable `text_input`'s traits to UIKit `UITextInputTraits`. Returns
-    /// `None` for `InputMode::None` so no soft keyboard opens.
+    /// Maps a focused editable `text_input`'s traits to UIKit `UITextInputTraits` using default
+    /// autocapitalization and autocorrection for `mode`. Returns `None` for `InputMode::None`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn from_field(
         mode: InputMode,
         single_line: bool,
@@ -109,6 +114,33 @@ impl TextTraits {
         return_inserts_newline: bool,
         enter_key_hint: Option<EnterKeyHint>,
         autofill: Option<Autofill>,
+    ) -> Option<Self> {
+        Self::from_field_with_overrides(
+            mode,
+            single_line,
+            secure,
+            return_inserts_newline,
+            enter_key_hint,
+            autofill,
+            None,
+            None,
+        )
+    }
+
+    /// Maps a focused editable `text_input`'s traits (plus optional `El::autocapitalize` and
+    /// `El::autocorrect` overrides) to UIKit `UITextInputTraits`. Secure fields always clamp
+    /// capitalization, autocorrection, spell checking, and smart punctuation off. Returns `None`
+    /// for `InputMode::None` so no soft keyboard opens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) const fn from_field_with_overrides(
+        mode: InputMode,
+        single_line: bool,
+        secure: bool,
+        return_inserts_newline: bool,
+        enter_key_hint: Option<EnterKeyHint>,
+        autofill: Option<Autofill>,
+        autocapitalize: Option<Autocapitalize>,
+        autocorrect: Option<bool>,
     ) -> Option<Self> {
         if matches!(mode, InputMode::None) {
             return None;
@@ -219,6 +251,23 @@ impl TextTraits {
             InputMode::None => unreachable!(),
         };
 
+        let auto_cap = match autocapitalize {
+            Some(Autocapitalize::None) => UI_TEXT_AUTOCAPITALIZATION_NONE,
+            Some(Autocapitalize::Words) => UI_TEXT_AUTOCAPITALIZATION_WORDS,
+            Some(Autocapitalize::Sentences) => UI_TEXT_AUTOCAPITALIZATION_SENTENCES,
+            Some(Autocapitalize::Characters) => UI_TEXT_AUTOCAPITALIZATION_ALL_CHARACTERS,
+            None => auto_cap,
+        };
+        let (auto_corr, spell, smart) = match autocorrect {
+            Some(false) => (UI_TEXT_AUTOCORRECTION_NO, UI_TEXT_SPELL_CHECKING_NO, UI_TEXT_SMART_NO),
+            Some(true) => (
+                UI_TEXT_AUTOCORRECTION_YES,
+                UI_TEXT_SPELL_CHECKING_YES,
+                UI_TEXT_SMART_DEFAULT,
+            ),
+            None => (auto_corr, spell, smart),
+        };
+
         Some(Self {
             keyboard_type,
             return_key_type,
@@ -266,7 +315,7 @@ impl TextTraits {
                 return_inserts_newline: false,
                 autofill: None,
             },
-            ImePurpose::Normal => Self {
+            ImePurpose::Normal | _ => Self {
                 keyboard_type: UI_KEYBOARD_TYPE_DEFAULT,
                 return_key_type: UI_RETURN_KEY_DEFAULT,
                 autocorrection_type: UI_TEXT_AUTOCORRECTION_DEFAULT,

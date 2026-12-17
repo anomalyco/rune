@@ -16,6 +16,7 @@ use super::touch_machine::{Finger, PanOrigin};
 use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
+mod cancel;
 mod hold;
 mod press_delay;
 mod raw;
@@ -27,15 +28,7 @@ pub(in crate::runtime) use hold::{HoldEffect, HoldEvent, HoldState, step_hold};
 pub(in crate::runtime) use raw::RawTouchAction;
 use super::*;
 
-/// A host's touch phase, as winit reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchPhase {
-    Started,
-    Moved,
-    Ended,
-    /// The system took the touch (a gesture of its own): nothing it pressed is clicked.
-    Cancelled,
-}
+pub use rune_el::runtime::touch::TouchPhase;
 
 /// What touches are doing: the touch contact state machine, its hold timer sub-machine, and
 /// the viewport a touch holds or flung.
@@ -45,7 +38,7 @@ pub(in crate::runtime) struct Touch {
     state: TouchState,
     /// True while inside `touch_down` or `touch_up`, so synthetic pointer position syncs and
     /// leaves emitted by touch handling never start a mouse hover or link hover.
-    in_touch: bool,
+    pub(super) in_touch: bool,
     hold_seq: Seq,
     hold: HoldState,
     policy: TouchHoldPolicy,
@@ -110,7 +103,7 @@ impl Touch {
     pub(super) fn single(&self) -> Option<&Finger> { self.state.single() }
 
     #[inline]
-    pub(super) fn state(&self) -> TouchState { self.state }
+    pub(super) fn state(&self) -> &TouchState { &self.state }
 
     /// Live window-point position of a single active finger still in `Mode::Pending`
     /// (within `TOUCH_SLOP`, before entering a pan, drag, edge swipe, long-press menu, or cancel).
@@ -307,6 +300,16 @@ impl RuntimeCore {
         let _ = self.step_touch_hold(HoldEvent::Cancel);
     }
 
+    /// Cancels all active touchscreen contacts (`TouchState`, raw `on_touch` routes, and any
+    /// active gesture arena) when an OS-level grab (window drag, resize, or system window menu)
+    /// takes over and may swallow subsequent `TouchPhase::Ended` / `Cancelled` events.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    pub(crate) fn cancel_touch(&mut self, _app: &dyn ViewDriver) {
+        self.cancel_touch_contacts(false);
+        self.cancel_raw_touches();
+        self.cancel_gesture_arena();
+    }
+
     fn touch_down(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         self.cancel_pending_keymap();
         self.with_touch_scope(id, time, true, |rt| rt.touch_down_inner(app, id, x, y, time));
@@ -382,7 +385,7 @@ impl RuntimeCore {
                 }
                 TouchEffect::PointerLeave => self.pointer_leave(),
                 TouchEffect::ReleaseWithoutClick => {
-                    self.pointer.note_button_up(crate::PointerButton::Primary);
+                    self.pointer.note_primary_up(true);
                     self.drop_press();
                     self.pointer_leave();
                 }
@@ -424,8 +427,9 @@ impl RuntimeCore {
     }
 
     fn touch_down_inner(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
-        if self.arena_pointer_down(app, id, (x, y), time, true, None) { return; }
+        if self.arena_pointer_down(app, id, (x, y), time, true, None) { let _ = self.disarm_space_for_pointer(None); return; }
         if self.pointer.touch.state.is_active() {
+            let _ = self.disarm_space_for_pointer(None);
             let targets = self.pointer.touch.state.second_down_midpoint(id, (x, y))
                 .map_or_else(TwoFingerTargets::default, |mid| self.two_finger_targets(mid));
             self.dispatch_touch(app, TouchInput::SecondDown { id, pos: (x, y), targets });
@@ -464,7 +468,7 @@ impl RuntimeCore {
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
             // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
-            self.pointer.clear_press_clicks();
+            self.pointer.clear_press_clicks(); let _ = self.disarm_space_for_pointer(None);
             let _ = self.pointer.press.take_first();
             self.host.titlebar.other_press();
             self.sync_presented_scroll_chrome_for_input();
@@ -539,7 +543,7 @@ impl RuntimeCore {
             } else {
                 rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                     let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
-                    let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
+                    let across = horizontal_bias.then(|| rt.touch_scroll_at_axis(origin.0, origin.1, true)).flatten();
                     let same_axis_scroll = if horizontal_bias { across } else { scroll };
                     let claim = match caught_axis {
                         Some(caught_h) => (horizontal_bias != caught_h)

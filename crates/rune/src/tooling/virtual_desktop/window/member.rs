@@ -27,6 +27,12 @@ impl Member for Window {
     fn visible(&self) -> bool { self.life.shown() }
     fn finished(&self) -> bool { self.life.finished() }
     fn enable_key_warnings(&mut self) { self.app.rt_mut().enable_key_warnings(); }
+    fn use_clipboard(&mut self, clipboard: &crate::clipboard::MemoryClipboard) {
+        let rt = self.app.rt_mut();
+        if !rt.has_memory_clipboard() {
+            rt.use_clipboard(clipboard);
+        }
+    }
     fn run_on_ready(&mut self) -> bool {
         let Some(mut ready) = self.on_ready.take() else { return false };
         let handle = self.handle.clone().unwrap_or_else(|| WindowHandle::new(&self.key));
@@ -107,6 +113,10 @@ impl Member for Window {
                 WakeEvent::KeepAwake(_, on) => {
                     if let Some(h) = &self.handle { h.set_keep_awake_state(on); }
                     self.app.rt_mut().set_keep_awake(on);
+                }
+                WakeEvent::InhibitShortcuts(_, on) => {
+                    if let Some(h) = &self.handle { h.set_inhibit_shortcuts_state(on); }
+                    self.app.rt_mut().set_inhibit_shortcuts(on);
                 }
                 WakeEvent::SystemChrome(_, chrome) => {
                     if let Some(h) = &self.handle { h.set_system_chrome_state(chrome); }
@@ -219,6 +229,11 @@ impl Member for Window {
                 && let Some(h) = &self.handle
             {
                 h.set_keep_awake_state(keep_awake);
+            }
+            if let Some(inhibit) = rt.host.window_inhibit_shortcuts.take()
+                && let Some(h) = &self.handle
+            {
+                h.set_inhibit_shortcuts_state(inhibit);
             }
             if let Some(chrome) = rt.host.system_chrome.take_change().copied()
                 && let Some(h) = &self.handle

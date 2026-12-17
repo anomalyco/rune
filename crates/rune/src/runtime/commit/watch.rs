@@ -7,7 +7,7 @@ impl CommitState {
     pub(super) fn begin_watch(&mut self, why: u16) {
         self.commit_why |= why;
         self.a11y_commit_why |= why;
-        if crate::tooling::interaction::on() { self.watch.interaction.committed(why); }
+        if crate::runtime::tooling_hooks::interaction_on() { self.watch.interaction.committed(why); }
         self.watch.cause = why;
     }
 
@@ -16,11 +16,13 @@ impl CommitState {
         self.watch.cause = 0;
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn take_commit_why(&mut self) -> u16 {
         std::mem::take(&mut self.commit_why)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn clear_commit_why(&mut self) {
         self.commit_why = 0;

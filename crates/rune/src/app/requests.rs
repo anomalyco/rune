@@ -6,12 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 mod shared;
 pub(crate) use shared::Shared;
 
-/// Compare a Tx call on the UI thread with a handle request published under the queue lock.
-/// The counter carries no request data; only its modification order is shared.
-pub(crate) fn window_request_order() -> NonZeroU64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NonZeroU64::new(NEXT.fetch_add(1, Ordering::Relaxed)).expect("window request order exhausted")
-}
+pub(crate) use rune_core::rest_hooks::window_request_order;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WindowRequest {
@@ -123,7 +118,7 @@ pub(crate) struct WindowRequests {
 impl WindowRequests {
     /// Asks something of the window itself: show, hide or close it, focus or minimize it, or
     /// move it. A request added here reaches both `only_updates` and `Shared::window_pending`.
-    fn asks_window(&self) -> bool {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] fn asks_window(&self) -> bool {
         self.window.is_some()
             || self.activation.is_some()
             || self.position.is_some()
@@ -211,7 +206,12 @@ pub(crate) struct SharedCore {
     pub(crate) quitting: AtomicBool,
     /// The owning host permanently finished or was rejected before starting; further work drops.
     closed: AtomicBool,
+    /// `AppHandle::release_surface_buffers` asked the web host to reclaim idle WebGPU swap buffers
+    /// without setting `WindowRequests::woken` (so `AppSpec::poll` is never falsely woken).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    release_surface_buffers: AtomicBool,
     pub(crate) window_error: Mutex<Option<String>>,
+    gpu_adapter_info: Mutex<Option<Arc<rune_gpu::AdapterInfo>>>,
     /// Shared terminal GPU-loss latch synced from `App::gpu_loss_policy` so any `AppHandle`
     /// cloned before or after `.gpu_loss_policy(...)` sees the app's latch.
     #[cfg(not(target_arch = "wasm32"))]
@@ -278,7 +278,9 @@ impl SharedCore {
     pub(crate) fn close_host(&self) {
         self.closed.store(true, Ordering::Release);
         self.visible.store(false, Ordering::Release);
+        self.release_surface_buffers.store(false, Ordering::Release);
         let dropped_native = crate::sync::lock_unpoisoned(&self.native_window).take();
+        let dropped_adapter = crate::sync::lock_unpoisoned(&self.gpu_adapter_info).take();
         let dropped_wake = crate::sync::lock_unpoisoned(&self.wake).take();
         let dropped_requests = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.requests));
         let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
@@ -292,7 +294,7 @@ impl SharedCore {
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
-        drop((dropped_native, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
+        drop((dropped_native, dropped_adapter, dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
         #[cfg(any(target_arch = "wasm32", test))]
         if let Some(purge) = purge_island_updates {
             purge();
@@ -344,6 +346,22 @@ impl SharedCore {
 
     pub(crate) fn wake_urgent(&self) {
         self.request(|q| { q.woken = true; q.urgent = true; });
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn request_release_surface_buffers(&self) {
+        if self.is_closed() { return; }
+        self.release_surface_buffers.store(true, Ordering::Release);
+        if self.is_closed() {
+            self.release_surface_buffers.store(false, Ordering::Release);
+            return;
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_release_surface_buffers(&self) -> bool {
+        self.release_surface_buffers.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn open(&self) {
@@ -547,7 +565,7 @@ impl SharedCore {
         batch
     }
 
-    pub(crate) fn asks_window(&self) -> bool {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn asks_window(&self) -> bool {
         self.requests.lock().unwrap().asks_window()
     }
 
@@ -557,7 +575,7 @@ impl SharedCore {
         q.quit.is_some() || q.quit_consent.is_some()
     }
 
-    pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] pub(crate) fn take_place(&self) -> Option<crate::windows::PlaceRequest> {
         self.requests.lock().unwrap().place.take()
     }
 

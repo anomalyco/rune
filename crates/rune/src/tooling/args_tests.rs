@@ -725,7 +725,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     for gated in [
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod inspect;",
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\npub(in crate::window) mod window_script;",
-        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<crate::tooling::Trace>,",
+        "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) trace: Option<tooling_hooks::TraceHandle>,",
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) window_script: Option<window_script::WindowScript>,",
         "#[cfg(any(feature = \"tooling\", feature = \"hot\", all(debug_assertions, feature = \"json\"), test))]\n    pub(in crate::window) inspect: crate::tooling::inspect_socket::HostInspectState,",
     ] {
@@ -775,7 +775,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
     assert!(rune.contains("media = [\"dep:rune-media\", \"rune-render/media\"]"));
     assert!(rune.contains("audio-decode = [\"media\", \"rune-media?/audio-decode\"]"));
     assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media?/ogg-audio\"]"));
-    assert!(rune.contains("woff2 = [\"rune-text/woff2\"]"));
+    assert!(rune.contains("woff2 = [\"text-full\", \"rune-text/woff2\"]"));
 
     let media = include_str!("../../../rune-media/Cargo.toml").replace("\r\n", "\n");
     let media_default = default_line(&media, "crates/rune-media/Cargo.toml");
@@ -792,10 +792,10 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
         !text_default.contains("\"woff2\""),
         "crates/rune-text/Cargo.toml default must keep `woff2` opt-in on native targets: {text_default}"
     );
-    assert!(text.contains("woff2 = [\"dep:brotli-decompressor\"]"));
+    assert!(text.contains("woff2 = [\"text-full\", \"dep:rune-brotli\"]"));
     assert!(
-        text.contains("brotli-decompressor = { workspace = true, optional = true }"),
-        "crates/rune-text/Cargo.toml must keep brotli-decompressor optional on non-browser targets"
+        text.contains("rune-brotli = { workspace = true, default-features = false, optional = true }"),
+        "crates/rune-text/Cargo.toml must keep rune-brotli optional on non-browser targets"
     );
 }
 
@@ -803,7 +803,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
 fn set_extra_args_populates_slot_and_first_call_wins() {
     use std::sync::OnceLock;
 
-    use super::app_args::{extra_args_in, set_extra_args_in};
+    use crate::app::{extra_args_in, set_extra_args_in};
 
     let slot = OnceLock::new();
     assert!(extra_args_in(&slot).is_empty());
@@ -823,7 +823,7 @@ fn set_extra_args_populates_slot_and_first_call_wins() {
 
 #[test]
 fn set_extra_args_public_signature_and_scoped_guard() {
-    use super::app_args::ExtraArgsGuard;
+    use crate::app::ExtraArgsGuard;
 
     // Compile-time checks against the public API without mutating process-wide EXTRA.
     let _: fn(Vec<String>) = crate::tooling::set_extra_args;
@@ -894,10 +894,18 @@ fn wasm32_without_tooling_strips_cli_flag_table_help_and_parser() {
 
     let tooling_src = include_str!("../tooling.rs").replace("\r\n", "\n");
     for gated in [
-        "pub use app_args::{extra_args, set_extra_args};",
-        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", *args::HELP),",
-        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", *args::HELP);",
+        "extra_args,",
+        "set_extra_args,",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n        help_text: || args::HELP.as_str(),",
     ] {
         assert!(tooling_src.contains(gated), "missing wasm32 CLI gate in tooling.rs: {gated}");
+    }
+
+    let start_src = include_str!("../app/start.rs").replace("\r\n", "\n");
+    for gated in [
+        "#[cfg(feature = \"tooling\")]\n        Err(StartError::Help) => eprintln!(\"{}\", tooling_hooks::help_text()),",
+        "#[cfg(not(all(target_arch = \"wasm32\", not(feature = \"tooling\"))))]\n            eprintln!(\"{}\", tooling_hooks::help_text());",
+    ] {
+        assert!(start_src.contains(gated), "missing wasm32 CLI gate in app/start.rs: {gated}");
     }
 }

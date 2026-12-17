@@ -377,3 +377,113 @@ fn body_scrollable_scrolls_overflow_while_pinning_header_and_footer_and_composes
     }
     assert_near(elem(&rt_off, "row-0").rect[1], off_before, "body_scrollable(false) disables scroll");
 }
+
+#[test]
+fn width_sanitizes_negative_and_ignores_non_finite_values() {
+    for neg in [-120.0, -0.5, -0.0] {
+        assert_eq!(Dialog::new("w", "W").width(neg).width.to_bits(), 0.0_f32.to_bits());
+    }
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(Dialog::new("w", "W").width(bad).width, DEFAULT_WIDTH);
+        assert_eq!(Dialog::new("w", "W").width(320.0).width(bad).width, 320.0);
+    }
+
+    struct WidthState {
+        widths: Vec<f32>,
+        raw_width: Option<f32>,
+    }
+
+    fn view(s: &WidthState, _: &mut Cx<WidthState>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut dlg = Dialog::new("w", "Width").open(true).child(el().w_full().h(24.0));
+        for &w in &s.widths {
+            dlg = dlg.width(w);
+        }
+        if let Some(raw) = s.raw_width {
+            dlg.width = raw;
+        }
+        dlg.build(&k, &mut layer);
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mount = |widths: Vec<f32>, raw_width: Option<f32>| {
+        let mut rt = Runtime::new(WidthState { widths, raw_width }, view, (800.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    };
+
+    assert_near(elem(&mount(vec![320.0, f32::NAN], None), "w-dialog").rect[2], 320.0, "NaN preserves prior width");
+    assert_near(elem(&mount(vec![f32::INFINITY], None), "w-dialog").rect[2], DEFAULT_WIDTH, "inf keeps default");
+    let neg_w = elem(&mount(vec![-40.0], None), "w-dialog").rect[2];
+    assert!(neg_w.is_finite() && neg_w <= 4.0, "negative width clamps to 0.0 (got {neg_w})");
+    assert_near(elem(&mount(vec![], Some(f32::NAN)), "w-dialog").rect[2], DEFAULT_WIDTH, "build falls back on NaN");
+    let raw_neg_w = elem(&mount(vec![], Some(-12.0)), "w-dialog").rect[2];
+    assert!(raw_neg_w.is_finite() && raw_neg_w <= 4.0, "raw negative width clamps to 0.0 (got {raw_neg_w})");
+}
+
+#[test]
+fn active_drags_rest_prunes_stale_entries_and_isolates_runtimes() {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+
+    struct DragState {
+        mount: bool,
+        tick: u32,
+        drags: OnceCell<Rc<RefCell<ActiveDrags>>>,
+    }
+
+    fn view(s: &DragState, _: &mut Cx<DragState>) -> El {
+        let _ = s.tick;
+        s.drags.get_or_init(active_drags);
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        if s.mount {
+            Dialog::new("d", "Drag").open(true).movable([0.0, 0.0], |_: &mut DragState, _| {}).build(&k, &mut layer);
+        }
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            DragState { mount: true, tick: 0, drags: OnceCell::new() },
+            view,
+            (400.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let drags = rt.state.drags.get().expect("drags slot").clone();
+        (rt, drags)
+    };
+
+    let (mut rt_a, drags_a) = make();
+    let (mut rt_b, drags_b) = make();
+    assert!(!Rc::ptr_eq(&drags_a, &drags_b));
+
+    set_dragging(&drags_a, "d", true);
+    rt_a.update(|s, _| s.tick += 1);
+    rt_a.frame(0.0);
+    set_dragging(&drags_b, "d", true);
+    rt_b.update(|s, _| s.tick += 1);
+    rt_b.frame(0.0);
+
+    rt_a.rest();
+    assert!(is_dragging(&drags_a, "d"), "active mounted drag survives rest");
+
+    rt_a.update(|s, _| s.mount = false);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert!(!is_dragging(&drags_a, "d"), "unmounted drag entry must be pruned on rest");
+    assert_eq!(drags_a.borrow().0.capacity(), 0);
+    assert!(is_dragging(&drags_b, "d"), "resting rt_a must not clear sibling rt_b drags");
+
+    rt_b.rest();
+    assert!(is_dragging(&drags_b, "d"));
+    rt_b.update(|s, _| s.mount = false);
+    rt_b.frame(0.0);
+    rt_b.rest();
+    assert!(!is_dragging(&drags_b, "d"));
+    assert_eq!(drags_b.borrow().0.capacity(), 0);
+}

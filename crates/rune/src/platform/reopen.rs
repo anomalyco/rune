@@ -8,6 +8,8 @@
 //! event to the loop; `App::on_reopen` hooks and the default (`target`) run from it, like any
 //! other wake, never inside the AppKit callback.
 
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One window as reopening sees it.
@@ -60,82 +62,47 @@ pub(crate) use mac::{accessory, front, install, unhide};
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod mac {
-    use std::cell::{Cell, RefCell};
-    use std::ffi::{c_char, c_void};
-    use objc2::{MainThreadMarker, msg_send, sel};
-    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-
-    thread_local! {
-        /// Sends the reopen to Rune's loop; false once the loop is gone.
-        static REOPEN: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
-        /// The delegate class Rune added the method to.
-        static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
-    }
-
-    unsafe extern "C" {
-        fn class_addMethod(class: *const AnyClass, selector: Sel, implementation: *const c_void, types: *const c_char) -> Bool;
-    }
-
-    extern "C" fn should_handle_reopen(_: *mut AnyObject, _: Sel, _: *mut AnyObject, visible: Bool) -> Bool {
-        let sent = std::panic::catch_unwind(|| {
-            REOPEN.with(|reopen| reopen.try_borrow().ok().and_then(|f| f.as_ref().map(|f| f())).unwrap_or(false))
-        }).unwrap_or_else(|_| { eprintln!("rune: reopen callback panicked"); false });
-        Bool::new(super::appkit_handles(sent, visible.as_bool()))
-    }
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::foundation::NSThread;
 
     /// Calls `reopen` on the main thread each time the app is reopened; it returns whether the
-    /// event reached Rune's loop. Adds the reopen method to the app delegate's class unless the
-    /// class already answers it (a later winit, or an app's own delegate), in which case
-    /// reopening stays with that delegate. Main thread only; a later call replaces `reopen`.
+    /// event reached Rune's loop. Wired natively through `RuneApplicationDelegate`.
     pub(crate) fn install(reopen: impl Fn() -> bool + 'static) {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let app = NSApplication::sharedApplication(mtm);
-        let selector = sel!(applicationShouldHandleReopen:hasVisibleWindows:);
-        // SAFETY: AppKit calls and runtime changes on the main thread. The added function has
-        // the selector's ABI (`types`: BOOL is `bool` on Apple silicon, `signed char` on Intel),
-        // and adding a method the class lacks leaves its other methods and instances alone.
-        unsafe {
-            let delegate: *mut AnyObject = msg_send![&app, delegate];
-            let Some(delegate) = delegate.as_ref() else { return };
-            let class = delegate.class();
-            if !HOOKED.with(|hooked| std::ptr::eq(hooked.get(), class)) {
-                let answers: bool = msg_send![delegate, respondsToSelector: selector];
-                if answers { return; }
-                let types = if cfg!(target_arch = "aarch64") { c"B@:@B" } else { c"c@:@c" };
-                let imp = should_handle_reopen as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
-                if !class_addMethod(class, selector, imp as *const c_void, types.as_ptr()).as_bool() {
-                    eprintln!("rune: could not add the reopen method to the app delegate");
-                    return;
-                }
-                HOOKED.with(|hooked| hooked.set(class));
-                // AppKit caches which optional methods its delegate answers when it is set.
-                let _: () = msg_send![&app, setDelegate: delegate];
-            }
-        }
-        REOPEN.with(|r| if let Ok(mut r) = r.try_borrow_mut() { *r = Some(Box::new(reopen)); });
+        let _ = winit::platform::macos::set_reopen_handler(Some(Box::new(move |visible| {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&reopen))
+                .unwrap_or_else(|_| {
+                    eprintln!("rune: reopen callback panicked");
+                    false
+                });
+            super::appkit_handles(sent, visible)
+        })));
     }
 
     /// The app has no Dock icon now (`App::accessory`, `AppHandle::set_dock_icon(false)`).
     pub(crate) fn accessory() -> bool {
-        let Some(mtm) = MainThreadMarker::new() else { return false };
-        NSApplication::sharedApplication(mtm).activationPolicy() != NSApplicationActivationPolicy::Regular
+        if !NSThread::is_main_thread() { return false; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.activation_policy()
+            != NSApplicationActivationPolicy::Regular
     }
 
     /// Unhides the app if it is hidden (⌘H, Hide Others), which also activates it.
     pub(crate) fn unhide() {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let app = NSApplication::sharedApplication(mtm);
-        if app.isHidden() { app.unhide(None); }
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        let app = unsafe { NSApplication::shared_application() };
+        if app.is_hidden() { app.unhide(None); }
     }
 
     /// Activates the app with `window` key and in front. Unlike winit's `focus_window`, this
     /// also works while the window is still deminiaturizing.
     pub(crate) fn front(window: &winit::window::Window) {
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        #[allow(deprecated)]
-        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-        if let Some(window) = crate::platform::macos::ns_window(window) { window.makeKeyAndOrderFront(None); }
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        unsafe { NSApplication::shared_application() }.activate_ignoring_other_apps(true);
+        if let Some(window) = crate::platform::macos::ns_window(window) {
+            window.make_key_and_order_front(None);
+        }
     }
 }
 

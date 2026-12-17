@@ -135,6 +135,11 @@ fn apply_row_dy_exact(
 
 impl RuntimeCore {
     #[inline]
+    pub(super) fn snaps_scroll_y(&self, s: f32) -> bool {
+        self.host.renderer_kind.is_cpu() || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides())
+    }
+
+    #[inline]
     fn enclosing_scroll_row_ctx(&self, i: usize, own_rdy_exact: f64) -> Option<(usize, bool, bool, f64)> {
         let mut anc_had_phase = false;
         let mut anc_had_dy = false;
@@ -191,6 +196,13 @@ impl RuntimeCore {
         if rdy == 0.0 && rdy_exact == 0.0 && row_phase_pt == 0.0 && virtual_origin == 0.0 && virtual_sub_err == 0.0 {
             return;
         }
+        self.apply_row_pose_active_cold(i, pinh, pcold_buf, (rdy, rdy_exact, row_phase_pt, virtual_origin, virtual_sub_err), s);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_row_pose_active_cold(&mut self, i: usize, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>, (rdy, rdy_exact, row_phase_pt, virtual_origin, virtual_sub_err): (f32, f64, f64, f64, f64), s: f32) {
         apply_row_dy_exact(
             pinh, pcold_buf, &self.paint, rdy, rdy_exact, row_phase_pt != 0.0, virtual_origin, virtual_sub_err, s,
         );
@@ -250,8 +262,7 @@ impl RuntimeCore {
             pixel_snap::quantize_px(pinh.rigid[0] * s),
             quantize_rigid_y(pinh.rigid[1], pc.scroll_rigid_err, pc.snap_phase, pc.snap_phase_err, s),
         ];
-        let snap_to_px = self.host.renderer_kind.is_cpu()
-            || rigid::should_snap_scroll_to_pixels(s, self.text.draws_outline_glides());
+        let snap_to_px = self.snaps_scroll_y(s);
         let masked = self.paint.is_masked_snapshot_pass();
         if let Some(aim) = aim_y {
             let rem_screen_pt = (exact_now - aim) - cum_row_dy;
@@ -301,6 +312,8 @@ impl RuntimeCore {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn growth_row_snapped_bottom_for(
         &self,
@@ -425,6 +438,7 @@ pub(in crate::runtime::paint) struct ScrollPoseY {
 /// Computes phase-compensated `r_paint_exact`, unscaled `px` bounds, scale anchors, and turn
 /// pivot Y in `f64` independent of box-edge snapping (`El::pixel_snap(false)` and rotated
 /// subtrees keep unquantized edges while still cancelling vertical scroll-reflow phase).
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::paint) fn resolve_scroll_pose_y(
     scene: &rune_motion::Scene,
@@ -450,31 +464,38 @@ pub(in crate::runtime::paint) fn resolve_scroll_pose_y(
     is_flight: bool,
     scale: f32,
 ) -> ScrollPoseY {
-    let fallback = || ScrollPoseY {
-        r_paint_exact: if !snap_disabled && off_d_rest != [0.0; 2] {
-            [
-                r_exact[0] + off_d_rest[0],
-                r_exact[1] + off_d_rest[1],
-                r_exact[2] + off_d_rest[0],
-                r_exact[3] + off_d_rest[1],
-            ]
-        } else {
-            r_exact
-        },
-        unscaled_px: raw_edges_px,
-        pivot_y_px: None,
-        exact_anchor_y: pcold.exact_anchor_y,
-        exact_anchor_to_y: pcold.exact_anchor_to_y,
-        has_exact_anchor: pcold.has_exact_anchor,
-    };
-    if is_flight || scale <= 0.0 || !scale.is_finite() {
-        return fallback();
-    }
     let want_scroll = pcold.in_scroll;
     let want_off = !snap_disabled && off_d_rest != [0.0; 2];
-    if !want_scroll && !want_off {
-        return fallback();
+    if is_flight || scale <= 0.0 || !scale.is_finite() || (!want_scroll && !want_off) {
+        return scroll_pose_y_fallback(r_exact, raw_edges_px, off_d_rest, pcold, snap_disabled);
     }
+    resolve_scroll_pose_y_active(
+        scene, id, exact_override, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
+        local_size, off_d_rest, pinh, pinh_scale, pcold, rigid_px_y, layer_rigid_y,
+        own_sc, sc, unscaled, snap_disabled, want_scroll, scale,
+    )
+}
+
+#[inline]
+fn scroll_pose_y_fallback(r_exact: [f32; 4], raw_edges_px: [f32; 4], off_d_rest: [f32; 2], pcold: &InhCold, snap_disabled: bool) -> ScrollPoseY {
+    let r_paint_exact = if !snap_disabled && off_d_rest != [0.0; 2] {
+        [r_exact[0] + off_d_rest[0], r_exact[1] + off_d_rest[1], r_exact[2] + off_d_rest[0], r_exact[3] + off_d_rest[1]]
+    } else {
+        r_exact
+    };
+    ScrollPoseY { r_paint_exact, unscaled_px: raw_edges_px, pivot_y_px: None, exact_anchor_y: pcold.exact_anchor_y, exact_anchor_to_y: pcold.exact_anchor_to_y, has_exact_anchor: pcold.has_exact_anchor }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_scroll_pose_y_active(
+    scene: &rune_motion::Scene, id: rune_motion::NodeId, exact_override: Option<rune_motion::Rect>,
+    r_exact: [f32; 4], raw_edges_px: [f32; 4], dxy: [f32; 2], row_h: f32, origin: Option<[f32; 2]>,
+    size_frac: [Option<f32>; 2], local_size: [f32; 2], off_d_rest: [f32; 2], pinh: &Inh, pinh_scale: f32,
+    pcold: &InhCold, rigid_px_y: f32, layer_rigid_y: Option<f32>, own_sc: f32, sc: f32,
+    unscaled: bool, snap_disabled: bool, want_scroll: bool, scale: f32,
+) -> ScrollPoseY {
+    let fallback = || scroll_pose_y_fallback(r_exact, raw_edges_px, off_d_rest, pcold, snap_disabled);
     let (exact, y0_raw, scene_anchor_y) = match exact_override {
         Some(r) => (r, f64::from(r.y), None),
         None => {

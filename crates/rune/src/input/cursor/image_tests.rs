@@ -3,10 +3,12 @@ use crate::{Cursor, Cx, El, Env, Runtime, el};
 
 /// A `w`×`h` px PNG, opaque red with a transparent left column.
 fn png(w: u32, h: u32) -> &'static [u8] {
-    let img = ::image::RgbaImage::from_fn(w, h, |x, _| if x == 0 { ::image::Rgba([0, 0, 255, 0]) } else { ::image::Rgba([255, 0, 0, 255]) });
-    let mut out = std::io::Cursor::new(Vec::new());
-    img.write_to(&mut out, ::image::ImageFormat::Png).unwrap();
-    Box::leak(out.into_inner().into_boxed_slice())
+    let out = crate::tooling::test_png::RgbaImage::from_fn(w, h, |x, _| {
+        if x == 0 { [0, 0, 255, 0] } else { [255, 0, 0, 255] }
+    })
+    .to_png()
+    .unwrap();
+    Box::leak(out.into_boxed_slice())
 }
 
 #[test]
@@ -145,14 +147,28 @@ fn decode_reports_missing_png_feature() {
 
 #[cfg(all(target_os = "macos", feature = "png"))]
 #[test]
+#[allow(unsafe_code)]
 fn a_macos_image_cursor_is_sized_in_points() {
+    use rune_objc::app_kit::{NSImage, NSImageRep};
+    use rune_objc::foundation::NSArray;
+    use rune_objc::{NSPoint, Retained, msg_send};
+
     let d = decode(CursorImage::png(png(64, 40), [2.0, 30.0]), SOURCE_SCALE).unwrap();
     let cursor = crate::platform::macos::cursor::ns_cursor(&d).unwrap();
-    let image = cursor.image();
+    // SAFETY: `cursor` is a live `NSCursor`; `image` and `hotSpot` are standard getters.
+    let (image_raw, hot): (*mut NSImage, NSPoint) =
+        unsafe { (msg_send![&*cursor, image], msg_send![&*cursor, hotSpot]) };
+    // SAFETY: retains the `+0` `NSImage *` returned by `-[NSCursor image]`.
+    let image = unsafe { Retained::retain_raw(image_raw) }.expect("NSCursor image");
     let size = image.size();
-    let hot = cursor.hotSpot();
-    let rep = image.representations().firstObject().unwrap();
-    let pixels = (rep.pixelsWide(), rep.pixelsHigh());
+    // SAFETY: `image` is a live `NSImage`; `representations` returns a `+0` `NSArray *`.
+    let reps_raw: *mut NSArray = unsafe { msg_send![&*image, representations] };
+    // SAFETY: retains the `+0` `NSArray *` returned by `-[NSImage representations]`.
+    let reps = unsafe { Retained::retain_raw(reps_raw) }.expect("NSImage representations");
+    let rep_obj = reps.object_at_index(0).unwrap();
+    // SAFETY: `-[NSImage representations]` holds `NSImageRep` instances.
+    let rep = unsafe { rep_obj.cast::<NSImageRep>() };
+    let pixels = (rep.pixels_wide(), rep.pixels_high());
     println!("NSCursor image {}×{} pt, bitmap {}×{} px, hot spot ({}, {}) pt", size.width, size.height, pixels.0, pixels.1, hot.x, hot.y);
     assert_eq!((size.width, size.height), (32.0, 20.0), "points, not pixels");
     assert_eq!(pixels, (64, 40), "the 2x pixels stay");
@@ -164,6 +180,14 @@ fn a_macos_image_cursor_is_sized_in_points() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_resize_cursors_resolve_distinct_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_resize_cursors_resolve_distinct_nscursors_on_main(_mtm: crate::testing::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [
         Cursor::ResizeEw, Cursor::ResizeNs, Cursor::ResizeNwse, Cursor::ResizeNesw,
         Cursor::ResizeN, Cursor::ResizeE, Cursor::ResizeS, Cursor::ResizeW,
@@ -178,7 +202,7 @@ fn macos_resize_cursors_resolve_distinct_nscursors() {
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -218,10 +242,12 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors() {
 /// `+[NSCursor arrowCursor]` returns `nil` on macOS until `NSApplication.sharedApplication` is
 /// initialized on the main thread; `on_main` runs this body there.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
-    mtm: objc2::MainThreadMarker,
+    _mtm: crate::testing::MainThreadMarker,
 ) {
-    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     let kinds = [Cursor::Default, Cursor::ResizeColumn, Cursor::ResizeRow];
     let resolved: Vec<_> = kinds
         .iter()
@@ -232,7 +258,7 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
         .collect();
     for (i, (a_kind, a)) in resolved.iter().enumerate() {
         for (b_kind, b) in &resolved[i + 1..] {
-            assert_ne!(a, b, "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
+            assert!(!a.is_equal(Some(b.as_any_object())), "{a_kind:?} and {b_kind:?} must resolve to distinct NSCursors");
         }
     }
 }
@@ -240,6 +266,14 @@ fn macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main(
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
+    crate::testing::on_main();
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main(_mtm: crate::testing::MainThreadMarker) {
+    // SAFETY: `crate::testing::on_main` invokes this body on the AppKit main thread.
+    let _app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
     for cursor in [Cursor::Wait, Cursor::AllScroll] {
         assert!(
             crate::platform::macos::cursor::resolve_ns_cursor(cursor).is_some(),
@@ -311,7 +345,8 @@ fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed(
         }
     }
 
-    // Parity against `image::imageops::resize(..., FilterType::Triangle)` on a synthetic cursor.
+    // Parity against a direct f64 2D triangle (tent) filter on a synthetic cursor (support
+    // radius `max(src / dst, 1.0)`, matching `FilterType::Triangle`).
     let (sw, sh) = (32u32, 20u32);
     let mut raw = Vec::with_capacity((sw * sh * 4) as usize);
     for y in 0..sh {
@@ -320,25 +355,67 @@ fn pure_rust_cursor_triangle_matches_image_crate_and_prevents_transparent_bleed(
             raw.extend_from_slice(&[(x * 8) as u8, (y * 12) as u8, ((x + y) * 5) as u8, a]);
         }
     }
-    let mut premul_ref = ::image::RgbaImage::from_raw(sw, sh, raw.clone()).unwrap();
-    for p in premul_ref.pixels_mut() {
-        let a = u32::from(p[3]);
-        for c in &mut p.0[..3] {
-            *c = ((u32::from(*c) * a + 127) / 255) as u8;
-        }
-    }
-    for (dw, dh) in [(16, 10), (24, 15), (48, 30)] {
-        let got = resample_triangle_premul(&raw, sw, sh, dw, dh);
-        let mut ref_img = ::image::imageops::resize(&premul_ref, dw, dh, ::image::imageops::FilterType::Triangle);
-        for p in ref_img.pixels_mut() {
+    let premul_ref: Vec<[u8; 4]> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
             let a = u32::from(p[3]);
-            for c in &mut p.0[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2).checked_div(a).unwrap_or(0)).min(255) as u8;
+            [
+                ((u32::from(p[0]) * a + 127) / 255) as u8,
+                ((u32::from(p[1]) * a + 127) / 255) as u8,
+                ((u32::from(p[2]) * a + 127) / 255) as u8,
+                p[3],
+            ]
+        })
+        .collect();
+    for (dw, dh) in [(16u32, 10u32), (24, 15), (48, 30)] {
+        let got = resample_triangle_premul(&raw, sw, sh, dw, dh);
+        let (rx, ry) = (f64::from(sw) / f64::from(dw), f64::from(sh) / f64::from(dh));
+        let (sx_r, sy_r) = (rx.max(1.0), ry.max(1.0));
+        let (mut worst_pm, mut worst_opaque) = (0u8, 0u8);
+        for dy in 0..dh {
+            let cy = (f64::from(dy) + 0.5) * ry - 0.5;
+            let y0 = (cy - sy_r).floor().max(0.0) as u32;
+            let y1 = (cy + sy_r).ceil().min(f64::from(sh - 1)) as u32;
+            for dx in 0..dw {
+                let cx = (f64::from(dx) + 0.5) * rx - 0.5;
+                let x0 = (cx - sx_r).floor().max(0.0) as u32;
+                let x1 = (cx + sx_r).ceil().min(f64::from(sw - 1)) as u32;
+                let (mut acc, mut wsum) = ([0.0f64; 4], 0.0f64);
+                for sy in y0..=y1 {
+                    let wy = (1.0 - (f64::from(sy) - cy).abs() / sy_r).max(0.0);
+                    if wy == 0.0 { continue; }
+                    for sx in x0..=x1 {
+                        let wx = (1.0 - (f64::from(sx) - cx).abs() / sx_r).max(0.0);
+                        let w = wx * wy;
+                        if w == 0.0 { continue; }
+                        let p = premul_ref[(sy * sw + sx) as usize];
+                        for c in 0..4 { acc[c] += f64::from(p[c]) * w; }
+                        wsum += w;
+                    }
+                }
+                let off = ((dy * dw + dx) * 4) as usize;
+                let gp = [got[off], got[off + 1], got[off + 2], got[off + 3]];
+                let ga = u32::from(gp[3]);
+                if ga == 0 {
+                    assert_eq!(gp, [0, 0, 0, 0], "{sw}x{sh}->{dw}x{dh} ({dx},{dy}): zero alpha must clear RGB");
+                }
+                let gpm = [
+                    ((u32::from(gp[0]) * ga + 127) / 255) as u8,
+                    ((u32::from(gp[1]) * ga + 127) / 255) as u8,
+                    ((u32::from(gp[2]) * ga + 127) / 255) as u8,
+                    gp[3],
+                ];
+                for c in 0..4 {
+                    let ri = (acc[c] / wsum).clamp(0.0, 255.0).round() as u8;
+                    worst_pm = worst_pm.max(gpm[c].abs_diff(ri));
+                    if ga == 255 && c < 3 { worst_opaque = worst_opaque.max(gp[c].abs_diff(ri)); }
+                }
             }
         }
-        let want = ref_img.into_raw();
-        let worst = got.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(worst <= 2, "{sw}x{sh}->{dw}x{dh}: worst diff {worst} vs image::FilterType::Triangle");
+        assert!(worst_pm <= 1, "{sw}x{sh}->{dw}x{dh}: worst premultiplied diff {worst_pm} vs 2D triangle reference");
+        assert!(worst_opaque <= 1, "{sw}x{sh}->{dw}x{dh}: worst opaque diff {worst_opaque} vs 2D triangle reference");
     }
 }
 
@@ -402,8 +479,8 @@ fn rgba_rejects_invalid_dimensions_length_and_scale() {
     assert!(CursorImage::rgba(257, 1, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
     assert!(CursorImage::rgba(1, 257, &vec![0u8; 257 * 4], [0, 0], 1.0).is_none());
     // Buffer length mismatch.
-    assert!(CursorImage::rgba(2, 2, &vec![0u8; 15], [0, 0], 1.0).is_none());
-    assert!(CursorImage::rgba(2, 2, &vec![0u8; 17], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(2, 2, &[0u8; 15], [0, 0], 1.0).is_none());
+    assert!(CursorImage::rgba(2, 2, &[0u8; 17], [0, 0], 1.0).is_none());
     assert!(CursorImage::rgba(1, 1, &[], [0, 0], 1.0).is_none());
     // Non-finite or non-positive scale.
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -1.0, -0.01] {
@@ -754,5 +831,7 @@ fn web_cursor_cache_encodes_rgba_to_png_blob_url_and_revokes_evicted_entries() {
 
 #[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
+    macos_resize_cursors_resolve_distinct_nscursors => macos_resize_cursors_resolve_distinct_nscursors_on_main,
     macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,
+    macos_wait_and_all_scroll_cursors_resolve_nscursors => macos_wait_and_all_scroll_cursors_resolve_nscursors_on_main,
 }

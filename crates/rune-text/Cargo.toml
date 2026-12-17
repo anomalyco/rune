@@ -8,97 +8,106 @@ license = "MIT AND BSD-3-Clause AND OFL-1.1"
 description = "GPU-free text shaping, layout, font discovery, glyph rasterization, outline filling, and icon rendering for Rune."
 
 [features]
-default = ["embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+default = ["text-full", "embedded-fonts", "png", "svg", "web-browser", "rune-image/default"]
+# Full deterministic cross-platform text stack (`harfrust`, `skrifa`, `rune-unicode`, Windfoil
+# GPU outlines, rich spans, SVG icons, and system-font discovery). Enabled by default so Rune
+# and downstream apps preserve existing rendering behaviour unchanged.
+text-full = [
+    "dep:bytemuck",
+    "dep:harfrust",
+    "dep:libc",
+    "dep:procwatch",
+    "dep:rune-justify",
+    "dep:rune-objc",
+    "dep:rune-svg",
+    "dep:rune-unicode",
+    "dep:skrifa",
+    "dep:rune-win32",
+    "dep:zeroize",
+]
+# Opt-in lean OS-native text shaper and `R8Unorm` glyph mask rasterizer (`SystemTextEngine`):
+# DirectWrite (`dwrite.dll` via `rune_core::com`) on Windows, CoreText + CoreGraphics on Apple,
+# and runtime `dlopen` Fontconfig + FreeType on Unix (single-font LTR simple-script lookup +
+# kerning; complex shaping, bidi, and multi-font fallback require `text-full`). Intended for
+# minimal builds using
+# `--no-default-features --features text-system` with zero `harfrust`/`skrifa`/`read-fonts`/
+# `font-types`/`bytemuck_derive`/`syn` dependencies.
+text-system = [
+    "dep:libc",
+    "dep:rune-objc",
+    "dep:rune-win32",
+]
 # Web (`wasm32-unknown-unknown`): enable browser JS bindings (`platform_text.js`,
 # `fonts/collate/web.js`, `raster/browser_platform.js`, `segmenter/web.js`, and Canvas 2D color
 # SVG icons via `web-sys`). Off (for example with `default-features = false`), `rune-text` emits
 # no `wasm-bindgen` JS snippets on `wasm32-unknown-unknown`, using the built-in Latin collator,
-# non-complex ICU4X word segmentation, and app/embedded fonts. No effect on native or WASI targets.
-web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+# rule-based `rune-unicode` word segmentation, and app/embedded fonts. No effect on native or WASI targets.
+web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]
 # Bundle Inter (Regular, Medium, SemiBold; on web also IBM Plex Mono) as the fonts text falls back
 # to when the app registers none. Enables both `embedded-sans` and `embedded-mono`. Disable when
 # `AppSpec::fonts` supplies the app's own fonts, or opt into only `embedded-sans` / `embedded-mono`
 # with `default-features = false`.
-embedded-fonts = ["embedded-sans", "embedded-mono"]
+embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]
 # Bundle Inter (Regular, Medium, SemiBold). On native and WASI targets, Inter faces are pre-packed
 # as raw RFC 1951 DEFLATE streams (~0.57 MiB compressed vs ~1.19 MiB raw) and inflated lazily on
 # first use; on browser `wasm32`, cut-Inter faces are embedded and full Inter faces are fetched on
 # demand.
-embedded-sans = []
+embedded-sans = ["text-full", "dep:rune-deflate"]
 # Alias for `embedded-sans`.
 embedded-inter = ["embedded-sans"]
 # Bundle IBM Plex Mono Regular (~152 KiB) as the default monospace font on browser `wasm32`.
 # No effect on native or WASI targets (which discover installed monospace fonts on demand).
-embedded-mono = []
-# Windows, Apple (macOS/iOS), and Linux: link ICU4X's complex-script word and line dictionaries
-# (~3.8 MB: ~2.0 MB CJK word data plus ~1.8 MB Thai/Lao/Khmer/Burmese word and line data) instead
-# of delegating to the OS (`icu.dll` on Windows 10 1903+, `/usr/lib/libicucore.A.dylib` on macOS
-# and iOS, `libicuuc.so` on Linux). Useful for Windows Server Core / pre-1903 hosts or minimal /
-# air-gapped Linux containers without `libicuuc.so`. Other native platforms (such as Android)
-# always link `parley/complex-scripts`.
-segmenter-dictionaries = ["parley/complex-scripts"]
+embedded-mono = ["text-full"]
+# Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
+# (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
+# OS system ICU delegation (`icu.dll` on Windows, `libicucore.A.dylib` on Apple, `libicu.so` on
+# Android, `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
+segmenter-dictionaries = []
 # Decode PNG-encoded embedded bitmap glyphs (`sbix`/`CBDT`) through `rune-image/png`.
 # Off, PNG bitmap strikes are skipped and no Rust PNG codec is linked.
-png = ["rune-image/png"]
-# Colour SVG icons rasterized through rune-image/resvg. Off, native targets draw every icon
-# monochrome, while browser `wasm32` rasterizes restricted colour SVG icons synchronously via
-# native Canvas 2D (`Path2D` + 2D context).
-svg = ["rune-image/svg"]
-# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `brotli-decompressor`.
-# Off by default on native targets so minimal windows omit `brotli-decompressor` (and its
+png = ["text-full", "rune-image/png"]
+# Colour SVG icons rasterized directly via pure-Rust `rune-svg`. Off, native targets draw
+# every icon monochrome, while browser `wasm32` rasterizes restricted colour SVG icons
+# synchronously via native Canvas 2D (`Path2D` + 2D context) driven by `rune-svg`.
+svg = ["text-full", "rune-image/svg", "rune-svg/svg"]
+# Native and WASI: opt-in WOFF2 font container decoding (`"wOF2"`) via `rune-brotli`.
+# Off by default on native targets so minimal windows omit `rune-brotli` (and its
 # 122 KB static RFC 7932 dictionary) and WOFF2 table reconstruction; browser `wasm32` always
 # enables WOFF2 decoding for fetched web fonts.
-woff2 = ["dep:brotli-decompressor"]
+woff2 = ["text-full", "dep:rune-brotli"]
 # Opt-in `skrifa` OpenType GSUB autohint shaping (`ShaperMode::BestEffort`) for FreeType-style
 # light autohinting. Off by default across all targets (`ShaperMode::Nominal`) so binaries omit
 # `skrifa`'s autohint GSUB shaping tables while preserving TrueType hinting (`Engine::Interpreter`),
 # DirectWrite/CoreText smoothing, and nominal light autohinting.
-autohint-shaping = ["skrifa/autohint_shaping"]
+autohint-shaping = ["text-full", "skrifa/autohint_shaping"]
 
 [dependencies]
-bytemuck = { workspace = true }
-harfrust = { workspace = true }
-icu_locale_core = { version = "2.4", default-features = false }
-icu_normalizer = { workspace = true }
-# Bidi classes for `Direction::Auto` (Parley already builds it, with its data).
-icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# Words for a double-click and pretty line breaks, natively with the dictionaries Parley's `complex-scripts` links.
-icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
-# Natively with `complex-scripts` (below): ICU4X's word and line dictionaries, as a browser's ICU
-# has them.
-parley = { workspace = true, features = ["std"] }
-parley_engine = { workspace = true }
-procwatch = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+harfrust = { workspace = true, optional = true }
+procwatch = { workspace = true, optional = true }
 rune-core = { workspace = true }
 rune-image = { workspace = true }
-rune-justify = { workspace = true }
+rune-justify = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-rune-svg = { workspace = true }
-skrifa = { workspace = true }
-zeno = { workspace = true }
-zeroize = { workspace = true }
-
-[target.'cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(target_os = "windows"), not(target_vendor = "apple"), not(target_os = "linux")))'.dependencies]
-# `complex-scripts`: Chinese and Japanese words (2.0 MB) and Thai, Lao, Khmer and Burmese words and
-# line breaks (1.8 MB); without them a Thai phrase never wraps and every CJK line logs a missing
-# segmentation model. A browser has its own (`Intl.Segmenter`, `segmenter/web.rs`), Windows has
-# its own (`icu.dll`, `segmenter/win32.rs`), Apple platforms (macOS and iOS) have their own
-# (`libicucore.A.dylib`, `segmenter/macos.rs`), and Linux has its own (`libicuuc.so`,
-# `segmenter/unix.rs`); none of them link `complex-scripts` by default.
-parley = { workspace = true, features = ["std", "complex-scripts"] }
+rune-paint = { workspace = true }
+rune-svg = { workspace = true, optional = true }
+# Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
+rune-unicode = { workspace = true, optional = true }
+skrifa = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 # Optional on native and WASI targets (enabled by the opt-in `woff2` feature); browser `wasm32`
 # links it unconditionally below for fetched WOFF2 web fonts.
-brotli-decompressor = { workspace = true, optional = true }
+rune-brotli = { workspace = true, default-features = false, optional = true }
+# Optional on native and WASI targets (enabled by `embedded-sans`) for lazy inflation of bundled
+# Inter `.ttf.deflate` faces; browser `wasm32` embeds uncompressed cut-Inter faces instead.
+rune-deflate = { workspace = true, default-features = false, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # Fetched web fonts on `wasm32` may arrive as WOFF2 (`platform::web::page_fonts`).
-brotli-decompressor = { workspace = true }
+rune-brotli = { workspace = true, default-features = false }
 js-sys = { workspace = true, optional = true }
-# `dictionary::set_dictionary_segmenter` (vendor/parley_engine), for `Intl.Segmenter`'s words,
-# and `platform::set_platform_face` for browser-drawn fallback runs.
-parley_engine = { workspace = true }
 wasm-bindgen = { workspace = true, optional = true }
 # Synchronous browser Canvas 2D rasterization of restricted colour SVG icons when `svg` is off.
 web-sys = { workspace = true, optional = true, features = [
@@ -116,29 +125,43 @@ web-sys = { workspace = true, optional = true, features = [
 ] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
-objc2-core-foundation = { workspace = true, features = ["std", "CFArray", "CFBase", "CFCGTypes", "CFData", "CFDictionary", "CFLocale", "CFNumber", "CFPreferences", "CFString", "CFURL"] }
-# CoreText's font fallback and family lookups (`fonts/system_fonts/core_text.rs`) and iOS colour
-# emoji rasterization (`raster/color_glyph/core_text.rs`).
-objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontCollection", "CTFontDescriptor", "CTFontManager", "CTFontTraits", "objc2-core-graphics"] }
-
-[target.'cfg(target_os = "ios")'.dependencies]
-objc2-core-graphics = { workspace = true, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2 = { workspace = true }
+# Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour
+# emoji under `text-full`, and grayscale glyph masks across Apple platforms under `text-system`),
+# and CoreText font fallback/family lookups and `CTLine`/`CTRun`/`CTTypesetter` shaping.
+rune-objc = { workspace = true, optional = true, features = ["core-graphics", "core-text"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi"] }
-windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
-# Differential UAX #29 oracle in unit tests (`segmenter/grapheme_tests.rs`, `fonts/fallback_tests.rs`, `measure/middle_tests.rs`).
-unicode-segmentation = { workspace = true }
+rune-json = { workspace = true }
+
+[[test]]
+name = "add_font"
+required-features = ["text-full"]
+
+[[test]]
+name = "measure_worker"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_system_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "no_user_font_smoothing_probe"
+required-features = ["text-full"]
+
+[[test]]
+name = "on_demand_fonts"
+required-features = ["text-full"]
+
+[[test]]
+name = "shaper_hit_alloc"
+required-features = ["text-full"]
 
 [lints]
 workspace = true

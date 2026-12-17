@@ -78,14 +78,16 @@ impl UserAttention {
 
     /// Applies `attention` directly to `NSApplication::sharedApplication` on the main thread.
     #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
     pub(crate) fn apply(&self, attention: Option<crate::Attention>) {
         if attention.is_none() && self.active_request.get().is_none() {
             return;
         }
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
+        if !rune_objc::foundation::NSThread::is_main_thread() {
             return;
-        };
-        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        }
+        // SAFETY: Main thread verified via `NSThread::is_main_thread` above.
+        let app = unsafe { rune_objc::app_kit::NSApplication::shared_application() };
         let mut backend = native::AppKitAttention(&app);
         self.apply_with(attention, &mut backend);
     }
@@ -100,7 +102,7 @@ impl UserAttention {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
+    use rune_objc::app_kit::{NSApplication, NSRequestUserAttentionType};
 
     use super::{AttentionOps, NS_CRITICAL_REQUEST, NS_INFORMATIONAL_REQUEST};
 
@@ -118,11 +120,11 @@ mod native {
                 NS_INFORMATIONAL_REQUEST => NSRequestUserAttentionType::InformationalRequest,
                 other => NSRequestUserAttentionType(other),
             };
-            self.0.requestUserAttention(ty)
+            self.0.request_user_attention(ty)
         }
 
         fn cancel_user_attention_request(&mut self, request_id: isize) {
-            self.0.cancelUserAttentionRequest(request_id);
+            self.0.cancel_user_attention_request(request_id);
         }
     }
 }

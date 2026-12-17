@@ -379,6 +379,8 @@ fn headless_runtime_renders_all_four_layouts_and_dispatches_actions() {
     // Verify BottomFull interactive controls emit expected PerfAction intents on press.
     rt.state.panel.set_layout(PerfLayout::BottomFull);
     rt.invalidate();
+    // Land perf-bottom-card's height spring (36 -> 166 pt) so clip_rounded does not clip the footer.
+    rt.settle_all();
     rt.frame(1.0 / 60.0);
     for (key, expected) in [
         ("ctl-pause", PerfAction::Control(Control::Freeze)),
@@ -722,15 +724,35 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
         }).count();
         assert_eq!(turned, 0, "rtl={rtl} {layout:?}: chevron must not allocate a turned GPU layer");
         let elems = dir_rt.elements();
-        let [gx, gy, gw, gh] = elem_by_key(&elems, "perf-right-toggle-glyph").target;
+        let [gx, gy, gw, gh] = elem_by_key(&elems, "perf-right-toggle-glyph").rect;
         let in_box = |x: f32, y: f32| x >= gx && x <= gx + gw && y >= gy && y <= gy + gh;
-        let segs: Vec<_> = dir_rt.instances().iter().filter(|i| {
-            i.kind() == Some(rune::render::Kind::Segment)
-                && in_box(i.radii[0], i.radii[1])
-                && in_box(i.radii[2], i.radii[3])
-        }).collect();
-        assert_eq!(segs.len(), 2, "rtl={rtl} {layout:?}: expected 2 visible chevron segments");
-        let apex_dx = segs[0].radii[2] - segs[0].radii[0];
+        // Translucent 2-segment strokes (`icon_weak` alpha 0.45) expand to overlap-free triangles.
+        let (mid_y, mut tris, mut mid_x, mut end_x) =
+            (gy + gh * 0.5, 0usize, (0.0_f32, 0_u32), (0.0_f32, 0_u32));
+        for inst in dir_rt.instances() {
+            if inst.kind() != Some(rune::render::Kind::Triangle) {
+                continue;
+            }
+            let verts = [
+                [inst.radii[0], inst.radii[1]],
+                [inst.radii[2], inst.radii[3]],
+                [inst.uv[0], inst.uv[1]],
+            ];
+            if !verts.iter().all(|&[x, y]| in_box(x, y)) {
+                continue;
+            }
+            tris += 1;
+            for [x, y] in verts {
+                let dy = (y - mid_y).abs();
+                if dy <= 1.25 {
+                    mid_x = (mid_x.0 + x, mid_x.1 + 1);
+                } else if dy >= 1.75 {
+                    end_x = (end_x.0 + x, end_x.1 + 1);
+                }
+            }
+        }
+        assert!(tris >= 2 && mid_x.1 > 0 && end_x.1 > 0, "rtl={rtl} {layout:?}: expected visible chevron triangles, got tris={tris}");
+        let apex_dx = (mid_x.0 / mid_x.1 as f32) - (end_x.0 / end_x.1 as f32);
         assert!(
             if expect_right { apex_dx > 1.0 } else { apex_dx < -1.0 },
             "rtl={rtl} {layout:?}: expect_right={expect_right}, got apex_dx={apex_dx}"

@@ -9,7 +9,10 @@
 //!   (`Win32WindowHandle`), positioned at `(rect.x - clip.x, rect.y - clip.y, rect.w, rect.h)`
 //!   in physical pixels so scroll/ancestor clipping never resizes the hosted child `HWND`,
 //!   applying a clamped `SetWindowRgn` rounded region when `radius > 0`, and auto-resizing direct
-//!   child `HWND`s to match its client area.
+//!   child `HWND`s to match its client area (synchronously for same-process children, and with
+//!   `SWP_ASYNCWINDOWPOS` for cross-process `SetParent` children to post asynchronously when input
+//!   queues are unattached—Win32 input-queue attachment can still synchronize the threads; detach
+//!   or close foreign children before dropping the host).
 //!
 //! Because Rune's DirectComposition handover (`platform::win32::dcomp_handover`) defaults to
 //! `CreateTargetForHwnd(hwnd, false)` (below child `HWND`s) and winit creates top-level windows
@@ -46,8 +49,8 @@ mod host {
     use std::ptr;
     use std::rc::{Rc, Weak};
 
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::Foundation::HWND;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GW_CHILD, GW_HWNDNEXT, GetWindow,
         HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
         SWP_SHOWWINDOW, SetWindowPos,

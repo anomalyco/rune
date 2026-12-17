@@ -18,15 +18,12 @@
 mod shm;
 mod upload;
 
-use x11rb::connection::{Connection, RequestConnection};
-use x11rb::protocol::{ErrorKind, Event};
-use x11rb::protocol::shm as x11_shm;
-use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, ConnectionExt, CreateGCAux, EventMask, ImageFormat, ImageOrder,
-    VisualClass,
+use rune_core::linux_x11::{
+    self as x11, ErrorKind, Event, XcbConn, shm as x11_shm,
+    xproto::{
+        ChangeWindowAttributesAux, CreateGCAux, EventMask, ImageFormat, ImageOrder, VisualClass,
+    },
 };
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
 use self::shm::{DisableReason, SegmentAction, ShmCreateError, ShmSegment, ShmState};
 use super::{Canvas, Put};
@@ -176,7 +173,7 @@ impl Backing {
 }
 
 pub(crate) struct Frames {
-    conn: RustConnection,
+    conn: XcbConn,
     window: u32,
     gc: u32,
     depth: u8,
@@ -215,7 +212,7 @@ fn alloc_heap_buffer(len: usize) -> Option<Vec<u8>> {
 }
 
 fn create_shm_with_fallback(
-    conn: &RustConnection,
+    conn: &XcbConn,
     alloc_len: usize,
     exact_len: usize,
 ) -> Result<ShmSegment, ShmCreateError> {
@@ -230,7 +227,7 @@ fn create_shm_with_fallback(
 
 impl Frames {
     pub(super) fn new(window: u32, visual: u32, alpha: bool) -> Option<Frames> {
-        let (conn, _) = x11rb::connect(None).ok()?;
+        let (conn, _) = x11::connect(None).ok()?;
         let setup = conn.setup();
         let formats: Vec<PixmapFormat> = setup
             .pixmap_formats

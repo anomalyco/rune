@@ -206,6 +206,11 @@ impl ImageAtlas {
         if self.unmanaged_slots.is_empty() {
             return;
         }
+        let cutoff = if self.unmanaged_pages.len() < IMAGE_ATLAS_MAX_PAGES {
+            self.pages.len()
+        } else {
+            self.non_standalone_page_cutoff()
+        };
         let mut to_remove: Vec<crate::slots::SlotKey> = Vec::new();
         let Self { pages, slots, unmanaged_slots, .. } = self;
         for &key in unmanaged_slots.iter() {
@@ -220,9 +225,9 @@ impl ImageAtlas {
             }
             let keep = s.exposure.is_touched()
                 || (s.live.strong_count() > 0
-                    && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                    && if s.page < cutoff {
                         frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
-                            || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                            || s.keep_unshown_gpu_only_reloadable(page, cutoff)
                     } else {
                         page.touched
                     });
@@ -247,6 +252,7 @@ impl ImageAtlas {
     /// Rare one-shot fallback when the 16,384-entry residency event ring wrapped while this window
     /// was asleep.
     fn resync_all_budgeted_slots(&mut self, scope: u64, frame: u64) {
+        let cutoff = self.non_standalone_page_cutoff();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
         slots.retain(pages, |&(source_id, _), s, pages| {
@@ -260,9 +266,9 @@ impl ImageAtlas {
             } else {
                 s.exposure.is_touched()
                     || (s.live.strong_count() > 0
-                        && if s.page < IMAGE_ATLAS_MAX_PAGES {
+                        && if s.page < cutoff {
                             frame.saturating_sub(s.last_frame) < UNSHOWN_GRACE_FRAMES
-                                || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                                || s.keep_unshown_gpu_only_reloadable(page, cutoff)
                         } else {
                             page.touched
                         })
@@ -295,11 +301,12 @@ impl ImageAtlas {
             .rposition(|(i, page)| page.live_slots > 0 || held(i))
             .map_or(0, |i| i + 1);
         self.pages.truncate(keep);
-        if self.pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
+        let relocate_cutoff = self.non_standalone_slot_cutoff();
+        if self.pages.len() > relocate_cutoff
+            && self.pages[..relocate_cutoff].iter().any(ImagePage::has_free_space)
         {
             for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES
+                if slot.page >= relocate_cutoff
                     && !self.pages[slot.page].is_standalone_image()
                     && !self.pages[slot.page].is_tail_page()
                 {
@@ -393,18 +400,20 @@ impl ImageAtlas {
                 }
             }
         }
-        if self.unmanaged_pages.len() > IMAGE_ATLAS_MAX_PAGES
-            && self
+        if self.unmanaged_pages.len() > IMAGE_ATLAS_MAX_PAGES {
+            let cutoff = self.non_standalone_slot_cutoff();
+            if self
                 .unmanaged_pages
                 .iter()
-                .filter(|&&i| i < IMAGE_ATLAS_MAX_PAGES)
+                .filter(|&&i| i < cutoff)
                 .any(|&i| self.pages.get(i).is_some_and(ImagePage::has_free_space))
-        {
-            for &key in &self.unmanaged_slots {
-                if let Some(slot) = self.slots.get_mut(&key)
-                    && slot.page >= IMAGE_ATLAS_MAX_PAGES
-                {
-                    slot.relocate = true;
+            {
+                for &key in &self.unmanaged_slots {
+                    if let Some(slot) = self.slots.get_mut(&key)
+                        && slot.page >= cutoff
+                    {
+                        slot.relocate = true;
+                    }
                 }
             }
         }
@@ -415,6 +424,7 @@ impl ImageAtlas {
     /// unmanaged `Pixels` slots and shrinking sparse tables.
     pub(in crate::atlas) fn trim_unused_budgeted(&mut self) {
         let scope = self.budget_scope();
+        let cutoff = self.non_standalone_page_cutoff();
         let mut no_shrink: Vec<bool> = Vec::new();
         let mut reloads = Vec::new();
         let Self { pages, slots, .. } = self;
@@ -428,7 +438,7 @@ impl ImageAtlas {
                 s.exposure.is_active() || s.live.strong_count() > 0
             } else {
                 s.exposure.is_active()
-                    || s.keep_unshown_gpu_only_reloadable(page, IMAGE_ATLAS_MAX_PAGES)
+                    || s.keep_unshown_gpu_only_reloadable(page, cutoff)
             };
             if !keep {
                 pages[s.page].free_rect(s.x, s.y, s.w);
@@ -512,7 +522,20 @@ impl ImageAtlas {
     /// window again draws on frame 1 with 0 decodes & 0 writes), keeps tails resident, and drops
     /// unmanaged `Pixels` pages.
     #[doc(hidden)]
+    #[inline]
     pub fn rest_unseen(&mut self) {
+        if !rune_core::render_used::image_used() {
+            if !self.gpu_budget_active() {
+                let _cleared = self.clear();
+            }
+            return;
+        }
+        self.rest_unseen_impl();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rest_unseen_impl(&mut self) {
         if !self.gpu_budget_active() {
             let _cleared = self.clear();
             return;
@@ -533,6 +556,7 @@ impl ImageAtlas {
 
     /// Responds to OS memory pressure (`MemoryPressure::Warning` or `MemoryPressure::Critical`).
     #[doc(hidden)]
+    #[inline]
     pub fn on_memory_pressure(&mut self, critical: bool, unseen: bool) {
         let _ = self.on_memory_pressure_with_moves(critical, unseen, |_, _| false);
     }
@@ -540,11 +564,26 @@ impl ImageAtlas {
     /// Like [`Self::on_memory_pressure`], keeping `pinned(page, rect)` slots in place and
     /// returning every relocated slot so callers remap runtime & presenter image UVs/pages.
     #[doc(hidden)]
+    #[inline]
     pub fn on_memory_pressure_with_moves(
         &mut self,
         critical: bool,
         unseen: bool,
         pinned: impl Fn(usize, [u32; 4]) -> bool,
+    ) -> Vec<RelocatedSlot> {
+        if !rune_core::render_used::image_used() {
+            return Vec::new();
+        }
+        self.on_memory_pressure_with_moves_impl(critical, unseen, &pinned)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_memory_pressure_with_moves_impl(
+        &mut self,
+        critical: bool,
+        unseen: bool,
+        pinned: &dyn Fn(usize, [u32; 4]) -> bool,
     ) -> Vec<RelocatedSlot> {
         if !self.gpu_budget_active() {
             return Vec::new();
@@ -554,7 +593,7 @@ impl ImageAtlas {
                 self.rest_unseen();
                 return Vec::new();
             }
-            return self.rest_budgeted_pinned(&pinned);
+            return self.rest_budgeted_pinned(pinned);
         }
         for (page, x, y, w) in self
             .deferred_prev_frame
@@ -567,7 +606,7 @@ impl ImageAtlas {
         }
         let scope = self.budget_scope();
         residency::evict_heads_on_critical_pressure(self.atlas_id, scope, unseen);
-        self.prune_evicted_and_unmanaged_on_rest(unseen, &pinned)
+        self.prune_evicted_and_unmanaged_on_rest(unseen, pinned)
     }
 
     fn prune_evicted_and_unmanaged_on_rest(

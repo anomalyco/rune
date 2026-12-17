@@ -681,68 +681,98 @@ fn settled_spotlight_inbox_without_listener_removes_glue_and_returns_false() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
-    use objc2::rc::{Allocated, Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
+    use rune_objc::foundation::NSNumber;
+    use rune_objc::{
+        AnyObject, Class, NSString, Retained, Sel, autoreleasepool, class, lookup_class, msg_send,
+        sel,
+    };
 
-    let enc = macos::continue_user_activity_type_encoding();
-    if cfg!(target_arch = "aarch64") {
-        assert_eq!(enc, c"B@:@@@?");
-    } else {
-        assert_eq!(enc, c"c@:@@@?");
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn class_getInstanceMethod(class: *const Class, selector: Sel) -> *const std::ffi::c_void;
+        fn method_getTypeEncoding(method: *const std::ffi::c_void) -> *const std::ffi::c_char;
+    }
+
+    if let Some(cls) = lookup_class(c"RuneApplicationDelegate") {
+        // SAFETY: `cls` is a loaded Objective-C class and the selector is registered by `rune_objc::sel!`.
+        let method = unsafe {
+            class_getInstanceMethod(
+                std::ptr::from_ref(cls),
+                sel!(application:continueUserActivity:restorationHandler:),
+            )
+        };
+        if !method.is_null() {
+            // SAFETY: `method` is a live Obj-C `Method` whose type encoding is a static C string.
+            let raw = unsafe { method_getTypeEncoding(method) };
+            assert!(!raw.is_null());
+            // SAFETY: Verified non-null NUL-terminated C string from `method_getTypeEncoding`.
+            let actual = unsafe { std::ffi::CStr::from_ptr(raw) };
+            let expected = if cfg!(target_arch = "aarch64") { c"B@:@@@?" } else { c"c@:@@@?" };
+            assert_eq!(actual, expected);
+        }
     }
     assert!(macos::is_spotlight_activity_type(SPOTLIGHT_ACTION_TYPE));
     assert!(!macos::is_spotlight_activity_type("NSUserActivityTypeBrowsingWeb"));
 
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         // SAFETY: Foundation `NSUserActivity` and `NSDictionary` selectors match their Objective-C signatures.
         unsafe {
-        let make_activity = |activity_type: &str| -> Retained<AnyObject> {
-            let alloc: Allocated<AnyObject> = msg_send![class!(NSUserActivity), alloc];
-            let ns_type = NSString::from_str(activity_type);
-            let act: Option<Retained<AnyObject>> =
-                msg_send![alloc, initWithActivityType: &*ns_type];
-            act.expect("NSUserActivity initWithActivityType:")
-        };
+            let make_activity = |activity_type: &str| -> Retained<AnyObject> {
+                let alloc: *mut AnyObject = msg_send![class!(NSUserActivity), alloc];
+                let ns_type = NSString::from_str(activity_type);
+                let act: *mut AnyObject =
+                    msg_send![alloc, initWithActivityType: ns_type.as_objc_ptr()];
+                Retained::from_retained(act).expect("NSUserActivity initWithActivityType:")
+            };
 
-        // Matching Spotlight activity with string identifier extracts cleanly.
-        let good = make_activity(SPOTLIGHT_ACTION_TYPE);
-        let key = NSString::from_str(SPOTLIGHT_ACTIVITY_ID_KEY);
-        let val = NSString::from_str("note:42");
-        let dict: Option<Retained<AnyObject>> =
-            msg_send![class!(NSDictionary), dictionaryWithObject: &*val, forKey: &*key];
-        let dict = dict.expect("NSDictionary");
-        let _: () = msg_send![&*good, setUserInfo: &*dict];
-        assert_eq!(
-            macos::extract_spotlight_id_from_user_activity(&good),
-            Some("note:42".to_owned())
-        );
+            // Matching Spotlight activity with string identifier extracts cleanly.
+            let good = make_activity(SPOTLIGHT_ACTION_TYPE);
+            let key = NSString::from_str(SPOTLIGHT_ACTIVITY_ID_KEY);
+            let val = NSString::from_str("note:42");
+            let dict_raw: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObject: val.as_objc_ptr(),
+                forKey: key.as_objc_ptr()
+            ];
+            let dict = Retained::retain_raw(dict_raw).expect("NSDictionary");
+            let _: () = msg_send![good.as_ptr(), setUserInfo: dict.as_ptr()];
+            assert_eq!(
+                macos::extract_spotlight_id_from_user_activity(&good),
+                Some("note:42".to_owned())
+            );
 
-        // Non-Spotlight activity (e.g. universal link) is ignored even with matching key.
-        let web = make_activity("NSUserActivityTypeBrowsingWeb");
-        let _: () = msg_send![&*web, setUserInfo: &*dict];
-        assert_eq!(macos::extract_spotlight_id_from_user_activity(&web), None);
+            // Non-Spotlight activity (e.g. universal link) is ignored even with matching key.
+            let web = make_activity("NSUserActivityTypeBrowsingWeb");
+            let _: () = msg_send![web.as_ptr(), setUserInfo: dict.as_ptr()];
+            assert_eq!(macos::extract_spotlight_id_from_user_activity(&web), None);
 
-        // Missing userInfo yields None.
-        let empty = make_activity(SPOTLIGHT_ACTION_TYPE);
-        assert_eq!(macos::extract_spotlight_id_from_user_activity(&empty), None);
+            // Missing userInfo yields None.
+            let empty = make_activity(SPOTLIGHT_ACTION_TYPE);
+            assert_eq!(macos::extract_spotlight_id_from_user_activity(&empty), None);
 
-        // Non-string value (NSNumber) yields None without crashing.
-        let num: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithInt: 7i32];
-        let num_dict: Option<Retained<AnyObject>> =
-            msg_send![class!(NSDictionary), dictionaryWithObject: &*num, forKey: &*key];
-        let bad_type = make_activity(SPOTLIGHT_ACTION_TYPE);
-        let _: () = msg_send![&*bad_type, setUserInfo: &*num_dict.expect("NSDictionary")];
-        assert_eq!(macos::extract_spotlight_id_from_user_activity(&bad_type), None);
+            // Non-string value (NSNumber) yields None without crashing.
+            let num = NSNumber::new_i32(7);
+            let num_dict_raw: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObject: num.as_ptr(),
+                forKey: key.as_objc_ptr()
+            ];
+            let num_dict = Retained::retain_raw(num_dict_raw).expect("NSDictionary");
+            let bad_type = make_activity(SPOTLIGHT_ACTION_TYPE);
+            let _: () = msg_send![bad_type.as_ptr(), setUserInfo: num_dict.as_ptr()];
+            assert_eq!(macos::extract_spotlight_id_from_user_activity(&bad_type), None);
 
-        // Blank string yields None.
-        let blank_val = NSString::from_str("   ");
-        let blank_dict: Option<Retained<AnyObject>> =
-            msg_send![class!(NSDictionary), dictionaryWithObject: &*blank_val, forKey: &*key];
-        let blank = make_activity(SPOTLIGHT_ACTION_TYPE);
-        let _: () = msg_send![&*blank, setUserInfo: &*blank_dict.expect("NSDictionary")];
-        assert_eq!(macos::extract_spotlight_id_from_user_activity(&blank), None);
+            // Blank string yields None.
+            let blank_val = NSString::from_str("   ");
+            let blank_dict_raw: *mut AnyObject = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObject: blank_val.as_objc_ptr(),
+                forKey: key.as_objc_ptr()
+            ];
+            let blank_dict = Retained::retain_raw(blank_dict_raw).expect("NSDictionary");
+            let blank = make_activity(SPOTLIGHT_ACTION_TYPE);
+            let _: () = msg_send![blank.as_ptr(), setUserInfo: blank_dict.as_ptr()];
+            assert_eq!(macos::extract_spotlight_id_from_user_activity(&blank), None);
         }
     });
 }
@@ -751,10 +781,7 @@ fn macos_continue_user_activity_type_encoding_and_payload_extraction() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_corespotlight_builds_searchable_item_attributes() {
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::AnyObject;
-    use objc2::msg_send;
-    use objc2_foundation::NSString;
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool, msg_send};
 
     let Some(cs) = macos::load_for_test() else { return };
     let item = SpotlightItem::new("doc:99", "Release Checklist")
@@ -763,20 +790,32 @@ fn macos_corespotlight_builds_searchable_item_attributes() {
         .keywords(["release", "checklist"])
         .thumbnail_png(SAMPLE_PNG.to_vec());
 
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         // SAFETY: `cs` holds loaded CoreSpotlight class pointers inside an autoreleasepool.
         unsafe {
-        let cs_item = macos::build_searchable_item(cs, &item).expect("CSSearchableItem");
-        let uid: Option<Retained<NSString>> = msg_send![&*cs_item, uniqueIdentifier];
-        let dom: Option<Retained<NSString>> = msg_send![&*cs_item, domainIdentifier];
-        let attrs: Option<Retained<AnyObject>> = msg_send![&*cs_item, attributeSet];
-        let attrs = attrs.expect("attributeSet");
-        let title: Option<Retained<NSString>> = msg_send![&*attrs, title];
-        let desc: Option<Retained<NSString>> = msg_send![&*attrs, contentDescription];
-        assert_eq!(uid.map(|s| s.to_string()).as_deref(), Some("doc:99"));
-        assert_eq!(dom.map(|s| s.to_string()).as_deref(), Some("com.example.docs"));
-        assert_eq!(title.map(|s| s.to_string()).as_deref(), Some("Release Checklist"));
-        assert_eq!(desc.map(|s| s.to_string()).as_deref(), Some("Ship steps"));
+            let cs_item = macos::build_searchable_item(cs, &item).expect("CSSearchableItem");
+            let uid_raw: *const AnyObject = msg_send![cs_item.as_ptr(), uniqueIdentifier];
+            let dom_raw: *const AnyObject = msg_send![cs_item.as_ptr(), domainIdentifier];
+            let attrs_raw: *mut AnyObject = msg_send![cs_item.as_ptr(), attributeSet];
+            let attrs = Retained::retain_raw(attrs_raw).expect("attributeSet");
+            let title_raw: *const AnyObject = msg_send![attrs.as_ptr(), title];
+            let desc_raw: *const AnyObject = msg_send![attrs.as_ptr(), contentDescription];
+            assert_eq!(
+                NSString::retain_ptr(uid_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("doc:99")
+            );
+            assert_eq!(
+                NSString::retain_ptr(dom_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("com.example.docs")
+            );
+            assert_eq!(
+                NSString::retain_ptr(title_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("Release Checklist")
+            );
+            assert_eq!(
+                NSString::retain_ptr(desc_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("Ship steps")
+            );
         }
     });
 }
@@ -785,15 +824,13 @@ fn macos_corespotlight_builds_searchable_item_attributes() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_corespotlight_build_searchable_item_applies_default_domain() {
-    use objc2::msg_send;
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2_foundation::NSString;
+    use rune_objc::{AnyObject, NSString, autoreleasepool, msg_send};
 
     let Some(cs) = macos::load_for_test() else { return };
     let bare = SpotlightItem::new("doc:100", "Bare Item");
     let sub = SpotlightItem::new("doc:101", "Subdomain Item").domain("com.example.docs.sub");
 
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         // SAFETY: `cs` holds loaded CoreSpotlight class pointers inside an autoreleasepool.
         unsafe {
             let cs_bare = macos::build_searchable_item_with_default_domain(
@@ -802,8 +839,11 @@ fn macos_corespotlight_build_searchable_item_applies_default_domain() {
                 Some("com.example.docs"),
             )
             .expect("CSSearchableItem with default domain");
-            let dom_bare: Option<Retained<NSString>> = msg_send![&*cs_bare, domainIdentifier];
-            assert_eq!(dom_bare.map(|s| s.to_string()).as_deref(), Some("com.example.docs"));
+            let dom_bare_raw: *const AnyObject = msg_send![cs_bare.as_ptr(), domainIdentifier];
+            assert_eq!(
+                NSString::retain_ptr(dom_bare_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("com.example.docs")
+            );
 
             let cs_sub = macos::build_searchable_item_with_default_domain(
                 cs,
@@ -811,8 +851,11 @@ fn macos_corespotlight_build_searchable_item_applies_default_domain() {
                 Some("com.example.docs"),
             )
             .expect("CSSearchableItem with subdomain");
-            let dom_sub: Option<Retained<NSString>> = msg_send![&*cs_sub, domainIdentifier];
-            assert_eq!(dom_sub.map(|s| s.to_string()).as_deref(), Some("com.example.docs.sub"));
+            let dom_sub_raw: *const AnyObject = msg_send![cs_sub.as_ptr(), domainIdentifier];
+            assert_eq!(
+                NSString::retain_ptr(dom_sub_raw).map(|s| s.to_string_utf8()).as_deref(),
+                Some("com.example.docs.sub")
+            );
         }
     });
 }

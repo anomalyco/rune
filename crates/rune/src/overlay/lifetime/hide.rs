@@ -119,11 +119,11 @@ impl OverlayCore {
     }
 
     pub(in crate::overlay) fn note_presented_with(&mut self, now: Instant, low: bool) {
-        let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Drew { now, low });
+        let _ = crate::window::rest::step_with_delay(&mut self.rest, crate::window::RestEvent::Drew { now, low }, self.rest_after);
     }
 
     pub(in crate::overlay) fn rest_step(&mut self, app: &mut dyn OverlayApp, event: crate::window::RestEvent, now: Instant) {
-        for effect in crate::window::rest::step(&mut self.rest, event) {
+        for effect in crate::window::rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 crate::window::RestEffect::TrimUnused => self.trim_unused(app),
                 crate::window::RestEffect::GiveBackUnused => self.give_back(app, false, now),
@@ -178,18 +178,17 @@ impl OverlayCore {
         // A hide need not report a blur (a Wayland surface goes without `wl_keyboard.leave`),
         // and a hidden overlay hears none. A focused one blurs here, so `on_focus(false)` runs
         // and the next show's focus is a change; what it held is released.
-        if self.options.keys.takes_keys() {
-            if app.rt().window_has_focus() {
-                app.window_focus(false);
-                // The overlay is already hiding: discard a close request from `on_focus(false)` so
-                // a fade-out's native blur (or the next show's focus event) cannot hide it again.
-                if matches!(app.rt().shell_request, Some(crate::el::Shell::Close)) {
-                    app.rt_mut().shell_request = None;
-                }
+        if self.options.keys.takes_keys() && app.rt().window_has_focus() {
+            app.window_focus(false);
+            // The overlay is already hiding: discard a close request from `on_focus(false)` so
+            // a fade-out's native blur (or the next show's focus event) cannot hide it again.
+            if matches!(app.rt().shell_request, Some(crate::el::Shell::Close)) {
+                app.rt_mut().shell_request = None;
             }
-            app.keys_lost();
         }
+        app.keys_lost();
         self.mods = Default::default();
+        app.rt_mut().set_key_modifier_state(crate::KeyModifierState::default());
         self.control_click = false;
         self.ime.clear();
         self.files = Default::default();
@@ -201,6 +200,11 @@ impl OverlayCore {
         app.rt_mut().cancel_pointer();
         self.apply_cursor(app.rt());
         self.hidden_input(app);
+        // Draining `keys_lost` or cancel input on hide can commit a view whose images
+        // `stop_drawing` just dropped; drop them again so hidden overlays retain no image pages.
+        if !self.presence.drawing() && (self.release == Release::Now || !rune_image::gpu_budget_active()) {
+            app.rt_mut().drop_images();
+        }
         // Any token requested by `on_focus(false)` while already hiding cannot wait for a live surface.
         self.drain_tokens_none();
         #[cfg(target_os = "windows")]
@@ -287,7 +291,7 @@ impl OverlayCore {
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(in crate::overlay) fn drop_hidden_images(&mut self, app: &mut dyn OverlayApp) {
         app.rt_mut().drop_images();
-        let dropped_gpu = self.renderer.as_mut().is_some_and(Renderer::clear_images);
+        let dropped_gpu = self.renderer.as_mut().is_some_and(|r| r.clear_images());
         if dropped_gpu && self.release != Release::Now
             && let Some(gpu) = &self.gpu
         {

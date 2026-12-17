@@ -3,11 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::MainThreadMarker;
-use objc2::rc::Weak;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::*;
-use objc2_foundation::{NSDictionary, NSMutableDictionary, NSNumber, NSString};
+use std::ptr;
+
+use rune_objc::foundation::{NSMutableDictionary, NSNumber};
+use rune_objc::{BOOL, NSString, Weak, class, from_objc_bool, msg_send};
 
 use crate::{
     A11yTree, ActionHandler, ActionRequest, Node, NodeId, Role, TextPosition, TextSelection,
@@ -27,8 +26,7 @@ use super::{EventGenerator, QueuedEvent};
 
 
 
-use objc2::runtime::Bool;
-use objc2::{ClassType, msg_send};
+
 
 struct NoopActions;
 impl ActionHandler for NoopActions {
@@ -41,22 +39,19 @@ fn make_context(update: TreeUpdate) -> Rc<Context> {
         Weak::default(),
         tree,
         Rc::new(ActionHandlerWrapper::new(NoopActions)),
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { MainThreadMarker::new_unchecked() },
     )
 }
 
 fn collect_events(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<QueuedEvent> {
     let mut events_gen = EventGenerator::new(Rc::clone(ctx));
-    ctx.tree
-        .borrow_mut()
+    ctx.write_tree()
         .apply_update(update, &mut events_gen);
     events_gen.into_result().events
 }
 
 fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)> {
     let events = collect_events(ctx, update);
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
         events
         .into_iter()
         .filter_map(|ev| match ev {
@@ -65,7 +60,8 @@ fn notifications(ctx: &Rc<Context>, update: TreeUpdate) -> Vec<(NodeId, String)>
                 notification,
             } => {
                 let (local, _) = tree.locate_node(node_id)?;
-                Some((local, notification.to_string()))
+                // SAFETY: `notification` is a non-null AppKit `NSString *` static.
+                Some((local, unsafe { NSString::read_ptr(notification) }))
             }
             _ => None,
         })
@@ -77,7 +73,7 @@ fn text_selection_changes(
     update: TreeUpdate,
 ) -> Vec<(NodeId, TextSelectionChange)> {
     let events = collect_events(ctx, update);
-    let tree = ctx.tree.borrow();
+    let tree = ctx.read_tree();
         events
         .into_iter()
         .filter_map(|ev| match ev {
@@ -157,32 +153,26 @@ fn update_single_line_selection(
     )
 }
 
-fn user_info_usize(
-    dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
-    key: &str,
-) -> Option<usize> {
+fn user_info_usize(dict: &NSMutableDictionary, key: &str) -> Option<usize> {
     let ns_key = NSString::from_str(key);
-    let obj = dict.objectForKey(&ns_key)?;
-    let is_number: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
-    assert!(is_number.as_bool(), "expected NSNumber for key {key}");
-    let number = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
-    Some(number.as_usize())
+    let obj = dict.object_for_str_key(&ns_key)?;
+    // SAFETY: `obj` is a live Objective-C object read from `userInfo`.
+    let is_number: BOOL = unsafe { msg_send![&obj, isKindOfClass: ptr::from_ref(class!(NSNumber))] };
+    assert!(from_objc_bool(is_number), "expected NSNumber for key {key}");
+    // SAFETY: Verified `NSNumber` via `isKindOfClass:` above.
+    let number = unsafe { &*obj.as_ptr().cast::<NSNumber>() };
+    Some(number.unsigned_integer_value())
 }
 
-fn user_info_bool(
-    dict: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
-    key: &str,
-) -> Option<bool> {
+fn user_info_bool(dict: &NSMutableDictionary, key: &str) -> Option<bool> {
     let ns_key = NSString::from_str(key);
-    let obj = dict.objectForKey(&ns_key)?;
-    let is_number: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
-    assert!(is_number.as_bool(), "expected NSNumber for key {key}");
-    let number = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
-    Some(number.as_bool())
+    let obj = dict.object_for_str_key(&ns_key)?;
+    // SAFETY: `obj` is a live Objective-C object read from `userInfo`.
+    let is_number: BOOL = unsafe { msg_send![&obj, isKindOfClass: ptr::from_ref(class!(NSNumber))] };
+    assert!(from_objc_bool(is_number), "expected NSNumber for key {key}");
+    // SAFETY: Verified `NSNumber` via `isKindOfClass:` above.
+    let number = unsafe { &*obj.as_ptr().cast::<NSNumber>() };
+    Some(number.bool_value())
 }
 
 #[test]
@@ -709,7 +699,7 @@ fn long_text_selection_and_edit_metadata() {
 #[test]
 fn user_info_dictionary_populates_expected_ax_keys() {
     let ctx = make_single_line_input("hello world", &[6], 0, 0, NodeId(1));
-    let full_id = ctx.tree.borrow().focus().unwrap().id();
+    let full_id = ctx.read_tree().focus().unwrap().id();
     let platform_node = ctx.get_or_create_platform_node(full_id);
 
     // Selection move dictionary: no AXTextEditType key.
@@ -742,13 +732,9 @@ fn user_info_dictionary_populates_expected_ax_keys() {
     assert_eq!(user_info_usize(&dict, AX_TEXT_EDIT_TYPE_KEY), None);
     let elem_key = NSString::from_str(AX_TEXT_CHANGE_ELEMENT_KEY);
     let elem = dict
-        .objectForKey(&elem_key)
+        .object_for_str_key(&elem_key)
         .expect("AXTextChangeElement must be populated");
-    let platform_obj: &AnyObject = &platform_node;
-    assert!(std::ptr::eq(
-        &*elem as *const AnyObject,
-        platform_obj as *const AnyObject
-    ));
+    assert!(ptr::eq(elem.as_ptr(), platform_node.as_objc_ptr()));
 
     // Edit dictionary: includes AXTextEditType and changed focus/sync flags.
     let edit_change = TextSelectionChange {

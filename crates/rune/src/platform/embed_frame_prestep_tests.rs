@@ -24,6 +24,7 @@ struct PreStepState {
     show_blur: bool,
     switch_blend: bool,
     capture_on_poll: bool,
+    wake_span_secs: Option<f64>,
 }
 
 struct MockPreStepSurface {
@@ -49,6 +50,7 @@ struct MockPreStepSurface {
     post_step_upgrades: u32,
     #[cfg(not(target_arch = "wasm32"))]
     detailed_copy_src_log: bool,
+    present_advance_secs: f64,
     presented_instances: Vec<usize>,
     log: Vec<String>,
 }
@@ -65,13 +67,16 @@ impl MockPreStepSurface {
             }
             root
         }
-        fn poll(s: &mut PreStepState, _: f64, tx: &mut Tx) -> bool {
+        fn poll(s: &mut PreStepState, clock: f64, tx: &mut Tx) -> bool {
             s.polls += 1;
             if std::mem::take(&mut s.switch_blend) {
                 tx.set_srgb_blend(false);
             }
             if std::mem::take(&mut s.capture_on_poll) {
                 tx.capture_frame(|_: &mut PreStepState, _, _| {});
+            }
+            if let Some(span) = s.wake_span_secs {
+                tx.wake_at(clock + span);
             }
             false
         }
@@ -113,6 +118,7 @@ impl MockPreStepSurface {
             post_step_upgrades: 0,
             #[cfg(not(target_arch = "wasm32"))]
             detailed_copy_src_log: false,
+            present_advance_secs: 0.0,
             presented_instances: Vec::new(),
             log: Vec::new(),
         }
@@ -252,6 +258,12 @@ impl EmbedSurface for MockPreStepSurface {
 
     fn submit_and_present(&mut self, prepared: u32) -> Instant {
         self.log.push(format!("present:{prepared}"));
+        if self.present_advance_secs > 0.0
+            && let Some(clock) = self.rt.core_mut().frame.test_clock_mut()
+        {
+            let next = clock.now() + self.present_advance_secs;
+            clock.seek(next);
+        }
         crate::time::now()
     }
 
@@ -828,10 +840,10 @@ fn android_frame_is_unchanged_rejects_animating_repaints_async_shaders_and_captu
     let mut presented = None;
     Presented::record_surface(&mut presented, rt.core(), &cfg, ps, false);
 
-    // Baseline resting identical frame skips cleanly.
+    // Baseline resting identical frame (including idle compositor with compositor_active == false) skips cleanly.
     assert!(android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
 
-    // Must never skip when surface is unpresented, has compositor, GPU is lost, animating, or async shaders pending/settled.
+    // Must never skip when surface is unpresented, compositor is active, GPU is lost, animating, or async shaders pending/settled.
     assert!(!android_frame_is_unchanged(false, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
     assert!(!android_frame_is_unchanged(true, true, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
     assert!(!android_frame_is_unchanged(true, false, true, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
@@ -853,4 +865,71 @@ fn android_frame_is_unchanged_rejects_animating_repaints_async_shaders_and_captu
     rt.frame(0.0);
     assert!(rt.core().paint_count() > paints_before);
     assert!(!android_frame_is_unchanged(true, false, false, false, false, false, presented.as_ref(), rt.core(), &cfg, ps));
+}
+
+#[test]
+fn slow_frame_preserves_frame_clock_wake_span_for_ios_120hz_pause_decision() {
+    use crate::machine::Attempt;
+    use crate::platform::ios::machine::{self, Effect, Event, LinkState, State};
+
+    let start = crate::time::now();
+    let mut surface = MockPreStepSurface::new(start);
+    surface.rt.core_mut().frame.set_test_clock(crate::ManualClock::new(60.0));
+    surface.rt.core_mut().frame.test_clock_mut().unwrap().seek(1.0);
+    surface.rt.state.wake_span_secs = Some(1.0 / 30.0);
+    surface.present_advance_secs = 0.020;
+    surface.acquires = VecDeque::from([Acquire::Ready(1)]);
+
+    let summary = run_embed_frame_at(&mut surface, Some(start + FRAME_60HZ));
+    assert!(summary.drew && !summary.animating);
+
+    let expected_span = 1.0 / 30.0;
+    let expected_remaining = expected_span - 0.020;
+    let wake_from_clock = summary
+        .wake_from_clock_secs
+        .expect("wake_from_clock_secs must record full 30 Hz span from frame clock");
+    let wake_after = summary
+        .wake_after_secs
+        .expect("wake_after_secs must reflect remaining wall time after 20 ms render/present");
+    assert!((wake_from_clock - expected_span).abs() < 1e-6, "got wake_from_clock={wake_from_clock}");
+    assert!((wake_after - expected_remaining).abs() < 1e-6, "got wake_after={wake_after}");
+
+    // Feed the summary into iOS's 120 Hz ProMotion state machine: it must compare the 33.3 ms
+    // frame-clock span against the 120 Hz threshold (~10.42 ms), stop CADisplayLink, and arm the
+    // wake timer for the remaining post-frame delay (~13.33 ms).
+    let p120 = 1.0 / 120.0;
+    let mut ios = State::default();
+    let _ = machine::step(
+        &mut ios,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [0.0; 4],
+        },
+    );
+    let _ = machine::step(
+        &mut ios,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(100.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    let fx: Vec<Effect> = machine::step(
+        &mut ios,
+        Event::FrameDone {
+            animating: summary.animating,
+            wake_after_secs: summary.wake_after_secs,
+            wake_from_clock_secs: summary.wake_from_clock_secs,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(ios.link, LinkState::Stopped);
+    match fx.as_slice() {
+        [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt: Attempt(1), secs }] => {
+            assert!((*secs - expected_remaining).abs() < 1e-6, "expected ~{expected_remaining}, got {secs}");
+        }
+        other => panic!("expected StopDisplayLink + ScheduleWakeAfter, got {other:?}"),
+    }
 }

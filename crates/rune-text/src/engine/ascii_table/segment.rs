@@ -2,10 +2,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ASCII_START, AsciiShapeTable, has_byte};
+use super::context::normalize_byte;
+use super::{ASCII_END, ASCII_START, AsciiShapeTable, has_byte};
 
-const INLINE_DIRTY_SPANS: usize = 8;
-const MAX_DIRTY_SPANS: usize = 512;
+pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
+pub(crate) const MAX_DIRTY_SPANS: usize = 512;
 const MAX_RAW_DIRTY_SPANS: usize = 8_192;
 const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
 const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
@@ -32,7 +33,7 @@ impl SegmentPlan {
 
 impl AsciiShapeTable {
     /// Plans padded dirty spans for a plain-ASCII run that missed whole-run [`Self::can_shape`]
-    /// solely due to contextual/ligature pairs in `fallback_next_mask`.
+    /// solely due to contextual/ligature triggers in `fallback_next_mask` or `context_rules`.
     pub fn plan_segments(
         &self,
         bytes: &[u8],
@@ -51,6 +52,13 @@ impl AsciiShapeTable {
         if (used_mask & self.fallback_first_mask) == 0 || (used_mask & self.fallback_second_mask) == 0 {
             return None;
         }
+        let check_pairs = (used_mask & self.pair_first_mask) != 0
+            && (used_mask & self.pair_second_mask) != 0;
+        let ctx_rules = self.context_rules.as_deref();
+        let (active_ctx, active_in0) = ctx_rules.map_or((0, 0), |ctx| ctx.active_for(used_mask));
+        if !check_pairs && active_ctx == 0 {
+            return None;
+        }
 
         let raw_max_spans = (n / BYTES_PER_DIRTY_SPAN_BUDGET).clamp(INLINE_DIRTY_SPANS, MAX_RAW_DIRTY_SPANS);
         let pad = usize::from(self.segment_pad);
@@ -58,13 +66,30 @@ impl AsciiShapeTable {
         let mut overflow = Vec::new();
         let (mut len, mut dirty_bytes, mut i) = (0_usize, 0_usize, 0_usize);
 
-        while i + 1 < n {
+        while i < n {
             let b0 = bytes[i];
-            if b0 >= ASCII_START
+            let mut match_len = if check_pairs
+                && i + 1 < n
+                && b0 >= ASCII_START
+                && b0 <= ASCII_END
+                && bytes[i + 1] < 128
                 && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], bytes[i + 1])
             {
+                2
+            } else {
+                0
+            };
+            if active_ctx != 0
+                && let Some(ctx) = ctx_rules
+            {
+                let nb = normalize_byte(b0);
+                if nb >= ASCII_START && nb <= ASCII_END && has_byte(active_in0, nb) {
+                    match_len = match_len.max(ctx.max_match_input_len_at(bytes, i, active_ctx));
+                }
+            }
+            if match_len > 0 {
                 let start = i.saturating_sub(pad);
-                let end = (i + 2).saturating_add(pad).min(n);
+                let end = i.saturating_add(match_len).saturating_add(pad).min(n);
                 let (s32, e32) = (start as u32, end as u32);
                 if len > 0 {
                     let last = if overflow.is_empty() { &mut inline[len - 1] } else { &mut overflow[len - 1] };
@@ -78,7 +103,13 @@ impl AsciiShapeTable {
                         continue;
                     }
                 }
-                dirty_bytes += end - start;
+                if len == raw_max_spans {
+                    return None;
+                }
+                let next_dirty_bytes = dirty_bytes + (end - start);
+                if len >= INLINE_DIRTY_SPANS && next_dirty_bytes > n / 2 {
+                    return None;
+                }
                 if len < INLINE_DIRTY_SPANS {
                     inline[len] = (s32, e32);
                 } else {
@@ -86,19 +117,22 @@ impl AsciiShapeTable {
                         overflow.reserve(INLINE_DIRTY_SPANS * 2);
                         overflow.extend_from_slice(&inline);
                     }
-                    if len >= raw_max_spans || dirty_bytes > n / 2 { return None; }
                     overflow.push((s32, e32));
                 }
                 len += 1;
+                dirty_bytes = next_dirty_bytes;
             }
             i += 1;
         }
         if len == 0 { return None; }
-        if overflow.len() > MAX_DIRTY_SPANS {
+        if len > MAX_DIRTY_SPANS {
             dirty_bytes = coalesce_dirty_spans(&mut overflow, n)?;
             len = overflow.len();
+        } else if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
+            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
+        {
+            return None;
         }
-        if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES { return None; }
         Some(SegmentPlan { inline, overflow, len, dirty_bytes })
     }
 }

@@ -20,40 +20,7 @@ pub(super) fn step_static_scale(
     moving
 }
 
-#[inline(always)]
-pub(super) fn update_sticky_frame(
-    sticky_frame: &mut inh::StickyFrameTable,
-    i: usize,
-    n: &Node,
-    inset: [f32; 4],
-    raw_edges: [f32; 4],
-) {
-    let sc_y = n.scroll.is_some() && n.scroll_axes.y();
-    let sc_x = n.scroll.is_some() && n.scroll_axes.x();
-    let is_anc = sticky_frame.is_ancestor(i);
-    if !sc_y && !sc_x && !is_anc {
-        sticky_frame.set_from_parent_band(i, n.parent());
-        return;
-    }
-    let up = n.parent().map_or(sticky::UNBOUNDED, |pr| sticky_frame[pr]);
-    // Content scrolls without end on a viewport's scrolling axes; non-scrolling axes
-    // bound sticky children to this node's content box (needed only on sticky ancestors).
-    let v = if sc_y {
-        [raw_edges[1], raw_edges[3], f32::NEG_INFINITY, f32::INFINITY]
-    } else if is_anc {
-        [up[0], up[1], raw_edges[1] + inset[1], raw_edges[3] - inset[3]]
-    } else {
-        [up[0], up[1], f32::NEG_INFINITY, f32::INFINITY]
-    };
-    let x = if sc_x {
-        [raw_edges[0], raw_edges[2], f32::NEG_INFINITY, f32::INFINITY]
-    } else if is_anc {
-        [up[4], up[5], raw_edges[0] + inset[0], raw_edges[2] - inset[2]]
-    } else {
-        [up[4], up[5], f32::NEG_INFINITY, f32::INFINITY]
-    };
-    sticky_frame.set(i, [v[0], v[1], v[2], v[3], x[0], x[1], x[2], x[3]]);
-}
+pub(super) use super::cold::{rebase_screen_box, update_sticky_frame};
 
 /// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
 /// Returns `[None, None]` in O(1) without touching the animation store when `n` has neither live
@@ -596,7 +563,7 @@ impl crate::runtime::tracks::MotionState {
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
 pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -613,7 +580,7 @@ pub(in crate::runtime) fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
 /// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
 #[inline]
 pub(super) fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
-    let has_press = n.handlers.get().is_some_and(|h| h.press_scale.is_some());
+    let has_press = has_uniform_press_scale(scene, n);
     let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
         (c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -711,37 +678,6 @@ pub(super) fn resolve_screen_scale_at(
     } else {
         (ScreenFit::Scaled, own_sc, sc, scale_motion)
     }
-}
-
-/// Rebases a [`ScreenFit::Box`] node's cancelled ancestor scale into a pure translation so it and
-/// its subtree snap and paint in screen units without inheriting an ancestor's settling snap layer.
-#[inline]
-pub(super) fn rebase_screen_box(
-    inh_mods: &mut Vec<inh::InhMod>,
-    pinh: &mut Inh,
-    pcold: &mut InhCold,
-    centre: [f32; 2],
-    centre_to: [f32; 2],
-    sc: f32,
-    target_ratio: f32,
-) -> ([f32; 2], [f32; 2]) {
-    let shift = [centre_to[0] - centre[0], centre_to[1] - centre[1]];
-    if shift != [0.0; 2] {
-        pinh.dx += shift[0];
-        pinh.dy += shift[1];
-        pcold.snap_parent = None;
-    }
-    let mut m = *inh::resolve_inh_mod(pinh, inh_mods);
-    m.scale = target_ratio;
-    pinh.mod_id = inh::store_inh_mod_in(inh_mods, pinh.mod_id, m);
-    pinh.set_held_moving(false);
-    pcold.snap_layer = 0;
-    pcold.has_exact_anchor = false;
-    let anchor = if (sc - 1.0).abs() > 1e-5 { centre_to } else { [0.0; 2] };
-    (pcold.anchor, pcold.anchor_to) = (anchor, anchor);
-    pcold.still = (target_ratio, anchor, anchor);
-    pcold.held = (target_ratio, anchor, anchor);
-    (anchor, anchor)
 }
 
 /// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).

@@ -50,12 +50,16 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let mut members: Vec<Box<dyn Member>> = windows.into_iter().enumerate()
         .map(|(i, w)| w.desktop(&args, i == scene_index, scale))
         .collect::<Result<_, _>>()?;
-    for m in &mut members { m.start(&desktop); }
+    let clipboard = rune_transfer::clipboard::memory();
+    for m in &mut members {
+        m.use_clipboard(&clipboard);
+        m.start(&desktop);
+    }
     let Timeline { fps, dt, start_frame, frames, snap_frame, tree_frames, last_frame } = timeline;
     let n = members.len();
     let mut desk = Desk {
         members, opened_on_frame: vec![None; n], z: (0..n).collect(), focus: Focus::of(None, true),
-        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, script_prefs: Default::default(),
+        pointer: Pointer::Out, files: Files::None, origin: (primary[0], primary[1]), scale, clipboard, script_prefs: Default::default(),
     };
     let members = &desk.members;
     desk.z.sort_by_key(|&i| members[i].z_rank());
@@ -97,13 +101,12 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             (gpu, need_overlay.then_some(renderer))
         }
         None => {
-            let (gpu, overlay_renderer) = Gpu::for_headless_setup(features, |gpu| {
+            Gpu::for_headless_setup(features, |gpu| {
                 let mut renderer = Renderer::try_new_classified(&gpu.device, OFFSCREEN_FORMAT_LINEAR)
                     .map_err(crate::render::SurfaceSetupError::from_shader)?;
                 renderer.set_srgb_blend(false);
                 Ok(need_overlay.then_some(renderer))
-            }).map_err(|e| StartError::Headless(e.message))?;
-            (Arc::new(gpu), overlay_renderer)
+            }).map_err(|e| StartError::Headless(e.message))?
         }
     };
     let max = gpu.device.limits().max_texture_dimension_2d;
@@ -222,6 +225,10 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::Reopen => desk.reopen(&args, accessory, &desktop, real_t, Some(k), &mut selected)?,
                 Kind::Power(event) => for member in &mut desk.members { member.power_hook(*event); },
                 Kind::ClipboardChange => for member in &mut desk.members { member.clipboard_change_hook(); },
+                Kind::Clipboard(content) => {
+                    crate::clipboard::register_clipboard();
+                    desk.clipboard.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
+                }
                 Kind::Prefer(p) => { let patch = crate::tooling::LivePrefs::from_prefer(*p); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::TextScale(s) => { let patch = crate::tooling::LivePrefs::from_text_scale(*s); desk.script_prefs.merge_from(patch); for m in &mut desk.members { m.apply_prefs(patch); } }
                 Kind::CloseRequest => {
@@ -344,6 +351,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
         }
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         comp.draw(&mut enc, &target, drawn.iter().map(|&(i, shadow, srgb)| (slots[i].as_ref().unwrap(), shadow, srgb)));
+        let mut overlay_drawn = false;
         if let Some((ov, ui)) = overlay.as_mut() {
             let app_dark = key.and_then(|i| desk.members[i].backdrop_dark()).unwrap_or(dark);
             let ort = ov.frame(real_t, step, app_dark);
@@ -352,6 +360,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 ui.set_element_shaders(ort.element_shaders()); ui.set_layer_masks(ort.layer_masks()); ui.set_layer_motion_blurs(ort.layer_motion_blurs()); ui.set_layer_drop_shadows(ort.layer_drop_shadows()); ui.set_backdrop_filters(ort.backdrop_filters()); ui.set_effect_backdrops(ort.effect_backdrops());
                 ui.prepare_ui(&gpu.device, &gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                 ui.draw_over(&mut enc, &target.view);
+                overlay_drawn = true;
             }
         }
         let in_range = k >= start_frame && k < start_frame + frames;
@@ -368,6 +377,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             for (shot, px) in readback.try_make_room(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
             readback.copy_texture(&mut enc, target.texture(), shot);
         }
+        if overlay_drawn && let Some((_, ui)) = overlay.as_ref() { ui.before_submit(&mut enc); }
         in_flight.push(gpu.queue.submit([enc.finish()]));
         if want_pixels { readback.submitted(); }
         let ms = frame_start.elapsed().as_secs_f64() * 1000.0;

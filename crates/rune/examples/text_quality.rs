@@ -1,5 +1,5 @@
 //! Headless S5 raster oracle. Export the exact shaped glyph IDs/positions for CoreText.
-use parley::PositionedLayoutItem;
+use rune::text::{BrokenParagraph, PositionedItem};
 use rune::color::hex;
 use rune::render::{Gpu, Instance, NO_CLIP, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, write_png};
 use rune::text::{ATLAS_SIZE, TextSystem};
@@ -7,11 +7,11 @@ use rune::{Family, TextStyle};
 use serde_json::json;
 use std::path::Path;
 
-// Experimental skrifa+zeno oracle, independent of the production atlas/cache. Used only when
+// Experimental skrifa + rune-svg oracle, independent of the production atlas/cache. Used only when
 // OUT FONT FAMILY HINT EMBOLDEN is supplied; HINT is auto/on/off, EMBOLDEN in device px.
 #[allow(clippy::too_many_arguments)]
 fn experimental(
-    layout: &parley::Layout<rune::text::Ink>,
+    layout: &BrokenParagraph,
     scale: f32,
     origin: [f32; 2],
     hint: &str,
@@ -23,7 +23,9 @@ fn experimental(
     use skrifa::MetadataProvider;
     use skrifa::instance::{LocationRef, NormalizedCoord, Size};
     use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target};
-    use zeno::{Command, Format, Mask, Origin, Scratch, Stroke, Vector};
+    use rune_svg::aaa::{Mask, Scratch, Style};
+    use rune_svg::path_stroke::Stroke;
+    use rune_svg::{Command, Format, Origin, Vector};
     struct Pen(Vec<Command>);
     impl OutlinePen for Pen {
         fn move_to(&mut self, x: f32, y: f32) { self.0.push(Command::MoveTo([x, y].into())); }
@@ -41,13 +43,13 @@ fn experimental(
     };
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else {
+            let PositionedItem::GlyphRun(gr) = item else {
                 continue;
             };
             let run = gr.run();
             let font = run.font();
-            let font = skrifa::FontRef::from_index(font.data.as_ref(), font.index).unwrap();
-            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(c.to_bits())).collect();
+            let font = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).unwrap();
+            let coords: Vec<NormalizedCoord> = run.normalized_coords().iter().map(|c| NormalizedCoord::from_bits(*c)).collect();
             let outlines = font.outline_glyphs();
             let hinter = do_hint.then(|| {
                 let opts = HintingOptions {
@@ -74,41 +76,18 @@ fn experimental(
                 let offset = Vector::new(x.fract() - embolden, -embolden);
                 let mut data = Vec::new();
                 let p = if embolden > 0.0 {
-                    let (mut stroke_data, sp) = Mask::with_scratch(&pen.0[..], &mut scratch)
+                    Mask::with_scratch(&pen.0[..], &mut scratch)
                         .format(Format::Alpha)
                         .origin(Origin::BottomLeft)
-                        .style(Stroke::new(embolden * 2.0))
+                        .style(Style::Embolden(Stroke::new(embolden * 2.0)))
                         .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|_, _, _| {})
-                        .render();
-                    let (fill_data, fp) = Mask::with_scratch(&pen.0[..], &mut scratch)
-                        .format(Format::Alpha)
-                        .origin(Origin::BottomLeft)
-                        .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|_, _, _| {})
-                        .render();
-                    let (dx, dy) = (fp.left - sp.left, sp.top - fp.top);
-                    for r in 0..fp.height as i32 {
-                        for c in 0..fp.width as i32 {
-                            let (tx, ty) = (c + dx, r + dy);
-                            if tx >= 0 && ty >= 0 && tx < sp.width as i32 && ty < sp.height as i32 {
-                                let dst = &mut stroke_data[(ty * sp.width as i32 + tx) as usize];
-                                *dst = (*dst).max(fill_data[(r * fp.width as i32 + c) as usize]);
-                            }
-                        }
-                    }
-                    data = stroke_data;
-                    sp
+                        .render_into_vec(&mut data)
                 } else {
                     Mask::with_scratch(&pen.0[..], &mut scratch)
                         .format(Format::Alpha)
                         .origin(Origin::BottomLeft)
                         .offset(offset)
-                        .render_offset(offset)
-                        .inspect(|fmt, w, h| data.resize(fmt.buffer_size(w, h), 0))
-                        .render_into(&mut data[..], None)
+                        .render_into_vec(&mut data)
                 };
                 if p.width == 0 || p.height == 0 {
                     continue;
@@ -211,7 +190,7 @@ fn main() {
                 let mut glyphs = Vec::new();
                 for line in layout.lines() {
                     for item in line.items() {
-                        let PositionedLayoutItem::GlyphRun(gr) = item else {
+                        let PositionedItem::GlyphRun(gr) = item else {
                             continue;
                         };
                         let mut rel = gr.offset();
@@ -254,7 +233,7 @@ fn main() {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut encoder, &target.view, bg.premul(1.0));
             target.copy(&mut encoder);
-            gpu.queue.submit([encoder.finish()]);
+            renderer.submit(&gpu.queue, encoder);
             let name = format!("{}-{}x", if dark { "dark" } else { "light" }, scale);
             write_png(
                 &out.join(format!("rune-{name}.png")),
@@ -367,7 +346,7 @@ fn main() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &sweep.view, [0.0, 0.0, 0.0, 1.0]);
         sweep.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         write_png(
             &out.join(format!("phases-{scale}x.png")),
             sw,

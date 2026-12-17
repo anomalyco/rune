@@ -15,6 +15,8 @@ pub(in crate::runtime) fn on() -> bool {
 impl RuntimeCore {
     /// Paints the frame again with every text's raster path and cached glyph runs forgotten,
     /// and reports the glyphs that differ, then any resting glyph that magnifies its mask.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn check_resting_raster(&mut self) {
         let settled = glyphs(&self.instances);
         self.text.forget_raster_state();

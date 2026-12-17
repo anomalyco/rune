@@ -2,21 +2,23 @@
 //! line retrieval, and CNG SHA-256 file hashing.
 
 use std::path::Path;
+use std::ptr;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Diagnostics::ToolHelp::{
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
+use rune_win32::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{
+use rune_win32::Win32::System::Environment::GetCommandLineW;
+use rune_win32::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
     WM_CLOSE,
 };
-use windows::core::{BOOL, PWSTR};
+use rune_win32::core::BOOL;
 
 use super::scheme::same_path;
 
@@ -35,12 +37,18 @@ fn tick_ms() -> u64 {
 /// Returns the process's raw UTF-16 command line via `GetCommandLineW`.
 #[allow(unsafe_code)]
 pub fn raw_command_line() -> Option<String> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCommandLineW() -> windows::core::PCWSTR;
-    }
     // SAFETY: Windows owns the NUL-terminated command line string for the process lifetime.
-    unsafe { GetCommandLineW().to_string().ok() }
+    unsafe {
+        let cmd = GetCommandLineW();
+        if cmd.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *cmd.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16(std::slice::from_raw_parts(cmd, len)).ok()
+    }
 }
 
 /// Hashes an open file using Windows CNG SHA-256, reusing the caller's 64 KiB scratch buffer.
@@ -51,7 +59,6 @@ pub fn file_sha256(
 ) -> std::io::Result<[u8; 32]> {
     use std::ffi::c_void;
     use std::io::{self, Read as _};
-    use std::ptr;
 
     type Handle = *mut c_void;
     #[link(name = "bcrypt")]
@@ -146,22 +153,21 @@ fn running_images(matches: &dyn Fn(&str) -> bool) -> Vec<u32> {
     let mut found = Vec::new();
     // SAFETY: walks an owned ToolHelp32 snapshot closed before return; `dwSize` is initialized.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
             return found;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snap, &raw mut entry).is_ok();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &raw mut entry) != 0;
         while more {
             let pid = entry.th32ProcessID;
             if pid != me && image(pid).as_deref().is_some_and(matches) {
                 found.push(pid);
             }
-            more = Process32NextW(snap, &raw mut entry).is_ok();
+            more = Process32NextW(snap, &raw mut entry) != 0;
         }
-        CloseHandle(snap).ok();
+        CloseHandle(snap);
     }
     found
 }
@@ -179,9 +185,12 @@ fn starts_with_folded(path: &str, lower_prefix: &str) -> bool {
 fn image(pid: u32) -> Option<String> {
     // SAFETY: opens a query-only handle to `pid` and closes it once before returning.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
         let name = image_name(process);
-        CloseHandle(process).ok();
+        CloseHandle(process);
         name
     }
 }
@@ -191,15 +200,17 @@ fn image_name(process: HANDLE) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     // SAFETY: `process` is a valid query handle and `buf` outlives the call.
-    unsafe {
+    if unsafe {
         QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
+            buf.as_mut_ptr(),
             &raw mut len,
         )
+    } == 0
+    {
+        return None;
     }
-    .ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
@@ -227,7 +238,7 @@ pub fn close_for_install(
     if send_wm_close {
         for hwnd in windows_of(&pids) {
             // SAFETY: posting `WM_CLOSE` to a window handle; a closed window simply fails harmlessly.
-            unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.ok();
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
         }
     }
     if wait_for_exit(&running, grace) {
@@ -236,15 +247,16 @@ pub fn close_for_install(
     for pid in running() {
         // SAFETY: opens query/terminate handle, rechecks image path against PID reuse, and closes it.
         unsafe {
-            if let Ok(process) = OpenProcess(
+            let process = OpenProcess(
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
+                0,
                 pid,
-            ) {
+            );
+            if !process.is_null() {
                 if image_name(process).as_deref().is_some_and(&matches) {
-                    TerminateProcess(process, 1).ok();
+                    TerminateProcess(process, 1);
                 }
-                CloseHandle(process).ok();
+                CloseHandle(process);
             }
         }
     }
@@ -277,14 +289,15 @@ fn windows_of(pids: &[u32]) -> Vec<HWND> {
         // SAFETY: `walk` points to the stack-local `Walk` passed to `EnumWindows`, valid for the
         // entire synchronous enumeration.
         unsafe {
-            let walk = &mut *(walk.0 as *mut Walk<'_>);
+            let walk = &mut *ptr::with_exposed_provenance_mut::<Walk<'_>>(walk as usize);
             let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
-            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
-            if walk.pids.contains(&pid) && IsWindowVisible(hwnd).as_bool() && !owned {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            let owner = GetWindow(hwnd, GW_OWNER);
+            let owned = !owner.is_null() && owner != INVALID_HANDLE_VALUE;
+            if walk.pids.contains(&pid) && IsWindowVisible(hwnd) != 0 && !owned {
                 walk.found.push(hwnd);
             }
-            BOOL(1)
+            1
         }
     }
     let mut walk = Walk {
@@ -292,6 +305,6 @@ fn windows_of(pids: &[u32]) -> Vec<HWND> {
         found: Vec::new(),
     };
     // SAFETY: `each` only mutates `walk`, which lives on this stack frame until `EnumWindows` returns.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut walk as isize)) }.ok();
+    unsafe { EnumWindows(Some(each), (&raw mut walk).expose_provenance() as isize) };
     walk.found
 }

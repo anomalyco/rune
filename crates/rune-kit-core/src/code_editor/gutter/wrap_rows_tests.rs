@@ -152,7 +152,11 @@ fn incremental_visual_rows_matches_full_measure_and_remeasures_only_changed_line
     // 8. Width resize invalidates cleanly and matches full reference at new width.
     let narrow_w = 95.0;
     let got_narrow = visual_rows_per_logical_line(&doc_tail, lines.len(), style, narrow_w, false, None);
-    assert_eq!(take_measured_logical_lines(), lines.len(), "width resize re-measures all lines");
+    let m_narrow = take_measured_logical_lines();
+    assert!(
+        m_narrow > 0 && m_narrow <= 2 * lines.len(),
+        "unbracketed narrow measures stepped floor + wrapped candidates (got {m_narrow})",
+    );
     assert_eq!(&*got_narrow, &reference_rows(&doc_tail, lines.len(), style, narrow_w, false, None));
 
     // 9. `wrap_anywhere` toggle invalidates cleanly and matches full reference.
@@ -217,6 +221,7 @@ fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
             explicit_width: None,
             active_line: Some(35),
             wrap_width: Some(160.0),
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,

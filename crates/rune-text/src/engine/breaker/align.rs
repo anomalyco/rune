@@ -6,9 +6,10 @@
 
 use rune_core::fx::FxHashMap;
 
-use super::super::shaped::{LogicalItem, ShapedParagraph};
+use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
-use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason};
+use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
+use super::step::{KeepPrevCursor, has_zero_keep_next_in, is_horizontal_ws};
 use super::{LineExtra, LineRecord, PendingItem};
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
@@ -51,10 +52,27 @@ pub fn plan_total_fit(
     let mut out = FxHashMap::default();
     let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
     let mut para_idx = 0_usize;
+    let mut glue_next = false;
+    let mut keep_prev = KeepPrevCursor::new(shaped);
+    let mut no_wrap = NoWrapCursor::new(cfg.no_wrap_ranges);
+    let has_zero_keep_next = shaped.inline_boxes.iter().any(|b| {
+        b.inline_box.is_transparent_overlay() && b.inline_box.keep_with_next
+    });
 
-    for &item in &shaped.logical_items {
+    for (item_pos, &item) in shaped.logical_items.iter().enumerate() {
         match item {
-            LogicalItem::InlineBox(bi) => para.ink(shaped.inline_boxes[bi as usize].inline_box.width),
+            LogicalItem::InlineBox(bi) => {
+                let ib = shaped.inline_boxes[bi as usize].inline_box;
+                if ib.kind == InlineBoxKind::OutOfFlow || ib.is_transparent_overlay() {
+                    continue;
+                }
+                para.ink(ib.width);
+                if ib.keep_with_next {
+                    glue_next = true;
+                } else if !ib.transparent_break {
+                    glue_next = false;
+                }
+            }
             LogicalItem::TextRun(ri) => {
                 let run = &shaped.runs[ri as usize];
                 let (mut ci, end) = (run.cluster_start as usize, run.cluster_end as usize);
@@ -67,13 +85,29 @@ pub fn plan_total_fit(
                         para.finish(para_idx, &room_for, &mut out);
                         para = FitBuilder::new(cfg.base_narrowing, cfg.options);
                         para_idx += 1;
+                        glue_next = false;
                     } else if c.is_space_or_nbsp() {
-                        let at = c.byte_start as usize;
-                        let breaks = text.as_bytes().get(at) == Some(&b' ')
-                            && !cfg.no_wrap_ranges.iter().any(|&(s, e)| s <= at && at + 1 < e);
+                        let cr = shaped.cluster_byte_range(ci);
+                        if has_zero_keep_next && has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                            glue_next = true;
+                        }
+                        let at = cr.start;
+                        let breaks = !glue_next
+                            && text.as_bytes().get(at) == Some(&b' ')
+                            && !no_wrap.contains_space(at)
+                            && !keep_prev.at(shaped, item_pos as u32, atom_end as u32);
                         para.space(adv, breaks);
+                    } else if is_horizontal_ws(c.whitespace()) {
+                        if has_zero_keep_next {
+                            let cr = shaped.cluster_byte_range(ci);
+                            if has_zero_keep_next_in(shaped, cr.start, cr.end) {
+                                glue_next = true;
+                            }
+                        }
+                        para.ink(adv);
                     } else {
                         para.ink(adv);
+                        glue_next = false;
                     }
                     ci = atom_end;
                 }
@@ -82,6 +116,74 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
+}
+
+enum NoWrapRanges<'a> {
+    Borrowed(&'a [(usize, usize)]),
+    Owned(Vec<(usize, usize)>),
+}
+
+impl<'a> NoWrapRanges<'a> {
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        let sorted_disjoint = ranges.iter().all(|&(s, e)| s + 1 < e)
+            && ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+        if sorted_disjoint {
+            return Self::Borrowed(ranges);
+        }
+        let mut merged: Vec<(usize, usize)> =
+            ranges.iter().copied().filter(|&(s, e)| s + 1 < e).collect();
+        merged.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut write = 0_usize;
+        for i in 0..merged.len() {
+            let (s, e) = merged[i];
+            if write > 0 && s < merged[write - 1].1 {
+                merged[write - 1].1 = merged[write - 1].1.max(e);
+            } else {
+                merged[write] = (s, e);
+                write += 1;
+            }
+        }
+        merged.truncate(write);
+        Self::Owned(merged)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// Strictly `O(N)` monotonic membership cursor for `no_wrap_ranges` (`s <= at && at + 1 < e`).
+struct NoWrapCursor<'a> {
+    ranges: NoWrapRanges<'a>,
+    idx: usize,
+    last_at: usize,
+}
+
+impl<'a> NoWrapCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        Self { ranges: NoWrapRanges::new(ranges), idx: 0, last_at: 0 }
+    }
+
+    #[inline]
+    fn contains_space(&mut self, at: usize) -> bool {
+        let slice = self.ranges.as_slice();
+        if slice.is_empty() {
+            return false;
+        }
+        if at < self.last_at {
+            self.idx = slice.partition_point(|&(_, e)| e <= at + 1);
+        }
+        self.last_at = at;
+        while self.idx < slice.len() && slice[self.idx].1 <= at + 1 {
+            self.idx += 1;
+        }
+        slice.get(self.idx).is_some_and(|&(s, e)| s <= at && at + 1 < e)
+    }
 }
 
 struct FitBuilder {
@@ -160,6 +262,57 @@ impl FitBuilder {
     }
 }
 
+/// Monotonic forward cursor over [`ShapedParagraph::isolate_events`] scoped to one Stage-2
+/// line-breaking pass, avoiding repeated prefix rescans on wrapped lines.
+#[derive(Default)]
+pub(super) struct IsolateCursor {
+    next_event: usize,
+    depth: usize,
+    #[cfg(test)]
+    pub(super) visits: usize,
+}
+
+impl IsolateCursor {
+    /// Returns whether any bidi isolate (`LRI`, `RLI`, `FSI`) opened before the end of
+    /// `logical_items` remains unclosed. Consumes each isolate event at most once during a
+    /// monotonic line-breaking pass and rewinds safely on non-monotonic queries.
+    pub(super) fn has_unclosed(&mut self, events: &[(u32, i8)], logical_items: &[PendingItem]) -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        let Some(last_c) = logical_items
+            .iter()
+            .filter_map(|&it| match it {
+                PendingItem::Text { cluster_end, .. } => Some(cluster_end),
+                PendingItem::Box { .. } => None,
+            })
+            .max()
+        else {
+            return false;
+        };
+        if self.next_event > 0 && events[self.next_event - 1].0 >= last_c {
+            self.next_event = 0;
+            self.depth = 0;
+        }
+        while let Some(&(ci, delta)) = events.get(self.next_event) {
+            if ci >= last_c {
+                break;
+            }
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            if delta > 0 {
+                self.depth += 1;
+            } else {
+                self.depth = self.depth.saturating_sub(1);
+            }
+            self.next_event += 1;
+        }
+        self.depth > 0
+    }
+}
+
 /// Applies line-local UAX #9 Rule L1 on `logical_items` BEFORE L2 visual reordering: resets
 /// trailing whitespace, isolate initiators, and PDIs at the end of a wrapped line to `para_level`.
 /// Returns `true` if any item's bidi level changed or is non-zero.
@@ -167,48 +320,81 @@ pub(super) fn apply_line_l1(
     shaped: &ShapedParagraph,
     logical_items: &mut Vec<PendingItem>,
     para_level: BidiLevel,
+    is_wrapped: bool,
+    isolate_cursor: &mut IsolateCursor,
 ) -> bool {
-    let mut split_at: Option<(usize, u32)> = None;
-    let mut i = logical_items.len();
-    while i > 0 {
-        i -= 1;
+    if is_wrapped && isolate_cursor.has_unclosed(&shaped.isolate_events, logical_items) {
+        return logical_items.iter().any(|it| match *it {
+            PendingItem::Text { bidi_level, .. } | PendingItem::Box { bidi_level, .. } => bidi_level.to_u8() != 0,
+        });
+    }
+    let mut committed: Option<(usize, u32)> = None;
+    'scan: for i in (0..logical_items.len()).rev() {
         match logical_items[i] {
-            PendingItem::Box { .. } => break,
-            PendingItem::Text { cluster_start, cluster_end, bidi_level, .. } => {
-                let mut first_trailing = cluster_end;
-                while first_trailing > cluster_start {
-                    let prev = first_trailing - 1;
-                    if shaped.is_l1_resettable(prev as usize) {
-                        first_trailing = prev;
-                    } else {
-                        break;
-                    }
+            PendingItem::Box { box_idx, .. } => {
+                let ib = shaped.inline_boxes[box_idx as usize].inline_box;
+                if ib.transparent_break && ib.width == 0.0 {
+                    continue;
                 }
-                if first_trailing == cluster_end {
-                    break;
-                }
-                if first_trailing == cluster_start {
-                    if bidi_level != para_level {
-                        if let PendingItem::Text { bidi_level: ref mut lvl, .. } = logical_items[i] {
-                            *lvl = para_level;
+                break 'scan;
+            }
+            PendingItem::Text { cluster_start, cluster_end, .. } => {
+                let mut cur = cluster_end;
+                while cur > cluster_start {
+                    let prev = cur - 1;
+                    match shaped.l1_class(prev as usize) {
+                        L1Class::Resettable => {
+                            committed = Some((i, prev));
+                            cur = prev;
                         }
+                        L1Class::X9Transparent => {
+                            cur = prev;
+                        }
+                        L1Class::Other => break 'scan,
                     }
-                } else {
-                    if bidi_level != para_level {
-                        split_at = Some((i, first_trailing));
-                    }
-                    break;
                 }
             }
         }
     }
-    if let Some((idx, split_cluster)) = split_at {
-        if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[idx] {
-            logical_items[idx] = PendingItem::Text { run_idx, cluster_start, cluster_end: split_cluster, bidi_level };
-            logical_items.insert(
-                idx + 1,
-                PendingItem::Text { run_idx, cluster_start: split_cluster, cluster_end, bidi_level: para_level },
-            );
+    if let Some((commit_idx, split_cluster)) = committed {
+        for item in &mut logical_items[(commit_idx + 1)..] {
+            match item {
+                PendingItem::Text { bidi_level, .. } => *bidi_level = para_level,
+                PendingItem::Box { box_idx, bidi_level, .. } => {
+                    let ib = shaped.inline_boxes[*box_idx as usize].inline_box;
+                    if ib.transparent_break && ib.width == 0.0 {
+                        *bidi_level = para_level;
+                    }
+                }
+            }
+        }
+        if let PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } = logical_items[commit_idx]
+            && bidi_level != para_level
+        {
+            if split_cluster == cluster_start {
+                logical_items[commit_idx] = PendingItem::Text {
+                    run_idx,
+                    cluster_start,
+                    cluster_end,
+                    bidi_level: para_level,
+                };
+            } else {
+                logical_items[commit_idx] = PendingItem::Text {
+                    run_idx,
+                    cluster_start,
+                    cluster_end: split_cluster,
+                    bidi_level,
+                };
+                logical_items.insert(
+                    commit_idx + 1,
+                    PendingItem::Text {
+                        run_idx,
+                        cluster_start: split_cluster,
+                        cluster_end,
+                        bidi_level: para_level,
+                    },
+                );
+            }
         }
     }
     logical_items.iter().any(|it| match *it {
@@ -228,7 +414,13 @@ pub(super) fn compute_hanging_whitespace(
 
     'outer: for &item in logical_items.iter().rev() {
         match item {
-            PendingItem::Box { .. } => break,
+            PendingItem::Box { box_idx, .. } => {
+                let ib = shaped.inline_boxes[box_idx as usize].inline_box;
+                if ib.transparent_break && ib.width == 0.0 {
+                    continue;
+                }
+                break;
+            }
             PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
                 if bidi_level != para_level { break; }
                 let mut ci = cluster_end as usize;
@@ -266,14 +458,30 @@ pub(super) fn compute_hanging_whitespace(
     (hanging, justify_end, hanging_gaps)
 }
 
-/// Sums exact unsplit atom advances over `start..end`.
+/// Sums exact unsplit atom advances over `start..end`, falling back to per-cluster shares
+/// for ligatures split across style slices so adjacent slices never double-count or drop width.
 pub(super) fn slice_advance(shaped: &ShapedParagraph, start: usize, end: usize) -> f32 {
     let (mut sum, mut ci) = (0.0_f32, start);
+    let total_clusters = shaped.clusters.len();
     while ci < end {
+        if shaped.clusters[ci].is_ligature_cont() {
+            sum += shaped.clusters[ci].advance;
+            ci += 1;
+            continue;
+        }
         let mut atom_end = ci + 1;
-        while atom_end < end && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
-        sum += shaped.atom_raw_advance(ci, atom_end);
-        ci = atom_end;
+        while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
+            atom_end += 1;
+        }
+        if atom_end <= end {
+            sum += shaped.atom_raw_advance(ci, atom_end);
+            ci = atom_end;
+        } else {
+            for c in &shaped.clusters[ci..end] {
+                sum += c.advance;
+            }
+            ci = end;
+        }
     }
     sum
 }
@@ -289,8 +497,35 @@ pub fn align_lines(
     alignment: Alignment,
     options: AlignmentOptions,
 ) {
+    let len = lines.len();
+    align_line_range(
+        shaped,
+        lines,
+        line_byte_ranges,
+        line_extras,
+        0..len,
+        0,
+        default_line_width,
+        alignment,
+        options,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn align_line_range(
+    shaped: &ShapedParagraph,
+    lines: &mut [LineRecord],
+    line_byte_ranges: &[(u32, u32)],
+    line_extras: &mut Vec<LineExtra>,
+    range: std::ops::Range<usize>,
+    extra_sort_start: usize,
+    default_line_width: f32,
+    alignment: Alignment,
+    options: AlignmentOptions,
+) {
     let mut appended_unsorted = false;
-    for (line_idx, line) in lines.iter_mut().enumerate() {
+    for line_idx in range {
+        let line = &mut lines[line_idx];
         let line_byte_start = line_byte_ranges.get(line_idx).map_or(0, |&(s, _)| s);
         let is_rtl = shaped.paragraph_level_at_byte(line_byte_start).is_rtl();
         let extra_pos = line.extra_pos(line_idx as u32, line_extras);
@@ -351,9 +586,28 @@ pub fn align_lines(
         }
     }
     if appended_unsorted {
-        line_extras.sort_unstable_by_key(|e| e.line_index);
-        for (pos, ex) in line_extras.iter().enumerate() {
-            lines[ex.line_index as usize].set_extra_index(pos);
+        line_extras[extra_sort_start..].sort_unstable_by_key(|e| e.line_index);
+        for (pos, ex) in line_extras[extra_sort_start..].iter().enumerate() {
+            lines[ex.line_index as usize].set_extra_index(extra_sort_start + pos);
         }
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    static LAST_ISOLATE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn record_last_isolate_visits(visits: usize) {
+    LAST_ISOLATE_VISITS.with(|c| c.set(visits));
+}
+
+#[cfg(test)]
+pub(super) fn last_isolate_visits() -> usize {
+    LAST_ISOLATE_VISITS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[path = "isolate_tests.rs"]
+mod isolate_tests;

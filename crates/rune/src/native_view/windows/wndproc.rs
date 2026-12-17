@@ -11,24 +11,25 @@ use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
-use windows_sys::Win32::Foundation::{
+use rune_win32::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::System::Threading::GetCurrentProcessId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT, VK_TAB,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GW_HWNDNEXT, GetClientRect,
-    GetWindow, HTTRANSPARENT, HWND_MESSAGE, RegisterClassExW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SetWindowPos, WM_CREATE, WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NCHITTEST,
-    WM_PARENTNOTIFY, WM_SIZE, WNDCLASSEXW,
+    GetWindow, GetWindowThreadProcessId, HTTRANSPARENT, HWND_MESSAGE, RegisterClassExW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetWindowPos, WM_CREATE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_NCDESTROY, WM_NCHITTEST, WM_PARENTNOTIFY, WM_SIZE, WNDCLASSEXW,
 };
 
 use crate::platform::win32::is_live_hwnd;
 
 use super::super::NativeViewId;
 use super::super::focus::{FocusInbox, PlatformFocusEvent};
-use super::plan::classify_tab_key;
+use super::plan::{child_resize_uses_async_pos, classify_tab_key};
 
 /// Cap child-window traversal inside one container to bound degenerate Win32 sibling chains.
 const MAX_DIRECT_CHILDREN: usize = 256;
@@ -225,12 +226,12 @@ pub(super) unsafe fn get_window_long_ptr(hwnd: HWND, index: i32) -> isize {
     #[cfg(target_pointer_width = "64")]
     // SAFETY: caller guarantees `hwnd` is a live window and `index` is a valid Win32 offset.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index)
+        rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index)
     }
     #[cfg(target_pointer_width = "32")]
     // SAFETY: caller guarantees `hwnd` is a live window and `index` is a valid Win32 offset.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize
+        rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize
     }
 }
 
@@ -240,13 +241,42 @@ pub(super) unsafe fn set_window_long_ptr(hwnd: HWND, index: i32, value: isize) -
     #[cfg(target_pointer_width = "64")]
     // SAFETY: caller guarantees `hwnd` is a live thread-owned window and `index` is valid.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value)
+        rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, value)
     }
     #[cfg(target_pointer_width = "32")]
     // SAFETY: caller guarantees `hwnd` is a live thread-owned window and `index` is valid.
     unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, value as i32)
+        rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, value as i32)
             as isize
+    }
+}
+
+/// Resizes a single live direct child `HWND` to `(0, 0, w, h)` in its parent's client area.
+///
+/// Same-process children resize synchronously to stay tear-free with the host container; children
+/// owned by another process receive `SWP_ASYNCWINDOWPOS` so `SetWindowPos` posts the resize
+/// asynchronously when the foreign thread runs on a separate unattached input queue (preventing
+/// synchronous cross-process `SendMessage` stalls during `WM_SIZE` / `WM_PARENTNOTIFY`). Win32
+/// input-queue attachment (explicit `AttachThreadInput` or implicit cross-process parent/child
+/// input attachment) can still synchronize the two threads.
+fn resize_child_hwnd(child: HWND, current_pid: u32, w: i32, h: i32) {
+    let mut child_pid = 0u32;
+    // SAFETY: `GetWindowThreadProcessId` accepts any `HWND` and writes the owning process ID into
+    // `child_pid`, returning `0` if `child` is no longer a live window.
+    let child_tid = unsafe { GetWindowThreadProcessId(child, &raw mut child_pid) };
+    let Some(use_async) = child_resize_uses_async_pos(current_pid, child_tid, child_pid) else {
+        return;
+    };
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if use_async {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
+    // SAFETY: `child` was confirmed live by `GetWindowThreadProcessId`; `SetWindowPos` resizes it
+    // without changing Z-order or stealing activation, passing `SWP_ASYNCWINDOWPOS` across processes
+    // to post asynchronously when input queues are unattached (input-queue attachment can still
+    // synchronize the two threads).
+    unsafe {
+        SetWindowPos(child, ptr::null_mut(), 0, 0, w, h, flags);
     }
 }
 
@@ -262,6 +292,8 @@ pub(super) fn resize_direct_children(container: HWND) {
     }
     let w = rc.right.saturating_sub(rc.left).max(0);
     let h = rc.bottom.saturating_sub(rc.top).max(0);
+    // SAFETY: `GetCurrentProcessId` is a read-only query for the current process ID.
+    let current_pid = unsafe { GetCurrentProcessId() };
     // SAFETY: `GetWindow(container, GW_CHILD)` walks `container`'s direct children on the UI
     // thread; each live child is resized without altering Z-order or activation.
     unsafe {
@@ -270,15 +302,7 @@ pub(super) fn resize_direct_children(container: HWND) {
         while !child.is_null() && count < MAX_DIRECT_CHILDREN {
             let next = GetWindow(child, GW_HWNDNEXT);
             if is_live_hwnd(child) {
-                SetWindowPos(
-                    child,
-                    ptr::null_mut(),
-                    0,
-                    0,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
+                resize_child_hwnd(child, current_pid, w, h);
             }
             child = next;
             count += 1;
@@ -286,7 +310,7 @@ pub(super) fn resize_direct_children(container: HWND) {
     }
 }
 
-fn resize_single_child_to_client(container: HWND, child: HWND) {
+pub(super) fn resize_single_child_to_client(container: HWND, child: HWND) {
     if !is_live_hwnd(container) || !is_live_hwnd(child) {
         return;
     }
@@ -300,18 +324,9 @@ fn resize_single_child_to_client(container: HWND, child: HWND) {
     if w == 0 && h == 0 {
         return;
     }
-    // SAFETY: `child` is a live child `HWND` of `container`; resizes without stealing focus.
-    unsafe {
-        SetWindowPos(
-            child,
-            ptr::null_mut(),
-            0,
-            0,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-        );
-    }
+    // SAFETY: `GetCurrentProcessId` is a read-only query for the current process ID.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    resize_child_hwnd(child, current_pid, w, h);
 }
 
 unsafe extern "system" fn parking_wndproc(

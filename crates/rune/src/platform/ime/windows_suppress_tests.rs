@@ -1,12 +1,12 @@
 //! Windows `RUNI` subclass defense-in-depth gating for IME messages arriving while no editable
 //! field is focused (`cursor_area.is_none()`).
 
-use windows_sys::Win32::UI::Input::Ime::{
+use rune_win32::Win32::UI::Input::Ime::{
     IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_QUERYCHARPOSITION,
     ISC_SHOWUIALL, ISC_SHOWUIALLCANDIDATEWINDOW, ISC_SHOWUICANDIDATEWINDOW,
     ISC_SHOWUICOMPOSITIONWINDOW, ISC_SHOWUIGUIDELINE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
 };

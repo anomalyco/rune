@@ -229,11 +229,12 @@ fn windfoil_lazy_adoption_runs_single_binding_sweep_and_preserves_direct_select(
     atlas.outlines = outlines(1);
     renderer.prepare(device, queue, &mut atlas, &layer, SIZE);
     assert!(renderer.uber.outlines().is_some());
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(atlas.outlines.support(), Support::Drawn);
     assert_eq!(
@@ -427,17 +428,19 @@ fn windfoil_adoption_with_multiple_pages_rebinds_once_and_preserves_texels() {
         "multi-page adoption must run one binding sweep",
     );
     assert_eq!(renderer.layers.binds, binds_before + 1);
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     let ver1_after = renderer
         .layers
@@ -630,18 +633,20 @@ fn first_draw_windfoil_adoption_with_grown_page_zero_and_overflow_rebinds_once()
         "first draw Windfoil adoption with grown page 0 + overflow must transition 0 -> 1",
     );
     assert!(renderer.atlas.height() >= text.atlas.page_rows(0));
-    assert!(
+    assert_eq!(
         renderer
             .atlas
             .usage()
-            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
     assert_eq!(renderer.atlas_pages.len(), 1);
-    assert!(
+    assert_eq!(
         renderer.atlas_pages[0]
             .0
             .usage()
-            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT)
+            .contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT),
+        !renderer.core.uses_cpu_atlas_fills(),
     );
 
     let target = Offscreen::new(device, SIZE.0, SIZE.1);

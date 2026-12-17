@@ -75,10 +75,7 @@ fn resolve_touch_telemetry(id: u64, telemetry: Option<PointerTelemetry>) -> Poin
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn build_touch_event(id: u64, phase: TouchPhase, local: [f32; 2], size: [f32; 2], start: [f32; 2], win: (f32, f32), time: f64, telemetry: PointerTelemetry) -> TouchEvent {
-    TouchEvent {
-        id, phase, x: local[0], y: local[1], w: size[0], h: size[1],
-        start_x: start[0], start_y: start[1], window_x: win.0, window_y: win.1, time, telemetry,
-    }
+    TouchEvent::from_parts(id, phase, local[0], local[1], size[0], size[1], start[0], start[1], win.0, win.1, time, telemetry)
 }
 
 struct EnqueuedContact {
@@ -416,6 +413,17 @@ impl RuntimeCore {
                                     id, path: path.into_boxed_str(), start_local: local, last_local: local, last_size: size,
                                     last_window: (x, y), last_telemetry: ev_telemetry, handler: f,
                                 })));
+                                if self.kbd.armed_space.is_held() {
+                                    let prev = crate::el::take_chain_flags(one);
+                                    let (ran, node_local) = self.disarm_space_in_tx(app, one);
+                                    if ran {
+                                        if node_local { one.local_only = true; }
+                                        crate::el::merge_chain_flags(one, prev);
+                                    } else {
+                                        one.live_only = prev.0;
+                                        one.local_only = !prev.0 && prev.1;
+                                    }
+                                }
                                 return true;
                             }
                         }
@@ -501,8 +509,10 @@ impl RuntimeCore {
         drag_cancelled: &mut bool,
         #[cfg(debug_assertions)] ran_other: &mut bool,
     ) {
-        let replay = std::mem::take(&mut self.pointer.touch.raw.replay);
-        for q in replay {
+        let mut replay = std::collections::VecDeque::from(std::mem::take(&mut self.pointer.touch.raw.replay));
+        let mut cancel_seq = self.pointer.cancel_pointer_seq;
+        let mut carry: Option<Box<capture::GestureOwners>> = None;
+        while let Some(q) = replay.pop_front() {
             if *drag_cancelled {
                 match &q.action {
                     Action::Drag(_, d, _) | Action::DragRepeat(_, d, _) if d.phase != Phase::Down => continue,
@@ -534,6 +544,25 @@ impl RuntimeCore {
                 #[cfg(debug_assertions)] ran_other,
             );
             if self.commit.panic.caught_in_frame() { break; }
+            if self.pointer.cancel_pointer_seq != cancel_seq {
+                cancel_seq = self.pointer.cancel_pointer_seq;
+                if let Some(fresh) = self.pointer.cancelled_gesture_owners.take() {
+                    if let Some(c) = carry.as_deref_mut() {
+                        if matches!(fresh.magnify, capture::GestureOwner::Owned(_)) { c.magnify = fresh.magnify; }
+                        if matches!(fresh.rotate, capture::GestureOwner::Owned(_)) { c.rotate = fresh.rotate; }
+                        if matches!(fresh.touch_wheel, capture::GestureOwner::Owned(_)) { c.touch_wheel = fresh.touch_wheel; }
+                    } else {
+                        carry = Some(fresh);
+                    }
+                }
+                replay.retain_mut(|q| match &mut q.action {
+                    Action::Gesture(chain, g) => g.retain_after_cancel(chain, carry.as_deref_mut()),
+                    _ => true,
+                });
+            }
+        }
+        if carry.is_some() {
+            self.pointer.cancelled_gesture_owners = carry;
         }
     }
 
@@ -543,6 +572,57 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn touch_gesture_active(&self) -> bool {
         self.pointer.touch.state.is_active_gesture() || self.pointer.drags_open > 0
+    }
+
+    /// Whether lifting finger `id` at logical view point `release_pos` ends a scroll gesture or a
+    /// drag/multi-touch gesture that actually moved beyond `TOUCH_SLOP`, so web DOM activation must
+    /// not re-open a dismissed soft keyboard on a previously focused field.
+    ///
+    /// Unlike [`Self::touch_gesture_active`], a `touch_drags_at_once` control that enters
+    /// `Mode::Drag` on touch-down returns `false` while the finger stays within `TOUCH_SLOP`, so a
+    /// deliberate tap on an already-focused custom IME control keeps keyboard activation.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn touch_release_is_moved_gesture(
+        &self,
+        id: u64,
+        release_pos: Option<(f32, f32)>,
+    ) -> bool {
+        if self.pointer.drags_open > 0 {
+            return true;
+        }
+        match &self.pointer.touch.state {
+            TouchState::Single(f) => match f.mode {
+                Mode::Pan { .. } | Mode::Edge { .. } | Mode::SelectDrag | Mode::WindowDragging => {
+                    true
+                }
+                Mode::Drag => {
+                    if !f.extra.is_empty() || self.edit.selectable.phase.drag_active() {
+                        return true;
+                    }
+                    let slop = super::super::touch_machine::TOUCH_SLOP;
+                    let held_moved = self.pointer.press.held().is_some_and(|h| {
+                        h.touch
+                            && (h.moved
+                                || (f.id == id && release_pos.is_some_and(|p| !h.within_slop(p))))
+                    });
+                    let pos_past = (f.pos.0 - f.origin.0).hypot(f.pos.1 - f.origin.1) > slop;
+                    let end_past = f.id == id
+                        && release_pos
+                            .is_some_and(|p| (p.0 - f.origin.0).hypot(p.1 - f.origin.1) > slop);
+                    held_moved || pos_past || end_past
+                }
+                Mode::Pending { .. }
+                | Mode::MultiPending { .. }
+                | Mode::Caught { .. }
+                | Mode::WindowDragPending
+                | Mode::Cancelled
+                | Mode::Absorbed
+                | Mode::Menu => false,
+            },
+            TouchState::TwoFinger(_) => true,
+            TouchState::Idle | TouchState::PostPinch(_) | TouchState::Draining(_) => false,
+        }
     }
 }
 

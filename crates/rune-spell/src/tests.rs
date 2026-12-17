@@ -823,7 +823,7 @@ fn web_misspelled_across_fails_open_when_unchecked_or_trapped() {
 }
 
 #[test]
-fn hunspell_misspelled_with_matches_direct_spellbook_parity() {
+fn hunspell_misspelled_with_matches_direct_rune_hunspell_parity() {
     let aff = b"SET UTF-8\nTRY esianrtolcdugmphbyfvkwz'\nSFX S Y 1\nSFX S 0 s .\n";
     let dic = b"5\nhello\nworld\ncat/S\ndon't\nspelling\n";
     let dict = hunspell::parse(aff, dic).expect("parse test dict");
@@ -955,4 +955,32 @@ fn checked_cache_and_worker_done_queue_balance_spell_caches_gauge() {
     assert_eq!(done.gauge.bytes(), 0);
     drop(done);
     assert!(SPELL_CACHES_GAUGE.get() >= 0, "rune.spell.caches must never underflow");
+}
+
+#[test]
+fn uax29_word_bounds_split_cjk_into_single_chars_skipped_by_checked() {
+    let zh: Vec<(usize, &str)> = word_bounds::split_word_bound_indices("中文").collect();
+    assert_eq!(zh, vec![(0, "中"), (3, "文")]);
+    for &(_, seg) in &zh {
+        assert!(!hunspell::checked(seg), "single CJK ideograph {seg:?} must be skipped by checked()");
+    }
+    assert!(hunspell::misspelled_with("中文", |_| false).is_empty());
+
+    // Mixed Latin + CJK keeps Latin words intact while skipping per-ideograph CJK segments.
+    let mixed = "hello中文helo";
+    let mixed_segs: Vec<(usize, &str)> = word_bounds::split_word_bound_indices(mixed).collect();
+    assert_eq!(mixed_segs, vec![(0, "hello"), (5, "中"), (8, "文"), (11, "helo")]);
+    let bad = hunspell::misspelled_with(mixed, |w| w == "hello");
+    assert_eq!(bad, vec![(11, 15)]);
+
+    // Hiragana and Thai also split per character under pure UAX #29 WB999.
+    let hira: Vec<&str> = word_bounds::split_word_bound_indices("ひらがな").map(|(_, s)| s).collect();
+    assert_eq!(hira, vec!["ひ", "ら", "が", "な"]);
+    assert!(hunspell::misspelled_with("ひらがな ภาษา", |_| false).is_empty());
+
+    // Apostrophe contractions remain single words.
+    let contr: Vec<&str> = word_bounds::split_word_bound_indices("don't").map(|(_, s)| s).collect();
+    assert_eq!(contr, vec!["don't"]);
+    let curly: Vec<&str> = word_bounds::split_word_bound_indices("don\u{2019}t").map(|(_, s)| s).collect();
+    assert_eq!(curly, vec!["don\u{2019}t"]);
 }

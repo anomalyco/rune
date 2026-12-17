@@ -69,16 +69,14 @@ pub(super) mod live {
     use std::ffi::CStr;
     use std::sync::OnceLock;
 
-    use objc2::rc::{Allocated, Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{AnyThread, MainThreadMarker, msg_send};
-    use objc2_app_kit::{
-        NSApplication, NSAttributedStringAppKitDocumentFormats, NSBitmapImageRep,
-        NSCalibratedRGBColorSpace, NSImage, NSImageScaling, NSImageView, NSPaperOrientation,
-        NSPrintCopies, NSPrintInfo, NSPrintOperation, NSTextView,
+    use rune_objc::app_kit::{
+        NSApplication, NSBitmapImageRep, NSCalibratedRGBColorSpace, NSImage, NSImageScaling,
+        NSImageView, NSPaperOrientation, NSPrintCopies, NSPrintInfo, NSPrintOperation, NSTextView,
     };
-    use objc2_foundation::{
-        NSAttributedString, NSCopying, NSData, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    use rune_objc::foundation::{NSAttributedString, NSData, NSNumber, NSThread};
+    use rune_objc::{
+        AnyObject, Class, NSPoint, NSRect, NSSize, NSString, Retained, YES, autoreleasepool,
+        lookup_class, msg_send,
     };
 
     use super::{MacPrintPlan, PDF_PRINT_SCALE_TO_FIT, map_run_operation_result};
@@ -89,13 +87,8 @@ pub(super) mod live {
     const PDFKIT_PATH: &CStr = c"/System/Library/Frameworks/PDFKit.framework/PDFKit";
 
     struct PdfKit {
-        pdf_document_cls: &'static AnyClass,
+        pdf_document_cls: &'static Class,
     }
-
-    // SAFETY: Objective-C `AnyClass` pointers are immutable and live for the process lifetime.
-    unsafe impl Send for PdfKit {}
-    // SAFETY: Objective-C `AnyClass` pointers are immutable and live for the process lifetime.
-    unsafe impl Sync for PdfKit {}
 
     fn load_pdfkit() -> Option<&'static PdfKit> {
         static KIT: OnceLock<Option<PdfKit>> = OnceLock::new();
@@ -108,43 +101,42 @@ pub(super) mod live {
             if handle.is_null() {
                 return None;
             }
-            let pdf_document_cls = AnyClass::get(c"PDFDocument")?;
+            let pdf_document_cls = lookup_class(c"PDFDocument")?;
             Some(PdfKit { pdf_document_cls })
         })
         .as_ref()
     }
 
     pub(in super::super) fn is_supported() -> bool {
-        MainThreadMarker::new().is_some()
+        NSThread::is_main_thread()
     }
 
     fn build_print_info(plan: &MacPrintPlan) -> Retained<NSPrintInfo> {
-        let info = NSPrintInfo::sharedPrintInfo().copy();
-        info.setPaperSize(NSSize::new(plan.paper_size_pt.0, plan.paper_size_pt.1));
-        info.setOrientation(NSPaperOrientation(plan.orientation_raw));
-        info.setTopMargin(plan.margins_pt[0]);
-        info.setRightMargin(plan.margins_pt[1]);
-        info.setBottomMargin(plan.margins_pt[2]);
-        info.setLeftMargin(plan.margins_pt[3]);
-        info.setHorizontallyCentered(true);
-        info.setVerticallyCentered(true);
+        let info = NSPrintInfo::shared_print_info().copy_info();
+        info.set_paper_size(NSSize::new(plan.paper_size_pt.0, plan.paper_size_pt.1));
+        info.set_orientation(NSPaperOrientation(plan.orientation_raw));
+        info.set_top_margin(plan.margins_pt[0]);
+        info.set_right_margin(plan.margins_pt[1]);
+        info.set_bottom_margin(plan.margins_pt[2]);
+        info.set_left_margin(plan.margins_pt[3]);
+        info.set_horizontally_centered(true);
+        info.set_vertically_centered(true);
 
         let copies = NSNumber::new_usize(plan.copies as usize);
-        let copies_obj: &AnyObject = &copies;
+        let dict = info.dictionary();
         // SAFETY: `NSPrintInfo.dictionary` maps `NSPrintInfoAttributeKey` (`NSString`) keys to
-        // `AnyObject` values; `NSPrintCopies` is an immutable AppKit constant.
-        let (dict, key) = unsafe { (info.dictionary(), NSPrintCopies) };
-        dict.insert(key, copies_obj);
+        // Objective-C values; `NSPrintCopies` is an immutable AppKit `NSString *` constant.
+        unsafe { dict.set_object_for_key(copies.as_any_object(), NSPrintCopies) };
         info
     }
 
     /// Configures and executes an `NSPrintOperation` on the main thread.
     fn run_operation(op: &NSPrintOperation, plan: &MacPrintPlan) -> PrintResult {
         let title = NSString::from_str(&plan.job_title);
-        op.setJobTitle(Some(&title));
-        op.setShowsPrintPanel(plan.shows_panel);
-        op.setShowsProgressPanel(plan.shows_panel);
-        Ok(map_run_operation_result(op.runOperation()))
+        op.set_job_title(Some(&title));
+        op.set_shows_print_panel(plan.shows_panel);
+        op.set_shows_progress_panel(plan.shows_panel);
+        Ok(map_run_operation_result(op.run_operation()))
     }
 
     fn print_pdf_with_pdfkit(
@@ -157,23 +149,24 @@ pub(super) mod live {
         };
         let data = NSData::with_bytes(pdf_bytes);
         // SAFETY: `PDFDocument` is loaded from system PDFKit; `alloc`/`initWithData:` returns
-        // a +1 retained document managed by `Retained`, and `printOperationForPrintInfo:...`
-        // returns an autoreleased `NSPrintOperation` (retained here) or `nil`.
+        // a `+1` retained document (or nil, releasing the allocation), and
+        // `printOperationForPrintInfo:scalingMode:autoRotate:` returns a `+0` autoreleased
+        // `NSPrintOperation` or nil.
         let (doc, op): (Retained<AnyObject>, Option<Retained<NSPrintOperation>>) = unsafe {
-            let alloc: Allocated<AnyObject> = msg_send![kit.pdf_document_cls, alloc];
-            let doc: Option<Retained<AnyObject>> = msg_send![alloc, initWithData: &*data];
-            let Some(doc) = doc else {
+            let alloc: *mut AnyObject = msg_send![kit.pdf_document_cls, alloc];
+            let doc_raw: *mut AnyObject = msg_send![alloc, initWithData: data.as_ptr()];
+            let Some(doc) = Retained::from_retained(doc_raw) else {
                 return Ok(Err(PrintError::Invalid(
                     "PDFKit could not parse PDF document".into(),
                 )));
             };
-            let op = msg_send![
-                &*doc,
-                printOperationForPrintInfo: info,
+            let op_raw: *mut NSPrintOperation = msg_send![
+                doc.as_ptr(),
+                printOperationForPrintInfo: info.as_ptr(),
                 scalingMode: PDF_PRINT_SCALE_TO_FIT,
-                autoRotate: Bool::YES
+                autoRotate: YES
             ];
-            (doc, op)
+            (doc, Retained::retain_raw(op_raw))
         };
         let Some(op) = op else {
             return Ok(Err(PrintError::Failed("NSPrintOperation creation returned nil".into())));
@@ -184,7 +177,6 @@ pub(super) mod live {
     }
 
     fn print_single_page_image_view(
-        mtm: MainThreadMarker,
         page: &PrintPage,
         info: &NSPrintInfo,
         plan: &MacPrintPlan,
@@ -202,13 +194,14 @@ pub(super) mod live {
             NSSize::new(f64::from(avail_w), f64::from(avail_h)),
         );
 
+        // SAFETY: `NSCalibratedRGBColorSpace` is a live immutable AppKit `NSString *` constant.
+        let color_space = unsafe { NSString::retain_ptr(NSCalibratedRGBColorSpace) }
+            .ok_or_else(|| PrintError::Failed("NSCalibratedRGBColorSpace unavailable".into()))?;
         // SAFETY: `planes` points into `rgba`, which stays alive through the synchronous
         // `run_operation(&op, plan)` call; the outer `autoreleasepool` in `print` drains any
         // remaining autoreleased AppKit references after return without reading pixel data.
-        // `NSCalibratedRGBColorSpace` is an immutable AppKit constant.
         let rep = unsafe {
-            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                NSBitmapImageRep::alloc(),
+            NSBitmapImageRep::with_bitmap_data_planes(
                 planes.as_mut_ptr(),
                 w,
                 h,
@@ -216,29 +209,30 @@ pub(super) mod live {
                 4,
                 true,
                 false,
-                NSCalibratedRGBColorSpace,
+                &color_space,
                 bytes_per_row,
                 32,
             )
         }
         .ok_or_else(|| PrintError::Failed("NSBitmapImageRep init failed".into()))?;
 
-        let img = NSImage::initWithSize(
-            NSImage::alloc(),
-            NSSize::new(f64::from(page.width()), f64::from(page.height())),
-        );
-        img.addRepresentation(&rep);
+        let img = NSImage::with_size(NSSize::new(
+            f64::from(page.width()),
+            f64::from(page.height()),
+        ));
+        img.add_representation(&rep);
 
-        let view = NSImageView::initWithFrame(mtm.alloc(), frame);
-        view.setImage(Some(&img));
-        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        // SAFETY: `print` verified execution on the macOS main thread.
+        let view = unsafe { NSImageView::with_frame(frame) };
+        view.set_image(Some(&img));
+        view.set_image_scaling(NSImageScaling::ScaleProportionallyUpOrDown);
 
-        let op = NSPrintOperation::printOperationWithView_printInfo(&view, info);
+        // SAFETY: `print` verified execution on the macOS main thread.
+        let op = unsafe { NSPrintOperation::with_view_print_info(&view, info) };
         run_operation(&op, plan)
     }
 
     fn print_html(
-        mtm: MainThreadMarker,
         html: &str,
         info: &NSPrintInfo,
         plan: &MacPrintPlan,
@@ -251,37 +245,31 @@ pub(super) mod live {
             NSSize::new(f64::from(avail_w), f64::from(avail_h)),
         );
 
-        // SAFETY: called on the main thread inside `autoreleasepool`; `documentAttributes` is
-        // `None`, so no untyped attribute dictionary is written back.
-        let attr = unsafe {
-            NSAttributedString::initWithHTML_documentAttributes(
-                NSAttributedString::alloc(),
-                &data,
-                None,
-            )
-        }
-        .ok_or_else(|| PrintError::Failed("AppKit could not parse HTML for printing".into()))?;
+        // SAFETY: `print` verified execution on the macOS main thread inside `autoreleasepool`.
+        let attr = unsafe { NSAttributedString::with_html(&data) }
+            .ok_or_else(|| PrintError::Failed("AppKit could not parse HTML for printing".into()))?;
 
-        let tv = NSTextView::initWithFrame(mtm.alloc(), frame);
-        // SAFETY: `tv` is a freshly created, live `NSTextView` whose `NSTextStorage` stays
-        // alive for this call and is retained on return.
-        if let Some(storage) = unsafe { tv.textStorage() } {
-            storage.setAttributedString(&attr);
+        // SAFETY: `print` verified execution on the macOS main thread.
+        let tv = unsafe { NSTextView::with_frame(frame) };
+        if let Some(storage) = tv.text_storage() {
+            storage.set_attributed_string(&attr);
         }
-        tv.sizeToFit();
+        tv.size_to_fit();
 
-        let op = NSPrintOperation::printOperationWithView_printInfo(&tv, info);
+        // SAFETY: `print` verified execution on the macOS main thread.
+        let op = unsafe { NSPrintOperation::with_view_print_info(&tv, info) };
         run_operation(&op, plan)
     }
 
     pub(in super::super) fn print(source: PreparedSource<'_>, options: &PrintOptions) -> PrintResult {
-        let Some(mtm) = MainThreadMarker::new() else {
+        if !NSThread::is_main_thread() {
             return Ok(PrintOutcome::Unsupported);
-        };
+        }
 
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             // Ensure AppKit's shared application exists even if printing before a window opens.
-            let _app = NSApplication::sharedApplication(mtm);
+            // SAFETY: Verified above that we are running on the macOS main thread.
+            let _app = unsafe { NSApplication::shared_application() };
 
             let plan = MacPrintPlan::from_options(options);
             let info = build_print_info(&plan);
@@ -299,14 +287,14 @@ pub(super) mod live {
                         Ok(res) => res,
                         Err(()) => {
                             if let Some(first) = pages.first() {
-                                print_single_page_image_view(mtm, first, &info, &plan, options)
+                                print_single_page_image_view(first, &info, &plan, options)
                             } else {
                                 Ok(PrintOutcome::Unsupported)
                             }
                         }
                     }
                 }
-                PreparedSource::Html(html) => print_html(mtm, html, &info, &plan, options),
+                PreparedSource::Html(html) => print_html(html, &info, &plan, options),
             }
         })
     }

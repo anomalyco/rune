@@ -158,7 +158,21 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
         return;
     }
     let _guard = WORKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Use an isolated synthetic CJK fixture directory so the off-thread fallback worker is
+    // exercised deterministically on every host (including minimal Linux containers without
+    // installed system CJK fonts or with a warm fontconfig cache from earlier tests).
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rune-async-cjk-worker-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp CJK fixture dir");
+    let msyh_bytes = super::super::tests::make_test_font("Microsoft YaHei", &['\u{6F22}'], false);
+    std::fs::write(dir.join("msyh.ttf"), &msyh_bytes).expect("write synthetic CJK fixture");
+
     let mut ts = TextSystem::new_local(&[], ("Inter", "ui-monospace"));
+    ts.fallbacks.windows_fast.test_fonts_dir = Some(dir.clone());
     let (tx, rx) = mpsc::channel();
     ts.set_async_fallback_waker(Some(Arc::new(move || {
         tx.send(()).ok();
@@ -167,48 +181,23 @@ fn async_fallback_worker_resolves_cjk_off_thread_and_wakes_caller() {
     let style = TextStyle::new(14.0, 400.0);
     // Frame 0: uncached CJK dispatches off-thread and returns immediately without loading CJK files synchronously.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
+    assert!(ts.fallbacks.cjk_families.is_empty(), "uncached CJK must resolve off-thread");
 
-    #[cfg(windows)]
-    let hit_cached_msyh = !ts.fallbacks.cjk_families.is_empty();
-    #[cfg(not(windows))]
-    let hit_cached_msyh = false;
+    // Wait for the background worker to finish loading the fixture font and fire the wake callback.
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("background fallback worker must wake caller once CJK lookup finishes");
+    assert!(ts.async_fallbacks_ready());
 
-    if hit_cached_msyh {
-        // An earlier test in the same Windows test binary already cached `msyh.ttc` in `blobs`,
-        // so Frame 0 registered `Microsoft YaHei` synchronously with zero I/O or worker dispatch.
-        #[cfg(windows)]
-        {
-            assert!(ts.fallbacks.windows_fast.msyh.used());
-            assert!(!ts.font_files.is_empty());
-            assert!(!ts.async_fallbacks_ready());
-            assert!(
-                ts.fallbacks
-                    .system_cjk
-                    .iter()
-                    .any(|&id| ts.fonts.family_name(id).as_deref() == Some("Microsoft YaHei")),
-                "cached fast path must register Microsoft YaHei in system_cjk"
-            );
-            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-        }
-    } else {
-        // Wait for the background worker to finish and fire the wake callback.
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("background fallback worker must wake caller once CJK lookup finishes");
-        assert!(ts.async_fallbacks_ready());
-
-        let files_before = ts.font_files.len();
-        let changed = ts.follow_async_fallbacks();
-        // On hosts with a system CJK font, the fallback registers with zero extra wake loops;
-        // on minimal containers with no CJK font installed, changed may be false.
-        if changed {
-            assert!(ts.font_files.len() >= files_before);
-        }
-        assert!(!ts.async_fallbacks_ready());
-    }
+    let files_before = ts.font_files.len();
+    assert!(ts.follow_async_fallbacks(), "arrived CJK fixture must register and trigger relayout");
+    assert!(ts.font_files.len() > files_before);
+    assert!(!ts.fallbacks.cjk_families.is_empty());
+    assert!(!ts.async_fallbacks_ready());
 
     // Frame 1: laying out the same CJK text must not re-dispatch a second background job.
     let _ = ts.layout_rich("han \u{6F22}", &[], style, 1.0, None);
     assert!(rx.recv_timeout(Duration::from_millis(50)).is_err(), "already-loaded CJK must not re-dispatch");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -416,12 +405,12 @@ fn fallback_worker_exits_after_idle_and_respawns_for_next_request() {
     );
 }
 
-fn count_notdef_glyphs(layout: &parley::Layout<crate::Ink>) -> (usize, usize) {
+fn count_notdef_glyphs(layout: &crate::BrokenParagraph) -> (usize, usize) {
     let mut total = 0usize;
     let mut notdef = 0usize;
     for line in layout.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+            if let crate::PositionedItem::GlyphRun(gr) = item {
                 for g in gr.glyphs() {
                     total += 1;
                     if g.id == 0 {

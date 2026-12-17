@@ -27,6 +27,7 @@ use crate::android::zip::{
 };
 use crate::android::{AndroidBuildArgs, AndroidCommand, HostOs};
 use crate::args::{Command, parse};
+use crate::config::strip_windows_verbatim;
 
 static COMPACT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -41,7 +42,7 @@ impl TempDir {
         ));
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(strip_windows_verbatim(fs::canonicalize(&dir).unwrap_or(dir)))
     }
 
     fn path(&self) -> &Path {

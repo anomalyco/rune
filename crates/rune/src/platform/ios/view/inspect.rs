@@ -29,22 +29,19 @@ mod active {
     use crate::platform::ios::driver::IosApp;
     use crate::platform::ios::machine::Event;
     use crate::platform::main_queue;
+    use crate::runtime::tooling_hooks::mobile_inspect::{
+        self, MobileAppearancePatch, MobileInspectBridgeHandle, MobileInspectTarget,
+        MobileWindowSummary,
+    };
     use crate::runtime::{AppDriver, RuntimeCore, Waker};
-    use crate::tooling::inspect_socket::mobile::{
-        MobileInspectBridge, MobileInspectHost, MobileWindowSummary,
-    };
-    use crate::tooling::inspect_socket::query::AppearancePatch;
-    use crate::tooling::inspect_socket::transport::loopback::{
-        LoopbackEndpoint, resolve_mobile_inspect_endpoint,
-    };
 
     use super::super::ViewInner;
     use super::super::step::step_view_retained;
 
     pub(super) struct IosInspectController {
-        endpoint: Option<LoopbackEndpoint>,
+        endpoint: Option<String>,
         window_key: String,
-        bridge: Option<MobileInspectBridge>,
+        bridge: Option<MobileInspectBridgeHandle>,
     }
 
     impl IosInspectController {
@@ -52,12 +49,8 @@ mod active {
             let explicit = app.take_inspect_socket();
             let window_key = app.inspect_key().to_owned();
             let env_var = crate::env::var("RUNE_INSPECT_SOCKET");
-            let resolved = resolve_mobile_inspect_endpoint(
-                crate::tooling::dev_tooling_enabled(),
-                explicit.as_deref(),
-                None,
-                env_var.as_deref(),
-            );
+            let resolved =
+                mobile_inspect::resolve_endpoint(explicit.as_deref(), None, env_var.as_deref());
             let mut ctrl = Self {
                 endpoint: None,
                 window_key,
@@ -83,16 +76,11 @@ mod active {
             let Some(endpoint) = &self.endpoint else {
                 return;
             };
-            match MobileInspectBridge::bind(
-                endpoint,
-                crate::tooling::dev_tooling_enabled(),
-                waker.clone(),
-                Some(self.window_key.clone()),
-            ) {
+            match mobile_inspect::bind(endpoint, waker.clone(), Some(self.window_key.clone())) {
                 Ok(bridge) => {
                     let label = bridge
                         .bound_tcp_addr()
-                        .map_or_else(|| endpoint.display_label(), |a| format!("tcp://{a}"));
+                        .map_or_else(|| endpoint.clone(), |a| format!("tcp://{a}"));
                     eprintln!("rune: iOS inspect socket listening on {label}");
                     self.bridge = Some(bridge);
                 }
@@ -136,12 +124,13 @@ mod active {
                 && !rt.animating
                 && !rt.stale()
                 && !rt.has_pending_input()
+                && !rt.has_pending_clipboard()
                 && !rt.has_pending_frame_captures()
                 && !rt.has_pending_after_presented()
         }
     }
 
-    impl MobileInspectHost for IosInspectAdapter<'_> {
+    impl MobileInspectTarget for IosInspectAdapter<'_> {
         fn windows(&self) -> Vec<MobileWindowSummary> {
             vec![MobileWindowSummary {
                 key: self.app.inspect_key().to_owned(),
@@ -155,29 +144,22 @@ mod active {
             }]
         }
 
-        fn with_rt<R>(&self, key: &str, f: impl FnOnce(&RuntimeCore) -> R) -> Option<R> {
-            if key != self.app.inspect_key() {
-                return None;
+        fn with_rt_dyn(&self, key: &str, f: &mut dyn FnMut(&RuntimeCore)) {
+            if key == self.app.inspect_key()
+                && let Some(rt) = self.app.inspect_rt()
+            {
+                f(rt);
             }
-            Some(f(self.app.inspect_rt()?))
         }
 
-        fn with_rt_driver<R>(
+        fn with_rt_driver_dyn(
             &mut self,
             key: &str,
-            f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R,
-        ) -> Option<R> {
-            if key != self.app.inspect_key() {
-                return None;
+            f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver),
+        ) {
+            if key == self.app.inspect_key() {
+                self.app.inspect_with_driver(f);
             }
-            let mut cb = Some(f);
-            let mut result = None;
-            self.app.inspect_with_driver(&mut |rt, driver| {
-                if let Some(func) = cb.take() {
-                    result = Some(func(rt, driver));
-                }
-            });
-            result
         }
 
         fn is_shown(&self, key: &str) -> bool {
@@ -201,12 +183,12 @@ mod active {
             key == self.app.inspect_key() && self.app.inspect_input_denied()
         }
 
-        fn apply_appearance(&mut self, key: &str, patch: AppearancePatch) -> bool {
+        fn apply_appearance(&mut self, key: &str, patch: MobileAppearancePatch) -> bool {
             if key != self.app.inspect_key() || self.app.inspect_rt().is_none() {
                 return false;
             }
-            if let Some(scheme) = patch.scheme {
-                self.app.inspect_set_color_scheme(scheme.to_color_scheme());
+            if let Some(color_scheme) = patch.scheme {
+                self.app.inspect_set_color_scheme(color_scheme);
             }
             if let Some(reduced) = patch.prefer.reduce_motion {
                 self.app.set_reduced_motion(reduced);

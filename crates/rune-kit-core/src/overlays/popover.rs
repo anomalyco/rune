@@ -42,6 +42,24 @@ pub fn anchored(k: &Kit, content: El, anchor_key: &str, placement: Placement, ga
         .token_motion(k.motion.overlay)
 }
 
+/// Like [`anchored`], placing `content` next to an explicit window-point rect `[x, y, w, h]`
+/// (such as a text caret from `Cx::caret`) via [`El::anchored_rect_fit`](rune::El::anchored_rect_fit).
+pub fn anchored_rect(k: &Kit, content: El, rect: [f32; 4], placement: Placement, gap: f32) -> El {
+    let fade = Transition {
+        insertion: Effect::IDENTITY,
+        removal: Effect::opacity(0.0),
+        springs: SpringPair::new(tokens::INSTANT, Spring::new(0.25, 0.0)),
+        ..Transition::identity()
+    };
+    FloatingPlacement::new(placement)
+        .gap(gap)
+        .apply_rect(content, rect)
+        .transition(fade)
+        .instant_changes()
+        .motion_intent(rune::MotionIntent::CUT)
+        .token_motion(k.motion.overlay)
+}
+
 /// Anchors `content` with [`El::anchored_fit`](rune::El::anchored_fit) on all four sides so
 /// overflowing dropdowns and side-placed submenus shrink and scroll inside the window.
 pub(crate) fn fit(content: El, anchor: &str, side: Side, align: Align, gap: f32) -> El {
@@ -181,6 +199,16 @@ pub(crate) fn resolve_popup_border(k: &Kit) -> (f32, Color) {
 }
 
 pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -> El {
+    raised_with_shadows(k, el, radius, surface, None)
+}
+
+pub(crate) fn raised_with_shadows(
+    k: &Kit,
+    el: El,
+    radius: f32,
+    surface: PopupSurface,
+    shadows: Option<&[rune::Shadow]>,
+) -> El {
     let e = k.apply_popup_surface(
         el.radius(radius),
         k.c.surface_raised,
@@ -189,7 +217,56 @@ pub(crate) fn raised_with(k: &Kit, el: El, radius: f32, surface: PopupSurface) -
     );
     let (bw, bc) = resolve_popup_border(k);
     let e = if bw > 0.0 && bc.a > 0.0 { e.border(bw, bc) } else { e };
-    k.elevate(e, &k.elevation.md)
+    match shadows {
+        Some(layers) => k.elevate(e, layers),
+        None => k.elevate(e, &k.elevation.md),
+    }
+}
+
+/// Returns `true` when any element in `stack` (from [`rune::Tx::elements_at`]) matches a key or
+/// key path in `excluded` either by its own [`rune::Picked::key`] or by any `/`-separated
+/// ancestor segment in [`rune::Picked::path`], so pressing a nested icon or label inside a
+/// trigger button or custom anchor is excluded from non-blocking outside-press dismissal.
+pub(crate) fn picked_matches_excluded(stack: &[rune::Picked], excluded: &[String]) -> bool {
+    stack.iter().any(|picked| {
+        let leaf = picked.key();
+        let path = picked.path();
+        excluded.iter().any(|key| {
+            let k = key.as_str();
+            if k.is_empty() {
+                return false;
+            }
+            if leaf == Some(k) {
+                return true;
+            }
+            if k.contains('/') {
+                path_matches_segments(path, k)
+            } else {
+                path.split('/').any(|seg| seg == k)
+            }
+        })
+    })
+}
+
+fn path_matches_segments(path: &str, needle: &str) -> bool {
+    let p = path.trim_matches('/');
+    let n = needle.trim_matches('/');
+    if n.is_empty() {
+        return false;
+    }
+    let bytes = p.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = p[start..].find(n) {
+        let idx = start + rel;
+        let end = idx + n.len();
+        let left_ok = idx == 0 || bytes[idx - 1] == b'/';
+        let right_ok = end == bytes.len() || bytes[end] == b'/';
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + p[idx..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// A list's rows in a scroll viewport that shrinks with the fitted surface from [`anchored`],

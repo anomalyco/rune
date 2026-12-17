@@ -632,7 +632,7 @@ impl RuntimeCore {
 
     /// Effective [`ColorScheme`](crate::ColorScheme) for this window against the process-wide
     /// app scheme (`AppHandle::set_color_scheme`).
-    #[inline]
+    #[inline] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn effective_color_scheme(&self) -> crate::ColorScheme {
         self.effective_color_scheme_with_app(crate::window::app_color_scheme())
     }

@@ -18,7 +18,9 @@ pub use proof::{
 };
 pub(crate) use proof::{is_slice_sorted_disjoint, record_spans_scanned, resolve_layout_spans};
 pub use style::{LineHeightMode, SpanFamily, SpanStyle, parse_css_features, push_feature};
-pub(crate) use style::{FeatureCache, LIGATURES_OFF, LIGATURES_ON, flatten_span_styles, merge_parley_features};
+#[cfg(test)]
+pub(crate) use style::LIGATURES_ON;
+pub(crate) use style::{FeatureCache, LIGATURES_OFF, flatten_span_styles, merge_features};
 
 /// Brush carried through Parley: 0 is unspanned, n is the nth layout-affecting span; glyph
 /// colour is resolved from [`TextSystem::set_glyph_inks`] at emission.
@@ -565,11 +567,11 @@ impl TextHighlight {
     /// Parley line-boundary affinity for a collapsed caret bar.
     #[doc(hidden)]
     #[inline]
-    pub fn caret_affinity(&self) -> parley::layout::Affinity {
+    pub fn caret_affinity(&self) -> crate::Affinity {
         if self.caret_upstream {
-            parley::layout::Affinity::Upstream
+            crate::Affinity::Upstream
         } else {
-            parley::layout::Affinity::Downstream
+            crate::Affinity::Downstream
         }
     }
     /// Glyph colour over the highlighted range.

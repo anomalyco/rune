@@ -1,0 +1,1 @@
+- Sanitized non-finite and non-positive playback durations, timestamps, rates, and audio drift/latency inputs in `rune-media`, added RAII guards for Windows Media Foundation source shutdown and 1D audio buffer locks, and enforced sample-rate, duration-tick, latency-scaling, instant-addition, and even NV12 layer size bounds.

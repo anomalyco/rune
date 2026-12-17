@@ -18,8 +18,8 @@ fn main() {
     // The bytecode in the tree may match nothing now; make the pipeline from WGSL either way.
     // SAFETY: set before any other thread starts.
     unsafe { std::env::set_var("RUNE_DISABLE_DXBC", "1") };
-    log::set_logger(&Capture).expect("the only logger");
-    log::set_max_level(log::LevelFilter::Debug);
+    rune_log::set_logger(&Capture).expect("the only logger");
+    rune_log::set_max_level(rune_log::LevelFilter::Debug);
     let gpu = rune::render::Gpu::headless();
     let mut renderer = rune::render::Renderer::new(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let uber_logged = HLSL.lock().unwrap().len();
@@ -48,7 +48,7 @@ fn main() {
     let (dual_vertex, dual_fragment) = (stage(&logged[uber_logged..dual_end], "vs"), stage(&logged[uber_logged..dual_end], "fs"));
     let (vs, fs) = (fxc(&vertex, "vs", "vs_5_1"), fxc(&fragment, "fs", "ps_5_1"));
     let started = rune::time::now();
-    let (vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
+    let (_vs_dual, fs_dual) = (fxc(&dual_vertex, "vs", "vs_5_1"), fxc(&dual_fragment, "fs", "ps_5_1"));
     println!("FXC took {:.1} s for the subpixel variant", started.elapsed().as_secs_f64());
     // The hash the build took of the WGSL it joined, CRLF read as LF (crates/rune/build.rs).
     let (_, wgsl, abi) = rune::render::uber_shader_identity();
@@ -57,10 +57,8 @@ fn main() {
     let render_root = format!("{root}/../rune-render");
     let dxbc_dir = format!("{render_root}/shaders/dxbc");
     std::fs::create_dir_all(&dxbc_dir).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs.dxbc"), &vs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs.dxbc"), &fs).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.vs-dual.dxbc"), &vs_dual).unwrap();
-    std::fs::write(format!("{dxbc_dir}/uber.fs-dual.dxbc"), &fs_dual).unwrap();
+    // Uber and pinned DXBC bytecode now lives solely in `crates/rune-gpu/src/shaders/uber_dx12.dxbc`
+    // (regenerated via `scripts/precompile-dxbc-shaders.ps1`); only the metadata hashes below are updated.
     // Each pinned fragment beside the shared vertex stage (render/dxbc.rs `uber_pinned_slot`), and its file's BLAKE3.
     let mut pinned_fs = Vec::new();
     for (n, &(spec, at)) in pinned_logged.iter().enumerate() {
@@ -68,9 +66,8 @@ fn main() {
         let started = rune::time::now();
         let fs_pinned = fxc(&stage(&logged[at..end], "fs"), "fs", "ps_5_1");
         let tag = spec.tag;
-        std::fs::write(format!("{dxbc_dir}/uber.fs-{tag}.dxbc"), &fs_pinned).unwrap();
         pinned_fs.push(format!("\"{}\"", rune_core::blake3::hash(&fs_pinned).to_hex()));
-        println!("uber.fs-{tag}.dxbc {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
+        println!("pinned {tag} {} bytes (FXC {:.1} s)", fs_pinned.len(), started.elapsed().as_secs_f64());
     }
     let dual = rune_core::blake3::hash(format!("{dual_vertex}\0{dual_fragment}").as_bytes()).to_hex();
     std::fs::write(format!("{render_root}/src/uber/dxbc_hash.rs"), format!(
@@ -594,9 +591,9 @@ static HLSL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 struct Capture;
 
 #[cfg(target_os = "windows")]
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata) -> bool { metadata.target().starts_with("wgpu_hal") }
-    fn log(&self, record: &log::Record) {
+impl rune_log::Log for Capture {
+    fn enabled(&self, metadata: &rune_log::Metadata<'_>) -> bool { metadata.target().starts_with("wgpu_hal") }
+    fn log(&self, record: &rune_log::Record<'_>) {
         let text = record.args().to_string();
         if text.starts_with("Naga generated shader for") {
             HLSL.lock().unwrap().push(text);

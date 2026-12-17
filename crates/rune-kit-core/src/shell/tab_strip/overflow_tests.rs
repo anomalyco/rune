@@ -485,3 +485,65 @@ fn ltr_horizontal_tab_strip_nested_in_overflowing_rtl_parent_mounts_ltr_start_ta
         "LTR strip scrolled to its left edge must not mount far trailing tab t-m110 as if RTL: {mounted:?}"
     );
 }
+
+#[test]
+fn vertical_tab_strip_preserves_sibling_share_in_bounded_column_and_row() {
+    use rune::{el, row};
+
+    fn make_strip() -> El {
+        let k = Kit::neutral(true);
+        let tabs = (0..40).map(|i| TabItem::new(format!("t{i}"), format!("Tab {i}")));
+        TabStrip::<()>::new("vstrip", TabOrientation::Vertical)
+            .tabs(tabs)
+            .row_height(28.0)
+            .active(Some("t0"))
+            .build(&k)
+    }
+
+    let rect_of = |rt: &Runtime<()>, key: &str| -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no {key}"))
+            .rect
+    };
+
+    // Bounded column: shares height equally with a growing sibling instead of starving it.
+    let mut col_rt = Runtime::new(
+        (),
+        |_, _| {
+            col()
+                .size(240.0, 400.0)
+                .child(make_strip())
+                .child(el().key("sibling").w_full().grow(1.0).min_h(0.0))
+        },
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    col_rt.frame(0.0);
+    let strip_h = rect_of(&col_rt, "vstrip")[3];
+    let scroll_h = rect_of(&col_rt, "vstrip-scroll")[3];
+    let sib_h = rect_of(&col_rt, "sibling")[3];
+    assert!((strip_h - 200.0).abs() <= 1.0, "strip shares bounded column: {strip_h}");
+    assert!((scroll_h - 200.0).abs() <= 1.0, "inner scroll shrinks to bounded share: {scroll_h}");
+    assert!((sib_h - 200.0).abs() <= 1.0, "growing sibling is not starved: {sib_h}");
+
+    // Horizontal row: content height must not turn into horizontal flex-basis width.
+    let mut row_rt = Runtime::new(
+        (),
+        |_, _| {
+            row()
+                .size(600.0, 300.0)
+                .child(make_strip())
+                .child(el().key("sibling").h_full().grow(1.0).min_w(0.0))
+        },
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    row_rt.frame(0.0);
+    let strip_r = rect_of(&row_rt, "vstrip");
+    let sib_r = rect_of(&row_rt, "sibling");
+    assert!((strip_r[2] - 300.0).abs() <= 1.0, "strip width shares bounded row: {strip_r:?}");
+    assert!((sib_r[2] - 300.0).abs() <= 1.0, "row sibling width is not starved: {sib_r:?}");
+    assert!((strip_r[3] - 300.0).abs() <= 1.0, "strip stretches to bounded row height: {strip_r:?}");
+}

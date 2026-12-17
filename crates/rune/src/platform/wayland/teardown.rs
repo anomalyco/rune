@@ -82,7 +82,174 @@ pub(crate) fn mark_display_live(
     token
 }
 
-/// Marks every global Wayland helper installed for `display_ptr` dead so `Drop` and surviving
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+type ReadyDisplay = (usize, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+thread_local! {
+    /// Ready Wayland `wl_display` pointer on the UI thread after frame 1, paired with its
+    /// generation-scoped liveness token so teardown or address reuse invalidates it immediately.
+    static READY_DISPLAY: std::cell::RefCell<Option<ReadyDisplay>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records `display_ptr` on the calling UI thread once a window has completed frame 1 and the
+/// display is still registered live, so lazy first-use primary-selection and focused-clipboard
+/// paths can bind on demand outside `wayland_primary_selection_ready` without touching dead or
+/// cross-thread displays.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+pub(crate) fn mark_display_ready(display_ptr: usize) {
+    if display_ptr == 0 || ready_display() == Some(display_ptr) {
+        return;
+    }
+    let token = LIVE_DISPLAYS.get().and_then(|map| {
+        let map = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&display_ptr).cloned()
+    });
+    let Some(token) = token else { return };
+    if !token.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    READY_DISPLAY
+        .try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = Some((display_ptr, token));
+            }
+        })
+        .ok();
+}
+
+/// Returns the calling UI thread's live post-frame-1 Wayland `wl_display` pointer, or `None` off
+/// Wayland, on non-UI threads, before frame 1, or once the display has been marked dead or shut
+/// down.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+pub(crate) fn ready_display() -> Option<usize> {
+    READY_DISPLAY
+        .try_with(|slot| {
+            let guard = slot.try_borrow().ok()?;
+            let (ptr, token) = guard.as_ref()?;
+            token.load(std::sync::atomic::Ordering::Acquire).then_some(*ptr)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Fixed-order table of once-registered teardown callbacks with nonblocking, allocation-free
+/// dispatch.
+///
+/// Concurrent first-time registration on the same slot can block inside [`std::sync::OnceLock::set`],
+/// while repeat registrations and all reads/dispatch ([`std::sync::OnceLock::get`]) are nonblocking
+/// and allocation-free. Subsystems register their own callback on first initialization instead of
+/// being referenced directly from [`mark_display_dead`] or [`shutdown_globals`], so unused Wayland
+/// helpers stay unrooted for LTO dead-stripping while teardown order stays fixed regardless of init
+/// order.
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+struct HookTable<F, const N: usize> {
+    slots: [std::sync::OnceLock<F>; N],
+}
+
+#[cfg(any(
+    test,
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))
+))]
+impl<F: Copy, const N: usize> HookTable<F, N> {
+    const fn new() -> Self {
+        Self { slots: [const { std::sync::OnceLock::new() }; N] }
+    }
+
+    /// Registers `hook` in `index` once. Concurrent first-time calls on the same slot can block in
+    /// `OnceLock::set`; once initialized, callers return via a nonblocking `OnceLock::get`.
+    #[inline]
+    fn register(&self, index: usize, hook: F) {
+        if let Some(slot) = self.slots.get(index)
+            && slot.get().is_none()
+        {
+            slot.set(hook).ok();
+        }
+    }
+
+    #[inline]
+    fn call_one(&self, index: usize, f: impl FnOnce(F)) {
+        if let Some(hook) = self.slots.get(index).and_then(std::sync::OnceLock::get).copied() {
+            f(hook);
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(F)) {
+        for slot in &self.slots {
+            if let Some(&hook) = slot.get() {
+                f(hook);
+            }
+        }
+    }
+}
+
+/// Ordered slots invoked by [`mark_display_dead`] for initialized Wayland subsystems.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum DisplayDeadSlot {
+    LayerShell = 0,
+    Drop = 1,
+    #[cfg(feature = "desktop-shell")]
+    Popup = 2,
+    Serial = 3,
+    Transient = 4,
+    PrimarySelection = 5,
+    Presentation = 6,
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+    Foreign = 7,
+}
+
+/// Ordered slots invoked by [`shutdown_globals`] for initialized Wayland subsystems.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[repr(usize)]
+#[derive(Clone, Copy)]
+pub(crate) enum ShutdownSlot {
+    PrimarySelection = 0,
+    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
+    Foreign = 1,
+    Drop = 2,
+    Presentation = 3,
+    #[cfg(feature = "desktop-shell")]
+    Popup = 4,
+    Serial = 5,
+    Transient = 6,
+}
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+static DISPLAY_DEAD_HOOKS: HookTable<fn(usize), 8> = HookTable::new();
+
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+static SHUTDOWN_HOOKS: HookTable<fn(), 7> = HookTable::new();
+
+/// Registers a subsystem's [`mark_display_dead`] callback once in its fixed ordering `slot`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+pub(crate) fn register_display_dead_hook(slot: DisplayDeadSlot, hook: fn(usize)) {
+    DISPLAY_DEAD_HOOKS.register(slot as usize, hook);
+}
+
+/// Invokes the [`mark_display_dead`] callback registered in `slot`, if that subsystem initialized.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+pub(crate) fn run_display_dead_hook(slot: DisplayDeadSlot, display_ptr: usize) {
+    DISPLAY_DEAD_HOOKS.call_one(slot as usize, |hook| hook(display_ptr));
+}
+
+/// Registers a subsystem's [`shutdown_globals`] callback once in its fixed ordering `slot`.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[inline]
+pub(crate) fn register_shutdown_hook(slot: ShutdownSlot, hook: fn()) {
+    SHUTDOWN_HOOKS.register(slot as usize, hook);
+}
+
+/// Marks every initialized global Wayland helper for `display_ptr` dead so `Drop` and surviving
 /// guards skip `libwayland-client` teardown after a fatal display error or once winit closes
 /// `wl_display`.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -95,30 +262,31 @@ pub(crate) fn mark_display_dead(display_ptr: usize) {
         if let Some(token) = removed {
             token.store(false, std::sync::atomic::Ordering::Release);
         }
+        READY_DISPLAY
+            .try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut()
+                    && slot.as_ref().is_some_and(|(ptr, _)| *ptr == display_ptr)
+                {
+                    *slot = None;
+                }
+            })
+            .ok();
     }
-    crate::platform::layer_shell::SharedGlobals::mark_display_dead(display_ptr);
-    crate::platform::wayland::drop::mark_display_dead(display_ptr);
-    crate::platform::wayland::popup::wire::mark_display_dead(display_ptr);
-    crate::platform::wayland::serial::wire::mark_display_dead(display_ptr);
-    crate::platform::wayland::transient::mark_display_dead(display_ptr);
-    crate::platform::wayland::primary_selection::wire::mark_display_dead(display_ptr);
-    crate::platform::wayland::presentation::wire::mark_display_dead(display_ptr);
-    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
-    crate::platform::wayland::foreign::wire::mark_display_dead(display_ptr);
+    DISPLAY_DEAD_HOOKS.for_each(|hook| hook(display_ptr));
 }
 
-/// Tears down every global Wayland helper Rune installed on the shared display connection.
+/// Tears down every initialized global Wayland helper Rune installed on the shared display
+/// connection.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn shutdown_globals() {
-    crate::platform::wayland::primary_selection::wire::shutdown();
-    #[cfg(all(any(test, feature = "native-file-dialog"), target_os = "linux"))]
-    crate::platform::wayland::foreign::wire::shutdown();
-    crate::platform::wayland::drop::shutdown();
-    crate::platform::wayland::backdrop::shutdown();
-    crate::platform::wayland::presentation::shutdown();
-    crate::platform::wayland::popup::wire::shutdown();
-    crate::platform::wayland::serial::wire::shutdown();
-    crate::platform::wayland::transient::shutdown();
+    READY_DISPLAY
+        .try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        })
+        .ok();
+    SHUTDOWN_HOOKS.for_each(|hook| hook());
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -128,9 +296,9 @@ mod wire {
     use std::time::Duration;
 
     use winit::raw_window_handle::RawDisplayHandle;
-    use wayland_backend::client::{Backend, WaylandError};
-    use wayland_client::protocol::wl_callback::{self, WlCallback};
-    use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+    use rune_core::linux_wayland::backend::{Backend, WaylandError};
+    use rune_core::linux_wayland::protocol::wl_callback::{self, WlCallback};
+    use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
     use super::SyncOutcome;
 
@@ -166,6 +334,26 @@ mod wire {
         }
         while matches!(queue.dispatch_pending(state), Ok(n) if n > 0) {}
         queue.flush().ok();
+    }
+
+    fn format_fatal_error(err: &WaylandError) -> Option<String> {
+        match err {
+            WaylandError::Io(io) if io.kind() == ErrorKind::WouldBlock => None,
+            WaylandError::Protocol(protocol) => Some(protocol.to_string()),
+            WaylandError::Io(io) => Some(io.to_string()),
+        }
+    }
+
+    /// Returns the fatal protocol or socket error on a Wayland display connection, if it has died.
+    #[allow(unsafe_code)]
+    pub(crate) fn display_error(display: RawDisplayHandle) -> Option<String> {
+        let RawDisplayHandle::Wayland(display) = display else { return None };
+        // SAFETY: winit owns this `wl_display` while `ActiveEventLoop` is alive; a foreign backend
+        // creates only a temporary empty event queue and never closes the display.
+        let backend = unsafe { Backend::from_foreign_display(display.display.as_ptr().cast()) };
+        if let Err(err) = backend.dispatch_inner_queue() { return format_fatal_error(&err); }
+        if let Err(err) = backend.flush() { return format_fatal_error(&err); }
+        backend.last_error().and_then(|err| format_fatal_error(&err))
     }
 
     /// Sends `wl_display.sync` on winit's `wl_display`, flushes all queued destroy requests, and
@@ -259,7 +447,7 @@ mod wire {
 }
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub(crate) use wire::sync_display;
+pub(crate) use wire::{display_error, sync_display};
 #[cfg(all(test, unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) use wire::sync_connection;
 

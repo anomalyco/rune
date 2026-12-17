@@ -133,29 +133,31 @@ pub(super) fn resolve_stable_primary_face(
         if italic { RuneStyle::Italic } else { RuneStyle::Normal },
         RuneWeight::new(query_weight),
     );
-    for face in ts.fonts.matching_faces(id, attrs) {
+    match ts.fonts.for_each_matching_face(id, attrs, |face| {
         let Some(charmap) = face.charmap_index().charmap(face.blob().as_ref()) else {
-            continue;
+            return std::ops::ControlFlow::Continue(());
         };
         let (blob_id, face_index) = (face.blob().id(), face.index());
         let covers_printable_ascii = crate::layout::shape::printable_ascii_fully_covered_rune(blob_id, face_index, &charmap);
-        let synthesis = crate::fonts::collection::matching::compute_synthesis(&face, attrs);
-        return Some(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii });
+        let synthesis = crate::fonts::collection::matching::compute_synthesis(face, attrs);
+        std::ops::ControlFlow::Break(PrimaryFace { blob_id, face_index, synthesis, covers_printable_ascii })
+    }) {
+        std::ops::ControlFlow::Break(primary) => Some(primary),
+        std::ops::ControlFlow::Continue(()) => None,
     }
-    None
 }
 
 /// Whether `layout` for paragraph text `words` is proven immune to additive system fallback
 /// registrations while `primary` remains the selected primary face.
-pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
+pub(super) fn is_paragraph_base_clean(layout: &BrokenParagraph, words: &str, primary: PrimaryFace, no_overrides: bool) -> bool {
     if !no_overrides {
         return false;
     }
     if words.is_empty() {
         return !layout.lines().any(|line| {
             line.items().any(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
-                parley::PositionedLayoutItem::InlineBox(_) => true,
+                PositionedItem::GlyphRun(gr) => !crate::is_hidden_size(gr.run().font_size()),
+                PositionedItem::InlineBox(_) => true,
             })
         });
     }
@@ -171,24 +173,27 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
         }
     }
     let mut saw_run = false;
-    let mut non_ascii_font: Option<(parley::fontique::Blob<u8>, u32)> = None;
+    let mut non_ascii_font: Option<(crate::fonts::blob::FontBlob, u32)> = None;
     for line in layout.lines() {
         for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(gr) = item else { return false };
+            let PositionedItem::GlyphRun(gr) = item else { return false };
             let run = gr.run();
             if crate::is_hidden_size(run.font_size()) {
                 continue;
             }
             saw_run = true;
             let font = run.font();
-            if font.data.id() != primary.blob_id || font.index != primary.face_index || crate::fonts::locale::Synthesis::from_fontique(run.synthesis()) != primary.synthesis {
+            if font.blob.id() != primary.blob_id
+                || font.index != primary.face_index
+                || !synthesis_matches_fontique(font.synthesis, primary.synthesis)
+            {
                 return false;
             }
             if gr.glyphs().any(|g| g.id == 0) {
                 return false;
             }
             if !ascii_fast && non_ascii_font.is_none() {
-                non_ascii_font = Some((font.data.clone(), font.index));
+                non_ascii_font = Some((font.blob.clone(), font.index));
             }
         }
     }
@@ -202,6 +207,30 @@ pub(super) fn is_paragraph_base_clean(layout: &Layout<Ink>, words: &str, primary
     let Ok(face) = skrifa::FontRef::from_index(blob.as_ref(), index) else { return false };
     let charmap = face.charmap();
     words.chars().all(|ch| charmap.map(ch).is_some_and(|gid| gid.to_u32() != 0))
+}
+
+/// Compares a run's `Synthesis` (which may originate from `parley`/`fontique 0.12`, where `slnt`
+/// carries the inverted CSS sign) against `matching::compute_synthesis`'s `primary` synthesis.
+pub(super) fn synthesis_matches_fontique(
+    from_fontique: crate::fonts::locale::Synthesis,
+    primary: crate::fonts::locale::Synthesis,
+) -> bool {
+    if from_fontique == primary {
+        return true;
+    }
+    if from_fontique.embolden != primary.embolden
+        || from_fontique.skew != primary.skew
+        || from_fontique.len != primary.len
+    {
+        return false;
+    }
+    from_fontique
+        .variation_settings()
+        .iter()
+        .zip(primary.variation_settings())
+        .all(|(&(ftag, fval), &(ptag, pval))| {
+            ftag == ptag && (fval == pval || (ftag == *b"slnt" && fval == -pval))
+        })
 }
 
 fn ascii_line_eq(a: &AsciiLine, b: &AsciiLine) -> bool {
@@ -258,10 +287,10 @@ impl TextSystem {
             {
                 return false;
             }
-            let Some(fresh) = self.ascii_line_with(lz.style, lz.scale, lz.wrap_anywhere, &lz.element_features) else {
-                return false;
-            };
-            if !ascii_line_eq(&fresh, &lz.ascii) {
+            let shaped = self.shaped;
+            let fresh = self.ascii_line_with(lz.style, lz.scale, lz.wrap_anywhere, &lz.element_features);
+            self.shaped = shaped;
+            if !fresh.is_some_and(|f| ascii_line_eq(&f, &lz.ascii)) {
                 return false;
             }
         }
@@ -348,11 +377,12 @@ impl TextSystem {
             let (ls, ld, _) = span::resolve_layout_spans(spec.spans, effective_proof);
             layout_spans = ls;
             layout_disjoint = ld;
+            let mut cur = probe.shift_cursor_at(0);
             for (i, p) in probe.paragraphs.iter().enumerate() {
                 if !p.is_shaped() || p.is_base_clean() {
                     continue;
                 }
-                let (a, b) = (p.start_byte(), p.end_byte());
+                let (a, b) = p.byte_range_shifted(cur.delta_at(i));
                 if a > b || b > spec.content.len() || !spec.content.is_char_boundary(a) || !spec.content.is_char_boundary(b) {
                     return None;
                 }
@@ -399,6 +429,7 @@ impl TextSystem {
                         }
                         refresh_keyed_hint(pl, spec);
                         pl.shaped_epoch.set(self.shaped_epoch);
+                        Lazy::roll_shaped_epoch(&pl.lazy, self.shaped_epoch);
                         if proof_changed {
                             let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
                             (pl.id, pl.disjoint_spans, pl.span_proof) = (new_id, want_disjoint, want_proof);
@@ -410,6 +441,7 @@ impl TextSystem {
                     return Some(pl_rc);
                 }
                 probe.shaped_epoch.set(self.shaped_epoch);
+                Lazy::roll_shaped_epoch(&probe.lazy, self.shaped_epoch);
                 refresh_keyed_hint(&probe, spec);
                 if !proof_changed {
                     return Some(probe);
@@ -425,6 +457,7 @@ impl TextSystem {
                 _ => return None,
             };
             pl_rc.shaped_epoch.set(self.shaped_epoch);
+            Lazy::roll_shaped_epoch(&pl_rc.lazy, self.shaped_epoch);
             refresh_keyed_hint(&pl_rc, spec);
             if pl_rc.disjoint_spans != want_disjoint || pl_rc.span_proof != want_proof {
                 if let Some(pl) = Rc::get_mut(&mut pl_rc) {
@@ -469,6 +502,7 @@ impl TextSystem {
         };
 
         let pl = Rc::make_mut(&mut pl_rc);
+        pl.materialize_shifts();
         refresh_keyed_hint(pl, spec);
         if !newly_clean.is_empty() {
             let paras = Rc::make_mut(&mut pl.paragraphs);
@@ -482,7 +516,7 @@ impl TextSystem {
         loop {
             for &i in &dirty_indices {
                 let (a, b, flow, para_key) = {
-                    let p = &pl.paragraphs[i];
+                    let p = pl.paragraph(i).expect("dirty index");
                     (p.start_byte(), p.end_byte(), p.flow(), p.key)
                 };
                 let words = &spec.content[a..b];
@@ -500,24 +534,12 @@ impl TextSystem {
                     line_height_mode: spec.line_height_mode,
                     wrap_anywhere: spec.wrap_anywhere,
                     pretty: para_pretty,
-                    dir: para_dir,
+                    dir: para_dir, language: spec.language,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
-                let new_layout = self.layout_input(&para_in, scale, max_width, align, Keep::Owned);
-                let new_h = if a == b { new_layout.height().max(line) } else { new_layout.height() };
-                let new_w = [new_layout.width(), new_layout.full_width()];
-                let clean = is_paragraph_base_clean(&new_layout, words, primary, spans_vec.is_empty());
-                let paras = Rc::make_mut(&mut pl.paragraphs);
-                let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
-                if a < b { self.glyph_cache.retire_superseded(&old_layout); }
-                self.layouts.recycle_owned_layout(old_layout, &mut self.layout_ids);
-                let p = &mut paras[i];
-                (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
-                p.set_base_clean(clean);
+                self.reshape_dirty_para(pl, i, &para_in, scale, max_width, align, a == b, line, primary, spans_vec.is_empty());
             }
-            if self.shaped_epoch == epoch_before {
-                break;
-            }
+            if self.shaped_epoch == epoch_before { break; }
             attempts += 1;
             if !self.is_system_fallback_epoch(epoch_before) || !self.verify_doc_invariants(pl, spec, scale, primary) || attempts > 2 {
                 *prev = layout::PrevLayout::None;
@@ -525,68 +547,12 @@ impl TextSystem {
             }
             epoch_before = self.shaped_epoch;
         }
-
-        let first = dirty_indices[0];
-        let waiting_line_h = pl.lazy.as_deref().map(|l| l.ascii.height);
-        let mut y = if first == 0 {
-            0.0f64
-        } else if pl.keyed.as_ref().is_some_and(|k| k.exact_int_y) {
-            f64::from(pl.paragraphs[first].y)
-        } else {
-            pl.paragraphs[..first].iter().fold(0.0f64, |acc, p| {
-                if p.is_shaped() {
-                    acc + f64::from(p.height)
-                } else if let Some(lh) = waiting_line_h {
-                    lazy::advance_waiting_y(acc, p.lines, lh)
-                } else {
-                    acc + f64::from(p.height)
-                }
-            })
-        };
-        let mut line_offset = if first == 0 {
-            0u32
-        } else {
-            let prev_p = &pl.paragraphs[first - 1];
-            prev_p.line_offset.saturating_add(flow::para_visual_lines(prev_p).min(u32::MAX as usize) as u32)
-        };
-        for p in &mut Rc::make_mut(&mut pl.paragraphs)[first..] {
-            let shaped = p.is_shaped();
-            let want_frac = if shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
-            if shaped && (want_frac - p.y_frac).abs() > 1e-5 {
-                let words = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { &spec.content[p.start_byte()..p.end_byte()] } else { "" };
-                line_break::rebreak_at_y(
-                    Rc::make_mut(&mut p.layout), words, &[], crate::CodeBlockLayout::DEFAULT, 0.0,
-                    spec.hanging_indent, &[], spec.style.size, scale, max_width, spec.wrap_anywhere, align, f64::from(want_frac),
-                );
-                self.layout_ids.build(&p.layout);
-                (p.height, p.widths) = (if p.start == p.end { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
-            }
-            (p.y, p.y_frac, p.line_offset) = (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac, line_offset);
-            line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
-            y = if shaped { y + f64::from(p.height) } else if let Some(lh) = waiting_line_h { lazy::advance_waiting_y(y, p.lines, lh) } else { y + f64::from(p.height) };
-        }
-        let (width_top2, full_width_top2) = types::Top2Width::scan_paragraphs(&pl.paragraphs);
-        let total_h = y as f32;
-        let exact_int_y = total_h < 16_777_216.0
-            && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0)
-            && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0);
-        let next_unclean = pl.paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count().min(u32::MAX as usize) as u32;
-        let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
-        (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);
-        pl.shaped_epoch.set(self.shaped_epoch);
+        self.reflow_after_dirty(pl, dirty_indices[0], primary, spec.hanging_indent, spec.style, scale, max_width, spec.wrap_anywhere, align, |a, b| Cow::Borrowed(&spec.content[a..b]));
+        Lazy::roll_shaped_epoch(&pl.lazy, self.shaped_epoch);
         (pl.disjoint_spans, pl.span_proof) = (want_disjoint, want_proof);
-        if let Some(k) = pl.keyed.as_mut() {
-            k.set_metrics(width_top2, full_width_top2, exact_int_y);
-            k.set_fallback_summary(Some(primary), next_unclean);
-            k.cost_units.set(0);
-            k.cost_shaped.set(None);
-        }
-        if let Some(lz) = pl.lazy.as_mut() && lz.waiting_stats.0 == old_id {
-            Rc::make_mut(lz).waiting_stats.0 = new_id;
-        }
         let (cost, sb, sc, extra_bytes) = pl.cache_cost_parts();
         if extra_bytes == 0 {
-            if let Some(lz) = pl.lazy.as_mut() { Rc::make_mut(lz).cost_stats = (new_id, sb, sc); }
+            if let Some(lz) = pl.lazy.as_mut() { Rc::make_mut(lz).cost_stats = (pl.id, sb, sc); }
             if let Some(k) = pl.keyed.as_ref() { k.cost_shaped.set(Some((sb, sc))); }
         }
         if let Some(k) = pl.keyed.as_ref() { k.cost_units.set(cost.min(u32::MAX as usize) as u32); }
@@ -594,6 +560,143 @@ impl TextSystem {
         self.paragraphs.insert(key, Entry::new(pl_rc.clone(), g, cost, pl_whole).with_promoted(was_promoted));
         if in_last { self.last_paragraphs = Some(pl_rc.clone()); }
         Some(pl_rc)
+    }
+
+    fn reshape_dirty_para(&mut self, pl: &mut ParagraphLayout, i: usize, para_in: &TextInput<'_>, scale: f32, max_width: Option<f32>, align: Alignment, blank: bool, line: f32, primary: PrimaryFace, no_spans: bool) {
+        let new_layout = self.layout_input(para_in, scale, max_width, align, Keep::Owned);
+        let new_h = if blank { new_layout.height().max(line) } else { new_layout.height() };
+        let new_w = [new_layout.width(), new_layout.full_width()];
+        let clean = is_paragraph_base_clean(&new_layout, para_in.content, primary, no_spans);
+        let paras = Rc::make_mut(&mut pl.paragraphs);
+        let old_layout = std::mem::replace(&mut paras[i].layout, new_layout);
+        self.layouts.recycle_owned_layout(old_layout);
+        let p = &mut paras[i];
+        (p.height, p.widths, p.y_frac) = (new_h, new_w, 0.0);
+        p.set_base_clean(clean);
+        p.refresh_visual_lines();
+    }
+
+    fn reflow_after_dirty<'a>(&mut self, pl: &mut ParagraphLayout, first: usize, primary: PrimaryFace, hanging_indent: HangingIndent, style: TextStyle, scale: f32, max_width: Option<f32>, wrap_anywhere: bool, align: Alignment, slice: impl Fn(usize, usize) -> Cow<'a, str>) {
+        let (line, waiting_line_h) = (style.line_px() * scale, pl.lazy.as_deref().map(|l| l.ascii.height));
+        let advance_y = |acc: f64, p: &Paragraph| if p.is_shaped() { acc + f64::from(p.height) } else if let Some(lh) = waiting_line_h { lazy::advance_waiting_y(acc, p.lines, lh) } else { acc + f64::from(p.height) };
+        let mut y = if first == 0 { 0.0f64 } else if pl.keyed.as_ref().is_some_and(|k| k.exact_int_y) { f64::from(pl.paragraph(first).expect("first < len").y) } else { pl.paragraphs[..first].iter().fold(0.0f64, advance_y) };
+        let mut line_offset = if first == 0 { 0u32 } else { let prev_p = pl.paragraph(first - 1).expect("first > 0"); prev_p.line_offset.saturating_add(flow::para_visual_lines(prev_p.raw).min(u32::MAX as usize) as u32) };
+        for p in &mut Rc::make_mut(&mut pl.paragraphs)[first..] {
+            let shaped = p.is_shaped();
+            let multi = shaped && p.has_multiple_visual_lines();
+            let want_frac = if multi { (y - y.floor()) as f32 } else { 0.0 };
+            if multi && (want_frac - p.y_frac).abs() > 1e-5 {
+                let (old_id, (ps, pe)) = (crate::layout::id::of(&p.layout), p.apply_byte_shift_and_get(0));
+                let words = if matches!(hanging_indent, HangingIndent::Chars(_)) { slice(ps, pe) } else { Cow::Borrowed("") };
+                line_break::rebreak_rc_at_y_with_gaps(&mut self.engine_scratch, &mut self.layouts, &mut p.layout, &words, &[], crate::CodeBlockLayout::DEFAULT, 0.0, hanging_indent, &[], style.size, scale, max_width, wrap_anywhere, align, f64::from(want_frac), &[]);
+                let new_id = crate::layout::id::stamp(&p.layout);
+                if let Some(old_id) = old_id { self.rebind_incremental_layout_id(old_id, new_id); }
+                (p.height, p.widths) = (if p.is_blank() { p.layout.height().max(line) } else { p.layout.height() }, [p.layout.width(), p.layout.full_width()]);
+                p.refresh_visual_lines();
+            }
+            let (py, y_frac) = if !shaped { Paragraph::waiting_y_parts(y) } else { (if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 }, want_frac) };
+            p.set_placement(py, y_frac, line_offset);
+            line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
+            y = advance_y(y, p);
+        }
+        let ((width_top2, full_width_top2), total_h) = (types::Top2Width::scan_paragraphs(&pl.paragraphs), y as f32);
+        let exact_int_y = total_h < 16_777_216.0 && waiting_line_h.is_none_or(|lh| lh.fract() == 0.0) && pl.paragraphs.iter().all(|p| p.height.fract() == 0.0);
+        let next_unclean = pl.paragraphs.iter().filter(|p| p.is_shaped() && !p.is_base_clean()).count().min(u32::MAX as usize) as u32;
+        let (old_id, new_id) = (pl.id, types::ParagraphLayoutId::next());
+        (pl.id, pl.width, pl.full_width, pl.height) = (new_id, width_top2.max, full_width_top2.max, total_h);
+        pl.shaped_epoch.set(self.shaped_epoch);
+        if let Some(k) = pl.keyed.as_mut() {
+            k.set_metrics(width_top2, full_width_top2, exact_int_y);
+            k.set_fallback_summary(Some(primary), next_unclean);
+            k.cost_units.set(0);
+            k.cost_shaped.set(None);
+        }
+        if let Some(lz) = pl.lazy.as_mut() && lz.waiting_stats.0 == old_id { Rc::make_mut(lz).waiting_stats.0 = new_id; }
+    }
+
+    /// Whether printable-ASCII `words` rendered strictly from unaffected boot faces without `.notdef`.
+    fn is_boot_ascii_immune(&self, layout: &BrokenParagraph, words: &str, sys_fams: &[FamilyId]) -> bool {
+        if words.is_empty() || !words.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\t') { return false; }
+        let mut saw_run = false;
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedItem::GlyphRun(gr) = item else { return false };
+                if crate::is_hidden_size(gr.run().font_size()) { continue; }
+                saw_run = true;
+                let bid = gr.run().font().blob.id();
+                let boot = self.fallbacks.own_families.iter().any(|&id| !sys_fams.contains(&id) && self.fonts.family(id).is_some_and(|f| f.fonts().iter().any(|fc| fc.blob().id() == bid)));
+                if !boot || gr.glyphs().any(|g| g.id == 0) { return false; }
+            }
+        }
+        saw_run
+    }
+
+    /// Refreshes a stale waiting `ParagraphLayout` across additive fallback arrivals before filling.
+    pub(super) fn refresh_waiting_for_fill(&mut self, laid: &mut Rc<ParagraphLayout>) -> bool {
+        self.refresh_waiting_inner(laid, None, None).0
+    }
+
+    fn refresh_waiting_inner(&mut self, laid: &mut Rc<ParagraphLayout>, edit_range: Option<(usize, usize)>, verified_primary: Option<PrimaryFace>) -> (bool, bool) {
+        if !self.is_system_fallback_epoch(laid.shaped_epoch.get()) { return (false, false); }
+        let Some(lz) = laid.lazy.clone() else { return (false, false) };
+        if laid.scale.to_bits() != lz.scale.to_bits() { return (false, false); }
+        let check_dir = if lz.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(lz.start_flow) };
+        let check_spec = TextInput { wrap_anywhere: lz.wrap_anywhere, element_features: &lz.element_features, mono_tab_columns: lz.mono_tab_columns, dir: check_dir, ..TextInput::plain("", &[], lz.style) };
+        let primary = match verified_primary {
+            Some(pf) => pf,
+            None => match self.can_retain_across_fallback(laid, &check_spec, lz.scale) { Some(pf) => pf, None => return (false, false) },
+        };
+        let (mut dirty_indices, mut poison_indices) = (Vec::new(), Vec::new());
+        if laid.keyed.as_ref().map_or(u32::MAX, |k| k.unclean_shaped) > 0 {
+            let (sys_fams, mut cur) = (self.font_files.family_ids(), laid.shift_cursor_at(0));
+            for (i, p) in laid.paragraphs.iter().enumerate() {
+                if !p.is_shaped() || p.is_base_clean() { continue; }
+                let (a, b) = p.byte_range_shifted(cur.delta_at(i));
+                if a > b || b > lz.content.len() { return (false, false); }
+                let words = lz.content.slice(a..b);
+                if self.is_boot_ascii_immune(&p.layout, &words, &sys_fams) { continue; }
+                if edit_range.is_some_and(|(es, ee)| es < b && if es < ee { a < ee } else { a < es }) { poison_indices.push(i); } else { dirty_indices.push(i); }
+            }
+            if !dirty_indices.is_empty() && (!laid.line_layouts.is_empty() || !laid.line_widgets.is_empty() || laid.text_indent != 0.0 || laid.code_block != crate::CodeBlockLayout::DEFAULT) {
+                return (false, false);
+            }
+        }
+        let poisoned = !poison_indices.is_empty();
+        if dirty_indices.is_empty() {
+            drop(lz);
+            if poisoned {
+                let paras = Rc::make_mut(&mut Rc::make_mut(laid).paragraphs);
+                for i in poison_indices { paras[i].key ^= FALLBACK_POISON_MASK; }
+            }
+            laid.shaped_epoch.set(self.shaped_epoch);
+            Lazy::roll_shaped_epoch(&laid.lazy, self.shaped_epoch);
+            return (true, poisoned);
+        }
+        let mut pl = (**laid).clone();
+        pl.materialize_shifts();
+        let (line, max_width, align, hi, mut epoch_before, mut attempts) = (lz.style.line_px() * lz.scale, pl.max_width, pl.align, pl.hanging_indent, self.shaped_epoch, 0usize);
+        loop {
+            for &i in &dirty_indices {
+                let (a, b, flow, para_key) = { let p = pl.paragraph(i).expect("dirty index"); (p.start_byte(), p.end_byte(), p.flow(), p.key) };
+                let words = lz.content.slice(a..b);
+                let spans_vec: Vec<Span> = if lz.spans.is_empty() { Vec::new() } else { spans_in(&lz.spans, a, b, &[], lz.disjoint_spans).collect() };
+                let para_in = TextInput { shape_key: Some(para_key), hanging_indent: hi, dir: if lz.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(flow) }, content: &words, spans: &spans_vec, ..check_spec };
+                self.reshape_dirty_para(&mut pl, i, &para_in, lz.scale, max_width, align, a == b, line, primary, spans_vec.is_empty());
+            }
+            if self.shaped_epoch == epoch_before { break; }
+            attempts += 1;
+            if !self.is_system_fallback_epoch(epoch_before) || !self.verify_doc_invariants(&pl, &check_spec, lz.scale, primary) || attempts > 2 { return (false, false); }
+            epoch_before = self.shaped_epoch;
+        }
+        if poisoned {
+            let paras = Rc::make_mut(&mut pl.paragraphs);
+            for i in poison_indices { paras[i].key ^= FALLBACK_POISON_MASK; }
+        }
+        self.reflow_after_dirty(&mut pl, dirty_indices[0], primary, hi, lz.style, lz.scale, max_width, lz.wrap_anywhere, align, |a, b| lz.content.slice(a..b));
+        drop(lz);
+        Lazy::roll_shaped_epoch(&pl.lazy, self.shaped_epoch);
+        *laid = Rc::new(pl);
+        (true, poisoned)
     }
 
     /// Validates a stale `prev` layout across additive fallback arrivals for an edit+arrival or
@@ -610,10 +713,8 @@ impl TextSystem {
         spec: &TextInput<'_>,
         scale: f32,
     ) -> (Option<Rc<ParagraphLayout>>, Option<u64>, bool) {
-        if !self.is_system_fallback_epoch(p.shaped_epoch.get()) {
-            return (None, None, false);
-        }
-        let cand = if same_params(&p) {
+        if !self.is_system_fallback_epoch(p.shaped_epoch.get()) { return (None, None, false); }
+        let mut cand = if same_params(&p) {
             p
         } else {
             let there = key_for_whole(p.whole);
@@ -622,20 +723,26 @@ impl TextSystem {
                 .filter(|e| self.is_system_fallback_epoch(e.value.shaped_epoch.get()))
                 .map_or(p, |e| e.value.clone())
         };
-        if self.can_retain_across_fallback(&cand, spec, scale).is_none() {
-            return (None, None, false);
-        }
-        let unclean = cand.keyed.as_ref().map_or(u32::MAX, |k| k.unclean_shaped);
-        if unclean == 0 {
-            let take = (was_owned
-                && same_params(&cand)
-                && input
-                && cand.whole != whole
-                && (cand.waiting() || cand.paragraphs.len() >= layout::INPLACE_SPLICE_MIN_PARAS))
-                .then(|| key_for_whole(cand.whole));
+        let Some(primary) = self.can_retain_across_fallback(&cand, spec, scale) else { return (None, None, false) };
+        let take_for = |c: &ParagraphLayout| (was_owned && same_params(c) && input && c.whole != whole && (c.waiting() || c.paragraphs.len() >= layout::INPLACE_SPLICE_MIN_PARAS)).then(|| key_for_whole(c.whole));
+        if cand.keyed.as_ref().map_or(u32::MAX, |k| k.unclean_shaped) == 0 {
+            let take = take_for(&cand);
             return (Some(cand), take, false);
         }
+        if cand.lazy.is_some() {
+            let edit_range = (cand.whole != whole).then(|| {
+                let lz = cand.lazy.as_deref().expect("checked lazy");
+                let (pref, suff) = lz.content.common_prefix_suffix(spec.content.as_bytes());
+                (pref, lz.content.len().saturating_sub(suff))
+            });
+            let (ok, poisoned) = self.refresh_waiting_inner(&mut cand, edit_range, Some(primary));
+            if ok {
+                let take = take_for(&cand);
+                return (Some(cand), take, poisoned);
+            }
+        }
         let mut poisoned = (*cand).clone();
+        poisoned.materialize_shifts();
         for para in Rc::make_mut(&mut poisoned.paragraphs) {
             if para.is_shaped() && !para.is_base_clean() {
                 para.key ^= FALLBACK_POISON_MASK;
@@ -646,7 +753,7 @@ impl TextSystem {
     }
 
     /// Matches clean interior paragraphs between a poisoned unclean paragraph and an edit on an
-    /// edit+arrival frame, retiring only genuinely superseded layouts from `glyph_cache`.
+    /// edit+arrival frame, retaining surviving paragraphs cleanly.
     pub(super) fn match_poisoned_mid_and_retire(
         &mut self,
         found: &[Found],
@@ -675,8 +782,7 @@ impl TextSystem {
             }
         }
         for (rel, superseded) in old[before..old_mid_end].iter().enumerate() {
-            if !used_old[rel] && superseded.start < superseded.end {
-                self.glyph_cache.retire_superseded(&superseded.layout);
+            if !used_old[rel] && !superseded.is_blank() {
             }
         }
         mid_kept

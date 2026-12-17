@@ -152,7 +152,7 @@ mod tar_zst_fixtures {
     use super::*;
     #[cfg(any(target_os = "macos", windows))]
     pub(super) fn pack_and_hash(src: &std::path::Path, out: &std::path::Path) -> (Vec<u8>, String) {
-        use sha2::{Digest as _, Sha256};
+        use rune_sha::Sha256;
         crate::tar_zst::pack_dir(src, out, &crate::tar_zst::PackOptions::default()).unwrap();
         let bytes = std::fs::read(out).unwrap();
         let sha = Sha256::digest(&bytes)
@@ -821,7 +821,7 @@ fn windows_thin_bundle_missing_companion_dll_fails_closed_and_legacy_exe_passes(
     }
 
     let (bytes, sha) = tar_zst_fixtures::pack_and_hash(&src_tree, &root.join("v2.tar.zst"));
-    let mut cfg = UpdaterConfig::new("Acme", "1.0.0")
+    let mut cfg = UpdaterConfig::new("Acme", "1.0.0").with_channels(BuildChannel::Dev, "dev")
         .with_companion_dll("acme.dll")
         .with_updates_dir(&updates);
     cfg.trust.signature_mode = crate::trust::SignatureMode::Disabled;

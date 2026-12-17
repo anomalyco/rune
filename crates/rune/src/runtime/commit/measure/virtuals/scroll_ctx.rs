@@ -24,7 +24,7 @@ fn collect_virtual_inputs_in(el: &El, parent: &str, index: usize, inert: bool, r
     // `El::disabled` gates focus like an inert subtree, so a field it holds is collected as
     // unfocused, never as a request that would bypass the gate in `sync_requested_focus`.
     let inert = inert || el.style.is_hidden() || el.flags.has(ElFlags::INERT) || el.cold.focus.disabled;
-    let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only);
+    let read_only = read_only || el.cold.a11y.more.as_ref().is_some_and(|m| m.read_only());
     let local_only = el.handlers.get().and_then(|h| h.local_only).unwrap_or(local_only);
     let secure = secure || el.cold.a11y.secure;
     let input = el.cold.input.as_ref().filter(|i| i.edit.focused && i.access.is_some());
@@ -67,7 +67,10 @@ impl RuntimeCore {
                     limit -= 1;
                     let Some(p) = self.tree.nodes[i].parent() else { break };
                     if self.tree.nodes[p].path == *path {
-                        v.focused_row = self.tree.nodes[i].key.as_deref().map(str::to_owned);
+                        v.focused_row = self.tree.nodes[i]
+                            .key
+                            .as_deref()
+                            .map(crate::el::virtual_list::RowKey::from);
                         break;
                     }
                     if let Some(oi) = crate::runtime::commit::portal::portal_owner_index(&self.tree, i) {
@@ -81,7 +84,7 @@ impl RuntimeCore {
                 let decoded = crate::runtime::commit::path::decode_key_segment(seg);
                 let matches = |k: &str| decoded.as_deref() == Some(k);
                 if !v.focused_row.as_deref().is_some_and(matches) {
-                    v.focused_row = v.keys.iter().find(|k| matches(k)).map(|k| k.as_str().to_owned());
+                    v.focused_row = v.keys.iter().find(|k| matches(k)).cloned();
                 }
             }
         }
@@ -104,6 +107,7 @@ pub(in crate::runtime) struct ScrollCtx<'a> {
     pub(super) sole_child: bool,
     pub(super) no_anchor: bool,
     pub(in crate::runtime::commit::measure) anchor: bool,
+    pub(super) anchor_off_top: bool,
     pub(in crate::runtime::commit::measure) resize_proportion: bool,
     pub(super) overscroll_x: crate::el::OverscrollBehavior,
     pub(super) overscroll_y: crate::el::OverscrollBehavior,
@@ -135,7 +139,7 @@ impl<'a> ScrollCtx<'a> {
         let e = el.cold.scroll_edges;
         Self {
             path, sticky, axes: el.cold.scroll_axes, bound_w, bound, exact_w, exact_h,
-            nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.anchor,
+            nested: false, sole_child: true, no_anchor: e.no_anchor, anchor: e.viewport_anchor(), anchor_off_top: e.anchor_off_top(),
             resize_proportion: e.resize_proportion, overscroll_x: e.overscroll_x,
             overscroll_y: e.overscroll_y, rtl: flow == crate::el::Flow::Rtl,
             enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None,
@@ -169,8 +173,8 @@ impl<'a> AxisScrollCtx<'a> {
         'a: 'b,
     {
         if el.cold.above.is_some()
-            || el.style.display() == taffy::style::Display::None
-            || el.style.position() == taffy::style::Position::Absolute
+            || el.style.display() == Display::None
+            || el.style.position() == Position::Absolute
         {
             return None;
         }
@@ -261,7 +265,7 @@ impl<'a> AxisScrollCtx<'a> {
                 path, sticky: false,
                 axes: if horizontal { crate::el::ScrollAxes::X } else { crate::el::ScrollAxes::Y },
                 bound_w: viewport.0, bound: viewport.1, exact_w: None, exact_h: None,
-                nested: false, sole_child: false, no_anchor: true, anchor: false, resize_proportion: false,
+                nested: false, sole_child: false, no_anchor: true, anchor: false, anchor_off_top: false, resize_proportion: false,
                 overscroll_x: crate::el::OverscrollBehavior::Auto, overscroll_y: crate::el::OverscrollBehavior::Auto, rtl: false,
                 enclosing_growth: EnclosingGrowth::Empty, pending_growth_stack: None,
             },
@@ -278,9 +282,9 @@ impl<'a> AxisScrollCtx<'a> {
             && scrolls_y
             && !matches!(
                 el.style.flex_direction(),
-                taffy::style::FlexDirection::ColumnReverse
-                    | taffy::style::FlexDirection::Row
-                    | taffy::style::FlexDirection::RowReverse
+                FlexDirection::ColumnReverse
+                    | FlexDirection::Row
+                    | FlexDirection::RowReverse
             );
         let sole_idx = scroll_allows_sole.then(|| sole_in_flow_child_index(kids)).flatten();
         let next_instant = self.el_instant(el);
@@ -345,7 +349,7 @@ impl<'a> AxisScrollCtx<'a> {
 fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
     let mut found = None;
     for (i, c) in children.iter().enumerate() {
-        if c.style.display() != taffy::style::Display::None && c.style.position() != taffy::style::Position::Absolute {
+        if c.style.display() != Display::None && c.style.position() != Position::Absolute {
             if found.is_some() { return None; }
             found = Some(i);
         }
@@ -355,7 +359,7 @@ fn sole_in_flow_child_index(children: &[El]) -> Option<usize> {
 
 pub(super) struct OwnedScrollCtx {
     path: String, sticky: bool, axes: crate::el::ScrollAxes, bound_w: f32, bound: f32,
-    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, resize_proportion: bool,
+    exact_w: Option<f32>, exact_h: Option<f32>, nested: bool, sole_child: bool, no_anchor: bool, anchor: bool, anchor_off_top: bool, resize_proportion: bool,
     overscroll_x: crate::el::OverscrollBehavior, overscroll_y: crate::el::OverscrollBehavior, rtl: bool,
     enclosing_growth: Vec<OwnedGrowthLink>, pending_growth_stack: Option<String>,
 }
@@ -365,7 +369,7 @@ impl OwnedScrollCtx {
         Self {
             path: c.path.to_owned(), sticky: c.sticky, axes: c.axes, bound_w: c.bound_w, bound: c.bound,
             exact_w: c.exact_w, exact_h: c.exact_h, nested: c.nested, sole_child: c.sole_child,
-            no_anchor: c.no_anchor, anchor: c.anchor, resize_proportion: c.resize_proportion,
+            no_anchor: c.no_anchor, anchor: c.anchor, anchor_off_top: c.anchor_off_top, resize_proportion: c.resize_proportion,
             overscroll_x: c.overscroll_x, overscroll_y: c.overscroll_y, rtl: c.rtl,
             enclosing_growth: c.enclosing_growth.to_owned_vec(),
             pending_growth_stack: c.pending_growth_stack.map(str::to_owned),
@@ -375,7 +379,7 @@ impl OwnedScrollCtx {
         ScrollCtx {
             path: self.path.as_str(), sticky: self.sticky, axes: self.axes, bound_w: self.bound_w, bound: self.bound,
             exact_w: self.exact_w, exact_h: self.exact_h, nested: self.nested, sole_child: self.sole_child,
-            no_anchor: self.no_anchor, anchor: self.anchor, resize_proportion: self.resize_proportion,
+            no_anchor: self.no_anchor, anchor: self.anchor, anchor_off_top: self.anchor_off_top, resize_proportion: self.resize_proportion,
             overscroll_x: self.overscroll_x, overscroll_y: self.overscroll_y, rtl: self.rtl,
             enclosing_growth: if self.enclosing_growth.is_empty() {
                 EnclosingGrowth::Empty
@@ -517,5 +521,26 @@ pub(super) fn warn_virtual_once(key_warnings: &mut Option<Vec<String>>, site: St
                 eprintln!("rune: {message}");
             }
         }
+    }
+}
+
+pub(super) struct HintedIter<I> {
+    pub(super) iter: I,
+    pub(super) remaining: usize,
+}
+
+impl<I: Iterator> Iterator for HintedIter<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.iter.next()?;
+        self.remaining = self.remaining.saturating_sub(1);
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }

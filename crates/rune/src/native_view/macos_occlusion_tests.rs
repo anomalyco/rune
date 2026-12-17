@@ -10,11 +10,8 @@ use std::cell::Cell;
 use std::ptr;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, msg_send};
-use objc2_app_kit::NSView;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use rune_objc::app_kit::NSView;
+use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Retained, msg_send};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::system_material::PresentFlag;
@@ -22,11 +19,19 @@ use crate::{Color, Cx, El, Env, NativeView, Runtime, el};
 
 use super::macos::NativeViews;
 
-fn make_offscreen_nsview(mtm: MainThreadMarker, w: f64, h: f64) -> Retained<NSView> {
+fn make_offscreen_nsview(w: f64, h: f64) -> Retained<NSView> {
     let frame = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: w, height: h } };
-    let view = NSView::initWithFrame(mtm.alloc(), frame);
-    view.setWantsLayer(true);
+    // SAFETY: invoked on AppKit's real main thread via `crate::testing::on_main`.
+    let view = unsafe { NSView::with_frame(frame) };
+    view.set_wants_layer(true);
     view
+}
+
+fn hit_test(view: &NSView, point: CGPoint) -> Option<Retained<NSView>> {
+    // SAFETY: main-thread `-[NSView hitTest:]` on a live `NSView`.
+    let raw: *mut NSView = unsafe { msg_send![view, hitTest: point] };
+    // SAFETY: retains borrowed `+0` `NSView *` if non-null.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn ns_view(slot: &NativeView) -> Retained<NSView> {
@@ -38,7 +43,7 @@ fn ns_view(slot: &NativeView) -> Retained<NSView> {
         Err(err) => panic!("expected live AppKit window handle on main thread, got {err:?}"),
     };
     // SAFETY: `slot` owns a live `ContainerView` (`NSView`) on the main thread while borrowed.
-    unsafe { Retained::retain(ptr) }.unwrap_or_else(|| panic!("null AppKit NSView pointer"))
+    unsafe { Retained::retain_raw(ptr) }.unwrap_or_else(|| panic!("null AppKit NSView pointer"))
 }
 
 #[test]
@@ -46,7 +51,9 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through() {
     crate::testing::on_main();
 }
 
-fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: MainThreadMarker) {
+fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
     struct State {
         slot: NativeView,
         popover_open: bool,
@@ -69,11 +76,11 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
 
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
-    container.addSubview(&child);
+    let child = make_offscreen_nsview(20.0, 20.0);
+    container.add_subview(&child);
     let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
 
-    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let root = make_offscreen_nsview(240.0, 180.0);
     let mut rt = Runtime::new(
         State { slot: slot.clone(), popover_open: false },
         view,
@@ -92,7 +99,7 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
     };
     assert!(mask_before.is_null(), "unoccluded clip layer must have no mask");
     assert_eq!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
+        hit_test(&clip, CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*child))
     );
 
@@ -110,11 +117,11 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
     };
     assert!(!mask_open.is_null(), "occluded clip layer must install a CAShapeLayer mask");
     assert!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).is_none(),
+        hit_test(&clip, CGPoint { x: 60.0, y: 60.0 }).is_none(),
         "click inside overlapping popover must pass through ClipView"
     );
     assert_eq!(
-        clip.hitTest(CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
+        hit_test(&clip, CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*child)),
         "click outside overlapping popover must still hit hosted subview"
     );
@@ -133,7 +140,7 @@ fn non_modal_overlay_masks_clip_layer_and_passes_hit_tests_through_on_main(mtm: 
     };
     assert!(mask_after.is_null(), "closing popover must clear the clip layer mask");
     assert_eq!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
+        hit_test(&clip, CGPoint { x: 60.0, y: 60.0 }).as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*child))
     );
 
@@ -145,7 +152,9 @@ fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners() {
     crate::testing::on_main();
 }
 
-fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(mtm: MainThreadMarker) {
+fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
     fn view(slot: &NativeView, _: &mut Cx<NativeView>) -> El {
         el().size(240.0, 180.0)
             .child(el().key("host").absolute(10.0, 10.0).size(180.0, 120.0).native_view(slot))
@@ -167,11 +176,11 @@ fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(mtm: M
 
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
-    container.addSubview(&child);
+    let child = make_offscreen_nsview(20.0, 20.0);
+    container.add_subview(&child);
     let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
 
-    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let root = make_offscreen_nsview(240.0, 180.0);
     let mut rt = Runtime::new(slot, view, (240.0, 180.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
@@ -181,15 +190,15 @@ fn overlapping_rounded_overlays_block_hit_tests_on_masked_corners_on_main(mtm: M
     // visual mask falls back to square-subtracted `DisjointVisibleRects`. Point (31, 31) lies in
     // `ov_a`'s masked-out top-left rounded corner (outside the r=16 arc) and must NOT be clickable.
     assert!(
-        clip.hitTest(CGPoint { x: 31.0, y: 31.0 }).is_none(),
+        hit_test(&clip, CGPoint { x: 31.0, y: 31.0 }).is_none(),
         "masked-out rounded corner under DisjointVisibleRects must pass hit-tests through"
     );
     assert!(
-        clip.hitTest(CGPoint { x: 75.0, y: 65.0 }).is_none(),
+        hit_test(&clip, CGPoint { x: 75.0, y: 65.0 }).is_none(),
         "overlap intersection must pass hit-tests through"
     );
     assert_eq!(
-        clip.hitTest(CGPoint { x: 160.0, y: 110.0 }).as_deref().map(ptr::from_ref),
+        hit_test(&clip, CGPoint { x: 160.0, y: 110.0 }).as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*child)),
         "uncovered native view area must still receive hit-tests"
     );
@@ -202,7 +211,9 @@ fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests() {
     crate::testing::on_main();
 }
 
-fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(mtm: MainThreadMarker) {
+fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
     struct State {
         slot: NativeView,
         under: bool,
@@ -221,11 +232,11 @@ fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(mt
 
     let slot = NativeView::new();
     let container = ns_view(&slot);
-    let child = make_offscreen_nsview(mtm, 20.0, 20.0);
-    container.addSubview(&child);
+    let child = make_offscreen_nsview(20.0, 20.0);
+    container.add_subview(&child);
     let clip = slot.inner.backend.clip_view().unwrap_or_else(|| panic!("missing clip view"));
 
-    let root = make_offscreen_nsview(mtm, 240.0, 180.0);
+    let root = make_offscreen_nsview(240.0, 180.0);
     let mut rt = Runtime::new(State { slot: slot.clone(), under: true }, view, (240.0, 180.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let mut host = NativeViews::new(Rc::new(Cell::new(PresentFlag::default())));
@@ -240,11 +251,11 @@ fn under_host_non_modal_occluder_clears_layer_mask_and_cuts_hit_tests_on_main(mt
     };
     assert!(mask_under.is_null(), "under-host clip layer must keep mask == nil when occluded");
     assert!(
-        clip.hitTest(CGPoint { x: 60.0, y: 60.0 }).is_none(),
+        hit_test(&clip, CGPoint { x: 60.0, y: 60.0 }).is_none(),
         "click inside overlapping popover over under-host must pass through to Rune"
     );
     assert_eq!(
-        clip.hitTest(CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
+        hit_test(&clip, CGPoint { x: 150.0, y: 100.0 }).as_deref().map(ptr::from_ref),
         Some(ptr::from_ref(&*child)),
         "uncovered under-host region must still hit hosted subview"
     );

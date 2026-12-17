@@ -31,10 +31,11 @@ pub(crate) const DEFAULT_GROUP: &str = "rune";
 /// Namespace prefix for caller-supplied Windows toast groups so user groups (including `"rune"`)
 /// never collide with [`DEFAULT_GROUP`].
 pub(crate) const USER_GROUP_PREFIX: &str = "g:";
-/// Windows caps both `ToastNotification.Tag` and `ToastNotification.Group` at 64 characters.
+/// Windows caps both `ToastNotification.Tag` and `ToastNotification.Group` at 64 UTF-16 code
+/// units (`WCHAR`s) in WinRT `HSTRING`s.
 pub(crate) const TOAST_KEY_MAX: usize = 64;
-/// Maximum unhashed character length for a caller-supplied group key once prefixed with
-/// [`USER_GROUP_PREFIX`].
+/// Maximum unhashed UTF-16 code-unit (`WCHAR`) length for a caller-supplied group key once
+/// prefixed with [`USER_GROUP_PREFIX`].
 const USER_GROUP_MAX: usize = TOAST_KEY_MAX - USER_GROUP_PREFIX.len();
 /// The host of a protocol-activated notification link.
 pub(crate) const LINK_HOST: &str = "notification";
@@ -237,14 +238,19 @@ fn hash_toast_key(raw: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+#[inline]
+fn fits_utf16_units(s: &str, max_units: usize) -> bool {
+    // At most `max_units` UTF-8 bytes is at most `max_units` UTF-16 code units; past that, stop
+    // at the first code unit beyond the limit instead of walking the whole string.
+    s.len() <= max_units || s.encode_utf16().nth(max_units).is_none()
+}
+
 /// Deterministic Windows toast tag key: returns `raw` verbatim when it is at most
-/// [`TOAST_KEY_MAX`] characters, otherwise returns a 16-character hex digest matching the
-/// pre-existing `DefaultHasher` encoding so upgrades can still cancel previously delivered
-/// >64-character toasts by original id.
+/// [`TOAST_KEY_MAX`] (64) UTF-16 code units (`WCHAR`s), otherwise returns a 16-character hex
+/// digest matching the pre-existing `DefaultHasher` encoding so upgrades can still cancel
+/// previously delivered >64-code-unit toasts by original id.
 pub(crate) fn toast_key(raw: &str) -> String {
-    // At most `TOAST_KEY_MAX` bytes is at most `TOAST_KEY_MAX` chars; past that, stop counting at
-    // the first char beyond the limit instead of walking the whole id.
-    if raw.len() <= TOAST_KEY_MAX || raw.chars().nth(TOAST_KEY_MAX).is_none() {
+    if fits_utf16_units(raw, TOAST_KEY_MAX) {
         return raw.to_owned();
     }
     hash_toast_key(raw)
@@ -253,11 +259,12 @@ pub(crate) fn toast_key(raw: &str) -> String {
 /// Maps an optional [`Notification::group`] to the Windows `ToastNotification.Group` string:
 /// ungrouped notifications use [`DEFAULT_GROUP`] (`"rune"`), while non-empty user groups are
 /// namespaced with [`USER_GROUP_PREFIX`] (`"g:"`) so a caller group named `"rune"` never
-/// collides with ungrouped notifications.
+/// collides with ungrouped notifications, hashing groups that exceed `USER_GROUP_MAX` UTF-16 code
+/// units (`WCHAR`s) so the prefixed group stays within [`TOAST_KEY_MAX`] (64 UTF-16 code units).
 pub(crate) fn toast_group(group: Option<&str>) -> String {
     match group.filter(|g| !g.is_empty()) {
         Some(g) => {
-            if g.len() <= USER_GROUP_MAX || g.chars().nth(USER_GROUP_MAX).is_none() {
+            if fits_utf16_units(g, USER_GROUP_MAX) {
                 [USER_GROUP_PREFIX, g].concat()
             } else {
                 format!("{USER_GROUP_PREFIX}{}", hash_toast_key(g))

@@ -1,13 +1,14 @@
-//! Isolated SFNT/TTC font collection (`FontSet`) with strict pre-validation and `harfrust` +
-//! `skrifa` text shaping / outline extraction. Zero host OS font access.
+//! Isolated SFNT/TTC font collection (`FontSet`) with strict pre-validation and `rune-font`
+//! text shaping / outline extraction. Zero host OS font access.
 
 pub(crate) mod layout;
 
 use std::sync::Arc;
 
-use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use rune_font::{
+    FontRef, GlyphScratch, OutlineSink, ShapeBuffer, ShapePlan, guess_script_direction,
+    is_default_ignorable, name_id,
+};
 
 use crate::limits::SvgError;
 use crate::path_stroke::{PathBuf, PathBuilder};
@@ -18,6 +19,10 @@ pub const MAX_SVG_FONT_BLOBS: usize = 64;
 pub const MAX_SVG_FONT_BYTES: usize = 64 << 20;
 /// Maximum faces inside one TrueType/OpenType Collection (`.ttc`/`.otc`).
 const MAX_SVG_TTC_FACES: u32 = 64;
+/// `head.macStyle` bit for bold faces when `OS/2` is absent.
+const HEAD_MAC_STYLE_BOLD: u16 = 1 << 0;
+/// `head.macStyle` bit for italic faces when `OS/2` is absent.
+const HEAD_MAC_STYLE_ITALIC: u16 = 1 << 1;
 
 #[derive(Clone)]
 pub(crate) struct LoadedFace {
@@ -33,6 +38,7 @@ pub(crate) struct LoadedFace {
 pub struct FontSet {
     faces: Vec<LoadedFace>,
     fallback_family: Option<Box<str>>,
+    blob_count: usize,
     total_bytes: usize,
 }
 
@@ -54,7 +60,7 @@ impl FontSet {
     /// Validates and adds an SFNT (`.ttf`/`.otf`) or TTC (`.ttc`/`.otc`) font blob.
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Result<(), SvgError> {
         let blob: Arc<[u8]> = bytes.into();
-        if self.faces.len() >= MAX_SVG_FONT_BLOBS {
+        if self.blob_count >= MAX_SVG_FONT_BLOBS {
             return Err(SvgError::new(format!(
                 "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
             )));
@@ -82,23 +88,36 @@ impl FontSet {
                 continue;
             };
             let mut families: Vec<Box<str>> = Vec::new();
-            for sid in [
-                skrifa::string::StringId::TYPOGRAPHIC_FAMILY_NAME,
-                skrifa::string::StringId::FAMILY_NAME,
-            ] {
-                for s in font.localized_strings(sid) {
-                    let name: String = s.chars().collect();
-                    let trimmed = name.trim();
-                    if !trimmed.is_empty()
-                        && !families.iter().any(|f| f.eq_ignore_ascii_case(trimmed))
-                    {
-                        families.push(trimmed.into());
+            if let Ok(name_table) = font.name() {
+                for sid in [name_id::TYPO_FAMILY, name_id::FAMILY] {
+                    if let Some(preferred) = name_table.get(sid) {
+                        push_unique_family(&mut families, &preferred);
+                    }
+                    for rec in name_table.records() {
+                        if rec.name_id == sid
+                            && let Some(decoded) = name_table.decode_record(&rec)
+                        {
+                            push_unique_family(&mut families, &decoded);
+                        }
                     }
                 }
             }
-            let attrs = font.attributes();
-            let weight = attrs.weight.value().round().clamp(100.0, 900.0) as u16;
-            let italic = attrs.style != skrifa::attribute::Style::Normal;
+            let (weight, italic) = if let Ok(os2) = font.os2() {
+                (
+                    os2.weight_class.clamp(100, 900),
+                    os2.is_italic() || os2.is_oblique(),
+                )
+            } else if let Ok(head) = font.head() {
+                let weight = if (head.mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
+                    700
+                } else {
+                    400
+                };
+                let italic = (head.mac_style & HEAD_MAC_STYLE_ITALIC) != 0;
+                (weight, italic)
+            } else {
+                (400, false)
+            };
             pending_faces.push(LoadedFace {
                 data: Arc::clone(&blob),
                 index: idx,
@@ -110,12 +129,8 @@ impl FontSet {
         if pending_faces.is_empty() {
             return Err(SvgError::new("SVG font data contains no valid font faces"));
         }
-        if self.faces.len().saturating_add(pending_faces.len()) > MAX_SVG_FONT_BLOBS {
-            return Err(SvgError::new(format!(
-                "SVG exceeds maximum font count of {MAX_SVG_FONT_BLOBS}"
-            )));
-        }
         self.faces.extend(pending_faces);
+        self.blob_count += 1;
         self.total_bytes = next_total_bytes;
         Ok(())
     }
@@ -199,7 +214,47 @@ fn is_generic_family(name: &str) -> bool {
         || name.eq_ignore_ascii_case("system-ui")
 }
 
-/// Shapes `text` with `harfrust` and extracts glyph outlines via `skrifa`, returning
+fn push_unique_family(families: &mut Vec<Box<str>>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(trimmed)) {
+        families.push(trimmed.into());
+    }
+}
+
+/// Computes scaled `(ascent, descent)` in y-up coordinates, following OpenType / FreeType order.
+fn scaled_line_metrics(font: &FontRef<'_>, scale: f32) -> (f32, f32) {
+    let os2 = font.os2().ok();
+    if let Some(os2) = os2
+        && os2.use_typo_metrics()
+    {
+        return (
+            f32::from(os2.s_typo_ascender) * scale,
+            f32::from(os2.s_typo_descender) * scale,
+        );
+    }
+    let (mut ascent, mut descent) = match font.hhea() {
+        Ok(hhea) => (
+            f32::from(hhea.ascender) * scale,
+            f32::from(hhea.descender) * scale,
+        ),
+        Err(_) => (0.0, 0.0),
+    };
+    if ascent == 0.0
+        && descent == 0.0
+        && let Some(os2) = os2
+    {
+        if os2.s_typo_ascender != 0 || os2.s_typo_descender != 0 {
+            ascent = f32::from(os2.s_typo_ascender) * scale;
+            descent = f32::from(os2.s_typo_descender) * scale;
+        } else {
+            ascent = f32::from(os2.us_win_ascent) * scale;
+            descent = -(f32::from(os2.us_win_descent) * scale);
+        }
+    }
+    (ascent, descent)
+}
+
+/// Shapes `text` and extracts glyph outlines via `rune-font`, returning
 /// `(outline_path, total_advance_x, ascent, descent)`.
 pub(crate) fn shape_run_to_path(
     face: &LoadedFace,
@@ -209,57 +264,61 @@ pub(crate) fn shape_run_to_path(
     origin_x: f32,
     baseline_y: f32,
 ) -> Option<(Option<PathBuf>, f32, f32, f32)> {
-    let sk_font = FontRef::from_index(&face.data, face.index).ok()?;
-    let hf_font = harfrust::FontRef::from_index(&face.data, face.index).ok()?;
-    let metrics = sk_font.metrics(Size::new(font_size), LocationRef::default());
-    let upem = f32::from(metrics.units_per_em).max(1.0);
+    let font = FontRef::from_index(&face.data, face.index).ok()?;
+    let upem = f32::from(font.head().ok()?.units_per_em).max(1.0);
     let scale = font_size / upem;
+    let (ascent, descent) = scaled_line_metrics(&font, scale);
 
-    let shaper_data = harfrust::ShaperData::new(&hf_font);
-    let shaper = shaper_data.shaper(&hf_font).build();
-    let mut buf = harfrust::UnicodeBuffer::new();
-    buf.push_str(text);
-    buf.guess_segment_properties();
-    let glyph_buf = shaper.shape(buf, harfrust::ShapeOptions::default());
+    let (script, direction) = guess_script_direction(text);
+    let plan = ShapePlan::new(&font, script, None, direction, &[], &[]).ok()?;
+    let mut buf = ShapeBuffer::new();
+    plan.shape_scaled(&font, text, &[], scale, &mut buf).ok()?;
 
-    let outlines = sk_font.outline_glyphs();
-    let size = Size::new(font_size);
+    let mut scratch = GlyphScratch::new();
     let mut pb = PathBuilder::new();
     let mut pen_x = origin_x;
-    let infos = glyph_buf.glyph_infos();
-    let positions = glyph_buf.glyph_positions();
+    let glyphs = buf.glyphs();
 
-    for (idx, (info, pos)) in infos.iter().zip(positions.iter()).enumerate() {
-        let gx = pen_x + pos.x_offset as f32 * scale;
-        let gy = baseline_y - pos.y_offset as f32 * scale;
-        if let Some(og) = outlines.get(GlyphId::new(info.glyph_id)) {
-            let mut glyph_pb = PathBuilder::new();
-            let mut pen = SvgOutlinePen {
-                pb: &mut glyph_pb,
-                ox: gx,
-                oy: gy,
-            };
-            let settings = DrawSettings::unhinted(size, LocationRef::default());
-            if og.draw(settings, &mut pen).is_ok() {
-                pb.push_path_builder(&glyph_pb);
-            }
+    for (idx, glyph) in glyphs.iter().enumerate() {
+        if glyph.x_advance == 0.0
+            && glyph.y_advance == 0.0
+            && text
+                .get(glyph.cluster as usize..)
+                .and_then(|s| s.chars().next())
+                .is_some_and(is_default_ignorable)
+        {
+            continue;
         }
-        pen_x += pos.x_advance as f32 * scale;
-        if idx + 1 < infos.len() {
+        let gx = pen_x + glyph.x_offset;
+        let gy = baseline_y - glyph.y_offset;
+        let mut glyph_pb = PathBuilder::new();
+        let mut sink = SvgOutlineSink {
+            pb: &mut glyph_pb,
+            ox: gx,
+            oy: gy,
+        };
+        if font
+            .outline_glyph_scaled(glyph.gid, &[], scale, &mut scratch, &mut sink)
+            .is_ok()
+        {
+            pb.push_path_builder(&glyph_pb);
+        }
+        pen_x += glyph.x_advance;
+        if idx + 1 < glyphs.len() {
             pen_x += letter_spacing;
         }
     }
 
-    Some((pb.finish(), pen_x - origin_x, metrics.ascent, metrics.descent))
+    Some((pb.finish(), pen_x - origin_x, ascent, descent))
 }
 
-struct SvgOutlinePen<'a> {
+struct SvgOutlineSink<'a> {
     pb: &'a mut PathBuilder,
     ox: f32,
     oy: f32,
 }
 
-impl OutlinePen for SvgOutlinePen<'_> {
+impl OutlineSink for SvgOutlineSink<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.pb.move_to(self.ox + x, self.oy - y);
     }
@@ -268,17 +327,17 @@ impl OutlinePen for SvgOutlinePen<'_> {
         self.pb.line_to(self.ox + x, self.oy - y);
     }
 
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
         self.pb
-            .quad_to(self.ox + cx0, self.oy - cy0, self.ox + x, self.oy - y);
+            .quad_to(self.ox + cx, self.oy - cy, self.ox + x, self.oy - y);
     }
 
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
         self.pb.cubic_to(
-            self.ox + cx0,
-            self.oy - cy0,
-            self.ox + cx1,
-            self.oy - cy1,
+            self.ox + c1x,
+            self.oy - c1y,
+            self.ox + c2x,
+            self.oy - c2y,
             self.ox + x,
             self.oy - y,
         );

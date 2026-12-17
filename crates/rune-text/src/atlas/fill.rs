@@ -6,45 +6,18 @@
 //! live only on the GPU, so the page's CPU copy keeps zeros there, and when the renderer uploads
 //! CPU rows over it (an icon placed beside it, a new texture) it is filled again.
 
+mod cpu_flush;
 mod key;
 mod outline_epoch;
 mod readback;
 
+pub(crate) use cpu_flush::trim_scratch as trim_cpu_flush_scratch;
+
 use crate::*;
 use rune_core::machine::Effects;
 
-/// Coverage mode for RGB LCD subpixel atlas masks (3 texels per pixel, `-1/3, 0, +1/3`).
-pub(crate) const COVERAGE_LCD_RGB: u32 = 3;
-/// Coverage mode for BGR LCD subpixel atlas masks queued for CPU `fill_masks` (3 texels per
-/// pixel, outer R/B subpixels swapped inside parallel CPU workers).
-pub(crate) const COVERAGE_LCD_BGR: u32 = 5;
-
-/// One mask the renderer fills: its outline record and hint, scale (px per font unit), dilation
-/// radius (px) and pen relative to the mask's top-left texel (px, y down).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fill {
-    pub record: u32,
-    pub hint: u32,
-    pub scale: f32,
-    pub radius: f32,
-    pub pen: [f32; 2],
-    /// The coverage function (`text::Outline::coverage`).
-    pub coverage: u32,
-}
-
-impl Fill {
-    /// Whether this fill writes a 3-texel-per-pixel horizontal LCD subpixel mask (RGB or BGR).
-    #[inline]
-    pub const fn is_lcd(self) -> bool {
-        self.coverage == COVERAGE_LCD_RGB || self.coverage == COVERAGE_LCD_BGR
-    }
-
-    /// Whether this fill writes a BGR-swapped 3-texel-per-pixel horizontal LCD subpixel mask.
-    #[inline]
-    pub const fn is_lcd_bgr(self) -> bool {
-        self.coverage == COVERAGE_LCD_BGR
-    }
-}
+pub(crate) use rune_paint::atlas::{COVERAGE_LCD_BGR, COVERAGE_LCD_RGB};
+pub use rune_paint::atlas::{Fill, QueuedFill};
 
 /// Tracks the CoreGraphics [`crate::ApplePipeline`] that rasterized GPU-filled Windfoil masks
 /// currently resident in [`Atlas`], so settled `Residency::GpuMask` reconstruction uses the exact
@@ -218,14 +191,6 @@ pub(crate) enum OutlineEpochEffect {
     /// Promote `Residency::Filled(g, _)` to `Residency::GpuMask(g)` and call
     /// `outlines.release_keeping_backing()`.
     PromoteAndRelease,
-}
-
-/// One fill for the renderer: the mask's place on its page and its outline.
-#[derive(Clone, Copy, Debug)]
-pub struct QueuedFill {
-    /// Texels `[x, y, w, h]`, the one-texel border not included.
-    pub rect: [u32; 4],
-    pub fill: Fill,
 }
 
 impl Atlas {
@@ -411,88 +376,12 @@ impl Atlas {
         self.flush_fills_on_cpu(false)
     }
 
-    /// Flushes all queued `Residency::Pending` Windfoil fills on the CPU (via `outline::fill_mask`
+    /// Flushes all queued `Residency::Pending` Windfoil fills on the CPU (via `outline::fill_shared`
     /// -> `write_cpu_fill`) so software GPU adapters (`DeviceType::Cpu`, e.g. Windows WARP) upload
     /// CPU-rasterized masks and bypass GPU `FillPass` completely.
     #[doc(hidden)]
     pub fn flush_all_fills_on_cpu(&mut self) -> bool {
         self.flush_fills_on_cpu(true)
-    }
-
-    fn flush_fills_on_cpu(&mut self, all: bool) -> bool {
-        if !self.has_pending_fills() {
-            return false;
-        }
-        let mut cpu_filled = Vec::new();
-        let mut evicted = Vec::new();
-        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
-        for (page, keys) in fills.iter_mut().enumerate() {
-            if keys.is_empty() {
-                continue;
-            }
-            keys.retain(|&key| {
-                let Some(entry) = map.get_mut(&key) else {
-                    return !all;
-                };
-                if let Residency::Pending(g, fill) = *entry
-                    && usize::from(g.page) == page
-                    && (all || fill.is_lcd_bgr())
-                {
-                    if !outlines.has_cpu_record(fill.record, fill.hint) {
-                        evicted.push(key);
-                        return false;
-                    }
-                    let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
-                    let mut bytes = Vec::with_capacity(g.texels() as usize);
-                    crate::outline::fill_mask(outlines, &fill, [rect[0], rect[1]], rect[2], rect[3], &mut bytes);
-                    for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
-                    cpu_filled.push((page, rect, bytes));
-                    false
-                } else {
-                    !all
-                }
-            });
-        }
-        if cpu_filled.is_empty() && evicted.is_empty() {
-            if !self.has_pending_fills() {
-                self.fills.clear();
-            }
-            return false;
-        }
-        for &(page, ..) in &cpu_filled {
-            self.dec_gpu_only(page);
-        }
-        self.evict_pending_fills(evicted);
-        let flushed = !cpu_filled.is_empty();
-        for (page, rect, bytes) in cpu_filled {
-            self.write_cpu_fill(page, rect, &bytes);
-        }
-        if !self.has_pending_fills() {
-            self.fills.clear();
-            self.step_outline_epoch(OutlineEpochEvent::FillsDrained {
-                has_records: self.outlines.has_records(),
-            });
-        }
-        flushed
-    }
-
-    fn evict_pending_fills(&mut self, evicted: Vec<GlyphKey>) {
-        if evicted.is_empty() {
-            return;
-        }
-        let mut evicted_mask = 0u32;
-        for key in evicted {
-            if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
-                let p = usize::from(g.page);
-                self.shelf_mut(p).forget(g);
-                self.dec_gpu_only(p);
-                if p < MAX_OVERFLOW_PAGES {
-                    evicted_mask |= 1u32 << p;
-                }
-            }
-        }
-        self.note_evicted_slots_on_pages(evicted_mask);
-        self.clock += 1;
     }
 
     /// Each page's queued fills, stepped as run: the renderer draws them before the frame.
@@ -572,7 +461,7 @@ impl Atlas {
             }
             self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
         }
-        self.evict_pending_fills(evicted);
+        self.evict_pending_fills(&evicted);
         for (page, key) in deferred {
             self.queue(page, key);
         }

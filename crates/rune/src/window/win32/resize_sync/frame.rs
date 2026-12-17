@@ -18,7 +18,7 @@ use crate::frame::surface_stats::{Pacing, SurfaceMeter};
 use crate::render::{Gpu, Renderer};
 use crate::time::Instant;
 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-use crate::tooling::Trace;
+use crate::window::tooling_hooks::{TraceFrameTiming, TraceHandle};
 use crate::window::DriverBridge;
 use crate::window::chrome::sync_platform_core;
 use crate::window::host::draw::display_hz;
@@ -40,9 +40,10 @@ pub(super) struct DragFrameConsumers<'a> {
     pub frame_reports: &'a mut FrameReports,
     pub observability: Option<&'a HostObservability>,
     pub rest: &'a mut Rest,
+    pub rest_after: std::time::Duration,
     pub damage: &'a mut Damage,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub trace: &'a mut Option<Trace>,
+    pub trace: &'a mut Option<TraceHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub trace_start: Option<Instant>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
@@ -353,13 +354,13 @@ fn run_drag_frame_inner<S: DragSeam>(
     let trace_finished = if let Some(trace) = consumers.trace.as_mut() {
         let start = consumers.trace_start.unwrap_or(now);
         let continuous = !*consumers.idle || consumers.trace_limit.is_some();
-        let timing = crate::tooling::FrameTiming {
+        let timing = TraceFrameTiming {
             target_ms: None,
             drawable: None,
             continuous,
             hz: consumers.refresh_hz,
         };
-        trace.frame_timed_core(
+        trace.frame_timed(
             consumers.app.rt_mut(),
             submitted.saturating_duration_since(start).as_secs_f64() * 1000.0,
             now.elapsed().as_secs_f64() * 1000.0,
@@ -382,12 +383,13 @@ fn run_drag_frame_inner<S: DragSeam>(
     let trace_finished = false;
 
     consumers.damage.reset();
-    let _ = rest::step(
+    let _ = rest::step_with_delay(
         consumers.rest,
         RestEvent::Drew {
             now,
             low: rest::low_memory(),
         },
+        consumers.rest_after,
     );
     *consumers.idle = !animating && !consumers.frame_moving;
     consumers.meter.set_pacing(if *consumers.idle {
@@ -460,6 +462,7 @@ impl Host {
                 frame_reports: &mut self.frame_reports,
                 observability: Some(&self.observability),
                 rest: &mut self.rest,
+                rest_after: self.rest_after,
                 damage: &mut damage,
                 #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
                 trace: &mut self.trace,
@@ -512,7 +515,7 @@ impl Host {
 
         let outcome = result?;
         if outcome.trace_finished {
-            self.idle_inhibit.release();
+            self.idle_inhibit.release(); self.release_shortcuts_inhibit();
             self.finish_host();
             return Ok(outcome);
         }

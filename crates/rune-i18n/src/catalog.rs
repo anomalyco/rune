@@ -5,6 +5,8 @@ use core::cmp::Ordering;
 use std::collections::HashMap;
 #[cfg(feature = "runtime")]
 use std::sync::OnceLock;
+#[cfg(feature = "runtime")]
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[cfg(feature = "codegen")]
 use crate::format::PluralCategory;
@@ -59,6 +61,7 @@ impl LocaleInfo {
 #[derive(Debug)]
 pub struct Messages {
     embedded: Option<(&'static str, &'static [u8])>,
+    web_assets: Option<(&'static str, &'static str)>,
     loaded: OnceLock<(&'static str, &'static [u8])>,
     isolated: OnceLock<(&'static str, &'static [u8])>,
 }
@@ -68,6 +71,7 @@ impl Messages {
     pub const fn new(text: &'static str, spans: &'static [u8]) -> Self {
         Self {
             embedded: Some((text, spans)),
+            web_assets: None,
             loaded: OnceLock::new(),
             isolated: OnceLock::new(),
         }
@@ -78,9 +82,26 @@ impl Messages {
     pub const fn later() -> Self {
         Self {
             embedded: None,
+            web_assets: None,
             loaded: OnceLock::new(),
             isolated: OnceLock::new(),
         }
+    }
+
+    /// A locale whose messages come at run time from hashed web asset paths (`i18n/<id>.<hash>.txt`
+    /// and `i18n/<id>.<hash>.spans`), emitted by `codegen` for browser builds.
+    pub const fn later_web(text_path: &'static str, spans_path: &'static str) -> Self {
+        Self {
+            embedded: None,
+            web_assets: Some((text_path, spans_path)),
+            loaded: OnceLock::new(),
+            isolated: OnceLock::new(),
+        }
+    }
+
+    /// The relative `(text_path, spans_path)` web assets registered for this locale, if any.
+    pub const fn web_assets(&self) -> Option<(&'static str, &'static str)> {
+        self.web_assets
     }
 
     /// Whether the messages are here: in the program, or loaded.
@@ -180,6 +201,44 @@ fn no_locale(locale: usize) -> String {
 #[inline(never)]
 fn span_table_mismatch(bytes: usize, keys: usize) -> String {
     format!("the span table has {bytes} bytes, the catalog has {keys} keys")
+}
+
+/// The error for a run-time span entry that points outside the text blob or off a UTF-8 boundary.
+#[cfg(feature = "runtime")]
+#[cold]
+#[inline(never)]
+fn invalid_span(key: usize, start: u32, len: u32, text_len: usize) -> String {
+    format!("invalid span for key {key}: start={start}, len={len}, text_len={text_len}")
+}
+
+/// Validates every `(start, len)` span entry against `text` and `key_count` before publishing or
+/// leaking heap buffers.
+#[cfg(feature = "runtime")]
+fn validate_spans(text: &str, spans: &[u8], key_count: usize) -> Result<(), String> {
+    let Some(expected) = key_count.checked_mul(8) else {
+        return Err(span_table_mismatch(spans.len(), key_count));
+    };
+    if spans.len() != expected {
+        return Err(span_table_mismatch(spans.len(), key_count));
+    }
+    for (idx, span) in spans.chunks_exact(8).enumerate() {
+        let start = u32::from_le_bytes([span[0], span[1], span[2], span[3]]);
+        if start == u32::MAX {
+            continue;
+        }
+        let len = u32::from_le_bytes([span[4], span[5], span[6], span[7]]);
+        let Some(end) = start.checked_add(len) else {
+            return Err(invalid_span(idx, start, len, text.len()));
+        };
+        let (start_usize, end_usize) = (start as usize, end as usize);
+        if end_usize > text.len()
+            || !text.is_char_boundary(start_usize)
+            || !text.is_char_boundary(end_usize)
+        {
+            return Err(invalid_span(idx, start, len, text.len()));
+        }
+    }
+    Ok(())
 }
 
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
@@ -419,6 +478,8 @@ pub struct Catalog {
     locales: &'static [LocaleInfo],
     messages: &'static [Messages],
     parents: OnceLock<Box<[Option<usize>]>>,
+    revision: AtomicU64,
+    tracked: OnceLock<rune_core::Tracked<()>>,
 }
 
 #[cfg(feature = "runtime")]
@@ -437,6 +498,43 @@ impl Catalog {
             locales,
             messages,
             parents: OnceLock::new(),
+            revision: AtomicU64::new(0),
+            tracked: OnceLock::new(),
+        }
+    }
+
+    /// Monotonic counter incremented each time a previously unloaded locale is published into this
+    /// catalog. Does not record a reactive read.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(AtomicOrdering::Acquire)
+    }
+
+    /// The lightweight [`Copy`] reactive token touched whenever a previously unloaded locale is
+    /// published into this catalog. Obtaining the token does not record a read.
+    pub fn token(&self) -> rune_core::TrackedToken {
+        rune_core::Tracked::token(self.tracked.get_or_init(|| rune_core::Tracked::new(())))
+    }
+
+    /// Returns every locale index in `locale`'s BCP 47 fallback chain (starting at `locale` and
+    /// walking ancestors to the source locale) whose messages are not yet loaded.
+    pub fn missing_chain(&self, locale: usize) -> Vec<usize> {
+        if locale >= self.locales.len() {
+            return Vec::new();
+        }
+        self.fallback_chain(locale)
+            .filter(|&idx| !self.present(idx))
+            .collect()
+    }
+
+    /// Relative `(text_path, spans_path)` web assets registered for `locale`, if any.
+    pub fn web_assets(&self, locale: usize) -> Option<(&'static str, &'static str)> {
+        self.messages.get(locale).and_then(Messages::web_assets)
+    }
+
+    fn notify_loaded(&self) {
+        self.revision.fetch_add(1, AtomicOrdering::Release);
+        if let Some(cell) = self.tracked.get() {
+            rune_core::Tracked::touch(cell);
         }
     }
 
@@ -484,28 +582,37 @@ impl Catalog {
             return Ok(());
         }
         let (text, spans) = self.parse_json(json)?;
-        messages.publish_owned(text, spans);
+        if messages.publish_owned(text, spans) {
+            self.notify_loaded();
+        }
         Ok(())
     }
 
     fn parse_json(&self, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
-        let serde_json::Value::Object(map) =
-            serde_json::from_str(json).map_err(|e| e.to_string())?
-        else {
+        let doc = rune_json::parse(json).map_err(|e| e.to_string())?;
+        let Some(entries) = doc.root().iter_object() else {
             return Err("not a JSON object".into());
         };
+        let mut map = HashMap::with_capacity(entries.len());
+        for (key, value) in entries {
+            if let Some(text) = value.as_str() {
+                map.insert(key, text);
+            } else {
+                map.remove(key);
+            }
+        }
         // Store only the locale's own keys so load order across BCP 47 ancestors never freezes
         // fallbacks; RTL -> LTR LRI/PDI isolation happens lazily on lookup.
-        let own = |key: &str| map.get(key).and_then(serde_json::Value::as_str);
+        let own = |key: &str| map.get(key).copied();
         let (text, spans) = blob(self.keys, own, |_| None);
         Ok((text.into_boxed_str(), spans.into_boxed_slice()))
     }
 
-    /// Fills a locale the build left for run time (`Messages::later`) from the blob the build
-    /// wrote for it (`codegen::generate_later`: `<id>.txt` and `<id>.spans`), with nothing to
-    /// parse. The blob must come from the same build as the program: its span table has one
-    /// entry per key, and one of another length is refused. A locale that's here already is left
-    /// as it is.
+    /// Fills a locale the build left for run time (`Messages::later` or `Messages::later_web`)
+    /// from the blob the build wrote for it (`codegen::generate_later`: `<id>.txt` and
+    /// `<id>.spans`), with nothing to parse. The blob must come from the same build as the
+    /// program: its span table length and UTF-8 boundaries are validated before publishing. A
+    /// locale that's here already is left as it is.
     pub fn load_blob(
         &self,
         locale: usize,
@@ -518,10 +625,35 @@ impl Catalog {
         if messages.present() {
             return Ok(());
         }
-        if spans.len() != self.keys.len() * 8 {
-            return Err(span_table_mismatch(spans.len(), self.keys.len()));
+        validate_spans(text, spans, self.keys.len())?;
+        if messages.publish_with(|| (text, spans)) {
+            self.notify_loaded();
         }
-        messages.publish_with(|| (text, spans));
+        Ok(())
+    }
+
+    /// Fills a locale left for run time from owned `text` and `spans` buffers (for example from a
+    /// network fetch or disk read).
+    ///
+    /// Validates `spans` length and UTF-8 char boundaries before promoting the buffers to
+    /// `'static`, so corrupt payloads are rejected without leaking memory. A locale that is
+    /// already present is left untouched without bumping [`Catalog::revision`].
+    pub fn load_blob_owned(
+        &self,
+        locale: usize,
+        text: String,
+        spans: Vec<u8>,
+    ) -> Result<(), String> {
+        let Some(messages) = self.messages.get(locale) else {
+            return Err(no_locale(locale));
+        };
+        if messages.present() {
+            return Ok(());
+        }
+        validate_spans(&text, &spans, self.keys.len())?;
+        if messages.publish_owned(text.into_boxed_str(), spans.into_boxed_slice()) {
+            self.notify_loaded();
+        }
         Ok(())
     }
 

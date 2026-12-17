@@ -668,7 +668,7 @@ pub(super) fn spawn_compact_glyph_build(
         .name("rune-compact-glyph".into())
         .spawn(move || {
             #[cfg(target_vendor = "apple")]
-            let built = objc2::rc::autoreleasepool(|_| {
+            let built = rune_objc::autoreleasepool(|| {
                 run_compact_glyph_build(
                     &device,
                     uber_key,

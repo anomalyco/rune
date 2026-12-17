@@ -722,8 +722,9 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     let dialect = Dialect::default();
     let mut cache = VerifiedCache::new(MAX_VERIFIED_ENTRIES, 4 << 20);
 
-    // Seed 12 cold streams to expand the hash table.
-    for i in 0..12u64 {
+    // Seed 15 cold streams (above `hash_usable_cap`'s 14-slot floor, leaving room for 1 live
+    // stream inside `MAX_VERIFIED_ENTRIES = 16`) so the table expands to 32 buckets before rest.
+    for i in 0..15u64 {
         let s = format!("# Cold {i}\n\nParagraph {i}.");
         let parsed =
             super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
@@ -732,7 +733,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     }
     let cap_before = cache.capacity();
 
-    // Advance commit so the 12 cold streams are no longer live, then insert 1 live stream with
+    // Advance commit so the 15 cold streams are no longer live, then insert 1 live stream with
     // deliberate spare Vec + EpochBacking capacity (simulating geometric streaming growth).
     commit();
     let live_src = "# Active Stream\n\nStill visible at rest.";
@@ -754,7 +755,7 @@ fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries
     cache.insert(live_sk, live_entry_init);
     assert_eq!(cache.bytes(), cache.gauge_bytes());
 
-    // `rest()` drops the 12 cold streams, shrinks the map AND the surviving entry's own vector
+    // `rest()` drops the 15 cold streams, shrinks the map AND the surviving entry's own vector
     // and backing capacities, preserves `CopySourceSnap`, and keeps byte + gauge accounting exact.
     cache.rest();
     assert_eq!(cache.len(), 1, "active entry must stay warm on rest()");

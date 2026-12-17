@@ -78,6 +78,34 @@ impl ModalFocus {
         matches!(self, Self::Open(layers) if layers.iter().any(|l| &*l.path == path))
     }
 
+    /// Restore target of the root menu modal for the submenu chain ending at `start_path` (or
+    /// the top layer when `start_path` is `None`). Walks down `k -> k - 1` only while
+    /// `layers[k - 1]` is also a menu modal and owns `layers[k]`'s restore target, so
+    /// simultaneous independent pane menus never jump across panes.
+    pub(crate) fn menu_restore<'a>(
+        &'a self,
+        start_path: Option<&str>,
+        mut is_menu: impl FnMut(&str) -> bool,
+        mut owns_restore: impl FnMut(&str, &str) -> bool,
+    ) -> Option<&'a str> {
+        let Self::Open(layers) = self else { return None };
+        let mut k = match start_path {
+            Some(start) => layers.iter().rposition(|l| &*l.path == start)?,
+            None => layers.len().checked_sub(1)?,
+        };
+        if !is_menu(&layers[k].path) {
+            return None;
+        }
+        while k > 0 && is_menu(&layers[k - 1].path) {
+            let Some(restore) = layers[k].restore.as_deref() else { break };
+            if !owns_restore(&layers[k - 1].path, restore) {
+                break;
+            }
+            k -= 1;
+        }
+        layers[k].restore.as_deref()
+    }
+
     /// How many top layers satisfy `gone`, together with the outermost of those layers.
     pub(crate) fn removed_top(&self, mut gone: impl FnMut(&str) -> bool) -> (usize, Option<&ModalLayer>) {
         let Self::Open(layers) = self else { return (0, None) };
@@ -160,6 +188,16 @@ impl focus_machine::KeyboardState {
     #[inline]
     pub(super) fn modal_holds(&self, path: &str) -> bool {
         self.modal_focus.holds(path)
+    }
+
+    #[inline]
+    pub(super) fn modal_menu_restore<'a>(
+        &'a self,
+        start_path: Option<&str>,
+        is_menu: impl FnMut(&str) -> bool,
+        owns_restore: impl FnMut(&str, &str) -> bool,
+    ) -> Option<&'a str> {
+        self.modal_focus.menu_restore(start_path, is_menu, owns_restore)
     }
 
     #[inline]
@@ -302,9 +340,19 @@ impl RuntimeCore {
                 }
             } else {
                 // Scoped modal already open: allow focus to remain on controls outside its host,
-                // but rescue focus if it is on an inert node or if a focused control inside this
-                // modal unmounted during the commit.
-                let focused_disallowed = self.focused_index().is_some_and(|j| !self.allowed(j));
+                // but rescue focus if it is on an inert node, blocked by this modal's own host
+                // mask, or if a focused control inside this modal unmounted during the commit.
+                let focused_disallowed = self.focused_index().is_some_and(|j| {
+                    !self.allowed(j)
+                        && (self.tree.nodes.get(j).is_some_and(|n| n.inert())
+                            || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
+                                scope.layers.iter().find(|l| l.index == i).is_some_and(|l| {
+                                    l.host_nodes
+                                        .as_deref()
+                                        .is_some_and(|hn| hn.get(j).copied().unwrap_or(false))
+                                })
+                            }))
+                });
                 let lost_inside = self.kbd.pending_focus_step.is_none()
                     && self.focused_index().is_none()
                     && self.kbd.focus_before_commit.as_deref().is_some_and(|p| {
@@ -325,9 +373,16 @@ impl RuntimeCore {
         for effect in effects {
             match effect {
                 ModalEffect::CancelGestures => {
+                    self.cancel_touch_contacts(true);
                     self.cancel_touch_hold();
-                    if !self.cancel_drag() { self.drop_press(); }
+                    self.cancel_long_press();
+                    self.pointer.autoscroll_cancel();
+                    let _ = self.cancel_drag();
+                    self.drop_press();
+                    self.release_handle_drag();
+                    self.edit.clear_input_click();
                     self.pointer.clear_secondary();
+                    self.pointer.clear_tint();
                     self.pointer.hovered = None;
                     self.pointer.hover_hit = None;
                     self.pointer.clear_hover_cache();

@@ -46,6 +46,7 @@ pub(crate) enum Gate {
     /// Runtime step already ran before acquiring the surface drawable: either a multi-window
     /// tooling host stepping before compositing visible windows in z-order, or an embedded Apple
     /// `CAMetalLayer` host stepping before waiting on `nextDrawable()`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     PreStepped(StepInfo),
 }
 

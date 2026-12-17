@@ -10,7 +10,7 @@
 //! its rows, active glides, and active or coasting touch scrolls.
 
 use super::*;
-use crate::el::virtual_list::VirtualList;
+use crate::el::virtual_list::{SelectBudget, VirtualList, VirtualListUndo};
 
 const SIZE_EPS: f32 = 1e-3;
 const DELTA_EPS: f64 = 1e-6;
@@ -74,6 +74,8 @@ pub(super) fn finish_measured(
 ) -> bool {
     let forced = pass.forced();
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
+    let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
+    let prev_geom = input.prev_geom;
     let nodes = input.nodes;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
@@ -112,13 +114,16 @@ pub(super) fn finish_measured(
                     && v.indexed
                     && v.fill_mode() == crate::el::VirtualFill::Eager
                     && v.unfilled(off, pinned) > 0)
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
                 nodes, list_idx, scroll_idx, motion, v, off, false, mode,
             );
-            v.viewport_uncovered(off, pinned) || (!forced && v.needs_window(off, pinned))
+            v.viewport_uncovered(off, pinned)
+                || (!forced && v.needs_window(off, pinned))
+                || needs_resized_window_retry(v, prev_geom, off, pinned, allow_window_retry)
         }
         AfterLayout::Retry => true,
     }
@@ -143,6 +148,62 @@ pub(super) struct PredictInput<'a> {
     pub nodes: &'a [Node],
 }
 
+/// Scrollport geometry captured before `measure_one_virtual` writes the pass's laid-out values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PreMeasureScrollGeom {
+    pub viewport: f32,
+    pub end_inset: f32,
+    pub top: f64,
+    pub tail: f64,
+}
+
+/// Whether a settled virtual list whose scrollport geometry changed during a windowed pass now
+/// targets a different row range than the one mounted before layout.
+fn needs_resized_window_retry(
+    v: &mut VirtualList,
+    prev: PreMeasureScrollGeom,
+    off: f64,
+    pinned: bool,
+    allow_window_retry: bool,
+) -> bool {
+    if !allow_window_retry
+        || v.row_count() == 0
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || v.has_deferred_overscan_fill()
+        || v.has_unhydrated_prefix()
+        || v.fill_mode() == crate::el::VirtualFill::Lazy
+    {
+        return false;
+    }
+    let tail = if v.nested || !v.sole_scroll_child { v.tail } else { 0.0 };
+    let eps = f64::from(SIZE_EPS);
+    let geom_changed = (v.viewport - prev.viewport).abs() > SIZE_EPS
+        || (v.viewport_end_inset - prev.end_inset).abs() > SIZE_EPS
+        || (v.top - prev.top).abs() > eps
+        || (tail - prev.tail).abs() > eps;
+    if !geom_changed {
+        return false;
+    }
+    let cur = v.mounted_row_range();
+    target_settled_row_range(v, off, pinned) != cur
+}
+
+/// Probes `VirtualList::select_with` under `SelectBudget::None` for `v`'s updated scrollport
+/// geometry and restores `v` via [`VirtualListUndo`], matching `select_with` (including
+/// `expand_for_undershoot` against private `measured` heights) while preserving `layout_gen`.
+pub(super) fn target_settled_row_range(
+    v: &mut VirtualList,
+    off: f64,
+    pinned: bool,
+) -> std::ops::Range<usize> {
+    let undo = VirtualListUndo::capture(v);
+    v.select_with(off, pinned, SelectBudget::None, false);
+    let range = v.mounted_row_range();
+    undo.restore(v);
+    range
+}
+
 /// Read-only inputs to [`ResizeProportions::confirm`].
 pub(super) struct ConfirmInput<'a> {
     pub committing: bool,
@@ -159,6 +220,9 @@ pub(super) struct ConfirmInput<'a> {
     pub first: bool,
     pub reduced_motion: bool,
     pub viewport: (f32, f32),
+    pub windowed_pass: bool,
+    pub hold_windows: bool,
+    pub prev_geom: PreMeasureScrollGeom,
 }
 
 impl ResizeProportions {
@@ -318,7 +382,7 @@ impl ResizeProportions {
             && !scroll_spec.stick_bottom
             && scroll.scroll_axes.y()
             && scroll.scroll_edges.resize_proportion
-            && !scroll.scroll_edges.anchor;
+            && !scroll.scroll_edges.viewport_anchor();
         if !eligible {
             if entry.phase == Phase::Predicted {
                 if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -368,59 +432,126 @@ impl ResizeProportions {
     }
 }
 
+/// Whether `nodes[idx]` or any ancestor within `nodes` is marked `hidden`.
+///
+/// Bounded by `nodes.len()` so non-preorder parent indices (`p > idx`) are still visited while
+/// preventing infinite loops on cyclic parent links.
+#[inline]
+fn is_hidden_in_tree(nodes: &[Node], mut idx: usize) -> bool {
+    for _ in 0..nodes.len() {
+        let Some(n) = nodes.get(idx) else {
+            return false;
+        };
+        if n.hidden() {
+            return true;
+        }
+        let Some(p) = n.parent() else {
+            return false;
+        };
+        if p == idx {
+            return false;
+        }
+        idx = p;
+    }
+    false
+}
+
 impl RuntimeCore {
     /// Snapshots each eligible `El::scroll_resize_proportion(true)` viewport's pre-commit size,
     /// offset, max overflow, and `offset / max` proportion before `measure_commit` runs.
+    ///
+    /// Looks up live scrollports through `node_index` in `O(|scrolls|)` when indexed (falling back
+    /// to scanning `0..present_len` otherwise), and excludes hidden and exiting subtrees so
+    /// revealing a hidden tab does not treat `0x0 -> restored` as a resize and exiting scrollports
+    /// do not populate stale entries.
     pub(in crate::runtime) fn capture_resize_proportions(&mut self, tx: &Tx) {
         self.commit.resize_proportions.entries.clear();
-        if !self.tree.built || self.tree.nodes.is_empty() {
+        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        if !self.tree.built || present_len == 0 || self.scroll.scrolls.is_empty() {
             return;
         }
+        let present = &self.tree.nodes[..present_len];
+        let node_index = &self.tree.node_index;
+        let scrolls = &self.scroll.scrolls;
+        let requests = &self.scroll.requests;
         let touch = self.pointer.touch_scroll();
-        for n in &self.tree.nodes {
-            let Some(sp) = n.scroll else { continue };
-            if sp.stick_bottom
-                || !n.scroll_axes.y()
-                || !n.scroll_edges.resize_proportion
-                || n.scroll_edges.anchor
-            {
-                continue;
-            }
-            if self.scroll.requests.owns(&n.path) {
-                continue;
-            }
-            if scroll_touch::TouchScroll::hold_for(touch, n.id, false)
-                != scroll_touch::TouchHold::None
-            {
-                continue;
-            }
-            let Some(st) = self.scroll.scrolls.get(&n.id) else { continue };
-            if st.pinned() || st.glide().is_some() {
-                continue;
-            }
-            if !st.offset.is_finite() || !st.max.is_finite() || st.max < 0.0 {
-                continue;
-            }
-            if tx_targets_viewport_direct(tx, &n.path) {
-                continue;
-            }
-            let proportion = if st.max > 0.0 {
-                (st.offset / st.max).clamp(0.0, 1.0)
-            } else {
-                0.0
+        let indexed = node_index.len() >= present_len;
+        let mut staged: Vec<(usize, Entry)> = Vec::new();
+        {
+            let mut consider = |idx: usize, st: &ScrollState| {
+                let n = &present[idx];
+                let Some(sp) = n.scroll else { return };
+                if sp.stick_bottom
+                    || !n.scroll_axes.y()
+                    || !n.scroll_edges.resize_proportion
+                    || n.scroll_edges.viewport_anchor()
+                {
+                    return;
+                }
+                if is_hidden_in_tree(present, idx) || self.subtree_exiting(idx) {
+                    return;
+                }
+                if requests.owns(&n.path) {
+                    return;
+                }
+                if scroll_touch::TouchScroll::hold_for(touch, n.id, false)
+                    != scroll_touch::TouchHold::None
+                {
+                    return;
+                }
+                if st.pinned() || st.glide().is_some() {
+                    return;
+                }
+                if !st.offset.is_finite() || !st.max.is_finite() || st.max < 0.0 {
+                    return;
+                }
+                if tx_targets_viewport_direct(tx, &n.path) {
+                    return;
+                }
+                let proportion = if st.max > 0.0 {
+                    (st.offset / st.max).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                staged.push((
+                    idx,
+                    Entry {
+                        id: n.id,
+                        old_size: (n.local.w, n.local.h),
+                        old_offset: st.offset,
+                        old_max: st.max,
+                        proportion,
+                        predicted_anchor_delta: 0.0,
+                        anchor_shifted: 0.0,
+                        last_measured_max: None,
+                        phase: Phase::Captured,
+                    },
+                ));
             };
-            self.commit.resize_proportions.entries.push(Entry {
-                id: n.id,
-                old_size: (n.local.w, n.local.h),
-                old_offset: st.offset,
-                old_max: st.max,
-                proportion,
-                predicted_anchor_delta: 0.0,
-                anchor_shifted: 0.0,
-                last_measured_max: None,
-                phase: Phase::Captured,
-            });
+            if indexed {
+                for (&id, st) in scrolls {
+                    let Some(&idx) = node_index.get(&id) else { continue };
+                    if idx < present_len && present[idx].id == id {
+                        consider(idx, st);
+                    }
+                }
+            } else {
+                for (idx, n) in present.iter().enumerate() {
+                    let Some(st) = scrolls.get(&n.id) else { continue };
+                    consider(idx, st);
+                }
+            }
         }
+        if staged.is_empty() {
+            return;
+        }
+        if indexed && staged.len() > 1 {
+            staged.sort_unstable_by_key(|(idx, _)| *idx);
+        }
+        self.commit
+            .resize_proportions
+            .entries
+            .extend(staged.into_iter().map(|(_, entry)| entry));
     }
 
     /// Commits the net snap-phase and `ScrollSource::Programmatic` notification once per viewport
@@ -449,15 +580,14 @@ impl RuntimeCore {
 /// explicit pixel `min_size` / `max_size`. `None` for `auto` or percentage dimensions.
 #[inline]
 pub(super) fn exact_size(style: &CompactStyle) -> (Option<f32>, Option<f32>) {
-    use taffy::util::MaybeResolve;
-    let resolve = |s: taffy::style::Dimension,
-                   lo: taffy::style::LengthPercentageAuto,
-                   hi: taffy::style::LengthPercentageAuto| {
-        let mut v = s.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite())?;
-        if let Some(m) = hi.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite()) {
+    let resolve = |s: Dimension,
+                   lo: LengthPercentageAuto,
+                   hi: LengthPercentageAuto| {
+        let mut v = s.maybe_resolve(None).filter(|x| x.is_finite())?;
+        if let Some(m) = hi.maybe_resolve(None).filter(|x| x.is_finite()) {
             v = v.min(m);
         }
-        if let Some(m) = lo.maybe_resolve(None, |_, _| 0.0).filter(|x| x.is_finite()) {
+        if let Some(m) = lo.maybe_resolve(None).filter(|x| x.is_finite()) {
             v = v.max(m);
         }
         Some(v.max(0.0))

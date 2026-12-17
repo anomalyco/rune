@@ -13,16 +13,18 @@
 //! so `MTLBinaryArchive` opens the on-disk URL directly without copying multi-MB archive bytes
 //! through `/tmp` or retaining a duplicate `Vec<u8>` in RAM.
 
+#![allow(unsafe_code)]
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
-use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption};
+use rune_objc::foundation::{NSProcessInfo, NSURL};
+use rune_objc::metal::{
+    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLPipelineOption, MetalResult,
+};
+use rune_objc::{CFArray, NSString, Retained, autoreleasepool};
 use rune_core::sync::Mutex;
-use wgpu::custom::PipelineCacheInterface;
 
 use super::{Obj, send_sync};
 
@@ -95,7 +97,7 @@ impl ArchiveBacking {
 /// wide-color `BGR10_XR` specializations hit the archive without pinning it past `give_back()`.
 #[derive(Debug)]
 pub(super) struct ArchiveInner {
-    archive: Obj<dyn MTLBinaryArchive>,
+    archive: Obj<MTLBinaryArchive>,
     /// Serializes `MTLBinaryArchive` mutation (`add`) against `serializeToURL_error` without
     /// blocking post-serialize file reads and unlinks.
     archive_lock: Mutex<()>,
@@ -109,14 +111,17 @@ impl ArchiveInner {
     /// observe whether `FailOnBinaryArchiveMiss` missed and compiled fresh GPU code.
     pub(super) fn make<T>(
         &self,
-        archives: impl FnOnce(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>),
-        add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool,
-        make: impl Fn(MTLPipelineOption) -> Result<T, Retained<NSError>>,
-    ) -> Result<(T, bool), Retained<NSError>> {
+        archives: impl FnOnce(&CFArray),
+        add: impl FnOnce(&MTLBinaryArchive) -> bool,
+        make: impl Fn(MTLPipelineOption) -> MetalResult<T>,
+    ) -> MetalResult<(T, bool)> {
         // Each miss returns an autoreleased NSError: drain them here, as a worker thread
         // building pipelines may never drain a pool of its own.
-        objc2::rc::autoreleasepool(|_| {
-            archives(&NSArray::from_retained_slice(std::slice::from_ref(&self.archive)));
+        autoreleasepool(|| {
+            let ptr = self.archive.as_ptr().cast_const().cast::<core::ffi::c_void>();
+            // SAFETY: `ptr` is a live `MTLBinaryArchive` retained by the created `CFArray`.
+            let arr = unsafe { CFArray::from_ptrs(&[ptr]) };
+            archives(&arr);
             if let Ok(made) = make(MTLPipelineOption::FailOnBinaryArchiveMiss) {
                 return Ok((made, false));
             }
@@ -149,8 +154,8 @@ pub(crate) struct PipelineCache {
 send_sync!(PipelineCache);
 
 /// The GPU and macOS build a cache's GPU code is for.
-fn key(device: &ProtocolObject<dyn MTLDevice>) -> [u8; 32] {
-    let os = NSProcessInfo::processInfo().operatingSystemVersionString();
+fn key(device: &MTLDevice) -> [u8; 32] {
+    let os = NSProcessInfo::process_info().operating_system_version_string();
     *rune_core::blake3::hash(format!("{}\n{os}", device.name()).as_bytes()).as_bytes()
 }
 
@@ -165,7 +170,7 @@ fn temp() -> PathBuf {
 }
 
 fn url(path: &Path) -> Option<Retained<NSURL>> {
-    Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
+    Some(NSURL::file_url_with_path(&NSString::from_str(path.to_str()?)))
 }
 
 /// Reads `path` directly behind `[MAGIC | key]` in a single pre-reserved buffer (including 1
@@ -184,22 +189,24 @@ fn read_prefixed(path: &Path, key: &[u8; 32]) -> Option<Vec<u8>> {
 }
 
 /// Opens an `MTLBinaryArchive` directly from an existing file URL on disk.
-fn load_from_path(device: &ProtocolObject<dyn MTLDevice>, path: &Path) -> Option<Obj<dyn MTLBinaryArchive>> {
+fn load_from_path(device: &MTLDevice, path: &Path) -> Option<Obj<MTLBinaryArchive>> {
     let url = url(path)?;
     let desc = MTLBinaryArchiveDescriptor::new();
-    desc.setUrl(Some(&url));
-    device.newBinaryArchiveWithDescriptor_error(&desc).ok()
+    // SAFETY: `url` is a valid non-null file `NSURL`.
+    unsafe { desc.set_url(url.as_objc_ptr()) };
+    device.new_binary_archive(&desc).ok()
 }
 
 /// An archive over `bytes`, through a temporary file; None if Metal refuses them.
-fn load_temp(device: &ProtocolObject<dyn MTLDevice>, bytes: &[u8]) -> Option<(Obj<dyn MTLBinaryArchive>, PathBuf)> {
+fn load_temp(device: &MTLDevice, bytes: &[u8]) -> Option<(Obj<MTLBinaryArchive>, PathBuf)> {
     let path = temp();
     // No URL (a temporary folder that isn't UTF-8) would make Metal start an empty archive.
     let url = url(&path)?;
     std::fs::write(&path, bytes).ok()?;
     let desc = MTLBinaryArchiveDescriptor::new();
-    desc.setUrl(Some(&url));
-    match device.newBinaryArchiveWithDescriptor_error(&desc) {
+    // SAFETY: `url` is a valid non-null file `NSURL`.
+    unsafe { desc.set_url(url.as_objc_ptr()) };
+    match device.new_binary_archive(&desc) {
         Ok(archive) => Some((archive, path)),
         Err(_) => {
             std::fs::remove_file(&path).ok();
@@ -244,10 +251,6 @@ fn parse_epoch_probe(data: &[u8]) -> Option<u64> {
 }
 
 impl PipelineCache {
-    /// The cache a pipeline's descriptor names, when it's this backend's.
-    pub(super) fn of(cache: Option<&wgpu::PipelineCache>) -> Option<&PipelineCache> {
-        cache.and_then(|cache| cache.as_custom::<PipelineCache>())
-    }
 
     /// Weak reference to the underlying `MTLBinaryArchive` for `XrSpecializer`.
     pub(super) fn archive_weak(&self) -> Option<Weak<ArchiveInner>> {
@@ -255,7 +258,7 @@ impl PipelineCache {
     }
 
     fn from_parts(
-        archive: Option<Obj<dyn MTLBinaryArchive>>,
+        archive: Option<Obj<MTLBinaryArchive>>,
         backing: ArchiveBacking,
         key: [u8; 32],
         registry_id: u64,
@@ -282,7 +285,7 @@ impl PipelineCache {
 
     /// The cache, and whether `desc.data` was given and couldn't be used (`fallback: false` makes
     /// that a validation error, as wgpu does; the cache then starts empty either way).
-    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, desc: &wgpu::PipelineCacheDescriptor<'_>) -> (Self, bool) {
+    pub(super) fn new(device: &MTLDevice, desc: &crate::types::PipelineCacheDescriptor<'_>) -> (Self, bool) {
         if let Some(cache_id) = desc.data.and_then(parse_epoch_probe) {
             return (
                 Self {
@@ -307,7 +310,7 @@ impl PipelineCache {
             return match spec {
                 DirectFileSpec::Empty { cache_id } => {
                     let archive = device
-                        .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+                        .new_binary_archive(&MTLBinaryArchiveDescriptor::new())
                         .ok();
                     (Self::from_parts(archive, ArchiveBacking::Memory, key, cache_id), false)
                 }
@@ -326,7 +329,7 @@ impl PipelineCache {
                         );
                     }
                     let archive = device
-                        .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+                        .new_binary_archive(&MTLBinaryArchiveDescriptor::new())
                         .ok();
                     (Self::from_parts(archive, ArchiveBacking::Memory, key, cache_id), true)
                 }
@@ -340,7 +343,7 @@ impl PipelineCache {
             return (Self::from_parts(Some(archive), ArchiveBacking::Temp(file), key, 0), false);
         }
         let archive = device
-            .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+            .new_binary_archive(&MTLBinaryArchiveDescriptor::new())
             .ok();
         (Self::from_parts(archive, ArchiveBacking::Memory, key, 0), desc.data.is_some())
     }
@@ -350,10 +353,10 @@ impl PipelineCache {
     /// A miss compiles as without a cache, on the calling thread, then adds what Metal compiled.
     pub(super) fn make<T>(
         &self,
-        archives: impl FnOnce(&NSArray<ProtocolObject<dyn MTLBinaryArchive>>),
-        add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>) -> bool,
-        make: impl Fn(MTLPipelineOption) -> Result<T, Retained<NSError>>,
-    ) -> Result<T, Retained<NSError>> {
+        archives: impl FnOnce(&CFArray),
+        add: impl FnOnce(&MTLBinaryArchive) -> bool,
+        make: impl Fn(MTLPipelineOption) -> MetalResult<T>,
+    ) -> MetalResult<T> {
         let Some(inner) = &self.inner else {
             return make(MTLPipelineOption::empty());
         };
@@ -368,8 +371,8 @@ impl PipelineCache {
     }
 }
 
-impl PipelineCacheInterface for PipelineCache {
-    fn get_data(&self) -> Option<Vec<u8>> {
+impl PipelineCache {
+    pub(crate) fn get_data(&self) -> Option<Vec<u8>> {
         if let Some(counter) = &self.probe_epoch {
             return Some(counter.load(Ordering::Acquire).to_le_bytes().to_vec());
         }
@@ -386,10 +389,11 @@ impl PipelineCacheInterface for PipelineCache {
             }
         }
         let path = temp();
-        let serialized = objc2::rc::autoreleasepool(|_| -> Option<()> {
+        let serialized = autoreleasepool(|| -> Option<()> {
             let u = url(&path)?;
             let _archive_guard = inner.archive_lock.lock();
-            inner.archive.serializeToURL_error(&u).ok()?;
+            // SAFETY: `u` is a valid non-null file `NSURL`.
+            unsafe { inner.archive.serialize_to_url(u.as_objc_ptr()) }.ok()?;
             Some(())
         });
         if serialized.is_none() {

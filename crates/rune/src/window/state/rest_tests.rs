@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use super::{PRESSED_AFTER, REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER, step};
+use super::{
+    PRESSED_AFTER, REST_AFTER, Rest, RestEffect, RestEvent, SUSTAINED_TRIM_AFTER,
+    after_draw_events, step, step_with_delay,
+};
 
 #[test]
 fn sustained_animation_emits_periodic_soft_give_back_every_30s() {
@@ -544,4 +547,404 @@ fn should_poll_after_resource_drop_polls_on_any_dx12_or_vulkan_vendor_when_resou
         assert!(!should_poll_after_resource_drop(backend, nvidia, true));
         assert!(!should_poll_after_resource_drop(backend, amd, true));
     }
+}
+
+#[test]
+fn custom_rest_after_avoids_mid_interval_wakes_and_preserves_low_memory_and_sustained_trim() {
+    assert_eq!(REST_AFTER, Duration::from_secs(2));
+    assert_eq!(PRESSED_AFTER, Duration::from_secs(1));
+    assert_eq!(SUSTAINED_TRIM_AFTER, Duration::from_secs(30));
+
+    let t0 = crate::time::now();
+    let ten_s = Duration::from_secs(10);
+    let mut state = Rest::default();
+
+    // Default step remains unchanged at REST_AFTER (2 s).
+    assert!(step(&mut state, RestEvent::Drew { now: t0, low: false }).is_empty());
+    assert_eq!(state.deadline(), Some(t0 + REST_AFTER));
+    assert_eq!(
+        step(&mut state, RestEvent::Unseen)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll],
+    );
+    assert_eq!(state, Rest::Rested);
+
+    // A 3 s-cadence panel configured with rest_after = 10 s draws 12 cycles (36 s) with ZERO
+    // mid-interval rest wakes, while still emitting sustained TrimUnused at 30 s.
+    assert!(step_with_delay(&mut state, RestEvent::Drew { now: t0, low: false }, ten_s).is_empty());
+    assert_eq!(state.deadline(), Some(t0 + ten_s));
+    assert_eq!(state.wake_deadline(false, true, t0), Some(t0 + ten_s));
+
+    let mut trims = Vec::new();
+    for cycle in 1..=12u64 {
+        let prev = t0 + Duration::from_secs((cycle - 1) * 3);
+        let now = t0 + Duration::from_secs(cycle * 3);
+        let wake = state
+            .wake_deadline(false, true, prev)
+            .expect("armed rest deadline");
+        assert!(
+            wake > now,
+            "3 s cadence with 10 s rest_after must not schedule a mid-interval rest wake (cycle {cycle})",
+        );
+        // No idle rest fires at the old 2 s mark between 3 s redraws.
+        assert!(
+            step_with_delay(&mut state, RestEvent::Woke { now: prev + REST_AFTER }, ten_s)
+                .is_empty(),
+            "old 2 s mark must not fire GiveBackUnused when rest_after is 10 s",
+        );
+        let eff: Vec<_> = step_with_delay(&mut state, RestEvent::Woke { now }, ten_s)
+            .into_iter()
+            .collect();
+        if !eff.is_empty() {
+            assert_eq!(eff, vec![RestEffect::TrimUnused]);
+            assert!(matches!(state, Rest::Drawing { .. }));
+            trims.push(cycle * 3);
+        }
+        assert!(
+            step_with_delay(&mut state, RestEvent::Drew { now, low: false }, ten_s).is_empty()
+        );
+        assert_eq!(state.deadline(), Some(now + ten_s));
+    }
+    assert_eq!(
+        trims,
+        vec![30],
+        "sustained 30 s TrimUnused cadence remains intact"
+    );
+
+    // Once redraws stop, idle rest fires at the configured 10 s delay and arms no further timer.
+    let last = t0 + Duration::from_secs(36);
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Woke {
+                now: last + ten_s - Duration::from_millis(1)
+            },
+            ten_s,
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Woke { now: last + ten_s }, ten_s)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+    assert_eq!(state, Rest::Idle);
+    assert_eq!(state.deadline(), None);
+
+    // Low-memory pressure still clamps via PRESSED_AFTER.min(rest_after).
+    let t_low = last + Duration::from_secs(15);
+    assert!(
+        step_with_delay(&mut state, RestEvent::Drew { now: t_low, low: true }, ten_s).is_empty()
+    );
+    assert_eq!(state.deadline(), Some(t_low + PRESSED_AFTER));
+    assert_eq!(
+        state.wake_deadline(false, true, t_low),
+        Some(t_low + PRESSED_AFTER)
+    );
+    assert_eq!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Woke {
+                now: t_low + PRESSED_AFTER
+            },
+            ten_s,
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+
+    // A shorter custom rest_after (< PRESSED_AFTER) stays clamped at rest_after under low memory.
+    let short = Duration::from_millis(400);
+    let t_short = t_low + Duration::from_secs(5);
+    assert!(
+        step_with_delay(&mut state, RestEvent::Drew { now: t_short, low: true }, short).is_empty()
+    );
+    assert_eq!(state.deadline(), Some(t_short + short));
+
+    // Unseen still gives back everything immediately regardless of rest_after.
+    let t_unseen = t_short + Duration::from_secs(1);
+    assert!(
+        step_with_delay(&mut state, RestEvent::Drew { now: t_unseen, low: false }, ten_s)
+            .is_empty()
+    );
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Unseen, ten_s)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll],
+    );
+    assert_eq!(state, Rest::Rested);
+}
+
+#[test]
+fn rest_after_builders_preserve_default_and_plumb_through_window_options_and_specs() {
+    #[cfg(target_pointer_width = "64")]
+    assert!(std::mem::size_of::<crate::WindowOptions>() <= 64);
+
+    let ten_s = Duration::from_secs(10);
+    let five_s = Duration::from_secs(5);
+    let make_spec = || crate::AppSpec::new("Panel", (320.0, 200.0), || (), |_, _| crate::el());
+
+    assert_eq!(crate::App::new(make_spec()).rest_after, REST_AFTER);
+    assert_eq!(
+        crate::App::new(make_spec()).rest_after(ten_s).rest_after,
+        ten_s
+    );
+    assert_eq!(
+        crate::WindowSpec::new("panel", make_spec()).app.rest_after,
+        REST_AFTER
+    );
+    assert_eq!(
+        crate::WindowSpec::new("panel", make_spec())
+            .rest_after(ten_s)
+            .app
+            .rest_after,
+        ten_s
+    );
+
+    let opts = crate::WindowOptions::default().rest_after(ten_s);
+    assert_eq!(opts.rest_after_override(), Some(ten_s));
+
+    // App::window_options unpacks rest_after without keeping Box<WindowOptionsExtra>.
+    let app_from_opts = crate::App::new(make_spec()).window_options(opts.clone());
+    assert_eq!(app_from_opts.rest_after, ten_s);
+    assert!(app_from_opts.window_options.extra.is_none());
+
+    // Subsequent WindowOptions without rest_after preserves App::rest_after / WindowSpec::rest_after.
+    let app_preserved = crate::App::new(make_spec())
+        .rest_after(ten_s)
+        .window_options(crate::WindowOptions::default().transparent(true));
+    assert_eq!(app_preserved.rest_after, ten_s);
+    let spec_preserved = crate::WindowSpec::new("panel", make_spec())
+        .rest_after(ten_s)
+        .options(crate::WindowOptions::default().transparent(true));
+    assert_eq!(spec_preserved.app.rest_after, ten_s);
+
+    // Chaining .rest_after(...) after a WindowSpec literal flushes pending options first so later wins.
+    let spec_overridden = crate::WindowSpec {
+        key: "lit".into(),
+        app: crate::App::new(make_spec()),
+        options: opts.clone(),
+        on_created: None,
+    }
+    .rest_after(five_s);
+    assert!(spec_overridden.options.extra.is_none());
+    assert_eq!(spec_overridden.app.rest_after, five_s);
+
+    // SharedWindowSpec & SharedWindowDefaults plumbing.
+    let default_shared =
+        crate::SharedWindowSpec::new("s", "S", (320.0, 200.0), |_: &(), _| crate::el());
+    assert_eq!(default_shared.rest_after, None);
+    let via_builder =
+        crate::SharedWindowSpec::new("s", "S", (320.0, 200.0), |_: &(), _| crate::el())
+            .rest_after(ten_s)
+            .options(crate::WindowOptions::default().transparent(true));
+    assert_eq!(via_builder.rest_after, Some(ten_s));
+    let via_opts =
+        crate::SharedWindowSpec::new("s", "S", (320.0, 200.0), |_: &(), _| crate::el())
+            .options(opts);
+    assert_eq!(via_opts.rest_after, Some(ten_s));
+
+    assert_eq!(crate::runtime::SharedWindowDefaults::default().rest_after, REST_AFTER);
+    assert_eq!(
+        crate::runtime::SharedWindowDefaults::from_app(
+            &crate::App::new(make_spec()).rest_after(ten_s)
+        )
+        .rest_after,
+        ten_s
+    );
+}
+
+#[test]
+fn duration_max_rest_after_does_not_panic_and_keeps_low_memory_and_sustained_trim() {
+    let t0 = crate::time::now();
+    let mut state = Rest::default();
+
+    // Extreme Duration::MAX must not panic on Instant addition or wake quantization.
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Drew {
+                now: t0,
+                low: false
+            },
+            Duration::MAX,
+        )
+        .is_empty()
+    );
+    let due = state.deadline().expect("armed fallback deadline");
+    assert!(
+        due > t0 + Duration::from_secs(3600),
+        "overflow fallback deadline must remain far in the future",
+    );
+    assert_eq!(state.wake_deadline(false, true, t0), Some(due));
+    assert!(state.wake_deadline(false, false, t0).is_some());
+
+    // Sustained 30 s soft trim still fires normally.
+    assert_eq!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Woke {
+                now: t0 + SUSTAINED_TRIM_AFTER
+            },
+            Duration::MAX,
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec![RestEffect::TrimUnused],
+    );
+    assert!(matches!(state, Rest::Drawing { .. }));
+
+    // Low-memory pressure still clamps to PRESSED_AFTER (1 s) even with Duration::MAX.
+    let t_low = t0 + Duration::from_secs(35);
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::Drew {
+                now: t_low,
+                low: true
+            },
+            Duration::MAX,
+        )
+        .is_empty()
+    );
+    assert_eq!(state.deadline(), Some(t_low + PRESSED_AFTER));
+
+    // Unseen still gives back everything immediately.
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Unseen, Duration::MAX)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackAll],
+    );
+    assert_eq!(state, Rest::Rested);
+}
+
+#[test]
+fn after_draw_events_refresh_due_before_woke_and_preserve_sustained_trim() {
+    let step_after_draw = |state: &mut Rest, now, low| -> Vec<RestEffect> {
+        after_draw_events(now, low)
+            .into_iter()
+            .flat_map(|event| step(state, event))
+            .collect()
+    };
+
+    let t0 = crate::time::now();
+    let mut state = Rest::default();
+    assert!(step_after_draw(&mut state, t0, false).is_empty());
+    let initial_due = t0 + REST_AFTER;
+    assert_eq!(state.deadline(), Some(initial_due));
+
+    // An active frame arriving right at `due` (e.g. delayed rAF) refreshes `due` without resting.
+    assert!(step_after_draw(&mut state, initial_due, false).is_empty());
+    assert_eq!(state.deadline(), Some(initial_due + REST_AFTER));
+    assert!(matches!(state, Rest::Drawing { .. }));
+
+    // A slow frame strictly past `due` (< SUSTAINED_TRIM_AFTER) still avoids GiveBackUnused and
+    // preserves the original `soft_due` deadline.
+    let slow = initial_due + REST_AFTER + Duration::from_secs(3);
+    assert!(slow < t0 + SUSTAINED_TRIM_AFTER);
+    assert!(step_after_draw(&mut state, slow, false).is_empty());
+    assert_eq!(
+        state,
+        Rest::Drawing {
+            due: slow + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        },
+    );
+
+    // Once `now >= soft_due` on a later active frame (even after another >= REST_AFTER gap),
+    // `TrimUnused` still fires once and re-arms `soft_due` while staying in `Drawing`.
+    let trim_at = t0 + SUSTAINED_TRIM_AFTER;
+    assert_eq!(
+        step_after_draw(&mut state, trim_at, false),
+        vec![RestEffect::TrimUnused],
+    );
+    assert_eq!(
+        state,
+        Rest::Drawing {
+            due: trim_at + REST_AFTER,
+            soft_due: trim_at + SUSTAINED_TRIM_AFTER,
+        },
+    );
+
+    // An idle wake without a draw still emits GiveBackUnused at the refreshed `due`.
+    let idle_at = trim_at + REST_AFTER;
+    assert_eq!(
+        step(&mut state, RestEvent::Woke { now: idle_at })
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+    assert_eq!(state, Rest::Idle);
+
+    // Under low-memory pressure, an active frame at `PRESSED_AFTER` also refreshes `due`.
+    let t_low = idle_at + Duration::from_secs(5);
+    assert!(step_after_draw(&mut state, t_low, true).is_empty());
+    assert!(step_after_draw(&mut state, t_low + PRESSED_AFTER, true).is_empty());
+    assert_eq!(state.deadline(), Some(t_low + PRESSED_AFTER + PRESSED_AFTER));
+
+    // Stepping with a post-present timestamp after a slow render (> REST_AFTER) keeps `Drawing`
+    // across an immediate post-present `Woke` (e.g. `about_to_wait`).
+    let frame_start = t_low + Duration::from_secs(10);
+    let present_now = frame_start + REST_AFTER + Duration::from_millis(500);
+    assert!(step_after_draw(&mut state, present_now, false).is_empty());
+    assert!(step(&mut state, RestEvent::Woke { now: present_now }).is_empty());
+    assert_eq!(state.deadline(), Some(present_now + REST_AFTER));
+}
+
+#[test]
+fn after_draw_events_with_zero_rest_after_keep_drawing_and_trim_until_woke() {
+    let step_after_draw = |state: &mut Rest, now, low| -> Vec<RestEffect> {
+        after_draw_events(now, low)
+            .into_iter()
+            .flat_map(|event| step_with_delay(state, event, Duration::ZERO))
+            .collect()
+    };
+
+    let t0 = crate::time::now();
+    let mut state = Rest::default();
+    assert!(
+        step_with_delay(&mut state, RestEvent::CheckSustainedTrim { now: t0 }, Duration::ZERO)
+            .is_empty()
+    );
+    assert_eq!(state, Rest::Rested);
+
+    // `rest_after(Duration::ZERO)` arms `due == now` without immediately emitting `GiveBackUnused`.
+    assert!(step_after_draw(&mut state, t0, false).is_empty());
+    assert_eq!(state, Rest::Drawing { due: t0, soft_due: t0 + SUSTAINED_TRIM_AFTER });
+
+    // A later draw before `soft_due` (including under low memory) stays `Drawing` and preserves
+    // `soft_due`.
+    let mid = t0 + Duration::from_secs(10);
+    assert!(step_after_draw(&mut state, mid, true).is_empty());
+    assert_eq!(state, Rest::Drawing { due: mid, soft_due: t0 + SUSTAINED_TRIM_AFTER });
+
+    // Reaching `soft_due` emits `TrimUnused` and re-arms `soft_due` while staying `Drawing`.
+    let trim_at = t0 + SUSTAINED_TRIM_AFTER;
+    assert_eq!(step_after_draw(&mut state, trim_at, false), vec![RestEffect::TrimUnused]);
+    assert_eq!(state, Rest::Drawing { due: trim_at, soft_due: trim_at + SUSTAINED_TRIM_AFTER });
+
+    // A subsequent `Woke` at `due == now` still emits `GiveBackUnused` and transitions to `Idle`.
+    assert_eq!(
+        step_with_delay(&mut state, RestEvent::Woke { now: trim_at }, Duration::ZERO)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![RestEffect::GiveBackUnused],
+    );
+    assert_eq!(state, Rest::Idle);
+
+    // `CheckSustainedTrim` while `Idle` is a no-op.
+    assert!(
+        step_with_delay(
+            &mut state,
+            RestEvent::CheckSustainedTrim { now: trim_at + SUSTAINED_TRIM_AFTER },
+            Duration::ZERO,
+        )
+        .is_empty()
+    );
+    assert_eq!(state, Rest::Idle);
 }

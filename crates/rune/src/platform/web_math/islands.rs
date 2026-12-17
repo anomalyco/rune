@@ -32,7 +32,12 @@ pub(crate) struct SharedIslandDefaults {
     pub(crate) test_id_attribute: Option<String>,
     pub(crate) web_automation: bool,
     pub(crate) keep_awake: bool,
+    pub(crate) inhibit_shortcuts: bool,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] pub(crate) cpu_first: crate::CpuFirst,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) prewarm_effects: crate::PrewarmEffects,
 }
 
 /// One web island's retained `RuntimeCore` coupled to a shared `Rc<SharedStateCell<S>>`.
@@ -139,6 +144,7 @@ impl<S: 'static> SharedIslandRuntime<S> {
         core.transparent = island.transparent;
         core.set_preserve_host_focus(island.preserve_host_focus);
         core.host.keep_awake = defaults.keep_awake;
+        core.host.inhibit_shortcuts = defaults.inhibit_shortcuts;
         core.host.web_automation = defaults.web_automation;
         core.host.set_fit_height(island.fit_content_height);
         core.set_panic_recovery_enabled(state.recover_panics.get());

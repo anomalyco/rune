@@ -48,10 +48,6 @@ pub const CANONICAL_ENV_PREFIX: &str = "RUNE_UPDATE";
 /// strips them with [`without_relaunch_drops`] rather than keeping its own list.
 pub const RELAUNCH_DROPS: &[&str] = &["--window-script", "--inspect-socket"];
 
-/// `<sys/fcntl.h>`: `#define F_SETNOSIGPIPE 73` (omitted from `libc 0.2`).
-#[cfg(target_os = "macos")]
-const F_SETNOSIGPIPE: libc::c_int = 73;
-
 static ENTERED: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 static READY_FD: AtomicI32 = AtomicI32::new(-1);
@@ -349,7 +345,7 @@ fn secure_handoff_fds(fd: libc::c_int, #[cfg(target_os = "linux")] wait_fd: Opti
             let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         #[cfg(target_os = "macos")]
-        let _ = libc::fcntl(fd, F_SETNOSIGPIPE, 1);
+        let _ = libc::fcntl(fd, libc::F_SETNOSIGPIPE, 1);
         #[cfg(target_os = "linux")]
         if let Some(wfd) = wait_fd {
             let _ = libc::fcntl(wfd, libc::F_SETFD, libc::FD_CLOEXEC);
@@ -544,24 +540,13 @@ impl ReadyReceipt {
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(dir)?;
 
-        let name = self.file_name();
-        let path = dir.join(&name);
-        let temp = dir.join([".", name.as_str(), ".tmp"].concat());
-        let mut file = io::BufWriter::with_capacity(256, std::fs::File::create(&temp)?);
-        let write_res = (|| -> io::Result<()> {
-            self.write_json(&mut file)?;
-            file.write_all(b"\n")?;
-            file.flush()
-        })();
-        drop(file);
-        if let Err(err) = write_res {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
-        if let Err(err) = std::fs::rename(&temp, &path) {
-            std::fs::remove_file(&temp).ok();
-            return Err(err);
-        }
+        let path = dir.join(self.file_name());
+        crate::fs::write_atomic_with(&path, false, |file| {
+            let mut writer = io::BufWriter::with_capacity(256, file);
+            self.write_json(&mut writer)?;
+            writer.write_all(b"\n")?;
+            writer.flush()
+        })?;
         Ok(path)
     }
 }

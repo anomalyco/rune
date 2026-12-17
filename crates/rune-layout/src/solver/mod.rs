@@ -1,0 +1,555 @@
+//! Concrete non-generic iterative layout solver (`O(1)` OS stack depth, zero `unsafe`).
+
+pub(crate) mod aspect;
+pub(crate) mod block;
+pub(crate) mod leaf;
+pub(crate) mod oof;
+pub(crate) mod root;
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::flex::{self, FlexResumeState};
+use crate::geom::{AvailableSpace, Size};
+use crate::grid::GridResumeState;
+use crate::length::ExpandedDimension;
+use crate::store::{LayoutStore, SlotId};
+use crate::style::LayoutStyle;
+use crate::types::{
+    Baselines, Display, FlexDirection, LayoutInput, LayoutOutput, RequestedAxis, RunMode,
+    SizingMode,
+};
+
+use aspect::ContainerCtx;
+use block::BlockResumeState;
+use oof::OofResumeState;
+
+/// Type-erased leaf measurement callback avoiding solver monomorphization across call sites.
+pub type MeasureFn<'m> =
+    &'m mut (dyn FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput + 'm);
+
+pub(crate) type GridEnterFn = fn(
+    &mut LayoutSolver<'_, '_>,
+    SlotId,
+    LayoutInput,
+    ContainerCtx,
+) -> (Option<GridResumeState>, StepOutcome);
+pub(crate) type GridResumeFn =
+    fn(&mut LayoutSolver<'_, '_>, &mut GridResumeState, Option<LayoutOutput>) -> StepOutcome;
+
+pub(crate) type BlockEnterFn = fn(
+    &mut LayoutSolver<'_, '_>,
+    SlotId,
+    LayoutInput,
+    ContainerCtx,
+) -> (Option<BlockResumeState>, StepOutcome);
+pub(crate) type BlockResumeFn =
+    fn(&mut LayoutSolver<'_, '_>, &mut BlockResumeState, Option<LayoutOutput>) -> StepOutcome;
+
+/// Monotonic latches set only by explicit CSS Grid / Block / FlowRoot style builders so the solver
+/// lazily installs [`CSS_GRID_HOOK`] / [`BLOCK_LAYOUT_HOOK`] on demand and LTO folds unused latches
+/// to `false` (dead-stripping the Grid and Block solvers) in Flex-only builds.
+static USED_CSS_GRID: AtomicBool = AtomicBool::new(false);
+static USED_BLOCK_LAYOUT: AtomicBool = AtomicBool::new(false);
+
+static CSS_GRID_HOOK: OnceLock<(GridEnterFn, GridResumeFn)> = OnceLock::new();
+static BLOCK_LAYOUT_HOOK: OnceLock<(BlockEnterFn, BlockResumeFn)> = OnceLock::new();
+
+/// Marks the CSS Grid solver used so [`LayoutSolver`] lazily installs [`CSS_GRID_HOOK`].
+#[inline(always)]
+pub(crate) fn mark_css_grid() {
+    USED_CSS_GRID.store(true, Ordering::Relaxed);
+}
+
+/// Marks the CSS Block / FlowRoot solver used so [`LayoutSolver`] lazily installs
+/// [`BLOCK_LAYOUT_HOOK`].
+#[inline(always)]
+pub(crate) fn mark_block_layout() {
+    USED_BLOCK_LAYOUT.store(true, Ordering::Relaxed);
+}
+
+/// Marks the solver latch corresponding to `display`, if any.
+#[inline(always)]
+pub(crate) fn mark_display(display: Display) {
+    match display {
+        Display::Grid => mark_css_grid(),
+        Display::Block | Display::FlowRoot => mark_block_layout(),
+        Display::Flex | Display::None => {}
+    }
+}
+
+#[inline(always)]
+fn css_grid_hook() -> Option<&'static (GridEnterFn, GridResumeFn)> {
+    if let Some(hook) = CSS_GRID_HOOK.get() {
+        return Some(hook);
+    }
+    if USED_CSS_GRID.load(Ordering::Relaxed) {
+        register_css_grid_layout_cold();
+        return CSS_GRID_HOOK.get();
+    }
+    None
+}
+
+#[inline(always)]
+fn block_layout_hook() -> Option<&'static (BlockEnterFn, BlockResumeFn)> {
+    if let Some(hook) = BLOCK_LAYOUT_HOOK.get() {
+        return Some(hook);
+    }
+    if USED_BLOCK_LAYOUT.load(Ordering::Relaxed) {
+        register_block_layout_cold();
+        return BLOCK_LAYOUT_HOOK.get();
+    }
+    None
+}
+
+/// Eagerly registers the CSS Grid solver hook (Grid style builders otherwise latch lazily).
+#[inline]
+pub fn register_css_grid_layout() {
+    if CSS_GRID_HOOK.get().is_some() {
+        return;
+    }
+    register_css_grid_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_css_grid_layout_cold() {
+    CSS_GRID_HOOK
+        .set((crate::grid::enter_grid, crate::grid::step_grid))
+        .ok();
+}
+
+/// Eagerly registers the CSS Block / FlowRoot solver hook (Block style builders otherwise latch lazily).
+#[inline]
+pub fn register_block_layout() {
+    if BLOCK_LAYOUT_HOOK.get().is_some() {
+        return;
+    }
+    register_block_layout_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_block_layout_cold() {
+    BLOCK_LAYOUT_HOOK
+        .set((block::enter_block, block::step_block))
+        .ok();
+}
+
+/// Outcome returned by stepping an active container state machine.
+pub(crate) enum StepOutcome {
+    Done(LayoutOutput),
+    PushChild { slot: SlotId, input: LayoutInput, round_for_parent: bool },
+}
+
+/// Execution phase of one frame on [`crate::scratch::SolverScratch::work_stack`].
+pub(crate) enum FramePhase {
+    Flex(FlexResumeState),
+    FlexFitMin { first_out: LayoutOutput, avail_w: f32 },
+    FlexFitClamp,
+    Grid(GridResumeState),
+    Block(BlockResumeState),
+    Oof(OofResumeState),
+}
+
+/// One active container frame on the heap-allocated explicit solver stack.
+pub(crate) struct SolveFrame {
+    pub(crate) slot: SlotId,
+    pub(crate) input: LayoutInput,
+    pub(crate) round_for_parent: bool,
+    pub(crate) is_root: bool,
+    pub(crate) suppress_baseline: bool,
+    pub(crate) fit_row_avail: Option<f32>,
+    pub(crate) cache_result: bool,
+    pub(crate) phase: FramePhase,
+}
+
+/// Concrete non-generic solver context driving all layout modes iteratively.
+pub(crate) struct LayoutSolver<'s, 'm> {
+    pub(crate) store: &'s mut LayoutStore,
+    pub(crate) measure: MeasureFn<'m>,
+    pub(crate) leaf_parent_independent: bool,
+    pub(crate) computed_nodes: usize,
+    pub(crate) completed: bool,
+}
+
+impl Drop for LayoutSolver<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.completed {
+            self.store.scratch.clear_transient();
+        }
+    }
+}
+
+#[inline]
+fn apply_whole_rows_round(mut out: LayoutOutput, input: &LayoutInput, round: bool) -> LayoutOutput {
+    if round
+        && (input.run_mode == RunMode::ComputeSize
+            || input.known_dimensions.height.is_none_or(|h| h == h.floor()))
+    {
+        out.size.height = (out.size.height + 0.5).floor();
+    }
+    out
+}
+
+#[inline]
+fn fit_content_row_limit(style: &LayoutStyle, inputs: &LayoutInput) -> Option<f32> {
+    if !matches!(style.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
+        || inputs.known_dimensions.width.is_some()
+    {
+        return None;
+    }
+    let AvailableSpace::Definite(avail_w) = inputs.available_space.width else { return None };
+    if inputs.sizing_mode == SizingMode::InherentSize {
+        match style.size().width.expand() {
+            ExpandedDimension::Auto | ExpandedDimension::FitContent => {}
+            ExpandedDimension::Percent(_) if inputs.parent_size.width.is_none() => {}
+            _ => return None,
+        }
+        let h_def = inputs.known_dimensions.height.is_some()
+            || match style.size().height.expand() {
+                ExpandedDimension::Length(_) => true,
+                ExpandedDimension::Percent(_) => inputs.parent_size.height.is_some(),
+                _ => false,
+            };
+        if style.aspect_ratio().is_some() && h_def {
+            return None;
+        }
+    }
+    Some(avail_w)
+}
+
+impl LayoutSolver<'_, '_> {
+    #[inline]
+    pub(crate) fn cache_get(&mut self, slot: SlotId, input: &LayoutInput) -> Option<LayoutOutput> {
+        let idx = slot.0 as usize;
+        let allow_mask = self.store.meta[idx].child_len() != 0 || self.leaf_parent_independent;
+        let style = &self.store.styles[idx];
+        let iw = allow_mask && style.ignores_parent_width();
+        let ih = allow_mask && style.ignores_parent_height();
+        let ov = self.store.cache_overflow[idx];
+        self.store.caches[idx].get_masked(ov, &self.store.cache_overflows, input, iw, ih)
+    }
+
+    #[inline]
+    pub(crate) fn cache_store(&mut self, slot: SlotId, input: &LayoutInput, out: &LayoutOutput) {
+        if input.run_mode == RunMode::PerformHiddenLayout {
+            return;
+        }
+        let idx = slot.0 as usize;
+        let allow_mask = self.store.meta[idx].child_len() != 0 || self.leaf_parent_independent;
+        let style = &self.store.styles[idx];
+        let iw = allow_mask && style.ignores_parent_width();
+        let ih = allow_mask && style.ignores_parent_height();
+        self.store.caches[idx].store_masked(
+            &mut self.store.cache_overflow[idx],
+            &mut self.store.cache_overflows,
+            input,
+            out.clone(),
+            iw,
+            ih,
+        );
+    }
+
+    /// Evaluates `slot` synchronously when it is hidden, cached, or a leaf node.
+    /// Returns `None` only for uncached non-leaf containers (which must be pushed onto `work_stack`).
+    #[inline]
+    pub(crate) fn try_eval_immediate(
+        &mut self,
+        slot: SlotId,
+        input: LayoutInput,
+        round_for_parent: bool,
+    ) -> Option<LayoutOutput> {
+        if input.run_mode == RunMode::PerformHiddenLayout {
+            return Some(root::clear_hidden_subtree(self.store, slot));
+        }
+        if let Some(cached) = self.cache_get(slot, &input) {
+            return Some(apply_whole_rows_round(cached, &input, round_for_parent));
+        }
+        let idx = slot.0 as usize;
+        let disp = self.store.styles[idx].display();
+        if disp == Display::None {
+            self.computed_nodes += 1;
+            let out = root::clear_hidden_subtree(self.store, slot);
+            self.cache_store(slot, &input, &out);
+            return Some(apply_whole_rows_round(out, &input, round_for_parent));
+        }
+        if self.store.meta[idx].child_len() == 0 {
+            self.computed_nodes += 1;
+            let ctx = self.store.meta[idx].has_context().then(|| self.store.node_idx[idx] as usize);
+            let mut out = (self.measure)(input, ctx, &self.store.styles[idx]);
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
+            self.cache_store(slot, &input, &out);
+            return Some(apply_whole_rows_round(out, &input, round_for_parent));
+        }
+        None
+    }
+
+    fn finish_frame_output(&mut self, frame: &mut SolveFrame, mut out: LayoutOutput) -> Option<StepOutcome> {
+        if frame.suppress_baseline {
+            out.baselines = Baselines::NONE;
+        } else {
+            out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
+        }
+        if frame.cache_result
+            && frame.input.run_mode == RunMode::PerformLayout
+            && !matches!(frame.phase, FramePhase::Oof(_))
+            && !out.oof_candidates.is_empty()
+            && let Some((oof_state, push)) =
+                oof::begin_oof_pass(self, frame.slot, frame.input.parent_size.width, frame.is_root, &mut out)
+        {
+            frame.phase = FramePhase::Oof(oof_state);
+            return Some(push);
+        }
+        if frame.cache_result {
+            self.cache_store(frame.slot, &frame.input, &out);
+        }
+        Some(StepOutcome::Done(apply_whole_rows_round(out, &frame.input, frame.round_for_parent)))
+    }
+
+    /// Enters a node onto the iterative work stack; loops cleanly until a container yields or
+    /// the node finishes synchronously.
+    fn push_or_eval(
+        &mut self,
+        slot: SlotId,
+        input: LayoutInput,
+        round_for_parent: bool,
+        is_root: bool,
+        cache_result: bool,
+    ) -> Option<LayoutOutput> {
+        let mut cur_slot = slot;
+        let mut cur_input = input;
+        let mut cur_round = round_for_parent;
+        let mut cur_root = is_root;
+        let mut cur_cache = cache_result;
+        loop {
+            if cur_cache
+                && let Some(out) = self.try_eval_immediate(cur_slot, cur_input, cur_round)
+            {
+                return Some(out);
+            }
+            let idx = cur_slot.0 as usize;
+            let disp = self.store.styles[idx].display();
+            let suppress_baseline = self.store.styles[idx].contain().suppresses_baseline();
+            let fit_row_avail = if cur_cache && disp == Display::Flex {
+                fit_content_row_limit(&self.store.styles[idx], &cur_input)
+            } else {
+                None
+            };
+            let ctx = ContainerCtx::new(&cur_input);
+            if cur_cache {
+                self.computed_nodes += 1;
+            }
+            let (maybe_phase, outcome) = match disp {
+                Display::None => {
+                    let out = root::clear_hidden_subtree(self.store, cur_slot);
+                    (None, StepOutcome::Done(out))
+                }
+                Display::Flex => {
+                    let (st, oc) = flex::enter_flex(self, cur_slot, cur_input, ctx);
+                    (st.map(FramePhase::Flex), oc)
+                }
+                Display::Grid => {
+                    if let Some(&(enter_fn, _)) = css_grid_hook() {
+                        let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
+                        (st.map(FramePhase::Grid), oc)
+                    } else {
+                        debug_assert!(false, "Display::Grid laid out without register_css_grid_layout()");
+                        (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
+                    }
+                }
+                Display::Block | Display::FlowRoot => {
+                    if let Some(&(enter_fn, _)) = block_layout_hook() {
+                        let (st, oc) = enter_fn(self, cur_slot, cur_input, ctx);
+                        (st.map(FramePhase::Block), oc)
+                    } else {
+                        debug_assert!(false, "Display::Block laid out without register_block_layout()");
+                        (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size::ZERO)))
+                    }
+                }
+            };
+            match outcome {
+                StepOutcome::PushChild { slot: child, input: child_input, round_for_parent: r } => {
+                    let phase = maybe_phase.expect("PushChild must yield resume phase");
+                    self.store.scratch.work_stack.push(SolveFrame {
+                        slot: cur_slot,
+                        input: cur_input,
+                        round_for_parent: cur_round,
+                        is_root: cur_root,
+                        suppress_baseline,
+                        fit_row_avail,
+                        cache_result: cur_cache,
+                        phase,
+                    });
+                    self.store.scratch.note_work_peak();
+                    cur_slot = child;
+                    cur_input = child_input;
+                    cur_round = r;
+                    cur_root = false;
+                    cur_cache = true;
+                }
+                StepOutcome::Done(out) => {
+                    if let Some(avail_w) = fit_row_avail && out.size.width > avail_w {
+                        let min_in = LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            axis: RequestedAxis::Horizontal,
+                            available_space: Size {
+                                width: AvailableSpace::MinContent,
+                                height: cur_input.available_space.height,
+                            },
+                            ..cur_input
+                        };
+                        self.store.scratch.work_stack.push(SolveFrame {
+                            slot: cur_slot,
+                            input: cur_input,
+                            round_for_parent: cur_round,
+                            is_root: cur_root,
+                            suppress_baseline,
+                                fit_row_avail: None,
+                            cache_result: cur_cache,
+                            phase: FramePhase::FlexFitMin { first_out: out, avail_w },
+                        });
+                        cur_input = min_in;
+                        cur_round = false;
+                        cur_root = false;
+                        cur_cache = false;
+                        continue;
+                    }
+                    let mut frame = SolveFrame {
+                        slot: cur_slot,
+                        input: cur_input,
+                        round_for_parent: cur_round,
+                        is_root: cur_root,
+                        suppress_baseline,
+                        fit_row_avail: None,
+                        cache_result: cur_cache,
+                        phase: FramePhase::FlexFitClamp,
+                    };
+                    match self.finish_frame_output(&mut frame, out).expect("finish returns outcome") {
+                        StepOutcome::Done(final_out) => return Some(final_out),
+                        StepOutcome::PushChild { slot: child, input: child_input, round_for_parent: r } => {
+                            self.store.scratch.work_stack.push(frame);
+                            self.store.scratch.note_work_peak();
+                            cur_slot = child;
+                            cur_input = child_input;
+                            cur_round = r;
+                            cur_root = false;
+                            cur_cache = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs layout on `root` iteratively in `O(1)` OS call-stack space, returning cache-miss count.
+pub(crate) fn solve_root(
+    store: &mut LayoutStore,
+    root_slot: SlotId,
+    available_space: Size<AvailableSpace>,
+    measure: MeasureFn<'_>,
+    leaf_parent_independent: bool,
+) -> usize {
+    let root_input = root::root_layout_input(store, root_slot, available_space);
+    store.scratch.clear_transient();
+    let mut solver = LayoutSolver {
+        store,
+        measure,
+        leaf_parent_independent,
+        computed_nodes: 0,
+        completed: false,
+    };
+    let mut pending = solver.push_or_eval(root_slot, root_input, false, true, true);
+    while let Some(mut frame) = solver.store.scratch.work_stack.pop() {
+        let child_out = pending.take();
+        let outcome = match &mut frame.phase {
+            FramePhase::Flex(st) => flex::step_flex(&mut solver, st, child_out),
+            FramePhase::Grid(st) => {
+                let &(_, resume_fn) = CSS_GRID_HOOK.get().expect("grid hook registered");
+                resume_fn(&mut solver, st, child_out)
+            }
+            FramePhase::Block(st) => {
+                let &(_, resume_fn) = BLOCK_LAYOUT_HOOK.get().expect("block hook registered");
+                resume_fn(&mut solver, st, child_out)
+            }
+            FramePhase::Oof(st) => oof::step_oof_pass(&mut solver, st, child_out),
+            FramePhase::FlexFitMin { first_out, avail_w } => {
+                let min_w = child_out.expect("min probe output").size.width;
+                let first = core::mem::take(first_out);
+                let avail = *avail_w;
+                let clamped_w = first.size.width.min(avail.max(min_w));
+                if clamped_w < first.size.width {
+                    if frame.input.run_mode == RunMode::ComputeSize
+                        && frame.input.axis == RequestedAxis::Horizontal
+                    {
+                        StepOutcome::Done(LayoutOutput::from_outer_size(Size {
+                            width: clamped_w,
+                            height: 0.0,
+                        }))
+                    } else {
+                        let clamped_in = LayoutInput {
+                            known_dimensions: Size {
+                                width: Some(clamped_w),
+                                height: frame.input.known_dimensions.height,
+                            },
+                            known_dimensions_are_definite: Size {
+                                width: true,
+                                height: frame.input.known_dimensions_are_definite.height,
+                            },
+                            ..frame.input
+                        };
+                        let slot = frame.slot;
+                        frame.phase = FramePhase::FlexFitClamp;
+                        solver.store.scratch.work_stack.push(frame);
+                        pending = solver.push_or_eval(slot, clamped_in, false, false, false);
+                        continue;
+                    }
+                } else {
+                    StepOutcome::Done(first)
+                }
+            }
+            FramePhase::FlexFitClamp => StepOutcome::Done(child_out.expect("clamp output")),
+        };
+        match outcome {
+            StepOutcome::PushChild { slot, input, round_for_parent } => {
+                solver.store.scratch.work_stack.push(frame);
+                pending = solver.push_or_eval(slot, input, round_for_parent, false, true);
+            }
+            StepOutcome::Done(out) => {
+                if matches!(frame.phase, FramePhase::Flex(_))
+                    && let Some(avail_w) = frame.fit_row_avail
+                    && out.size.width > avail_w
+                {
+                    let min_in = LayoutInput {
+                        run_mode: RunMode::ComputeSize,
+                        axis: RequestedAxis::Horizontal,
+                        available_space: Size {
+                            width: AvailableSpace::MinContent,
+                            height: frame.input.available_space.height,
+                        },
+                        ..frame.input
+                    };
+                    let slot = frame.slot;
+                    frame.fit_row_avail = None;
+                    frame.phase = FramePhase::FlexFitMin { first_out: out, avail_w };
+                    solver.store.scratch.work_stack.push(frame);
+                    pending = solver.push_or_eval(slot, min_in, false, false, false);
+                    continue;
+                }
+                match solver.finish_frame_output(&mut frame, out).expect("finish returns outcome") {
+                    StepOutcome::Done(final_out) => pending = Some(final_out),
+                    StepOutcome::PushChild { slot, input, round_for_parent } => {
+                        solver.store.scratch.work_stack.push(frame);
+                        pending = solver.push_or_eval(slot, input, round_for_parent, false, true);
+                    }
+                }
+            }
+        }
+    }
+    let root_out = pending.unwrap_or(LayoutOutput::HIDDEN);
+    root::commit_root_layout(solver.store, root_slot, available_space, &root_out);
+    solver.completed = true;
+    solver.computed_nodes
+}

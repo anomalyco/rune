@@ -443,26 +443,8 @@ pub(crate) fn acquire_with_cause(
 #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
 #[allow(unsafe_code)]
 mod vulkan_acquire_timeout {
-    #[allow(unused_imports)]
-    use without_patch::AcquireTimeout as _;
-
-    mod without_patch {
-        #[allow(dead_code)]
-        pub(super) trait AcquireTimeout {
-            fn set_next_acquire_timeout(&self, _timeout: Option<std::time::Duration>) -> bool {
-                false
-            }
-        }
-
-        impl AcquireTimeout for rune_gpu::hal::vulkan::Surface {}
-    }
-
     pub(super) fn set(surface: &rune_gpu::Surface<'_>, timeout: Option<std::time::Duration>) -> bool {
-        // SAFETY: borrows the Vulkan HAL surface handle only to stage a one-shot acquire timeout cap.
-        unsafe { surface.as_hal::<rune_gpu::hal::api::Vulkan>() }.is_some_and(|hal| {
-            let hal: &rune_gpu::hal::vulkan::Surface = &hal;
-            hal.set_next_acquire_timeout(timeout)
-        })
+        surface.set_next_acquire_timeout(timeout)
     }
 }
 
@@ -553,7 +535,7 @@ fn acquire_checked_inner(
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
     let native_metal = crate::gpu::native(&gpu.queue);
     #[cfg(test)]
-    let force_precheck = objc2::MainThreadMarker::new().is_none();
+    let force_precheck = !rune_objc::foundation::NSThread::is_main_thread();
     #[cfg(not(test))]
     let force_precheck = false;
     let occluded = check_occlusion && (!native_metal || force_precheck) && crate::platform::macos::surface_occluded(surface);

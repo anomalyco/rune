@@ -2,6 +2,8 @@
 
 use std::any::Any;
 use std::fmt;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -182,16 +184,25 @@ pub trait WindowExtWebSys {
     fn set_prevent_default(&self, prevent_default: bool);
 }
 
+macro_rules! on_web {
+    ($then:expr, else $fallback:expr) => {{
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        { $then }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+        { $fallback }
+    }};
+}
+
 impl WindowExtWebSys for Window {
-    fn canvas(&self) -> Option<WebCanvasHandle> { self.platform().web_canvas() }
+    fn canvas(&self) -> Option<WebCanvasHandle> { on_web!(self.inner.web_canvas(), else None) }
     #[cfg(all(target_arch = "wasm32", feature = "web"))]
     fn html_canvas(&self) -> Option<web_sys::HtmlCanvasElement> {
-        self.platform().web_canvas().and_then(|handle| handle.to_html_canvas())
+        self.inner.web_canvas().and_then(|handle| handle.to_html_canvas())
     }
-    fn canvas_id(&self) -> Option<String> { self.platform().web_canvas_id() }
-    fn prevent_default(&self) -> bool { self.platform().web_prevent_default() }
+    fn canvas_id(&self) -> Option<String> { on_web!(self.inner.web_canvas_id(), else None) }
+    fn prevent_default(&self) -> bool { on_web!(self.inner.web_prevent_default(), else true) }
     fn set_prevent_default(&self, prevent_default: bool) {
-        self.platform().web_set_prevent_default(prevent_default);
+        on_web!(self.inner.web_set_prevent_default(prevent_default), else { let _ = prevent_default; })
     }
 }
 
@@ -215,16 +226,16 @@ impl<T: Send + 'static> EventLoopExtWebSys for EventLoop<T> {
         self.spawn_app_boxed(Box::new(app));
     }
     fn set_poll_strategy(&self, strategy: PollStrategy) {
-        self.platform().set_web_poll_strategy(strategy);
+        on_web!(self.inner.set_web_poll_strategy(strategy), else { let _ = strategy; })
     }
     fn poll_strategy(&self) -> PollStrategy {
-        self.platform().web_poll_strategy()
+        on_web!(self.inner.web_poll_strategy(), else PollStrategy::IdleCallback)
     }
     fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy) {
-        self.platform().set_web_wait_until_strategy(strategy);
+        on_web!(self.inner.set_web_wait_until_strategy(strategy), else { let _ = strategy; })
     }
     fn wait_until_strategy(&self) -> WaitUntilStrategy {
-        self.platform().web_wait_until_strategy()
+        on_web!(self.inner.web_wait_until_strategy(), else WaitUntilStrategy::Scheduler)
     }
 }
 
@@ -238,16 +249,16 @@ pub trait ActiveEventLoopExtWebSys {
 
 impl ActiveEventLoopExtWebSys for ActiveEventLoop {
     fn set_poll_strategy(&self, strategy: PollStrategy) {
-        self.platform().set_web_poll_strategy(strategy);
+        on_web!(self.inner.set_web_poll_strategy(strategy), else { let _ = strategy; })
     }
     fn poll_strategy(&self) -> PollStrategy {
-        self.platform().web_poll_strategy()
+        on_web!(self.inner.web_poll_strategy(), else PollStrategy::IdleCallback)
     }
     fn set_wait_until_strategy(&self, strategy: WaitUntilStrategy) {
-        self.platform().set_web_wait_until_strategy(strategy);
+        on_web!(self.inner.set_web_wait_until_strategy(strategy), else { let _ = strategy; })
     }
     fn wait_until_strategy(&self) -> WaitUntilStrategy {
-        self.platform().web_wait_until_strategy()
+        on_web!(self.inner.web_wait_until_strategy(), else WaitUntilStrategy::Scheduler)
     }
 }
 
@@ -322,3 +333,40 @@ pub fn detach_all_web_listeners() {
         f();
     }
 }
+
+/// Unwind-safe, `!Send` RAII guard marking an active external host/DOM callback turn (such as a
+/// bridge input or history listener) so `rune-window`'s Web backend defers synchronous event-loop
+/// wakes into a microtask after the outermost guard exits (no-op off Web).
+///
+/// Bind this guard **before** borrowing shared app state (`RefCell::try_borrow_mut`) so Rust's
+/// reverse drop order always releases the borrow before deferred microtask wake hooks run.
+#[derive(Debug)]
+#[must_use = "keep WebExternalTurnGuard bound until the external callback finishes"]
+pub struct WebExternalTurnGuard {
+    #[cfg(all(target_arch = "wasm32", feature = "web"))]
+    _inner: crate::web::turn_queue::ExternalTurnGuard,
+    #[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+    _inner: web_turn_queue::ExternalTurnGuard,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+/// Enters a Web external-turn scope, returning a [`WebExternalTurnGuard`] that defers
+/// synchronous event-loop wakes until the outermost guard drops (no-op off Web).
+#[inline]
+pub fn enter_web_external_turn() -> WebExternalTurnGuard {
+    WebExternalTurnGuard {
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        _inner: crate::web::turn_queue::enter_external_turn(),
+        #[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+        _inner: web_turn_queue::enter_external_turn(),
+        _not_send: PhantomData,
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+#[path = "../web/turn_queue.rs"]
+mod web_turn_queue;
+
+#[cfg(all(test, not(all(target_arch = "wasm32", feature = "web"))))]
+#[path = "../web/turn_queue_tests.rs"]
+mod web_turn_queue_tests;

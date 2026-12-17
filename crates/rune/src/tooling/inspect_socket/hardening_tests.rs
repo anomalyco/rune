@@ -754,3 +754,33 @@ fn snap_writer_encodes_png_off_ui_thread() {
     let bytes = std::fs::read(&png_path).expect("png written");
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
 }
+
+#[test]
+fn inspect_input_clipboard_and_custom_paste_formats_enforce_hardening() {
+    // Valid clipboard and custom-format paste payloads parse over --inspect-socket.
+    for ok in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"input","params":{"clipboard":{"text":"hi","formats":{"application/x-app":"v1","application/octet-stream":[0,255]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"input","params":{"type":"clipboard","text":"t","formats":{"text/csv":{"text":"a,b"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"type":"paste","text":"p","formats":{"application/x-bin":{"bytes":[1,2,3]}}}}"#,
+    ] {
+        let ParseOutcome::Request(req) = parse_line(ok) else {
+            panic!("expected valid input request for {ok}");
+        };
+        assert!(matches!(req.method, Method::Input(_)));
+    }
+
+    // Invalid MIME keys, out-of-range byte entries, and filesystem "png" paths must be rejected.
+    for bad in [
+        r#"{"jsonrpc":"2.0","id":10,"method":"input","params":{"clipboard":{"png":"/etc/passwd"}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"input","params":{"type":"clipboard","png":"secret.png"}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"input","params":{"paste":{"png":"secret.png"}}}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"input","params":{"paste":{"formats":{"bad mime":"x"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":14,"method":"input","params":{"clipboard":{"formats":{"application/x-bad":[256]}}}}"#,
+        r#"{"jsonrpc":"2.0","id":15,"method":"input","params":{"clipboard":{"formats":{"application/x-bad":{"text":"a","bytes":[1]}}}}}"#,
+    ] {
+        let ParseOutcome::Error(Some(resp)) = parse_line(bad) else {
+            panic!("expected invalid params error for {bad}");
+        };
+        assert_eq!(resp["error"]["code"], ERR_INVALID_PARAMS, "bad={bad}");
+    }
+}

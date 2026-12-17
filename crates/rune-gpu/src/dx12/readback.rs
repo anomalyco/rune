@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use super::Dx12Error;
 use super::sync::{Dx12SyncState, PendingMapCallback};
-use super::upload::Dx12Buffer;
+use super::upload::{Dx12Buffer, UploadSlice};
 use crate::types;
 
 /// Tracks active CPU range views (`readers` and exclusive `writers`) on a mapped `Dx12Buffer`.
@@ -201,6 +201,61 @@ pub struct Dx12BufferView<'a> {
     leases: Arc<Mutex<ActiveMapLeases>>,
 }
 
+/// Owned RAII read-only view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
+pub struct Dx12OwnedBufferView {
+    _owner: Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
+}
+// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces read-only access.
+unsafe impl Send for Dx12OwnedBufferView {}
+impl Deref for Dx12OwnedBufferView {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is live and exclusively read-leased for `self.len` bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl Drop for Dx12OwnedBufferView {
+    fn drop(&mut self) {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_read(&self.range);
+    }
+}
+
+/// Owned RAII exclusive mutable view into a persistently mapped `Dx12Buffer` (zero lifetime parameter).
+pub struct Dx12OwnedBufferViewMut {
+    _owner: Dx12Buffer,
+    ptr: NonNull<u8>,
+    len: usize,
+    range: Range<u64>,
+    leases: Arc<Mutex<ActiveMapLeases>>,
+}
+// SAFETY: `_owner` pins the persistently mapped buffer and `leases` enforces exclusive write access.
+unsafe impl Send for Dx12OwnedBufferViewMut {}
+impl Deref for Dx12OwnedBufferViewMut {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is exclusively leased against all overlapping readers/writers.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl DerefMut for Dx12OwnedBufferViewMut {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` is exclusively leased and `unmap()` is blocked while live.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+impl Drop for Dx12OwnedBufferViewMut {
+    fn drop(&mut self) {
+        self.leases.lock().unwrap_or_else(|e| e.into_inner()).release_write(&self.range);
+    }
+}
+
 impl Deref for Dx12BufferView<'_> {
     type Target = [u8];
 
@@ -271,8 +326,18 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        let submission = self.sync.fence.last_submitted();
-        self.schedule_map(mode, range, submission, callback);
+        let immediate = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let submission = self
+                .sync
+                .fence
+                .last_submitted()
+                .max(self.last_used_serial.load(Ordering::Acquire));
+            self.schedule_map_deferred(mode, range, submission, callback)
+        };
+        if let Some(cb) = immediate {
+            cb();
+        }
     }
 
     /// Schedules CPU mapping tied to the NEXT queue submission serial (`last_submitted + 1`).
@@ -282,34 +347,37 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
-        let next_submission = self.sync.fence.last_submitted().saturating_add(1);
-        self.schedule_map(mode, range, next_submission, callback);
+        let immediate = {
+            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let next_submission = self.sync.fence.last_submitted().saturating_add(1);
+            self.schedule_map_deferred(mode, range, next_submission, callback)
+        };
+        if let Some(cb) = immediate {
+            cb();
+        }
     }
 
-    fn schedule_map(
+    /// Schedules a buffer map without invoking any immediate callback under caller locks;
+    /// caller must hold `self.sync.submit_lock` and run any returned callback strictly outside it.
+    pub(crate) fn schedule_map_deferred(
         &self,
         mode: types::MapMode,
         range: Range<u64>,
         submission: u64,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
-    ) {
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size() {
-            callback(Err(types::BufferAsyncError));
-            return;
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
         let valid_usage = match mode {
             types::MapMode::Read => self.usage.contains(types::BufferUsages::MAP_READ),
             types::MapMode::Write => self.usage.contains(types::BufferUsages::MAP_WRITE),
         };
         if !valid_usage {
-            callback(Err(types::BufferAsyncError));
-            return;
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
         let already_done = match self.sync.fence.reached(&self.sync.device) {
-            None => {
-                callback(Err(types::BufferAsyncError));
-                return;
-            }
+            None => return Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             Some(done) => done >= submission,
         };
         let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
@@ -324,8 +392,8 @@ impl Dx12Buffer {
             })
         };
         match effect {
-            BufferMapEffect::CompleteOk => callback(Ok(())),
-            BufferMapEffect::CompleteErr => callback(Err(types::BufferAsyncError)),
+            BufferMapEffect::CompleteOk => Some(Box::new(move || callback(Ok(())))),
+            BufferMapEffect::CompleteErr => Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             BufferMapEffect::AwaitSubmission {
                 submission: sub,
                 generation: expected_gen,
@@ -360,19 +428,29 @@ impl Dx12Buffer {
                             }
                         }),
                     });
+                None
             }
-            BufferMapEffect::IgnoreStale | BufferMapEffect::None => {}
+            BufferMapEffect::IgnoreStale | BufferMapEffect::None => None,
         }
     }
 
+    fn resolve_mapped_base_ptr(&self) -> Result<NonNull<u8>, types::MapRangeError> {
+        if let Some(ptr) = self.mapped_ptr {
+            return Ok(ptr);
+        }
+        self.creation_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(UploadSlice::as_non_null)
+            .ok_or_else(|| types::MapRangeError("buffer is not host-visible".into()))
+    }
+
     /// Acquires an RAII read-only view over `range`, rejecting any overlap with live mutable views.
-    pub fn get_mapped_range(
+    fn acquire_read_mapping(
         &self,
         range: Range<u64>,
-    ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
-        let base_ptr = self
-            .mapped_ptr
-            .ok_or_else(|| types::MapRangeError("buffer is not host-visible".into()))?;
+    ) -> Result<(NonNull<u8>, usize, Range<u64>), types::MapRangeError> {
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let BufferMapState::Mapped { range: mapped, .. } = &*st else {
             return Err(types::MapRangeError("buffer is not currently mapped".into()));
@@ -381,31 +459,23 @@ impl Dx12Buffer {
             return Err(types::MapRangeError("requested range outside mapped region".into()));
         }
         let mut leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        let base_ptr = self.resolve_mapped_base_ptr()?;
         if !leases.acquire_read(range.clone()) {
             return Err(types::MapRangeError(
                 "requested read range overlaps an active mutable mapped view".into(),
             ));
         }
         let len = (range.end - range.start) as usize;
-        // SAFETY: `range.start <= range.end <= self.size` within persistently mapped `base_ptr`.
+        // SAFETY: `range.start <= range.end <= self.size()` within persistently mapped `base_ptr`
+        // or `creation_staging` (pinned while `leases` is non-empty).
         let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
-        Ok(Dx12BufferView {
-            _owner: self,
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok((ptr, len, range))
     }
 
-    /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
-    pub fn get_mapped_range_mut(
+    fn acquire_write_mapping(
         &self,
         range: Range<u64>,
-    ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
-        let base_ptr = self
-            .mapped_ptr
-            .ok_or_else(|| types::MapRangeError("buffer is not host-visible".into()))?;
+    ) -> Result<(NonNull<u8>, usize, Range<u64>), types::MapRangeError> {
         let st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let BufferMapState::Mapped { mode, range: mapped } = &*st else {
             return Err(types::MapRangeError("buffer is not currently mapped".into()));
@@ -417,26 +487,41 @@ impl Dx12Buffer {
             return Err(types::MapRangeError("requested range outside mapped region".into()));
         }
         let mut leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
+        let base_ptr = self.resolve_mapped_base_ptr()?;
         if !leases.acquire_write(range.clone()) {
             return Err(types::MapRangeError(
                 "requested mutable range overlaps an active mapped view".into(),
             ));
         }
         let len = (range.end - range.start) as usize;
-        // SAFETY: `range.start <= range.end <= self.size` within persistently mapped `base_ptr`.
+        // SAFETY: `range.start <= range.end <= self.size()` within persistently mapped `base_ptr`
+        // or `creation_staging` (pinned while `leases` is non-empty).
         let ptr = unsafe { NonNull::new_unchecked(base_ptr.as_ptr().add(range.start as usize)) };
-        Ok(Dx12BufferViewMut {
-            _owner: self,
-            ptr,
-            len,
-            range,
-            leases: Arc::clone(&self.map_leases),
-        })
+        Ok((ptr, len, range))
+    }
+
+    pub fn get_mapped_range(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12BufferView<'_>, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_read_mapping(range)?;
+        Ok(Dx12BufferView { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
+    }
+
+    /// Acquires an RAII exclusive mutable view over `range`, rejecting overlap with any live view.
+    pub fn get_mapped_range_mut(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12BufferViewMut<'_>, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_write_mapping(range)?;
+        Ok(Dx12BufferViewMut { _owner: self, ptr, len, range, leases: Arc::clone(&self.map_leases) })
     }
 
     /// Transitions the buffer back to [`BufferMapState::Unmapped`], rejecting the call if any
-    /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive.
+    /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive, and enqueues any
+    /// `DEFAULT`-heap `mapped_at_creation` staging slice for GPU copy on the next submit.
     pub fn unmap(&self) -> Result<(), Dx12Error> {
+        let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
         let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
         if !leases.is_empty() {
@@ -445,7 +530,47 @@ impl Dx12Buffer {
             ));
         }
         let _ = st.step(BufferMapEvent::Unmap);
+        let staged = self
+            .creation_staging
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(slice) = staged {
+            self.sync
+                .upload_ring
+                .enqueue_staged_buffer_slice(slice, self.clone(), 0, self.size());
+        }
         Ok(())
+    }
+
+    /// Owned counterpart of [`Self::get_mapped_range`] with no lifetime parameter.
+    pub fn get_mapped_range_owned(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12OwnedBufferView, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_read_mapping(range)?;
+        Ok(Dx12OwnedBufferView {
+            _owner: self.clone(),
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
+    }
+
+    /// Owned counterpart of [`Self::get_mapped_range_mut`] with no lifetime parameter.
+    pub fn get_mapped_range_mut_owned(
+        &self,
+        range: Range<u64>,
+    ) -> Result<Dx12OwnedBufferViewMut, types::MapRangeError> {
+        let (ptr, len, range) = self.acquire_write_mapping(range)?;
+        Ok(Dx12OwnedBufferViewMut {
+            _owner: self.clone(),
+            ptr,
+            len,
+            range,
+            leases: Arc::clone(&self.map_leases),
+        })
     }
 
     /// Returns the current [`BufferMapState`].

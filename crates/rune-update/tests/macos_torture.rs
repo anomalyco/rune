@@ -191,8 +191,7 @@ fn make_zip(app_dir: &Path, out_zip: &Path) {
 }
 
 fn sha256_file(path: &Path) -> String {
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(std::fs::read(path).expect("read file"));
+    let digest = rune_sha::Sha256::digest(std::fs::read(path).expect("read file"));
     let mut out = String::with_capacity(64);
     for b in digest {
         out.push_str(&format!("{b:02x}"));

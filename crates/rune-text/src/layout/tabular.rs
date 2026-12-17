@@ -23,12 +23,12 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use parley::{Alignment, Layout};
+use crate::{Alignment, BaseDirection, BrokenParagraph};
 use rune_core::HashMap;
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use crate::atlas::glyph_emit::Face;
-use crate::{Ink, Keep, TextSystem};
+use crate::{Keep, TextSystem};
 
 mod probe;
 mod tables;
@@ -57,15 +57,22 @@ fn next_value_id() -> u64 {
     NEXT_VALUE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[inline]
+fn canon_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct OpticalSizeKey(u8, u32);
 
 impl OpticalSizeKey {
-    fn from(o: OpticalSize) -> Self {
+    fn from(o: OpticalSize) -> Option<Self> {
         match o {
-            OpticalSize::Auto => OpticalSizeKey(0, 0),
-            OpticalSize::FontDefault => OpticalSizeKey(1, 0),
-            OpticalSize::Fixed(v) => OpticalSizeKey(2, v.to_bits()),
+            OpticalSize::Auto => Some(OpticalSizeKey(0, 0)),
+            OpticalSize::FontDefault => Some(OpticalSizeKey(1, 0)),
+            OpticalSize::Fixed(v) => {
+                (v.is_finite() && v > 0.0).then(|| OpticalSizeKey(2, canon_bits(v)))
+            }
         }
     }
 }
@@ -91,9 +98,19 @@ struct TabularKey {
 impl TabularKey {
     fn from_text(text: &str, style: TextStyle, scale: f32, family_features_hash: u64) -> Option<Self> {
         let bytes = text.as_bytes();
-        if bytes.is_empty() || bytes.len() > MAX_TABULAR_LEN || !scale.is_finite() || scale <= 0.0 {
+        if bytes.is_empty()
+            || bytes.len() > MAX_TABULAR_LEN
+            || !scale.is_finite()
+            || scale <= 0.0
+            || !style.size.is_finite()
+            || style.size <= 0.0
+            || !style.weight.is_finite()
+            || !style.line_height.is_finite()
+            || !style.tracking.is_finite()
+        {
             return None;
         }
+        let optical_size = OpticalSizeKey::from(style.optical_size)?;
         let mut mask = [0u8; MAX_TABULAR_LEN];
         let mut has_digit = false;
         for (i, &b) in bytes.iter().enumerate() {
@@ -115,16 +132,16 @@ impl TabularKey {
         Some(TabularKey {
             mask,
             len: bytes.len() as u8,
-            size_bits: style.size.to_bits(),
-            weight_bits: style.weight.to_bits(),
+            size_bits: canon_bits(style.size),
+            weight_bits: canon_bits(style.weight),
             family: style.family,
-            line_height_bits: style.line_height.to_bits(),
-            tracking_bits: style.tracking.to_bits(),
+            line_height_bits: canon_bits(style.line_height),
+            tracking_bits: canon_bits(style.tracking),
             variations: style.variations,
             features: style.features,
-            optical_size: OpticalSizeKey::from(style.optical_size),
+            optical_size,
             italic: style.italic,
-            scale_bits: scale.to_bits(),
+            scale_bits: canon_bits(scale),
             family_features_hash,
         })
     }
@@ -154,7 +171,7 @@ pub(crate) struct TabularSlot {
 
 pub(crate) struct TabularTemplate {
     /// Verified `'0'`-fill layout, shared as `node.text_layout = Some(TextLayout::Single(...))`.
-    pub(crate) layout: Rc<Layout<Ink>>,
+    pub(crate) layout: Rc<BrokenParagraph>,
     pub(crate) block_min: f32,
     pub(crate) block_max: f32,
     pub(crate) faces: Vec<TabularFace>,
@@ -197,7 +214,7 @@ impl TabularGlyphs {
 
     /// The shared template layout whose metrics and cluster positions match this value bit-for-bit.
     #[inline]
-    pub fn layout(&self) -> &Rc<Layout<Ink>> {
+    pub fn layout(&self) -> &Rc<BrokenParagraph> {
         &self.template.layout
     }
 
@@ -225,12 +242,10 @@ enum EntryState {
 
 impl EntryState {
     fn bytes(&self) -> usize {
-        size_of::<TabularKey>()
-            + size_of::<CacheEntry>()
-            + match self {
-                EntryState::Verified(t) => t.bytes,
-                EntryState::Observed { .. } | EntryState::Ineligible => 0,
-            }
+        match self {
+            EntryState::Verified(t) => t.bytes,
+            EntryState::Observed { .. } | EntryState::Ineligible => 0,
+        }
     }
 }
 
@@ -243,22 +258,20 @@ struct CacheEntry {
 #[derive(Default)]
 pub(crate) struct TabularCache {
     entries: HashMap<TabularKey, CacheEntry>,
-    bytes: usize,
+    payload_bytes: usize,
     tick: u64,
     gauge: crate::layout::cache::CacheLease,
 }
 
 impl TabularCache {
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-        self.bytes = 0;
-        self.gauge.set(0);
+        self.release();
     }
 
     /// Drops every cached tabular-digit template and frees its map storage.
     pub(crate) fn release(&mut self) {
         self.entries = Default::default();
-        self.bytes = 0;
+        self.payload_bytes = 0;
         self.gauge.set(0);
     }
 
@@ -266,8 +279,48 @@ impl TabularCache {
         self.entries.len()
     }
 
+    pub(crate) fn map_bytes(&self) -> usize {
+        crate::layout::cache::hashbrown_map_bytes(
+            self.entries.capacity(),
+            size_of::<(TabularKey, CacheEntry)>(),
+        )
+    }
+
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.payload_bytes.saturating_add(self.map_bytes())
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.gauge.set(self.bytes());
+    }
+
+    /// Evicts unheld templates (unless `keep_held` is true) and shrinks sparse map storage.
+    pub(crate) fn trim(&mut self, keep_held: bool) {
+        if !keep_held {
+            self.entries.retain(|_, entry| match &entry.state {
+                EntryState::Verified(tpl) => {
+                    Rc::strong_count(tpl) > 1 || Rc::strong_count(&tpl.layout) > 1
+                }
+                EntryState::Observed { .. } | EntryState::Ineligible => false,
+            });
+            self.payload_bytes = self
+                .entries
+                .values()
+                .fold(0usize, |acc, e| acc.saturating_add(e.state.bytes()));
+        }
+        if self.entries.is_empty() {
+            self.entries = Default::default();
+            self.payload_bytes = 0;
+        } else {
+            let floor = if keep_held { 16 } else { 8 };
+            let len = self.entries.len();
+            let target = len.saturating_add(len >> 2).max(floor);
+            if self.entries.capacity() > crate::hash_usable_cap(target) {
+                self.entries.shrink_to(target);
+            }
+        }
+        self.sync_gauge();
     }
 
     #[cfg(test)]
@@ -284,21 +337,25 @@ impl TabularCache {
         let added = state.bytes();
         let tick = self.bump_tick();
         if let Some(old) = self.entries.insert(key, CacheEntry { state, used: tick }) {
-            self.bytes = self.bytes.saturating_sub(old.state.bytes());
+            self.payload_bytes = self.payload_bytes.saturating_sub(old.state.bytes());
         }
-        self.bytes = self.bytes.saturating_add(added);
+        self.payload_bytes = self.payload_bytes.saturating_add(added);
         self.evict_if_over();
-        self.gauge.set(self.bytes);
+        self.sync_gauge();
     }
 
     fn evict_if_over(&mut self) {
-        while self.entries.len() > MAX_TABULAR_TEMPLATES || self.bytes > MAX_TABULAR_BYTES {
+        while self.entries.len() > MAX_TABULAR_TEMPLATES || self.bytes() > MAX_TABULAR_BYTES {
             let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k.clone()) else {
                 break;
             };
             if let Some(removed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.state.bytes());
+                self.payload_bytes = self.payload_bytes.saturating_sub(removed.state.bytes());
             }
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = Default::default();
+            self.payload_bytes = 0;
         }
     }
 }
@@ -313,7 +370,7 @@ impl TextSystem {
         text: &str,
         style: TextStyle,
         scale: f32,
-    ) -> (Rc<Layout<Ink>>, Option<Rc<TabularGlyphs>>) {
+    ) -> (Rc<BrokenParagraph>, Option<Rc<TabularGlyphs>>) {
         let mut slot = None;
         let layout = self.layout_live_tabular_into(text, style, scale, &mut slot);
         (layout, slot)
@@ -329,9 +386,15 @@ impl TextSystem {
         style: TextStyle,
         scale: f32,
         slot: &mut Option<Rc<TabularGlyphs>>,
-    ) -> Rc<Layout<Ink>> {
+    ) -> Rc<BrokenParagraph> {
+        self.follow_full_faces();
+        self.follow_global_epochs();
         self.follow_language();
         self.follow_family_features();
+        if self.has_measurer() {
+            *slot = None;
+            return self.layout_live(text, style, scale);
+        }
         let Some(key) = TabularKey::from_text(text, style, scale, self.family_features_hash) else {
             *slot = None;
             return self.layout_live(text, style, scale);
@@ -419,7 +482,7 @@ impl TextSystem {
     }
 
     /// Shapes `text` for probing without polluting `self.layouts` or `self.shapes`.
-    fn shape_probe(&mut self, text: &str, style: TextStyle, scale: f32) -> Rc<Layout<Ink>> {
+    fn shape_probe(&mut self, text: &str, style: TextStyle, scale: f32) -> Rc<BrokenParagraph> {
         self.layout_keyed(
             None,
             text,
@@ -436,7 +499,7 @@ impl TextSystem {
             false,
             false,
             Keep::Owned,
-            parley::BaseDirection::Auto,
+            BaseDirection::Auto,
         )
     }
 
@@ -626,13 +689,18 @@ impl TextSystem {
             })
             .collect();
 
+        let coords_bytes: usize = base
+            .faces
+            .iter()
+            .map(|f| f.coords.capacity().saturating_mul(size_of::<i16>()))
+            .sum();
         let bytes = size_of::<TabularTemplate>()
-            + 2048
-            + len * 64
-            + base.faces.iter().map(|f| size_of::<TabularFace>() + f.coords.len() * size_of::<i16>()).sum::<usize>()
-            + slots.len() * size_of::<TabularSlot>()
-            + digit_glyphs.len() * size_of::<[u32; 10]>()
-            + digit_positions.len();
+            .saturating_add(crate::layout::cache::layout_heap_bytes(&template_layout))
+            .saturating_add(base.faces.capacity().saturating_mul(size_of::<TabularFace>()))
+            .saturating_add(coords_bytes)
+            .saturating_add(slots.capacity().saturating_mul(size_of::<TabularSlot>()))
+            .saturating_add(digit_glyphs.capacity().saturating_mul(size_of::<[u32; 10]>()))
+            .saturating_add(digit_positions.capacity().saturating_mul(size_of::<u8>()));
 
         Some(Rc::new(TabularTemplate {
             layout: template_layout,

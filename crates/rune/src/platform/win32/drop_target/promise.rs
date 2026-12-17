@@ -15,14 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX, S_FALSE, S_OK};
-use windows::Win32::System::Com::{
-    DVASPECT_CONTENT, FORMATETC, IDataObject, IStream, STGMEDIUM, TYMED_HGLOBAL, TYMED_ISTREAM,
+use rune_core::com::ole::{IDataObject, IStream};
+use rune_core::com::{ComPtr, HResult};
+use rune_win32::Win32::Foundation::{DV_E_FORMATETC, DV_E_LINDEX};
+use rune_win32::Win32::System::Com::{
+    DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL, TYMED_ISTREAM,
 };
-use windows::Win32::System::Ole::ReleaseStgMedium;
-use windows::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use rune_win32::Win32::UI::Shell::{FD_ATTRIBUTES, FD_FILESIZE, FILEDESCRIPTORW};
+
+use crate::platform::win32::win_com::OleMediumGuard as MediumGuard;
+use crate::platform::win32::win_com::shell::{data_get_data, data_query_get_data, stream_read};
+use rune_win32::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+use rune_win32::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
 use crate::drag_out::promise::{
     sanitize_promise_name, sweep_stale_staging_dirs_in, unique_sanitized_names,
@@ -46,17 +50,7 @@ const DROP_STAGING_ROOT_NAME: &str = "rune-drops";
 /// Stale receiver drop directories older than this are swept best-effort on first drop.
 const STALE_DROP_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-const CONTENTS_TYMED: u32 = (TYMED_ISTREAM.0 as u32) | (TYMED_HGLOBAL.0 as u32);
-
-/// Releases an owned COM `STGMEDIUM` on every exit path, including early returns and unwinds.
-struct MediumGuard(STGMEDIUM);
-
-impl Drop for MediumGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was returned by `IDataObject::GetData` and is released exactly once.
-        unsafe { ReleaseStgMedium(&mut self.0) };
-    }
-}
+const CONTENTS_TYMED: u32 = (TYMED_ISTREAM as u32) | (TYMED_HGLOBAL as u32);
 
 /// One sanitized, collision-free file entry parsed from `FILEGROUPDESCRIPTORW`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,14 +135,14 @@ pub(super) fn parse_descriptor_bytes(bytes: &[u8]) -> PromisedGroup {
         }
         let flags = { fd.dwFlags };
         let attrs = { fd.dwFileAttributes };
-        if flags & (FD_ATTRIBUTES.0 as u32) != 0 && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        if flags & (FD_ATTRIBUTES as u32) != 0 && attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
             continue;
         }
         let name_buf = { fd.cFileName };
         let name_len = name_buf.iter().position(|&u| u == 0).unwrap_or(name_buf.len());
         let decoded = String::from_utf16_lossy(&name_buf[..name_len]);
         let sanitized = sanitize_promise_name(&decoded);
-        let size_hint = if flags & (FD_FILESIZE.0 as u32) != 0 {
+        let size_hint = if flags & (FD_FILESIZE as u32) != 0 {
             let high = u64::from(fd.nFileSizeHigh);
             let low = u64::from(fd.nFileSizeLow);
             Some((high << 32) | low)
@@ -172,7 +166,7 @@ pub(super) fn parse_descriptor_bytes(bytes: &[u8]) -> PromisedGroup {
 /// identifying Rune's `PromiseDataObject` wrapper whose `FileGroupDescriptorW` / `FileContents`
 /// entries are explicit promised files rather than Windows Shell's redundant synthesis for
 /// `CF_HDROP` filesystem items.
-pub(super) fn is_rune_promise_object(data: &IDataObject) -> bool {
+pub(super) fn is_rune_promise_object(data: &ComPtr<IDataObject>) -> bool {
     let marker_fmt = rune_promise_marker_format();
     if marker_fmt == 0 {
         return false;
@@ -180,19 +174,19 @@ pub(super) fn is_rune_promise_object(data: &IDataObject) -> bool {
     let query = FORMATETC {
         cfFormat: marker_fmt,
         ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
+        dwAspect: DVASPECT_CONTENT,
         lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
+        tymed: TYMED_HGLOBAL as u32,
     };
     // Require exact `S_OK`: shell data objects (`SHCreateDataObject` / `CIDLDataObj`) return
     // `S_FALSE` (which satisfies `HRESULT::is_ok()`) when a format is absent.
     // SAFETY: read-only COM format probe on the UI thread's live `IDataObject`.
-    unsafe { data.QueryGetData(&query) == S_OK }
+    unsafe { data_query_get_data(data, &query) == HResult::S_OK }
 }
 
 /// Reads lazy `FileGroupDescriptorW` entries from `data` when `FileContents` is also advertised.
 /// Never invokes `GetData(FileContents)`.
-pub(super) fn read_descriptors(data: &IDataObject) -> PromisedGroup {
+pub(super) fn read_descriptors(data: &ComPtr<IDataObject>) -> PromisedGroup {
     let desc_fmt = file_descriptor_format();
     let contents_fmt = file_contents_format();
     if desc_fmt == 0 || contents_fmt == 0 {
@@ -201,27 +195,27 @@ pub(super) fn read_descriptors(data: &IDataObject) -> PromisedGroup {
     let desc_query = FORMATETC {
         cfFormat: desc_fmt,
         ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
+        dwAspect: DVASPECT_CONTENT,
         lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
+        tymed: TYMED_HGLOBAL as u32,
     };
     // Require exact `S_OK`: shell data objects (`SHCreateDataObject` / `CIDLDataObj`) return
     // `S_FALSE` (which satisfies `HRESULT::is_ok()`) when a format is absent.
     // SAFETY: read-only COM format probe on the UI thread's live `IDataObject`.
-    if unsafe { data.QueryGetData(&desc_query) } != S_OK {
+    if unsafe { data_query_get_data(data, &desc_query) } != HResult::S_OK {
         return PromisedGroup::default();
     }
     // SAFETY: `GetData(FileGroupDescriptorW)` reads descriptor metadata only; `MediumGuard`
     // always releases the returned `STGMEDIUM`.
-    let Ok(medium) = (unsafe { data.GetData(&desc_query) }) else {
+    let Ok(medium) = (unsafe { data_get_data(data, &desc_query) }) else {
         return PromisedGroup::default();
     };
     let medium = MediumGuard(medium);
-    if medium.0.tymed != TYMED_HGLOBAL.0 as u32 {
+    if medium.0.tymed != TYMED_HGLOBAL as u32 {
         return PromisedGroup::default();
     }
     // SAFETY: `medium.0.tymed` was verified to be `TYMED_HGLOBAL`.
-    let h = unsafe { medium.0.u.hGlobal.0 };
+    let h = unsafe { medium.0.u.hGlobal };
     if h.is_null() {
         return PromisedGroup::default();
     }
@@ -253,28 +247,28 @@ pub(super) fn read_descriptors(data: &IDataObject) -> PromisedGroup {
     group
 }
 
-fn has_file_contents(data: &IDataObject, contents_fmt: u16, first_lindex: i32) -> bool {
+fn has_file_contents(data: &ComPtr<IDataObject>, contents_fmt: u16, first_lindex: i32) -> bool {
     let query = FORMATETC {
         cfFormat: contents_fmt,
         ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
+        dwAspect: DVASPECT_CONTENT,
         lindex: first_lindex,
         tymed: CONTENTS_TYMED,
     };
     // SAFETY: read-only COM format probe on the live `IDataObject`.
-    if unsafe { data.QueryGetData(&query) } == S_OK {
+    if unsafe { data_query_get_data(data, &query) } == HResult::S_OK {
         return true;
     }
     let fallback = FORMATETC { lindex: -1, ..query };
     // SAFETY: read-only COM format probe for sources advertising `lindex = -1`.
-    unsafe { data.QueryGetData(&fallback) == S_OK }
+    unsafe { data_query_get_data(data, &fallback) == HResult::S_OK }
 }
 
 /// Lazily fetches each entry's `FileContents` from `data` into a fresh receiver-owned temporary
 /// directory, releasing each COM medium immediately so the drag source can remove its own staging
 /// files as soon as `DoDragDrop` returns. Removes any partial file and removes the directory when
 /// zero files succeed.
-pub(super) fn materialize_contents(data: &IDataObject, group: &PromisedGroup) -> StagedPromises {
+pub(super) fn materialize_contents(data: &ComPtr<IDataObject>, group: &PromisedGroup) -> StagedPromises {
     if group.is_empty() {
         return StagedPromises::default();
     }
@@ -303,7 +297,7 @@ pub(super) fn materialize_contents(data: &IDataObject, group: &PromisedGroup) ->
 }
 
 fn fetch_contents_medium(
-    data: &IDataObject,
+    data: &ComPtr<IDataObject>,
     contents_fmt: u16,
     lindex: i32,
     total_descriptors: usize,
@@ -311,13 +305,13 @@ fn fetch_contents_medium(
     let query = FORMATETC {
         cfFormat: contents_fmt,
         ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
+        dwAspect: DVASPECT_CONTENT,
         lindex,
         tymed: CONTENTS_TYMED,
     };
     // SAFETY: COM `IDataObject::GetData` on the UI thread's live `data`; `MediumGuard` always
     // releases the returned `STGMEDIUM`.
-    match unsafe { data.GetData(&query) } {
+    match unsafe { data_get_data(data, &query) } {
         Ok(medium) => Some(MediumGuard(medium)),
         Err(err)
             if total_descriptors == 1
@@ -326,7 +320,7 @@ fn fetch_contents_medium(
         {
             let fallback = FORMATETC { lindex: -1, ..query };
             // SAFETY: same live `IDataObject` queried with single-item `lindex = -1`.
-            unsafe { data.GetData(&fallback) }.ok().map(MediumGuard)
+            unsafe { data_get_data(data, &fallback) }.ok().map(MediumGuard)
         }
         Err(_) => None,
     }
@@ -337,7 +331,7 @@ fn open_new_file(dest: &Path) -> io::Result<std::fs::File> {
 }
 
 fn write_entry_to_path(
-    data: &IDataObject,
+    data: &ComPtr<IDataObject>,
     contents_fmt: u16,
     entry: &PromisedEntry,
     total_descriptors: usize,
@@ -346,17 +340,19 @@ fn write_entry_to_path(
     let medium = fetch_contents_medium(data, contents_fmt, entry.lindex, total_descriptors)
         .ok_or_else(|| io::Error::other("IDataObject::GetData(FileContents) failed"))?;
     let tymed = medium.0.tymed;
-    if tymed == TYMED_ISTREAM.0 as u32 {
+    if tymed == TYMED_ISTREAM as u32 {
         // SAFETY: `medium.0.tymed` was verified to be `TYMED_ISTREAM`; `MediumGuard` keeps `pstm`
         // alive until this function returns.
-        let Some(stream) = (unsafe { medium.0.u.pstm.as_ref() }) else {
+        let raw_stream = unsafe { medium.0.u.pstm };
+        // SAFETY: `raw_stream` is a non-owning `IStream` pointer kept alive by `medium` for this call.
+        let Some(stream) = (unsafe { ComPtr::<IStream>::from_raw_borrowed(&raw_stream) }) else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "null FileContents IStream"));
         };
         let mut file = open_new_file(dest)?;
         copy_stream(stream, &mut file)
-    } else if tymed == TYMED_HGLOBAL.0 as u32 {
+    } else if tymed == TYMED_HGLOBAL as u32 {
         // SAFETY: `medium.0.tymed` was verified to be `TYMED_HGLOBAL`.
-        let h = unsafe { medium.0.u.hGlobal.0 };
+        let h = unsafe { medium.0.u.hGlobal };
         if h.is_null() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "null FileContents HGLOBAL"));
         }
@@ -387,12 +383,11 @@ fn write_entry_to_path(
     }
 }
 
-fn copy_stream(stream: &IStream, file: &mut std::fs::File) -> io::Result<()> {
+fn copy_stream(stream: &ComPtr<IStream>, file: &mut std::fs::File) -> io::Result<()> {
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     loop {
-        let mut read = 0u32;
-        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `read` is a live local `u32`.
-        let hr = unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read)) };
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; `stream` is live.
+        let (hr, read) = unsafe { stream_read(stream, &mut buf) };
         if hr.is_err() {
             return Err(io::Error::other(format!("IStream::Read failed: {hr:?}")));
         }
@@ -404,7 +399,7 @@ fn copy_stream(stream: &IStream, file: &mut std::fs::File) -> io::Result<()> {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "IStream::Read overflowed buffer"));
         }
         file.write_all(&buf[..n])?;
-        if hr == S_FALSE {
+        if hr == HResult::S_FALSE {
             break;
         }
     }

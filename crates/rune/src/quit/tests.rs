@@ -68,15 +68,13 @@ fn macos_ae_quit_reason_four_char_codes_classify_logout_restart_shutdown() {
 #[test]
 #[allow(unsafe_code)]
 fn macos_apple_event_descriptor_classification_reads_attribute_and_parameter() {
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
+    use rune_objc::{AnyObject, autoreleasepool, class, msg_send};
 
     // No current Apple Event (e.g. Cmd+Q or Quit menu item) -> User.
     assert_eq!(mac::classify_apple_event(None), QuitReason::User);
 
     // SAFETY: Foundation constructors only; descriptors are built in memory and never sent.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let make_quit_event = || -> *mut AnyObject {
             msg_send![
                 class!(NSAppleEventDescriptor),
@@ -392,8 +390,6 @@ fn fast_exit_sequence_hides_before_last_by_default_and_after_last_when_deferred(
 
 #[cfg(target_os = "macos")]
 mod mac_fast_exit_tests {
-    use objc2::MainThreadMarker;
-
     crate::testing::register_main_thread_tests!(
         order_out_own_windows_is_safe_off_main_and_without_nsapp
             => order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main,
@@ -404,16 +400,19 @@ mod mac_fast_exit_tests {
         crate::testing::on_main();
     }
 
-    fn order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main(mtm: MainThreadMarker) {
+    #[allow(unsafe_code)]
+    fn order_out_own_windows_is_safe_off_main_and_without_nsapp_on_main(
+        _mtm: crate::testing::MainThreadMarker,
+    ) {
         // Off the main thread: always a no-op (guarded by `MainThreadMarker::new()`).
         std::thread::spawn(super::super::mac::order_out_own_windows)
             .join()
             .expect("off-main order_out_own_windows must not panic");
 
         // On the real main thread: must never initialize `NSApp` when nil.
-        let had_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        let had_app = crate::platform::macos::appearance::existing_shared_app().is_some();
         super::super::mac::order_out_own_windows();
-        let has_app = crate::platform::macos::appearance::existing_shared_app(mtm).is_some();
+        let has_app = crate::platform::macos::appearance::existing_shared_app().is_some();
         assert_eq!(had_app, has_app, "order_out_own_windows must not initialize NSApplication");
     }
 }

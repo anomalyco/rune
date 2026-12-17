@@ -126,7 +126,7 @@ pub struct GlyphPackStats {
     pub logical: LogicalGlyphStats,
 
     // -- Emitted (draw-weighted) totals --
-    /// Total `pass.draw` calls emitted through `draw_instances`.
+    /// Total logical draw segments recorded in `draw_instances` (before post-hoist contiguous GPU draw coalescing).
     pub emitted_draws: u64,
     /// Total emitted instances across all draws (draw-weighted).
     pub emitted_instances: u64,
@@ -211,7 +211,7 @@ pub struct GlyphPackStats {
     pub staging_staged_writes: u64,
 
     // -- Actual Phase 2 compact gray-glyph draws & uploads --
-    /// Emitted compact `24 B` gray-glyph draw calls executed via `vs_glyph_compact`.
+    /// Logical compact `24 B` glyph segments dispatched via `vs_glyph_compact` (adjacent hoisted contiguous segments may coalesce into fewer physical GPU `draw` calls).
     pub compact_drawn_runs: u64,
     /// Total gray-glyph instances drawn through the `24 B` compact GPU stream.
     pub compact_drawn_glyphs: u64,

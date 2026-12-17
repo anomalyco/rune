@@ -4,8 +4,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, HTCLIENT,
     HTTRANSPARENT, IsWindow, IsWindowVisible, MA_NOACTIVATE, SendMessageW, WM_MOUSEACTIVATE,
     WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -152,33 +152,27 @@ fn owned_popup_hwnd_records_parent_owner_relationship() {
 
 #[test]
 fn parent_subclass_guard_uses_unique_ids_and_handles_destroy_before_drop() {
+    use winit::platform::windows::{create_standalone_hwnd, destroy_standalone_hwnd, is_rune_hwnd};
+
     let inbox_a = Win32EventInbox::new();
     let inbox_b = Win32EventInbox::new();
-    let data = PopupWindowData::new(PopupId::from_raw(99), false, 1.0, inbox_a.clone());
-    let chrome = resolve_popup_window_chrome(Some(22621), false, false, false);
-    let hwnd = create_popup_hwnd(
-        std::ptr::null_mut(),
-        PhysicalRect::new(20, 20, 120, 80),
-        chrome,
-        data.clone(),
-    )
-    .expect("host HWND");
+    let raw = create_standalone_hwnd(WS_POPUP, 0, [20, 20, 120, 80], false).expect("host HWND");
+    let hwnd = raw as HWND;
 
     let guard_a = ParentSubclassGuard::install(hwnd, inbox_a).expect("guard A");
     let guard_b = ParentSubclassGuard::install(hwnd, inbox_b).expect("guard B");
     assert_ne!(
         guard_a.subclass_id(),
         guard_b.subclass_id(),
-        "concurrent guards on one HWND must have distinct subclass IDs"
+        "concurrent guards on one HWND must have distinct hook tokens"
     );
     assert!(guard_a.is_installed());
     assert!(guard_b.is_installed());
 
     // Destroy the HWND *before* dropping either guard: WM_NCDESTROY must clear `installed` on both
-    // guards so their Drop impls never touch a destroyed/recycled HWND or double-free Rc.
-    data.mark_closing();
-    destroy_popup_hwnd(hwnd);
-    assert!(data.is_destroyed());
+    // guards so their Drop impls never touch a destroyed/recycled HWND.
+    destroy_standalone_hwnd(raw);
+    assert!(!is_rune_hwnd(raw));
     assert!(!guard_a.is_installed());
     assert!(!guard_b.is_installed());
     drop(guard_a);

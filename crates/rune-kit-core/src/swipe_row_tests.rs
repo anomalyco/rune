@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use rune::accesskit::{Action as Ak, ActionData};
+use rune::a11y::{Action as Ak, ActionData};
 use rune::{
     Cx, Direction, El, Env, GrowthSpec, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, ScrollSpec, TouchPhase, col,
     text,

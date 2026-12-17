@@ -6,17 +6,17 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ScreenToClient;
+use rune_win32::Win32::UI::Controls::WM_MOUSELEAVE;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE,
     VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RETURN, VK_RIGHT,
     VK_RWIN, VK_SCROLL, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+
     DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HTTRANSPARENT, MA_NOACTIVATE,
     SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SetWindowLongPtrW, SystemParametersInfoW,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
@@ -30,6 +30,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::input::host_events::{CompactOptF32, WheelInput};
 use crate::popup::{PopupAnchorRect, PopupId, PopupInputKind, sanitize_scale_factor};
 use crate::{GesturePhase, Key, KeyEvent, KeyModifierState, Mods, PhysicalKeyCode, PointerButton};
+
+use winit::platform::windows::{Win32HookOutcome, Win32PopupParentHook};
 
 use super::geometry::{dpi_to_scale, physical_client_to_logical};
 use super::machine::{HoverTrackEffect, HoverTrackEvent, HoverTrackState, step_hover_track};
@@ -250,11 +252,34 @@ impl Win32EventInbox {
 }
 
 /// Per-install state shared between [`ParentSubclassGuard`](super::window::ParentSubclassGuard)
-/// and [`parent_subclass_proc`]. Tracks `installed` so `Drop` can never detach a recycled `HWND`'s
-/// subclass or double-reclaim the subclass `Rc` after `WM_NCDESTROY`.
+/// and [`ParentHook`]. Tracks `installed` so `Drop` never detaches a recycled `HWND`.
 pub(super) struct ParentSubclassState {
     pub(super) installed: Cell<bool>,
     pub(super) inbox: Rc<Win32EventInbox>,
+}
+
+/// `RuneWndProc` popup parent hook forwarding parent window events into [`Win32EventInbox`].
+pub(super) struct ParentHook(pub(super) Rc<ParentSubclassState>);
+
+impl Win32PopupParentHook for ParentHook {
+    fn on_parent_message(
+        &self,
+        _hwnd: isize,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> Win32HookOutcome {
+        match catch_unwind(AssertUnwindSafe(|| {
+            handle_parent_message(message, wparam, lparam, &self.0.inbox)
+        })) {
+            Ok(Some(reply)) => Win32HookOutcome::Handled(reply),
+            Ok(None) | Err(_) => Win32HookOutcome::Pass,
+        }
+    }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        self.0.installed.set(false);
+    }
 }
 
 /// Per-popup `GWLP_USERDATA` payload owned by the popup `HWND` until `WM_NCDESTROY`.
@@ -687,45 +712,4 @@ fn handle_parent_message(
         _ => {}
     }
     None
-}
-
-#[allow(unsafe_code)]
-pub(super) unsafe extern "system" fn parent_subclass_proc(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    subclass_id: usize,
-    data: usize,
-) -> LRESULT {
-    let ptr = data as *const ParentSubclassState;
-    if !ptr.is_null() {
-        if message == WM_NCDESTROY {
-            // SAFETY: clears `installed` before `RemoveWindowSubclass` inside `catch_unwind` so
-            // `ParentSubclassGuard::drop` can never detach a recycled `HWND`'s subclass or
-            // double-free `Rc<ParentSubclassState>`.
-            drop(catch_unwind(AssertUnwindSafe(|| unsafe {
-                if (*ptr).installed.replace(false)
-                    && RemoveWindowSubclass(hwnd, Some(parent_subclass_proc), subclass_id) != 0
-                {
-                    drop(Rc::from_raw(ptr));
-                }
-            })));
-        } else if let Some(reply) = catch_unwind(AssertUnwindSafe(|| {
-            // Hold a strong ref across message handling so re-entrant teardown never frees `state`.
-            // SAFETY: `ptr` is valid until subclass removal in `WM_NCDESTROY` or `Drop`.
-            let state: Rc<ParentSubclassState> = unsafe {
-                Rc::increment_strong_count(ptr);
-                Rc::from_raw(ptr)
-            };
-            handle_parent_message(message, wparam, lparam, &state.inbox)
-        }))
-        .ok()
-        .flatten()
-        {
-            return reply;
-        }
-    }
-    // SAFETY: forward unhandled messages down the parent window's subclass chain.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }

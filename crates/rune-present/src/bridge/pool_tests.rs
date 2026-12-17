@@ -120,7 +120,7 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
     let mut inst_ptrs = HashSet::new();
     let mut mark_ptrs = HashSet::new();
     let mut target_ptrs = HashSet::new();
-    let mut hit_region_ptrs = HashSet::new();
+    let mut scratch_hit_ptrs = HashSet::new();
 
     for frame in 0..12 {
         push_pooled_capture(&mut bridge, id, frame, 64, 8, true);
@@ -131,7 +131,7 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
             inst_ptrs.insert(live.instances.as_ptr() as usize);
             mark_ptrs.insert(live.marks.as_ref().unwrap().as_ptr() as usize);
             target_ptrs.insert(live.targets.as_ptr() as usize);
-            hit_region_ptrs.insert(bridge.committed.get(&id).unwrap().hit_regions.as_ptr() as usize);
+            scratch_hit_ptrs.insert(bridge.capture_pool.scratch_hit_regions.as_ptr() as usize);
             assert_eq!(
                 bridge.pooled_instance_arc_count(),
                 1,
@@ -157,9 +157,19 @@ fn pooled_instance_arcs_and_capture_vecs_reuse_capacity_and_clear_on_rest() {
         "steady-state frames must ping-pong across 2 pooled targets Vecs"
     );
     assert_eq!(
-        hit_region_ptrs.len(),
+        scratch_hit_ptrs.len(),
         1,
-        "CommittedLayerMeta::hit_regions must reuse its Vec buffer in place across commits"
+        "scratch_hit_regions must reuse its Vec buffer in place across commits"
+    );
+    // Steady unchanged hit regions share one Arc<[HitRegion]> across snapshot & patch commits.
+    push_pooled_capture(&mut bridge, id, 11, 64, 8, true);
+    let _ = bridge.commit_captures(vp, 1.0, 0.25);
+    let unchanged_arc = Arc::clone(&bridge.committed.get(&id).unwrap().hit_regions);
+    push_pooled_capture(&mut bridge, id, 11, 64, 8, true);
+    let _ = bridge.commit_captures(vp, 1.0, 0.266);
+    assert!(
+        Arc::ptr_eq(&unchanged_arc, &bridge.committed.get(&id).unwrap().hit_regions),
+        "unchanged hit_regions must share the same Arc<[HitRegion]> without reallocating"
     );
 
     // An external Arc clone pins the live buffer so displacement must NOT mutate or recycle it.

@@ -5,10 +5,11 @@
 
 use std::fmt::{self, Write as _};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use crate::CliError;
 use crate::git_rev::is_valid_git_sha;
+use crate::json::{DisplayValue, get_or_null};
 
 /// Expected `hello.protocol` identifier.
 pub const INSPECT_PROTOCOL_NAME: &str = "rune-inspect";
@@ -244,12 +245,17 @@ pub fn format_rpc_error_with_compat(
     hello: Option<&Value>,
     client: &ClientVersionInfo<'_>,
 ) -> CliError {
-    let code = &err["code"];
-    let message = err["message"].as_str().unwrap_or("unknown error");
+    let code = get_or_null(err, "code");
+    let code_disp = DisplayValue(code);
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown error");
     let mut text = if let Some(data) = err.get("data").filter(|d| !d.is_null()) {
-        format!("{method} failed ({code}): {message} ({data})")
+        let data_disp = DisplayValue(data);
+        format!("{method} failed ({code_disp}): {message} ({data_disp})")
     } else {
-        format!("{method} failed ({code}): {message}")
+        format!("{method} failed ({code_disp}): {message}")
     };
 
     let is_compat_error = matches!(code.as_i64(), Some(-32602..=-32600));

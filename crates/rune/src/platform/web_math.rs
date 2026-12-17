@@ -9,7 +9,10 @@ pub(crate) mod draw_mode;
 pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
+pub(crate) mod idle_surface;
 pub(crate) mod in_canvas;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) mod input_warmup;
 pub(crate) mod islands;
 pub(crate) mod lifecycle;
 pub(crate) mod page_fonts;
@@ -18,6 +21,7 @@ pub(crate) mod platform_events;
 pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod raf_wake;
+pub(crate) mod ready;
 pub(crate) mod runtime_start;
 pub(crate) mod startup;
 pub(crate) mod touch_selection;

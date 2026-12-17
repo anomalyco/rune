@@ -1,6 +1,6 @@
 //! Linux system-sleep and standalone display idle-inhibit backends over D-Bus (`dbus` feature).
 //!
-//! Runs on lazily spawned `async-io` background workers (one per scope) so D-Bus I/O never blocks
+//! Runs on lazily spawned synchronous background workers (one per scope) so D-Bus I/O never blocks
 //! the UI thread, with independent reference counts for `System` and `Display` holds:
 //!
 //! - **[`KeepAwakeScope::System`]:** acquires a `systemd-logind` block inhibitor via
@@ -85,11 +85,10 @@ pub(crate) fn normalize_reason(scope: KeepAwakeScope, reason: &str) -> String {
 mod imp {
     use std::collections::HashMap;
     use std::os::fd::OwnedFd;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock, mpsc};
     use std::time::Duration;
 
-    use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, Value};
-    use zbus::{Connection, Proxy};
+    use rune_dbus::{Connection, ObjectPath, Value};
 
     use super::{
         KeepAwakeScope, LOGIN1_DEST, LOGIN1_MANAGER_IFACE, LOGIN1_MODE_BLOCK, LOGIN1_PATH,
@@ -114,7 +113,7 @@ mod imp {
 
     struct ScopeWorker {
         state: Mutex<RefCountState>,
-        tx: OnceLock<Option<async_channel::Sender<Cmd>>>,
+        tx: OnceLock<Option<mpsc::Sender<Cmd>>>,
     }
 
     impl ScopeWorker {
@@ -136,19 +135,19 @@ mod imp {
         }
     }
 
-    fn sender(scope: KeepAwakeScope) -> Option<&'static async_channel::Sender<Cmd>> {
+    fn sender(scope: KeepAwakeScope) -> Option<&'static mpsc::Sender<Cmd>> {
         worker(scope)
             .tx
             .get_or_init(|| {
-                let (tx, rx) = async_channel::unbounded::<Cmd>();
+                let (tx, rx) = mpsc::channel::<Cmd>();
                 let name = match scope {
                     KeepAwakeScope::System => "rune-inhibit-sys",
                     KeepAwakeScope::Display => "rune-inhibit-dsp",
                 };
                 let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
                     match scope {
-                        KeepAwakeScope::System => async_io::block_on(run_system_worker(rx)),
-                        KeepAwakeScope::Display => async_io::block_on(run_display_worker(rx)),
+                        KeepAwakeScope::System => run_system_worker(rx),
+                        KeepAwakeScope::Display => run_display_worker(rx),
                     }
                 });
                 spawned.ok().map(|_| tx)
@@ -158,161 +157,135 @@ mod imp {
 
     enum ActiveSystemHold {
         Logind(#[allow(dead_code)] OwnedFd),
-        Portal(OwnedObjectPath),
+        Portal(ObjectPath),
     }
 
     enum ActiveDisplayHold {
         ScreenSaver { cookie: u32, path: &'static str },
-        Portal(OwnedObjectPath),
+        Portal(ObjectPath),
     }
 
-    async fn ensure_session_conn(session_conn: &mut Option<Connection>) -> Option<&Connection> {
+    fn ensure_session_conn(session_conn: &mut Option<Connection>) -> Option<&Connection> {
         if session_conn.is_none() {
-            let conn = portal::timeout(RPC_TIMEOUT, Box::pin(Connection::session())).await?.ok()?;
-            Box::pin(portal::register_app_id(&conn)).await;
+            let conn = Connection::session_timeout(RPC_TIMEOUT).ok()?;
+            portal::register_app_id(&conn);
             *session_conn = Some(conn);
         }
         session_conn.as_ref()
     }
 
-    async fn acquire_logind(
+    fn acquire_logind(
         sys_conn: &mut Option<Connection>,
         app: &str,
         reason: &str,
     ) -> Option<OwnedFd> {
         let what = logind_inhibit_what(KeepAwakeScope::System)?;
         if sys_conn.is_none() {
-            *sys_conn = portal::timeout(RPC_TIMEOUT, Box::pin(Connection::system())).await?.ok();
+            *sys_conn = Connection::system_timeout(RPC_TIMEOUT).ok();
         }
-        let conn = sys_conn.clone()?;
-        let proxy = match portal::timeout(
+        let conn = sys_conn.as_ref()?;
+        match conn.call::<_, OwnedFd>(
+            Some(LOGIN1_DEST),
+            LOGIN1_PATH,
+            Some(LOGIN1_MANAGER_IFACE),
+            "Inhibit",
+            &(what, app, reason, LOGIN1_MODE_BLOCK),
             RPC_TIMEOUT,
-            Box::pin(Proxy::new(&conn, LOGIN1_DEST, LOGIN1_PATH, LOGIN1_MANAGER_IFACE)),
-        )
-        .await
-        {
-            Some(Ok(proxy)) => proxy,
-            _ => {
-                *sys_conn = None;
-                return None;
-            }
-        };
-        match portal::timeout(
-            RPC_TIMEOUT,
-            proxy.call::<_, _, ZOwnedFd>("Inhibit", &(what, app, reason, LOGIN1_MODE_BLOCK)),
-        )
-        .await
-        {
-            Some(Ok(fd)) => Some(OwnedFd::from(fd)),
-            _ => {
+        ) {
+            Ok(fd) => Some(fd),
+            Err(_) => {
                 *sys_conn = None;
                 None
             }
         }
     }
 
-    async fn acquire_portal(
+    fn acquire_portal(
         session_conn: &mut Option<Connection>,
         scope: KeepAwakeScope,
         reason: &str,
-    ) -> Option<OwnedObjectPath> {
-        let conn = ensure_session_conn(session_conn).await?.clone();
-        let proxy = match portal::timeout(
-            RPC_TIMEOUT,
-            Box::pin(Proxy::new(&conn, portal::DEST, portal::PATH, PORTAL_INHIBIT_IFACE)),
-        )
-        .await
-        {
-            Some(Ok(proxy)) => proxy,
-            _ => {
-                *session_conn = None;
-                return None;
-            }
-        };
+    ) -> Option<ObjectPath> {
+        let conn = ensure_session_conn(session_conn)?.clone();
         let token = portal::next_token("inhibit");
-        let options: HashMap<&str, Value<'_>> = HashMap::from([
+        let options: HashMap<&str, Value> = HashMap::from([
             ("handle_token", Value::from(token.as_str())),
             ("reason", Value::from(reason)),
         ]);
         let flags = portal_inhibit_flags(scope);
-        match portal::timeout(
+        match conn.call::<_, ObjectPath>(
+            Some(portal::DEST),
+            portal::PATH,
+            Some(PORTAL_INHIBIT_IFACE),
+            "Inhibit",
+            &("", flags, options),
             RPC_TIMEOUT,
-            proxy.call::<_, _, OwnedObjectPath>("Inhibit", &("", flags, options)),
-        )
-        .await
-        {
-            Some(Ok(handle)) => Some(handle),
-            _ => {
+        ) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
                 *session_conn = None;
                 None
             }
         }
     }
 
-    async fn release_portal(session_conn: &Option<Connection>, handle: OwnedObjectPath) {
+    fn release_portal(session_conn: &Option<Connection>, handle: ObjectPath) {
         let Some(conn) = session_conn.as_ref() else { return };
-        if let Some(Ok(req)) = portal::timeout(
+        conn.call::<_, ()>(
+            Some(portal::DEST),
+            handle.as_str(),
+            Some(PORTAL_REQUEST_IFACE),
+            "Close",
+            &(),
             RPC_TIMEOUT,
-            Box::pin(Proxy::new(conn, portal::DEST, handle, PORTAL_REQUEST_IFACE)),
         )
-        .await
-        {
-            match portal::timeout(RPC_TIMEOUT, req.call::<_, _, ()>("Close", &())).await {
-                Some(Ok(())) | Some(Err(_)) | None => {}
-            }
-        }
+        .ok();
     }
 
-    async fn acquire_screensaver(
+    fn acquire_screensaver(
         session_conn: &mut Option<Connection>,
         app: &str,
         reason: &str,
     ) -> Option<(u32, &'static str)> {
-        let conn = ensure_session_conn(session_conn).await?.clone();
+        let conn = ensure_session_conn(session_conn)?.clone();
         for path in [SCREENSAVER_PRIMARY_PATH, SCREENSAVER_FALLBACK_PATH] {
-            if let Some(Ok(proxy)) = portal::timeout(
+            if let Ok(cookie) = conn.call::<_, u32>(
+                Some(SCREENSAVER_DEST),
+                path,
+                Some(SCREENSAVER_IFACE),
+                "Inhibit",
+                &(app, reason),
                 RPC_TIMEOUT,
-                Box::pin(Proxy::new(&conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE)),
-            )
-            .await
-                && let Some(Ok(cookie)) = portal::timeout(
-                    RPC_TIMEOUT,
-                    proxy.call::<_, _, u32>("Inhibit", &(app, reason)),
-                )
-                .await
-            {
+            ) {
                 return Some((cookie, path));
             }
         }
         None
     }
 
-    async fn release_screensaver(
+    fn release_screensaver(
         session_conn: &Option<Connection>,
         cookie: u32,
         path: &'static str,
     ) {
         let Some(conn) = session_conn.as_ref() else { return };
-        if let Some(Ok(proxy)) = portal::timeout(
+        conn.call::<_, ()>(
+            Some(SCREENSAVER_DEST),
+            path,
+            Some(SCREENSAVER_IFACE),
+            "UnInhibit",
+            &(cookie,),
             RPC_TIMEOUT,
-            Box::pin(Proxy::new(conn, SCREENSAVER_DEST, path, SCREENSAVER_IFACE)),
         )
-        .await
-        {
-            match portal::timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("UnInhibit", &(cookie,))).await
-            {
-                Some(Ok(())) | Some(Err(_)) | None => {}
-            }
-        }
+        .ok();
     }
 
-    async fn run_system_worker(rx: async_channel::Receiver<Cmd>) {
+    fn run_system_worker(rx: mpsc::Receiver<Cmd>) {
         let mut sys_conn: Option<Connection> = None;
         let mut session_conn: Option<Connection> = None;
         let mut active: Option<ActiveSystemHold> = None;
         let mut logged_failure = false;
 
-        while let Ok(mut cmd) = rx.recv().await {
+        while let Ok(mut cmd) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 cmd = newer;
             }
@@ -321,12 +294,12 @@ mod imp {
                     if active.is_some() {
                         continue;
                     }
-                    if let Some(fd) = Box::pin(acquire_logind(&mut sys_conn, &app, &reason)).await {
+                    if let Some(fd) = acquire_logind(&mut sys_conn, &app, &reason) {
                         active = Some(ActiveSystemHold::Logind(fd));
                         continue;
                     }
                     if let Some(handle) =
-                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason)).await
+                        acquire_portal(&mut session_conn, KeepAwakeScope::System, &reason)
                     {
                         active = Some(ActiveSystemHold::Portal(handle));
                         continue;
@@ -343,7 +316,7 @@ mod imp {
                         match hold {
                             ActiveSystemHold::Logind(fd) => drop(fd),
                             ActiveSystemHold::Portal(handle) => {
-                                Box::pin(release_portal(&session_conn, handle)).await;
+                                release_portal(&session_conn, handle);
                             }
                         }
                     }
@@ -352,12 +325,12 @@ mod imp {
         }
     }
 
-    async fn run_display_worker(rx: async_channel::Receiver<Cmd>) {
+    fn run_display_worker(rx: mpsc::Receiver<Cmd>) {
         let mut session_conn: Option<Connection> = None;
         let mut active: Option<ActiveDisplayHold> = None;
         let mut logged_failure = false;
 
-        while let Ok(mut cmd) = rx.recv().await {
+        while let Ok(mut cmd) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 cmd = newer;
             }
@@ -367,13 +340,13 @@ mod imp {
                         continue;
                     }
                     if let Some((cookie, path)) =
-                        Box::pin(acquire_screensaver(&mut session_conn, &app, &reason)).await
+                        acquire_screensaver(&mut session_conn, &app, &reason)
                     {
                         active = Some(ActiveDisplayHold::ScreenSaver { cookie, path });
                         continue;
                     }
                     if let Some(handle) =
-                        Box::pin(acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason)).await
+                        acquire_portal(&mut session_conn, KeepAwakeScope::Display, &reason)
                     {
                         active = Some(ActiveDisplayHold::Portal(handle));
                         continue;
@@ -389,10 +362,10 @@ mod imp {
                     if let Some(hold) = active.take() {
                         match hold {
                             ActiveDisplayHold::ScreenSaver { cookie, path } => {
-                                Box::pin(release_screensaver(&session_conn, cookie, path)).await;
+                                release_screensaver(&session_conn, cookie, path);
                             }
                             ActiveDisplayHold::Portal(handle) => {
-                                Box::pin(release_portal(&session_conn, handle)).await;
+                                release_portal(&session_conn, handle);
                             }
                         }
                     }
@@ -429,7 +402,7 @@ mod imp {
                     app: normalize_app_name(app),
                     reason: normalize_reason(scope, reason),
                 };
-                if tx.try_send(cmd).is_err() {
+                if tx.send(cmd).is_err() {
                     let _effects = step_refcount(&mut state, RefCountEvent::AcquireFailed);
                     return Err("Linux idle-inhibit D-Bus worker closed");
                 }
@@ -449,7 +422,7 @@ mod imp {
                 }
             }
             if disengage && let Some(tx) = sender(self.scope) {
-                tx.try_send(Cmd::Release).ok();
+                tx.send(Cmd::Release).ok();
             }
         }
     }

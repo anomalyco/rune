@@ -4,7 +4,7 @@
 //! - System32-only DLL loading (`d3d12.dll`, `dxgi.dll`, lazy `dcomp.dll`, lazy `d3dcompiler_47.dll`)
 //! - Zero-device DXGI adapter enumeration (no sleeping dGPU / WARP wake during enumeration)
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers and 4 MiB upload slabs
-//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps (`CREATE_NOT_ZEROED`)
+//! - Legacy-Intel-safe 4 MiB TLSF placed `DEFAULT` heaps
 //! - Exact D3D12 Root Signature ABI matching Rune's precompiled `.dxbc` shaders
 //! - Explicit state machines for swapchain, DirectComposition, command encoding, allocator
 //!   trimming, and buffer readback mapping
@@ -15,6 +15,7 @@ pub mod command;
 pub mod dcomp;
 pub mod descriptor_heap;
 pub mod device;
+pub mod exports;
 pub mod pipeline;
 pub mod readback;
 pub mod shader;
@@ -66,21 +67,21 @@ pub use upload::{
 use std::fmt;
 use std::mem::{self, ManuallyDrop};
 
-use windows::Win32::Graphics::Direct3D::{
+use crate::win_com::{
     D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D_PRIMITIVE_TOPOLOGY_LINESTRIP,
     D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, DxWrapper, HResult, hr_message, wide_nul,
 };
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::{HSTRING, Interface};
+use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
 
 /// Errors returned by direct DX12 operations.
 #[derive(Clone, Debug)]
 pub enum Dx12Error {
     /// Required Windows system DLL or export could not be loaded from System32.
     MissingLibrary(&'static str),
-    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_RESET`).
+    /// The GPU device was lost or removed (`DXGI_ERROR_DEVICE_REMOVED` / `DEVICE_HUNG` /
+    /// `DEVICE_RESET` / `DRIVER_INTERNAL_ERROR`).
     DeviceLost(String),
     /// GPU or host memory allocation failed (`E_OUTOFMEMORY`).
     OutOfMemory(String),
@@ -90,19 +91,28 @@ pub enum Dx12Error {
     HResult { context: &'static str, message: String },
 }
 
+/// Returns whether `code` is a DXGI device-loss HRESULT (`DXGI_ERROR_DEVICE_REMOVED`,
+/// `DXGI_ERROR_DEVICE_HUNG`, `DXGI_ERROR_DEVICE_RESET`, or `DXGI_ERROR_DRIVER_INTERNAL_ERROR`).
+#[inline]
+#[must_use]
+pub const fn is_dxgi_device_lost_hresult(code: u32) -> bool {
+    matches!(code, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+}
+
 impl Dx12Error {
     #[cold]
     #[inline(never)]
-    pub fn from_win(context: &'static str, err: &windows::core::Error) -> Self {
-        let code = err.code().0 as u32;
-        if code == 0x887A_0005 || code == 0x887A_0007 {
-            Self::DeviceLost(format!("{context}: {}", err.message()))
+    pub fn from_win(context: &'static str, err: &HResult) -> Self {
+        let code = err.0 as u32;
+        let msg = hr_message(*err);
+        if is_dxgi_device_lost_hresult(code) {
+            Self::DeviceLost(format!("{context}: {msg}"))
         } else if code == 0x8007_000E {
-            Self::OutOfMemory(format!("{context}: {}", err.message()))
+            Self::OutOfMemory(format!("{context}: {msg}"))
         } else {
             Self::HResult {
                 context,
-                message: err.message(),
+                message: msg,
             }
         }
     }
@@ -132,7 +142,7 @@ impl std::error::Error for Dx12Error {}
 /// # Safety
 /// `src` must outlive any use of the returned `ManuallyDrop<Option<I>>`.
 #[inline]
-pub(crate) unsafe fn borrow_interface_temporarily<I: Interface>(
+pub(crate) unsafe fn borrow_interface_temporarily<I: DxWrapper>(
     src: &I,
 ) -> ManuallyDrop<Option<I>> {
     // SAFETY: `I` is a transparent non-null COM pointer with niche layout matching `Option<I>`.
@@ -140,7 +150,7 @@ pub(crate) unsafe fn borrow_interface_temporarily<I: Interface>(
 }
 
 /// Assigns an optional UTF-16 debug name to any `ID3D12Object`.
-pub(crate) fn set_debug_name<T: Interface>(obj: &T, label: types::Label<'_>) {
+pub(crate) fn set_debug_name<T: DxWrapper>(obj: &T, label: types::Label<'_>) {
     let Some(name) = label else {
         return;
     };
@@ -148,9 +158,9 @@ pub(crate) fn set_debug_name<T: Interface>(obj: &T, label: types::Label<'_>) {
         return;
     }
     if let Ok(d3d_obj) = obj.cast::<ID3D12Object>() {
-        let wide = HSTRING::from(name);
+        let wide = wide_nul(name);
         // SAFETY: `d3d_obj` is a live `ID3D12Object` and `wide` is NUL-terminated UTF-16.
-        unsafe { d3d_obj.SetName(&wide) }.ok();
+        unsafe { d3d_obj.SetName(wide.as_ptr()) }.ok();
     }
 }
 

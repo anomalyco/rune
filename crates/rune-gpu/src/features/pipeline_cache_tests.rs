@@ -2,15 +2,15 @@ use super::{
     MetalCapabilities, is_paravirtual_metal_device_name, metal_features, supports_pipeline_cache,
 };
 
-const NON_CACHE_BASELINE: wgpu::Features = wgpu::Features::IMMEDIATES
-    .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
-    .union(wgpu::Features::DEPTH_CLIP_CONTROL)
-    .union(wgpu::Features::CLEAR_TEXTURE)
-    .union(wgpu::Features::EXTERNAL_TEXTURE);
+const NON_CACHE_BASELINE: crate::types::Features = crate::types::Features::IMMEDIATES
+    .union(crate::types::Features::DEPTH32FLOAT_STENCIL8)
+    .union(crate::types::Features::DEPTH_CLIP_CONTROL)
+    .union(crate::types::Features::CLEAR_TEXTURE)
+    .union(crate::types::Features::EXTERNAL_TEXTURE);
 
 #[test]
 fn pipeline_cache_requires_apple1_and_explicit_binary_archive_probe() {
-    use wgpu::Features as F;
+    use crate::types::Features as F;
 
     // Physical Apple Silicon / Apple A-series GPU with successful probe: ON.
     let apple_supported = MetalCapabilities {

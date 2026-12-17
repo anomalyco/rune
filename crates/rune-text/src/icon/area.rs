@@ -26,14 +26,14 @@
 
 use std::cell::{RefCell, RefMut};
 
-use super::convex::{El, V};
+use super::convex::{ConvexScratch, El, V, shrink_vec};
 use super::dash::DashResult;
 use crate::path_stroke::dash::DashScratch;
 use crate::path_stroke::geom::transform_map_points;
 use crate::path_stroke::{
     PathBuf, PathBuilder, PathStroker, Rect, Segment, Stroke, compute_resolution_scale,
 };
-use zeno::{Cap, Fill, Join, Point, Transform};
+use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 const SCRATCH_SHRINK_THRESHOLD: usize = 4096;
 
@@ -45,10 +45,13 @@ struct IconStrokeScratch {
     stroked: PathBuf,
     stroker: PathStroker,
     dash: DashScratch,
+    els: Vec<El>,
+    mask: Vec<u8>,
+    convex: ConvexScratch,
 }
 
 impl IconStrokeScratch {
-    fn clear_and_shrink(&mut self) {
+    fn clear_and_shrink(&mut self, reset_acc: bool) {
         self.builder.clear();
         self.user.clear();
         self.dashed.clear();
@@ -61,6 +64,9 @@ impl IconStrokeScratch {
         self.stroked.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
         self.stroker.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
         self.dash.shrink_scratch(SCRATCH_SHRINK_THRESHOLD);
+        shrink_vec(&mut self.els, SCRATCH_SHRINK_THRESHOLD);
+        shrink_vec(&mut self.mask, SCRATCH_SHRINK_THRESHOLD);
+        self.convex.clear_and_shrink(SCRATCH_SHRINK_THRESHOLD, reset_acc);
     }
 }
 
@@ -68,7 +74,7 @@ struct IconScratchGuard<'a>(RefMut<'a, IconStrokeScratch>);
 
 impl Drop for IconScratchGuard<'_> {
     fn drop(&mut self) {
-        self.0.clear_and_shrink();
+        self.0.clear_and_shrink(std::thread::panicking());
     }
 }
 
@@ -76,7 +82,19 @@ thread_local! {
     static ICON_SCRATCH: RefCell<IconStrokeScratch> = RefCell::new(IconStrokeScratch::default());
 }
 
-/// Releases this thread's icon stroking and dashing scratch buffers on idle rest.
+fn with_scratch<R>(f: impl FnOnce(&mut IconStrokeScratch) -> R) -> R {
+    ICON_SCRATCH.with(|cell| {
+        if let Ok(scratch) = cell.try_borrow_mut() {
+            let mut guard = IconScratchGuard(scratch);
+            f(&mut guard.0)
+        } else {
+            let mut scratch = IconStrokeScratch::default();
+            f(&mut scratch)
+        }
+    })
+}
+
+/// Releases all of this thread's icon stroking, dashing, mask, and convex scratch buffers on idle rest.
 pub(crate) fn shrink_idle_scratch() {
     ICON_SCRATCH
         .try_with(|cell| {
@@ -85,6 +103,28 @@ pub(crate) fn shrink_idle_scratch() {
             }
         })
         .ok();
+}
+
+#[cfg(test)]
+pub(super) fn scratch_retained_bytes() -> usize {
+    use super::convex::cap_bytes;
+    ICON_SCRATCH.with(|cell| {
+        let s = cell.borrow();
+        cap_bytes(&s.els) + cap_bytes(&s.mask) + s.convex.retained_bytes()
+    })
+}
+
+#[cfg(test)]
+pub(super) fn scratch_snapshot() -> Vec<(usize, usize)> {
+    use super::convex::push_vec_snap;
+    ICON_SCRATCH.with(|cell| {
+        let s = cell.borrow();
+        let mut out = Vec::with_capacity(32);
+        push_vec_snap(&s.els, &mut out);
+        push_vec_snap(&s.mask, &mut out);
+        s.convex.push_snapshot(&mut out);
+        out
+    })
 }
 
 /// An icon element as Chromium hands it to Skia: a path, or a shape Blink draws as itself.
@@ -191,13 +231,49 @@ fn linearizes(pen: &Pen, scale: f32, ctm: Transform) -> bool {
     pen.join != Join::Round && pen.width * scale > 1.0 + 1.0 / 256.0 && pen.width * scale <= 20.0 && is_similarity(ctm)
 }
 
-/// Skia's elements for `shape`: an oval as `SkPath::addOval` makes it, conics and all.
-pub(super) fn elements(shape: &Shape<'_>) -> Vec<super::convex::El> {
+/// Passes Skia's elements for `shape` to `f` without heap allocation.
+fn with_elements<R>(shape: &Shape<'_>, f: impl FnOnce(&[El]) -> R) -> R {
     match shape {
-        Shape::Path(path) => path.to_vec(),
-        Shape::Oval { center, radii } => super::convex::oval(V::new(center.x, center.y), V::new(radii.x, radii.y)),
-        Shape::Rounded { .. } => Vec::new(),
+        Shape::Path(path) => f(path),
+        Shape::Oval { center, radii } => {
+            let oval = super::convex::oval(V::new(center.x, center.y), V::new(radii.x, radii.y));
+            f(&oval)
+        }
+        Shape::Rounded { .. } => f(&[]),
     }
+}
+
+/// Rasterizes a hairline stroke using the thread-local convex scratch pool, writing only the
+/// returned half-open rectangle `[x0, y0, x1, y1]` in `out`.
+pub(super) fn render_hairline(shape: &Shape<'_>, ctm: Transform, width: f32, origin: [f32; 2], px: u32, out: &mut [u8]) -> Option<[u32; 4]> {
+    with_elements(shape, |els| {
+        with_scratch(|scratch| super::convex::hairline(els, ctm, width, origin, px, out, &mut scratch.convex))
+    })
+}
+
+/// Rasterizes a closed convex stroke using the thread-local convex scratch pool, falling back to
+/// AAA when Ganesh declines the stroke. Writes only the returned half-open rectangle in `out`.
+pub(super) fn render_convex_stroke(
+    shape: &Shape<'_>,
+    pen: &Pen,
+    fill: Fill,
+    ctm: Transform,
+    origin: Point,
+    px: u32,
+    out: &mut [u8],
+) -> Option<[u32; 4]> {
+    with_scratch(|scratch| {
+        let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
+        let stroked = with_elements(shape, |els| {
+            super::convex::stroke_with_scratch(
+                els, placed, pen.width, pen.join, pen.miter_limit, [origin.x, origin.y], px, out, &mut scratch.convex,
+            )
+        });
+        match stroked {
+            Some(rect) => rect,
+            None => render_aaa_with_scratch(shape, Some(pen), fill, ctm, origin, px, out, scratch),
+        }
+    })
 }
 
 /// Whether `ctm` keeps shapes' angles and proportions (`SkMatrix::isSimilarity`).
@@ -265,20 +341,48 @@ fn line(a: Point, b: Point, cap: Cap, hw: f32, upright: bool) -> Option<Op> {
 }
 
 impl Op {
-    /// Covers `out` (`px` × `px`) with an op that needs no path.
-    pub(super) fn render(&self, px: u32, out: &mut [u8]) {
+    /// Covers `out` (`px` × `px`) with an op that needs no path, writing only the returned
+    /// half-open rectangle `[x0, y0, x1, y1]` (clamped to `0..px`) and leaving pixels outside it
+    /// untouched.
+    pub(super) fn render(&self, px: u32, out: &mut [u8]) -> Option<[u32; 4]> {
         let n = px as usize;
-        for y in 0..n {
-            for x in 0..n {
-                let q = Point::new(x as f32 + 0.5, y as f32 + 0.5);
+        if n == 0 || out.len() < n.checked_mul(n)? {
+            return None;
+        }
+        let quad_eq = match self {
+            Op::Quad(quad) => quad_edges(quad),
+            _ => None,
+        };
+        let rect = match self {
+            Op::Rect { outer, .. } => clamp_rect(outer[0].x, outer[0].y, outer[1].x, outer[1].y, 0.5, px),
+            Op::StrokeRect { outside, hw, .. } => clamp_rect(outside[0].x, outside[0].y, outside[1].x, outside[1].y, 1.0 - hw.min(0.5), px),
+            Op::Quad(quad) if quad_eq.is_some() => {
+                let (lo, hi) = bounds(quad);
+                // Every verified corner has `sin(theta) >= 0.9`, so `ramp > 0` stays within 1 px.
+                clamp_rect(lo.x, lo.y, hi.x, hi.y, 1.0, px)
+            }
+            Op::Quad(_) => Some([0, 0, px, px]),
+            Op::Round { outer, .. } => clamp_rect(outer.lo.x, outer.lo.y, outer.hi.x, outer.hi.y, 0.5, px),
+            Op::Hairline(_) | Op::Path | Op::ConvexStroke => None,
+        }?;
+        let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+        let stroke_params = match self {
+            Op::StrokeRect { hw, .. } => {
+                let inset = hw.min(0.5);
+                let full = if inset < 0.5 { 2.0 * inset / (inset + 0.5) } else { 1.0 };
+                Some((inset, full, 1.0 - inset))
+            }
+            _ => None,
+        };
+        for y in y0..y1 {
+            let row = y * n;
+            let qy = y as f32 + 0.5;
+            for x in x0..x1 {
+                let q = Point::new(x as f32 + 0.5, qy);
                 let c = match self {
                     Op::Rect { outer, inner } => ramp(inside_rect(outer, q)) - inner.as_ref().map_or(0.0, |r| ramp(inside_rect(r, q))),
-                    Op::StrokeRect { outside, inside, hw } => {
-                        // The four nested rects: the outer ramp from `outset` beyond the stroke to
-                        // `inset` in, the inner one likewise, each a pixel across.
-                        let inset = hw.min(0.5);
-                        let full = if inset < 0.5 { 2.0 * inset / (inset + 0.5) } else { 1.0 };
-                        let outset = 1.0 - inset;
+                    Op::StrokeRect { outside, inside, .. } => {
+                        let (inset, full, outset) = stroke_params.unwrap_or((0.5, 1.0, 0.5));
                         let a = (inside_rect(outside, q) + outset).clamp(0.0, 1.0);
                         let b = inside.as_ref().map_or(1.0, |r| {
                             // A hole under two AA outsets across collapses its innermost rect
@@ -289,23 +393,44 @@ impl Op {
                             if backset == 0.0 {
                                 return (outset - inside_rect(r, q)).clamp(0.0, 1.0);
                             }
-                            let x = ((q.x - r[0].x).min(r[1].x - q.x) + inset) / (inset + half[0].min(outset));
-                            let y = ((q.y - r[0].y).min(r[1].y - q.y) + inset) / (inset + half[1].min(outset));
-                            1.0 - (1.0 - backset) * x.min(y).clamp(0.0, 1.0)
+                            let ix = ((q.x - r[0].x).min(r[1].x - q.x) + inset) / (inset + half[0].min(outset));
+                            let iy = ((q.y - r[0].y).min(r[1].y - q.y) + inset) / (inset + half[1].min(outset));
+                            1.0 - (1.0 - backset) * ix.min(iy).clamp(0.0, 1.0)
                         });
                         full * a.min(b)
                     }
-                    Op::Quad(quad) => ramp(inside_quad(quad, q)),
+                    Op::Quad(quad) => ramp(match quad_eq {
+                        Some((wind, edges)) => edges.into_iter().fold(f32::MAX, |d, (a, dx, dy, len)| d.min(wind * (dx * (q.y - a.y) - dy * (q.x - a.x)) / len)),
+                        None => inside_quad(quad, q),
+                    }),
                     Op::Round { outer, inner } => ramp(outer.inside(q)) * inner.map_or(1.0, |r| ramp(-r.inside(q))),
                     Op::Hairline(_) | Op::Path | Op::ConvexStroke => 0.0,
                 };
-                out[y * n + x] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[row + x] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
+        Some(rect)
     }
 }
 
+fn clamp_rect(min_x: f32, min_y: f32, max_x: f32, max_y: f32, pad: f32, px: u32) -> Option<[u32; 4]> {
+    if px == 0 { return None; }
+    if min_x.is_nan() || min_y.is_nan() || max_x.is_nan() || max_y.is_nan() || pad.is_nan() { return Some([0, 0, px, px]); }
+    let limit = px as f64;
+    let pad = pad as f64;
+    let x0 = (min_x as f64 - pad).floor().clamp(0.0, limit) as u32;
+    let y0 = (min_y as f64 - pad).floor().clamp(0.0, limit) as u32;
+    let x1 = (max_x as f64 + pad).ceil().clamp(0.0, limit) as u32;
+    let y1 = (max_y as f64 + pad).ceil().clamp(0.0, limit) as u32;
+    (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+}
+
 impl Round {
+    #[cfg(test)]
+    pub(super) fn parts(self) -> (Point, Point, f32) {
+        (self.lo, self.hi, self.r)
+    }
+
     /// How far `q` is inside the round rect's edge (negative outside).
     fn inside(&self, q: Point) -> f32 {
         let (cx, cy) = ((self.lo.x + self.hi.x) * 0.5, (self.lo.y + self.hi.y) * 0.5);
@@ -329,41 +454,69 @@ fn inside_rect([lo, hi]: &[Point; 2], q: Point) -> f32 {
     (q.x - lo.x).min(hi.x - q.x).min(q.y - lo.y).min(hi.y - q.y)
 }
 
-/// How far `q` is inside the convex quad's nearest edge, either winding.
+/// Precomputes winding and 4 edge vectors + lengths for a well-conditioned convex quad once per op
+/// (hoisting `4 × hypot` while keeping `/ len` per pixel for exact rounding). Returns `None` for
+/// non-finite, zero/sub-epsilon edge, or collinear/nearly-collinear quads so callers use the full
+/// canvas and scalar [`inside_quad`].
+fn quad_edges(quad: &[Point; 4]) -> Option<(f32, [(Point, f32, f32, f32); 4])> {
+    let (a, b, c) = (quad[0], quad[1], quad[2]);
+    let cross0 = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if quad.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) || !cross0.is_finite() || cross0 == 0.0 {
+        return None;
+    }
+    let wind = cross0.signum();
+    let edges = std::array::from_fn(|i| {
+        let (p0, p1) = (quad[i], quad[(i + 1) % 4]);
+        let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
+        (p0, dx, dy, dx.hypot(dy))
+    });
+    for i in 0..4 {
+        let (_, dx0, dy0, l0) = edges[i];
+        let (_, dx1, dy1, l1) = edges[(i + 1) % 4];
+        let (corner, prod) = (wind * (dx0 * dy1 - dy0 * dx1), l0 * l1);
+        if !l0.is_finite() || l0 < 1e-6 || !corner.is_finite() || !prod.is_finite() || corner < 0.9 * prod {
+            return None;
+        }
+    }
+    Some((wind, edges))
+}
+
+/// Exact scalar signed distance inside a convex quad's nearest edge (fallback for degenerate quads).
 fn inside_quad(quad: &[Point; 4], q: Point) -> f32 {
-    let wind = {
-        let (a, b, c) = (quad[0], quad[1], quad[2]);
-        ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).signum()
-    };
-    (0..4)
-        .map(|i| {
-            let (a, b) = (quad[i], quad[(i + 1) % 4]);
-            let len = (b.x - a.x).hypot(b.y - a.y).max(1e-6);
-            wind * ((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) / len
-        })
-        .fold(f32::MAX, f32::min)
+    let (a, b, c) = (quad[0], quad[1], quad[2]);
+    let wind = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).signum();
+    (0..4).fold(f32::MAX, |m, i| {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        m.min(wind * ((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) / (b.x - a.x).hypot(b.y - a.y).max(1e-6))
+    })
 }
 
 /// Covers `out` (`px` × `px`, cleared first) with `shape` under `ctm` as Skia's analytic scan
 /// converter does (`super::aaa`): stroked first, if `pen`, as Skia strokes (in user space, its
 /// curves approximated for the device scale, then mapped to device pixels).
+#[cfg(test)]
 pub(super) fn render_aaa(shape: &Shape<'_>, pen: Option<&Pen>, fill: Fill, ctm: Transform, origin: Point, px: u32, out: &mut [u8]) {
-    out.iter_mut().for_each(|b| *b = 0);
-    if !super::ctm_is_safe(ctm) {
-        return;
-    }
-    ICON_SCRATCH.with(|cell| {
-        if let Ok(scratch) = cell.try_borrow_mut() {
-            let mut guard = IconScratchGuard(scratch);
-            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut guard.0);
-        } else {
-            let mut scratch = IconStrokeScratch::default();
-            render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, &mut scratch);
-        }
-    });
+    out.fill(0);
+    let _dirty = render_aaa_dirty(shape, pen, fill, ctm, origin, px, out);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Like `render_aaa`, writing only the returned half-open rectangle `[x0, y0, x1, y1]` (clamped
+/// to `0..px`) and leaving pixels outside it untouched.
+pub(super) fn render_aaa_dirty(
+    shape: &Shape<'_>,
+    pen: Option<&Pen>,
+    fill: Fill,
+    ctm: Transform,
+    origin: Point,
+    px: u32,
+    out: &mut [u8],
+) -> Option<[u32; 4]> {
+    if !super::ctm_is_safe(ctm) {
+        return None;
+    }
+    with_scratch(|scratch| render_aaa_with_scratch(shape, pen, fill, ctm, origin, px, out, scratch))
+}
+
 fn render_aaa_with_scratch(
     shape: &Shape<'_>,
     pen: Option<&Pen>,
@@ -373,20 +526,21 @@ fn render_aaa_with_scratch(
     px: u32,
     out: &mut [u8],
     scratch: &mut IconStrokeScratch,
-) {
+) -> Option<[u32; 4]> {
     let shape_in = shape;
     let res = compute_resolution_scale(&ctm);
     if !res.is_finite() || res <= 0.0 || res > 256.0 {
-        return;
+        return None;
     }
+    let IconStrokeScratch { builder, user, dashed, stroked, stroker, dash, els, mask, convex } = scratch;
     // Keep conics for undashed strokes (Skia strokes conics directly), but flatten conics into
     // accurate quads when dashing because contour dashing measures conics as hull quads.
     let keep_conics = pen.is_none_or(|p| p.dash.is_none());
-    if !build_skia_path(shape, 0.25 / res, keep_conics, &mut scratch.builder, &mut scratch.user) {
-        return;
+    if !build_skia_path(shape, 0.25 / res, keep_conics, builder, user) {
+        return None;
     }
-    if pen.is_some_and(|p| !stroke_bounds_in_range(scratch.user.bounds(), ctm, p, res, px)) {
-        return;
+    if pen.is_some_and(|p| !stroke_bounds_in_range(user.bounds(), ctm, p, res, px)) {
+        return None;
     }
     let outline: &mut PathBuf = match pen {
         Some(p) => {
@@ -397,39 +551,32 @@ fn render_aaa_with_scratch(
                 join: p.join,
             };
             let src = match &p.dash {
-                Some(spec) => match super::dash::apply_dash_into(
-                    &scratch.user,
-                    spec,
-                    p.cap,
-                    res,
-                    &mut scratch.dash,
-                    &mut scratch.dashed,
-                ) {
-                    DashResult::Empty => return,
-                    DashResult::Solid => &scratch.user,
-                    DashResult::Dashed => &scratch.dashed,
+                Some(spec) => match super::dash::apply_dash_into(user, spec, p.cap, res, dash, dashed) {
+                    DashResult::Empty => return None,
+                    DashResult::Solid => &*user,
+                    DashResult::Dashed => &*dashed,
                 },
-                None => &scratch.user,
+                None => &*user,
             };
-            if !scratch.stroker.stroke_into(src, &stroke, res, &mut scratch.stroked) {
-                return;
+            if !stroker.stroke_into(src, &stroke, res, stroked) {
+                return None;
             }
-            &mut scratch.stroked
+            stroked
         }
-        None => &mut scratch.user,
+        None => user,
     };
     // Filled (a stroke's outline, once it's applied), a convex path whose winding Skia knows
     // takes Ganesh's convex fill; one with no area, nothing.
-    let els = match (pen, shape_in) {
-        (None, Shape::Oval { .. }) => elements(shape_in),
-        _ => elements_of(outline),
-    };
-    if let Some(dir) = super::convex::direction(&els).filter(|&d| d != 0) {
-        let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-        if let Some(mesh) = super::convex::fill(&els, placed, dir) {
-            super::convex::fill_quad_edges(&mesh, [origin.x, origin.y], px, out);
+    match (pen, shape_in) {
+        (None, Shape::Oval { center, radii }) => {
+            els.clear();
+            els.extend(super::convex::oval(V::new(center.x, center.y), V::new(radii.x, radii.y)));
         }
-        return;
+        _ => elements_of_into(outline, els),
+    }
+    if let Some(dir) = super::convex::direction(els).filter(|&d| d != 0) {
+        let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
+        return super::convex::fill_with_scratch(els, placed, dir, [origin.x, origin.y], px, out, convex);
     }
     let rule = match (pen, fill) {
         (None, Fill::EvenOdd) => super::aaa::Rule::EvenOdd,
@@ -440,11 +587,11 @@ fn render_aaa_with_scratch(
     // ends up on the device doesn't change how its floats round.
     let (fx, fy) = (ctm.x - ctm.x.floor(), ctm.y - ctm.y.floor());
     let frac = Transform::new(ctm.xx, ctm.xy, ctm.yx, ctm.yy, fx, fy);
-    let Some((l, t, r, btm)) = map_rect_bounds(outline.bounds(), frac) else { return };
+    let (l, t, r, btm) = map_rect_bounds(outline.bounds(), frac)?;
     let (cx0, cy0) = (ctm.x.floor(), ctm.y.floor());
     let limit = px as f32 + 2.0;
     if cx0 + r < -2.0 || cx0 + l > limit || cy0 + btm < -2.0 || cy0 + t > limit {
-        return;
+        return None;
     }
     let (dx, dy) = (l.floor(), t.floor());
     let (span_w, span_h) = (r.ceil() - dx, btm.ceil() - dy);
@@ -456,28 +603,40 @@ fn render_aaa_with_scratch(
         || span_w > max_span
         || span_h > max_span
     {
-        return;
+        return None;
     }
     let (w, h) = (span_w as usize + 2, span_h as usize + 2);
     if w > max_dim || h > max_dim || w.saturating_mul(h) > 1024 * 1024 {
-        return;
+        return None;
     }
     let pad = 1.0;
     if !outline.transform_in_place(frac.then_translate(pad - dx, pad - dy)) {
-        return;
+        return None;
     }
-    let mut mask = vec![0u8; w * h];
-    super::aaa::fill(outline, rule, w, h, &mut mask);
+    let mask_len = w * h;
+    mask.resize(mask_len, 0);
+    let mask = &mut mask[..mask_len];
+    super::aaa::fill(outline, rule, w, h, mask);
     let (ox, oy) = ((ctm.x.floor() + dx - pad) as i64, (ctm.y.floor() + dy - pad) as i64);
     let n = px as i64;
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            let (cx, cy) = (ox + x, oy + y);
-            if (0..n).contains(&cx) && (0..n).contains(&cy) {
-                out[(cy * n + cx) as usize] = mask[(y * w as i64 + x) as usize];
-            }
-        }
+    let x0 = ox.max(0);
+    let y0 = oy.max(0);
+    let x1 = (ox + w as i64).min(n);
+    let y1 = (oy + h as i64).min(n);
+    if x0 >= x1 || y0 >= y1 {
+        return None;
     }
+    let (ux0, uy0, ux1, uy1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+    let stride = px as usize;
+    let src_x0 = (x0 - ox) as usize;
+    let row_len = ux1 - ux0;
+    for y in uy0..uy1 {
+        let sy = (y as i64 - oy) as usize;
+        let src = sy * w + src_x0;
+        let dst = y * stride + ux0;
+        out[dst..dst + row_len].copy_from_slice(&mask[src..src + row_len]);
+    }
+    Some([ux0 as u32, uy0 as u32, ux1 as u32, uy1 as u32])
 }
 
 /// Maps `b`'s four corners through `ts`, returning `None` if any transformed coordinate is non-finite.
@@ -525,19 +684,18 @@ fn stroke_bounds_in_range(b: Rect, ts: Transform, pen: &Pen, res: f32, px: u32) 
         || (r + margin >= -2.0 && l - margin <= limit && btm + margin >= -2.0 && t - margin <= limit)
 }
 
-/// `path`'s elements.
-fn elements_of(path: &PathBuf) -> Vec<El> {
+/// Writes `path`'s elements into reusable `out`.
+fn elements_of_into(path: &PathBuf, out: &mut Vec<El>) {
+    out.clear();
     let p = |q: Point| V::new(q.x, q.y);
-    path.segments()
-        .map(|s| match s {
-            Segment::MoveTo(a) => El::Move(p(a)),
-            Segment::LineTo(a) => El::Line(p(a)),
-            Segment::QuadTo(a, b) => El::Quad(p(a), p(b)),
-            Segment::CubicTo(a, b, c) => El::Cubic(p(a), p(b), p(c)),
-            Segment::ConicTo(a, b, w) => El::Conic(p(a), p(b), w),
-            Segment::Close => El::Close,
-        })
-        .collect()
+    out.extend(path.segments().map(|s| match s {
+        Segment::MoveTo(a) => El::Move(p(a)),
+        Segment::LineTo(a) => El::Line(p(a)),
+        Segment::QuadTo(a, b) => El::Quad(p(a), p(b)),
+        Segment::CubicTo(a, b, c) => El::Cubic(p(a), p(b), p(c)),
+        Segment::ConicTo(a, b, w) => El::Conic(p(a), p(b), w),
+        Segment::Close => El::Close,
+    }));
 }
 
 fn at(ctm: Transform, p: V) -> Point {
@@ -597,30 +755,35 @@ fn rect_corners(path: &[El], ctm: Transform) -> Option<[Point; 2]> {
         return None;
     }
     let [El::Move(start), lines @ .., El::Close] = path else { return None };
-    let mut pts = vec![*start];
+    if lines.len() > 4 {
+        return None;
+    }
+    let mut pts = [*start; 5];
+    let mut len = 1usize;
     for cmd in lines {
         let El::Line(p) = cmd else { return None };
-        pts.push(*p);
+        pts[len] = *p;
+        len += 1;
     }
-    if pts.len() == 5 && pts[4] == pts[0] {
-        pts.pop();
+    if len == 5 && pts[4] == pts[0] {
+        len = 4;
     }
-    if pts.len() != 4 {
+    if len != 4 {
         return None;
     }
     // Each side vertical (`Some(true)`) or horizontal, and the four alternating.
-    let axis: Vec<_> = (0..4)
-        .map(|i| (pts[i], pts[(i + 1) % 4]))
-        .map(|(a, b)| match (a.x == b.x, a.y == b.y) {
+    let axis: [Option<bool>; 4] = std::array::from_fn(|i| {
+        let (a, b) = (pts[i], pts[(i + 1) % 4]);
+        match (a.x == b.x, a.y == b.y) {
             (true, false) => Some(true),
             (false, true) => Some(false),
             _ => None,
-        })
-        .collect();
+        }
+    });
     if !(axis.iter().all(Option::is_some) && (0..4).all(|i| axis[i] != axis[(i + 1) % 4])) {
         return None;
     }
-    let d: Vec<Point> = pts.iter().map(|p| at(ctm, *p)).collect();
+    let d: [Point; 4] = std::array::from_fn(|i| at(ctm, pts[i]));
     let (lo, hi) = bounds(&d);
     Some([lo, hi])
 }

@@ -287,18 +287,18 @@ pub(super) mod native {
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::{FreeLibrary, HWND};
-    use windows_sys::Win32::System::LibraryLoader::{
+    use rune_win32::Win32::Foundation::{FreeLibrary, HWND};
+    use rune_win32::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
-    use windows_sys::Win32::UI::Controls::{
+    use rune_win32::Win32::UI::Controls::{
         TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TD_ERROR_ICON,
         TD_INFORMATION_ICON, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
         TDF_POSITION_RELATIVE_TO_WINDOW,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
-    use windows_sys::core::{BOOL, HRESULT, PCWSTR};
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use rune_win32::Win32::UI::WindowsAndMessaging::MessageBoxW;
+    use rune_win32::core::{BOOL, HRESULT, PCWSTR};
 
     use super::{MessageBoxPlan, TaskDialogPlan, encode_wide, map_task_dialog_button};
     use crate::message_dialog::{MessageDialog, MessageKind, MessageResult};

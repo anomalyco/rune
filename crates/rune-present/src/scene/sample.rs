@@ -27,7 +27,6 @@ impl CommittedScene {
         let mut frame_fences = Vec::with_capacity(fence_cap);
         let mut any_motion = false;
 
-        self.scratch_visuals.clear();
         let full_reset = core::mem::take(&mut self.full_damage_pending);
         if full_reset && !self.viewport.is_empty() {
             damage.push(DamageRect {
@@ -95,13 +94,13 @@ impl CommittedScene {
             };
             if !full_reset {
                 push_layer_damage(
-                    self.prev_visuals.get(&layer.id),
+                    layer.prev_visual.as_ref(),
                     &visual,
                     self.viewport,
                     &mut damage,
                 );
             }
-            self.scratch_visuals.insert(layer.id, visual);
+            layer.prev_visual = Some(visual);
             frame_fences.extend_from_slice(&layer.resource_fences);
 
             samples.push(LayerSample {
@@ -127,10 +126,11 @@ impl CommittedScene {
             });
         }
 
-        if !full_reset {
-            for (&id, prev) in &self.prev_visuals {
-                if !self.scratch_visuals.contains_key(&id)
-                    && prev.opacity > 0.0
+        if full_reset {
+            self.removed_visuals.clear();
+        } else {
+            for (_, prev) in self.removed_visuals.drain(..) {
+                if prev.opacity > 0.0
                     && let Some(rect) = prev.visible_bounds.and_then(|r| r.intersect(self.viewport))
                 {
                     damage.push(DamageRect {
@@ -140,9 +140,6 @@ impl CommittedScene {
                 }
             }
         }
-
-        core::mem::swap(&mut self.prev_visuals, &mut self.scratch_visuals);
-        self.scratch_visuals.clear();
         let hit_order = build_hit_order(&self.layers, &samples, self.viewport);
         frame_fences.sort_unstable();
         frame_fences.dedup();

@@ -4,10 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
+use winit::platform::windows::{Win32Next, Win32OverlayHook, WindowExtWindows, set_hwnd_overlay_hook};
 
 use super::{
     clicks, cloak, dark_mode, hwnd, last_error, layered, pointer_position, press_point,
@@ -31,6 +31,7 @@ struct Input {
     /// Whether an active Windows 11 DWM system backdrop requires `WS_ACTIVECAPTION` asserted
     /// so DWM paints live material instead of its flat unfocused fallback.
     backdrop_active: Cell<bool>,
+    destroyed: Cell<bool>,
 }
 impl Input {
     fn track(&self) -> bool { self.input.get() == OverlayInput::Regions || self.follow.get().is_active() }
@@ -40,7 +41,7 @@ impl Input {
     #[allow(unsafe_code)]
     fn local(&self, mut point: POINT) -> (f32, f32) {
         // SAFETY: `self.hwnd` is a live window owned by this thread and `point` is a valid local `POINT`.
-        unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point); }
+        unsafe { rune_win32::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut point); }
         (point.x as f32 / self.scale.get(), point.y as f32 / self.scale.get())
     }
     fn hit(&self, point: (f32, f32)) -> bool {
@@ -64,8 +65,6 @@ impl Input {
         }
     }
 }
-
-const SUBCLASS_ID: usize = 0x52554e45;
 
 thread_local! {
     static INPUTS: RefCell<Vec<Rc<Input>>> = const { RefCell::new(Vec::new()) };
@@ -92,73 +91,50 @@ unsafe fn sync_nc_active(hwnd: HWND, active: bool) {
     }
 }
 
-#[allow(unsafe_code)]
-unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    let ptr = data as *const Input;
-    if message == WM_NCDESTROY {
-        // SAFETY: removes this subclass; if it was still installed, reclaims the ref `new` gave it.
-        unsafe {
-            if RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(ptr));
+struct OverlayHook(Rc<Input>);
+
+impl Win32OverlayHook for OverlayHook {
+    #[allow(unsafe_code)]
+    fn around_message(
+        &self,
+        raw_hwnd: isize,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        next: &mut Win32Next<'_>,
+    ) -> LRESULT {
+        let hwnd = raw_hwnd as HWND;
+        let input = &self.0;
+        match message {
+            WM_NCHITTEST => {
+                let p = POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 };
+                return if input.hit(input.local(p)) { HTCLIENT as LRESULT } else { HTTRANSPARENT as LRESULT };
             }
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-    // Hold a strong ref across `DefSubclassProc` so dropping `OverlayWindow` re-entrantly
-    // cannot free `Input` while this frame is still on the stack.
-    // SAFETY: `ptr` is the live `Rc<Input>` owned by the subclass until removal.
-    let input: Rc<Input> = unsafe {
-        Rc::increment_strong_count(ptr);
-        Rc::from_raw(ptr)
-    };
-    match message {
-        WM_NCHITTEST => {
-            let p = POINT { x: lparam as i16 as i32, y: (lparam >> 16) as i16 as i32 };
-            return if input.hit(input.local(p)) { HTCLIENT as LRESULT } else { HTTRANSPARENT as LRESULT };
-        }
-        WM_NCACTIVATE if input.backdrop_active.get() => {
-            // Let winit observe the genuine activation transition first without painting classic chrome.
-            // SAFETY: `hwnd` is a live window owned by this thread; `lparam = -1` suppresses
-            // classic non-client painting while forwarding the genuine `wparam` down the chain.
-            let _ = unsafe { DefSubclassProc(hwnd, WM_NCACTIVATE, wparam, -1) };
-            if wparam == 0 {
-                // Re-assert WS_ACTIVECAPTION in win32k/DWM directly, bypassing winit's WndProc,
-                // and return 1 (TRUE) so Win32 never blocks another window's activation.
-                // SAFETY: `hwnd` is a live window owned by this thread; calling `DefWindowProcW`
-                // directly updates DWM frame state without mutating winit's focus tracking.
-                let _ = unsafe { DefWindowProcW(hwnd, WM_NCACTIVATE, 1, -1) };
+            WM_NCACTIVATE if input.backdrop_active.get() => {
+                let _ = next.call_suppress_nc_paint();
+                if wparam == 0 {
+                    // Re-assert WS_ACTIVECAPTION in win32k/DWM directly, bypassing RuneWndProc,
+                    // and return 1 (TRUE) so Win32 never blocks another window's activation.
+                    // SAFETY: `hwnd` is a live window owned by this thread; calling `DefWindowProcW`
+                    // directly updates DWM frame state without mutating focus tracking.
+                    let _ = unsafe { DefWindowProcW(hwnd, WM_NCACTIVATE, 1, -1) };
+                }
+                return 1;
             }
-            return 1;
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
+                let down = message != WM_LBUTTONUP;
+                input.captured.set(down);
+                let point = (lparam as i16 as f32 / input.scale.get(), (lparam >> 16) as i16 as f32 / input.scale.get());
+                input.clicks.borrow_mut().push_back((down, point));
+            }
+            WM_CAPTURECHANGED => input.captured.set(false),
+            _ => {}
         }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => {
-            let down = message != WM_LBUTTONUP;
-            input.captured.set(down);
-            let point = (lparam as i16 as f32 / input.scale.get(), (lparam >> 16) as i16 as f32 / input.scale.get());
-            input.clicks.borrow_mut().push_back((down, point));
-        }
-        WM_CAPTURECHANGED => input.captured.set(false),
-        _ => {}
+        next.call()
     }
-    let refresh_theme = message == WM_SETTINGCHANGE && dark_mode::should_refresh_color_policy(lparam);
-    if message == WM_SETTINGCHANGE {
-        crate::platform::scroll_bars::notify_wm_setting_change();
-    }
-    #[cfg(feature = "windows-system-material")]
-    if matches!(message, WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
-        crate::system_material::windows::notify_wm_setting_change();
-    }
-    if refresh_theme {
-        dark_mode::with_system_theme_query_and_flush(|| {
-            crate::platform::accent::on_windows_setting_change();
-            // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
-            unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
-        })
-    } else {
-        if matches!(message, WM_SYSCOLORCHANGE | WM_THEMECHANGED) {
-            crate::platform::accent::on_windows_setting_change();
-        }
-        // SAFETY: forwards the unhandled message to the next procedure in this window's subclass chain.
-        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        self.0.destroyed.set(true);
     }
 }
 
@@ -190,15 +166,11 @@ impl OverlayWindow {
         let exclusion = if options.exclude_from_capture {
             if set_hwnd_exclude_from_capture(hwnd, true) { OverlaySupport::Requested } else { OverlaySupport::Failed }
         } else { OverlaySupport::Unknown };
-        let input = Rc::new(Input { hwnd, regions: RefCell::default(), scale: Cell::new(window.scale_factor() as f32), clicks: RefCell::default(), captured: Cell::new(false), visible: Cell::new(false), input: Cell::new(mode), follow: Cell::new(FollowMode::from_options(options)), level: options.level, fading: Cell::new(false), backdrop_active: Cell::new(false) });
-        let data = Rc::into_raw(input.clone());
-        // SAFETY: `data` is reclaimed exactly once, either by `Drop` or by `WM_NCDESTROY`,
-        // whichever succeeds in removing the subclass.
-        if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, data as usize) } == 0 {
-            // SAFETY: `SetWindowSubclass` failed, so no subclass took ownership of `data`; reclaim the `Rc` created by `into_raw` above.
-            unsafe { drop(Rc::from_raw(data)); }
-            return Err(format!("SetWindowSubclass failed: {}", last_error()));
+        let input = Rc::new(Input { hwnd, regions: RefCell::default(), scale: Cell::new(window.scale_factor() as f32), clicks: RefCell::default(), captured: Cell::new(false), visible: Cell::new(false), input: Cell::new(mode), follow: Cell::new(FollowMode::from_options(options)), level: options.level, fading: Cell::new(false), backdrop_active: Cell::new(false), destroyed: Cell::new(false) });
+        if !window.set_win32_overlay_hook(Some(Rc::new(OverlayHook(Rc::clone(&input))))) {
+            return Err("failed to attach Win32OverlayHook".into());
         }
+        dark_mode::ensure_theme_refresh_hook();
         press_point::install_hwnd(hwnd);
         touch_input::install_hwnd(hwnd);
         Ok(Self { input, observing: false, exclusion, watch: None, wake, keys: options.keys, layered_cpu })
@@ -300,7 +272,7 @@ impl OverlayWindow {
         let mut cloaked = 0u32;
         // SAFETY: DWMWA_CLOAKED writes one u32 into `cloaked`.
         let read = unsafe {
-            windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd, windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
+            rune_win32::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd, rune_win32::Win32::Graphics::Dwm::DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4)
         };
         if read >= 0 && cloaked != 0 { return Err(format!("Windows cloaked the overlay window (DWMWA_CLOAKED {cloaked:#x})")); }
         self.input.visible.set(true);
@@ -357,15 +329,10 @@ impl OverlayWindow {
     }
 }
 impl Drop for OverlayWindow {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
         self.hide();
-        // SAFETY: removes the subclass installed in `new`; if it was still installed (not already
-        // removed by `WM_NCDESTROY`), reclaims the `Rc` reference owned by the subclass.
-        unsafe {
-            if RemoveWindowSubclass(self.input.hwnd, Some(subclass), SUBCLASS_ID) != 0 {
-                drop(Rc::from_raw(Rc::as_ptr(&self.input)));
-            }
+        if !self.input.destroyed.get() {
+            let _ = set_hwnd_overlay_hook(self.input.hwnd as isize, None);
         }
     }
 }

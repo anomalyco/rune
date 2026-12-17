@@ -6,7 +6,7 @@ use super::caps::{
 };
 use super::state::{
     DecodedFrame, FIRST_FRAME_HOLD_MAX, FirstFrameHold, FirstFrameLatch, GST_CLOCK_TIME_NONE, GST_SECOND, LinuxMediaHost,
-    MISSING_GSTREAMER_HINT, PARK_IDLE, ResolvedSource, UNDRAWN_PAUSE, WorkerDrive,
+    MISSING_GSTREAMER_HINT, PARK_IDLE, UNDRAWN_PAUSE, WorkerDrive,
     WorkerDriveInput, check_first_frame_hold, decide_worker_drive, format_gst_error,
     format_missing_element_error, format_missing_library_error, gst_ns_to_secs, is_start_seek,
     next_due, normalize_duration_ns, percent_encode_file_path, run_linux_turn, sanitize_time,
@@ -75,9 +75,10 @@ impl LinuxMediaHost for MockGstHost {
 
     fn start_worker(
         &mut self,
-        _source: &ResolvedSource,
+        _source: &MediaSource,
         _headers: &[(String, String)],
         kind: Kind,
+        _video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<(), String> {

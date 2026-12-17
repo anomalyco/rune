@@ -28,7 +28,7 @@ impl<S: 'static> Runtime<S> {
                 handle.mark_closed(Some("parent window is closed".to_owned()));
             }
             for req in pending {
-                let Some((_, handle)) = req.take() else { continue };
+                let Some((_, handle)) = crate::window::spec::take_shared_window_request(&req) else { continue };
                 handle.mark_closed(Some("parent window is closed".to_owned()));
             }
             return false;
@@ -51,7 +51,7 @@ impl<S: 'static> Runtime<S> {
             );
         }
         for req in pending {
-            let Some((boxed, handle)) = req.take() else { continue };
+            let Some((boxed, handle)) = crate::window::spec::take_shared_window_request(&req) else { continue };
             let spec = match boxed.downcast::<SharedWindowSpec<S>>() {
                 Ok(spec) => *spec,
                 Err(_) => {

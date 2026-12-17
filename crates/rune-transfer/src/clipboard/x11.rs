@@ -1,12 +1,12 @@
 //! X11 multi-MIME clipboard protocol helpers (`TARGETS`, `SAVE_TARGETS`, `INCR`,
-//! `SelectionClear`) and live `x11rb` clipboard owner/reader under `#[cfg(x11)]`.
+//! `SelectionClear`) and live `libxcb` clipboard owner/reader under `#[cfg(x11)]`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use rune_core::fx::{FxHashMap, FxHashSet};
 
-use super::mime::{self, TEXT_ALIASES};
+use super::mime::{self, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, TEXT_ALIASES};
 use super::offer::{MIME_PASSWORD_HINT, SelectionKind, normalize_offered_types};
 
 /// Maximum foreign X11 target atoms cached dynamically beyond the pinned core protocol atoms.
@@ -169,14 +169,134 @@ pub(crate) const fn x11_selection_atom(
     }
 }
 
-/// Returns whether an X11 `SelectionClear` event revokes our window's `CLIPBOARD` ownership.
+/// Ordered plain-text targets probed directly when a legacy X11 owner rejects `TARGETS`.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) const X11_TEXT_PROBE_ORDER: [&str; 5] =
+    ["UTF8_STRING", MIME_TEXT_UTF8, MIME_TEXT_PLAIN, "STRING", "TEXT"];
+
+/// Whether the X11 `DISPLAY` environment value is present and non-empty.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_display_available(display: Option<&std::ffi::OsStr>) -> bool {
+    display.is_some_and(|value| !value.is_empty())
+}
+
+/// Returns whether `SAVE_TARGETS` should be advertised and handed off to `CLIPBOARD_MANAGER`
+/// on exit. Only non-secret `CLIPBOARD` selections participate; `PRIMARY` never does.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) const fn x11_should_save_targets(kind: SelectionKind, secret: bool) -> bool {
+    matches!(kind, SelectionKind::Clipboard) && !secret
+}
+
+/// Builds the X11 metadata atom list advertised in a `TARGETS` reply. Includes `SAVE_TARGETS`
+/// strictly when [`x11_should_save_targets`] allows it (non-secret `CLIPBOARD` only).
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_advertised_metadata_atoms(
+    kind: SelectionKind,
+    secret: bool,
+    targets: u32,
+    timestamp: u32,
+    multiple: u32,
+    save_targets: u32,
+) -> Vec<u32> {
+    let mut atoms = Vec::with_capacity(4);
+    atoms.extend_from_slice(&[targets, timestamp, multiple]);
+    if x11_should_save_targets(kind, secret) {
+        atoms.push(save_targets);
+    }
+    atoms
+}
+
+/// Returns the ICCCM property type atom for a `SelectionRequest` reply: `TEXT` replies advertise
+/// the concrete `UTF8_STRING` encoding atom, while all other targets echo themselves.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) const fn x11_reply_type_atom(
+    requested_target: u32,
+    text_atom: u32,
+    utf8_string_atom: u32,
+) -> u32 {
+    if requested_target == text_atom { utf8_string_atom } else { requested_target }
+}
+
+/// Encodes outgoing UTF-8 plain text into ISO-8859-1 bytes for an X11 `STRING` conversion.
+/// Returns `None` if the input is not valid UTF-8 or contains characters outside `U+0000..=U+00FF`
+/// so the owner cleanly declines `STRING` instead of labeling UTF-8 bytes as `STRING`.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_encode_string_target(utf8_bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(utf8_bytes).ok()?;
+    let mut out = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        if code > 0xFF {
+            return None;
+        }
+        out.push(code as u8);
+    }
+    Some(out)
+}
+
+/// Waits for an X11 worker write reply with atomic cancellation so a timed-out unclaimed write
+/// never executes late, while an already-claimed write finishes and returns its definitive result.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_wait_write_reply(
+    offer: &super::offer::ClipboardOffer,
+    cancelled: &std::sync::atomic::AtomicBool,
+    rx: &std::sync::mpsc::Receiver<Result<(), String>>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if cancelled.swap(true, Ordering::AcqRel) {
+                return rx.recv().unwrap_or_else(|_| {
+                    offer.fire_lost();
+                    Err("X11 clipboard write channel closed".into())
+                });
+            }
+            offer.fire_lost();
+            Err("X11 clipboard write timed out".into())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            cancelled.store(true, Ordering::Release);
+            offer.fire_lost();
+            Err("X11 clipboard write channel closed".into())
+        }
+    }
+}
+
+/// Normalizes legacy X11 `STRING` / `TEXT` ISO-8859-1 bytes to UTF-8 when a UTF-8 plain-text
+/// request falls back to a non-UTF-8 `STRING` or `TEXT` target. Explicit `"STRING"` format reads,
+/// valid UTF-8 payloads, and non-text targets are returned untouched.
+#[cfg_attr(not(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"), test)), allow(dead_code))]
+pub(crate) fn x11_normalize_text_bytes(
+    requested: &str,
+    matched_target: &str,
+    reply_is_string: bool,
+    bytes: Vec<u8>,
+) -> Vec<u8> {
+    if !mime::is_plain_text(requested) || requested.eq_ignore_ascii_case("STRING") {
+        return bytes;
+    }
+    if std::str::from_utf8(&bytes).is_ok() {
+        return bytes;
+    }
+    if matched_target.eq_ignore_ascii_case("STRING")
+        || matched_target.eq_ignore_ascii_case("TEXT")
+        || reply_is_string
+    {
+        return bytes.into_iter().map(char::from).collect::<String>().into_bytes();
+    }
+    bytes
+}
+
+/// Returns whether an X11 `SelectionClear` event revokes our window's owned selection.
 pub(crate) const fn x11_should_clear_ownership(
     selection: u32,
-    clipboard_atom: u32,
+    owned_selection: u32,
     owner: u32,
     our_window: u32,
 ) -> bool {
-    selection == clipboard_atom && owner == our_window
+    selection == owned_selection && owner == our_window
 }
 
 /// Incremental (`INCR`) chunk sender for large X11 `SelectionRequest` replies.
@@ -254,7 +374,10 @@ impl IncrReceiver {
     }
 }
 
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 mod protocol;
-#[cfg(x11)]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 pub(super) mod wire;
+#[cfg(test)]
+#[path = "x11_tests.rs"]
+mod tests;

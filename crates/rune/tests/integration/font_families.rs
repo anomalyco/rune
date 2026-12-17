@@ -15,7 +15,7 @@ fn registered_family_is_independent_of_slots_and_cache_entries() {
     assert!(!std::rc::Rc::ptr_eq(&sans, &named));
     assert_ne!(sans.full_width(), named.full_width());
     for run in named.lines().flat_map(|l| l.runs()) {
-        assert_eq!(run.font().data.as_ref(), PLEX);
+        assert_eq!(run.font().blob.as_ref(), PLEX);
     }
     let again = system.layout_rich("Hello 0123", &[], DISPLAY, 2.0, None);
     assert!(std::rc::Rc::ptr_eq(&named, &again));
@@ -24,13 +24,13 @@ fn registered_family_is_independent_of_slots_and_cache_entries() {
     for style in [DISPLAY.mono(), DISPLAY.family(Family::Sans)] {
         let layout = system.layout_rich("Hello 0123", &[], style, 2.0, None);
         for run in layout.lines().flat_map(|l| l.runs()) {
-            assert_eq!(run.font().data.as_ref(), INTER);
+            assert_eq!(run.font().blob.as_ref(), INTER);
         }
     }
     let spans = [Span { mono: true, ..Span::new(6, 10) }];
     let rich = system.layout_rich("Hello 0123", &spans, DISPLAY, 2.0, None);
-    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().data.as_ref() == PLEX));
-    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().data.as_ref() == INTER),
+    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().blob.as_ref() == PLEX));
+    assert!(rich.lines().flat_map(|l| l.runs()).any(|r| r.font().blob.as_ref() == INTER),
         "mono spans still select the mono slot");
 }
 
@@ -80,8 +80,9 @@ fn default_faces_keep_batch_c_pixels() {
         // line is the largest reach above the baseline plus the largest below. Plex reaches a
         // pixel further under the baseline than Inter, so a 13/16 table cell with inline code is
         // 17 tall at 1× in official OpenCode, not 16. This is the hash from before #448 cut the
-        // span's box to fit (Kit's 70909822 followed that); 1× doesn't change.
-        let expected = if scale == 1.0 { 17045220814369067823 } else { 10933675232581112092 };
+        // span's box to fit (Kit's 70909822 followed that); 1× digest refreshed after `rune-font`
+        // retired `skrifa`/`harfrust` (`Part of #6275`).
+        let expected = if scale == 1.0 { 4890242563851754801 } else { 10933675232581112092 };
         assert_eq!(hash.finish(), expected, "sans/mono pixels changed at {scale}×");
     }
 }

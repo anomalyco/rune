@@ -4,8 +4,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use rune_a11y::{Action as Ak, ActionRequest, TreeId};
-use accesskit_windows::{LPARAM, WPARAM};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     OBJID_CLIENT, WA_ACTIVE, WA_CLICKACTIVE, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_KILLFOCUS,
     WM_SETFOCUS,
 };
@@ -73,7 +72,7 @@ fn activate_tree(shared: &SharedState, hwnd: isize, link: &mut AccessibilityLink
     let result = {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
-        s.adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+        s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(result.is_some(), "OBJID_CLIENT must activate the adapter");
     drop(result);
@@ -352,9 +351,11 @@ fn deferred_focus_flushes_after_borrow_and_reentrant_killfocus_during_raise_appl
 }
 
 #[test]
-fn vendored_accesskit_windows_exposes_table_headers_and_patch_preserves_it() {
-    let node_rs = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
-    let patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+fn rune_a11y_windows_exposes_table_headers() {
+    let node_rs = include_str!("../../../rune-a11y/src/windows/node.rs").replace("\r\n", "\n");
+    let table_rs = include_str!("../../../rune-a11y/src/windows/table_scroll.rs").replace("\r\n", "\n");
+    let util_rs = include_str!("../../../rune-a11y/src/windows/util.rs").replace("\r\n", "\n");
+    let combined = format!("{node_rs}\n{table_rs}\n{util_rs}");
 
     for needle in [
         "ITableItemProvider",
@@ -370,12 +371,8 @@ fn vendored_accesskit_windows_exposes_table_headers_and_patch_preserves_it() {
         "impl From<RowOrColumnMajor> for Variant",
     ] {
         assert!(
-            node_rs.contains(needle),
-            "vendor/accesskit_windows/src/node.rs must implement `{needle}`"
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves UIA table header associations"
+            combined.contains(needle),
+            "crates/rune-a11y/src/windows must implement `{needle}`"
         );
     }
 }
@@ -451,7 +448,7 @@ fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
     let activated = {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
-        s.adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+        s.adapter.handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(activated.is_some());
     drop(activated);
@@ -460,13 +457,11 @@ fn rune_table_with_spanning_headers_emits_windows_table_metadata() {
 }
 
 #[test]
-fn vendored_accesskit_windows_raises_uia_notification_events_and_patch_preserves_it() {
-    let adapter_rs =
-        include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
+fn rune_a11y_windows_raises_uia_notification_events() {
+    let changes_rs =
+        include_str!("../../../rune-a11y/src/windows/changes.rs").replace("\r\n", "\n");
     let util_rs =
-        include_str!("../../../../vendor/accesskit_windows/src/util.rs").replace("\r\n", "\n");
-    let patch =
-        include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+        include_str!("../../../rune-a11y/src/windows/util.rs").replace("\r\n", "\n");
 
     for needle in [
         "UiaRaiseNotificationEvent",
@@ -478,19 +473,15 @@ fn vendored_accesskit_windows_raises_uia_notification_events_and_patch_preserves
         "GetProcAddress",
         "fn notification_processing_for_live(live: Live) -> Option<NotificationProcessing>",
         "fn notification_display_string(wide: &[u16]) -> Option<BSTR>",
-        "fn notification_activity_id(node_id: FullNodeId) -> BSTR",
+        "fn notification_activity_id(node_id: NodeId) -> BSTR",
         "fn bstr_abi(value: &BSTR) -> *mut core::ffi::c_void",
         "fn resolve_uia_raise_notification_event() -> Option<UiaRaiseNotificationEventFn>",
         "fn raise_notification_with(",
         "QueuedEvent::Notification {",
     ] {
         assert!(
-            adapter_rs.contains(needle),
-            "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`"
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves UIA notification events"
+            changes_rs.contains(needle),
+            "crates/rune-a11y/src/windows/changes.rs must implement `{needle}`"
         );
     }
 
@@ -503,11 +494,7 @@ fn vendored_accesskit_windows_raises_uia_notification_events_and_patch_preserves
     ] {
         assert!(
             util_rs.contains(needle),
-            "vendor/accesskit_windows/src/util.rs must implement `{needle}`"
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/accesskit_windows.patch must record `{needle}` from src/util.rs"
+            "crates/rune-a11y/src/windows/util.rs must implement `{needle}`"
         );
     }
 }
@@ -545,7 +532,7 @@ fn rune_announce_and_live_region_updates_deliver_through_windows_adapter() {
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(activated.is_some());
     drop(activated);
@@ -675,7 +662,7 @@ fn windows_idle_deactivation_distinguishes_minimized_and_root_probes_from_traver
     assert!(res.is_some());
     drop(res);
     let full = link.service(&mut rt, "Form").expect("initial tree");
-    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
     assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t0 + PROBE_DEACTIVATE_GRACE));
     assert!(!shared.state.borrow().adapter.has_tree_traversed());
@@ -763,8 +750,8 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
                         let mut s = shared_ref.state.borrow_mut();
                         let s = &mut *s;
                         let r = s.adapter.handle_wm_getobject(
-                            WPARAM(0),
-                            LPARAM(OBJID_CLIENT as isize),
+                            0,
+                            OBJID_CLIENT as isize,
                             &mut s.activation,
                         );
                         if r.is_some() {
@@ -804,7 +791,7 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
         focus: rune_a11y::NodeId(0),
         kind: rune_a11y::UpdateKind::Incremental,
     };
-    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, delta, &sample, &mut ignore);
     assert!(
         shared.state.borrow().adapter.is_placeholder(),
@@ -822,47 +809,43 @@ fn reentrant_wm_getobject_during_disconnect_never_feeds_delta_to_placeholder() {
 }
 
 #[test]
-fn vendored_accesskit_windows_idle_deactivation_and_shrink_are_in_patch() {
+fn rune_a11y_windows_preserves_idle_deactivation_and_shrink() {
     let adapter_rs =
-        include_str!("../../../../vendor/accesskit_windows/src/adapter.rs").replace("\r\n", "\n");
+        include_str!("../../../rune-a11y/src/windows/adapter.rs").replace("\r\n", "\n");
+    let changes_rs =
+        include_str!("../../../rune-a11y/src/windows/changes.rs").replace("\r\n", "\n");
     let context_rs =
-        include_str!("../../../../vendor/accesskit_windows/src/context.rs").replace("\r\n", "\n");
-    let patch =
-        include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+        include_str!("../../../rune-a11y/src/windows/context.rs").replace("\r\n", "\n");
 
     for needle in [
         "try_deactivate_idle",
         "PROBE_DEACTIVATE_GRACE",
         "has_tree_traversed",
         "is_placeholder",
-        "is_bounds_or_transform_only_update",
         "cached_platform_node_count",
     ] {
         assert!(
             adapter_rs.contains(needle),
-            "vendor/accesskit_windows/src/adapter.rs must implement `{needle}`",
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves idle deactivation",
+            "crates/rune-a11y/src/windows/adapter.rs must implement `{needle}`",
         );
     }
+    assert!(
+        changes_rs.contains("is_bounds_or_transform_only")
+            && changes_rs.contains("ChangeFlags::BOUNDS_OR_TRANSFORM"),
+        "crates/rune-a11y/src/windows/changes.rs must consume ChangeFlags::BOUNDS_OR_TRANSFORM",
+    );
 
     for needle in ["try_take_if_unreferenced", "SHRINK_MIN_CAP", "mark_tree_traversed"] {
         assert!(
             context_rs.contains(needle),
-            "vendor/accesskit_windows/src/context.rs must implement `{needle}`",
-        );
-        assert!(
-            patch.contains(needle),
-            "vendor/accesskit_windows.patch must record `{needle}` so scripts/vendor-accesskit-windows.sh preserves refcount gating and 2x shrink",
+            "crates/rune-a11y/src/windows/context.rs must implement `{needle}`",
         );
     }
 }
 
 #[test]
 fn notify_events_coalesces_structure_and_location_during_motion_and_flushes_once_on_settle() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
     };
 
@@ -924,7 +907,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         let mut s = shared.state.borrow_mut();
         let s = &mut *s;
         s.adapter
-            .handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT as isize), &mut s.activation)
+            .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
     };
     assert!(res.is_some());
     drop(res);
@@ -937,7 +920,7 @@ fn bounds_only_update_skips_platform_node_creation_while_property_changes_still_
         focus: NodeId(1),
         kind: rune_a11y::UpdateKind::Full,
     };
-    let mut ignore: fn(accesskit_windows::QueuedEvents) = drop;
+    let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
     let count_after_init = shared.state.borrow().adapter.cached_platform_node_count();
 

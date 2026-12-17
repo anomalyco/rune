@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use crate::edit::Affinity as EditAffinity;
-use crate::text::parley::Affinity;
+use crate::text::Affinity;
 use crate::{
     Block, CaretKind, CaretStyle, CodeBlockStyle, Color, Cx, El, Env, Family, FrameSnapshot, Link,
     PaintCommand, PaintTextRun, RichStyle, Runtime, TextEdit, TextGeometryLine, TextStyle, Tx, col,

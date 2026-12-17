@@ -16,17 +16,20 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use rune_core::com::{ComPtr, co_create};
 use rune_core::fx::FxHashMap;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx};
-use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG, TaskbarList};
-use windows::Win32::UI::WindowsAndMessaging::HICON;
-use windows::core::PCWSTR;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
+use rune_win32::Win32::UI::Shell::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_PAUSED, TBPFLAG};
+use rune_win32::Win32::UI::WindowsAndMessaging::HICON;
 
-use crate::taskbar::windows::{OverlayBadgeKind, overlay_payload, rasterize_badge_bgra};
-use crate::taskbar::{Taskbar, TaskbarProgress};
+use super::win_com::ComGuard;
+use super::win_com::shell::{CLSID_TASKBAR_LIST, ITaskbarList3};
 
-const SUBCLASS: usize = 0x5255_4e54;
+use crate::window::taskbar_types::{
+    OverlayBadgeKind, Taskbar, TaskbarProgress, overlay_payload, rasterize_badge_bgra,
+};
+use winit::platform::windows::WindowExtWindows;
 /// Maximum number of cached `(OverlayBadgeKind, size)` overlay icons before evicting old handles.
 const MAX_CACHED_ICONS: usize = 64;
 
@@ -36,7 +39,7 @@ struct OwnedIcon(isize);
 
 impl OwnedIcon {
     fn hicon(&self) -> HICON {
-        HICON(self.0 as *mut _)
+        self.0 as HICON
     }
 }
 
@@ -47,9 +50,7 @@ impl Drop for OwnedIcon {
             // exclusively by this wrapper; `ITaskbarList3::SetOverlayIcon` copies the icon data
             // synchronously, so destroying the handle once here on eviction or drop is safe.
             unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(
-                    self.0 as windows_sys::Win32::UI::WindowsAndMessaging::HICON,
-                );
+                rune_win32::Win32::UI::WindowsAndMessaging::DestroyIcon(self.0 as HICON);
             }
         }
     }
@@ -69,7 +70,7 @@ impl IconCache {
         }
         // An icon GDI couldn't make shows no badge, and is tried again the next time it's asked for.
         let Some(icon) = draw_badge(kind, size) else {
-            return HICON::default();
+            return std::ptr::null_mut();
         };
         if self.icons.len() >= MAX_CACHED_ICONS {
             self.icons.clear();
@@ -116,8 +117,19 @@ pub(crate) fn set(window: &winit::window::Window, state: Taskbar) {
     let Some(before) = before else { return };
     let reset = before.is_none();
     if reset {
-        // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY.
-        unsafe { windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0); }
+        struct ShownCleanup(isize);
+        impl Drop for ShownCleanup {
+            fn drop(&mut self) {
+                SHOWN.with(|s| s.try_borrow_mut().map(|mut s| s.remove(&self.0)).ok());
+            }
+        }
+        let cleanup = ShownCleanup(key);
+        window.set_win32_taskbar_button_created_hook(Some(Box::new(move |h| {
+            let _ = &cleanup;
+            if let Some(state) = SHOWN.with(|s| s.try_borrow().ok().and_then(|s| s.get(&h).cloned())) {
+                send(Job { hwnd: h, before: Taskbar::default(), state, reset: true });
+            }
+        })));
     }
     SHOWN.with_borrow_mut(|s| s.insert(key, state.clone()));
     send(Job { hwnd: key, before: before.unwrap_or_default(), state, reset });
@@ -128,8 +140,8 @@ fn send(job: Job) {
 }
 
 fn run(from: Receiver<Job>) {
-    // SAFETY: this thread's own single-threaded apartment, for the shell's object.
-    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() { return; }
+    // Declare apartment guard first so `list` drops before `CoUninitialize`.
+    let Ok(_com) = ComGuard::enter_sta() else { return };
     let started = crate::time::now();
     let Some(list) = list() else { return };
     eprintln!("rune: taskbar: the shell's object in {} µs off the UI thread", started.elapsed().as_micros());
@@ -156,7 +168,7 @@ fn run(from: Receiver<Job>) {
             }
         }
         for job in batch.drain(..) {
-            apply(&list, &mut icons, HWND(job.hwnd as *mut _), &job.before, &job.state);
+            apply(&list, &mut icons, job.hwnd as HWND, &job.before, &job.state);
         }
     }
 }
@@ -164,7 +176,7 @@ fn run(from: Receiver<Job>) {
 /// `Informational` flashes twice (`FLASHW_TRAY`), `Critical` flashes continuously until
 /// foreground (`FLASHW_TRAY | FLASHW_TIMERNOFG`), and `None` stops flashing (`FLASHW_STOP`).
 pub(crate) const fn flash_params(attention: Option<crate::Attention>) -> (u32, u32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{FLASHW_STOP, FLASHW_TIMERNOFG, FLASHW_TRAY};
     match attention {
         Some(crate::Attention::Informational) => (FLASHW_TRAY, 2),
         Some(crate::Attention::Critical) => (FLASHW_TRAY | FLASHW_TIMERNOFG, 0),
@@ -176,7 +188,7 @@ pub(crate) const fn flash_params(attention: Option<crate::Attention>) -> (u32, u
 /// foreground, `Critical` continuously until foreground), or stops flashing (`None`). Nothing
 /// flashes while Focus Assist (Do not disturb) holds notifications back, or for a window in front.
 pub(crate) fn flash(window: &winit::window::Window, attention: Option<crate::Attention>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx, GetForegroundWindow};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FlashWindowEx, GetForegroundWindow};
     let Some(hwnd) = super::hwnd(window) else { return };
     let (dw_flags, u_count) = flash_params(attention);
     // SAFETY: plain calls on a live window this thread owns.
@@ -190,24 +202,24 @@ pub(crate) fn flash(window: &winit::window::Window, attention: Option<crate::Att
 /// Whether the person takes notifications now: not in Focus Assist, a full-screen app, a
 /// presentation or the first hour after setup (`SHQueryUserNotificationState`).
 fn accepts_notifications() -> bool {
-    use windows_sys::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+    use rune_win32::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
     let mut state = 0;
     // SAFETY: fills `state`.
     unsafe { SHQueryUserNotificationState(&mut state) >= 0 && state == QUNS_ACCEPTS_NOTIFICATIONS }
 }
 
-fn list() -> Option<ITaskbarList3> {
+fn list() -> Option<ComPtr<ITaskbarList3>> {
     // SAFETY: the shell's taskbar object in this thread's apartment, initialised before use as
     // its contract asks.
     unsafe {
-        let list: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
-        list.HrInit().ok()?;
+        let list: ComPtr<ITaskbarList3> = co_create(&CLSID_TASKBAR_LIST, CLSCTX_INPROC_SERVER).ok()?;
+        (list.vtbl().base.base.HrInit)(list.as_raw()).ok().ok()?;
         Some(list)
     }
 }
 
 fn apply(
-    list: &ITaskbarList3,
+    list: &ComPtr<ITaskbarList3>,
     icons: &mut IconCache,
     hwnd: HWND,
     before: &Taskbar,
@@ -223,50 +235,29 @@ fn apply(
                 TaskbarProgress::Error => TBPF_ERROR,
             };
             // A paused or failed bar shows its value: full.
-            if matches!(state.progress, TaskbarProgress::Paused | TaskbarProgress::Error) { list.SetProgressValue(hwnd, 1, 1).ok(); }
-            list.SetProgressState(hwnd, flag).ok();
+            if matches!(state.progress, TaskbarProgress::Paused | TaskbarProgress::Error) {
+                let _ = (list.vtbl().SetProgressValue)(list.as_raw(), hwnd, 1, 1);
+            }
+            let _ = (list.vtbl().SetProgressState)(list.as_raw(), hwnd, flag);
         }
         if before.badge != state.badge {
             let (kind, description) = overlay_payload(state);
-            let icon = kind.map_or_else(HICON::default, |kind| badge_icon(icons, hwnd, kind));
+            let icon = kind.map_or_else(std::ptr::null_mut, |kind| badge_icon(icons, hwnd, kind));
             const EMPTY_WIDE: &[u16] = &[0];
             let wide_buf = (!description.is_empty())
                 .then(|| description.encode_utf16().chain([0]).collect::<Vec<u16>>());
-            let desc_ptr = PCWSTR(wide_buf.as_deref().map_or(EMPTY_WIDE.as_ptr(), <[u16]>::as_ptr));
-            list.SetOverlayIcon(hwnd, icon, desc_ptr).ok();
+            let desc_ptr = wide_buf.as_deref().map_or(EMPTY_WIDE.as_ptr(), <[u16]>::as_ptr);
+            let _ = (list.vtbl().SetOverlayIcon)(list.as_raw(), hwnd, icon, desc_ptr);
         }
     }
-}
-
-fn button_created() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows_sys::core::w!("TaskbarButtonCreated")) })
-}
-
-unsafe extern "system" fn procedure(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
-    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
-    if msg == WM_NCDESTROY {
-        SHOWN.with(|s| s.try_borrow_mut().map(|mut s| s.remove(&(hwnd as isize))).ok());
-        // SAFETY: removes this subclass from the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS) };
-    } else if msg == button_created() {
-        // A new button (Explorer restarted): it shows nothing until told again.
-        if let Some(state) = SHOWN.with(|s| s.try_borrow().ok().and_then(|s| s.get(&(hwnd as isize)).cloned())) {
-            send(Job { hwnd: hwnd as isize, before: Taskbar::default(), state, reset: true });
-        }
-    }
-    // SAFETY: passes every message on.
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
 /// The overlay icon for `kind` at the taskbar's small-icon size for `hwnd`'s scale.
 fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICON {
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    use rune_win32::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use rune_win32::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
     // SAFETY: reads the window's scale and a system metric.
-    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd.0).max(96)) }.max(16);
+    let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd).max(96)) }.max(16);
     icons.get_or_draw(kind, size)
 }
 
@@ -274,8 +265,8 @@ fn badge_icon(icons: &mut IconCache, hwnd: HWND, kind: OverlayBadgeKind) -> HICO
 /// (`10` reads `"9+"`) or an unnumbered red disc for [`OverlayBadgeKind::Dot`]. None when GDI
 /// can't make one (out of GDI objects or memory).
 fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
-    use windows_sys::Win32::Graphics::Gdi::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    use rune_win32::Win32::Graphics::Gdi::*;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
     if size <= 0 {
         return None;
     }
@@ -300,11 +291,11 @@ fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
             }
             let old = SelectObject(dc, text);
             let height = -(f64::from(size) * if label.len() > 1 { 0.62 } else { 0.78 }).round() as i32;
-            let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, windows_sys::core::w!("Segoe UI"));
+            let font = CreateFontW(height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, DEFAULT_PITCH as u32, rune_win32::core::w!("Segoe UI"));
             let old_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);
             SetTextColor(dc, 0x00FF_FFFF);
-            let mut rect = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
+            let mut rect = rune_win32::Win32::Foundation::RECT { left: 0, top: 0, right: size, bottom: size };
             DrawTextW(dc, label.as_mut_ptr(), label.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             GdiFlush();
             let cov: Vec<u8> = std::slice::from_raw_parts(text_bits.cast::<u8>(), n * 4).chunks_exact(4).map(|p| p[1]).collect();
@@ -337,7 +328,7 @@ fn draw_badge(kind: OverlayBadgeKind, size: i32) -> Option<OwnedIcon> {
 #[cfg(test)]
 mod tests {
     use super::{IconCache, MAX_CACHED_ICONS, draw_badge};
-    use crate::taskbar::windows::OverlayBadgeKind;
+    use crate::window::taskbar_types::OverlayBadgeKind;
 
     #[test]
     fn owned_icon_and_cache_reuse_and_evict_deterministically() {
@@ -345,29 +336,29 @@ mod tests {
         assert!(draw_badge(OverlayBadgeKind::Count(1), -1).is_none());
 
         let dot = draw_badge(OverlayBadgeKind::Dot, 16).expect("dot HICON");
-        assert!(!dot.hicon().0.is_null());
+        assert!(!dot.hicon().is_null());
         let count = draw_badge(OverlayBadgeKind::Count(3), 16).expect("count HICON");
-        assert!(!count.hicon().0.is_null());
+        assert!(!count.hicon().is_null());
         let overflow = draw_badge(OverlayBadgeKind::Count(10), 24).expect("9+ HICON");
-        assert!(!overflow.hicon().0.is_null());
+        assert!(!overflow.hicon().is_null());
         drop(dot);
         drop(count);
         drop(overflow);
 
         let mut cache = IconCache::default();
         let h_dot = cache.get_or_draw(OverlayBadgeKind::Dot, 16);
-        assert!(!h_dot.0.is_null());
-        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16).0, h_dot.0);
+        assert!(!h_dot.is_null());
+        assert_eq!(cache.get_or_draw(OverlayBadgeKind::Dot, 16), h_dot);
 
         let h_count = cache.get_or_draw(OverlayBadgeKind::Count(1), 16);
-        assert!(!h_count.0.is_null());
-        assert_ne!(h_count.0, h_dot.0);
+        assert!(!h_count.is_null());
+        assert_ne!(h_count, h_dot);
         assert_eq!(cache.icons.len(), 2);
 
         // Filling past MAX_CACHED_ICONS evicts and drops prior OwnedIcon handles cleanly.
         for size in 17..(17 + MAX_CACHED_ICONS as i32) {
             let h = cache.get_or_draw(OverlayBadgeKind::Dot, size);
-            assert!(!h.0.is_null());
+            assert!(!h.is_null());
         }
         assert!(cache.icons.len() <= MAX_CACHED_ICONS);
         assert_eq!(cache.icons.len(), 2);

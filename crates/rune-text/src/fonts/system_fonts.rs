@@ -206,8 +206,8 @@ pub(crate) struct Fallbacks {
     /// The locales the system's CJK fonts were looked up for (Windows), or whether they were
     /// loaded at all (elsewhere: `Some(None)`).
     cjk: Vec<Option<String>>,
-    /// The system UI text family was loaded for an unresolved font slot (Apple).
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+    /// The system UI text family was loaded for an unresolved font slot (Apple/Windows).
+    #[cfg_attr(not(any(windows, target_vendor = "apple")), allow(dead_code))]
     slot_fallback: bool,
     /// The symbol families were loaded (elsewhere than Windows, where each comes on its own).
     #[cfg_attr(windows, allow(dead_code))]
@@ -336,8 +336,8 @@ impl TextSystem {
         }
         let _fallback = crate::profile::TextStageScope::enter(crate::profile::TextStage::SystemFallback);
         #[cfg(windows)]
-        // Windows' fallback for Latin; `asked` is otherwise never given ASCII.
-        if self.fallbacks.asked.insert('A') {
+        if !self.fallbacks.slot_fallback && !self.fallbacks.symbols {
+            self.fallbacks.slot_fallback = true;
             let locale = self.language.as_ref().map(|l| l.to_string());
             self.add_symbol_files(direct_write::fallback_files(&['A'], locale.as_deref()));
         }

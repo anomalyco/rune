@@ -9,7 +9,7 @@ use crate::platform::embed_frame::{EmbedDamage, EmbedSurfaceEvent};
 use crate::render::{Gpu, Renderer};
 use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::{AppSpec, runtime_for_configured};
+use crate::app::{AppSpec, runtime_for_configured};
 
 use super::{AttachedSurface, EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 

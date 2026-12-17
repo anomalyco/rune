@@ -3,7 +3,7 @@ use crate::{App, AppSpec};
 
 mod display;
 mod erased;
-mod limits;
+pub(crate) mod limits;
 mod options;
 mod resize_edges;
 mod shared;
@@ -16,6 +16,9 @@ pub use resize_edges::ResizeEdges;
 pub use shared::SharedWindowSpec;
 pub use transient::{TransientOutcome, TransientParent};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use shared::new_shared_window_request;
+pub(crate) use shared::take_shared_window_request;
 pub(crate) use transient::TransientSpec;
 #[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 pub(crate) use transient::is_valid_wayland_handle;
@@ -27,7 +30,7 @@ pub(crate) use display::macos_visible_frame_to_work_area;
 pub(crate) use display::native_bounds_for;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) use erased::flatten;
-pub(crate) use erased::{has_opened, take_opened, validate};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))] pub(crate) use erased::{has_opened, take_opened, validate};
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(unused_imports))]
 pub(crate) use erased::flatten_with_overlays;
 pub(crate) use limits::WindowSizeLimits;
@@ -207,6 +210,8 @@ impl<S: 'static> WindowSpec<S> {
         /// let _ = spec;
         /// ```
         keep_awake(keep_awake: bool);
+        /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`].
+        inhibit_shortcuts(inhibit: bool);
         /// Initial mobile system chrome preferences, like [`App::system_chrome`].
         system_chrome(chrome: crate::SystemChrome);
         /// Preferred native light or dark chrome for this window, like [`App::color_scheme`].
@@ -252,6 +257,9 @@ impl<S: 'static> WindowSpec<S> {
         tab_visits_controls(on: bool);
         /// Release this window's GPU device and renderer when it closes, like `App::release_gpu_when_closed`.
         release_gpu_when_closed();
+        /// Release this window's GPU device, renderer, and surface after it stays minimized for
+        /// `after`, like [`App::release_gpu_when_minimized`].
+        release_gpu_when_minimized(after: std::time::Duration);
         /// Sets how this window responds to GPU device loss or uncaptured errors, like
         /// [`App::gpu_loss_policy`].
         ///
@@ -640,13 +648,22 @@ impl<S: 'static> WindowSpec<S> {
     }
     #[inline]
     fn flush_pending_options(&mut self) {
-        self.options.apply_pending_extra(
+        if let Some(after) = self.options.apply_pending_extra(
             &mut self.app.macos_window,
             &mut self.app.windows_window,
             &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
-        );
+        ) {
+            self.app.rest_after = after;
+        }
+    }
+    /// How long this window stays idle after presenting before giving back unused caches (default `2 s`), like [`App::rest_after`].
+    #[inline]
+    pub fn rest_after(mut self, after: std::time::Duration) -> Self {
+        self.flush_pending_options();
+        self.app = self.app.rest_after(after);
+        self
     }
     /// AppKit native window policy, like [`App::macos_window`]. Ignored on other platforms.
     ///
@@ -736,14 +753,16 @@ impl<S: 'static> WindowSpec<S> {
     /// `modal` settings unless `options` sets them explicitly.
     #[inline]
     pub fn options(mut self, options: WindowOptions) -> Self {
-        options.apply_to(
+        if let Some(after) = options.apply_to(
             &mut self.options,
             &mut self.app.macos_window,
             &mut self.app.windows_window,
             &mut self.app.linux_window,
             &mut self.app.resize_edges,
             &mut self.app.transient,
-        );
+        ) {
+            self.app.rest_after = after;
+        }
         self.app.placement.override_from_options(&self.options);
         self
     }
@@ -768,3 +787,6 @@ impl<S: 'static> WindowSpec<S> {
 #[cfg(test)]
 #[path = "spec_tests.rs"]
 mod tests;
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) use display::resize_direction;

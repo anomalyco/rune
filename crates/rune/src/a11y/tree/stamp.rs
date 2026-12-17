@@ -1,6 +1,8 @@
 //! Cheap `O(1)` / watched-node stamp hashing used by `tree::update_core` and `tree::urgent` to
 //! short-circuit unchanged accessibility turns with zero heap allocations.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use std::ops::Range;
 
 use super::super::text;
@@ -250,8 +252,9 @@ fn fold_urgent_a11y_prop(
             invalid,
             required,
             multiselectable,
+            disabled_pressable,
         ) = more.map_or(
-            (false, false, None, false, false, false, false, false, false, false, false),
+            (false, false, None, false, false, false, false, false, false, false, false, false),
             |m| {
                 (
                     m.proxy.focused,
@@ -261,10 +264,11 @@ fn fold_urgent_a11y_prop(
                     m.range.is_some(),
                     m.active.is_some(),
                     m.current.is_some(),
-                    m.busy,
+                    m.busy(),
                     m.invalid(),
                     m.required(),
                     m.multiselectable(),
+                    m.disabled_pressable(),
                 )
             },
         );
@@ -285,7 +289,8 @@ fn fold_urgent_a11y_prop(
             || busy
             || invalid
             || required
-            || multiselectable;
+            || multiselectable
+            || disabled_pressable;
         if !proxy_focused && !proxy_modal && live.is_none() && !has_interactive_state {
             return;
         }
@@ -321,7 +326,8 @@ fn fold_urgent_a11y_prop(
             | (u64::from(busy) << 12)
             | (u64::from(invalid) << 13)
             | (u64::from(required) << 14)
-            | (u64::from(multiselectable) << 15);
+            | (u64::from(multiselectable) << 15)
+            | (u64::from(disabled_pressable) << 16);
         *h = mix(mix(*h, n.id.0), flags);
         if let Some(m) = more {
             if let Some(v) = m.value.as_deref() {

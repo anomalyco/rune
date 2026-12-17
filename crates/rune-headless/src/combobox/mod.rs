@@ -9,10 +9,17 @@ use std::rc::Rc;
 
 use rune::machine::Effects;
 mod builder;
+mod chips;
 
 use rune::{Key, KeyEvent, Mods, TextEdit, Tx};
 
 pub use self::builder::{Combobox, ErasedCombobox};
+pub use self::chips::{
+    ComboboxChipKeyOutcome, ComboboxChipRemove, ComboboxChipState, ComboboxLabels,
+    combobox_dir_probe, handle_combobox_chip_key, handle_combobox_chip_key_with,
+    handle_combobox_search_preview_key, handle_combobox_trigger_chip_key,
+    handle_combobox_trigger_chip_key_with,
+};
 use crate::list_nav::{NavAction, NavPolicy};
 
 /// One selectable option inside a [`Combobox`].
@@ -49,6 +56,7 @@ impl ComboboxOption {
 pub struct ComboboxState {
     pub(super) search: TextEdit,
     phase: ComboboxPhase,
+    focused_chip: Option<String>,
 }
 
 /// Phase of a [`ComboboxState`] machine.
@@ -88,6 +96,19 @@ impl ComboboxState {
     pub fn search(&self) -> &TextEdit { &self.search }
     /// Returns a mutable reference to the search input [`TextEdit`] state (for [`El::on_edit`]).
     pub fn search_mut(&mut self) -> &mut TextEdit { &mut self.search }
+    /// The selected chip ID that currently holds roving keyboard focus, if any.
+    pub fn focused_chip(&self) -> Option<&str> { self.focused_chip.as_deref() }
+    /// Updates the focused multi-select chip ID directly (clearing it with `None`).
+    pub fn set_focused_chip(&mut self, id: Option<String>) { self.focused_chip = id; }
+    /// Synchronizes [`Self::focused_chip`] from a chip element's `on_focus_change` callback
+    /// without letting an outgoing chip's blur clear a newer chip's focus.
+    pub fn sync_focused_chip(&mut self, id: &str, focused: bool) {
+        if focused {
+            self.focused_chip = Some(id.to_owned());
+        } else if self.focused_chip.as_deref() == Some(id) {
+            self.focused_chip = None;
+        }
+    }
     /// The row the keys or the pointer chose, while open.
     pub fn active(&self) -> Option<&str> {
         match &self.phase {
@@ -104,18 +125,25 @@ impl ComboboxState {
             (ComboboxPhase::Closed, ComboboxEvent::Toggle { current }) => {
                 self.search.clear();
                 self.search.focused = true;
+                self.focused_chip = None;
                 self.phase = ComboboxPhase::Open { highlight: current.map(str::to_owned) };
                 current.map_or(Effects::none(), |id| Effects::one(ComboboxEffect::Reveal(id.to_owned())))
             }
             (ComboboxPhase::Open { .. }, ComboboxEvent::Toggle { .. } | ComboboxEvent::Close) => {
                 self.phase = ComboboxPhase::Closed;
                 self.search.focused = false;
+                self.focused_chip = None;
                 self.search.cancel_composition();
                 self.search.break_history_group();
                 Effects::none()
             }
+            (ComboboxPhase::Closed, ComboboxEvent::Close) => {
+                self.focused_chip = None;
+                Effects::none()
+            }
             (ComboboxPhase::Open { highlight }, ComboboxEvent::Edited) => {
                 *highlight = None;
+                self.focused_chip = None;
                 Effects::none()
             }
             (ComboboxPhase::Open { highlight }, ComboboxEvent::Highlight { id, reveal }) => {
@@ -134,14 +162,17 @@ impl ComboboxState {
     /// Resolves the active option's index into `options` from `filtered` indices: the explicit
     /// [`Self::active`] highlight when present and enabled, else the first enabled filtered row.
     pub fn active_index(&self, options: &[ComboboxOption], filtered: &[usize]) -> Option<usize> {
-        if let Some(index) = filtered
-            .iter()
-            .copied()
-            .find(|&i| !options[i].disabled && Some(options[i].id.as_str()) == self.active())
-        {
+        if let Some(index) = filtered.iter().copied().find(|&i| {
+            options
+                .get(i)
+                .is_some_and(|opt| !opt.disabled && Some(opt.id.as_str()) == self.active())
+        }) {
             return Some(index);
         }
-        filtered.iter().copied().find(|&i| !options[i].disabled)
+        filtered
+            .iter()
+            .copied()
+            .find(|&i| options.get(i).is_some_and(|opt| !opt.disabled))
     }
 }
 
@@ -496,8 +527,8 @@ pub fn on_combobox_option_hover(
     choices: &[usize],
     visible_index: usize,
 ) {
-    if let Some(&orig) = choices.get(visible_index) {
-        state.step(ComboboxEvent::Highlight { id: options[orig].id.clone(), reveal: false });
+    if let Some(opt) = choices.get(visible_index).and_then(|&orig| options.get(orig)) {
+        state.step(ComboboxEvent::Highlight { id: opt.id.clone(), reveal: false });
     }
 }
 
@@ -589,6 +620,9 @@ pub struct ComboboxOptionState<'a> {
     pub selected: bool,
 }
 
+
+#[cfg(test)]
+mod chips_tests;
 
 #[cfg(test)]
 #[path = "../combobox_tests.rs"]

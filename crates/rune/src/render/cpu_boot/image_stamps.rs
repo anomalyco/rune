@@ -7,9 +7,10 @@
 //! `ImageStamps` observes `(page_id, content_gen)` monotonically and caches exact RGBA texel
 //! digests per `(page_id, content_gen, width, data_len, crop)`.
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_core::fx::FxHashMap;
 
 use super::{Image, Scene};
 use crate::render::Instance;
@@ -97,7 +98,7 @@ pub(crate) struct ImageStampStats {
 #[derive(Default)]
 pub(super) struct ImageStamps {
     observed: Vec<ObservedPage>,
-    entries: HashMap<CropKey, CachedDigest>,
+    entries: FxHashMap<CropKey, CachedDigest>,
     stamp: u64,
     #[cfg(test)]
     bytes_hashed: AtomicU64,
@@ -251,7 +252,7 @@ impl ImageStamps {
         scene: &Scene<'_>,
         i: &Instance,
         h: u64,
-        misses: &Mutex<HashMap<CropKey, u64>>,
+        misses: &Mutex<FxHashMap<CropKey, u64>>,
     ) -> u64 {
         let Some(page) = scene.images.get(i.params[0] as usize) else {
             return mix(h, MISSING_PAGE_TAG);
@@ -315,7 +316,7 @@ impl ImageStamps {
     }
 
     /// Absorbs misses collected during parallel [`Self::hash_image_shared`] hashing.
-    pub(super) fn absorb_misses(&mut self, misses: HashMap<CropKey, u64>) {
+    pub(super) fn absorb_misses(&mut self, misses: FxHashMap<CropKey, u64>) {
         for (key, digest) in misses {
             self.insert(key, digest);
         }

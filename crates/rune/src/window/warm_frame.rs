@@ -28,7 +28,7 @@ pub(in crate::window) struct WarmInstances {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn ensure_normal_thread_priority() {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL};
     // SAFETY: pseudo-handle for the calling `rune-gpu-window` handover thread.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) };
 }

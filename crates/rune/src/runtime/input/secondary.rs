@@ -129,8 +129,7 @@ impl RuntimeCore {
         for index in focus::ancestor_indices(&self.tree.nodes, Some(start)) {
             let n = &self.tree.nodes[index];
             if self.subtree_exiting(index) || !self.allowed(index) { break; }
-            let disabled_input = n.input.is_some() && self.node_disabled(index);
-            if !disabled_input && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
+            if !self.node_disabled(index) && (n.handlers.on_secondary_press.is_some() || self.secondary_link_at(index, x, y).is_some()) {
                 return Some(&n.path);
             }
             // A text field's own menu (`field_menu`) or an explicitly opted-in `El::image_menu`
@@ -305,6 +304,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.record_raw_pointer_button(crate::PointerButton::Secondary, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return;
         }
         let (x, y) = self.locked_point(x, y);
@@ -314,13 +314,14 @@ impl RuntimeCore {
         let prev_pos = self.pointer.pos;
         self.pointer.pos = Some((x, y));
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { self.pointer.clear_press_clicks(); return; }
+        if self.pointer.autoscroll_press(crate::PointerButton::Secondary) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
         self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
         self.dismiss_help();
         if let Some(i) = self.modal_blocking_point(x, y) {
+            let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
             self.pointer.clear_tint();
             let modal = self.tree.nodes[i].handlers.modal.as_ref();
@@ -346,6 +347,7 @@ impl RuntimeCore {
         self.tint_down(x, y, crate::PointerButton::Secondary);
         let had_press_held = self.pointer.press.is_held();
         let secondary_drag = self.secondary_drag_down(x, y, touch, activation);
+        if !secondary_drag { let _ = self.disarm_space_for_pointer(None); }
         let path = self.secondary_target_for(x, y, touch).map(str::to_owned);
         let i = path.as_ref().and_then(|p| self.tree.find_path(p, |_| true));
         if !secondary_drag
@@ -429,9 +431,7 @@ impl RuntimeCore {
         };
         let d = self.down_drag(di, x, y, clicks, touch);
         let drag_handler = self.tree.nodes[di].handlers.on_drag.clone();
-        if drag_handler.is_some() {
-            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Secondary), activation);
-        }
+        let has_drag = drag_handler.is_some();
         let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Secondary, (x, y), now, false, None)
             .drag_handler(drag_handler)
             .activation(activation)
@@ -440,6 +440,9 @@ impl RuntimeCore {
         held.touch = touch;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag {
+            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Secondary), activation);
+        }
         true
     }
 
@@ -466,10 +469,9 @@ impl RuntimeCore {
         };
         let Some(i) = self.live(path) else { return "" };
         let n = &self.tree.nodes[i];
-        if n.input.is_some() && self.node_disabled(i) { return ""; }
-        if matches!(link, Some(capture::SecondaryLink::Explicit(_)))
-            || n.handlers.on_secondary_press.is_some()
-            || (!self.node_disabled(i) && self.has_image_menu(i))
+        let disabled = self.node_disabled(i);
+        if n.input.is_some() && disabled { return ""; }
+        if !disabled && (matches!(link, Some(capture::SecondaryLink::Explicit(_))) || n.handlers.on_secondary_press.is_some() || self.has_image_menu(i))
             || self.selection_menu_provider(i).is_some()
         {
             return "app";
@@ -559,7 +561,7 @@ impl RuntimeCore {
         {
             let i = self.tree.find_path(&path, |_| true);
             let point = i.map_or(
-                PointerEvent { x, y, w: 0.0, h: 0.0, window_x: x, window_y: y, pressing: self.pointer.any_button_down(), telemetry: self.pointer.current_telemetry() },
+                PointerEvent::from_parts(x, y, 0.0, 0.0, x, y, self.pointer.any_button_down(), self.pointer.current_telemetry()),
                 |i| self.pointer_event(i, x, y),
             ).with_touch(from_touch);
             let link = i.and_then(|i| self.secondary_link_kind_at(i, x, y));
@@ -673,6 +675,7 @@ impl RuntimeCore {
                 if self.tree.nodes[i].handlers.on_secondary_press.is_none() && self.editable_field_menu(i) {
                     return self.field_menu(app, path, up, Some(up), touch, one);
                 }
+                if self.node_disabled(i) { return false; }
                 let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() else { return false };
                 log_event!(self, "secondary press {path}");
                 one.press_clicks = self.count_secondary_press(&path, up, touch, had_press_held, true);
@@ -720,7 +723,7 @@ impl RuntimeCore {
                     x = x.clamp(fx0, fx1);
                     y = y.clamp(fy0, fy1);
                 }
-                if let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
+                if !self.node_disabled(active) && let Some(f) = self.tree.nodes[active].handlers.on_secondary_press.clone() {
                     let path = self.tree.nodes[active].path.clone();
                     let point = self.pointer_event(active, x, y).with_mouse();
                     log_event!(self, "secondary press {path}");
@@ -752,8 +755,7 @@ impl RuntimeCore {
         for _ in 0..len {
             let Some(n) = self.tree.nodes.get(index) else { break };
             if !self.allowed(index) { break; }
-            let disabled_input = n.input.is_some() && self.node_disabled(index);
-            if !disabled_input && let Some(f) = n.handlers.on_secondary_press.clone() {
+            if !self.node_disabled(index) && let Some(f) = n.handlers.on_secondary_press.clone() {
                 let path = n.path.clone();
                 let point = self.pointer_event(index, x, y).with_mouse();
                 log_event!(self, "secondary press {path}");

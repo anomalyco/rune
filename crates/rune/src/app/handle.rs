@@ -171,6 +171,14 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn is_minimized(&self) -> Option<bool> { self.shared.core.is_minimized() }
 
+    /// Identity of the live GPU adapter currently backing this app's window, or `None` when
+    /// drawing on `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is
+    /// released or lost. Safe to call from any thread.
+    #[inline]
+    pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        self.shared.core.gpu_adapter_info()
+    }
+
     /// Why the window couldn't be created last time (no display, no GPU adapter or device),
     /// until a later creation succeeds. Needs `keep_running` or `windowless` to stay alive.
     #[inline]
@@ -198,6 +206,22 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn memory(&self) -> Option<super::IslandMemory> {
         sample_primary_memory_core(&self.shared.core)
+    }
+
+    /// Requests an immediate WebGPU swap-buffer release on this app's primary web canvas.
+    ///
+    /// When the canvas is visible and currently holds multiple swap-chain buffers on a WebGPU
+    /// surface, Rune schedules a single uncapped `requestAnimationFrame` that synchronously
+    /// unconfigures, reconfigures, and repaints the canvas to drop spare swap buffers without
+    /// waking [`AppSpec::poll`](crate::AppSpec::poll). When the canvas is already hidden,
+    /// occluded, or zero-sized, its WebGPU surface is unconfigured directly without scheduling
+    /// `requestAnimationFrame`. Safe no-op on native targets, after close/unmount, on WebGL2 or
+    /// CPU 2D canvases, on single-buffer surfaces, or when
+    /// `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` disables release.
+    #[inline]
+    pub fn release_surface_buffers(&self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.shared.core.request_release_surface_buffers();
     }
 
     /// Change the state from this thread: `f` runs on the UI thread, in call order, even while no
@@ -301,7 +325,7 @@ impl<S: 'static> AppHandle<S> {
         on_event: impl FnMut(crate::DesktopPointerEvent) + Send + 'static,
     ) -> Result<crate::DesktopPointerSubscription, crate::DesktopPointerError> {
         check_running_for_desktop_pointer(&self.shared.core)?;
-        crate::desktop_pointer::observe_desktop_pointer(on_event)
+        super::shell_hooks::observe_desktop_pointer(on_event)
     }
 }
 
@@ -337,7 +361,7 @@ fn lock_session_core(
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
-        let handle = crate::session_lock::hub().push_lock(on_event);
+        let handle = super::shell_hooks::session_lock_push_lock(on_event);
         core.wake();
         handle
     }
@@ -347,7 +371,7 @@ fn lock_session_core(
 fn unlock_session_core(core: &super::SharedCore) {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
-        crate::session_lock::hub().push_unlock(None);
+        super::shell_hooks::session_lock_push_unlock();
         core.wake();
     }
     #[cfg(any(target_arch = "wasm32", target_os = "android"))]

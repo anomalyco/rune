@@ -1,0 +1,330 @@
+//! Horizontal sticky-band fades under [`crate::ScrollFade::below_sticky`].
+use super::*;
+
+/// Pre-band paint clip edges preserved for sticky children of `parent` while scrolled siblings
+/// clip and fade against the stuck header or leading/trailing frozen column group.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::runtime) struct StickyBand {
+    pub parent: usize,
+    pub top: Option<f32>,
+    pub left: Option<f32>,
+    pub right: Option<f32>,
+}
+
+/// Looks up `parent`'s active [`StickyBand`] in `O(1)` when it is the most recently pushed
+/// parent (the hot path for sibling cells) and `O(log n)` otherwise via sorted binary search.
+#[inline]
+pub(in crate::runtime) fn sticky_band_for(bands: &[StickyBand], parent: usize) -> Option<StickyBand> {
+    let &last = bands.last()?;
+    if last.parent == parent {
+        return Some(last);
+    }
+    if parent > last.parent {
+        return None;
+    }
+    bands
+        .binary_search_by_key(&parent, |b| b.parent)
+        .ok()
+        .map(|idx| bands[idx])
+}
+
+/// Inserts or merges `band` into `bands`, maintaining ascending `parent` order with `O(1)`
+/// amortized push/merge during monotonic pre-order walks.
+#[inline]
+pub(in crate::runtime) fn upsert_sticky_band(bands: &mut Vec<StickyBand>, band: StickyBand) {
+    if let Some(last) = bands.last_mut() {
+        if last.parent == band.parent {
+            if band.top.is_some() {
+                last.top = band.top;
+            }
+            if band.left.is_some() {
+                last.left = band.left;
+            }
+            if band.right.is_some() {
+                last.right = band.right;
+            }
+            return;
+        }
+        if band.parent > last.parent {
+            bands.push(band);
+            return;
+        }
+    } else {
+        bands.push(band);
+        return;
+    }
+    match bands.binary_search_by_key(&band.parent, |b| b.parent) {
+        Ok(idx) => {
+            let cur = &mut bands[idx];
+            if band.top.is_some() {
+                cur.top = band.top;
+            }
+            if band.left.is_some() {
+                cur.left = band.left;
+            }
+            if band.right.is_some() {
+                cur.right = band.right;
+            }
+        }
+        Err(idx) => bands.insert(idx, band),
+    }
+}
+
+impl RuntimeCore {
+    /// Whether node `i` must defer `soft_fade_isolate` so an enclosing horizontal
+    /// [`crate::ScrollFade::below_sticky`] viewport's side fade reaches a descendant
+    /// [`crate::El::sticky_left`] / [`crate::El::sticky_right`] row intact for
+    /// [`Self::fade_beside_sticky`] to inset the band clip/fade and exempt stuck cells.
+    ///
+    /// Restricted strictly to ancestors between an active horizontal `below_sticky` scroll viewport
+    /// and a physical left/right sticky descendant owned by that same viewport, on a side currently
+    /// carrying horizontal fade and hidden scroll extent. Unrelated scrollers, outer wrappers of
+    /// nested horizontal scrollers, and vertical-only sticky/held subtrees retain fade isolation.
+    pub(in crate::runtime) fn defers_soft_fade_to_sticky_x(
+        &self,
+        i: usize,
+        fade: [f32; 4],
+    ) -> bool {
+        if (fade[0] == 0.0 && fade[2] == 0.0) || !self.scroll.sticky_frame.has_below_sticky_x() {
+            return false;
+        }
+        let mask = self.scroll.sticky_frame.sticky_x_ancestor_mask(i);
+        let want_left = fade[0] != 0.0 && (mask & 1) != 0;
+        let want_right = fade[2] != 0.0 && (mask & 2) != 0;
+        if !want_left && !want_right {
+            return false;
+        }
+        let Some(viewport) =
+            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+                .find(|&a| {
+                    let nd = &self.tree.nodes[a];
+                    nd.scroll.is_some() && nd.scroll_axes.x()
+                })
+        else {
+            return false;
+        };
+        let vp_node = &self.tree.nodes[viewport];
+        let edges = vp_node.scroll_edges;
+        if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
+            return false;
+        }
+        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+            return false;
+        };
+        if st.x.max <= 0.0 {
+            return false;
+        }
+        let (left_hidden, right_hidden) = match st.x.flow {
+            crate::el::Flow::Ltr => (st.x.offset, (st.x.max - st.x.offset).max(0.0)),
+            crate::el::Flow::Rtl => ((st.x.max - st.x.offset).max(0.0), st.x.offset),
+        };
+        (want_left && !edges.fade_style.end_only && left_hidden > 0.0)
+            || (want_right && right_hidden > 0.0)
+    }
+
+    /// Under [`crate::ScrollFade::below_sticky`], insets the horizontal paint clip and fade of
+    /// `row` to the inner edges of any direct [`crate::El::sticky_left`] /
+    /// [`crate::El::sticky_right`] children currently stuck against their horizontal scroll
+    /// viewport. Scrolled siblings fade smoothly into the frozen group and clip cleanly behind
+    /// translucent frozen cells, while the stuck children restore the viewport's outer paint clip
+    /// from [`StickyBand`] and stay unfaded.
+    #[inline]
+    pub(in crate::runtime) fn fade_beside_sticky(&mut self, row: usize, s: f32) {
+        self.fade_beside_sticky_at_scale(row, s, None, true);
+    }
+
+    /// Like [`Self::fade_beside_sticky`], parameterized for isolated scaled walks
+    /// (`scale_ratio = Some(ratio)`, `record_band = false`) so scaled captures apply the exact
+    /// same horizontal band clips and fades to scrolled siblings without mutating live
+    /// `sticky_bands`.
+    pub(in crate::runtime) fn fade_beside_sticky_at_scale(
+        &mut self,
+        row: usize,
+        s: f32,
+        scale_ratio: Option<f32>,
+        record_band: bool,
+    ) {
+        if !self.scroll.sticky_frame.has_below_sticky_x()
+            || !self.scroll.sticky_frame.is_ancestor(row)
+        {
+            return;
+        }
+        let row_frame = self.scroll.sticky_frame[row];
+        if !row_frame[4].is_finite() || !row_frame[5].is_finite() {
+            return;
+        }
+        let inh = self.paint.inh_scratch[row];
+        let cold_in = self.paint.inh_cold_of(&inh);
+        if cold_in.paint_fade[0] == 0.0 && cold_in.paint_fade[2] == 0.0 {
+            return;
+        }
+        let Some(viewport) = std::iter::successors(Some(row), |&a| self.tree.nodes[a].parent())
+            .find(|&a| {
+                let nd = &self.tree.nodes[a];
+                nd.scroll.is_some() && nd.scroll_axes.x()
+            })
+        else {
+            return;
+        };
+        let vp_node = &self.tree.nodes[viewport];
+        let edges = vp_node.scroll_edges;
+        if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
+            return;
+        }
+        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+            return;
+        };
+        if st.x.max <= 0.0 {
+            return;
+        }
+        let (left_hidden, right_hidden) = match st.x.flow {
+            crate::el::Flow::Ltr => (st.x.offset, (st.x.max - st.x.offset).max(0.0)),
+            crate::el::Flow::Rtl => ((st.x.max - st.x.offset).max(0.0), st.x.offset),
+        };
+        let im = *self.paint.inh_mod_of(&inh);
+        let cold = *cold_in;
+        let nodes = &self.tree.nodes;
+        let mut max_right_px: Option<f32> = None;
+        let mut min_left_px: Option<f32> = None;
+        let mut c = row + 1;
+        while c < nodes.len() {
+            let Some(parent) = nodes[c].parent() else {
+                break;
+            };
+            if parent < row {
+                break;
+            }
+            if parent == row
+                && !nodes[c].hidden()
+                && nodes[c].above.is_none()
+                && let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, c)
+                && let Some(p) = self.scene.presented(nodes[c].id)
+            {
+                let n = &nodes[c];
+                let own = self
+                    .scene
+                    .get(n.id, prop::OFFSET)
+                    .unwrap_or(rune_motion::Vec2::ZERO);
+                let top = p.rect.y - own.y + inh.dy + self.paint.row_dy_at(c);
+                let left = p.rect.x - own.x + inh.dx;
+                let row_h = self.paint.row_h_at(c);
+                let h = if row_h >= 0.0 { row_h } else { p.rect.h };
+                let dx = sticky::shift(edge, inset, [top, top + h, left, left + p.rect.w], row_frame);
+                let stuck = match edge {
+                    crate::el::StickyEdge::Left => dx > 0.0,
+                    crate::el::StickyEdge::Right => dx < 0.0,
+                    _ => false,
+                };
+                if stuck {
+                    let raw_left =
+                        cold.anchor_to[0] + (p.rect.x + inh.dx + dx - cold.anchor[0]) * im.scale;
+                    let raw_right = cold.anchor_to[0]
+                        + (p.rect.x + p.rect.w + inh.dx + dx - cold.anchor[0]) * im.scale;
+                    let snap_base = !inh.snap_off()
+                        && !n.vis_flags.no_pixel_snap()
+                        && im.turn == 0
+                        && p.transform.rotate == 0.0
+                        && !has_presented_3d(&self.scene, n)
+                        && !n.vis.has_layer_affine()
+                        && presented_press_scale_xy(&self.scene, n).is_none();
+                    let [snapped_left, _, snapped_right, _] =
+                        if snap_base && (im.scale - 1.0).abs() <= 1e-5 {
+                            let mut rigid = inh.rigid;
+                            rigid[0] += dx;
+                            let exact = [grid(raw_left, s) * s, 0.0, grid(raw_right, s) * s, 0.0];
+                            paint::pixel_snap::snap(
+                                exact,
+                                [0.0; 4],
+                                rigid.map(|v| v * s),
+                                None,
+                                |_, c| c,
+                            )
+                            .0
+                        } else if snap_base
+                            && scale_ratio.is_some_and(|rt| {
+                                (im.scale - rt).abs() <= 1e-5 && cold.anchor == cold.anchor_to
+                            })
+                        {
+                            [
+                                (grid(raw_left, s) * s).round(),
+                                0.0,
+                                (grid(raw_right, s) * s).round(),
+                                0.0,
+                            ]
+                        } else {
+                            [raw_left * s, 0.0, raw_right * s, 0.0]
+                        };
+                    match edge {
+                        crate::el::StickyEdge::Left => {
+                            max_right_px =
+                                Some(max_right_px.map_or(snapped_right, |cur| cur.max(snapped_right)));
+                        }
+                        crate::el::StickyEdge::Right => {
+                            min_left_px =
+                                Some(min_left_px.map_or(snapped_left, |cur| cur.min(snapped_left)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            c += 1;
+        }
+        if max_right_px.is_none() && min_left_px.is_none() {
+            return;
+        }
+        let k = im.scale * s;
+        let (inh_clip, mut inh_paint_clip) = self.paint.inh_clips_of(&inh);
+        let mut next_cold = cold;
+        let mut band_left = None;
+        let mut band_right = None;
+
+        if !edges.fade_style.end_only
+            && let Some(edge_px) = max_right_px
+            && edge_px > inh_paint_clip[0]
+        {
+            let (es, ew) = edges.fade_style.edge(edges.fade, false);
+            let (w, o) = super::edge_ramp(es, ew * k, left_hidden, k);
+            if w != 0.0 {
+                band_left = Some(inh_paint_clip[0]);
+                next_cold.paint_fade[0] = w;
+                next_cold.paint_fade_origin[0] = edge_px - o * paint::soft_edges::fade_extent(w);
+                inh_paint_clip[0] = edge_px;
+            }
+        }
+
+        if let Some(edge_px) = min_left_px
+            && edge_px < inh_paint_clip[2]
+        {
+            let (es, ew) = edges.fade_style.edge(edges.fade, true);
+            let (w, o) = super::edge_ramp(es, ew * k, right_hidden, k);
+            if w != 0.0 {
+                band_right = Some(inh_paint_clip[2]);
+                next_cold.paint_fade[2] = w;
+                next_cold.paint_fade_origin[2] = edge_px + o * paint::soft_edges::fade_extent(w);
+                inh_paint_clip[2] = edge_px;
+            }
+        }
+
+        if band_left.is_none() && band_right.is_none() {
+            return;
+        }
+        if record_band {
+            upsert_sticky_band(
+                &mut self.scroll.sticky_bands,
+                StickyBand {
+                    parent: row,
+                    top: None,
+                    left: band_left,
+                    right: band_right,
+                },
+            );
+        }
+        let new_clip_id =
+            self.paint
+                .store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut next_cold);
+        let new_cold = self.paint.store_inh_cold(inh.cold, next_cold);
+        let inh = &mut self.paint.inh_scratch[row];
+        inh.clip_id = new_clip_id;
+        inh.cold = new_cold;
+    }
+}

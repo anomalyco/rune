@@ -1,12 +1,13 @@
 //! Create, position and destroy popup windows, and manage their input grabs.
 
-use x11rb::connection::Connection;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
-    GrabMode, GrabStatus, PropMode, StackMode, WindowClass,
+use rune_core::linux_x11::{
+    self as x11,
+    shape::{SK, SO},
+    xproto::{
+        AtomEnum, ClipOrdering, ConfigureWindowAux, CreateWindowAux, EventMask, GrabMode,
+        GrabStatus, PropMode, StackMode, WindowClass,
+    },
 };
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::X11PopupConnection;
 use crate::popup::x11::geometry::X11Rect;
@@ -180,9 +181,9 @@ impl X11PopupConnection {
                 ptr_mask,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
-                x11rb::NONE,
-                x11rb::NONE,
-                x11rb::CURRENT_TIME,
+                x11::NONE,
+                x11::NONE,
+                x11::CURRENT_TIME,
             )
             .ok()
             .and_then(|c| c.reply().ok())
@@ -192,7 +193,7 @@ impl X11PopupConnection {
             .grab_keyboard(
                 false,
                 xwindow,
-                x11rb::CURRENT_TIME,
+                x11::CURRENT_TIME,
                 GrabMode::ASYNC,
                 GrabMode::ASYNC,
             )
@@ -204,8 +205,8 @@ impl X11PopupConnection {
     }
 
     pub(in crate::popup::x11) fn ungrab_input(&self) {
-        self.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-        self.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+        self.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+        self.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
         self.conn.flush().ok();
     }
 }

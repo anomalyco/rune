@@ -3,6 +3,8 @@ use wasm_bindgen::{JsCast, JsValue, prelude::*};
 use rune_window::keyboard::ModifiersState;
 
 mod dom;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod warmup;
 mod window;
 
 #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
@@ -14,7 +16,7 @@ extern "C" {
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
     #[wasm_bindgen(js_name = syncRuneFocus)]
     fn sync_rune_focus(handle: &JsValue, focused: bool);
-    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool, enter_key_hint: &str);
+    fn sync(handle: &JsValue, key: &str, text: &str, base: usize, anchor: u32, focus: u32, secure: bool, single_line: bool, input_mode: &str, autofill: &str, peer_key: &str, peer_secure: bool, peer_autofill: &str, peer_type: &str, test_id: &str, app_ime: bool, enter_key_hint: &str, autocapitalize: &str, autocorrect: &str);
     #[wasm_bindgen(js_name = syncCopy)]
     pub(super) fn sync_copy(handle: &JsValue, text: &str);
     #[wasm_bindgen(js_name = syncA11y)]
@@ -45,6 +47,8 @@ extern "C" {
     fn sync_media_keys(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncKeepAwake)]
     pub(super) fn sync_keep_awake(handle: &JsValue, enabled: bool);
+    #[wasm_bindgen(js_name = syncInhibitShortcuts)]
+    pub(super) fn sync_inhibit_shortcuts(handle: &JsValue, enabled: bool);
     #[wasm_bindgen(js_name = syncWheel)]
     pub(super) fn sync_wheel(handle: &JsValue, used: bool);
     #[wasm_bindgen(js_name = takeWheelMeta)]
@@ -158,6 +162,8 @@ pub(super) struct Bridge {
     media_keys: bool, autoscroll: bool, pub(super) preserve_host_focus: bool, rune_focused: bool,
     pub(super) click_through: web_math::click_through::ClickThroughSync,
     pub(super) touch_selection: web_math::touch_selection::WebTouchSelectionState,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup_waiter: Option<web_math::input_warmup::WaiterId>,
 }
 
 /// Consumes the raw browser `WheelEvent` metadata queued in `bridge.js` whose logical
@@ -191,6 +197,7 @@ impl Bridge {
             let Some(running) = fast_running.upgrade() else { return };
             // A DOM event fired synchronously by page JavaScript Rune called mid-frame is dropped
             // rather than re-entering.
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
             let Ok(mut running) = running.try_borrow_mut() else { return };
             if let Some(r) = &mut *running
                 && super::frame::run_with_island_recovery(r, &fast_window, crate::PanicPhase::Handler, |r| {
@@ -205,6 +212,7 @@ impl Bridge {
             let Some(running) = running.upgrade() else { return };
             let event = zeroize::Zeroizing::new(event);
             if let Some(vp) = dom::parse_fast_viewport(&event) {
+                let _web_turn = rune_window::platform::web::enter_web_external_turn();
                 let Ok(mut running) = running.try_borrow_mut() else { return };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
@@ -218,6 +226,7 @@ impl Bridge {
             if let Ok(mut event) = serde_json::from_str(&event) {
                 // A DOM event fired synchronously by page JavaScript Rune called mid-frame (a
                 // same-tab router tearing the route down) is dropped rather than re-entering.
+                let _web_turn = rune_window::platform::web::enter_web_external_turn();
                 let Ok(mut running) = running.try_borrow_mut() else { return };
                 if let Some(r) = &mut *running
                     && super::frame::run_with_island_recovery(r, &window, crate::PanicPhase::Handler, |r| {
@@ -248,11 +257,22 @@ impl Bridge {
             announced: 0,
             a11y_seq: Default::default(), a11y_schedule: Default::default(), families: Default::default(), media_keys: false, autoscroll: false,
             preserve_host_focus, rune_focused: false, click_through: web_math::click_through::ClickThroughSync::new(click_through_empty),
-            touch_selection: Default::default() }
+            touch_selection: Default::default(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            warmup_waiter: None }
     }
 
-    /// The first frame is on screen: a page swaps its static export for the live mirror.
-    pub(super) fn presented(&self) { presented_js(&self.handle); }
+    /// The first frame is on screen: a page swaps its static export for the live mirror, and
+    /// schedules one-shot idle warmup of the touch/press input path while any bridge stays live.
+    pub(super) fn presented(&mut self, shared: &Arc<crate::app::SharedCore>) {
+        presented_js(&self.handle);
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if self.warmup_waiter.is_none() {
+            self.warmup_waiter = warmup::register_presented(shared.clone());
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let _ = shared;
+    }
 
     /// Opens `show` as the page's own menu, its top-left at its window point.
     pub(super) fn show_menu(&self, show: &crate::popup_menu::Show, dark: bool) {
@@ -262,7 +282,7 @@ impl Bridge {
     pub(super) fn sync_mirror(&self) {
         let m = &self.mirror;
         let (pk, ps, pa, pt) = m.peer.as_ref().map_or(("", false, "", ""), |p| (p.key.as_str(), p.secure, p.autofill, p.html_type));
-        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html));
+        sync(&self.handle, &m.key, &m.text, m.base, m.anchor, m.focus, m.secure, m.single_line, m.input_mode.as_html(), m.autofill.map_or("", crate::Autofill::as_html), pk, ps, pa, pt, &m.test_id, m.app_ime, m.enter_key_hint.map_or("", crate::EnterKeyHint::as_html), m.autocapitalize.map_or("", crate::Autocapitalize::as_html), m.autocorrect.map_or("", |on| if on { "on" } else { "off" }));
     }
     pub(super) fn invalidate_copy_stamp(&mut self) {
         self.copy_stamp = CopyStamp::Unchecked;
@@ -271,8 +291,17 @@ impl Bridge {
         if self.preserve_host_focus && self.rune_focused != focused { self.rune_focused = focused; sync_rune_focus(&self.handle, focused); }
     }
 }
+pub(super) fn shutdown_warmup() {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    warmup::shutdown();
+}
+
 impl Drop for Bridge {
     fn drop(&mut self) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        if let Some(waiter) = self.warmup_waiter.take() {
+            warmup::unregister(waiter);
+        }
         self.dispose_viewport.call0(&JsValue::NULL).ok();
         destroy(&self.handle);
     }
@@ -339,10 +368,12 @@ impl Running {
         self.input.sync_rune_focus_state(web_math::focus_policy::has_rune_focus(self.app.rt()));
         self.sync_touch_hold();
         let dismiss_keyboard = self.app.rt_mut().take_keyboard_dismiss_request();
-        let (reset, caret) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
-        if reset || dismiss_keyboard {
-            cancel_ime(&self.input.handle);
-        }
+        let defer_touch_sync = self.app.rt().should_defer_web_mirror_sync(focus, dismiss_keyboard);
+        let (reset, caret) = if defer_touch_sync {
+            (false, crate::input::host_events::ime_area_window(self.app.rt()))
+        } else {
+            crate::input::host_events::ime_sync_state(self.app.rt_mut())
+        };
         // The page's text field sits at the caret in window points, so an input method's
         // candidates open beside it at any zoom (placed before `sync_mirror` focuses it).
         if self.input.caret != caret {
@@ -351,17 +382,19 @@ impl Running {
         }
         // While a finger is still down, wait for the touch release (`TouchPhase::Ended`, which
         // calls `sync_input(true)` inside the `touchend` gesture) instead of focusing the hidden
-        // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture.
+        // input prematurely from a mid-tap `requestAnimationFrame` outside any user gesture. Keep
+        // any pending `ime_reset` latched until sync flushes so `cancel_ime` and `sync_mirror`
+        // run together without stranding stale preedit text in the hidden DOM field.
         // An explicit scroll-drag keyboard dismissal (`KeyboardDismissMode`) bypasses deferral and
         // clears the mirror immediately so `bridge.js` blurs the active hidden input proxy.
         if dismiss_keyboard {
+            cancel_ime(&self.input.handle);
             self.input.mirror = Default::default();
             self.input.sync_mirror();
-        } else {
-            let defer_touch_sync = !focus && self.app.rt().touching();
-            if !defer_touch_sync && (self.app.rt().web_context(&mut self.input.mirror) || reset) {
-                self.input.sync_mirror();
-            }
+        } else if !defer_touch_sync {
+            let step = self.app.rt().web_context_step(&mut self.input.mirror, reset);
+            if step.cancel_ime { cancel_ime(&self.input.handle); }
+            if step.sync_mirror { self.input.sync_mirror(); }
         }
         let next_stamp = match self.app.rt().web_copy_stamp() {
             Some(rev) => CopyStamp::Active { owner: CopyOwner::Main, rev },
@@ -465,7 +498,14 @@ impl Running {
     /// false when a whole frame has to run inside this event instead.
     fn sync_live_edit(&mut self) -> bool {
         let Some(changed) = self.app.web_edit_context(&mut self.input.mirror) else { return false };
-        if changed { self.input.sync_mirror(); }
+        let (reset, _) = crate::input::host_events::ime_sync_state(self.app.rt_mut());
+        let step = crate::runtime::web_runtime::WebSyncStep::finalize_live(
+            changed,
+            self.input.mirror.take_cancel_ime(),
+            reset,
+        );
+        if step.cancel_ime { cancel_ime(&self.input.handle); }
+        if step.sync_mirror { self.input.sync_mirror(); }
         true
     }
 

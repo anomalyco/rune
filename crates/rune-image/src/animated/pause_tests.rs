@@ -37,16 +37,8 @@ fn pixel_at(atlas: &ImageAtlas, placed: Placed) -> [u8; 4] {
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-    enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    for &(rgba, delay_ms) in frames {
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
-        enc.encode_frame(image::Frame::from_parts(img, 0, 0, delay)).unwrap();
-    }
-    drop(enc);
-    out
+    let conv: Vec<([u8; 4], u16)> = frames.iter().map(|&(c, d)| (c, d as u16)).collect();
+    crate::test_fixtures::encode_gif_solid_frames(w as u16, h as u16, &conv, true)
 }
 
 #[test]

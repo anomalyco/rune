@@ -13,7 +13,10 @@ use crate::runtime::RuntimeCore;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::runtime::{AppDriver, Unhandled};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use crate::window::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
+use crate::window::{
+    consumed_mods_for_key, key_base_from, key_without_modifiers_ref, map_key_event_with_mods,
+    map_mods, platform_text,
+};
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ime;
@@ -370,6 +373,7 @@ pub(crate) fn keyboard(
 /// [`keyboard`] carrying platform text-editing selector commands (such as macOS AppKit
 /// `doCommandBySelector:` commands from `DefaultKeyBinding.dict`).
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn keyboard_with_commands(
     rt: &mut RuntimeCore,
     app: &mut dyn AppDriver,
@@ -379,26 +383,44 @@ pub(crate) fn keyboard_with_commands(
     suppress_logical: bool,
     commands: crate::edit::KeyCommands,
 ) -> bool {
+    keyboard_with_pre_mapped(rt, app, event, mods, map_mods(mods), None, unhandled, suppress_logical, commands)
+}
+
+/// Single-pass keyboard dispatch reusing pre-mapped `mapped_mods` and optional pre-translated
+/// `pre_mapped_logical` (`Some(logical)` when the caller already mapped this key press),
+/// borrowing `event.key_without_modifiers` directly with zero clones.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn keyboard_with_pre_mapped(
+    rt: &mut RuntimeCore,
+    app: &mut dyn AppDriver,
+    event: &winit::event::KeyEvent,
+    mods: ModifiersState,
+    mapped_mods: crate::Mods,
+    pre_mapped_logical: Option<Option<crate::KeyEvent>>,
+    unhandled: Option<Unhandled>,
+    suppress_logical: bool,
+    commands: crate::edit::KeyCommands,
+) -> bool {
     rt.set_key_modifier_state(map_key_modifier_state(mods));
     let pressed = event.state == ElementState::Pressed;
-    let logical = (!suppress_logical && (pressed || rt.wants_key_up()))
-        .then(|| map_key_event(event, mods))
-        .flatten()
-        .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    let key_without_mods = {
-        use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-        Some(event.key_without_modifiers())
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    let key_without_mods: Option<winit::keyboard::Key> = None;
-    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods.as_ref());
+    let logical = if suppress_logical || !(pressed || rt.wants_key_up()) {
+        None
+    } else {
+        match pre_mapped_logical {
+            Some(pre) => pre,
+            None => map_key_event_with_mods(event, mods, mapped_mods),
+        }
+    }
+    .filter(|ev| rt.media_keys() || !matches!(ev.key, crate::Key::Media(_)));
+    let key_without_mods = key_without_modifiers_ref(event);
+    let logical_modifier = logical_modifier_from_winit(&event.logical_key, event.location, key_without_mods);
     let physical = match event.physical_key {
         PhysicalKey::Code(key) => Some(key),
         PhysicalKey::Unidentified(_) => None,
     };
     let text = (!suppress_logical).then(|| platform_text(event)).flatten();
-    let consumed_mods = consumed_mods(event, text.as_deref(), map_mods(mods));
+    let consumed_mods = consumed_mods_for_key(mapped_mods, text.as_deref(), key_without_mods);
     let commands = if pressed && !suppress_logical { commands } else { crate::edit::KeyCommands::default() };
     keyboard_core_with_commands(
         rt,
@@ -406,8 +428,8 @@ pub(crate) fn keyboard_with_commands(
         KeyInput {
             physical,
             logical,
-            base: key_base(event, mods),
-            mods: map_mods(mods),
+            base: key_base_from(event, key_without_mods, mapped_mods),
+            mods: mapped_mods,
             pressed,
             repeat: event.repeat,
             unhandled: (!suppress_logical).then_some(unhandled).flatten(),

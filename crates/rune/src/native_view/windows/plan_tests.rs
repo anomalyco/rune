@@ -2,13 +2,15 @@
 //! physical-pixel clip/container rect math, `CreateRoundRectRgn` clamping, visibility/modal/inert
 //! state transitions, Z-order reversal, `WS_EX_TRANSPARENT` toggling, and Tab key classification.
 
+use crate::native_view::NativeViewTestExt;
 use crate::native_view::focus::FocusDir;
 use crate::{Cx, El, Env, NativeView, Runtime, el};
 
 use super::plan::{
-    PhysicalRect, RoundRegionSpec, SlotDiff, SlotTransition, WinAppliedState, classify_tab_key,
-    clip_and_inner_physical, inert_ex_style, plan_visibility_step, round_region_spec,
-    shown_matches_win_draws, z_order_matches, z_order_steps,
+    PhysicalRect, RoundRegionSpec, SlotDiff, SlotTransition, WinAppliedState,
+    child_resize_uses_async_pos, classify_tab_key, clip_and_inner_physical, inert_ex_style,
+    plan_visibility_step, round_region_spec, shown_matches_win_draws, z_order_matches,
+    z_order_steps,
 };
 
 #[test]
@@ -375,4 +377,21 @@ fn hwnd_plan_excludes_under_draws_and_dcomp_plan_handles_clip_radius_opacity_and
     assert_eq!(DcompUnderState::from_draw(&bad_dim), None);
     assert!(!dcomp_needs_opacity_effect(0.999));
     assert!(dcomp_needs_opacity_effect(0.998));
+}
+
+#[test]
+fn child_resize_uses_async_pos_distinguishes_invalid_same_process_and_foreign_children() {
+    // Missing thread or process ID (`GetWindowThreadProcessId` failure / destroyed HWND) -> bail.
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 1000), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 2000), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 0), None);
+    assert_eq!(child_resize_uses_async_pos(1000, 0, 0), None);
+
+    // Same-process child (including another thread in this process) stays synchronous.
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 1000), Some(false));
+    assert_eq!(child_resize_uses_async_pos(1000, 99, 1000), Some(false));
+
+    // Cross-process child uses `SWP_ASYNCWINDOWPOS` so a stalled foreign loop cannot block us.
+    assert_eq!(child_resize_uses_async_pos(1000, 42, 2000), Some(true));
+    assert_eq!(child_resize_uses_async_pos(1000, 99, 1), Some(true));
 }

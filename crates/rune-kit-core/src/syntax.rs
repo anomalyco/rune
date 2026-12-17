@@ -182,10 +182,12 @@ pub fn known(lang: &str) -> bool {
 #[cfg(feature = "syntax")]
 pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Token)> {
     let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+        highlighter::clear_builtin_provisional();
         return Vec::new();
     };
     let code = coloured_prefix(code);
     if code.is_empty() {
+        highlighter::clear_builtin_provisional();
         return Vec::new();
     }
     stream::lex_uncached(lang, code)
@@ -196,8 +198,12 @@ pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range
 fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+            highlighter::clear_builtin_provisional();
+            return Rc::from([]);
+        };
         if code.is_empty() {
+            highlighter::clear_builtin_provisional();
             return Rc::from([]);
         }
         LEXERS.with_borrow_mut(|l| l.highlights_rc(lang, code))

@@ -377,3 +377,45 @@ fn streaming_motion_hashes_into_memo_and_cache_keys() {
     rt.frame(1.0 / 60.0);
     assert!(block_builds() > 0, "toggling streaming_motion while streaming must rebuild settled blocks");
 }
+
+#[test]
+fn non_finite_reveal_durations_are_ignored_and_never_spin_infinite_animation() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let default_md = Markdown::new("Hello world").reveal(bad);
+        assert_eq!(default_md.reveal, -1.0, "non-finite reveal({bad}) must keep default unset duration");
+        assert_eq!(default_md.reveal_unit, rune::RevealUnit::Word);
+
+        let kept_md = Markdown::new("Hello world").reveal(0.25).reveal(bad);
+        assert_eq!(kept_md.reveal, 0.25, "non-finite reveal({bad}) must preserve prior duration");
+
+        let graph_default = Markdown::new("Hello world").reveal_graphemes(bad);
+        assert_eq!(graph_default.reveal, -1.0, "non-finite reveal_graphemes({bad}) must keep default duration");
+        assert_eq!(graph_default.reveal_unit, rune::RevealUnit::Grapheme);
+
+        let graph_kept = Markdown::new("Hello world").reveal(0.25).reveal_graphemes(bad);
+        assert_eq!(graph_kept.reveal, 0.25, "non-finite reveal_graphemes({bad}) must preserve prior duration");
+        assert_eq!(graph_kept.reveal_unit, rune::RevealUnit::Grapheme);
+
+        for grapheme in [false, true] {
+            let mut rt = Runtime::new(
+                ("Hello".to_owned(), bad, grapheme),
+                |st: &(String, f32, bool), _| {
+                    let md = Markdown::new(st.0.as_str());
+                    let md = if st.2 { md.reveal_graphemes(st.1) } else { md.reveal(st.1) };
+                    col().w(360.0).child(md.render(&MarkdownStyle::neutral(true)).key("md"))
+                },
+                (400.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.update(|st, _| st.0.push_str(" world"));
+            let anim = rt.frame(1.0 / 60.0);
+            assert!(!anim, "reveal({bad}, grapheme={grapheme}) must not spin an animation on append");
+            assert_still(&rt, "non-finite reveal");
+        }
+    }
+
+    assert_eq!(Markdown::new("Hello").reveal(-0.5).reveal, 0.0);
+    assert_eq!(Markdown::new("Hello").reveal_graphemes(-0.5).reveal, 0.0);
+    assert_eq!(Markdown::new("Hello").reveal_graphemes(0.125).reveal, 0.125);
+}

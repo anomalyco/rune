@@ -496,3 +496,133 @@ fn linux_hosts_reset_dead_keys_and_xkb_compose_on_pointer_press() {
         "Wayland layer-shell pointer button press must reset XKB compose state",
     );
 }
+
+#[test]
+fn dead_tilde_escape_with_xkb_control_text_is_swallowed_logically_and_physically() {
+    use crate::PhysicalInput;
+
+    // State-machine level: Dead('~') followed by Escape carrying XKB's "\u{1b}" text swallows
+    // press, repeat, and release, then returns to Idle for a normal standalone Escape.
+    let mut s = State::default();
+    assert!(!swallow_parts(&mut s, &WKey::Dead(Some('~')), None, true, false));
+    assert_eq!(s, State::Pending);
+    assert!(swallow_parts(&mut s, &WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, false));
+    assert_eq!(s, State::SwallowingEscape);
+    assert!(swallow_parts(&mut s, &WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, true));
+    assert_eq!(s, State::SwallowingEscape);
+    assert!(swallow_parts(&mut s, &WKey::Named(NamedKey::Escape), Some("\u{1b}"), false, false));
+    assert_eq!(s, State::Idle);
+    assert!(!swallow_parts(&mut s, &WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, false));
+    assert!(!swallow_parts(&mut s, &WKey::Named(NamedKey::Escape), Some("\u{1b}"), false, false));
+
+    // Runtime level: mirrors host_events::keyboard_with_commands so logical == None and
+    // PhysicalInput::Key::text == None for the swallowed Escape press/repeat/release,
+    // followed by full logical + physical text delivery for a standalone Escape.
+    #[derive(Default)]
+    struct Capture {
+        physical: Vec<(KeyCode, bool, bool, Option<String>)>,
+        logical_down: Vec<Key>,
+        logical_up: Vec<Key>,
+    }
+
+    fn capture_view(_: &Capture, _: &mut Cx<Capture>) -> El {
+        crate::el()
+            .key("target")
+            .size(160.0, 60.0)
+            .focusable(true)
+            .on_physical_input(|s: &mut Capture, ev, _| {
+                if let PhysicalInput::Key { key, pressed, repeat, text, .. } = ev {
+                    s.physical.push((*key, *pressed, *repeat, text.clone()));
+                }
+                false
+            })
+            .on_key(|s: &mut Capture, ev: &KeyEvent, _| {
+                s.logical_down.push(ev.key.clone());
+                true
+            })
+            .on_key_up(|s: &mut Capture, ev: &KeyEvent, _| {
+                s.logical_up.push(ev.key.clone());
+                true
+            })
+    }
+
+    let mut rt = Runtime::new(Capture::default(), capture_view, (160.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (tx, ty) = rt.find("target").unwrap();
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+
+    #[allow(clippy::too_many_arguments)]
+    fn send(
+        rt: &mut Runtime<Capture>,
+        ime: &mut ImeSync,
+        code: KeyCode,
+        wkey: WKey,
+        text: Option<&str>,
+        pressed: bool,
+        repeat: bool,
+    ) -> bool {
+        let plain = ModifiersState::empty();
+        let suppress = ime.step_dead_key_parts(&wkey, text, pressed, repeat);
+        let logical = (!suppress && (pressed || rt.core().wants_key_up()))
+            .then(|| map_key(&wkey, plain))
+            .flatten();
+        let input_text = (!suppress && pressed).then(|| text.map(str::to_owned)).flatten();
+        let (core, mut app) = rt.split_mut();
+        keyboard_core(
+            core,
+            &mut app,
+            KeyInput {
+                physical: Some(code),
+                logical,
+                base: None,
+                mods: map_mods(plain),
+                pressed,
+                repeat,
+                unhandled: None,
+                text: input_text,
+                consumed_mods: Default::default(),
+            },
+        );
+        rt.frame(0.0);
+        suppress
+    }
+
+    let mut ime = ImeSync::default();
+
+    // Dead('~') press + release arms Pending.
+    assert!(!send(&mut rt, &mut ime, KeyCode::Quote, WKey::Dead(Some('~')), None, true, false));
+    assert!(!send(&mut rt, &mut ime, KeyCode::Quote, WKey::Unidentified(NativeKey::Unidentified), None, false, false));
+
+    // Escape press, repeat, and release with XKB "\u{1b}" text are completely swallowed.
+    rt.state.physical.clear();
+    assert!(send(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, false));
+    assert!(send(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, true));
+    assert!(send(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\u{1b}"), false, false));
+    assert!(rt.state.logical_down.is_empty(), "swallowed Escape must not reach on_key");
+    assert!(rt.state.logical_up.is_empty(), "swallowed Escape release must not reach on_key_up");
+    assert_eq!(
+        rt.state.physical,
+        vec![
+            (KeyCode::Escape, true, false, None),
+            (KeyCode::Escape, true, true, None),
+            (KeyCode::Escape, false, false, None),
+        ],
+        "swallowed Escape press/repeat/release must carry PhysicalInput::Key::text == None",
+    );
+
+    // Subsequent standalone Escape press + release delivers both logical Key::Escape and "\u{1b}".
+    rt.state.physical.clear();
+    assert!(!send(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\u{1b}"), true, false));
+    assert!(!send(&mut rt, &mut ime, KeyCode::Escape, WKey::Named(NamedKey::Escape), Some("\u{1b}"), false, false));
+    assert_eq!(rt.state.logical_down, vec![Key::Escape]);
+    assert_eq!(rt.state.logical_up, vec![Key::Escape]);
+    assert_eq!(
+        rt.state.physical,
+        vec![
+            (KeyCode::Escape, true, false, Some("\u{1b}".into())),
+            (KeyCode::Escape, false, false, None),
+        ],
+    );
+}

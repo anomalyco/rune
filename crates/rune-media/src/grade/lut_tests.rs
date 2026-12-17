@@ -1,9 +1,12 @@
 use std::fmt::Write as _;
+use std::sync::Arc;
 
+use super::cpu::eval_lut;
 use super::lut::{
     Lut3d, LutError, LutInterpolation, MAX_CUBE_BYTES, MAX_LUT_SIZE, MIN_LUT_SIZE, f16_to_f32,
     f32_to_f16,
 };
+use super::params::LutStage;
 
 fn build_cube_text(size: u32, header: &str, f: impl Fn(f32, f32, f32) -> [f32; 3]) -> String {
     let mut out = String::new();
@@ -218,5 +221,42 @@ fn pack_rgba16f_clamps_out_of_f16_range_to_finite_max() {
         for ch in 0..4 {
             assert!(decode(entry, ch).is_finite(), "entry {entry} ch {ch} must be finite");
         }
+    }
+}
+
+#[test]
+fn lut3d_sample_clamps_non_finite_coordinates_cleanly() {
+    let lut = Lut3d::identity(5).expect("identity lut");
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        assert_eq!(
+            lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], mode),
+            [0.0, 1.0, 0.0],
+            "mixed non-finite mode={mode:?}"
+        );
+        assert_eq!(lut.sample([f32::INFINITY; 3], mode), [1.0, 1.0, 1.0], "+Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NEG_INFINITY; 3], mode), [0.0, 0.0, 0.0], "-Inf mode={mode:?}");
+        assert_eq!(lut.sample([f32::NAN; 3], mode), [0.0, 0.0, 0.0], "NaN mode={mode:?}");
+    }
+
+    let shared = Arc::new(lut);
+    for mode in [LutInterpolation::Trilinear, LutInterpolation::Tetrahedral] {
+        let full = LutStage::new(Arc::clone(&shared))
+            .with_intensity(1.0)
+            .with_interpolation(mode);
+        assert_eq!(
+            eval_lut([f32::INFINITY; 3], &full),
+            [1.0, 1.0, 1.0],
+            "full-strength +Inf mode={mode:?}"
+        );
+        assert_eq!(
+            eval_lut([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], &full),
+            [0.0, 1.0, 0.0],
+            "full-strength mixed mode={mode:?}"
+        );
+        assert_eq!(
+            eval_lut([f32::NEG_INFINITY; 3], &full),
+            [0.0, 0.0, 0.0],
+            "full-strength -Inf mode={mode:?}"
+        );
     }
 }

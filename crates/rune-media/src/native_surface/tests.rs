@@ -343,9 +343,39 @@ fn completion_worker_preserves_cpu_gpu_overlap() {
             .into(),
         ),
     });
+    let compute_bgl = gpu.device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+        label: Some("overlap workload"),
+        entries: &[
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::COMPUTE,
+                ty: rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            rune_gpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: rune_gpu::ShaderStages::COMPUTE,
+                ty: rune_gpu::BindingType::Buffer {
+                    ty: rune_gpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let compute_layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("overlap workload"),
+        bind_group_layouts: &[Some(&compute_bgl)],
+        immediate_size: 0,
+    });
     let compute = gpu.device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
         label: Some("overlap workload"),
-        layout: None,
+        layout: Some(&compute_layout),
         module: &shader,
         entry_point: Some("main"),
         compilation_options: Default::default(),

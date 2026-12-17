@@ -4,31 +4,67 @@ use super::*;
 
 impl RuntimeCore {
     pub(crate) fn cancel_pointer(&mut self) {
+        let _ = self.cancel_pointer_unended();
+    }
+
+    /// Like [`Self::cancel_pointer`], returning any phased gesture owners left `Owned` after
+    /// `cancel_touch_contacts(false)` (no `Ended` was synthesized because the touch contacts had
+    /// already lifted or the gesture came from a trackpad).
+    pub(in crate::runtime) fn cancel_pointer_unended(&mut self) -> Option<Box<capture::GestureOwners>> {
+        self.cancel_touch_contacts(false);
         self.cancel_raw_touches();
         self.cancel_gesture_arena();
+        let owners = &self.pointer.gesture_owners;
+        let has_owned = matches!(owners.magnify, capture::GestureOwner::Owned(_))
+            || matches!(owners.rotate, capture::GestureOwner::Owned(_))
+            || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
+        let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
         self.cancel_pointer_keep_raw_touches();
+        unended
     }
 
     /// Cancels single-pointer / gesture capture without disturbing unrelated per-finger
     /// [`El::on_touch`](crate::El::on_touch) contacts (used by `TouchEffect::CancelPointer`).
     pub(in crate::runtime) fn cancel_pointer_keep_raw_touches(&mut self) {
-        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.release_pointer_lock();
+        self.cancel_pointer_gestures();
+        self.pointer.clear_buttons_down();
+        self.pointer.gesture_owners.clear();
+        self.pointer_leave();
+        self.drag_files_leave();
+    }
+
+    /// Cancels active press, drag, hold, titlebar, autoscroll, selection-handle, secondary, and
+    /// tint capture without clearing `buttons_down`, `gesture_owners`, `pointer.pos`, pointer
+    /// lock, or file-drag hover (used when cancelling touch contacts for a modal opening).
+    pub(in crate::runtime) fn cancel_pointer_gestures(&mut self) {
+        // differs from dev: a cancelled press cannot pair with a click after refocusing.
         self.cancel_touch_hold();
         self.cancel_long_press();
         self.host.titlebar.clear();
         self.pointer.autoscroll_cancel();
         self.cancel_drag();
         self.drop_drag_out_request();
+        self.release_handle_drag();
         self.edit.clear_input_click();
         self.edit.selectable.presses.clear();
         self.drop_press();
         self.pointer.clear_secondary();
         self.pointer.clear_tint();
-        self.pointer.clear_buttons_down();
-        self.pointer.gesture_owners.clear();
-        self.pointer_leave();
-        self.drag_files_leave();
+    }
+
+    /// Releases any active selection-handle drag (host-driven or runtime field/selectable).
+    pub(in crate::runtime) fn release_handle_drag(&mut self) {
+        match &self.edit.handle_drag {
+            crate::runtime::selection::touch_ui::HandleDrag::Idle => {}
+            crate::runtime::selection::touch_ui::HandleDrag::Host(_) => {
+                self.virtual_selection_edge_scroll_stop();
+            }
+            crate::runtime::selection::touch_ui::HandleDrag::Field(_)
+            | crate::runtime::selection::touch_ui::HandleDrag::Selectable { .. } => {
+                self.touch_handle_release();
+            }
+        }
     }
 
     /// End a held drag without a drop: its handler hears `Phase::Up` with [`Drag::cancelled`]
@@ -106,7 +142,7 @@ impl RuntimeCore {
         let Some(held) = self.drop_press() else { return false };
         if held.button == crate::PointerButton::Secondary { self.pointer.clear_secondary(); }
         let time = self.sample_drag_time(&held.vel);
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, velocity: [0.0; 2], time, telemetry: self.pointer.drag_telemetry(held.drag.telemetry), ..held.drag };
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.active_frame_id(), telemetry: self.pointer.drag_telemetry(held.drag.telemetry), ..held.drag };
         self.pointer.push_drag_gone(held.path.clone(), handler);
         self.frame.queue.push_press(Action::Drag(held.path, d, held.button), held.activation);
         self.pointer.end_press_repeat();
@@ -188,7 +224,7 @@ impl RuntimeCore {
             .map(|h| (h.path.clone(), h.button, h.drag_handler.is_some()))
         else { return };
         if !has_drag {
-            if self.node_index(&path).is_some_and(|i| !self.allowed(i) || self.node_disabled(i)) {
+            if self.node_index(&path).is_some_and(|i| !self.allowed(i) || self.node_press_disabled(i)) {
                 self.drop_press();
             }
             return;
@@ -249,6 +285,58 @@ impl RuntimeCore {
         }
     }
 
+    /// Starts a press-only `capture::Held` on an `El::aria_disabled` node that opted into
+    /// `El::aria_disabled_pressable(true)`: skips links, window drag/resize, textboxes, pointer
+    /// lock, double-press, drag/drag-out/app-drag, and mouse long-press while preserving press
+    /// focus, `press_on_down`, click/touch slop, and scroll cancellation.
+    pub(super) fn begin_aria_disabled_press(
+        &mut self,
+        ti: usize,
+        x: f32,
+        y: f32,
+        prev_pos: Option<(f32, f32)>,
+        touch: bool,
+        activation: Option<crate::PressActivation>,
+    ) -> bool {
+        self.host.titlebar.other_press();
+        let now = self.now_clock();
+        let path = self.tree.nodes[ti].path.clone();
+        let clicks = self.pointer.press_click(
+            &path,
+            crate::PointerButton::Primary,
+            now,
+            (x, y),
+            self.double_click_interval,
+            touch,
+        );
+        if !touch {
+            self.apply_press_focus(ti, x, y, false);
+        }
+        let n = &self.tree.nodes[ti];
+        let d = self.down_drag(ti, x, y, clicks, touch);
+        let on_down = !touch && n.handlers.press_on_down && n.handlers.on_press.is_some();
+        let click_slop = n.handlers.click_slop.filter(|_| !touch);
+        let on_down_point = on_down.then(|| self.pointer_event(ti, x, y).with_touch(false));
+        let mut held = capture::Held::new(path.to_string(), d, crate::PointerButton::Primary, (x, y), now, false, None)
+            .pressed_on_down(on_down)
+            .activation(activation)
+            .velocity(self.start_drag_velocity(touch));
+        held.click_slop = click_slop;
+        held.touch = touch;
+        self.pointer.hold_press(held);
+        self.begin_pressing_observer();
+        if let Some(point) = on_down_point {
+            self.frame.queue.push_press(
+                Action::Press(path.to_string(), crate::PointerButton::Primary, false, Some(point), clicks),
+                activation,
+            );
+        }
+        if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
+            self.refresh_hover(x, y);
+        }
+        true
+    }
+
     /// A release outside the window, or after the pointer left during the press, ends the hover.
     pub(in crate::runtime) fn leave_after_release(&mut self, left: bool) {
         if self.pointer_captured() { return; }
@@ -278,3 +366,7 @@ fn matching_virtual_row_index(v: &crate::el::virtual_list::VirtualList, rest: &s
 #[cfg(test)]
 #[path = "drag_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cancel_touch_modal_tests.rs"]
+mod cancel_touch_modal_tests;

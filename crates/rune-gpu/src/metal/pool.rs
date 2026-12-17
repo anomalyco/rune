@@ -10,11 +10,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_metal::{
+use rune_objc::metal::{
     MTLCounterDontSample, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor, MTLStoreAction,
     MTLTexture, MTLTextureType,
 };
+use rune_objc::{Retained, autoreleasepool};
 use rune_core::sync::Mutex;
 
 use crate::lazy_init::{Subresource, SubresourceRange};
@@ -160,7 +160,7 @@ impl std::fmt::Debug for PooledRenderPassDesc {
 
 impl PooledRenderPassDesc {
     fn new() -> Self {
-        let desc = autoreleasepool(|_| MTLRenderPassDescriptor::new());
+        let desc = autoreleasepool(|| MTLRenderPassDescriptor::new());
         Self {
             desc,
             color_mask: 0,
@@ -182,55 +182,55 @@ impl PooledRenderPassDesc {
         {
             return;
         }
-        autoreleasepool(|_| {
+        autoreleasepool(|| {
             let mut mask = self.color_mask;
             if mask != 0 {
-                let colors = self.desc.colorAttachments();
+                let colors = self.desc.color_attachments();
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     // SAFETY: `color_mask` only records indices `< 8` (Metal's max color slots).
-                    let color = unsafe { colors.objectAtIndexedSubscript(idx) };
-                    color.setTexture(None);
-                    color.setResolveTexture(None);
-                    color.setDepthPlane(0);
-                    color.setLevel(0);
-                    color.setSlice(0);
-                    color.setLoadAction(MTLLoadAction::DontCare);
-                    color.setStoreAction(MTLStoreAction::DontCare);
+                    let color = unsafe { colors.object_at_indexed_subscript(idx) };
+                    color.set_texture(None);
+                    color.set_resolve_texture(None);
+                    color.set_depth_plane(0);
+                    color.set_level(0);
+                    color.set_slice(0);
+                    color.set_load_action(MTLLoadAction::DontCare);
+                    color.set_store_action(MTLStoreAction::DontCare);
                 }
             }
             if self.depth {
-                let depth = self.desc.depthAttachment();
-                depth.setTexture(None);
-                depth.setLevel(0);
-                depth.setSlice(0);
-                depth.setLoadAction(MTLLoadAction::DontCare);
-                depth.setStoreAction(MTLStoreAction::DontCare);
+                let depth = self.desc.depth_attachment();
+                depth.set_texture(None);
+                depth.set_level(0);
+                depth.set_slice(0);
+                depth.set_load_action(MTLLoadAction::DontCare);
+                depth.set_store_action(MTLStoreAction::DontCare);
             }
             if self.stencil {
-                let stencil = self.desc.stencilAttachment();
-                stencil.setTexture(None);
-                stencil.setLevel(0);
-                stencil.setSlice(0);
-                stencil.setLoadAction(MTLLoadAction::DontCare);
-                stencil.setStoreAction(MTLStoreAction::DontCare);
+                let stencil = self.desc.stencil_attachment();
+                stencil.set_texture(None);
+                stencil.set_level(0);
+                stencil.set_slice(0);
+                stencil.set_load_action(MTLLoadAction::DontCare);
+                stencil.set_store_action(MTLStoreAction::DontCare);
             }
             if self.timestamps {
                 // SAFETY: attachment 0 exists on every `MTLRenderPassDescriptor`, and `timestamps`
                 // is only set after `query::attach_render_timestamps` succeeded with hardware
                 // counter-sampling support.
                 unsafe {
-                    let att = self.desc.sampleBufferAttachments().objectAtIndexedSubscript(0);
-                    att.setSampleBuffer(None);
-                    att.setStartOfVertexSampleIndex(MTLCounterDontSample);
-                    att.setEndOfVertexSampleIndex(MTLCounterDontSample);
-                    att.setStartOfFragmentSampleIndex(MTLCounterDontSample);
-                    att.setEndOfFragmentSampleIndex(MTLCounterDontSample);
+                    let att = self.desc.sample_buffer_attachments().object_at_indexed_subscript(0);
+                    att.set_sample_buffer(None);
+                    att.set_start_of_vertex_sample_index(MTLCounterDontSample);
+                    att.set_end_of_vertex_sample_index(MTLCounterDontSample);
+                    att.set_start_of_fragment_sample_index(MTLCounterDontSample);
+                    att.set_end_of_fragment_sample_index(MTLCounterDontSample);
                 }
             }
             if self.occlusion {
-                self.desc.setVisibilityResultBuffer(None);
+                self.desc.set_visibility_result_buffer(None);
             }
         });
         self.color_mask = 0;
@@ -400,7 +400,7 @@ impl std::fmt::Debug for SubmitPool {
 
 fn prepare_pending_vec<T>(mut vec: Vec<T>) -> Option<Vec<T>> {
     if !vec.is_empty() {
-        autoreleasepool(|_| vec.clear());
+        autoreleasepool(|| vec.clear());
     }
     let cap = vec.capacity();
     if cap == 0 || cap > PENDING_VEC_TRIM_CAP {
@@ -482,7 +482,7 @@ impl SubmitPool {
             inner.sync_gauge();
         } else {
             drop(inner);
-            autoreleasepool(|_| drop(desc));
+            autoreleasepool(|| drop(desc));
         }
     }
 
@@ -516,11 +516,12 @@ impl SubmitPool {
 
     pub(super) fn make_drawable_texture(
         &self,
-        raw: Obj<dyn MTLTexture>,
-        format: wgpu::TextureFormat,
-        usage: wgpu::TextureUsages,
+        raw: Obj<MTLTexture>,
+        format: crate::types::TextureFormat,
+        usage: crate::types::TextureUsages,
+        view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     ) -> Arc<TextureRaw> {
-        let fresh = TextureRaw::drawable(raw, format, usage);
+        let fresh = TextureRaw::drawable(raw, format, usage, view_formats);
         let recycled = {
             let mut inner = self.inner.lock();
             let slot = inner.drawable_textures.pop();
@@ -546,12 +547,13 @@ impl SubmitPool {
         // valid for the full Objective-C lifetime of the texture.
         let mtl = inner.raw.take();
         if mtl.is_some() {
-            autoreleasepool(|_| drop(mtl));
+            autoreleasepool(|| drop(mtl));
         }
         let owner = inner.owner.take();
         inner.uses = None;
         inner.lazy_init = None;
         inner.live = None;
+        inner.view_formats = None;
         inner.drawable = false;
         drop(owner);
         let mut pool = self.inner.lock();
@@ -587,7 +589,7 @@ impl SubmitPool {
         // external backing owners are never reclaimed while Metal still holds the texture.
         let mtl = inner.raw.take();
         if mtl.is_some() {
-            autoreleasepool(|_| drop(mtl));
+            autoreleasepool(|| drop(mtl));
         }
         let texture = inner.texture.take();
         let owner = inner.owner.take();
@@ -679,7 +681,7 @@ impl SubmitPool {
             inner.lease.set(0);
             std::mem::take(&mut *inner)
         };
-        autoreleasepool(|_| drop(drained));
+        autoreleasepool(|| drop(drained));
     }
 
     #[cfg(test)]
@@ -709,15 +711,16 @@ fn empty_texture_raw() -> Arc<TextureRaw> {
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(TextureRaw {
             raw: None,
-            size: wgpu::Extent3d::default(),
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            size: crate::types::Extent3d::default(),
+            format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
-            dimension: wgpu::TextureDimension::D2,
+            view_formats: None,
+            dimension: crate::types::TextureDimension::D2,
             raw_type: MTLTextureType::Type2D,
             sample_count: 1,
             layers: 1,
             mips: 1,
-            usage: wgpu::TextureUsages::empty(),
+            usage: crate::types::TextureUsages::empty(),
             drawable: false,
             shared_storage: false,
             uses: None,
@@ -734,12 +737,12 @@ fn empty_view_raw() -> Arc<ViewRaw> {
     Arc::clone(EMPTY.get_or_init(|| {
         Arc::new(ViewRaw {
             raw: None,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: crate::types::TextureFormat::Rgba8Unorm,
             mtl_format: MTLPixelFormat::Invalid,
-            aspect: wgpu::TextureAspect::All,
-            dimension: wgpu::TextureViewDimension::D2,
+            aspect: crate::types::TextureAspect::All,
+            dimension: crate::types::TextureViewDimension::D2,
             sample_count: 1,
-            usage: wgpu::TextureUsages::empty(),
+            usage: crate::types::TextureUsages::empty(),
             device_id: None,
             drawable: false,
             uses: None,

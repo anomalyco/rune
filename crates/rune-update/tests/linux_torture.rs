@@ -899,8 +899,16 @@ fn vps_privileged_enospc_erofs_fuse_noexec_cow_and_cachestat() {
     fs::write(&cf, vec![0x42u8; 256 * 1024]).unwrap();
     let cfile = fs::File::open(&cf).unwrap();
     cfile.sync_all().unwrap();
-    let sz = std::num::NonZeroU64::new(256 * 1024);
-    rustix::fs::fadvise(&cfile, 0, sz, rustix::fs::Advice::DontNeed).unwrap();
+    // SAFETY: `cfile` is a valid open descriptor and `POSIX_FADV_DONTNEED` is a valid advice value.
+    let fadv_rc = unsafe {
+        libc::posix_fadvise(cfile.as_raw_fd(), 0, 256 * 1024, libc::POSIX_FADV_DONTNEED)
+    };
+    assert_eq!(
+        fadv_rc,
+        0,
+        "posix_fadvise(DONTNEED) failed: {}",
+        std::io::Error::from_raw_os_error(fadv_rc)
+    );
     let nr_cache = |f: &fs::File| -> u64 {
         let (r, mut cs) = ([0u64, 256 * 1024], [0u64; 5]);
         // SAFETY: Linux >= 6.5 `SYS_cachestat` (451) reads page-cache residency for open fd.

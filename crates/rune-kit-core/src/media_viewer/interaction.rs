@@ -8,8 +8,8 @@ use super::machine::{
     MediaViewerEffect, MediaViewerEvent, MediaViewerPhase, step_media_viewer_phase,
 };
 use super::math::{
-    clamp_camera, hit_test_wipe_handle, pan_camera_by, pane_at_point, screen_to_media_clamped,
-    screen_to_wipe_position,
+    clamp_camera, hit_test_wipe_handle, media_to_screen, pan_camera_by, pane_at_point,
+    screen_to_media_clamped, screen_to_wipe_position,
 };
 use super::paint::{
     AnnotationPaintInput, ChromePaintInput, OverlaySlotFilter, ViewerTheme,
@@ -17,8 +17,8 @@ use super::paint::{
 };
 use super::state::MediaViewerState;
 use super::types::{
-    AnnotationKind, AnnotationStroke, AnnotationTool, MediaSlot, NormPoint, ViewerCamera,
-    ViewerMode,
+    AnnotationKind, AnnotationStroke, AnnotationTool, MediaRect, MediaSlot, NormPoint,
+    ViewerCamera, ViewerMode, WipeOrientation,
 };
 use crate::Kit;
 use crate::zoom_pan::{magnify_zoom_factor, wheel_zoom_factor};
@@ -368,11 +368,51 @@ impl MediaViewerState {
                     tx.live_only();
                     flags
                 }
-                MediaViewerPhase::Erasing { slot, .. } => {
-                    let stage = self.stage_for_slot(&layout, slot);
+                MediaViewerPhase::Erasing { slot: prev_slot, last_media, .. } => {
+                    let mut cur_slot = prev_slot;
+                    if layout.mode == ViewerMode::SplitWipe {
+                        let stage = layout.primary.stage;
+                        let probe = if !stage.is_empty() && d.x.is_finite() && d.y.is_finite() {
+                            [
+                                d.x.clamp(stage.x, stage.right()),
+                                d.y.clamp(stage.y, stage.bottom()),
+                            ]
+                        } else {
+                            [d.x, d.y]
+                        };
+                        if let Some(pane) = pane_at_point(probe, &layout) {
+                            cur_slot = pane.slot;
+                        }
+                    }
+                    let stage = self.stage_for_slot(&layout, cur_slot);
                     let pt = screen_to_media_clamped([d.x, d.y], stage, self.camera, 1.0);
-                    self.eraser_preview = Some((slot, pt));
-                    self.run_phase_event(MediaViewerEvent::EraseMove { at: pt }, tx)
+                    self.eraser_preview = Some((cur_slot, pt));
+                    if layout.mode == ViewerMode::SplitWipe && cur_slot != prev_slot {
+                        let prev_screen = media_to_screen(last_media.xy(), stage, self.camera);
+                        let cur_screen = media_to_screen(pt.xy(), stage, self.camera);
+                        let mid_screen = split_wipe_crossing(
+                            prev_screen,
+                            cur_screen,
+                            layout.primary.clip,
+                            self.wipe_orientation,
+                        );
+                        let mid_media =
+                            screen_to_media_clamped(mid_screen, stage, self.camera, 1.0);
+                        let first =
+                            self.run_phase_event(MediaViewerEvent::EraseMove { at: mid_media }, tx);
+                        if let MediaViewerPhase::Erasing { slot, .. } = &mut self.phase {
+                            *slot = cur_slot;
+                        }
+                        let second =
+                            self.run_phase_event(MediaViewerEvent::EraseMove { at: pt }, tx);
+                        DragOutcomeFlags {
+                            wipe_changed: first.wipe_changed || second.wipe_changed,
+                            annotations_changed: first.annotations_changed
+                                || second.annotations_changed,
+                        }
+                    } else {
+                        self.run_phase_event(MediaViewerEvent::EraseMove { at: pt }, tx)
+                    }
                 }
                 MediaViewerPhase::Idle => DragOutcomeFlags::default(),
             },
@@ -493,15 +533,10 @@ impl MediaViewerState {
                         } else {
                             self.playhead
                         };
-                    let target_slot = if self.mode == ViewerMode::Single {
-                        MediaSlot::Shared
-                    } else {
-                        slot
-                    };
                     let hit = erase_annotations_along_segment(
                         &mut self.annotations,
                         target_frame,
-                        target_slot,
+                        slot,
                         from.xy(),
                         to.xy(),
                         self.eraser_radius,
@@ -540,4 +575,32 @@ impl MediaViewerState {
         }
         flags
     }
+}
+
+fn split_wipe_crossing(
+    prev: [f32; 2],
+    cur: [f32; 2],
+    primary_clip: MediaRect,
+    orientation: WipeOrientation,
+) -> [f32; 2] {
+    let (prev_axis, cur_axis, split) = match orientation {
+        WipeOrientation::Vertical => {
+            (f64::from(prev[0]), f64::from(cur[0]), f64::from(primary_clip.right()))
+        }
+        WipeOrientation::Horizontal => {
+            (f64::from(prev[1]), f64::from(cur[1]), f64::from(primary_clip.bottom()))
+        }
+    };
+    let denom = cur_axis - prev_axis;
+    let t = if denom.abs() > f64::EPSILON {
+        let raw = (split - prev_axis) / denom;
+        if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.5 }
+    } else {
+        0.5
+    };
+    let px = f64::from(prev[0]);
+    let py = f64::from(prev[1]);
+    let cx = f64::from(cur[0]);
+    let cy = f64::from(cur[1]);
+    [(px + (cx - px) * t) as f32, (py + (cy - py) * t) as f32]
 }

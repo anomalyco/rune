@@ -1,11 +1,9 @@
 //! Keyboard and pointer access to the native window menu.
 
-use std::sync::OnceLock;
-
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
+use winit::platform::windows::WindowExtWindows;
 
 use crate::platform::win32;
 use crate::runtime::WindowMenu;
@@ -29,16 +27,15 @@ pub(crate) fn window_menu(window: &winit::window::Window, menu: WindowMenu, at: 
     }
     // Where the click was, in desktop pixels; the pointer may have moved since.
     let Some((x, y)) = at.or_else(win32::pointer_position) else { return };
-    let id = NEXT_MENU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Screen points fit 16 bits each, as in every mouse message's.
-    let point = ((y as u16 as u32) << 16 | x as u16 as u32) as usize;
-    // SAFETY: Win32 calls on a live window this thread owns; the subclass keeps no pointer.
-    unsafe {
-        if SetWindowSubclass(hwnd, Some(menu_procedure), id, point) == 0 { return; }
-        if PostMessageW(hwnd, menu_message(), id, 0) == 0 {
-            RemoveWindowSubclass(hwnd, Some(menu_procedure), id);
+    let raw = hwnd as isize;
+    let _ = window.post_win32_deferred_action(Box::new(move |live| {
+        if live {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                track_window_menu(raw as HWND, x, y)
+            }))
+            .ok();
         }
-    }
+    }));
 }
 
 /// The top right corner of `hwnd`'s client area, in desktop pixels.
@@ -50,29 +47,6 @@ pub(super) fn client_top_right(hwnd: HWND) -> Option<(i32, i32)> {
         let mut p = POINT { x: r.right, y: r.top };
         (ClientToScreen(hwnd, &mut p) != 0).then_some((p.x, p.y))
     }
-}
-
-/// Each posted window menu's subclass id, named in its message.
-static NEXT_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-
-fn menu_message() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(windows_sys::core::w!("Rune::WindowMenu")) })
-}
-
-unsafe extern "system" fn menu_procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, point: usize) -> LRESULT {
-    if (message == menu_message() && w == id) || message == WM_NCDESTROY {
-        // SAFETY: removes this subclass, on the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(menu_procedure), id) };
-        if message != WM_NCDESTROY {
-            let (x, y) = ((point & 0xffff) as u16 as i16 as i32, (point >> 16 & 0xffff) as u16 as i16 as i32);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| track_window_menu(hwnd, x, y))).ok();
-            return 0;
-        }
-    }
-    // SAFETY: passes every other message on.
-    unsafe { DefSubclassProc(hwnd, message, w, l) }
 }
 
 /// Shows the window menu at screen point (`x`, `y`) until it closes, and carries out the pick.

@@ -378,7 +378,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
         assert_eq!(
             std::rc::Rc::as_ptr(&pl.paragraphs[0].layout),
             row0_ptr,
-            "width {w} must transfer row 0 Rc<Layout<Ink>> in place"
+            "width {w} must transfer row 0 Rc<BrokenParagraph> in place"
         );
         if w == 320.0 {
             assert!(pl.paragraphs[0].layout.len() > lines_760, "row 0 must wrap at 320pt");
@@ -397,7 +397,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
     let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
         panic!("expected ParagraphLayout");
     };
-    assert_eq!(pl.paragraphs[0].end as usize, lines[0].len() + 1, "insert(\"q\") must extend row 0");
+    assert_eq!(pl.paragraph(0).unwrap().end as usize, lines[0].len() + 1, "insert(\"q\") must extend row 0");
     assert_eq!(
         std::rc::Rc::as_ptr(&pl.paragraphs[1].layout),
         row1_ptr,
@@ -696,9 +696,9 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
         assert_eq!(rt.paint_keep_mismatches(), 0);
         let expected_w = Some(320.0 + crate::runtime::commit::text_layout::FIT_SLACK);
         for (key, expected_align) in [
-            ("live_center", parley::Alignment::Center),
-            ("live_end", parley::Alignment::End),
-            ("live_grid_center", parley::Alignment::Center),
+            ("live_center", crate::text::Alignment::Center),
+            ("live_end", crate::text::Alignment::End),
+            ("live_grid_center", crate::text::Alignment::Center),
         ] {
             let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
             assert_eq!(n.local.w, 320.0, "{key}: final width must stay 320pt at side_w={sw}");

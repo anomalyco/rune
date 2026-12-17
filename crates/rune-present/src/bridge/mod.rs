@@ -5,10 +5,11 @@
 //! 0 heap allocations, 0 background threads, 0 wakeups, and 0 frame-time cost.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
 
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
@@ -33,8 +34,10 @@ use rune_core::time::Instant;
 mod base_sync;
 mod commit;
 mod executor;
-mod host_hit;
+pub(crate) mod host_hit;
+mod latch;
 mod pool;
+use latch::used;
 #[cfg(test)]
 mod pool_tests;
 mod pose;
@@ -42,6 +45,13 @@ pub use pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
+
+/// Native callback invoked on the `ThreadedPresenter` worker thread (with zero internal presenter
+/// locks held) before waking the host. Returning `true` indicates the callback handled the frame
+/// (e.g. an active off-UI-thread Metal pose lease) and suppresses the coalesced host wake.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BridgeFrameHook =
+    Arc<dyn Fn(&super::frame::PresentedFrame) -> bool + Send + Sync + 'static>;
 
 static BRIDGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.present.bridge");
 
@@ -93,10 +103,11 @@ struct CommittedLayerMeta {
     opacity: f32,
     force_isolated: bool,
     pinned_for_composition: bool,
+    independent_present: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
-    resource_fences: Vec<ResourceFence>,
-    hit_regions: Vec<HitRegion>,
+    resource_fences: Arc<[ResourceFence]>,
+    hit_regions: Arc<[HitRegion]>,
 }
 
 /// Active per-frame paint capture opened when entering an `El::retained_layer` node (either
@@ -190,6 +201,9 @@ pub struct PresentBridge {
     virtual_clock: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     refresh_hz: f64,
+    history_capacity: usize,
+    host_supports_present_feedback: bool,
+    has_confirmed_frame: bool,
     viewport: PresentRect,
     dpi_scale: f32,
     scene_gen: SceneGeneration,
@@ -284,8 +298,18 @@ pub struct PresentBridge {
     base_stream_rev: u64,
     /// Whether the most recent `commit_captures` emitted a snapshot or non-empty patch.
     last_commit_had_ops: bool,
+    /// Cached fingerprint of the currently saved base stream (`save_base_and_composite`) so
+    /// `begin_paint` takes it in O(1) without re-hashing unchanged `base_instances`.
+    saved_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
     /// Fingerprint of the previous frame's base stream captured in `begin_paint` before swap.
     prev_base_fingerprint: Option<host_hit::BaseStreamFingerprint>,
+    /// `true` while the swapped-out `base_instances`/`base_marks`/`base_overlay_hits` buffers
+    /// still hold the exact composited output of `last_composited_frame_id`.
+    saved_composited_valid: bool,
+    /// Post-composition `(instances.len(), marks_len, overlay_hits.len())` from the last
+    /// `composite_and_splice` so `begin_paint` detects post-composition appends (tooltips,
+    /// drag previews) and forces a clean re-splice instead of accumulating them.
+    saved_composited_lens: Option<(usize, Option<usize>, usize)>,
     /// Explicit state machine tracking host arming outcomes against `base_stream_rev`.
     arm_attempt: pose::ArmAttemptState,
     /// Set when at least one pose-only frame ran in the current gesture burst so gesture end
@@ -300,6 +324,9 @@ pub struct PresentBridge {
     /// updates in place without ever destroying or respawning the background thread.
     #[cfg(not(target_arch = "wasm32"))]
     host_waker: Arc<Mutex<Option<rune_core::Waker>>>,
+    /// Optional per-frame worker observer hook (e.g. active off-UI-thread Metal pose lease).
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_hook: Arc<Mutex<Option<BridgeFrameHook>>>,
     /// Coalescing flag preventing repeated worker wakes from flooding the host event loop.
     #[cfg(not(target_arch = "wasm32"))]
     wake_pending: Arc<AtomicBool>,
@@ -309,17 +336,10 @@ pub struct PresentBridge {
     gauge: BridgeGauge,
 }
 
-impl Drop for PresentBridge {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
 impl PresentBridge {
-    /// Creates a new lazy bridge. In headless mode (`virtual_clock == true`), default predicted
-    /// scanout lead is `0.0` s so frame-0 hits at the same virtual timestamp resolve immediately
-    /// while explicit future `FrameEncoded::presents_at()` targets and newer frames stay rejected.
-    pub fn new(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn new_cold(
         viewport: PresentRect,
         dpi_scale: f32,
         virtual_clock: bool,
@@ -327,10 +347,13 @@ impl PresentBridge {
         epoch: Instant,
     ) -> Self {
         let refresh_hz = 120.0;
-        let cfg = Self::build_config(refresh_hz, virtual_clock);
+        let history_capacity = super::types::DEFAULT_HISTORY_CAPACITY;
+        let cfg = Self::build_config(refresh_hz, virtual_clock, history_capacity);
         let scale = sanitize_scale(dpi_scale);
         #[cfg(not(target_arch = "wasm32"))]
         let host_waker = Arc::new(Mutex::new(None));
+        #[cfg(not(target_arch = "wasm32"))]
+        let frame_hook = Arc::new(Mutex::new(None));
         #[cfg(not(target_arch = "wasm32"))]
         let wake_pending = Arc::new(AtomicBool::new(false));
         let executor = Self::spawn_executor(
@@ -342,6 +365,8 @@ impl PresentBridge {
             #[cfg(not(target_arch = "wasm32"))]
             Arc::clone(&host_waker),
             #[cfg(not(target_arch = "wasm32"))]
+            Arc::clone(&frame_hook),
+            #[cfg(not(target_arch = "wasm32"))]
             Arc::clone(&wake_pending),
         );
         #[cfg(not(target_arch = "wasm32"))]
@@ -351,6 +376,9 @@ impl PresentBridge {
             epoch,
             virtual_clock,
             refresh_hz,
+            history_capacity,
+            host_supports_present_feedback: false,
+            has_confirmed_frame: false,
             viewport,
             dpi_scale: scale,
             scene_gen: SceneGeneration(0),
@@ -399,7 +427,10 @@ impl PresentBridge {
             pose_arm_yield: pose::PoseArmYield::Healthy,
             base_stream_rev: 0,
             last_commit_had_ops: true,
+            saved_base_fingerprint: None,
             prev_base_fingerprint: None,
+            saved_composited_valid: false,
+            saved_composited_lens: None,
             arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
@@ -407,6 +438,8 @@ impl PresentBridge {
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
+            #[cfg(not(target_arch = "wasm32"))]
+            frame_hook,
             #[cfg(not(target_arch = "wasm32"))]
             wake_pending,
             #[cfg(not(target_arch = "wasm32"))]
@@ -425,25 +458,30 @@ impl PresentBridge {
     /// Current committed scene generation for this bridge.
     #[inline]
     pub fn scene_gen(&self) -> SceneGeneration {
+        if !used() {
+            return SceneGeneration(0);
+        }
         self.scene_gen
     }
 
     /// Converts a monotonic host [`Instant`] to seconds since [`Self::epoch`].
     #[inline]
     pub fn secs_for_instant(&self, at: Instant) -> f64 {
+        if !used() {
+            return 0.0;
+        }
         at.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     /// Returns `true` while any eligible retained layer is live (or manually driven).
     #[inline]
     pub fn has_active_layers(&self) -> bool {
-        !self.contents.is_empty() || self.manual_active
+        used() && (!self.contents.is_empty() || self.manual_active)
     }
 
-    /// Returns `true` when retained presentation is actively animating, dirty/uncomposited,
-    /// awaiting a snapshot/base-stream composite, mid-capture, or manually driven.
-    #[inline]
-    pub fn has_busy_layers(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_busy_layers_cold(&self) -> bool {
         if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
             return true;
         }
@@ -456,18 +494,9 @@ impl PresentBridge {
             || self.has_uncomposited_frame()
     }
 
-    /// Returns `true` when retained presentation state prevents certifying an `UploadPrefixProof`
-    /// over stationary non-retained chrome prefixes, suffixes, or interior clean spans.
-    ///
-    /// Unlike [`Self::has_busy_layers`], active presenter animation (`is_animating()`) alone does
-    /// not invalidate stationary base-stream prefixes, suffixes, or interior clean spans:
-    /// `single_retained_sig_for_frame` records moving retained layers with
-    /// `stationary_direct = false` so `compute_retained_certified_upload_prefix` leaves the moving
-    /// retained slice itself uncertified while still certifying stationary chrome before and after
-    /// it, and GPU `PoseOnly` bursts clear the renderer's `shadow_stamp` fail-closed in
-    /// `arm_pose_ui` / `disarm_pose`.
-    #[inline]
-    pub fn has_upload_prefix_blocker(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_upload_prefix_blocker_cold(&self) -> bool {
         if self.manual_active || self.open_capture.is_some() || self.needs_snapshot {
             return true;
         }
@@ -479,26 +508,102 @@ impl PresentBridge {
             || self.has_uncomposited_frame()
     }
 
-    /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
-    #[inline]
-    pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_captured_id_cold(&self, id: RetainedLayerId) -> bool {
         self.frame_captures.iter().any(|c| match c {
             CapturedLayer::Eligible { spec, .. } => spec.id == id,
             CapturedLayer::Fallback { id: fid, .. } => *fid == id,
         })
     }
 
-    /// Returns `true` when any host drawable submission is still awaiting scanout confirmation.
-    #[inline]
-    pub fn has_pending_confirmations(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_pending_confirmations_cold(&self) -> bool {
         self.pending_present
             .iter()
             .any(|p| p.drawable_seq.is_some())
     }
 
-    /// Copies waiting host drawable sequences into `out` (used by Windows DXGI polling).
+    /// Number of currently queued host drawable/frame correlations awaiting confirmation.
+    #[inline]
+    pub fn pending_present_count(&self) -> usize {
+        if !used() {
+            return 0;
+        }
+        self.pending_present.len()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn max_pending_drawable_seq_cold(&self) -> Option<u64> {
+        self.pending_present
+            .iter()
+            .filter_map(|p| p.drawable_seq)
+            .max()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_independent_present_layer_cold(&self) -> bool {
+        !self.contents.is_empty()
+            && self.contents.iter().any(|c| {
+                self.committed
+                    .get(&c.layer_id)
+                    .is_some_and(|m| m.independent_present)
+            })
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn single_layer_wants_independent_present_cold(&self) -> bool {
+        self.contents.len() == 1
+            && self
+                .committed
+                .get(&self.contents[0].layer_id)
+                .is_some_and(|m| m.independent_present)
+    }
+
+    /// Records whether the hosting window currently reports real scanout confirmation feedback.
+    #[inline]
+    pub fn set_host_supports_present_feedback(&mut self, supported: bool) {
+        if !used() {
+            return;
+        }
+        self.host_supports_present_feedback = supported;
+    }
+
+    /// Returns `true` while an `independent_present` layer is live on a feedback-capable host
+    /// after Frame 1 confirms, requiring pointer and cursor hit-testing to resolve strictly
+    /// against confirmed frames (`allow_predicted_fallback = false`).
+    #[inline]
+    pub fn uses_confirmed_only_hits(&self) -> bool {
+        used()
+            && self.host_supports_present_feedback
+            && self.has_confirmed_frame
+            && self.has_independent_present_layer_cold()
+    }
+
+    /// Updates cached composited/armed tracking after an off-UI-thread lease presents `frame_id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn note_lease_frame_presented(&mut self, frame_id: FrameId, translation: Vec2) {
+        if !used() {
+            return;
+        }
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
+        self.last_composited_frame_id = Some(frame_id);
+        if let Some(armed) = self.pose_state.armed_mut() {
+            armed.last_frame_id = frame_id;
+            armed.last_translation = translation;
+        }
+    }
+
     #[cfg(target_os = "windows")]
-    pub fn extend_waiting_drawables(&self, out: &mut Vec<u64>) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn extend_waiting_drawables_cold(&self, out: &mut Vec<u64>) {
         for p in &self.pending_present {
             if let Some(seq) = p.drawable_seq
                 && !out.contains(&seq)
@@ -510,13 +615,19 @@ impl PresentBridge {
 
     /// Clears pending host drawable correlations (called on surface loss, hide, or unsupported clock).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
     pub fn clear_pending_confirmations(&mut self) {
-        self.pending_present.clear();
+        if used() {
+            self.pending_present.clear();
+        }
     }
 
     /// Bitmask of glyph atlas pages sampled across all live retained layer slices.
     #[inline]
     pub fn pinned_glyph_pages(&self) -> u32 {
+        if !used() {
+            return 0;
+        }
         self.glyph_pages
     }
 
@@ -524,20 +635,19 @@ impl PresentBridge {
     /// opened at `layer_start` during the current `build()`.
     #[inline]
     pub fn drained_after(&self, layer_start: usize) -> bool {
-        self.drained_z_slots.iter().any(|&slot| slot > layer_start)
+        used() && self.drained_z_slots.iter().any(|&slot| slot > layer_start)
     }
 
     /// Returns `true` when `begin_paint` will swap a saved pre-composite base stream back into
     /// `RuntimeCore::instances`.
     #[inline]
     pub fn has_base_stream(&self) -> bool {
-        self.has_base_stream
+        used() && self.has_base_stream
     }
 
-    /// Returns `true` when the presenter has published a newer `PresentedFrame` than the one last
-    /// composited into `RuntimeCore::instances`.
-    #[inline]
-    pub fn has_uncomposited_frame(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn has_uncomposited_frame_cold(&self) -> bool {
         self.has_base_stream
             && !self.contents.is_empty()
             && self
@@ -545,9 +655,9 @@ impl PresentBridge {
                 .is_some_and(|f| Some(f.frame_id) != self.last_composited_frame_id)
     }
 
-    /// Restores the non-retained base instance, mark, and overlay-hit streams before
-    /// `PaintKeep::keep_swap()` so sibling non-retained subtrees keep exact byte-identical ranges.
-    pub fn begin_paint(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn begin_paint_cold(
         &mut self,
         instances: &mut Vec<Instance>,
         marks: &mut Vec<u32>,
@@ -565,7 +675,24 @@ impl PresentBridge {
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
         if self.has_base_stream {
-            self.prev_base_fingerprint = Some(self.compute_base_fingerprint());
+            let fp = match self.saved_base_fingerprint.take() {
+                Some(fp) => fp,
+                None => {
+                    self.saved_composited_valid = false;
+                    self.compute_base_fingerprint()
+                }
+            };
+            let post_lens_match = self.saved_composited_lens.is_some_and(
+                |(inst_len, marks_len, ov_len)| {
+                    instances.len() == inst_len
+                        && overlay_hits.len() == ov_len
+                        && marks_len.is_none_or(|ml| marks.len() == ml)
+                },
+            );
+            if !post_lens_match {
+                self.saved_composited_valid = false;
+            }
+            self.prev_base_fingerprint = Some(fp);
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
                 core::mem::swap(marks, base_marks);
@@ -574,13 +701,27 @@ impl PresentBridge {
             self.has_base_stream = false;
         } else {
             self.prev_base_fingerprint = None;
+            self.saved_base_fingerprint = None;
+            self.saved_composited_valid = false;
+            self.saved_composited_lens = None;
         }
     }
 
-    /// Clears per-pass capture scratch before a same-frame fresh fallback paint retry while
-    /// preserving `fallback_fresh_ids`.
+    /// Invalidates the cached base-stream fingerprint and swapped composited output after an
+    /// out-of-band mutation to `base_instances` or live `contents`.
     #[inline]
-    pub fn reset_retry_pass(&mut self) {
+    pub fn invalidate_base_fingerprint(&mut self) {
+        if !used() {
+            return;
+        }
+        self.saved_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reset_retry_pass_cold(&mut self) {
         self.open_capture = None;
         self.open_fallback_baked = None;
         self.frame_captures.clear();
@@ -594,14 +735,17 @@ impl PresentBridge {
     /// Clears `built_this_frame` and returns whether `build()` already ran and composited this turn.
     #[inline]
     pub fn take_built_this_frame(&mut self) -> bool {
-        core::mem::take(&mut self.built_this_frame)
+        used() && core::mem::take(&mut self.built_this_frame)
     }
 
-    /// Clears saved base stream when no eligible retained layers remain in the frame.
-    #[inline]
-    pub fn clear_base_stream(&mut self) {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_base_stream_cold(&mut self) {
         self.has_base_stream = false;
+        self.saved_base_fingerprint = None;
         self.prev_base_fingerprint = None;
+        self.saved_composited_valid = false;
+        self.saved_composited_lens = None;
         self.base_instances.clear();
         self.base_marks = None;
         self.base_overlay_hits.clear();

@@ -98,7 +98,7 @@ impl PresentBridge {
         }
         self.capture_pool.scratch_gone = gone;
 
-        for (idx, (spec, content)) in eligible.drain(..).enumerate() {
+        for (idx, (mut spec, content)) in eligible.drain(..).enumerate() {
             self.capture_pool.fill_hit_regions_scratch(&content.targets);
             let existing = self.committed.remove(&spec.id);
             // Only re-insert when brand new or scrollability flips; bounds, clip, and
@@ -110,10 +110,22 @@ impl PresentBridge {
             if needs_reinsert {
                 let had_existing = existing.is_some();
                 let prev_impulse_seq = existing.as_ref().and_then(|m| m.last_scroll_impulse_seq);
-                let mut hit_regions = existing.map_or_else(Vec::new, |m| m.hit_regions);
-                hit_regions.clone_from(&self.capture_pool.scratch_hit_regions);
+                let hit_regions = Self::shared_hit_regions(
+                    &self.capture_pool.scratch_hit_regions,
+                    existing.as_ref().map(|m| &m.hit_regions),
+                );
+                let resource_fences = Self::shared_resource_fences(
+                    core::mem::take(&mut spec.resource_fences),
+                    existing.as_ref().map(|m| &m.resource_fences),
+                );
                 let generation = self.layer_generation_for(spec.id, had_existing);
-                let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+                let desc = Self::make_layer_desc(
+                    &spec,
+                    &content,
+                    generation,
+                    Arc::clone(&hit_regions),
+                    Arc::clone(&resource_fences),
+                );
                 patch = patch.with_structural(StructuralOp::Insert {
                     layer: Box::new(desc),
                     index: Some(idx),
@@ -130,7 +142,7 @@ impl PresentBridge {
                 }
                 self.committed.insert(
                     spec.id,
-                    Self::committed_meta(spec, &content, generation, hit_regions),
+                    Self::committed_meta(spec, &content, generation, hit_regions, resource_fences),
                 );
                 ops_added = true;
             } else if let Some(mut meta) = existing {
@@ -160,23 +172,28 @@ impl PresentBridge {
                     meta.content_key = content.key;
                     ops_added = true;
                 }
-                if meta.resource_fences != spec.resource_fences {
+                if &*meta.resource_fences != spec.resource_fences.as_slice() {
+                    let shared = Self::shared_resource_fences(
+                        core::mem::take(&mut spec.resource_fences),
+                        None,
+                    );
                     patch = patch.with_structural(StructuralOp::UpdateResourceFences {
                         id: spec.id,
-                        fences: spec.resource_fences.clone(),
+                        fences: Arc::clone(&shared),
                     });
-                    meta.resource_fences = spec.resource_fences;
+                    meta.resource_fences = shared;
                     ops_added = true;
                 }
-                if meta.hit_regions != self.capture_pool.scratch_hit_regions {
+                if &*meta.hit_regions != self.capture_pool.scratch_hit_regions.as_slice() {
                     let generation = self.layer_generation_for(spec.id, true);
-                    meta.hit_regions
-                        .clone_from(&self.capture_pool.scratch_hit_regions);
+                    let shared =
+                        Self::shared_hit_regions(&self.capture_pool.scratch_hit_regions, None);
                     patch = patch.with_structural(StructuralOp::ReplaceHitRegions {
                         id: spec.id,
                         generation,
-                        hit_regions: meta.hit_regions.clone(),
+                        hit_regions: Arc::clone(&shared),
                     });
+                    meta.hit_regions = shared;
                     meta.generation = generation;
                     ops_added = true;
                 }
@@ -234,6 +251,7 @@ impl PresentBridge {
                     meta.last_scroll_impulse_seq = Some(seq);
                     ops_added = true;
                 }
+                meta.independent_present = spec.independent_present;
                 self.committed.insert(spec.id, meta);
             }
             self.contents.push(content);

@@ -8,7 +8,7 @@ mod arena_tests;
 
 use super::*;
 
-pub(super) static NODES_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.nodes");
+pub(super) use rune_el::runtime::node_pack::NODES_GAUGE;
 
 const QUARTER_OCTAVE_THRESHOLD_BYTES: usize = 128 * 1024;
 const QUARTER_OCTAVE_PAGE_BYTES: usize = 4096;
@@ -104,6 +104,7 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) has_key_up: bool,
     pub(in crate::runtime) has_any_press: bool,
     pub(in crate::runtime) has_link_hover: bool,
+    pub(in crate::runtime) has_text_hover_offset: bool,
     pub(in crate::runtime) has_link_help: bool,
     pub(in crate::runtime) has_icon_help: bool,
     pub(in crate::runtime) has_text_help: bool,
@@ -326,6 +327,7 @@ impl TreeState {
             has_key_up: false,
             has_any_press: false,
             has_link_hover: false,
+            has_text_hover_offset: false,
             has_link_help: false,
             has_icon_help: false,
             has_text_help: false,
@@ -441,7 +443,7 @@ impl TreeState {
         // A scrolling stage holds the root in a margin.
         let margin = |k: Option<&str>| k == Some("playground-margin");
         let wraps =
-            |k: &str| k == "playground-closed" || margin(Some(k)) || crate::playground::is_stage(k);
+            |k: &str| k == "playground-closed" || margin(Some(k)) || crate::runtime::tooling_hooks::is_playground_stage(k);
         let nodes = &self.nodes;
         self.app_root = nodes
             .iter()
@@ -574,6 +576,7 @@ impl TreeState {
     }
 
     /// The path of the element keyed `key`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn key_path(&self, key: &str) -> Option<String> {
         self.nodes

@@ -1,13 +1,9 @@
 #![cfg(feature = "gpu")]
-use proptest::{
-    prelude::*,
-    test_runner::{Config, FileFailurePersistence, TestError, TestRunner},
-};
 use rune_ref::{
     Frame, Primitive, Scene, compare, generate,
     gpu::{DEFAULT_TOLERANCE, GpuRenderer, text_run},
 };
-use std::{cell::RefCell, path::PathBuf};
+use std::path::PathBuf;
 
 // Single draws stay at 2 LSB on every adapter; measured maxima and backends in research/24.
 // Composites use `GpuRenderer::composite_tolerance` (2 everywhere except 3 on NVIDIA DX12),
@@ -19,7 +15,7 @@ fn check(gpu: &mut GpuRenderer, scene: &Scene, tolerance: u8) -> Result<u8, Stri
     let actual = gpu.render(scene);
     let diff = compare(scene, &cpu, &actual, tolerance);
     if diff.outlier_pixels > 0 {
-        Err(serde_json::to_string(&diff).unwrap())
+        Err(rune_ref::json::to_string(&diff).unwrap())
     } else {
         Ok(diff.max_channel)
     }
@@ -30,7 +26,7 @@ fn save(name: &str, scene: &Scene) {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("failures"));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.json"));
-    std::fs::write(&path, serde_json::to_vec_pretty(scene).unwrap()).unwrap();
+    std::fs::write(&path, rune_ref::json::to_vec_pretty(scene).unwrap()).unwrap();
     eprintln!("saved replay {}", path.display());
 }
 
@@ -76,36 +72,62 @@ fn cpu_gpu_corpus() {
     );
 }
 
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn fuzz_records(seed: u64) -> Vec<[u8; 32]> {
+    // Domain-separated from `generate::seeded(0..128, 8)` used in `cpu_gpu_corpus`.
+    let mut state = seed ^ 0x6469_6666_5f72_6566;
+    let len = 1 + (next_u64(&mut state) as usize % 8);
+    (0..len)
+        .map(|_| std::array::from_fn(|_| next_u64(&mut state) as u8))
+        .collect()
+}
+
 #[test]
 fn cpu_gpu_proptest() {
-    let Some(gpu) = GpuRenderer::test_new() else { return };
-    let gpu = RefCell::new(gpu);
-    let info = gpu.borrow().adapter_info();
-    let composite_tol = gpu.borrow().composite_tolerance();
-    let mut runner = TestRunner::new(Config {
-        cases: 128,
-        max_shrink_iters: 2048,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "tests/differential.proptest-regressions",
-        ))),
-        ..Config::default()
-    });
-    let strategy = prop::collection::vec(any::<[u8; 32]>(), 1..9);
-    let result = runner.run(&strategy, |records| {
+    let Some(mut gpu) = GpuRenderer::test_new() else { return };
+    let info = gpu.adapter_info();
+    let composite_tol = gpu.composite_tolerance();
+    let mut failure: Option<(u64, String, Vec<[u8; 32]>)> = None;
+    for seed in 0u64..128 {
+        let mut records = fuzz_records(seed);
         let scene = generate::scene(&records);
-        let tol = gpu.borrow().scene_tolerance(&scene);
-        check(&mut gpu.borrow_mut(), &scene, tol).map_err(TestCaseError::fail)?;
-        Ok(())
-    });
-    if let Err(TestError::Fail(reason, records)) = &result {
+        let tol = gpu.scene_tolerance(&scene);
+        if let Err(mut reason) = check(&mut gpu, &scene, tol) {
+            let mut i = 0;
+            while records.len() > 1 && i < records.len() {
+                let mut candidate = records.clone();
+                candidate.remove(i);
+                let smaller = generate::scene(&candidate);
+                let smaller_tol = gpu.scene_tolerance(&smaller);
+                if let Err(smaller_reason) = check(&mut gpu, &smaller, smaller_tol) {
+                    records = candidate;
+                    reason = smaller_reason;
+                } else {
+                    i += 1;
+                }
+            }
+            failure = Some((seed, reason, records));
+            break;
+        }
+    }
+    if let Some((seed, reason, records)) = &failure {
         save("minimized", &generate::scene(records));
-        eprintln!("minimized differential failure: {reason}");
+        eprintln!("minimized differential failure (seed {seed}): {reason}");
     }
     eprintln!(
         "METRIC adapter={} backend={:?} single_tolerance={DEFAULT_TOLERANCE} composite_tolerance={composite_tol} proptest_cases=128",
         info.name, info.backend
     );
-    assert!(result.is_ok(), "{result:?}");
+    if let Some((seed, reason, _)) = failure {
+        panic!("differential failure on seed {seed}: {reason}");
+    }
 }
 
 #[test]
@@ -117,7 +139,7 @@ fn saved_regressions() {
         if path.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
         }
-        let scene: Scene = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let scene: Scene = rune_ref::json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         scene.validate().unwrap();
         let tol = gpu.scene_tolerance(&scene);
         assert!(check(&mut gpu, &scene, tol).is_ok(), "{}", path.display());

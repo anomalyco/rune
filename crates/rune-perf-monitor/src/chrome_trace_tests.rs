@@ -654,14 +654,14 @@ fn delayed_warm_thread_delivery_preserves_original_completion_timestamp() {
         .collect();
     assert_eq!(spans.len(), 3);
     // Chronological order: Frame 0 (ts=0), EffectWarm backdrop blur (ts=6_000), Frame 3 (ts=50_000).
-    assert_eq!(spans[0].get("name").as_str(), "Redraw");
+    assert_eq!(spans[0].get("name").as_str(), "redraw");
     assert_eq!(spans[0].get("ts").as_f64(), 0.0);
     assert_eq!(spans[1].get("name").as_str(), "backdrop blur");
     assert_eq!(spans[1].get("cat").as_str(), "gpu.pipeline");
     assert_eq!(spans[1].get("tid").as_f64(), 3.0);
     assert_eq!(spans[1].get("ts").as_f64(), 6_000.0);
     assert_eq!(spans[1].get("dur").as_f64(), 3_000.0);
-    assert_eq!(spans[2].get("name").as_str(), "Redraw");
+    assert_eq!(spans[2].get("name").as_str(), "redraw");
     assert_eq!(spans[2].get("ts").as_f64(), 50_000.0);
 }
 

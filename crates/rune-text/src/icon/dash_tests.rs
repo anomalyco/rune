@@ -1,4 +1,4 @@
-use zeno::Cap;
+use rune_svg::Cap;
 
 use super::anim::{self, AnimState, CompileOutcome};
 use super::dash::{self, DashArray, DashOutcome, StrokeDashSpec};
@@ -441,7 +441,7 @@ fn non_finite_overflowing_and_tiny_interval_dash_inputs_are_bounded() {
     assert!(nan_cubic_pb.finish().is_none());
 
     use crate::path_stroke::{PathBuf, Verb};
-    use zeno::Point;
+    use rune_svg::Point;
     let nan_line = PathBuf::from_raw_for_test(
         vec![Verb::Move, Verb::Line],
         vec![Point::new(0.0, 0.0), Point::new(f32::NAN, 0.0)],
@@ -614,9 +614,9 @@ fn huge_and_off_canvas_dashed_svg_icons_render_safely() {
     super::area::render_aaa(
         &super::area::Shape::Path(&max_els),
         None,
-        zeno::Fill::NonZero,
-        zeno::Transform::IDENTITY,
-        zeno::Point::ZERO,
+        rune_svg::Fill::NonZero,
+        rune_svg::Transform::IDENTITY,
+        rune_svg::Point::ZERO,
         px,
         &mut max_span_out,
     );

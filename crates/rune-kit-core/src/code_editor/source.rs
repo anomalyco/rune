@@ -3,12 +3,36 @@
 
 use std::borrow::Cow;
 use std::panic::Location;
+use std::rc::Rc;
 
-use rune::{Direction, El, col, rich, text};
+use rune::{Direction, El, TextStr, col, text};
+
+enum CodeSource<'a> {
+    Borrowed(&'a str),
+    Shared(TextStr),
+}
+
+impl CodeSource<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(ts) => ts.as_str(),
+        }
+    }
+
+    #[inline]
+    fn into_text_el(self) -> El {
+        match self {
+            Self::Borrowed(s) => text(s),
+            Self::Shared(ts) => text(ts),
+        }
+    }
+}
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
 use super::fold::{FoldMap, resolve_line_starts};
-use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot};
+use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot, project_line_fills};
 use super::highlight::HighlightSource;
 use super::view::{SurfaceBody, attach_layout_observer, build_surface_content};
 use super::{CodeSurfaceOpts, impl_code_surface_builders};
@@ -46,7 +70,7 @@ use crate::Kit;
 /// );
 /// ```
 pub struct CodeView<'a> {
-    source: &'a str,
+    source: CodeSource<'a>,
     surface: CodeSurfaceOpts,
     language: Option<String>,
     highlighter: Option<HighlightSource>,
@@ -60,14 +84,38 @@ pub struct CodeView<'a> {
     by_line: bool,
 }
 
+impl CodeView<'static> {
+    /// Creates a read-only source view backed by an already-owned or reference-counted
+    /// [`TextStr`] (`Rc<str>`, `Box<str>`, `String`, or [`TextStr::from_static`]), avoiding a
+    /// per-frame copy of large source buffers when constructing the text element.
+    ///
+    /// For a `&'static str`, prefer [`CodeView::from_static`] (or pass `TextStr::from_static(s)`),
+    /// since `From<&str> for TextStr` copies slices longer than inline capacity.
+    #[track_caller]
+    pub fn shared(source: impl Into<TextStr>) -> CodeView<'static> {
+        CodeView::from_source(CodeSource::Shared(source.into()), Location::caller())
+    }
+
+    /// Creates a read-only source view backed by a `'static` string slice via
+    /// [`TextStr::from_static`], avoiding a per-frame copy even for large static buffers.
+    #[track_caller]
+    pub fn from_static(source: &'static str) -> CodeView<'static> {
+        CodeView::from_source(CodeSource::Shared(TextStr::from_static(source)), Location::caller())
+    }
+}
+
 impl<'a> CodeView<'a> {
     /// Creates a read-only source view borrowing `source` without allocating a
     /// [`TextEdit`](rune::TextEdit).
     #[track_caller]
     pub fn new(source: &'a str) -> Self {
+        Self::from_source(CodeSource::Borrowed(source), Location::caller())
+    }
+
+    fn from_source(source: CodeSource<'a>, caller: &'static Location<'static>) -> Self {
         Self {
             source,
-            surface: CodeSurfaceOpts::new(Location::caller(), None),
+            surface: CodeSurfaceOpts::new(caller, None),
             language: None,
             highlighter: None,
             highlight_key: None,
@@ -105,7 +153,8 @@ impl<'a> CodeView<'a> {
         self
     }
 
-    /// Opts into [`El::by_line`] per-line cached text layout when wrapping (`false` by default).
+    /// Opts into [`El::by_line`] per-line cached text layout for both wrapped and unwrapped
+    /// source views (`false` by default).
     pub fn by_line(mut self, on: bool) -> Self {
         self.by_line = on;
         self
@@ -119,13 +168,18 @@ impl<'a> CodeView<'a> {
         let pad_x = self.surface.pad_x;
         let pad_y = self.surface.pad_y;
 
-        let site_key = self.surface.site_key(self.language.as_deref());
+        let call_site_key = self.surface.site_key(self.language.as_deref(), self.highlight_key, None);
         let explicit_wrap_width = self.surface.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
-        let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
-        let line_count = if self.surface.line_numbers || self.active_line.is_some() || need_meta {
-            line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
+        let line_fills = std::mem::take(&mut self.surface.line_fills);
+        let project_line_fills_on = self.surface.line_fills_include_gutter && !line_fills.is_empty();
+        let has_plan = self.surface.line_numbers || self.active_line.is_some() || project_line_fills_on;
+        let consumed_wrap = has_plan || self.surface.layout_handle.is_some();
+        let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some() || project_line_fills_on;
+        let src = self.source.as_str();
+        let line_count = if has_plan || need_meta {
+            line_starts.map_or_else(|| src.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len)
         } else {
             0
         };
@@ -135,29 +189,37 @@ impl<'a> CodeView<'a> {
             FoldMap::empty(line_count)
         };
         let has_folds = fold_map.has_folds();
-        let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some())
-            .then(|| resolve_line_starts(self.source, line_starts));
+        let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some() || project_line_fills_on)
+            .then(|| resolve_line_starts(src, line_starts));
         let byte_map = fold_map
             .has_collapsed()
-            .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
+            .then(|| fold_map.byte_map_with_starts(src, resolved_starts.as_deref().unwrap_or(&[])));
 
-        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
-        let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
-        let wrap_width = if self.wrap
-            && (self.surface.line_numbers || self.active_line.is_some() || self.surface.layout_handle.is_some())
-        {
-            explicit_wrap_width
-                .or(cached_w)
-                .or_else(|| self.surface.estimate_wrap_width(line_count, style, self.gutter_width, has_folds, pad_x))
+        let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(|| (gutter_caches_slot(), Rc::new(())));
+        let site_key = gutter_slot
+            .as_ref()
+            .map_or(call_site_key, |(slot, pass)| slot.borrow_mut().claim_site_key(call_site_key, call_site_key, pass));
+        let (resolved_wrap_width, wrap_confirmed, expected_gutter_w, pad_x2) = if consumed_wrap {
+            let resolved = self.surface.resolve_wrap_width(
+                self.wrap,
+                gutter_slot.as_ref(),
+                site_key,
+                call_site_key,
+                line_count,
+                style,
+                self.gutter_width,
+                has_folds,
+            );
+            (resolved.wrap_width, resolved.confirmed, resolved.expected_gutter_w, resolved.pad_x2)
         } else {
-            None
+            (None, !self.wrap, 0.0, 2.0 * pad_x)
         };
+        let wrap_pending = self.wrap && resolved_wrap_width.is_none();
 
-        let plan = if self.surface.line_numbers || self.active_line.is_some() {
-            let display_text =
-                byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
+        let plan = if has_plan {
+            let display_text = byte_map.as_ref().map_or(Cow::Borrowed(src), |bm| bm.display_text(src));
             GutterPlan::build_with_folds(
-                self.source,
+                src,
                 &display_text,
                 line_count,
                 style,
@@ -166,7 +228,8 @@ impl<'a> CodeView<'a> {
                     min_digits: self.surface.gutter_digits,
                     explicit_width: self.gutter_width,
                     active_line: self.active_line,
-                    wrap_width,
+                    wrap_width: resolved_wrap_width,
+                    wrap_pending,
                     wrap_anywhere: self.wrap_anywhere,
                     line_starts,
                     format_numbers: self.surface.line_numbers,
@@ -178,16 +241,46 @@ impl<'a> CodeView<'a> {
             GutterPlan::default()
         };
 
+        let row_fills = if project_line_fills_on {
+            project_line_fills(&line_fills, resolved_starts.as_deref().unwrap_or(&[]), src.len(), &plan)
+        } else {
+            Vec::new()
+        };
+
         let spans = self.surface.take_merged_shared_spans(
             k,
             self.highlighter.as_ref(),
             self.highlight_key,
             self.language.as_deref(),
-            self.source,
+            src,
         );
         let min_inner = self.surface.min_inner(line_px, pad_y);
+        let mut byte_map = byte_map;
+        let snapshot_publish = self.surface.layout_handle.as_ref().map(|handle| {
+            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(src, line_starts));
+            let snapshot = CodeLayoutSnapshot::build_with_folds_inner(
+                src,
+                starts,
+                fold_map,
+                byte_map.take(),
+                CodeLayoutOptions {
+                    style,
+                    first_line: self.surface.first_line,
+                    pad_y,
+                    wrap_width: resolved_wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts,
+                },
+                !wrap_pending,
+                false,
+            );
+            let settled = wrap_confirmed
+                || (explicit_wrap_width.is_some()
+                    && handle.text_rect().is_some_and(|r| r[2].is_finite() && r[2] > 0.0));
+            (snapshot, settled)
+        });
 
-        let mut code = spans.apply_to_el(text(self.source));
+        let mut code = spans.apply_to_el(self.source.into_text_el());
         code = code.key("code").dir(Direction::Ltr).font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {
@@ -198,45 +291,55 @@ impl<'a> CodeView<'a> {
         }
         code = if !self.wrap {
             code.nowrap()
+        } else if self.wrap_anywhere {
+            code.wrap_anywhere().wrap_greedy()
         } else {
-            let c_el = if self.wrap_anywhere { code.wrap_anywhere().wrap_greedy() } else { code.wrap().wrap_greedy() };
-            if self.by_line { c_el.by_line() } else { c_el }
+            code.wrap().wrap_greedy()
         };
-        code = attach_layout_observer(code, self.wrap, gutter_slot, site_key, self.surface.layout_handle.clone());
-        let line_fills = std::mem::take(&mut self.surface.line_fills);
-        if !line_fills.is_empty() {
+        if self.by_line {
+            code = code.by_line();
+        }
+        code = attach_layout_observer(
+            code,
+            self.wrap,
+            gutter_slot,
+            site_key,
+            call_site_key,
+            resolved_wrap_width,
+            expected_gutter_w,
+            pad_x2,
+            consumed_wrap,
+            self.surface.layout_handle.clone(),
+        );
+        if !self.surface.line_fills_include_gutter && !line_fills.is_empty() {
             code = code.line_fills(line_fills);
         }
         let text_highlights = std::mem::take(&mut self.surface.text_highlights);
         if !text_highlights.is_empty() {
             code = code.text_highlights(text_highlights);
         }
-        if let Some(bm) = &byte_map
-            && !bm.is_empty()
+        let text_decorations = std::mem::take(&mut self.surface.text_decorations);
+        if !text_decorations.is_empty() {
+            code = code.text_decorations(text_decorations);
+        }
+        if let Some(bm) = snapshot_publish
+            .as_ref()
+            .map(|(snap, _)| snap.byte_map())
+            .or(byte_map.as_ref())
+            .filter(|bm| !bm.is_empty())
         {
             code = code.conceal(bm.concealed_ranges());
         }
-
-        if let Some(handle) = &self.surface.layout_handle {
-            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
-            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
-            let snapshot = CodeLayoutSnapshot::build_with_folds(
-                self.source,
-                starts,
-                fold_map,
-                byte_map,
-                CodeLayoutOptions {
-                    style,
-                    first_line: self.surface.first_line,
-                    pad_y,
-                    wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts,
-                },
-            );
-            handle.publish_snapshot(snapshot, wrap_settled);
+        if let Some((snapshot, settled)) = snapshot_publish
+            && let Some(handle) = &self.surface.layout_handle
+        {
+            handle.publish_snapshot(snapshot, settled);
+        }
+        if let Some(handler) = self.surface.on_hover_offset.take() {
+            code = code.on_hover_offset_handler(handler);
         }
 
+        let gutter_line_fills = std::mem::take(&mut self.surface.gutter_line_fills);
         let content = build_surface_content(
             k,
             &self.surface,
@@ -249,6 +352,8 @@ impl<'a> CodeView<'a> {
                 min_inner,
                 wrap: self.wrap,
                 active_bg: self.active_line.map(|_| active_line_bg(k)),
+                row_fills,
+                gutter_line_fills,
                 stretch_body: true,
                 editor_select: None,
                 disabled: false,
@@ -256,6 +361,9 @@ impl<'a> CodeView<'a> {
         );
 
         let mut root = col().role("code").dir(Direction::Ltr).child(content);
+        if let Some(k_id) = self.surface.key {
+            root = root.key(k_id);
+        }
         if let Some(l) = self.surface.label.filter(|s| !s.is_empty()) {
             root = root.label(l);
         }

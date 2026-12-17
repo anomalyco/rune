@@ -2,23 +2,28 @@
 
 #![allow(unsafe_code)]
 
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2_app_kit::{
+use std::ptr;
+
+use rune_objc::app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSApplication, NSApplicationPresentationOptions, NSScreen,
     NSWindowLevel, NSWindowStyleMask,
 };
-use objc2_core_graphics::{
-    CGAcquireDisplayFadeReservation, CGDisplayCapture, CGDisplayFade, CGDisplayRelease,
-    CGDisplaySetDisplayMode, CGError, CGReleaseDisplayFadeReservation,
-    CGRestorePermanentDisplayConfiguration, CGShieldingWindowLevel, kCGDisplayBlendNormal,
-    kCGDisplayBlendSolidColor, kCGDisplayFadeReservationInvalidToken, kCGNormalWindowLevel,
+use rune_objc::core_graphics::{
+    CGAcquireDisplayFadeReservation, CGDisplayCapture, CGDisplayRelease, CGDisplaySetDisplayMode,
+    CGError, CGReleaseDisplayFadeReservation, CGRestorePermanentDisplayConfiguration,
+    CGShieldingWindowLevel, display_fade, kCGDisplayBlendNormal, kCGDisplayBlendSolidColor,
+    kCGDisplayFadeReservationInvalidToken, kCGNormalWindowLevel,
 };
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, ns_string};
+use rune_objc::foundation::NSArray;
+use rune_objc::{
+    AnyObject, BOOL, NSPoint, NSRect, NSSize, NSString, Retained, from_objc_bool, msg_send,
+    objc_bool,
+};
 
 use super::monitor::{
     self, find_native_display_mode, monitor_for_screen, ns_screen_for_display_id,
 };
+use super::objc::{retain_static_str, set_style_flag};
 use super::window_delegate::RuneWindowDelegate;
 use crate::dpi::{LogicalSize, Size};
 use crate::monitor::{MonitorHandle, MonitorNativeId, VideoModeInfo};
@@ -213,8 +218,11 @@ pub(crate) fn restore_and_release_display(monitor: &MonitorHandle) {
         .iter()
         .any(|m| matches!(*m.native_id_info(), MonitorNativeId::MacOS { display_id: id } if id == display_id))
     {
-        CGRestorePermanentDisplayConfiguration();
-        let _ = CGDisplayRelease(display_id);
+        // SAFETY: `display_id` matches an active display returned by CoreGraphics.
+        unsafe {
+            CGRestorePermanentDisplayConfiguration();
+            let _ = CGDisplayRelease(display_id);
+        }
     }
 }
 
@@ -226,7 +234,7 @@ fn capture_and_set_exclusive_mode(display_id: u32, info: VideoModeInfo) -> bool 
     // SAFETY: CoreGraphics fade reservation and display capture on a valid `CGDirectDisplayID`.
     unsafe {
         if CGAcquireDisplayFadeReservation(5.0, &raw mut fade_token) == CGError::Success {
-            CGDisplayFade(
+            let _ = display_fade(
                 fade_token,
                 0.3,
                 kCGDisplayBlendNormal,
@@ -239,13 +247,13 @@ fn capture_and_set_exclusive_mode(display_id: u32, info: VideoModeInfo) -> bool 
         }
         if CGDisplayCapture(display_id) != CGError::Success {
             if fade_token != kCGDisplayFadeReservationInvalidToken {
-                CGReleaseDisplayFadeReservation(fade_token);
+                let _ = CGReleaseDisplayFadeReservation(fade_token);
             }
             return false;
         }
-        let status = CGDisplaySetDisplayMode(display_id, Some(&native_mode), None);
+        let status = CGDisplaySetDisplayMode(display_id, native_mode.as_ptr(), ptr::null());
         if fade_token != kCGDisplayFadeReservationInvalidToken {
-            CGDisplayFade(
+            let _ = display_fade(
                 fade_token,
                 0.6,
                 kCGDisplayBlendSolidColor,
@@ -255,7 +263,7 @@ fn capture_and_set_exclusive_mode(display_id: u32, info: VideoModeInfo) -> bool 
                 0.0,
                 false,
             );
-            CGReleaseDisplayFadeReservation(fade_token);
+            let _ = CGReleaseDisplayFadeReservation(fade_token);
         }
         if status != CGError::Success {
             CGRestorePermanentDisplayConfiguration();
@@ -286,14 +294,14 @@ impl RuneWindowDelegate {
             scheduled_gen,
             self.state().pending_fullscreen_retry_gen.get(),
             self.state().initial_fullscreen.get(),
-            self.window().isVisible(),
+            self.window().is_visible(),
             self.state().closing.get(),
-            self.window().styleMask().contains(NSWindowStyleMask::FullScreen),
+            self.window().style_mask().contains(NSWindowStyleMask::FullScreen),
             self.state().in_fullscreen_transition.get(),
         );
         self.state().pending_fullscreen_retry_gen.set(None);
         if should {
-            self.window().toggleFullScreen(None);
+            self.window().toggle_full_screen(None);
         }
     }
 
@@ -307,7 +315,7 @@ impl RuneWindowDelegate {
     pub(crate) fn apply_fullscreen_hide_action(&self, action: FullscreenHideAction) {
         match action {
             FullscreenHideAction::None => {}
-            FullscreenHideAction::OrderOut => self.window().orderOut(None),
+            FullscreenHideAction::OrderOut => self.window().order_out(None),
             FullscreenHideAction::ExitFullScreen => {
                 self.state().initial_fullscreen.set(false);
                 self.invalidate_fullscreen_retry();
@@ -315,8 +323,8 @@ impl RuneWindowDelegate {
                 if self.state().fullscreen.borrow().is_some() {
                     self.set_fullscreen(None);
                 } else {
-                    self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
-                    self.window().toggleFullScreen(None);
+                    self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                    self.window().toggle_full_screen(None);
                 }
             }
         }
@@ -334,7 +342,7 @@ impl RuneWindowDelegate {
         if visible {
             self.state().initial_active.set(true);
             self.cancel_pending_hide();
-            self.window().makeKeyAndOrderFront(None);
+            self.window().make_key_and_order_front(None);
         } else {
             self.state().initial_fullscreen.set(false);
             self.invalidate_fullscreen_retry();
@@ -342,7 +350,7 @@ impl RuneWindowDelegate {
             self.state().deferred_maximized.set(None);
             self.state().target_fullscreen.replace(None);
             let style_mask_fullscreen =
-                self.window().styleMask().contains(NSWindowStyleMask::FullScreen);
+                self.window().style_mask().contains(NSWindowStyleMask::FullScreen);
             let simple_fullscreen = self.state().is_simple_fullscreen.get();
             let action = self.step_fullscreen_hide(FullscreenHideEvent::Hide {
                 style_mask_fullscreen,
@@ -354,10 +362,10 @@ impl RuneWindowDelegate {
 
     pub(crate) fn clamp_inner_size_if_restored(&self, clamp: impl FnOnce(NSSize) -> NSSize) {
         let window = self.window();
-        if window.isMiniaturized()
-            || window.isZoomed()
+        if window.is_miniaturized()
+            || window.is_zoomed()
             || self.state().maximized.get()
-            || window.styleMask().contains(NSWindowStyleMask::FullScreen)
+            || window.style_mask().contains(NSWindowStyleMask::FullScreen)
             || self.state().fullscreen.borrow().is_some()
             || self.state().pending_fullscreen.borrow().is_some()
             || self.state().initial_fullscreen.get()
@@ -367,15 +375,15 @@ impl RuneWindowDelegate {
             return;
         }
         let frame = window.frame();
-        let content_size = window.contentRectForFrameRect(frame).size;
+        let content_size = window.content_rect_for_frame_rect(frame).size;
         let clamped_content = clamp(content_size);
         let clamped_outer = window
-            .frameRectForContentRect(NSRect::new(NSPoint::ZERO, clamped_content))
+            .frame_rect_for_content_rect(NSRect::new(NSPoint::new(0.0, 0.0), clamped_content))
             .size;
         if let Some(new_frame) =
             clamped_frame_preserving_top_left(frame, content_size, clamped_content, clamped_outer)
         {
-            window.setFrame_display(new_frame, window.isVisible());
+            window.set_frame(new_frame, window.is_visible());
         }
     }
 
@@ -383,7 +391,7 @@ impl RuneWindowDelegate {
         let dim = dimensions.unwrap_or(Size::Logical(LogicalSize::new(0.0, 0.0)));
         let min = dim.to_logical::<f64>(self.scale_factor());
         let min_size = NSSize::new(min.width, min.height);
-        self.window().setContentMinSize(min_size);
+        self.window().set_content_min_size(min_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.max(min_size.width);
             cur.height = cur.height.max(min_size.height);
@@ -396,7 +404,7 @@ impl RuneWindowDelegate {
             .unwrap_or(Size::Logical(LogicalSize::new(f64::from(f32::MAX), f64::from(f32::MAX))));
         let max = dim.to_logical::<f64>(self.scale_factor());
         let max_size = NSSize::new(max.width, max.height);
-        self.window().setContentMaxSize(max_size);
+        self.window().set_content_max_size(max_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.min(max_size.width);
             cur.height = cur.height.min(max_size.height);
@@ -405,13 +413,13 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn is_zoomed(&self) -> bool {
-        let curr = self.window().styleMask();
+        let curr = self.window().style_mask();
         let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
         let temp = !curr.contains(required);
         if temp {
             self.set_style_mask(required);
         }
-        let zoomed = self.window().isZoomed();
+        let zoomed = self.window().is_zoomed();
         if temp {
             self.set_style_mask(curr);
         }
@@ -419,8 +427,8 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn saved_style(&self) -> NSWindowStyleMask {
-        let mut mask = self.state().saved_style.take().unwrap_or_else(|| self.window().styleMask());
-        mask.set(NSWindowStyleMask::Resizable, self.state().resizable.get());
+        let mut mask = self.state().saved_style.take().unwrap_or_else(|| self.window().style_mask());
+        set_style_flag(&mut mask, NSWindowStyleMask::Resizable, self.state().resizable.get());
         mask
     }
 
@@ -437,22 +445,24 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_minimized(&self, minimized: bool) {
-        if self.window().isMiniaturized() == minimized {
+        if self.window().is_miniaturized() == minimized {
             return;
         }
         if minimized {
-            self.window().miniaturize(Some(self));
+            self.window().miniaturize(Some(self.as_any_object()));
         } else {
-            self.window().deminiaturize(Some(self));
+            self.window().deminiaturize(Some(self.as_any_object()));
         }
     }
 
     pub(crate) fn set_maximized(&self, maximized: bool) {
-        let mtm = MainThreadMarker::from(self);
         let deferred = self.state().fullscreen.borrow().is_some()
             || self.state().pending_fullscreen.borrow().is_some();
         if deferred {
-            if maximized && self.state().fullscreen.borrow().is_none() && !self.window().isZoomed() {
+            if maximized
+                && self.state().fullscreen.borrow().is_none()
+                && !self.window().is_zoomed()
+            {
                 self.state().standard_frame.set(Some(self.window().frame()));
             }
             self.state().maximized.set(maximized);
@@ -460,12 +470,16 @@ impl RuneWindowDelegate {
             return;
         }
 
-        let resizable = self.window().styleMask().contains(NSWindowStyleMask::Resizable);
+        let resizable = self.window().style_mask().contains(NSWindowStyleMask::Resizable);
         let non_resizable_rect = if !resizable && maximized {
-            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            let screen = self.window().screen().or_else(|| {
+                // SAFETY: `RuneWindowDelegate` runs on the main thread.
+                unsafe { NSScreen::main_screen() }
+            });
+            let Some(screen) = screen else {
                 return;
             };
-            Some(screen.visibleFrame())
+            Some(screen.visible_frame())
         } else {
             None
         };
@@ -487,7 +501,7 @@ impl RuneWindowDelegate {
             let rect = non_resizable_rect.unwrap_or_else(|| {
                 self.state().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME)
             });
-            self.window().setFrame_display(rect, false);
+            self.window().set_frame(rect, false);
         }
     }
 
@@ -508,8 +522,9 @@ impl RuneWindowDelegate {
         fullscreen: Option<Fullscreen>,
         allow_while_hidden: bool,
     ) {
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
+        let mtm = self.mtm();
+        // SAFETY: `mtm` proves main-thread execution.
+        let app = unsafe { NSApplication::shared_application() };
 
         if self.state().is_simple_fullscreen.get() {
             return;
@@ -519,7 +534,7 @@ impl RuneWindowDelegate {
             return;
         }
         if !allow_while_hidden
-            && !self.window().isVisible()
+            && !self.window().is_visible()
             && self.state().fullscreen.borrow().is_none()
         {
             if fullscreen.is_none() {
@@ -548,22 +563,34 @@ impl RuneWindowDelegate {
             };
             let screen = match *monitor.native_id_info() {
                 MonitorNativeId::MacOS { display_id } => ns_screen_for_display_id(display_id, mtm),
-                _ => NSScreen::mainScreen(mtm),
+                _ => {
+                    // SAFETY: `mtm` proves main-thread execution.
+                    unsafe { NSScreen::main_screen() }
+                }
             };
             let Some(new_screen) = screen else {
                 return;
             };
-            if self.window().screen().as_deref() != Some(&*new_screen) {
-                self.window().setFrameOrigin(new_screen.frame().origin);
+            if self
+                .window()
+                .screen()
+                .is_none_or(|s| !s.is_equal(Some(new_screen.as_any_object())))
+            {
+                let origin = new_screen.frame().origin;
+                // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+                unsafe {
+                    let (): () = msg_send![self.window(), setFrameOrigin: origin];
+                }
             }
         }
 
         if let Some(Fullscreen::Exclusive(ref video_mode)) = fullscreen {
-            let MonitorNativeId::MacOS { display_id } = *video_mode.monitor().native_id_info() else {
+            let MonitorNativeId::MacOS { display_id } = *video_mode.monitor().native_id_info()
+            else {
                 return;
             };
             if matches!(old_fullscreen, Some(Fullscreen::Borderless(_))) {
-                self.state().save_presentation_opts.set(Some(app.presentationOptions()));
+                self.state().save_presentation_opts.set(Some(app.presentation_options()));
             }
             let info = VideoModeInfo {
                 size: video_mode.size(),
@@ -579,39 +606,41 @@ impl RuneWindowDelegate {
 
         match (old_fullscreen, fullscreen) {
             (None, Some(ref next)) => {
-                let curr = self.window().styleMask();
+                let curr = self.window().style_mask();
                 let required = NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable;
                 if !curr.contains(required) {
                     self.set_style_mask(required);
                     self.state().saved_style.set(Some(curr));
                 }
                 if self.is_borderless_game() && matches!(next, Fullscreen::Borderless(_)) {
-                    app.setPresentationOptions(
+                    app.set_presentation_options(
                         NSApplicationPresentationOptions::HideDock
                             | NSApplicationPresentationOptions::HideMenuBar,
                     );
                 }
-                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
-                self.window().toggleFullScreen(None);
+                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().toggle_full_screen(None);
             }
             (Some(Fullscreen::Borderless(_)), None) => {
-                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
-                self.window().toggleFullScreen(None);
+                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().toggle_full_screen(None);
             }
             (Some(Fullscreen::Exclusive(ref mode)), None) => {
                 restore_and_release_display(&mode.monitor());
-                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
-                self.window().toggleFullScreen(None);
+                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().toggle_full_screen(None);
             }
             (Some(Fullscreen::Borderless(_)), Some(Fullscreen::Exclusive(_))) => {
-                self.state().save_presentation_opts.set(Some(app.presentationOptions()));
-                app.setPresentationOptions(
+                self.state().save_presentation_opts.set(Some(app.presentation_options()));
+                app.set_presentation_options(
                     NSApplicationPresentationOptions::FullScreen
                         | NSApplicationPresentationOptions::HideDock
                         | NSApplicationPresentationOptions::HideMenuBar,
                 );
-                let level = CGShieldingWindowLevel() as NSWindowLevel + 1;
-                self.window().setLevel(level);
+                // SAFETY: Stateless CoreGraphics query for the shielding window level.
+                let shield = unsafe { CGShieldingWindowLevel() };
+                let level = shield as NSWindowLevel + 1;
+                self.window().set_level(level);
             }
             (Some(Fullscreen::Exclusive(ref mode)), Some(Fullscreen::Borderless(_))) => {
                 let opts = self.state().save_presentation_opts.get().unwrap_or(
@@ -619,9 +648,9 @@ impl RuneWindowDelegate {
                         | NSApplicationPresentationOptions::AutoHideDock
                         | NSApplicationPresentationOptions::AutoHideMenuBar,
                 );
-                app.setPresentationOptions(opts);
+                app.set_presentation_options(opts);
                 restore_and_release_display(&mode.monitor());
-                self.window().setLevel(kCGNormalWindowLevel as NSWindowLevel);
+                self.window().set_level(kCGNormalWindowLevel as NSWindowLevel);
             }
             _ => {}
         }
@@ -632,22 +661,27 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_simple_fullscreen(&self, fullscreen: bool) -> bool {
-        let mtm = MainThreadMarker::from(self);
-        let app = NSApplication::sharedApplication(mtm);
+        let _mtm = self.mtm();
+        // SAFETY: `_mtm` proves main-thread execution.
+        let app = unsafe { NSApplication::shared_application() };
         let is_native = self.state().fullscreen.borrow().is_some();
         let is_simple = self.state().is_simple_fullscreen.get();
         if is_native || fullscreen == is_simple {
             return false;
         }
         if fullscreen {
-            let Some(screen) = self.window().screen().or_else(|| NSScreen::mainScreen(mtm)) else {
+            let screen = self.window().screen().or_else(|| {
+                // SAFETY: `_mtm` proves main-thread execution.
+                unsafe { NSScreen::main_screen() }
+            });
+            let Some(screen) = screen else {
                 return false;
             };
             self.state()
                 .standard_frame
-                .set(Some(self.window().contentRectForFrameRect(self.window().frame())));
-            self.state().saved_style.set(Some(self.window().styleMask()));
-            self.state().save_presentation_opts.set(Some(app.presentationOptions()));
+                .set(Some(self.window().content_rect_for_frame_rect(self.window().frame())));
+            self.state().saved_style.set(Some(self.window().style_mask()));
+            self.state().save_presentation_opts.set(Some(app.presentation_options()));
             self.state().is_simple_fullscreen.set(true);
             let opts = if self.is_borderless_game() {
                 NSApplicationPresentationOptions::HideDock
@@ -656,30 +690,36 @@ impl RuneWindowDelegate {
                 NSApplicationPresentationOptions::AutoHideDock
                     | NSApplicationPresentationOptions::AutoHideMenuBar
             };
-            app.setPresentationOptions(opts);
-            let mut mask = self.window().styleMask();
+            app.set_presentation_options(opts);
+            let mut mask = self.window().style_mask();
             mask &= !(NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Miniaturizable
                 | NSWindowStyleMask::Resizable);
             self.set_style_mask(mask);
-            self.window().setFrame_display(screen.frame(), true);
-            self.window().setMovable(false);
+            self.window().set_frame(screen.frame(), true);
+            // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+            unsafe {
+                let (): () = msg_send![self.window(), setMovable: objc_bool(false)];
+            }
         } else {
             let new_mask = self.saved_style();
             self.state().is_simple_fullscreen.set(false);
             if let Some(opts) = self.state().save_presentation_opts.get() {
-                app.setPresentationOptions(opts);
+                app.set_presentation_options(opts);
             }
             let frame = self.state().standard_frame.get().unwrap_or(DEFAULT_STANDARD_FRAME);
-            self.window().setFrame_display(frame, true);
-            self.window().setMovable(true);
+            self.window().set_frame(frame, true);
+            // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+            unsafe {
+                let (): () = msg_send![self.window(), setMovable: objc_bool(true)];
+            }
             self.set_style_mask(new_mask);
         }
         true
     }
 
     pub(crate) fn current_monitor(&self) -> Option<MonitorHandle> {
-        let screen = self.window().screen()?;
+        let screen = self.effective_window().screen()?;
         monitor_for_screen(&screen)
     }
 
@@ -691,51 +731,116 @@ impl RuneWindowDelegate {
         monitor::primary_monitor()
     }
 
-    pub(crate) fn has_shadow(&self) -> bool { self.window().hasShadow() }
-    pub(crate) fn set_has_shadow(&self, has_shadow: bool) { self.window().setHasShadow(has_shadow); }
+    pub(crate) fn has_shadow(&self) -> bool {
+        // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+        let ok: BOOL = unsafe { msg_send![self.window(), hasShadow] };
+        from_objc_bool(ok)
+    }
+
+    pub(crate) fn set_has_shadow(&self, has_shadow: bool) {
+        self.window().set_has_shadow(has_shadow);
+    }
+
     pub(crate) fn set_tabbing_identifier(&self, id: &str) {
-        self.window().setTabbingIdentifier(&NSString::from_str(id));
+        self.window().set_tabbing_identifier(&NSString::from_str(id));
     }
+
     pub(crate) fn tabbing_identifier(&self) -> String {
-        self.window().tabbingIdentifier().to_string()
+        // SAFETY: `self.window()` is a live `RuneWindow`; `tabbingIdentifier` returns `NSString *`.
+        let raw: *const AnyObject = unsafe { msg_send![self.window(), tabbingIdentifier] };
+        // SAFETY: `NSString::read_ptr` handles null safely and copies a live `NSString *`.
+        unsafe { NSString::read_ptr(raw) }
     }
-    pub(crate) fn select_next_tab(&self) { self.window().selectNextTab(None); }
-    pub(crate) fn select_previous_tab(&self) { self.window().selectPreviousTab(None); }
-    pub(crate) fn select_tab_at_index(&self, index: usize) {
-        if let Some(group) = self.window().tabGroup()
-            && let Some(windows) = self.window().tabbedWindows()
-            && index < windows.len()
-        {
-            group.setSelectedWindow(Some(&windows.objectAtIndex(index)));
+
+    pub(crate) fn select_next_tab(&self) {
+        // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+        unsafe {
+            let (): () = msg_send![self.window(), selectNextTab: ptr::null::<AnyObject>()];
         }
     }
-    pub(crate) fn num_tabs(&self) -> usize {
-        self.window().tabbedWindows().map_or(1, |w| w.len())
+
+    pub(crate) fn select_previous_tab(&self) {
+        // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+        unsafe {
+            let (): () = msg_send![self.window(), selectPreviousTab: ptr::null::<AnyObject>()];
+        }
     }
-    pub(crate) fn is_document_edited(&self) -> bool { self.window().isDocumentEdited() }
-    pub(crate) fn set_document_edited(&self, edited: bool) { self.window().setDocumentEdited(edited); }
-    pub(crate) fn set_option_as_alt(&self, opt: OptionAsAlt) { self.view().set_option_as_alt(opt); }
-    pub(crate) fn option_as_alt(&self) -> OptionAsAlt { self.view().option_as_alt() }
+
+    pub(crate) fn select_tab_at_index(&self, index: usize) {
+        // SAFETY: `tabGroup` and `tabbedWindows` return `+0` autoreleased objects or null.
+        let (group, windows) = unsafe {
+            let g: *mut AnyObject = msg_send![self.window(), tabGroup];
+            let w: *mut NSArray = msg_send![self.window(), tabbedWindows];
+            (Retained::retain_raw(g), Retained::retain_raw(w))
+        };
+        if let Some(group) = group
+            && let Some(windows) = windows
+            && let Some(target) = windows.object_at_index(index)
+        {
+            // SAFETY: `group` is a live `NSWindowTabGroup` and `target` is a live `NSWindow`.
+            unsafe {
+                let (): () = msg_send![&*group, setSelectedWindow: target.as_ptr()];
+            }
+        }
+    }
+
+    pub(crate) fn num_tabs(&self) -> usize {
+        // SAFETY: `tabbedWindows` returns a `+0` `NSArray *` or null.
+        let raw: *mut NSArray = unsafe { msg_send![self.window(), tabbedWindows] };
+        // SAFETY: Retains the `+0` `NSArray *` if non-null.
+        let windows = unsafe { Retained::retain_raw(raw) };
+        windows.map_or(1, |w| w.count())
+    }
+
+    pub(crate) fn is_document_edited(&self) -> bool {
+        // SAFETY: `self.window()` is a live `RuneWindow` on the main thread.
+        let ok: BOOL = unsafe { msg_send![self.window(), isDocumentEdited] };
+        from_objc_bool(ok)
+    }
+
+    pub(crate) fn set_document_edited(&self, edited: bool) {
+        self.window().set_document_edited(edited);
+    }
+
+    pub(crate) fn set_option_as_alt(&self, opt: OptionAsAlt) {
+        self.view().set_option_as_alt(opt);
+    }
+
+    pub(crate) fn option_as_alt(&self) -> OptionAsAlt {
+        self.view().option_as_alt()
+    }
+
     pub(crate) fn set_borderless_game(&self, enabled: bool) {
         self.state().is_borderless_game.set(enabled);
     }
-    pub(crate) fn is_borderless_game(&self) -> bool { self.state().is_borderless_game.get() }
+
+    pub(crate) fn is_borderless_game(&self) -> bool {
+        self.state().is_borderless_game.get()
+    }
 }
 
 pub(crate) fn appearance_to_theme(appearance: &NSAppearance) -> Theme {
-    let dark = ns_string!("NSAppearanceNameDarkAqua");
-    // SAFETY: `NSAppearanceNameAqua` is an immutable AppKit constant.
-    let names = NSArray::from_slice(&[unsafe { NSAppearanceNameAqua }, dark]);
-    match appearance.bestMatchFromAppearancesWithNames(&names) {
-        Some(best) if *best == *dark => Theme::Dark,
+    // SAFETY: `NSAppearanceNameAqua` is an immutable AppKit `NSString *` constant.
+    let aqua = unsafe { retain_static_str(NSAppearanceNameAqua) };
+    let dark = NSString::from_str("NSAppearanceNameDarkAqua");
+    let ptrs = [aqua.as_objc_ptr(), dark.as_objc_ptr()];
+    // SAFETY: `aqua` and `dark` stay alive across `NSArray::from_ptrs`.
+    let names = unsafe { NSArray::from_ptrs(&ptrs) };
+    // SAFETY: `names` contains only `NSAppearanceName` (`NSString`) instances.
+    let best = unsafe { appearance.best_match_from_appearances(&names) };
+    match best {
+        Some(best) if best.is_equal_to_string(&dark) => Theme::Dark,
         _ => Theme::Light,
     }
 }
 
 pub(crate) fn theme_to_appearance(theme: Option<Theme>) -> Option<Retained<NSAppearance>> {
     match theme? {
-        // SAFETY: `NSAppearanceNameAqua` is an immutable AppKit constant.
-        Theme::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
-        Theme::Dark => NSAppearance::appearanceNamed(ns_string!("NSAppearanceNameDarkAqua")),
+        Theme::Light => {
+            // SAFETY: `NSAppearanceNameAqua` is an immutable AppKit `NSString *` constant.
+            let aqua = unsafe { retain_static_str(NSAppearanceNameAqua) };
+            NSAppearance::appearance_named(&aqua)
+        }
+        Theme::Dark => NSAppearance::appearance_named(&NSString::from_str("NSAppearanceNameDarkAqua")),
     }
 }

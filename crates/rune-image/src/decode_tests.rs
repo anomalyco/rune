@@ -4,8 +4,6 @@ use std::time::Duration;
 
 use super::*;
 
-// The crate's `image` module shadows the `image` crate that `use super::*` brings in.
-use ::image;
 use crate::decode::decode_with_limits_alive;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -101,31 +99,13 @@ impl Drop for BlockedDecoders {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_gif_frames(width: u32, height: u32, colors: &[[u8; 4]]) -> Vec<u8> {
-    let mut gif = Vec::new();
-    let mut enc = image::codecs::gif::GifEncoder::new(&mut gif);
-    let delay = image::Delay::from_numer_denom_ms(100, 1);
-    for &color in colors {
-        let frame = image::Frame::from_parts(
-            image::RgbaImage::from_pixel(width, height, image::Rgba(color)),
-            0,
-            0,
-            delay,
-        );
-        enc.encode_frame(frame).unwrap();
-    }
-    drop(enc);
-    gif
+    let frames: Vec<([u8; 4], u16)> = colors.iter().map(|&c| (c, 100)).collect();
+    crate::test_fixtures::encode_gif_solid_frames(width as u16, height as u16, &frames, false)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
-    let make_png = |rgba: [u8; 4]| {
-        let mut out = std::io::Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(width, height, image::Rgba(rgba))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
-    };
+    let make_png = |rgba: [u8; 4]| crate::test_fixtures::encode_png_solid(width, height, rgba);
     let png_chunks = |data: &[u8]| -> Vec<([u8; 4], Vec<u8>)> {
         let mut out = Vec::new();
         let mut pos = 8;
@@ -226,10 +206,7 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     assert!(!bad.is_animated());
 
     // Still PNG reports exact mip-chain bytes and deduplicates by id.
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(16, 8, image::Rgba([20, 40, 60, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
+    let png = crate::test_fixtures::encode_png_solid(16, 8, [20, 40, 60, 255]);
     let still_a = cache.load(png.clone());
     let still_b = cache.load(png);
     assert_eq!(still_a.id(), still_b.id());
@@ -364,10 +341,7 @@ fn dropping_and_reloading_same_bytes_queues_fresh_decode_and_wakes_once() {
         wakes_c.fetch_add(1, Ordering::SeqCst);
     }));
 
-    let mut png = Vec::new();
-    image::RgbaImage::from_pixel(8, 4, image::Rgba([90, 120, 150, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
+    let png = crate::test_fixtures::encode_png_solid(8, 4, [90, 120, 150, 255]);
 
     let first = cache.load(png.clone());
     let first_weak = Arc::downgrade(first.state());
@@ -588,17 +562,10 @@ fn decode_workers_pop_newest_requested_job_first_across_scroll_burst() {
 #[test]
 fn jpeg_and_webp_decoders_abort_cleanly_when_alive_is_false() {
     use crate::mips::ResizeTarget;
-    use image::ImageEncoder;
 
     let rgb = [110u8, 150, 200].repeat(128 * 128);
-    let mut jpg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85)
-        .write_image(&rgb, 128, 128, image::ExtendedColorType::Rgb8)
-        .unwrap();
-    let mut webp = Vec::new();
-    image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
-        .write_image(&rgb, 128, 128, image::ExtendedColorType::Rgb8)
-        .unwrap();
+    let jpg = crate::test_fixtures::encode_jpeg_rgb(128, 128, &rgb, 85, None);
+    let webp = crate::test_fixtures::encode_webp_rgb(128, 128, &rgb);
 
     // Flip alive false right after the first check so decode aborts mid-pipeline without returning Ok/Err.
     let jpg_checks = AtomicUsize::new(0);

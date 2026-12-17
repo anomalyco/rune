@@ -9,8 +9,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
+use rune_objc::{AnyObject, class, msg_send};
 
 use crate::Notification;
 use crate::image::{ExpiryTracker, NotificationImage, expiry_nanos_i64, materialize_temp_file};

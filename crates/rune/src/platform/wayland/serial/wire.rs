@@ -1,31 +1,76 @@
+//! Safe delegation shim forwarding Wayland serial queries directly to `rune-window`'s primary
+//! `WaylandState` serial tracker (zero foreign `wl_display` queues, zero duplicate seat bindings).
+
+#![forbid(unsafe_code)]
+
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
-use wayland_client::protocol::wl_touch::{self, WlTouch};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
-
-use super::{CapturedSerial, SerialEffect, SerialEvent, SerialState, step};
-use crate::platform::wayland::activation::InputContext;
-use crate::platform::wayland::drain_queue;
-use crate::platform::wayland::drop::machine::SurfaceId;
-use crate::platform::wayland::drop::watch::{
-    destroy_globals, seat_globals, wayland_ids, wayland_surface_id,
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::Proxy;
+use winit::platform::wayland::{
+    self as rw_wayland, WaylandCapturedSerial, WaylandSerialKind, WindowExtWayland,
 };
 
-thread_local! {
-    /// One unwatched serial listener per `wl_display`, ref-counted by active guards.
-    static LISTENERS: RefCell<FxHashMap<usize, SerialListener>> = RefCell::new(FxHashMap::default());
+#[cfg(test)]
+use super::SerialEvent;
+use super::{CapturedSerial, InputKind};
+use crate::platform::wayland::activation::InputContext;
+use crate::platform::wayland::drop::machine::SurfaceId;
+
+struct DisplaySurfaceState {
+    live_surfaces: FxHashMap<SurfaceId, (ObjectId, usize)>,
+    focused_surface: Option<SurfaceId>,
+    refs: usize,
 }
 
-/// RAII guard keeping the per-display serial listener alive while at least one subsystem
-/// (e.g. `drag_out`, primary selection, or window self-activation) needs seat input serials.
+impl DisplaySurfaceState {
+    fn new() -> Self {
+        Self {
+            live_surfaces: FxHashMap::default(),
+            focused_surface: None,
+            refs: 0,
+        }
+    }
+}
+
+static HAS_SURFACES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn has_any_surface() -> bool {
+    HAS_SURFACES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_teardown() {
+    HAS_SURFACES.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Serial,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Serial,
+        shutdown,
+    );
+}
+
+thread_local! {
+    /// Per-display surface/focus bookkeeping for `latest_activation_input` and `SerialGuard`
+    /// refcounting (zero Wayland sockets or queues).
+    static SURFACES: RefCell<FxHashMap<usize, DisplaySurfaceState>> = RefCell::new(FxHashMap::default());
+}
+
+fn convert_serial(cap: WaylandCapturedSerial) -> CapturedSerial {
+    let kind = match cap.kind {
+        WaylandSerialKind::Pointer => InputKind::Pointer,
+        WaylandSerialKind::Touch => InputKind::Touch,
+        WaylandSerialKind::Keyboard => InputKind::Keyboard,
+    };
+    CapturedSerial { seat: cap.seat, serial: cap.serial, kind }
+}
+
+/// Lightweight RAII guard tracking live Wayland window surface IDs while at least one subsystem
+/// needs seat input serials or requesting `wl_surface` identities.
 pub(crate) struct SerialGuard {
     display: usize,
     surface: Option<SurfaceId>,
@@ -33,48 +78,56 @@ pub(crate) struct SerialGuard {
 
 impl Drop for SerialGuard {
     fn drop(&mut self) {
-        let removed = LISTENERS.try_with(|map| {
-            let Ok(mut map) = map.try_borrow_mut() else { return None };
-            let remove = if let Some(listener) = map.get_mut(&self.display) {
-                if let Some(surface_id) = self.surface {
-                    let drop_surface = if let Some((_, count)) = listener.live_surfaces.get_mut(&surface_id) {
-                        *count = count.saturating_sub(1);
-                        *count == 0
-                    } else {
-                        false
-                    };
-                    if drop_surface {
-                        listener.live_surfaces.remove(&surface_id);
-                        if listener.focused_surface == Some(surface_id) {
-                            listener.focused_surface = None;
+        SURFACES
+            .try_with(|map| {
+                let Ok(mut map) = map.try_borrow_mut() else { return };
+                let remove = if let Some(entry) = map.get_mut(&self.display) {
+                    if let Some(surface_id) = self.surface {
+                        let drop_surface = if let Some((_, count)) = entry.live_surfaces.get_mut(&surface_id) {
+                            *count = count.saturating_sub(1);
+                            *count == 0
+                        } else {
+                            false
+                        };
+                        if drop_surface {
+                            entry.live_surfaces.remove(&surface_id);
+                            if entry.focused_surface == Some(surface_id) {
+                                entry.focused_surface = None;
+                            }
+                            rw_wayland::note_surface_destroyed(self.display, surface_id);
                         }
-                        let _ = step(&mut listener.state.tracker, SerialEvent::SurfaceDestroyed { surface: surface_id });
                     }
+                    entry.refs = entry.refs.saturating_sub(1);
+                    entry.refs == 0
+                } else {
+                    false
+                };
+                if remove {
+                    map.remove(&self.display);
+                    #[cfg(test)]
+                    rw_wayland::clear_test_serial_display(self.display);
                 }
-                listener.refs = listener.refs.saturating_sub(1);
-                listener.refs == 0
-            } else {
-                false
-            };
-            if remove { map.remove(&self.display) } else { None }
-        }).ok().flatten();
-        drop(removed);
+            })
+            .ok();
     }
 }
 
-/// Ensures the unwatched serial listener exists for `window`'s `wl_display`, registers
-/// `window`'s live `wl_surface` (dropped strictly before `window`), and increments its ref
-/// count. Returns `None` off Wayland or if registry initialization fails.
+/// Registers `window`'s live `wl_surface` on `window`'s `wl_display` without opening any foreign
+/// Wayland queue. Returns `None` off Wayland.
 pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuard> {
-    let (display_ptr, surface_id, surface_obj_id) = wayland_surface_id(window)?;
-    LISTENERS.with(|map| {
+    let display_ptr = window.wayland_display_ptr()?.as_ptr() as usize;
+    let surface = window.wayland_surface()?;
+    let surface_obj_id = surface.id();
+    let surface_id = surface_obj_id.protocol_id();
+    register_teardown();
+    SURFACES.with(|map| {
         let mut map = map.borrow_mut();
-        let listener = match map.entry(display_ptr) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(SerialListener::new(display_ptr as *mut std::ffi::c_void)?),
+        let entry = match map.entry(display_ptr) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => e.insert(DisplaySurfaceState::new()),
         };
-        listener.refs += 1;
-        listener
+        entry.refs += 1;
+        entry
             .live_surfaces
             .entry(surface_id)
             .and_modify(|(obj, count)| {
@@ -86,525 +139,221 @@ pub(crate) fn attach_window(window: &winit::window::Window) -> Option<SerialGuar
     })
 }
 
-/// Ensures the unwatched serial listener exists for `display_ptr` and increments its ref
-/// count. Returns `None` if registry initialization fails.
+/// Registers a guard for `display_ptr` without opening any foreign Wayland queue.
 pub(crate) fn attach(display_ptr: usize) -> Option<SerialGuard> {
-    LISTENERS.with(|map| {
+    if display_ptr == 0 {
+        return None;
+    }
+    register_teardown();
+    SURFACES.with(|map| {
         let mut map = map.borrow_mut();
-        let listener = match map.entry(display_ptr) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(SerialListener::new(display_ptr as *mut std::ffi::c_void)?),
-        };
-        listener.refs += 1;
+        let entry = map.entry(display_ptr).or_insert_with(DisplaySurfaceState::new);
+        entry.refs += 1;
         Some(SerialGuard { display: display_ptr, surface: None })
     })
 }
 
-/// Records winit's latest window-focus transition for a registered Wayland surface so
-/// self-activation still knows the focused requesting surface even if a compositor does not
-/// re-emit `wl_keyboard.enter` when binding the secondary `wl_keyboard`.
+/// Tracks `window`'s focused surface locally for `latest_activation_input`.
+///
+/// Keyboard serial invalidation happens synchronously in Wayland protocol dispatch order inside
+/// `WaylandState` (`wl_keyboard::leave` / `wl_keyboard::enter`), never from delayed
+/// `WindowEvent::Focused(false)` callbacks that could clobber newer serials.
 pub(crate) fn note_window_focus(window: &winit::window::Window, focused: bool) {
-    let Some((display_ptr, surface_id)) = wayland_ids(window) else { return };
-    LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let Some(listener) = map.get_mut(&display_ptr) else { return };
-        if focused {
-            if listener.live_surfaces.contains_key(&surface_id) {
-                listener.focused_surface = Some(surface_id);
-            }
-        } else {
-            if listener.focused_surface == Some(surface_id) {
-                listener.focused_surface = None;
-            }
-            let _ = step(&mut listener.state.tracker, SerialEvent::WindowFocusLost { surface: surface_id });
-        }
-    }).ok();
-}
-
-/// Returns `true` when at least one unwatched serial listener is attached on this thread.
-pub(crate) fn has_listeners() -> bool {
-    LISTENERS.try_with(|map| !map.borrow().is_empty()).unwrap_or(false)
-}
-
-/// Syscall-free check for whether the unwatched serial queue for `display_ptr` still holds
-/// already-read events waiting for `dispatch_pending`.
-#[cfg(test)]
-pub(crate) fn has_pending_events(display_ptr: usize) -> bool {
-    LISTENERS.try_with(|map| {
-        map.borrow()
-            .get(&display_ptr)
-            .is_some_and(|listener| listener.queue.prepare_read().is_none())
-    }).unwrap_or(false)
-}
-
-/// Non-blocking drain of the unwatched serial event queue for `window`'s display.
-pub(crate) fn drain_window(window: &winit::window::Window) {
-    let Some((display_ptr, _)) = wayland_ids(window) else { return };
-    drain_display(display_ptr);
-}
-
-/// Non-blocking drain of all active unwatched serial event queues on this thread.
-pub(crate) fn drain_all() {
-    LISTENERS.try_with(|map| {
-        for listener in map.borrow_mut().values_mut() {
-            listener.drain_pending();
-        }
-    }).ok();
-}
-
-/// Non-blocking drain of the unwatched serial event queue for `display_ptr`.
-pub(crate) fn drain_display(display_ptr: usize) {
-    LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        if let Some(listener) = map.get_mut(&display_ptr) {
-            listener.drain_pending();
-        }
-    }).ok();
-}
-
-/// Dispatches already-read events sitting in the private serial queue (non-blocking
-/// `dispatch_pending`, never reading the socket or blocking) and returns the latest press or
-/// touch-down serial for `surface`.
-pub(crate) fn latest_press(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
-    LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let listener = map.get_mut(&display_ptr)?;
-        listener.drain_pending();
-        listener.state.tracker.latest_for_surface(surface)
-    }).ok().flatten()
-}
-
-/// Dispatches already-read events sitting in the private serial queue (non-blocking
-/// `dispatch_pending`) and returns the latest press/down serial (pointer button press, touch-down,
-/// or keyboard key press) strictly scoped to `surface`, for `xdg_popup.grab`.
-pub(crate) fn latest_popup_grab(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
-    LISTENERS
+    let Some(display_ptr) = window.wayland_display_ptr().map(|p| p.as_ptr() as usize) else {
+        return;
+    };
+    let Some(surface_id) = window.wayland_surface_protocol_id() else {
+        return;
+    };
+    SURFACES
         .try_with(|map| {
             let mut map = map.borrow_mut();
-            let listener = map.get_mut(&display_ptr)?;
-            listener.drain_pending();
-            listener.state.tracker.latest_popup_grab_for_surface(surface)
+            let Some(entry) = map.get_mut(&display_ptr) else { return };
+            if focused {
+                if entry.live_surfaces.contains_key(&surface_id) {
+                    entry.focused_surface = Some(surface_id);
+                }
+            } else if entry.focused_surface == Some(surface_id) {
+                entry.focused_surface = None;
+            }
         })
-        .ok()
-        .flatten()
+        .ok();
 }
 
-/// Dispatches already-read events sitting in the private serial queue (non-blocking
-/// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial.
+/// Returns `true` when at least one serial guard is active on this thread.
+#[inline]
+pub(crate) fn has_listeners() -> bool {
+    has_any_surface() && SURFACES.try_with(|map| !map.borrow().is_empty()).unwrap_or(false)
+}
+
+/// Zero-cost compatibility no-op: serials are recorded synchronously on `rune-window`'s primary
+/// Wayland queue so no manual drain is needed.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn drain_window(_window: &winit::window::Window) {}
+
+/// Zero-cost compatibility no-op: serials are recorded synchronously on `rune-window`'s primary
+/// Wayland queue so no manual drain is needed.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn drain_all() {}
+
+/// Zero-cost compatibility no-op: serials are recorded synchronously on `rune-window`'s primary
+/// Wayland queue so no manual drain is needed.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn drain_display(_display_ptr: usize) {}
+
+/// Drives `rune-window`'s primary `WaylandSerialTracker` directly for mock-compositor tests that
+/// do not construct a `WaylandEventLoop`.
+#[cfg(test)]
+pub(crate) fn test_record_event(display_ptr: usize, event: SerialEvent) {
+    use rw_wayland::WaylandSerialEvent as Ev;
+    register_teardown();
+    match event {
+        SerialEvent::SeatAdded { seat } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::SeatAdded { seat });
+        }
+        SerialEvent::SeatRemoved { seat } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::SeatRemoved { seat });
+        }
+        SerialEvent::Capabilities { seat, pointer, touch, keyboard } => {
+            if !pointer {
+                rw_wayland::record_test_serial_event(display_ptr, Ev::PointerRemoved { seat });
+            }
+            if !touch {
+                rw_wayland::record_test_serial_event(display_ptr, Ev::TouchRemoved { seat });
+            }
+            if !keyboard {
+                rw_wayland::record_test_serial_event(display_ptr, Ev::KeyboardRemoved { seat });
+            }
+        }
+        SerialEvent::PointerEnter { seat, surface } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::PointerEnter { seat, surface });
+        }
+        SerialEvent::PointerLeave { seat, surface } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::PointerLeave { seat, surface });
+        }
+        SerialEvent::PointerButton { seat, serial, pressed } => {
+            rw_wayland::record_test_serial_event(
+                display_ptr,
+                Ev::PointerButton { seat, serial, pressed },
+            );
+        }
+        SerialEvent::TouchDown { seat, surface, id: _, serial } => {
+            rw_wayland::record_test_serial_event(
+                display_ptr,
+                Ev::TouchDown { seat, surface, serial },
+            );
+        }
+        SerialEvent::TouchUp { .. } | SerialEvent::TouchCancel { .. } => {}
+        SerialEvent::KeyboardEnter { seat, surface } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::KeyboardEnter { seat, surface });
+        }
+        SerialEvent::KeyboardLeave { seat, surface } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::KeyboardLeave { seat, surface });
+        }
+        SerialEvent::KeyboardKey { seat, serial, pressed } => {
+            rw_wayland::record_test_serial_event(
+                display_ptr,
+                Ev::KeyboardKey { seat, serial, pressed },
+            );
+        }
+        SerialEvent::WindowFocusLost { .. } => {}
+        SerialEvent::SurfaceDestroyed { surface } => {
+            rw_wayland::record_test_serial_event(display_ptr, Ev::SurfaceDestroyed { surface });
+        }
+    }
+}
+
+/// Returns the latest pointer-press or touch-down serial matching `surface` from `rune-window`'s
+/// primary serial tracker.
+pub(crate) fn latest_press(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
+    rw_wayland::latest_press_serial(display_ptr, surface).map(convert_serial)
+}
+
+/// Returns the latest pointer, touch, or keyboard press serial strictly matching `surface` for
+/// `xdg_popup.grab` from `rune-window`'s primary serial tracker.
+pub(crate) fn latest_popup_grab(display_ptr: usize, surface: SurfaceId) -> Option<CapturedSerial> {
+    rw_wayland::latest_popup_grab_serial(display_ptr, surface).map(convert_serial)
+}
+
+/// Returns the latest pointer, touch, or keyboard serial across all seats from `rune-window`'s
+/// primary serial tracker.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn latest_input(display_ptr: usize) -> Option<CapturedSerial> {
-    LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let listener = map.get_mut(&display_ptr)?;
-        listener.drain_pending();
-        listener.state.tracker.latest_input()
-    }).ok().flatten()
+    rw_wayland::latest_input_serial(display_ptr).map(convert_serial)
 }
 
-/// Dispatches already-read events sitting in the private serial queue (non-blocking
-/// `dispatch_pending`) and returns the latest pointer, keyboard, or touch serial together
-/// with a guaranteed-live requesting `wl_surface` `ObjectId` when the triggering or focused
-/// window is still open on this display.
+/// Returns the latest input serial together with a live requesting `wl_surface` `ObjectId` for
+/// `xdg_activation_v1`.
 pub(crate) fn latest_activation_input(
     window: &winit::window::Window,
 ) -> Option<(InputContext, Option<ObjectId>)> {
-    let (display_ptr, _) = wayland_ids(window)?;
-    LISTENERS.try_with(|map| {
-        let mut map = map.borrow_mut();
-        let listener = map.get_mut(&display_ptr)?;
-        listener.drain_pending();
-        let input = listener.state.tracker.latest_activation_input()?;
-        let source_obj = input
-            .source_surface
-            .and_then(|sid| listener.live_surfaces.get(&sid))
-            .or_else(|| {
-                listener
-                    .focused_surface
-                    .and_then(|sid| listener.live_surfaces.get(&sid))
-            })
-            .map(|(obj, _)| obj.clone());
-        Some((input, source_obj))
-    })
-    .ok()
-    .flatten()
-}
-
-/// Marks the serial listener for `display_ptr` dead so `Drop` skips `libwayland-client` teardown
-/// after a fatal display error or once winit has closed `wl_display`.
-pub(crate) fn mark_display_dead(display_ptr: usize) {
-    LISTENERS.try_with(|map| {
-        if let Ok(mut map) = map.try_borrow_mut()
-            && let Some(listener) = map.get_mut(&display_ptr)
-        {
-            listener.dead = true;
-        }
-    }).ok();
-}
-
-/// Tears down all remaining serial listeners on event-loop exit.
-pub(crate) fn shutdown() {
-    let drained = LISTENERS
-        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
-        .unwrap_or_default();
-    drop(drained);
-}
-
-struct SeatProxies {
-    seat: WlSeat,
-    pointer: Option<WlPointer>,
-    touch: Option<WlTouch>,
-    keyboard: Option<WlKeyboard>,
-}
-
-struct QueueState {
-    seats: FxHashMap<u32, SeatProxies>,
-    tracker: SerialState,
-    needs_flush: bool,
-    tearing_down: bool,
-}
-
-impl QueueState {
-    fn new() -> Self {
-        Self {
-            seats: FxHashMap::default(),
-            tracker: SerialState::default(),
-            needs_flush: false,
-            tearing_down: false,
-        }
-    }
-
-    fn bind_seat(&mut self, registry: &WlRegistry, qh: &QueueHandle<Self>, name: u32, version: u32) {
-        if self.tearing_down {
-            return;
-        }
-        let Entry::Vacant(entry) = self.seats.entry(name) else {
-            return;
-        };
-        let seat = registry.bind::<WlSeat, _, _>(name, version.min(5), qh, name);
-        entry.insert(SeatProxies { seat, pointer: None, touch: None, keyboard: None });
-        let _ = step(&mut self.tracker, SerialEvent::SeatAdded { seat: name });
-        self.needs_flush = true;
-    }
-
-    fn apply_effects(&mut self, effects: Vec<SerialEffect>, conn: &Connection, qh: &QueueHandle<Self>) {
-        let backend = conn.backend();
-        for effect in effects {
-            match effect {
-                SerialEffect::GetPointer { seat } => {
-                    if !self.tearing_down && let Some(p) = self.seats.get_mut(&seat) && p.pointer.is_none() {
-                        p.pointer = Some(p.seat.get_pointer(qh, seat));
-                        self.needs_flush = true;
-                    }
-                }
-                SerialEffect::ReleasePointer { seat } => {
-                    if let Some(p) = self.seats.get_mut(&seat) && let Some(ptr) = p.pointer.take() {
-                        if ptr.version() >= 3 {
-                            ptr.release();
-                        } else {
-                            backend.destroy_object(&ptr.id()).ok();
-                        }
-                        self.needs_flush = true;
-                    }
-                }
-                SerialEffect::GetTouch { seat } => {
-                    if !self.tearing_down && let Some(p) = self.seats.get_mut(&seat) && p.touch.is_none() {
-                        p.touch = Some(p.seat.get_touch(qh, seat));
-                        self.needs_flush = true;
-                    }
-                }
-                SerialEffect::ReleaseTouch { seat } => {
-                    if let Some(p) = self.seats.get_mut(&seat) && let Some(t) = p.touch.take() {
-                        if t.version() >= 3 {
-                            t.release();
-                        } else {
-                            backend.destroy_object(&t.id()).ok();
-                        }
-                        self.needs_flush = true;
-                    }
-                }
-                SerialEffect::GetKeyboard { seat } => {
-                    if !self.tearing_down && let Some(p) = self.seats.get_mut(&seat) && p.keyboard.is_none() {
-                        p.keyboard = Some(p.seat.get_keyboard(qh, seat));
-                        self.needs_flush = true;
-                    }
-                }
-                SerialEffect::ReleaseKeyboard { seat } => {
-                    if let Some(p) = self.seats.get_mut(&seat) && let Some(kb) = p.keyboard.take() {
-                        if kb.version() >= 3 {
-                            kb.release();
-                        } else {
-                            backend.destroy_object(&kb.id()).ok();
-                        }
-                        self.needs_flush = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn remove_seat(&mut self, name: u32, conn: &Connection, qh: &QueueHandle<Self>) {
-        let effects = step(&mut self.tracker, SerialEvent::SeatRemoved { seat: name });
-        self.apply_effects(effects, conn, qh);
-        if let Some(proxies) = self.seats.remove(&name) {
-            let backend = conn.backend();
-            if let Some(ptr) = proxies.pointer {
-                if ptr.version() >= 3 { ptr.release(); } else { backend.destroy_object(&ptr.id()).ok(); }
-            }
-            if let Some(touch) = proxies.touch {
-                if touch.version() >= 3 { touch.release(); } else { backend.destroy_object(&touch.id()).ok(); }
-            }
-            if let Some(kb) = proxies.keyboard {
-                if kb.version() >= 3 { kb.release(); } else { backend.destroy_object(&kb.id()).ok(); }
-            }
-            if proxies.seat.version() >= 5 {
-                proxies.seat.release();
-            } else {
-                backend.destroy_object(&proxies.seat.id()).ok();
-            }
-            self.needs_flush = true;
-        }
-    }
-}
-
-impl Dispatch<WlRegistry, GlobalListContents> for QueueState {
-    fn event(
-        state: &mut Self,
-        registry: &WlRegistry,
-        event: wl_registry::Event,
-        _: &GlobalListContents,
-        conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            wl_registry::Event::Global { name, interface, version }
-                if interface == WlSeat::interface().name =>
-            {
-                state.bind_seat(registry, qh, name, version);
-            }
-            wl_registry::Event::GlobalRemove { name } => {
-                state.remove_seat(name, conn, qh);
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlSeat, u32> for QueueState {
-    fn event(
-        state: &mut Self,
-        _: &WlSeat,
-        event: wl_seat::Event,
-        seat_name: &u32,
-        conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        if state.tearing_down {
-            return;
-        }
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
-            let effects = step(&mut state.tracker, SerialEvent::Capabilities {
-                seat: *seat_name,
-                pointer: caps.contains(Capability::Pointer),
-                touch: caps.contains(Capability::Touch),
-                keyboard: caps.contains(Capability::Keyboard),
-            });
-            state.apply_effects(effects, conn, qh);
-        }
-    }
-}
-
-impl Dispatch<WlPointer, u32> for QueueState {
-    fn event(
-        state: &mut Self,
-        _: &WlPointer,
-        event: wl_pointer::Event,
-        seat_name: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if state.tearing_down {
-            return;
-        }
-        let seat = *seat_name;
-        match event {
-            wl_pointer::Event::Enter { surface, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::PointerEnter {
-                    seat,
-                    surface: surface.id().protocol_id(),
-                });
-            }
-            wl_pointer::Event::Leave { surface, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::PointerLeave {
-                    seat,
-                    surface: surface.id().protocol_id(),
-                });
-            }
-            wl_pointer::Event::Button { serial, state: btn_state, .. } => {
-                let pressed = matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
-                let _ = step(&mut state.tracker, SerialEvent::PointerButton { seat, serial, pressed });
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlTouch, u32> for QueueState {
-    fn event(
-        state: &mut Self,
-        _: &WlTouch,
-        event: wl_touch::Event,
-        seat_name: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if state.tearing_down {
-            return;
-        }
-        let seat = *seat_name;
-        match event {
-            wl_touch::Event::Down { serial, surface, id, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::TouchDown {
-                    seat,
-                    surface: surface.id().protocol_id(),
-                    id,
-                    serial,
-                });
-            }
-            wl_touch::Event::Up { id, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::TouchUp { seat, id });
-            }
-            wl_touch::Event::Cancel => {
-                let _ = step(&mut state.tracker, SerialEvent::TouchCancel { seat });
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<WlKeyboard, u32> for QueueState {
-    fn event(
-        state: &mut Self,
-        _: &WlKeyboard,
-        event: wl_keyboard::Event,
-        seat_name: &u32,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if state.tearing_down {
-            return;
-        }
-        match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::KeyboardEnter {
-                    seat: *seat_name,
-                    surface: surface.id().protocol_id(),
-                });
-            }
-            wl_keyboard::Event::Leave { surface, .. } => {
-                let _ = step(&mut state.tracker, SerialEvent::KeyboardLeave {
-                    seat: *seat_name,
-                    surface: surface.id().protocol_id(),
-                });
-            }
-            wl_keyboard::Event::Key { serial, state: key_state, .. } => {
-                let pressed = matches!(key_state, WEnum::Value(wl_keyboard::KeyState::Pressed));
-                let _ = step(&mut state.tracker, SerialEvent::KeyboardKey {
-                    seat: *seat_name,
-                    serial,
-                    pressed,
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
-struct SerialListener {
-    liveness: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    conn: Connection,
-    globals: Option<GlobalList>,
-    queue: EventQueue<QueueState>,
-    state: QueueState,
-    live_surfaces: FxHashMap<SurfaceId, (ObjectId, usize)>,
-    focused_surface: Option<SurfaceId>,
-    refs: usize,
-    dead: bool,
-}
-
-impl SerialListener {
-    #[allow(unsafe_code)]
-    fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
-        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
-        // SAFETY: winit owns `wl_display` while windows are open; `SerialGuard`s drop before
-        // winit closes `wl_display` and `shutdown()` clears any remaining listeners on exit.
-        let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
-        let conn = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<QueueState>(&conn).ok()?;
-        let qh = queue.handle();
-        let mut state = QueueState::new();
-        for (name, version) in seat_globals(&globals) {
-            state.bind_seat(globals.registry(), &qh, name, version);
-        }
-        // One roundtrip at lazy bind so initial seat capabilities arrive and pointer /
-        // touch / keyboard listeners are bound before the first user press.
-        queue.roundtrip(&mut state).ok();
-        state.needs_flush = false;
-        queue.flush().ok();
-        Some(Self {
-            liveness,
-            conn,
-            globals: Some(globals),
-            queue,
-            state,
-            live_surfaces: FxHashMap::default(),
-            focused_surface: None,
-            refs: 0,
-            dead: false,
+    let display_ptr = window.wayland_display_ptr()?.as_ptr() as usize;
+    let cap = rw_wayland::latest_input_serial(display_ptr)?;
+    let input = InputContext {
+        seat: cap.seat,
+        serial: cap.serial,
+        source_surface: cap.source_surface,
+    };
+    let source_obj = SURFACES
+        .try_with(|map| {
+            let map = map.borrow();
+            let entry = map.get(&display_ptr)?;
+            input
+                .source_surface
+                .and_then(|sid| entry.live_surfaces.get(&sid))
+                .or_else(|| {
+                    entry
+                        .focused_surface
+                        .and_then(|sid| entry.live_surfaces.get(&sid))
+                })
+                .map(|(obj, _)| obj.clone())
         })
-    }
-
-    fn is_dead(&self) -> bool {
-        self.dead
-            || !self.liveness.load(std::sync::atomic::Ordering::Acquire)
-            || crate::platform::wayland::foreign_connection_is_dead(&self.conn)
-    }
-
-    fn drain_pending(&mut self) {
-        if self.is_dead() {
-            self.dead = true;
-            return;
-        }
-        if !drain_queue(&mut self.queue, &mut self.state) {
-            self.dead = true;
-            return;
-        }
-        if self.state.needs_flush {
-            self.state.needs_flush = false;
-            if self.queue.flush().is_err() && crate::platform::wayland::foreign_connection_is_dead(&self.conn) {
-                self.dead = true;
-            }
-        }
-    }
+        .ok()
+        .flatten();
+    Some((input, source_obj))
 }
 
-impl Drop for SerialListener {
-    fn drop(&mut self) {
-        self.state.tearing_down = true;
-        if self.is_dead() {
-            self.dead = true;
-            crate::platform::wayland::forget_foreign_connection(&self.conn);
-            return;
-        }
-        let _ = drain_queue(&mut self.queue, &mut self.state);
-        let qh = self.queue.handle();
-        let seat_names: Vec<u32> = self.state.seats.keys().copied().collect();
-        for name in seat_names {
-            self.state.remove_seat(name, &self.conn, &qh);
-        }
-        if let Some(globals) = self.globals.take() {
-            destroy_globals(&self.conn, globals);
-        }
-        let _ = drain_queue(&mut self.queue, &mut self.state);
-        self.queue.flush().ok();
+/// Drops per-display surface bookkeeping for `display_ptr` on display teardown.
+pub(crate) fn mark_display_dead(display_ptr: usize) {
+    if has_any_surface() {
+        SURFACES
+            .try_with(|map| {
+                if let Ok(mut map) = map.try_borrow_mut() {
+                    map.remove(&display_ptr);
+                }
+            })
+            .ok();
     }
+    #[cfg(test)]
+    rw_wayland::clear_test_serial_display(display_ptr);
+}
+
+/// Clears all remaining per-display surface bookkeeping on event-loop exit.
+pub(crate) fn shutdown() {
+    if !has_any_surface() {
+        return;
+    }
+    #[cfg(test)]
+    let keys: Vec<usize> = SURFACES
+        .try_with(|map| {
+            map.try_borrow_mut()
+                .map(|mut m| m.drain().map(|(k, _)| k).collect())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    #[cfg(test)]
+    for key in keys {
+        rw_wayland::clear_test_serial_display(key);
+    }
+    #[cfg(not(test))]
+    SURFACES
+        .try_with(|map| {
+            if let Ok(mut map) = map.try_borrow_mut() {
+                map.clear();
+            }
+        })
+        .ok();
 }

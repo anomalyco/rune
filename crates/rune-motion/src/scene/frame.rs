@@ -268,7 +268,7 @@ impl Scene {
                 let i = s as usize;
                 nodes.get(i).is_some_and(|n| n.is_alive()) && order_pos.get(i).copied().unwrap_or(NONE) != NONE
             });
-            self.dirty_slots.sort_unstable_by_key(|&s| self.order_pos[s as usize]);
+            super::sparse::sort_slots_by_order(&mut self.dirty_slots, &self.order_pos, &self.order);
             self.dirty_slots.dedup();
             self.out.reserve(self.dirty_slots.len());
             if !scale_changed
@@ -281,9 +281,10 @@ impl Scene {
                     let n = &mut self.nodes[i];
                     let parent_dirty = n.cascades();
                     let own = n.is_dirty() || n.is_paint_dirty();
+                    let cascades = n.is_dirty() || parent_dirty;
                     n.clear_present_dirty();
                     if own || parent_dirty {
-                        self.present_node(i, scale, reduced, own, parent_dirty);
+                        self.present_node(i, scale, reduced, own, parent_dirty, cascades);
                     }
                 }
                 self.dirty_slots.clear();
@@ -306,10 +307,12 @@ impl Scene {
             }
         }
         self.dirty_slots.clear();
-        if !scale_changed
-            && (self.resting.has_pending_frames() || !self.resting.active_children.is_empty())
+        if self.resting.live_len() > 0
+            && (scale_changed
+                || self.resting.has_pending_frames()
+                || !self.resting.active_children.is_empty())
         {
-            self.present_mixed_all(scale, reduced);
+            self.present_mixed_all(scale, reduced, scale_changed);
         } else {
             for k in 0..self.order.len() {
                 let i = self.order[k] as usize;
@@ -322,7 +325,7 @@ impl Scene {
                 n.set_dirty(false);
                 n.set_paint_dirty(false);
                 if own || parent_dirty {
-                    self.present_node(i, scale, reduced, own, parent_dirty);
+                    self.present_node(i, scale, reduced, own, parent_dirty, cascades);
                 }
             }
         }
@@ -333,16 +336,20 @@ impl Scene {
             self.rebuild_order();
         }
         self.presented_scale = scale;
-        if scale_changed && self.resting.live_len() > 0 {
-            self.apply_pending_resting_frames_only();
-            self.emit_resting_on_scale_change();
-        }
         self.resting.mark_all_presented();
     }
 
     #[inline]
-    fn present_node(&mut self, i: usize, scale: f32, reduced: bool, own: bool, parent_dirty: bool) {
-        self.present_node_inner(i, scale, reduced, own, parent_dirty, true);
+    fn present_node(
+        &mut self,
+        i: usize,
+        scale: f32,
+        reduced: bool,
+        own: bool,
+        parent_dirty: bool,
+        cascades: bool,
+    ) {
+        self.present_node_inner(i, scale, reduced, own, parent_dirty, cascades, true);
     }
 
     #[inline]
@@ -353,6 +360,7 @@ impl Scene {
         reduced: bool,
         own: bool,
         parent_dirty: bool,
+        cascades: bool,
         check_resting: bool,
     ) -> Option<(PrevActivePose, bool)> {
         let prev_active = if check_resting && self.nodes[i].has_resting_children() {
@@ -364,8 +372,9 @@ impl Scene {
                 origin_y: r.origin_y,
                 rest_x: r.rest_x,
                 rest_y: r.rest_y,
-                moving: r.moving,
-                parent_intent: n.last.parent_intent_bits(),
+                origin_moving: r.origin_x.to_bits() != r.rest_x.to_bits()
+                    || r.origin_y.to_bits() != r.rest_y.to_bits(),
+                parent_intent: n.last.cascaded_intent_bits(),
             })
         } else {
             None
@@ -376,7 +385,7 @@ impl Scene {
             self.presented_slot(i).map(|last| (last, self.nodes[i].world, self.nodes[i].origin, self.rests[i]))
         };
         let p = self.compute(i, scale, reduced, own, parent_dirty);
-        self.store_last_pose(i, &p);
+        self.store_last_pose(i, &p, cascades);
         self.out.push(p);
         let unchanged = prev.is_some_and(|(last, pw, po, pr)| {
             same_paint_pose(&last, &p, pw, self.nodes[i].world, po, self.nodes[i].origin, pr, self.rests[i])
@@ -386,16 +395,13 @@ impl Scene {
         }
         prev_active.map(|prev_pose| {
             let r = &self.rests[i];
-            let cur_intent = self.nodes[i].last.parent_intent_bits();
+            let origin_moving = r.origin_x.to_bits() != r.rest_x.to_bits()
+                || r.origin_y.to_bits() != r.rest_y.to_bits();
             let needs_promote = (prev_pose.presented
                 && (prev_pose.origin_x.to_bits() != r.origin_x.to_bits()
                     || prev_pose.origin_y.to_bits() != r.origin_y.to_bits()
-                    || prev_pose.moving != r.moving
-                    || (r.moving
-                        && (prev_pose.rest_x.to_bits() != r.rest_x.to_bits()
-                            || prev_pose.rest_y.to_bits() != r.rest_y.to_bits()))))
-                || r.moving
-                || cur_intent != prev_pose.parent_intent
+                    || prev_pose.origin_moving))
+                || origin_moving
                 || !self.presence_resting(i);
             (prev_pose, needs_promote)
         })
@@ -409,10 +415,11 @@ impl Scene {
         reduced: bool,
         own: bool,
         parent_dirty: bool,
+        cascades: bool,
         check_resting: bool,
     ) {
         if let Some((prev_pose, true)) =
-            self.present_node_capture_resting(i, scale, reduced, own, parent_dirty, check_resting)
+            self.present_node_capture_resting(i, scale, reduced, own, parent_dirty, cascades, check_resting)
         {
             self.promote_and_present_resting_subtree(i, prev_pose, scale, reduced);
         }

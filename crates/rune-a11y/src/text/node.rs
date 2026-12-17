@@ -4,13 +4,11 @@
 
 use crate::geometry::Point;
 use crate::model::Node;
-use crate::roles::{
-    Color, Role, TextAlign, TextDecoration, TextDirection, VerticalOffset,
-};
+use crate::roles::{Role, TextDirection};
 use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, has_distinct_items};
 
 use super::range::{TextRange, TextRangePropertyValue, character_index_at_point, text_node_filter};
-use super::{InnerPosition, TextPosition};
+use super::{InnerPosition, TextPosition, tree_node_cap};
 
 macro_rules! inherited_text_properties {
     ($(($getter:ident, $ty:ty)),* $(,)?) => {
@@ -43,38 +41,35 @@ macro_rules! inherited_text_properties {
 
 inherited_text_properties! {
     (text_direction, TextDirection),
-    (font_family, &'a str),
-    (language, &'a str),
-    (font_size, f32),
-    (font_weight, f32),
-    (background_color, Color),
-    (foreground_color, Color),
-    (overline, TextDecoration),
-    (strikethrough, TextDecoration),
-    (underline, TextDecoration),
-    (text_align, TextAlign),
-    (vertical_offset, VerticalOffset),
+}
+
+impl<'a> TextPosition<'a> {
+    #[inline]
+    pub fn language(&self) -> Option<&'a str> {
+        self.inner.node.language()
+    }
+}
+
+impl<'a> TextRange<'a> {
+    #[inline]
+    pub fn language(&self) -> TextRangePropertyValue<Option<&'a str>> {
+        self.fetch_property(NodeRef::language)
+    }
 }
 
 impl<'a> NodeRef<'a> {
+    /// Resolved BCP 47 language tag inherited from ancestors.
+    ///
+    /// An explicit empty tag (`set_language("")`) stops ancestor inheritance and resolves to
+    /// `None`; `clear_language()` removes the override so the node inherits again.
     #[inline]
-    pub fn is_italic(&self) -> bool {
-        self.fetch_inherited_flag(Node::is_italic)
+    pub fn language(&self) -> Option<&'a str> {
+        self.fetch_inherited_property(Node::language)
+            .filter(|lang| !lang.is_empty())
     }
 
     pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
-        self.font_family() != other.font_family()
-            || self.language() != other.language()
-            || self.font_size() != other.font_size()
-            || self.font_weight() != other.font_weight()
-            || self.is_italic() != other.is_italic()
-            || self.background_color() != other.background_color()
-            || self.foreground_color() != other.foreground_color()
-            || self.overline() != other.overline()
-            || self.strikethrough() != other.strikethrough()
-            || self.underline() != other.underline()
-            || self.text_align() != other.text_align()
-            || self.vertical_offset() != other.vertical_offset()
+        self.language() != other.language()
     }
 
     pub(crate) fn text_runs(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
@@ -155,14 +150,14 @@ impl<'a> NodeRef<'a> {
 
     pub fn text_selection(&self) -> Option<TextRange<'a>> {
         let sel = self.data().text_selection()?;
-        let anchor = InnerPosition::clamped_upgrade(self.tree, sel.anchor)?;
-        let focus = InnerPosition::clamped_upgrade(self.tree, sel.focus)?;
+        let anchor = InnerPosition::clamped_upgrade(self.tree, self.id(), sel.anchor)?;
+        let focus = InnerPosition::clamped_upgrade(self.tree, self.id(), sel.focus)?;
         Some(TextRange::new(*self, anchor, focus))
     }
 
     pub fn text_selection_anchor(&self) -> Option<TextPosition<'a>> {
         let sel = self.data().text_selection()?;
-        let anchor = InnerPosition::clamped_upgrade(self.tree, sel.anchor)?;
+        let anchor = InnerPosition::clamped_upgrade(self.tree, self.id(), sel.anchor)?;
         Some(TextPosition {
             root_node: *self,
             inner: anchor,
@@ -171,7 +166,7 @@ impl<'a> NodeRef<'a> {
 
     pub fn text_selection_focus(&self) -> Option<TextPosition<'a>> {
         let sel = self.data().text_selection()?;
-        let focus = InnerPosition::clamped_upgrade(self.tree, sel.focus)?;
+        let focus = InnerPosition::clamped_upgrade(self.tree, self.id(), sel.focus)?;
         Some(TextPosition {
             root_node: *self,
             inner: focus,
@@ -179,6 +174,9 @@ impl<'a> NodeRef<'a> {
     }
 
     pub fn text_position_at_point(&self, point: Point) -> TextPosition<'a> {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return self.document_start();
+        }
         let id = self.id();
         if let Some((node, local_pt)) =
             self.hit_test(point, &move |n| text_node_filter(id, n))
@@ -233,6 +231,9 @@ impl<'a> NodeRef<'a> {
     }
 
     pub fn line_range_from_index(&self, line_index: usize) -> Option<TextRange<'a>> {
+        if line_index > tree_node_cap(self.tree) {
+            return None;
+        }
         let mut pos = self.document_start();
         for step in 0..line_index {
             if pos.is_document_end() {
@@ -245,12 +246,20 @@ impl<'a> NodeRef<'a> {
                 }
                 return None;
             }
-            pos = line_end.biased_to_start();
+            let next = line_end.biased_to_start();
+            if next.partial_cmp(&pos) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            pos = next;
         }
         let end = if pos.is_document_end() {
             pos
         } else {
-            pos.forward_to_line_end()
+            let end = pos.forward_to_line_end();
+            if end.partial_cmp(&pos) != Some(core::cmp::Ordering::Greater) {
+                return None;
+            }
+            end
         };
         Some(TextRange::new(*self, pos.inner, end.inner))
     }

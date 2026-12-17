@@ -1,9 +1,9 @@
-//! Compact visual-row storage, two-tier document fingerprinting, and streaming SWAR line scanning.
+//! Compact visual-row storage and two-tier document fingerprinting for incremental gutter layout.
 
-use std::ops::Range;
 use std::rc::Rc;
 
 use super::WRAP_ROWS_BUDGET;
+pub(super) use super::scan::extract_line_ranges_into;
 
 const K1: u64 = 0x9E37_79B9_7F4A_7C15;
 const K2: u64 = 0xBF58_476D_1CE4_E5B9;
@@ -15,10 +15,29 @@ const PER_LINE_BUDGET_LIMIT: usize = WRAP_ROWS_BUDGET / 2;
 const INITIAL_BLOCK_LINES: u32 = 32;
 const LEAF_BLOCK_LINES: usize = INITIAL_BLOCK_LINES as usize;
 pub(super) const MAX_BLOCKS_BEFORE_DOUBLE: usize = 8192;
+/// Number of consecutive Tier 2 blocks bundled into one content-verified superblock.
+pub(super) const SUPERBLOCK_GROUPS: usize = 16;
 
-const LO_BYTES: u64 = 0x0101_0101_0101_0101;
-const HI_BYTES: u64 = 0x8080_8080_8080_8080;
-const NL_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+/// Content-verified 96-bit digest and exact raw byte span of one full [`SUPERBLOCK_GROUPS`]-block
+/// window of uniform newline-terminated lines (16 bytes/entry).
+///
+/// `raw_len == 0` marks an ineligible window (mixed LF/CRLF line endings, EOF-terminated window,
+/// or byte span exceeding `u32::MAX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SuperblockDigest {
+    pub(super) hash_lo: u64,
+    pub(super) hash_hi: u32,
+    pub(super) raw_len: u32,
+}
+
+impl SuperblockDigest {
+    pub(super) const INELIGIBLE: Self = Self { hash_lo: 0, hash_hi: 0, raw_len: 0 };
+
+    #[inline]
+    pub(super) const fn is_valid(self) -> bool {
+        self.raw_len != 0
+    }
+}
 
 /// Compact per-logical-line visual row counts.
 ///
@@ -129,6 +148,52 @@ impl VisualRowCounts {
             Self::Sparse { non_one, .. } => non_one.len().saturating_mul(size_of::<(u32, u32)>()),
             Self::Packed { packed, overflow, .. } => {
                 packed.len().saturating_add(overflow.len().saturating_mul(size_of::<(u32, u32)>()))
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::UniformOne { .. }, Self::UniformOne { .. }) => true,
+            (Self::Sparse { non_one: a, .. }, Self::Sparse { non_one: b, .. }) => Rc::ptr_eq(a, b),
+            (Self::Packed { packed: pa, overflow: oa, .. }, Self::Packed { packed: pb, overflow: ob, .. }) => {
+                Rc::ptr_eq(pa, pb) && Rc::ptr_eq(oa, ob)
+            }
+            _ => false,
+        }
+    }
+
+    /// Appends sorted, non-overlapping half-open spans `[lo, hi)` of logical lines with `> 1` rows.
+    pub(super) fn push_wrapped_spans(&self, out: &mut Vec<(usize, usize)>) {
+        match self {
+            Self::UniformOne { .. } => {}
+            Self::Sparse { non_one, .. } => {
+                for &(idx_u32, _) in non_one.iter() {
+                    let idx = idx_u32 as usize;
+                    if let Some(last) = out.last_mut()
+                        && last.1 == idx
+                    {
+                        last.1 = idx + 1;
+                    } else {
+                        out.push((idx, idx + 1));
+                    }
+                }
+            }
+            Self::Packed { packed, .. } => {
+                let mut i = 0usize;
+                while i < packed.len() {
+                    if packed[i] > 1 {
+                        let lo = i;
+                        i += 1;
+                        while i < packed.len() && packed[i] > 1 {
+                            i += 1;
+                        }
+                        out.push((lo, i));
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
     }
@@ -290,22 +355,56 @@ impl VisualRowCounts {
 /// Two-tier document fingerprints for incremental gutter wrap diffing.
 ///
 /// Adaptive Tier 2 fingerprint tables stay `<= 96 KiB` even past 1M+ lines (`<= 8,192` blocks at
-/// 12 B/block), while complete cache entries (including any `Packed` row counts or sparse
-/// `height_overrides`) remain capped by `WRAP_ROWS_BUDGET` (512 KiB).
+/// 12 B/block), optionally paired with `<= 8 KiB` of 16-block content-verified superblock digests
+/// (16 B/superblock). Complete cache entries remain capped by `WRAP_ROWS_BUDGET` (512 KiB).
 #[derive(Clone)]
 pub(super) enum DocFingerprints {
     /// Tier 1 (12 B/line) when `line_count * 12 <= WRAP_ROWS_BUDGET / 2` (~21,845 lines).
     PerLine { hashes: Rc<[u64]>, byte_lens: Rc<[u32]> },
     /// Tier 2 (12 B/block) above 256 KiB with adaptive power-of-two `block_lines` starting at 32.
-    Grouped { block_lines: u32, hashes: Rc<[u64]>, byte_lens: Rc<[u32]> },
+    Grouped {
+        block_lines: u32,
+        hashes: Rc<[u64]>,
+        byte_lens: Rc<[u32]>,
+        superblocks: Option<Rc<[SuperblockDigest]>>,
+    },
 }
 
 impl DocFingerprints {
+    #[inline]
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::PerLine { hashes: a, byte_lens: al }, Self::PerLine { hashes: b, byte_lens: bl }) => {
+                Rc::ptr_eq(a, b) && Rc::ptr_eq(al, bl)
+            }
+            (
+                Self::Grouped { block_lines: ab, hashes: a, byte_lens: al, superblocks: asb },
+                Self::Grouped { block_lines: bb, hashes: b, byte_lens: bl, superblocks: bsb },
+            ) => {
+                ab == bb
+                    && Rc::ptr_eq(a, b)
+                    && Rc::ptr_eq(al, bl)
+                    && match (asb, bsb) {
+                        (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn estimated_bytes(&self) -> usize {
-        let len = match self {
-            Self::PerLine { hashes, .. } | Self::Grouped { hashes, .. } => hashes.len(),
-        };
-        len.saturating_mul(size_of::<u64>() + size_of::<u32>())
+        match self {
+            Self::PerLine { hashes, .. } => hashes.len().saturating_mul(size_of::<u64>() + size_of::<u32>()),
+            Self::Grouped { hashes, superblocks, .. } => {
+                let base = hashes.len().saturating_mul(size_of::<u64>() + size_of::<u32>());
+                let sb = superblocks
+                    .as_ref()
+                    .map_or(0, |s| s.len().saturating_mul(size_of::<SuperblockDigest>()));
+                base.saturating_add(sb)
+            }
+        }
     }
 }
 
@@ -388,7 +487,7 @@ fn reduce_block_slice(mut len: usize, buf: &mut [(u64, u32)]) -> (u64, u32) {
     buf[0]
 }
 
-struct BlockLeafAcc {
+pub(super) struct BlockLeafAcc {
     leaf_h: u64,
     leaf_l: u32,
     leaf_count: usize,
@@ -399,12 +498,12 @@ struct BlockLeafAcc {
 
 impl BlockLeafAcc {
     #[inline]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { leaf_h: BLOCK_HASH_SEED, leaf_l: 0, leaf_count: 0, stack: [(0, 0); 64], stack_len: 0, spill: Vec::new() }
     }
 
     #[inline]
-    fn push_line(&mut self, line_hash: u64, line_len: u32) {
+    pub(super) fn push_line(&mut self, line_hash: u64, line_len: u32) {
         self.leaf_h = mix_line_into_block(self.leaf_h, line_hash, line_len);
         self.leaf_l = self.leaf_l.saturating_add(line_len);
         self.leaf_count += 1;
@@ -425,7 +524,7 @@ impl BlockLeafAcc {
     }
 
     #[inline]
-    fn finish(&mut self) -> (u64, u32) {
+    pub(super) fn finish(&mut self) -> (u64, u32) {
         if self.leaf_count > 0 {
             if self.stack_len == 0 && self.spill.is_empty() {
                 let res = (self.leaf_h, self.leaf_l);
@@ -476,169 +575,6 @@ pub(super) fn text_edges(bytes: &[u8]) -> [u64; 2] {
     [u64::from_le_bytes(head), u64::from_le_bytes(tail)]
 }
 
-#[inline]
-fn find_next_newline(bytes: &[u8], mut pos: usize) -> Option<usize> {
-    let len = bytes.len();
-    while pos + 8 <= len {
-        let b = &bytes[pos..pos + 8];
-        let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let x = word ^ NL_MASK;
-        let has_zero = x.wrapping_sub(LO_BYTES) & !x & HI_BYTES;
-        if has_zero != 0 { return Some(pos + (has_zero.trailing_zeros() as usize >> 3)); }
-        pos += 8;
-    }
-    while pos < len {
-        if bytes[pos] == b'\n' { return Some(pos); }
-        pos += 1;
-    }
-    None
-}
-
-#[inline]
-fn strip_line_ending(bytes: &[u8], start: usize, raw_end: usize) -> usize {
-    let mut e = raw_end.max(start);
-    if e > start && bytes[e - 1] == b'\n' {
-        e -= 1;
-        if e > start && bytes[e - 1] == b'\r' {
-            e -= 1;
-        }
-    }
-    e
-}
-
-/// Scans `display_text` into Tier 1 per-line `(hashes, lens)` and `ranges`.
-/// Returns `false` if explicit `line_starts` land mid-UTF-8-codepoint.
-pub(super) fn scan_per_line_into(
-    display_text: &str,
-    line_count: usize,
-    line_starts: Option<&[usize]>,
-    hashes: &mut Vec<u64>,
-    lens: &mut Vec<u32>,
-    ranges: &mut Vec<Range<usize>>,
-) -> bool {
-    let bytes = display_text.as_bytes();
-    let len = bytes.len();
-    hashes.clear();
-    lens.clear();
-    ranges.clear();
-    hashes.reserve(line_count.saturating_sub(hashes.capacity()));
-    lens.reserve(line_count.saturating_sub(lens.capacity()));
-    ranges.reserve(line_count.saturating_sub(ranges.capacity()));
-
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        for i in 0..line_count {
-            let s = starts[i].saturating_sub(base).min(len);
-            let raw_e = if i + 1 < line_count { starts[i + 1].saturating_sub(base).min(len) } else { len };
-            let e = strip_line_ending(bytes, s, raw_e);
-            if !display_text.is_char_boundary(s) || !display_text.is_char_boundary(e) {
-                return false;
-            }
-            hashes.push(fast_hash_bytes(&bytes[s..e]));
-            lens.push((e - s).min(u32::MAX as usize) as u32);
-            ranges.push(s..e);
-        }
-        return true;
-    }
-
-    let mut start = 0usize;
-    while hashes.len() < line_count {
-        if let Some(nl) = find_next_newline(bytes, start) {
-            let e = if nl > start && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
-            hashes.push(fast_hash_bytes(&bytes[start..e]));
-            lens.push((e - start).min(u32::MAX as usize) as u32);
-            ranges.push(start..e);
-            start = nl + 1;
-        } else {
-            hashes.push(fast_hash_bytes(&bytes[start..len]));
-            lens.push((len - start).min(u32::MAX as usize) as u32);
-            ranges.push(start..len);
-            break;
-        }
-    }
-    let empty_hash = fast_hash_bytes(&[]);
-    while hashes.len() < line_count {
-        hashes.push(empty_hash);
-        lens.push(0);
-        ranges.push(len..len);
-    }
-    true
-}
-
-/// Streams `display_text` into Tier 2 block fingerprints using only `O(num_blocks)` scratch.
-/// Returns `false` if explicit `line_starts` land mid-UTF-8-codepoint.
-pub(super) fn scan_grouped_into(
-    display_text: &str,
-    line_count: usize,
-    line_starts: Option<&[usize]>,
-    block_lines: u32,
-    block_hashes: &mut Vec<u64>,
-    block_lens: &mut Vec<u32>,
-    block_byte_starts: &mut Vec<usize>,
-) -> bool {
-    let bytes = display_text.as_bytes();
-    let len = bytes.len();
-    let bs = block_lines as usize;
-    let num_blocks = line_count.div_ceil(bs);
-    block_hashes.clear();
-    block_lens.clear();
-    block_byte_starts.clear();
-    block_hashes.reserve(num_blocks.saturating_sub(block_hashes.capacity()));
-    block_lens.reserve(num_blocks.saturating_sub(block_lens.capacity()));
-    block_byte_starts.reserve((num_blocks + 1).saturating_sub(block_byte_starts.capacity()));
-
-    let mut acc = BlockLeafAcc::new();
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        for b in 0..num_blocks {
-            let lo = b * bs;
-            let hi = (lo + bs).min(line_count);
-            block_byte_starts.push(starts[lo].saturating_sub(base).min(len));
-            for i in lo..hi {
-                let s = starts[i].saturating_sub(base).min(len);
-                let raw_e = if i + 1 < line_count { starts[i + 1].saturating_sub(base).min(len) } else { len };
-                let e = strip_line_ending(bytes, s, raw_e);
-                if !display_text.is_char_boundary(s) || !display_text.is_char_boundary(e) {
-                    return false;
-                }
-                acc.push_line(fast_hash_bytes(&bytes[s..e]), (e - s).min(u32::MAX as usize) as u32);
-            }
-            let (bh, bl) = acc.finish();
-            block_hashes.push(bh);
-            block_lens.push(bl);
-        }
-        block_byte_starts.push(len);
-        return true;
-    }
-
-    let empty_hash = fast_hash_bytes(&[]);
-    let mut start = 0usize;
-    let mut eof = false;
-    let mut line_idx = 0usize;
-    while line_idx < line_count {
-        block_byte_starts.push(if eof { len } else { start });
-        let hi = (line_idx + bs).min(line_count);
-        while line_idx < hi {
-            if eof {
-                acc.push_line(empty_hash, 0);
-            } else if let Some(nl) = find_next_newline(bytes, start) {
-                let e = if nl > start && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
-                acc.push_line(fast_hash_bytes(&bytes[start..e]), (e - start).min(u32::MAX as usize) as u32);
-                start = nl + 1;
-            } else {
-                acc.push_line(fast_hash_bytes(&bytes[start..len]), (len - start).min(u32::MAX as usize) as u32);
-                eof = true;
-            }
-            line_idx += 1;
-        }
-        let (bh, bl) = acc.finish();
-        block_hashes.push(bh);
-        block_lens.push(bl);
-    }
-    block_byte_starts.push(len);
-    true
-}
-
 /// Folds a contiguous range of smaller block fingerprints into their parent power-of-two block.
 pub(super) fn fold_block_tree(hashes: &[u64], lens: &[u32], lo: usize, hi: usize) -> (u64, u32) {
     match hi.saturating_sub(lo) {
@@ -664,123 +600,4 @@ pub(super) fn fold_per_line_range(hashes: &[u64], lens: &[u32], lo: usize, hi: u
         acc.push_line(hashes[i], lens[i]);
     }
     acc.finish()
-}
-
-/// Locates the starting byte offset of logical line `target` using `block_byte_starts`.
-fn locate_line_byte_start(
-    bytes: &[u8],
-    line_count: usize,
-    line_starts: Option<&[usize]>,
-    block_byte_starts: &[usize],
-    block_lines: u32,
-    target: usize,
-) -> Option<usize> {
-    let len = bytes.len();
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        return Some(if target < line_count { starts[target].saturating_sub(base).min(len) } else { len });
-    }
-    let bs = block_lines as usize;
-    let b = target / bs;
-    let rem = target % bs;
-    let mut pos = *block_byte_starts.get(b)?;
-    for _ in 0..rem {
-        if let Some(nl) = find_next_newline(bytes, pos) {
-            pos = nl + 1;
-        } else {
-            return None;
-        }
-    }
-    Some(pos)
-}
-
-/// Computes the canonical 32-line-leaf block fingerprint of logical lines `[lo..hi)`.
-pub(super) fn hash_line_span_direct(
-    bytes: &[u8],
-    line_count: usize,
-    line_starts: Option<&[usize]>,
-    block_byte_starts: &[usize],
-    block_lines: u32,
-    lo: usize,
-    hi: usize,
-) -> (u64, u32) {
-    let len = bytes.len();
-    let mut acc = BlockLeafAcc::new();
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        for i in lo..hi {
-            let s = starts[i].saturating_sub(base).min(len);
-            let raw_e = if i + 1 < line_count { starts[i + 1].saturating_sub(base).min(len) } else { len };
-            let e = strip_line_ending(bytes, s, raw_e);
-            acc.push_line(fast_hash_bytes(&bytes[s..e]), (e - s).min(u32::MAX as usize) as u32);
-        }
-        return acc.finish();
-    }
-
-    let empty_hash = fast_hash_bytes(&[]);
-    let Some(mut pos) = locate_line_byte_start(bytes, line_count, None, block_byte_starts, block_lines, lo) else {
-        for _ in lo..hi { acc.push_line(empty_hash, 0); }
-        return acc.finish();
-    };
-    let mut eof = false;
-    for _ in lo..hi {
-        if eof {
-            acc.push_line(empty_hash, 0);
-        } else if let Some(nl) = find_next_newline(bytes, pos) {
-            let e = if nl > pos && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
-            acc.push_line(fast_hash_bytes(&bytes[pos..e]), (e - pos).min(u32::MAX as usize) as u32);
-            pos = nl + 1;
-        } else {
-            acc.push_line(fast_hash_bytes(&bytes[pos..len]), (len - pos).min(u32::MAX as usize) as u32);
-            eof = true;
-        }
-    }
-    acc.finish()
-}
-
-/// Extracts byte ranges for only the dirty logical lines `[lo..hi)` using `block_byte_starts`.
-pub(super) fn extract_line_ranges_into(
-    bytes: &[u8],
-    line_count: usize,
-    line_starts: Option<&[usize]>,
-    block_byte_starts: &[usize],
-    block_lines: u32,
-    lo: usize,
-    hi: usize,
-    out: &mut Vec<Range<usize>>,
-) {
-    out.clear();
-    let count = hi.saturating_sub(lo);
-    if count == 0 {
-        return;
-    }
-    out.reserve(count.saturating_sub(out.capacity()));
-    let len = bytes.len();
-    if let Some(starts) = line_starts {
-        let base = starts[0];
-        for i in lo..hi {
-            let s = starts[i].saturating_sub(base).min(len);
-            let raw_e = if i + 1 < line_count { starts[i + 1].saturating_sub(base).min(len) } else { len };
-            out.push(s..strip_line_ending(bytes, s, raw_e));
-        }
-        return;
-    }
-
-    let Some(mut pos) = locate_line_byte_start(bytes, line_count, None, block_byte_starts, block_lines, lo) else {
-        out.resize(count, len..len);
-        return;
-    };
-    let mut eof = false;
-    for _ in lo..hi {
-        if eof {
-            out.push(len..len);
-        } else if let Some(nl) = find_next_newline(bytes, pos) {
-            let e = if nl > pos && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
-            out.push(pos..e);
-            pos = nl + 1;
-        } else {
-            out.push(pos..len);
-            eof = true;
-        }
-    }
 }

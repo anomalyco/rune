@@ -6,18 +6,17 @@ use super::session::{
     mask_in, outcome, report, single,
 };
 use super::uti::mime_to_uti;
+use crate::clipboard::macos::{array_pasteboard_items, static_nsstring};
 use crate::drag_out::{DragItem, DragOperation, DragOutStart, DragOutcome, PromisedFile};
-use objc2::{
-    msg_send,
-    rc::Retained,
-    runtime::{NSObjectProtocol, ProtocolObject},
+use rune_objc::app_kit::{
+    NSDragOperation, NSDraggingContext, NSFilePromiseProvider, NSPasteboard,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+};
+use rune_objc::foundation::{NSArray, NSCocoaErrorDomain, NSError, NSOperationQueue, NSURL};
+use rune_objc::{
+    AnyObject, BOOL, NSString, RcBlock, Retained, Sel, autoreleasepool, from_objc_bool, msg_send,
     sel,
 };
-use objc2_app_kit::{
-    NSDragOperation, NSDraggingContext, NSFilePromiseProvider, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardWriting,
-};
-use objc2_foundation::{NSArray, NSCocoaErrorDomain, NSError, NSOperationQueue, NSString, NSURL};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{
@@ -521,12 +520,14 @@ fn start_for(item: DragItem) -> DragOutStart {
 fn write_items_to_private_pasteboard(pb: &NSPasteboard, item: DragItem, expected_count: usize) {
     let items = pasteboard_items(&start_for(item));
     assert_eq!(items.len(), expected_count);
-    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
-        .into_iter()
-        .map(ProtocolObject::from_retained)
-        .collect();
-    pb.clearContents();
-    assert!(pb.writeObjects(&NSArray::from_retained_slice(&objects)));
+    let ptrs: Vec<*const AnyObject> = items.iter().map(|i| i.as_objc_ptr().cast_const()).collect();
+    pb.clear_contents();
+    // SAFETY: every element in `items` is a live `NSPasteboardItem` conforming to `NSPasteboardWriting`.
+    let ok = unsafe {
+        let objects = NSArray::from_ptrs(&ptrs);
+        pb.write_objects(&objects)
+    };
+    assert!(ok);
 }
 
 #[test]
@@ -550,7 +551,7 @@ fn pasteboard_items_round_trip_custom_mime_data_on_private_pasteboard() {
         ("application/x-rune-test-id", b"drag-42".as_slice()),
     ] {
         let uti = mime_to_uti(mime).expect("UTI");
-        let got = pb.dataForType(&uti).expect("round-tripped data").to_vec();
+        let got = pb.data_for_type(&uti).expect("round-tripped data").to_vec();
         assert_eq!(got, expected, "mismatch for {mime} ({uti})");
     }
 }
@@ -567,28 +568,32 @@ fn pasteboard_items_let_custom_data_override_builtin_png_and_ride_on_first_file(
         .data("image/png", b"override-png".as_slice())
         .data("application/x-kde-cutselection", b"0".as_slice());
     write_items_to_private_pasteboard(&pb, item, 2);
-    let written = pb.pasteboardItems().expect("pasteboard items");
-    assert_eq!(written.count(), 2);
-    let first = written.objectAtIndex(0);
-    let second = written.objectAtIndex(1);
+    let written = array_pasteboard_items(&pb);
+    assert_eq!(written.len(), 2);
+    let first = &written[0];
+    let second = &written[1];
     let kde_uti = mime_to_uti("application/x-kde-cutselection").expect("kde UTI");
     // SAFETY: `NSPasteboardTypePNG` and `NSPasteboardTypeFileURL` are immutable AppKit statics.
-    unsafe {
-        assert_eq!(
-            first.dataForType(NSPasteboardTypePNG).map(|d| d.to_vec()),
-            Some(b"override-png".to_vec())
-        );
-        assert!(first.stringForType(NSPasteboardTypeFileURL).is_some());
-        assert_eq!(
-            first.dataForType(&kde_uti).map(|d| d.to_vec()),
-            Some(b"0".to_vec())
-        );
-        assert!(second.stringForType(NSPasteboardTypeFileURL).is_some());
-        assert!(
-            second.dataForType(&kde_uti).is_none(),
-            "custom data rides on the first item only"
-        );
-    }
+    let (ty_png, ty_file_url) = unsafe {
+        (
+            static_nsstring(NSPasteboardTypePNG),
+            static_nsstring(NSPasteboardTypeFileURL),
+        )
+    };
+    assert_eq!(
+        first.data_for_type(&ty_png).map(|d| d.to_vec()),
+        Some(b"override-png".to_vec())
+    );
+    assert!(first.string_for_type(&ty_file_url).is_some());
+    assert_eq!(
+        first.data_for_type(&kde_uti).map(|d| d.to_vec()),
+        Some(b"0".to_vec())
+    );
+    assert!(second.string_for_type(&ty_file_url).is_some());
+    assert!(
+        second.data_for_type(&kde_uti).is_none(),
+        "custom data rides on the first item only"
+    );
 }
 
 #[test]
@@ -608,15 +613,18 @@ fn invoke_write_promise(
     dest_url: &NSURL,
     on_done: impl Fn(*mut NSError) + 'static,
 ) {
-    let delegate = provider.delegate().expect("delegate");
-    let block = block2::RcBlock::new(on_done);
+    // SAFETY: `provider` is a live `NSFilePromiseProvider`; `delegate` returns a weak/+0 pointer.
+    let delegate_raw: *mut AnyObject = unsafe { msg_send![provider, delegate] };
+    // SAFETY: `delegate_raw` is null or a valid live delegate retained via `userInfo`.
+    let delegate = unsafe { Retained::retain_raw(delegate_raw) }.expect("delegate");
+    let block: RcBlock<dyn Fn(*mut NSError) + 'static> = RcBlock::new(on_done);
     // SAFETY: calling our delegate's write selector with a live file URL and completion block.
     unsafe {
-        let _: () = msg_send![
-            &*delegate,
-            filePromiseProvider: provider,
-            writePromiseToURL: dest_url,
-            completionHandler: &*block
+        let (): () = msg_send![
+            &delegate,
+            filePromiseProvider: provider.as_ptr(),
+            writePromiseToURL: dest_url.as_ptr(),
+            completionHandler: block.as_ptr()
         ];
     }
 }
@@ -633,16 +641,35 @@ fn promise_provider_delegate_selectors_lazy_cancel_write_and_error() {
     let queue = NSOperationQueue::new();
     let active = Arc::new(AtomicBool::new(false));
     let provider = promise_provider(&cancel_promise, queue.clone(), Arc::clone(&active));
-    let delegate = provider.delegate().expect("delegate retained via userInfo");
-    assert!(delegate.respondsToSelector(sel!(filePromiseProvider:fileNameForType:)));
-    assert!(
-        delegate.respondsToSelector(sel!(filePromiseProvider:writePromiseToURL:completionHandler:))
-    );
-    assert!(delegate.respondsToSelector(sel!(operationQueueForFilePromiseProvider:)));
-    let uti = provider.fileType();
-    // SAFETY: invoking our own `NSFilePromiseProviderDelegate` selectors with live objects.
-    let reported_name: Retained<NSString> =
-        unsafe { msg_send![&*delegate, filePromiseProvider: &*provider, fileNameForType: &*uti] };
+    // SAFETY: `provider` is a live `NSFilePromiseProvider`; `delegate` returns a weak/+0 pointer.
+    let delegate_raw: *mut AnyObject = unsafe { msg_send![&provider, delegate] };
+    // SAFETY: `delegate_raw` is null or a valid live delegate retained via `userInfo`.
+    let delegate =
+        unsafe { Retained::retain_raw(delegate_raw) }.expect("delegate retained via userInfo");
+    let responds = |s: Sel| {
+        // SAFETY: `delegate` is a live `RuneFilePromiseDelegate` instance.
+        let ok: BOOL = unsafe { msg_send![&delegate, respondsToSelector: s] };
+        from_objc_bool(ok)
+    };
+    assert!(responds(sel!(filePromiseProvider:fileNameForType:)));
+    assert!(responds(sel!(filePromiseProvider:writePromiseToURL:completionHandler:)));
+    assert!(responds(sel!(operationQueueForFilePromiseProvider:)));
+    // SAFETY: `provider` is a live `NSFilePromiseProvider`; `fileType` returns an `NSString *`.
+    let uti_raw: *const AnyObject = unsafe { msg_send![&provider, fileType] };
+    // SAFETY: `uti_raw` is a valid `NSString *` returned by `fileType`.
+    let uti = unsafe { NSString::retain_ptr(uti_raw) }.expect("fileType");
+    let reported_name = autoreleasepool(|| {
+        // SAFETY: invoking our own `NSFilePromiseProviderDelegate` selector with live objects.
+        let raw: *const AnyObject = unsafe {
+            msg_send![
+                &delegate,
+                filePromiseProvider: provider.as_ptr(),
+                fileNameForType: uti.as_objc_ptr()
+            ]
+        };
+        // SAFETY: `raw` is a valid autoreleased `NSString *` retained before the pool drains.
+        unsafe { NSString::retain_ptr(raw) }.expect("fileNameForType")
+    });
     assert_eq!(reported_name.to_string(), "never.txt");
     drop(delegate);
     drop(provider);
@@ -662,7 +689,7 @@ fn promise_provider_delegate_selectors_lazy_cancel_write_and_error() {
         std::fs::write(dest, b"hello mac")
     });
     let provider = promise_provider(&ok_promise, queue.clone(), Arc::clone(&active));
-    let dest_url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
+    let dest_url = NSURL::file_url_with_path(&NSString::from_str(&tmp.to_string_lossy()));
     let got_err: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
     let got_err_c = Arc::clone(&got_err);
     invoke_write_promise(&provider, &dest_url, move |err| {
@@ -690,7 +717,7 @@ fn promise_provider_delegate_selectors_lazy_cancel_write_and_error() {
     let got_err2_c = Arc::clone(&got_err2);
     invoke_write_promise(&provider, &dest_url, move |err| {
         // SAFETY: when non-null, `err` points to the live `NSError` created by our delegate.
-        let msg = unsafe { err.as_ref().map(|e| e.localizedDescription().to_string()) };
+        let msg = unsafe { err.as_ref().map(|e| e.localized_description().to_string()) };
         *got_err2_c.lock().unwrap() = msg;
     });
     assert!(
@@ -728,7 +755,7 @@ fn promise_provider_suppresses_write_when_session_cancelled_by_escape() {
     let mut phase = SessionPhase::Active;
     assert!(cancel_on_escape(&mut phase, &cancelled));
 
-    let dest_url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
+    let dest_url = NSURL::file_url_with_path(&NSString::from_str(&tmp.to_string_lossy()));
     let seen: Arc<Mutex<Option<(String, isize)>>> = Arc::new(Mutex::new(None));
     let seen_c = Arc::clone(&seen);
     invoke_write_promise(&provider, &dest_url, move |err| {
@@ -737,7 +764,7 @@ fn promise_provider_suppresses_write_when_session_cancelled_by_escape() {
         *seen_c.lock().unwrap() = info;
     });
     // SAFETY: `NSCocoaErrorDomain` is an immutable Foundation static.
-    let expected_domain = unsafe { NSCocoaErrorDomain }.to_string();
+    let expected_domain = unsafe { static_nsstring(NSCocoaErrorDomain) }.to_string();
     assert_eq!(
         *seen.lock().unwrap(),
         Some((expected_domain, NS_USER_CANCELLED_ERROR))

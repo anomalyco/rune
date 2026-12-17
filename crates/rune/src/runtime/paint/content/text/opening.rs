@@ -38,7 +38,7 @@ pub(super) fn breakable_space(c: char) -> bool {
 impl Opening {
     // Parley falls back to Start only on the overflowing line. Its break
     // width includes fit slack and can differ from the frame's width.
-    pub(super) fn shift(&self, line: &parley::Line<'_, Ink>, rtl: bool) -> f32 {
+    pub(super) fn shift(&self, line: &crate::text::LineView<'_>, rtl: bool) -> f32 {
         let m = line.metrics();
         let width = m.inline_max_coord - m.inline_min_coord - m.indent;
         if m.advance - m.hanging_advance <= width { 0.0 }
@@ -131,7 +131,7 @@ impl Opening {
         // line: it has an inline box but no glyph masks to carry it.
         let byte = at as usize;
         let p = flow.piece_at(byte);
-        let (li, _) = flow.visual_line(byte, parley::layout::Affinity::Downstream);
+        let (li, _) = flow.visual_line(byte, crate::text::Affinity::Downstream);
         let shift = p.layout.get(li.saturating_sub(flow.piece_line_offset(&p)))
             .map_or(0.0, |l| self.shift(&l, p.layout.is_rtl()));
         let [x, y, w, h] = rect;

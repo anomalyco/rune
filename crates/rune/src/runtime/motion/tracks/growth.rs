@@ -39,10 +39,17 @@ impl MotionState {
 }
 
 impl RuntimeCore {
+    #[inline]
     pub(in crate::runtime) fn step_growth(&mut self, dt: f32) -> bool {
         if self.motion.stacks.is_empty() {
             return false;
         }
+        self.step_growth_cold(dt)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_growth_cold(&mut self, dt: f32) -> bool {
         // Frame time, stepped in whole substeps and the rest (`growth::substeps`).
         let steps = crate::growth::substeps(dt);
         let now = self.t;
@@ -62,7 +69,7 @@ impl RuntimeCore {
                 .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
         );
         if stack_order.len() > 1 {
-            stack_order.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            stack_order.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         }
         for &(ci, cid) in &stack_order {
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else {

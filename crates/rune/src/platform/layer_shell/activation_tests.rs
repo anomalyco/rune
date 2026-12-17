@@ -3,7 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::{Connection, Proxy};
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use crate::el::Align;

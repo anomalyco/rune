@@ -74,7 +74,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
         }
     }
     let setup_wake = web_setup_waker(&shared.core, wake);
-    let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, setup_wake, Some(runtime));
+    let mut rt = crate::app::runtime_for_configured(&spec, state, viewport, env, setup_wake, Some(runtime));
     rt.core_mut().transparent = transparent;
     rt.core_mut().set_preserve_host_focus(preserve_host_focus);
     rt.core_mut().host.set_color_scheme(color_scheme);
@@ -84,7 +84,7 @@ pub(crate) fn start_web_runtime_with_dev_state<S: 'static>(
     rt.set_live_waker(live_wake);
     if let Some(attach) = attach_playground {
         attach(&mut rt, playground, &spec, None, None, true)
-            .unwrap_or_else(|e| crate::tooling::die(&e));
+            .unwrap_or_else(|e| crate::app::die(&e));
     }
     rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
     rt.track_marks = compositor.is_some();
@@ -115,7 +115,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         let spec_fonts = app.spec.fonts;
         let (spec, state, shared, runtime) = app.into_parts(None);
         let setup_wake = web_setup_waker(&shared.core, wake);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, viewport, env, setup_wake, Some(runtime));
+        let mut rt = crate::app::runtime_for_configured(&spec, state, viewport, env, setup_wake, Some(runtime));
         rt.core_mut().transparent = transparent;
         rt.core_mut().set_preserve_host_focus(preserve_host_focus);
         rt.core_mut().host.set_color_scheme(color_scheme);
@@ -125,7 +125,7 @@ pub(crate) fn start_web_runtime<S: 'static>(
         rt.set_live_waker(live_wake);
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, None, None, true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
+                .unwrap_or_else(|e| crate::app::die(&e));
         }
         rt.core_mut().set_touch_hold_policy(crate::runtime::TouchHoldPolicy::ConfirmingTimer);
         rt.track_marks = compositor.is_some();

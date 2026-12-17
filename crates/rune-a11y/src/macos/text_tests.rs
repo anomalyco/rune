@@ -3,11 +3,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, Bool, Sel};
-use objc2::{ClassType, DefinedClass, MainThreadMarker, msg_send, sel};
-use objc2_app_kit::*;
-use objc2_foundation::{NSArray, NSAttributedString, NSDictionary, NSInteger, NSNumber, NSObject, NSRange, NSString, ns_string};
+use std::ptr;
+
+use rune_objc::app_kit::{
+    NSAccessibilityGroupRole, NSAccessibilityMarkedMisspelledTextAttribute,
+    NSAccessibilityMisspelledTextAttribute,
+};
+use rune_objc::foundation::{NSArray, NSAttributedString, NSInteger, NSNumber, NSRange};
+use rune_objc::{
+    AnyObject, BOOL, NSString, Retained, Sel, Weak, class, from_objc_bool, msg_send, objc_bool, sel,
+};
 
 use crate::{
     A11yTree, Action, ActionData, ActionHandler, ActionRequest, Node, NodeId, Rect, Role,
@@ -21,6 +26,7 @@ use crate::macos::roles::{
     SCROLL_TO_VISIBLE_ACTION, SCROLL_UP_BY_PAGE_ACTION, axis_can_scroll,
 };
 use super::super::PlatformNode;
+use crate::macos::ns_string;
 
 
 
@@ -42,128 +48,59 @@ fn make_context(update: TreeUpdate) -> (Rc<Context>, Rc<RefCell<Vec<ActionReques
         Weak::default(),
         tree,
         Rc::new(ActionHandlerWrapper::new(RecordingActions(Rc::clone(&actions)))),
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { MainThreadMarker::new_unchecked() },
     );
     (ctx, actions)
 }
 
-
 fn platform_node(ctx: &Rc<Context>, target: NodeId) -> Retained<PlatformNode> {
     let id = {
-        let tree = ctx.tree.borrow();
-        tree.node_by_id(target).map(|n| n.id())
+        let tree = ctx.read_tree();
+        tree.node_by_id(target)
+            .map(|n| n.id())
             .unwrap_or_else(|| panic!("missing node {target:?}"))
     };
     ctx.get_or_create_platform_node(id)
 }
 
 fn allowed(node: &PlatformNode, selector: Sel) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
-    ok.as_bool()
+    // SAFETY: macOS test invoking `isAccessibilitySelectorAllowed:` on test-thread PlatformNode.
+    let ok: BOOL = unsafe { msg_send![node, isAccessibilitySelectorAllowed: selector] };
+    from_objc_bool(ok)
 }
-
-fn ax_index(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityIndex] }
-}
-
-fn ax_disclosure_level(node: &PlatformNode) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityDisclosureLevel] }
-}
-
-fn ax_disclosed(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityDisclosed] };
-    ok.as_bool()
-}
-
-fn set_ax_disclosed(node: &PlatformNode, disclosed: bool) {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe {
-        let () = msg_send![node, setAccessibilityDisclosed: Bool::new(disclosed)];
-    }
-}
-
-fn ax_expanded(node: &PlatformNode) -> bool {
-    let ok: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, isAccessibilityExpanded] };
-    ok.as_bool()
-}
-
-fn ax_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRows] }
-}
-
-fn ax_visible_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityVisibleRows] }
-}
-
-fn ax_selected_rows(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilitySelectedRows] }
-}
-
-fn ax_column_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityColumnHeaderUIElements] }
-}
-
-fn ax_row_header_ui_elements(node: &PlatformNode) -> Option<Retained<NSArray<PlatformNode>>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRowHeaderUIElements] }
-}
-
-fn ax_header(node: &PlatformNode) -> Option<Retained<PlatformNode>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityHeader] }
-}
-
-fn node_id_of(node: &PlatformNode, ctx: &Rc<Context>) -> NodeId {
-    let tree = ctx.tree.borrow();
-    tree.locate_node(node.ivars().node_id).unwrap().0
-}
-
-fn row_ids(rows: &NSArray<PlatformNode>, ctx: &Rc<Context>) -> Vec<NodeId> {
-    let tree = ctx.tree.borrow();
-
-    (0..rows.len())
-        .map(|i| {
-            let r = rows.objectAtIndex(i);
-            tree.locate_node(r.ivars().node_id).unwrap().0
-        })
-        .collect()
-}
-
 
 fn ax_role(node: &PlatformNode) -> String {
-    let role: Retained<NSAccessibilityRole> = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRole] };
-    role.to_string()
+    // SAFETY: macOS test invoking `accessibilityRole` returning a non-null `NSString *`.
+    let role: *const AnyObject = unsafe { msg_send![node, accessibilityRole] };
+    assert!(!role.is_null(), "accessibilityRole returned nil");
+    // SAFETY: `role` was checked non-null and is a valid `NSString *`.
+    unsafe { NSString::read_ptr(role) }
 }
 
 fn ax_subrole(node: &PlatformNode) -> Option<String> {
-    let subrole: Option<Retained<NSAccessibilitySubrole>> =
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilitySubrole] };
-    subrole.map(|s| s.to_string())
+    // SAFETY: macOS test invoking `accessibilitySubrole` returning `NSString *` or nil.
+    let subrole: *const AnyObject = unsafe { msg_send![node, accessibilitySubrole] };
+    (!subrole.is_null()).then(|| {
+        // SAFETY: `subrole` is checked non-null and is a valid `NSString *`.
+        unsafe { NSString::read_ptr(subrole) }
+    })
 }
 
 fn ax_role_description(node: &PlatformNode) -> Option<String> {
-    let desc: Option<Retained<NSString>> =
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityRoleDescription] };
-    desc.map(|s| s.to_string())
+    // SAFETY: macOS test invoking `accessibilityRoleDescription` returning `NSString *` or nil.
+    let desc: *const AnyObject = unsafe { msg_send![node, accessibilityRoleDescription] };
+    (!desc.is_null()).then(|| {
+        // SAFETY: `desc` is checked non-null and is a valid `NSString *`.
+        unsafe { NSString::read_ptr(desc) }
+    })
 }
 
 fn ax_title(node: &PlatformNode) -> Option<String> {
-    let title: Option<Retained<NSString>> = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityTitle] };
-    title.map(|s| s.to_string())
+    // SAFETY: macOS test invoking `accessibilityTitle` returning `NSString *` or nil.
+    let title: *const AnyObject = unsafe { msg_send![node, accessibilityTitle] };
+    (!title.is_null()).then(|| {
+        // SAFETY: `title` is checked non-null and is a valid `NSString *`.
+        unsafe { NSString::read_ptr(title) }
+    })
 }
 
 #[test]
@@ -203,36 +140,41 @@ fn feed_exposes_group_role_application_group_subrole_and_feed_role_description()
     assert!(allowed(&feed_node, sel!(accessibilityRole)));
     assert!(allowed(&feed_node, sel!(accessibilitySubrole)));
     assert!(allowed(&feed_node, sel!(accessibilityRoleDescription)));
-    assert_eq!(ax_role(&feed_node), // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { NSAccessibilityGroupRole }.to_string());
+    // SAFETY: `NSAccessibilityGroupRole` is a non-null immutable AppKit `NSString *` static.
+    assert_eq!(ax_role(&feed_node), unsafe { NSString::read_ptr(NSAccessibilityGroupRole) });
     assert_eq!(ax_subrole(&feed_node).as_deref(), Some("AXApplicationGroup"));
     assert_eq!(ax_role_description(&feed_node).as_deref(), Some("feed"));
     assert_eq!(ax_title(&feed_node).as_deref(), Some("Posts"));
 
     let custom_node = platform_node(&ctx, NodeId(3));
-    assert_eq!(ax_role(&custom_node), // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { NSAccessibilityGroupRole }.to_string());
+    // SAFETY: `NSAccessibilityGroupRole` is a non-null immutable AppKit `NSString *` static.
+    assert_eq!(ax_role(&custom_node), unsafe { NSString::read_ptr(NSAccessibilityGroupRole) });
     assert_eq!(ax_subrole(&custom_node).as_deref(), Some("AXApplicationGroup"));
     assert_eq!(ax_role_description(&custom_node).as_deref(), Some("news stream"));
 
     let group_node = platform_node(&ctx, NodeId(4));
-    assert_eq!(ax_role(&group_node), // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { NSAccessibilityGroupRole }.to_string());
+    // SAFETY: `NSAccessibilityGroupRole` is a non-null immutable AppKit `NSString *` static.
+    assert_eq!(ax_role(&group_node), unsafe { NSString::read_ptr(NSAccessibilityGroupRole) });
     assert_eq!(ax_subrole(&group_node).as_deref(), Some("AXApplicationGroup"));
     assert_ne!(ax_role_description(&group_node).as_deref(), Some("feed"));
 }
 
 fn ax_action_names(node: &PlatformNode) -> Vec<String> {
-    let names: Retained<NSArray<NSString>> =
-        // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityActionNames] };
-    (0..names.len())
-        .map(|i| names.objectAtIndex(i).to_string())
+    // SAFETY: macOS test invoking `accessibilityActionNames` returning `+0` `NSArray *`.
+    let raw: *mut NSArray = unsafe { msg_send![node, accessibilityActionNames] };
+    // SAFETY: `raw` is null or a valid `+0` `NSArray *` returned above.
+    let names = unsafe { Retained::retain_raw(raw) }.expect("accessibilityActionNames returned nil");
+    (0..names.count())
+        .map(|i| {
+            let item = names.object_at_index(i).expect("action index in bounds");
+            // SAFETY: Every element returned by `accessibilityActionNames` is a live `NSString`.
+            unsafe { NSString::read_ptr(item.as_ptr()) }
+        })
         .collect()
 }
 
-fn perform_ax_action(node: &PlatformNode, action: &NSString) {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+fn perform_ax_action(node: &PlatformNode, action: *const AnyObject) {
+    // SAFETY: macOS test invoking `accessibilityPerformAction:` on test-thread PlatformNode.
     unsafe {
         let () = msg_send![node, accessibilityPerformAction: action];
     }
@@ -494,47 +436,53 @@ fn ax_attributed_string_for_range(
     node: &PlatformNode,
     range: NSRange,
 ) -> Option<Retained<NSAttributedString>> {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![node, accessibilityAttributedStringForRange: range] }
+    // SAFETY: macOS test invoking `accessibilityAttributedStringForRange:` returning `+0` or nil.
+    let raw: *mut NSAttributedString =
+        unsafe { msg_send![node, accessibilityAttributedStringForRange: range] };
+    // SAFETY: `raw` is null or a valid `+0` `NSAttributedString *` returned above.
+    unsafe { Retained::retain_raw(raw) }
 }
 
 fn ax_style_range_for_index(node: &PlatformNode, index: NSInteger) -> NSRange {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityStyleRangeForIndex:` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityStyleRangeForIndex: index] }
 }
 
 fn ax_range_for_line(node: &PlatformNode, line: NSInteger) -> NSRange {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityRangeForLine:` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityRangeForLine: line] }
 }
 
 fn ax_line_for_index(node: &PlatformNode, index: NSInteger) -> NSInteger {
-    // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
+    // SAFETY: macOS test invoking `accessibilityLineForIndex:` on test-thread PlatformNode.
     unsafe { msg_send![node, accessibilityLineForIndex: index] }
 }
 
 fn attr_bool_at(
     attr_str: &NSAttributedString,
-    key: &NSString,
+    key: *const AnyObject,
     index: usize,
 ) -> (Option<bool>, NSRange) {
     let mut eff = NSRange::new(0, 0);
-    let val: Option<Retained<AnyObject>> = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe {
+    // SAFETY: `attr_str` is a valid `NSAttributedString`; `key` is a valid `NSString *`.
+    let raw: *mut AnyObject = unsafe {
         msg_send![
             attr_str,
             attribute: key,
             atIndex: index,
-            effectiveRange: &mut eff as *mut NSRange
+            effectiveRange: &raw mut eff
         ]
     };
+    // SAFETY: `raw` is null or a valid `+0` Objective-C attribute value returned above.
+    let val = unsafe { Retained::retain_raw(raw) };
     let flag = val.map(|obj| {
-        let is_number: Bool = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![&*obj, isKindOfClass: NSNumber::class()] };
-        assert!(is_number.as_bool(), "expected NSNumber attribute");
-        let number = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { &*(&*obj as *const AnyObject).cast::<NSNumber>() };
-        number.as_bool()
+        // SAFETY: `obj` is a live Objective-C object responding to `isKindOfClass:`.
+        let is_number: BOOL =
+            unsafe { msg_send![&obj, isKindOfClass: ptr::from_ref(class!(NSNumber))] };
+        assert!(from_objc_bool(is_number), "expected NSNumber attribute");
+        // SAFETY: Verified `NSNumber` via `isKindOfClass:` above.
+        let number = unsafe { &*obj.as_ptr().cast::<NSNumber>() };
+        number.bool_value()
     });
     (flag, eff)
 }
@@ -628,17 +576,15 @@ fn long_and_elided_fields_expose_spelling_attributes_and_preserve_visual_lines()
         kind: UpdateKind::Full,
     });
 
-    let marked_key = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { NSAccessibilityMarkedMisspelledTextAttribute };
-    let misspelled_key = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { NSAccessibilityMisspelledTextAttribute };
+    // SAFETY: `NSAccessibilityMarkedMisspelledTextAttribute` is an immutable AppKit string static.
+    let marked_key = unsafe { NSAccessibilityMarkedMisspelledTextAttribute };
+    // SAFETY: `NSAccessibilityMisspelledTextAttribute` is an immutable AppKit string static.
+    let misspelled_key = unsafe { NSAccessibilityMisspelledTextAttribute };
 
     let lf = platform_node(&ctx, NodeId(1));
     let attr = ax_attributed_string_for_range(&lf, NSRange::new(0, 18))
         .expect("long-field attributed string");
-    let plain: Retained<NSString> = // SAFETY: macOS test calling AppKit/objc2 selector on test-thread PlatformNode.
-    unsafe { msg_send![&*attr, string] };
-    assert_eq!(plain.to_string(), "Hello wrnog world\n");
+    assert_eq!(attr.string().to_string(), "Hello wrnog world\n");
 
     let (m0, r0) = attr_bool_at(&attr, marked_key, 0);
     assert_eq!((m0, r0.location, r0.length), (None, 0, 6));

@@ -737,3 +737,76 @@ fn caret_browsing_steps_across_inline_box_child() {
     assert_eq!(rt.text_selection().map(|(_, r)| r), Some(2..4));
     assert_eq!(rt.selected_text().as_deref(), Some("  "), "caret selection across inline box skips the box");
 }
+
+#[test]
+fn zero_width_inline_caret_tracks_ime_cursor_and_anchored_popup_in_one_frame() {
+    struct State {
+        caret_at: usize,
+        width: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let caret_slot = InlineBox::new(0.0, 16.0).align(InlineAlign::TextCenter);
+        let caret = el().key("caret").size(0.0, 16.0).ime_cursor();
+        let popup = el()
+            .key("popup")
+            .size(64.0, 22.0)
+            .fill(CHIP_BG)
+            .anchored("caret", crate::Side::Bottom, crate::Align::Start, 4.0);
+        col()
+            .w_full()
+            .padding(12.0)
+            .child(
+                text("alpha beta")
+                    .key("doc")
+                    .w(s.width)
+                    .font(body_style())
+                    .wrap()
+                    .inline(s.caret_at, caret_slot, caret),
+            )
+            .child(popup)
+    }
+
+    let w_alpha = crate::text::measure("alpha", &[], body_style(), None).0;
+    let w_both = crate::text::measure("alpha beta", &[], body_style(), None).0;
+    let wrap_w = (w_alpha + w_both) * 0.5;
+
+    let mut rt = Runtime::new(State { caret_at: 2, width: wrap_w }, view, (320.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Mid-word caret ("al|pha beta"): stays on line 0 without splitting "alpha".
+    let doc_h0 = find_rect(&rt, "doc").expect("doc rect")[3];
+    let c0 = find_rect(&rt, "caret").expect("caret at byte 2");
+    let p0 = find_rect(&rt, "popup").expect("popup at byte 2");
+    let ime0 = rt.ime_area.expect("ime_area at byte 2");
+    assert!((ime0[0] - c0[0]).abs() < 1.0 && (ime0[1] - c0[1]).abs() < 1.0, "ime0={ime0:?} vs c0={c0:?}");
+    assert!((p0[0] - c0[0]).abs() < 1.0 && (p0[1] - (c0[1] + c0[3] + 4.0)).abs() < 1.0, "p0={p0:?} vs c0={c0:?}");
+
+    // Move caret to byte 5 ("alpha| beta"): advances right on line 0 in 1 frame.
+    rt.update(|s, tx| {
+        s.caret_at = 5;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let c1 = find_rect(&rt, "caret").expect("caret at byte 5");
+    let p1 = find_rect(&rt, "popup").expect("popup at byte 5");
+    let ime1 = rt.ime_area.expect("ime_area at byte 5");
+    assert!((find_rect(&rt, "doc").unwrap()[3] - doc_h0).abs() < 0.5, "doc height stable");
+    assert!(c1[0] > c0[0] + 4.0 && (c1[1] - c0[1]).abs() < 1.0, "caret moved right on line 0: {c0:?} -> {c1:?}");
+    assert!((ime1[0] - c1[0]).abs() < 1.0 && (ime1[1] - c1[1]).abs() < 1.0, "ime1 tracked in 1 frame");
+    assert!((p1[0] - c1[0]).abs() < 1.0 && (p1[1] - (c1[1] + c1[3] + 4.0)).abs() < 1.0, "popup tracked in 1 frame");
+
+    // Move caret to byte 6 ("alpha |beta"): wraps to start of line 1 in 1 frame.
+    rt.update(|s, tx| {
+        s.caret_at = 6;
+        tx.instant();
+    });
+    rt.frame(2.0 / 60.0);
+    let c2 = find_rect(&rt, "caret").expect("caret at byte 6");
+    let p2 = find_rect(&rt, "popup").expect("popup at byte 6");
+    let ime2 = rt.ime_area.expect("ime_area at byte 6");
+    assert!((find_rect(&rt, "doc").unwrap()[3] - doc_h0).abs() < 0.5, "doc height unchanged across wrap");
+    assert!(c2[1] > c1[1] + 8.0 && c2[0] < c1[0] - 4.0, "caret wrapped to line 1: {c1:?} -> {c2:?}");
+    assert!((ime2[0] - c2[0]).abs() < 1.0 && (ime2[1] - c2[1]).abs() < 1.0, "ime2 tracked in 1 frame");
+    assert!((p2[0] - c2[0]).abs() < 1.0 && (p2[1] - (c2[1] + c2[3] + 4.0)).abs() < 1.0, "popup tracked in 1 frame");
+}

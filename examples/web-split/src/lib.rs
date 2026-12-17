@@ -228,6 +228,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let body = match s.tab {
         Tab::Overview => overview_card(&c),
         Tab::Settings => LazyView::new(&s.settings)
+            .region("settings-panel", "Settings")
+            .announce_failed(|err| format!("Settings failed to load: {err}"))
             .placeholder(|| placeholder_card("placeholder-settings", "Loading Settings chunk…", &c))
             .failed(|err| failed_card("failed-settings", "retry-settings", "Settings", err, &c, |st, tx| {
                 st.settings.retry(tx);
@@ -235,6 +237,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .ready(|m| (m.render)(s, cx))
             .finish(),
         Tab::Dashboard => LazyView::new(&s.dashboard)
+            .region("dashboard-panel", "Dashboard")
+            .announce_failed(|err| format!("Dashboard failed to load: {err}"))
             .placeholder(|| placeholder_card("placeholder-dashboard", "Loading Dashboard chunk…", &c))
             .failed(|err| failed_card("failed-dashboard", "retry-dashboard", "Dashboard", err, &c, |st, tx| {
                 st.dashboard.retry(tx);

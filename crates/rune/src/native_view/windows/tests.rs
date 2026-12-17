@@ -6,50 +6,43 @@
 
 #![allow(unsafe_code)]
 
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
+use std::sync::mpsc;
+use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, RECT};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{HWND, RECT};
+use rune_win32::Win32::Graphics::Gdi::{
     CreateRectRgn, DeleteObject, GetWindowRgn, HGDIOBJ, RGN_ERROR, RectInRegion,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClientRect,
-    GetWindow, GetWindowRect, IsWindow, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Threading::GetCurrentProcessId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GW_CHILD, GW_HWNDNEXT, GWL_EXSTYLE,
+    GWL_STYLE, GetClientRect, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow, MSG,
+    PM_REMOVE, PeekMessageW, TranslateMessage, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_NOPARENTNOTIFY, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{Cx, El, Env, NativeView, Runtime, ScrollSpec, el};
 
 use super::NativeViews;
-use super::wndproc::get_window_long_ptr;
+use super::wndproc::{get_window_long_ptr, resize_single_child_to_client};
 
 struct TestParent(HWND);
 
 impl TestParent {
     fn new() -> Self {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        // SAFETY: creates a hidden `STATIC` top-level popup window on this thread for testing.
-        let hwnd = unsafe {
-            let hinst = GetModuleHandleW(ptr::null());
-            CreateWindowExW(
-                0,
-                class.as_ptr(),
-                ptr::null(),
-                WS_POPUP | WS_CLIPCHILDREN,
-                0,
-                0,
-                400,
-                300,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                hinst,
-                ptr::null(),
-            )
-        };
-        assert!(!hwnd.is_null(), "CreateWindowExW for test parent failed");
+        let hwnd = winit::platform::windows::create_standalone_hwnd(
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            [0, 0, 400, 300],
+            false,
+        )
+        .expect("create_standalone_hwnd for test parent failed") as HWND;
         Self(hwnd)
     }
 
@@ -392,4 +385,261 @@ fn non_modal_overlay_cuts_out_clip_hwnd_region_and_restores_on_close() {
     }
 
     host.detach_all();
+}
+
+const FOREIGN_CHILD_PARENT_ENV: &str = "RUNE_TEST_FOREIGN_CHILD_PARENT_HWND";
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn pump_pending_messages() {
+    // SAFETY: `MSG` is a plain-old-data Win32 struct; zero-initialization is valid before
+    // `PeekMessageW` populates it.
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // SAFETY: drains queued Win32 messages on the current test thread without blocking.
+    unsafe {
+        while PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+#[test]
+fn same_process_child_hwnd_resizes_synchronously_to_exact_container_bounds() {
+    struct State {
+        slot: NativeView,
+        size: (f32, f32),
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(300.0, 240.0).instant_changes().child(
+            el().key("host")
+                .absolute(0.0, 0.0)
+                .size(s.size.0, s.size.1)
+                .native_view(&s.slot),
+        )
+    }
+
+    let parent = TestParent::new();
+    let slot = NativeView::new();
+    let container_hwnd = slot.inner.backend.container_hwnd();
+    let child_hwnd = create_child_control(container_hwnd);
+
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), size: (160.0, 120.0) },
+        view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let mut host = NativeViews::default();
+    host.sync(parent.hwnd(), rt.native_views());
+    assert_eq!(client_size(container_hwnd), (160, 120));
+    assert_eq!(client_size(child_hwnd), (160, 120));
+
+    // Grow the host slot: same-process child resizes synchronously without pumping messages.
+    rt.state.size = (240.0, 180.0);
+    rt.invalidate();
+    rt.frame(0.016);
+    host.sync(parent.hwnd(), rt.native_views());
+    assert_eq!(client_size(container_hwnd), (240, 180));
+    assert_eq!(client_size(child_hwnd), (240, 180));
+
+    host.detach_all();
+    drop(host);
+    drop(rt);
+    drop(slot);
+    drop(parent);
+}
+
+#[test]
+#[ignore = "subprocess helper for cross_process_hung_child_hwnd_resize_does_not_block_ui_thread"]
+fn foreign_hung_child_helper() {
+    let Some(raw_parent) = rune_core::env::var(FOREIGN_CHILD_PARENT_ENV) else {
+        return;
+    };
+    let parent_addr: usize = raw_parent.parse().expect("valid parent HWND address");
+    let parent = parent_addr as HWND;
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: creates a child `STATIC` HWND owned by this helper process inside `parent` with
+    // `WS_EX_NOPARENTNOTIFY` so `CreateWindowExW` never deadlocks waiting on parent
+    // `WM_PARENTNOTIFY` before printing `READY <child_addr>`.
+    let child = unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        CreateWindowExW(
+            WS_EX_NOPARENTNOTIFY,
+            class.as_ptr(),
+            ptr::null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        )
+    };
+    assert!(!child.is_null(), "CreateWindowExW for foreign child failed");
+    let addr = child.addr();
+    println!("\nREADY {addr}");
+    std::io::stdout().flush().ok();
+    // Intentionally never pump a Win32 message loop so a synchronous cross-process `SetWindowPos`
+    // from the host process would hang until this helper exits.
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn cross_process_hung_child_hwnd_resize_does_not_block_ui_thread() {
+    struct State {
+        slot: NativeView,
+        size: (f32, f32),
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(300.0, 240.0).instant_changes().child(
+            el().key("host")
+                .absolute(0.0, 0.0)
+                .size(s.size.0, s.size.1)
+                .native_view(&s.slot),
+        )
+    }
+
+    let parent = TestParent::new();
+    let slot = NativeView::new();
+    let container_hwnd = slot.inner.backend.container_hwnd();
+
+    let mut rt = Runtime::new(
+        State { slot: slot.clone(), size: (160.0, 120.0) },
+        view,
+        (300.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let mut host = NativeViews::default();
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("native_view::windows::tests::foreign_hung_child_helper")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env(FOREIGN_CHILD_PARENT_ENV, container_hwnd.addr().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn foreign child helper");
+    let stdout = child.stdout.take().expect("helper stdout pipe");
+    let helper_pid = child.id();
+    // Declared after `parent`, `slot`, `rt`, and `host` so even on panic `ChildGuard::drop`
+    // kills and reaps the hung helper BEFORE `Backend::drop` destroys `clip_hwnd`.
+    let mut helper = ChildGuard(Some(child));
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Some(pos) = line.find("READY ")
+                        && let Ok(addr) = line[pos + "READY ".len()..].trim().parse::<usize>()
+                    {
+                        ready_tx.send(addr).ok();
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let wait_start = crate::time::now();
+    let child_addr = loop {
+        pump_pending_messages();
+        match ready_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(addr) => break addr,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    wait_start.elapsed() < Duration::from_secs(10),
+                    "timed out waiting for foreign child helper READY line"
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("foreign child helper exited before printing READY <child_addr>");
+            }
+        }
+    };
+    reader_thread.join().ok();
+
+    let foreign_child = child_addr as HWND;
+    let mut foreign_pid = 0u32;
+    // SAFETY: read-only Win32 queries verifying `foreign_child` is a live child HWND owned by
+    // the helper process (`foreign_pid == helper_pid != current_pid`).
+    unsafe {
+        assert_ne!(IsWindow(foreign_child), 0, "foreign child HWND must be live");
+        let tid = GetWindowThreadProcessId(foreign_child, &raw mut foreign_pid);
+        assert_ne!(tid, 0, "foreign child HWND must have a valid thread ID");
+        assert_eq!(foreign_pid, helper_pid, "foreign child must belong to helper process");
+        assert_ne!(foreign_pid, GetCurrentProcessId());
+    }
+
+    // 1) Mount at 160x120: `resize_direct_children` uses `SWP_ASYNCWINDOWPOS` and returns fast.
+    let mount_start = crate::time::now();
+    host.sync(parent.hwnd(), rt.native_views());
+    let mount_elapsed = mount_start.elapsed();
+    assert!(
+        mount_elapsed < Duration::from_secs(2),
+        "mounting slot with hung foreign child blocked UI thread ({mount_elapsed:?})"
+    );
+    assert_eq!(client_size(container_hwnd), (160, 120));
+
+    // 2) Resize 160x120 -> 240x180: both `WM_SIZE` and `Backend::apply_inner_and_style` resize
+    //    `foreign_child` asynchronously and return fast.
+    rt.state.size = (240.0, 180.0);
+    rt.invalidate();
+    rt.frame(0.016);
+    let resize_start = crate::time::now();
+    host.sync(parent.hwnd(), rt.native_views());
+    let resize_elapsed = resize_start.elapsed();
+    assert!(
+        resize_elapsed < Duration::from_secs(2),
+        "resizing slot with hung foreign child blocked UI thread ({resize_elapsed:?})"
+    );
+    assert_eq!(client_size(container_hwnd), (240, 180));
+
+    // 3) Direct `WM_PARENTNOTIFY` helper path `resize_single_child_to_client` also returns fast.
+    let single_start = crate::time::now();
+    resize_single_child_to_client(container_hwnd, foreign_child);
+    let single_elapsed = single_start.elapsed();
+    assert!(
+        single_elapsed < Duration::from_secs(2),
+        "resize_single_child_to_client on hung foreign child blocked UI thread ({single_elapsed:?})"
+    );
+
+    // Kill and reap the hung helper BEFORE detaching/dropping `NativeView` (`Backend::drop`), so
+    // `DestroyWindow(clip_hwnd)` never waits on a stalled foreign child window.
+    helper.kill_and_wait();
+    host.detach_all();
+    drop(host);
+    drop(rt);
+    drop(slot);
+    drop(parent);
 }

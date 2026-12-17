@@ -1,7 +1,7 @@
 //! Shadow-copy staging and loopback reload notification for `rune dev --cdylib`.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::dev::mirror::atomic_write;
+use crate::dev::state::{MAX_CONTROL_LINE_BYTES, read_control_line};
 
 /// Environment variable naming the staging directory where shadow-copied `cdylib` generations
 /// (`gen-<N>.{dll,dylib,so}` and `current.json`) are published.
@@ -255,12 +256,18 @@ pub fn finalize_staged_metadata(
     generation: u64,
     staged: &Path,
 ) -> Result<(), CliError> {
-    let manifest = serde_json::json!({
-        "generation": generation,
-        "path": staged.to_string_lossy(),
-    });
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|err| error_fmt(format_args!("failed to serialize cdylib manifest: {err}")))?;
+    let mut manifest_bytes = Vec::new();
+    let mut writer = rune_json::JsonWriter::compact(&mut manifest_bytes);
+    let ser_err = |err: rune_json::JsonError| {
+        error_fmt(format_args!("failed to serialize cdylib manifest: {err}"))
+    };
+    writer.begin_object().map_err(ser_err)?;
+    writer.field_u64("generation", generation).map_err(ser_err)?;
+    writer
+        .field_str("path", &staged.to_string_lossy())
+        .map_err(ser_err)?;
+    writer.end_object().map_err(ser_err)?;
+    writer.finish().map_err(ser_err)?;
     atomic_write(&staging_dir.join("current.json"), &manifest_bytes)?;
     let _ = cleanup_stale_generations(staging_dir, KEEP_GENERATIONS);
     Ok(())
@@ -419,17 +426,17 @@ impl CdylibControl {
                         thread::Builder::new()
                             .name("rune-cli-cdylib-rx".into())
                             .spawn(move || {
-                                let mut reader = BufReader::new(rx_stream);
-                                let mut line = String::new();
+                                let mut reader = BufReader::with_capacity(
+                                    MAX_CONTROL_LINE_BYTES + 1,
+                                    rx_stream,
+                                );
                                 loop {
-                                    line.clear();
-                                    match reader.read_line(&mut line) {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(_) => {
-                                            if rx_inner.closed.load(Ordering::Acquire) {
-                                                break;
-                                            }
-                                            if !line.ends_with('\n') {
+                                    match read_control_line(&mut reader, MAX_CONTROL_LINE_BYTES) {
+                                        Ok(None) | Err(_) => break,
+                                        Ok(Some(line)) => {
+                                            if rx_inner.closed.load(Ordering::Acquire)
+                                                || !line.ends_with('\n')
+                                            {
                                                 break;
                                             }
                                             if let Some(generation) =
@@ -450,8 +457,16 @@ impl CdylibControl {
                                         }
                                     }
                                 }
-                                if let Ok(mut guard) = rx_inner.state.lock() {
-                                    guard.clients.retain(|(cid, _)| *cid != id);
+                                drop(reader.into_inner().shutdown(Shutdown::Both));
+                                let removed = rx_inner.state.lock().ok().and_then(|mut guard| {
+                                    guard
+                                        .clients
+                                        .iter()
+                                        .position(|(cid, _)| *cid == id)
+                                        .map(|pos| guard.clients.remove(pos).1)
+                                });
+                                if let Some(removed_stream) = removed {
+                                    drop(removed_stream.shutdown(Shutdown::Both));
                                 }
                             })
                             .ok();

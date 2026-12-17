@@ -8,11 +8,8 @@ use std::path::PathBuf;
 #[cfg(feature = "accessibility")]
 use rune_a11y::NodeId;
 #[cfg(feature = "accessibility")]
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-#[cfg(feature = "accessibility")]
-use objc2::runtime::Bool;
+use rune_objc::{BOOL, from_objc_bool, msg_send};
+use rune_objc::{AnyObject, Retained};
 #[cfg(feature = "accessibility")]
 use crate::runtime::KeyboardTarget;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
@@ -487,6 +484,6 @@ pub(in crate::platform::ios) unsafe fn active_first_responder_text_input(
     };
     // SAFETY: both `inner` and `text_host` borrows have dropped; `responder` is a strongly
     // retained live `RuneTextInput` on the main thread.
-    let is_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
-    is_first.as_bool().then_some(responder)
+    let is_first: BOOL = unsafe { msg_send![&*responder, isFirstResponder] };
+    from_objc_bool(is_first).then_some(responder)
 }

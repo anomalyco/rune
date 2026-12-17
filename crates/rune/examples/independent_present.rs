@@ -3,15 +3,23 @@
 //! - Two crossing spring-animated retained cards (front card uses isolated group opacity `0.75`).
 //! - A scrollable retained card stack clamped strictly to its contiguous `PopulatedRange`.
 //! - A toggleable popover overlay painted ABOVE the retained layers proving z-order hit blocking.
-//! - A "Stall 50 ms" button simulating a main-thread parse stall while `ThreadedPresenter` keeps
-//!   sampling frames independently.
+//! - A "Stall 50 ms" button that flips motion and defers a 50 ms UI sleep by 95 ms via
+//!   `Tx::wake_at_key` + `AppSpec::poll` so the stall fires after retained motion has started.
 //! - Optional `--summary` CLI flag running the deterministic inline + native 50 ms stall readout.
+//! - Optional `--stall-check` native CLI flag running 3 ABBA blocks (12 trials) and reporting
+//!   worker samples, host `Drawn`/`Skipped`/`Unchanged` attempts, and `on_frame_presented` gaps.
+//! - Optional `--single-layer` CLI flag rendering only the opaque `card_back` retained layer
+//!   opted into `with_independent_present(s.threaded)` (omitting `on_frame_drawn` during
+//!   `--stall-check` so macOS direct Metal can lease off-UI-thread `PoseOnly` presentation).
 //!
 //! Run live window:
 //! `cargo run -p rune --example independent_present`
 //!
 //! Run headless summary:
 //! `cargo run -p rune --example independent_present -- --summary`
+//!
+//! Run native ABBA stall check:
+//! `cargo run -p rune --example independent_present -- --stall-check`
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -22,85 +30,40 @@ use rune::present::{
     SceneGeneration, ScenePatch, SceneSnapshot, ScrollConfig, SurfaceGeneration, TargetGeneration,
     TargetId,
 };
-use rune::{App, AppSpec, Color, Cx, El, Spring, Vec2, col, el, row, text};
+use rune::{
+    App, AppSpec, Color, Cx, El, IntoPressHandler, Spring, Tx, Vec2, WakeKey, col, el, row, text,
+};
 
-const BG: Color = Color {
-    r: 0.04,
-    g: 0.05,
-    b: 0.07,
-    a: 1.0,
-};
-const SURFACE: Color = Color {
-    r: 0.09,
-    g: 0.11,
-    b: 0.15,
-    a: 1.0,
-};
-const BORDER: Color = Color {
-    r: 0.22,
-    g: 0.26,
-    b: 0.34,
-    a: 1.0,
-};
-const INK: Color = Color {
-    r: 0.92,
-    g: 0.94,
-    b: 0.98,
-    a: 1.0,
-};
-const MUTED: Color = Color {
-    r: 0.62,
-    g: 0.67,
-    b: 0.76,
-    a: 1.0,
-};
-const CARD_BACK: Color = Color {
-    r: 0.17,
-    g: 0.45,
-    b: 0.88,
-    a: 1.0,
-};
-const CARD_FRONT: Color = Color {
-    r: 0.84,
-    g: 0.29,
-    b: 0.36,
-    a: 1.0,
-};
-const INNER_BADGE: Color = Color {
-    r: 0.96,
-    g: 0.76,
-    b: 0.26,
-    a: 1.0,
-};
-const POPOVER_BG: Color = Color {
-    r: 0.14,
-    g: 0.17,
-    b: 0.23,
-    a: 0.96,
-};
-const BTN_BG: Color = Color {
-    r: 0.16,
-    g: 0.20,
-    b: 0.28,
-    a: 1.0,
-};
-const ROW_A: Color = Color {
-    r: 0.11,
-    g: 0.14,
-    b: 0.20,
-    a: 1.0,
-};
-const ROW_B: Color = Color {
-    r: 0.13,
-    g: 0.17,
-    b: 0.24,
-    a: 1.0,
-};
+const STALL_DELAY_S: f64 = 0.095;
+const STALL_WAKE_KEY: WakeKey = WakeKey::new(1);
+#[cfg(not(target_arch = "wasm32"))]
+const STALL_DURATION: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PendingStall {
+    #[default]
+    Idle,
+    Armed { due_s: f64 },
+}
+
+const BG: Color = Color { r: 0.04, g: 0.05, b: 0.07, a: 1.0 };
+const SURFACE: Color = Color { r: 0.09, g: 0.11, b: 0.15, a: 1.0 };
+const BORDER: Color = Color { r: 0.22, g: 0.26, b: 0.34, a: 1.0 };
+const INK: Color = Color { r: 0.92, g: 0.94, b: 0.98, a: 1.0 };
+const MUTED: Color = Color { r: 0.62, g: 0.67, b: 0.76, a: 1.0 };
+const CARD_BACK: Color = Color { r: 0.17, g: 0.45, b: 0.88, a: 1.0 };
+const CARD_FRONT: Color = Color { r: 0.84, g: 0.29, b: 0.36, a: 1.0 };
+const INNER_BADGE: Color = Color { r: 0.96, g: 0.76, b: 0.26, a: 1.0 };
+const POPOVER_BG: Color = Color { r: 0.14, g: 0.17, b: 0.23, a: 0.96 };
+const BTN_BG: Color = Color { r: 0.16, g: 0.20, b: 0.28, a: 1.0 };
+const ROW_A: Color = Color { r: 0.11, g: 0.14, b: 0.20, a: 1.0 };
+const ROW_B: Color = Color { r: 0.13, g: 0.17, b: 0.24, a: 1.0 };
 
 struct DemoState {
     swapped: bool,
     faded: bool,
     threaded: bool,
+    single_layer: bool,
     show_popover: bool,
     fallback_blur: bool,
     impulse_seq: u64,
@@ -110,6 +73,7 @@ struct DemoState {
     popover_hits: u32,
     stage_hits: u32,
     stalls_run: u32,
+    pending_stall: PendingStall,
 }
 
 impl Default for DemoState {
@@ -118,6 +82,7 @@ impl Default for DemoState {
             swapped: false,
             faded: true,
             threaded: true,
+            single_layer: false,
             show_popover: false,
             fallback_blur: false,
             impulse_seq: 0,
@@ -127,11 +92,12 @@ impl Default for DemoState {
             popover_hits: 0,
             stage_hits: 0,
             stalls_run: 0,
+            pending_stall: PendingStall::Idle,
         }
     }
 }
 
-fn button(key: &str, label: &str, on_click: impl Fn(&mut DemoState) + 'static) -> El {
+fn button<M>(key: &str, label: &str, on_click: impl IntoPressHandler<M>) -> El {
     el().key(key)
         .padding(8.0)
         .radius(6.0)
@@ -143,22 +109,30 @@ fn button(key: &str, label: &str, on_click: impl Fn(&mut DemoState) + 'static) -
 
 fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
     let spring = Spring::new(0.45, 0.08);
-    let back_tx = if s.swapped {
-        Vec2::new(360.0, 0.0)
-    } else {
-        Vec2::ZERO
-    };
-    let front_tx = if s.swapped {
-        Vec2::new(-360.0, 0.0)
-    } else {
-        Vec2::ZERO
-    };
+    let back_tx = if s.swapped { Vec2::new(360.0, 0.0) } else { Vec2::ZERO };
+    let front_tx = if s.swapped { Vec2::new(-360.0, 0.0) } else { Vec2::ZERO };
     let front_opacity = if s.faded { 0.72 } else { 1.0 };
 
     let back_spec = RetainedLayerSpec::new(RetainedLayerId(1))
         .with_translation_spring(back_tx, spring)
         .with_resource_fence(ResourceFence(1))
-        .with_threaded(s.threaded);
+        .with_threaded(s.threaded)
+        .with_independent_present(s.single_layer && s.threaded);
+
+    if s.single_layer {
+        return col()
+            .w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("card_back")
+                    .absolute(30.0, 24.0)
+                    .size(190.0, 96.0)
+                    .fill(CARD_BACK)
+                    .on_press(|s: &mut DemoState| s.back_hits += 1)
+                    .retained_layer(back_spec),
+            );
+    }
 
     let front_spec = RetainedLayerSpec::new(RetainedLayerId(2))
         .with_translation_spring(front_tx, spring)
@@ -273,57 +247,40 @@ fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(button("btn_swap", "Swap Cards", |s| s.swapped = !s.swapped))
+                .child(button("btn_swap", "Swap Cards", |s: &mut DemoState| {
+                    s.swapped = !s.swapped;
+                }))
                 .child(button(
                     "btn_fade",
-                    if s.faded {
-                        "Opacity: 0.72"
-                    } else {
-                        "Opacity: 1.00"
-                    },
-                    |s| {
-                        s.faded = !s.faded;
-                    },
+                    if s.faded { "Opacity: 0.72" } else { "Opacity: 1.00" },
+                    |s: &mut DemoState| s.faded = !s.faded,
                 ))
                 .child(button(
                     "btn_pop",
-                    if s.show_popover {
-                        "Hide Popover"
-                    } else {
-                        "Show Popover"
-                    },
-                    |s| {
-                        s.show_popover = !s.show_popover;
-                    },
+                    if s.show_popover { "Hide Popover" } else { "Show Popover" },
+                    |s: &mut DemoState| s.show_popover = !s.show_popover,
                 ))
                 .child(button(
                     "btn_mode",
-                    if s.threaded {
-                        "Exec: Threaded"
-                    } else {
-                        "Exec: Inline"
-                    },
-                    |s| {
-                        s.threaded = !s.threaded;
-                    },
+                    if s.threaded { "Exec: Threaded" } else { "Exec: Inline" },
+                    |s: &mut DemoState| s.threaded = !s.threaded,
                 ))
                 .child(button(
                     "btn_blur",
-                    if s.fallback_blur {
-                        "Fallback: Blur"
-                    } else {
-                        "Eligible 2D"
-                    },
-                    |s| {
-                        s.fallback_blur = !s.fallback_blur;
-                    },
+                    if s.fallback_blur { "Fallback: Blur" } else { "Eligible 2D" },
+                    |s: &mut DemoState| s.fallback_blur = !s.fallback_blur,
                 ))
-                .child(button("btn_stall", "Stall 50ms", |s| {
-                    s.swapped = !s.swapped;
-                    s.stalls_run += 1;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    std::thread::sleep(Duration::from_millis(50));
-                })),
+                .child(button(
+                    "btn_stall",
+                    "Stall 50ms",
+                    |s: &mut DemoState, tx: &mut Tx| {
+                        s.swapped = !s.swapped;
+                        s.stalls_run += 1;
+                        let due_s = tx.clock() + STALL_DELAY_S;
+                        s.pending_stall = PendingStall::Armed { due_s };
+                        tx.wake_at_key(STALL_WAKE_KEY, due_s);
+                    },
+                )),
         )
         .child(
             text(format!(
@@ -336,11 +293,11 @@ fn view(s: &DemoState, _: &mut Cx<DemoState>) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(button("btn_fling_down", "Fling List Down", |s| {
+                .child(button("btn_fling_down", "Fling List Down", |s: &mut DemoState| {
                     s.impulse_seq += 1;
                     s.impulse_vel = Vec2::new(0.0, 1800.0);
                 }))
-                .child(button("btn_fling_up", "Fling List Up", |s| {
+                .child(button("btn_fling_up", "Fling List Up", |s: &mut DemoState| {
                     s.impulse_seq += 1;
                     s.impulse_vel = Vec2::new(0.0, -1800.0);
                 })),
@@ -512,16 +469,46 @@ fn run_summary() {
     }
 }
 
-fn main() {
+fn poll(s: &mut DemoState, now_s: f64, _tx: &mut Tx) -> bool {
+    if let PendingStall::Armed { due_s } = s.pending_stall
+        && now_s >= due_s
+    {
+        s.pending_stall = PendingStall::Idle;
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(STALL_DURATION);
+    }
+    false
+}
+
+fn app_spec(single_layer: bool) -> AppSpec<DemoState> {
+    let init: fn() -> DemoState = if single_layer {
+        || DemoState {
+            single_layer: true,
+            ..DemoState::default()
+        }
+    } else {
+        DemoState::default
+    };
+    AppSpec {
+        poll: Some(poll),
+        ..AppSpec::new("Independent Presentation (Retained Layers)", (680.0, 590.0), init, view)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "independent_present/stall_check.rs"]
+mod stall_check;
+
+fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--summary") {
         run_summary();
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
-    App::new(AppSpec::new(
-        "Independent Presentation (Retained Layers)",
-        (680.0, 590.0),
-        DemoState::default,
-        view,
-    ))
-    .run();
+    let single_layer = std::env::args().any(|a| a == "--single-layer");
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args().any(|a| a == "--stall-check") {
+        return stall_check::run(single_layer);
+    }
+    App::new(app_spec(single_layer)).run();
+    std::process::ExitCode::SUCCESS
 }

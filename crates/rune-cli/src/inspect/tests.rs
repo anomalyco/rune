@@ -2,7 +2,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 use crate::CliError;
 use crate::args::{Command, help_text, parse};
@@ -15,6 +15,7 @@ use crate::inspect_mcp::{
     mcp_tool_catalog, normalize_windows_pipe_name, rpc_read_timeout,
     validate_unix_socket_path_bytes,
 };
+use crate::json::json;
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_owned()).collect()
@@ -316,18 +317,25 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
     assert_eq!(map_mcp_tool_to_method("rune_input"), Some("input"));
 
     let catalog = mcp_tool_catalog();
-    let tools = catalog["tools"].as_array().expect("tools array");
+    let tools = catalog.get("tools").and_then(Value::as_array).expect("tools array");
     let input_tool = tools
         .iter()
-        .find(|t| t["name"] == "rune_input")
+        .find(|t| t.get("name").and_then(Value::as_str) == Some("rune_input"))
         .expect("rune_input advertised in mcp_tool_catalog");
-    let props = &input_tool["inputSchema"]["properties"];
-    assert_eq!(props["window"]["type"], "string");
-    assert_eq!(props["events"]["type"], "array");
-    assert_eq!(props["awaitFrame"]["type"], "boolean");
-    assert_eq!(props["timeout"]["type"], "number");
-    assert!(props["events"]["items"]["properties"]["type"]["enum"].is_array());
-    assert_eq!(props["events"]["items"]["additionalProperties"], true);
+    let props = input_tool.get("inputSchema").and_then(|s| s.get("properties")).unwrap();
+    assert_eq!(props.get("window").and_then(|v| v.get("type")).and_then(Value::as_str), Some("string"));
+    assert_eq!(props.get("events").and_then(|v| v.get("type")).and_then(Value::as_str), Some("array"));
+    assert_eq!(props.get("awaitFrame").and_then(|v| v.get("type")).and_then(Value::as_str), Some("boolean"));
+    assert_eq!(props.get("timeout").and_then(|v| v.get("type")).and_then(Value::as_str), Some("number"));
+    let event_items = props.get("events").and_then(|e| e.get("items")).unwrap();
+    assert!(
+        event_items
+            .get("properties")
+            .and_then(|p| p.get("type"))
+            .and_then(|t| t.get("enum"))
+            .is_some_and(Value::is_array)
+    );
+    assert_eq!(event_items.get("additionalProperties").and_then(Value::as_bool), Some(true));
 
     // Single-step array without timestamps -> single atomic JSON-RPC call.
     let mut calls = Vec::new();
@@ -358,9 +366,15 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
     )
     .unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["method"], "input");
-    assert_eq!(calls[0]["params"]["window"], "main");
-    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(calls[0].get("method").and_then(Value::as_str), Some("input"));
+    assert_eq!(
+        calls[0].get("params").and_then(|p| p.get("window")).and_then(Value::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        resp.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool),
+        Some(false)
+    );
 
     // Multi-step timestamped events -> paced across distinct frames in ascending `t` order.
     let mut paced_calls = Vec::new();
@@ -387,7 +401,7 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
         |rpc| {
             paced_calls.push(rpc.clone());
             frame += 1;
-            let count = rpc["params"]["events"].as_array().unwrap().len();
+            let count = rpc.get("params").and_then(|p| p.get("events")).and_then(Value::as_array).unwrap().len();
             Ok(json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -397,16 +411,46 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
     )
     .unwrap();
     assert_eq!(paced_calls.len(), 3);
-    assert_eq!(paced_calls[0]["params"]["events"][0]["type"], "down");
-    assert_eq!(paced_calls[1]["params"]["events"].as_array().unwrap().len(), 2);
-    assert_eq!(paced_calls[2]["params"]["events"][0]["type"], "up");
-    assert!(paced_calls.iter().all(|c| c["params"]["awaitFrame"] == true));
-    assert_eq!(paced_resp["result"]["isError"], false);
-    let body: Value =
-        serde_json::from_str(paced_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(body["frame"], 13);
-    assert_eq!(body["dispatched"], 4);
-    assert_eq!(body["steps"], 3);
+    assert_eq!(
+        paced_calls[0]
+            .get("params")
+            .and_then(|p| p.get("events"))
+            .and_then(|e| e.index(0))
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str),
+        Some("down")
+    );
+    assert_eq!(
+        paced_calls[1].get("params").and_then(|p| p.get("events")).and_then(Value::as_array).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        paced_calls[2]
+            .get("params")
+            .and_then(|p| p.get("events"))
+            .and_then(|e| e.index(0))
+            .and_then(|e| e.get("type"))
+            .and_then(Value::as_str),
+        Some("up")
+    );
+    assert!(paced_calls.iter().all(|c| {
+        c.get("params").and_then(|p| p.get("awaitFrame")).and_then(Value::as_bool) == Some(true)
+    }));
+    assert_eq!(
+        paced_resp.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool),
+        Some(false)
+    );
+    let body_text = paced_resp
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.index(0))
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .unwrap();
+    let body = rune_json::parse_owned(body_text).unwrap();
+    assert_eq!(body.get("frame").and_then(Value::as_u64), Some(13));
+    assert_eq!(body.get("dispatched").and_then(Value::as_u64), Some(4));
+    assert_eq!(body.get("steps").and_then(Value::as_u64), Some(3));
 
     // `awaitFrame: false` disables splitting even when timestamps differ.
     let mut unpaced = 0usize;
@@ -446,8 +490,108 @@ fn mcp_catalog_advertises_rune_input_and_dispatches_single_and_paced_events() {
     )
     .unwrap();
     assert_eq!(err_calls, 1);
-    assert_eq!(err_resp["error"]["code"], -32002);
+    assert_eq!(
+        err_resp.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64),
+        Some(-32002)
+    );
 }
 
+#[test]
+fn cli_a11y_audit_parses_builds_rpc_and_exposes_mcp_tool() {
+    assert!(help_text(Some("inspect")).contains("a11y-audit"));
+
+    let cmd = parse_inspect_cmd(&[
+        "rune",
+        "inspect",
+        "a11y-audit",
+        "--socket",
+        "/tmp/a.sock",
+        "--window",
+        "main",
+        "--contrast",
+        "--min-target",
+        "20",
+        "--disable",
+        "small-target,unnamed-image",
+        "--allow-key",
+        "legacy-icon",
+    ]);
+    match &cmd {
+        InspectCommand::A11yAudit(a) => {
+            assert_eq!(a.window.as_deref(), Some("main"));
+            assert!(a.contrast);
+            assert_eq!(a.min_target_size, Some(20.0));
+            assert_eq!(a.disable, svec(&["small-target", "unnamed-image"]));
+            assert_eq!(a.allow_keys, svec(&["legacy-icon"]));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let (method, params, compact) =
+        build_rpc_call_with_reader(&cmd, Cursor::new(Vec::<u8>::new())).unwrap();
+    assert_eq!(method, "a11y.audit");
+    assert!(!compact);
+    assert_eq!(params.get("window").and_then(Value::as_str), Some("main"));
+    assert_eq!(params.get("contrast").and_then(Value::as_bool), Some(true));
+    assert_eq!(params.get("minTargetSize"), Some(&json!(20.0)));
+    assert_eq!(params.get("disable"), Some(&json!(["small-target", "unnamed-image"])));
+    assert_eq!(params.get("allowKeys"), Some(&json!(["legacy-icon"])));
+
+    // Invalid rule slug fails CLI parsing cleanly.
+    assert!(
+        parse(&svec(&[
+            "rune",
+            "inspect",
+            "a11y-audit",
+            "--socket",
+            "/tmp/a.sock",
+            "--disable",
+            "bogus-rule",
+        ]))
+        .is_err()
+    );
+
+    // MCP catalog and method routing expose rune_a11y_audit -> a11y.audit.
+    assert_eq!(map_mcp_tool_to_method("rune_a11y_audit"), Some("a11y.audit"));
+    let catalog = mcp_tool_catalog();
+    assert!(
+        catalog
+            .get("tools")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("rune_a11y_audit")),
+        "rune_a11y_audit must be advertised in mcp_tool_catalog"
+    );
+
+    let mcp_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "rune_a11y_audit",
+                "arguments": { "window": "main", "contrast": true }
+            }
+        }),
+        |rpc| {
+            assert_eq!(rpc.get("method").and_then(Value::as_str), Some("a11y.audit"));
+            assert_eq!(
+                rpc.get("params").and_then(|p| p.get("contrast")).and_then(Value::as_bool),
+                Some(true)
+            );
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "frame": 1, "revision": 1, "window": "main", "idle": true, "count": 0, "issues": [] }
+            }))
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        mcp_resp.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool),
+        Some(false)
+    );
+}
 #[path = "rpc_tests.rs"]
 mod rpc;

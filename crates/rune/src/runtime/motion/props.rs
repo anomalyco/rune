@@ -17,8 +17,10 @@ pub(in crate::runtime) const P_PRESS: Prop<f32> = Prop::custom(74, PropClass::Op
 pub(in crate::runtime) const P_GRADIENT: [Prop<Color>; 2] = [Prop::custom(75, PropClass::Color), Prop::custom(76, PropClass::Color)];
 pub(in crate::runtime) const P_OUTLINE: Prop<Color> = Prop::custom(77, PropClass::Color);
 pub(in crate::runtime) const P_BORDER_BOTTOM: Prop<Color> = Prop::custom(78, PropClass::Color);
-/// `El::press_scale`'s presented factor, multiplied into the element's own scale.
+/// `El::press_scale` / `El::press_scale_xy`'s presented X (or uniform) factor.
 pub(in crate::runtime) const P_PRESS_SCALE: Prop<f32> = Prop::custom(79, PropClass::Scale);
+/// `El::press_scale_xy`'s presented Y factor when non-uniform (`sx != sy`).
+pub(in crate::runtime) const P_PRESS_SCALE_Y: Prop<f32> = Prop::custom(114, PropClass::Scale);
 /// `El::hover_scale`'s presented factor, multiplied into the element's own scale.
 pub(in crate::runtime) const P_HOVER_SCALE: Prop<f32> = Prop::custom(105, PropClass::Scale);
 /// `El::group_scale`'s presented factor, multiplied into the element's own scale.
@@ -37,6 +39,7 @@ pub(in crate::runtime) const P_RADIAL: [Prop<Color>; 8] = [
     Prop::custom(87, PropClass::Color),
 ];
 /// A property's name in traces.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
     const BUILTIN: [&str; 12] = ["opacity", "frame", "offset", "scale", "rotation", "blur", "radius", "fill", "mask", "scroll", "presence", "travel"];
     match id {
@@ -75,6 +78,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         111 => "dash-phase",
         112 => "rotate-x",
         113 => "shape-mix",
+        114 => "press-scale-y",
         _ => "custom",
     }
 }
@@ -175,7 +179,17 @@ pub(in crate::runtime) fn set_group_rest(
 }
 
 /// Drops the rest track of each dropped group opacity whose fade to full landed this frame.
+#[inline]
 pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
+    if scene.store().events().is_empty() {
+        return;
+    }
+    land_group_fades_cold(scene, nodes, node_index);
+}
+
+#[cold]
+#[inline(never)]
+fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
     let landed: Vec<usize> = scene.store().events().iter()
         .filter_map(|e| match *e {
             rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
@@ -192,6 +206,7 @@ pub(in crate::runtime) fn land_group_fades(scene: &mut Scene, nodes: &mut [Node]
 /// Drops retreating shadows whose colour fade to transparent has settled (or whose node left
 /// the tree), removing their scene tracks and returning the node ids that changed so paint keep
 /// repaints them clean.
+#[inline]
 pub(in crate::runtime) fn land_shadow_fades(
     scene: &mut Scene,
     retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
@@ -200,6 +215,16 @@ pub(in crate::runtime) fn land_shadow_fades(
     if retreating.is_empty() {
         return Vec::new();
     }
+    land_shadow_fades_cold(scene, retreating, node_index)
+}
+
+#[cold]
+#[inline(never)]
+fn land_shadow_fades_cold(
+    scene: &mut Scene,
+    retreating: &mut HashMap<NodeId, Vec<super::tracks::RetreatingShadow>>,
+    node_index: &NodeIndex,
+) -> Vec<NodeId> {
     let mut changed = Vec::new();
     retreating.retain(|&id, list| {
         if !node_index.contains_key(&id) {

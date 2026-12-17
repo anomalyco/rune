@@ -1,0 +1,1 @@
+- Fixed CSS Text 3 `Normal` and `Loose` line breaking in `rune-unicode` so tailored break relaxations respect higher-precedence non-relaxed UAX #14 rules (`LB12`–`LB22`, such as `OP SP* ×`, `GL ×`, `PR × CL/CP/IS/GL/QU/HY/IN`) and fall through to base UAX #14 when `ja_zh` is `false` instead of suppressing `LB18`/`LB31` breaks.

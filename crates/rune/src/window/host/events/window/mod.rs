@@ -18,6 +18,9 @@ mod geometry_tests;
 #[path = "ime_tests.rs"]
 mod ime_tests;
 mod pointer;
+#[cfg(test)]
+#[path = "pointer_tests.rs"]
+mod pointer_tests;
 
 /// Whether `handle_window_event` defers `note_input_now`, `timer_frame.no_longer_quiet`, and
 /// `loop_frame.touched` until the event's handler confirms a redraw is needed.
@@ -50,7 +53,16 @@ impl Host {
                 not(target_os = "ios"),
                 not(target_os = "android")
             ))]
-            self.cancel_wayland_flash();
+            {
+                if self.wayland
+                    && let Some(w) = &self.win
+                {
+                    let _ = crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                        &w.window, &event,
+                    );
+                }
+                self.cancel_wayland_flash();
+            }
             self.destroyed(event_loop);
             return;
         }
@@ -58,7 +70,25 @@ impl Host {
         if self.drops_window_script_event(&event) {
             return;
         }
+        #[cfg(all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        ))]
+        if self.wayland
+            && self.win.as_ref().is_some_and(|w| {
+                crate::platform::wayland::popup::wire::consumes_parent_window_event(
+                    &w.window, &event,
+                )
+            })
+        {
+            return;
+        }
         if self.poll_gpu_loss() {
+            if matches!(event, WindowEvent::Focused(false) | WindowEvent::Occluded(true)) || matches!(event, WindowEvent::Resized(s) if s.width == 0 || s.height == 0) {
+                self.release_shortcuts_inhibit();
+            }
             match crate::window::host::gpu_loss::classify_latched_window_event(&event) {
                 crate::window::host::gpu_loss::LatchedEvent::Close => {
                     self.close_requested(event_loop)
@@ -93,11 +123,19 @@ impl Host {
             | WindowEvent::CursorEntered { .. }
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. } => self.sighted(),
+            // Preserve the 250 ms occlusion throttle during interactive drags/resizes instead of
+            // walking the desktop z-order on every frame while the modal loop captures the pointer.
+            WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                if self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window)) => {}
             WindowEvent::Focused(true)
             | WindowEvent::Moved(_)
             | WindowEvent::Resized(_)
             | WindowEvent::ScaleFactorChanged { .. } => self.look_stale(),
             _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if !matches!(event, WindowEvent::RedrawRequested) && let Some(w) = &mut self.win {
+            w.native.demote_expose.clear();
         }
         if !matches!(event, WindowEvent::RedrawRequested)
             && !defers_input_wake(&event)
@@ -110,7 +148,24 @@ impl Host {
                 w.loop_frame.touched();
             }
         }
-        if matches!(
+        #[cfg(target_os = "windows")]
+        let display_changed = if let Some(w) = &mut self.win {
+            match event {
+                WindowEvent::Resized(s) if s.width == 0 || s.height == 0 => false,
+                WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                    w.invalidate_display_hz_if_monitor_changed()
+                }
+                WindowEvent::ScaleFactorChanged { .. } => {
+                    w.invalidate_display_hz();
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let display_changed = if matches!(
             event,
             WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
@@ -118,7 +173,10 @@ impl Host {
         ) && let Some(w) = &mut self.win
         {
             w.invalidate_display_hz();
-        }
+            true
+        } else {
+            false
+        };
         #[cfg(any(
             target_os = "windows",
             all(
@@ -128,10 +186,13 @@ impl Host {
                 not(target_os = "android")
             )
         ))]
-        if matches!(
-            event,
-            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
-        ) && let Some(w) = &mut self.win
+        if display_changed
+            && (cfg!(target_os = "windows")
+                || matches!(
+                    event,
+                    WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }
+                ))
+            && let Some(w) = &mut self.win
         {
             w.on_settle_pace_display_changed();
             for _effect in w
@@ -224,6 +285,13 @@ impl Host {
         }
         if let WindowEvent::Occluded(occluded) = &event {
             let occluded = *occluded;
+            #[cfg(target_os = "macos")]
+            {
+                self.sync_metal_surface_host_occluded(occluded);
+                if occluded {
+                    self.revoke_metal_pose_lease();
+                }
+            }
             if self.dispatch_window_event_hook(event_loop, &event) {
                 return;
             }
@@ -246,6 +314,15 @@ impl Host {
                 }
                 if occluded && self.flush_rest_if_ran(event_loop, rest_before) {
                     return;
+                }
+                if self.release_gpu_minimized.is_some() {
+                    if occluded {
+                        if self.is_minimized_now() {
+                            self.note_window_minimized(crate::time::now());
+                        }
+                    } else {
+                        self.note_window_restored();
+                    }
                 }
             } else {
                 if !occluded && let Some(w) = self.win.as_mut() {
@@ -323,8 +400,8 @@ impl Host {
             }
         }
         match event {
-            WindowEvent::Moved(_) => self.on_moved(event_loop),
-            WindowEvent::Resized(size) => self.on_resized(event_loop, size),
+            WindowEvent::Moved(_) => self.on_moved(event_loop, display_changed),
+            WindowEvent::Resized(size) => self.on_resized(event_loop, size, display_changed),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.on_scale_factor_changed(event_loop, scale_factor)
             }
@@ -356,6 +433,7 @@ impl Host {
             }
             WindowEvent::CursorMoved { position, .. } => self.on_cursor_moved(position),
             WindowEvent::CursorLeft { .. } => self.on_cursor_left(),
+            WindowEvent::CaptureLost => self.on_capture_lost(),
             WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::MouseInput { state, button, .. }
                 if self.app.rt().diverts_pointer_input() =>
@@ -423,17 +501,19 @@ impl Host {
         if (outcome.sync_host || is_left)
             && let Some(l) = self.win.as_mut()
         {
-            let rt = self.app.rt_mut();
-            if let Some(action) = rt.take_titlebar_action() {
-                l.run_titlebar_action(rt, action);
+            if let Some(action) = self.app.rt_mut().take_titlebar_action()
+                && l.run_titlebar_action(self.app.rt_mut(), action)
+            {
+                finish_host_titlebar_action(&mut *self.app, action);
             }
-            if let Some(edge) = rt.take_window_resize_drag()
+            if let Some(edge) = self.app.rt_mut().take_window_resize_drag()
                 && l.drag_resize_window(edge)
             {
-                rt.cancel_pointer();
+                cancel_os_grab_pointer(&mut *self.app);
             }
             if can_sync_cursor {
                 let focused = l.window.has_focus();
+                let rt = self.app.rt_mut();
                 l.apply_pointer_lock_core(rt, focused);
                 l.apply_cursor_core(rt, focused);
             }
@@ -494,10 +574,9 @@ impl Host {
                 // Vendored winit updates `preferred_theme` in `set_theme`, so `WM_SETTINGCHANGE`
                 // skips overridden windows; keep the restore in case a queued `ThemeChanged`
                 // raced `set_theme`.
-                if let Some(explicit) = self
-                    .color_scheme
-                    .effective_for_window(crate::window::app_color_scheme())
-                    .winit_theme()
+                if let Some(explicit) = crate::window::color_scheme::winit_theme(
+                    self.color_scheme.effective_for_window(crate::window::app_color_scheme()),
+                )
                 {
                     l.window.set_theme(Some(explicit));
                 }

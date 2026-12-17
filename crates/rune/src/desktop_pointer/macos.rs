@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 
-use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+use rune_objc::app_kit::{NSEvent, NSEventMask, NSEventType};
+use rune_objc::foundation::NSThread;
 
 use crate::PointerButton;
 use crate::platform::macos::{MouseMonitors, primary_screen_height, run_later};
@@ -65,7 +65,7 @@ fn pointer_mask() -> NSEventMask {
 }
 
 fn event_kind(ev: &NSEvent) -> Option<DesktopPointerKind> {
-    match ev.r#type() {
+    match ev.event_type() {
         NSEventType::MouseMoved
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
@@ -75,28 +75,30 @@ fn event_kind(ev: &NSEvent) -> Option<DesktopPointerKind> {
         NSEventType::RightMouseDown => Some(DesktopPointerKind::Down(PointerButton::Secondary)),
         NSEventType::RightMouseUp => Some(DesktopPointerKind::Up(PointerButton::Secondary)),
         NSEventType::OtherMouseDown => {
-            Some(DesktopPointerKind::Down(super::macos_button(ev.buttonNumber())))
+            Some(DesktopPointerKind::Down(super::macos_button(ev.button_number())))
         }
         NSEventType::OtherMouseUp => {
-            Some(DesktopPointerKind::Up(super::macos_button(ev.buttonNumber())))
+            Some(DesktopPointerKind::Up(super::macos_button(ev.button_number())))
         }
         _ => None,
     }
 }
 
-fn event_screen_point(ev: &NSEvent, mtm: MainThreadMarker) -> Option<(f32, f32)> {
-    let primary_h = primary_screen_height(mtm)?;
-    let pt = ev.window(mtm).map_or_else(
-        || ev.locationInWindow(),
-        |w| w.convertPointToScreen(ev.locationInWindow()),
+fn event_screen_point(ev: &NSEvent) -> Option<(f32, f32)> {
+    let primary_h = primary_screen_height()?;
+    let pt = ev.window().map_or_else(
+        || ev.location_in_window(),
+        |w| w.convert_point_to_screen(ev.location_in_window()),
     );
     Some(super::flip_appkit_y(pt.x, pt.y, primary_h))
 }
 
 fn handle_ns_event(ev: &NSEvent, on_sample: &SampleSink) {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    if !NSThread::is_main_thread() {
+        return;
+    }
     let Some(kind) = event_kind(ev) else { return };
-    let Some((x, y)) = event_screen_point(ev, mtm) else { return };
+    let Some((x, y)) = event_screen_point(ev) else { return };
     let _guard = InCallbackGuard::enter();
     on_sample(DesktopPointerEvent { x, y, kind });
 }
@@ -146,12 +148,12 @@ fn remove_all_on_main() {
 }
 
 pub(crate) fn is_main_thread() -> bool {
-    MainThreadMarker::new().is_some()
+    NSThread::is_main_thread()
 }
 
 /// Drives any pending off-thread install directly on the AppKit main thread.
 pub(crate) fn drive_pending_on_main() -> bool {
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return false;
     }
     let job = crate::sync::lock_unpoisoned(&PENDING_INSTALL).take();
@@ -168,7 +170,7 @@ pub(crate) fn start(
     generation: u64,
     on_sample: SampleSink,
 ) -> Result<MacMonitorHandle, DesktopPointerError> {
-    if MainThreadMarker::new().is_some() {
+    if NSThread::is_main_thread() {
         WANTED_GENERATION.store(generation, Ordering::Release);
         return install_on_main(generation, on_sample);
     }
@@ -192,7 +194,7 @@ pub(crate) fn stop(handle: MacMonitorHandle) {
     WANTED_GENERATION
         .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
         .ok();
-    if MainThreadMarker::new().is_some() && !IN_CALLBACK.with(Cell::get) {
+    if NSThread::is_main_thread() && !IN_CALLBACK.with(Cell::get) {
         remove_on_main(generation);
     } else {
         run_later("desktop pointer monitor removal", move || remove_on_main(generation));
@@ -210,7 +212,7 @@ pub(crate) fn shutdown() {
     if let Some(job) = cancelled {
         job.reply.send(Err(DesktopPointerError::NotRunning)).ok();
     }
-    if MainThreadMarker::new().is_some() {
+    if NSThread::is_main_thread() {
         remove_all_on_main();
     } else {
         run_later("desktop pointer monitor shutdown", remove_all_on_main);

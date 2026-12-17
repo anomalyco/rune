@@ -8,11 +8,9 @@
 
 use std::cell::Cell;
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, msg_send};
-use objc2_app_kit::{NSFont, NSFontAttributeName, NSView};
-use objc2_foundation::{NSAttributedString, NSAttributedStringKey, NSDictionary, NSPoint, NSString};
+use rune_objc::app_kit::{NSFont, NSFontAttributeName, NSView};
+use rune_objc::foundation::{NSAttributedString, NSDictionary, NSThread};
+use rune_objc::{NSPoint, NSString, Retained, autoreleasepool, msg_send};
 
 thread_local! {
     /// Pending unhandled `Ctrl+Cmd+D` lookup request for a specific window, consumed once by the
@@ -80,13 +78,16 @@ pub(crate) fn take_keyboard_lookup(window_id: winit::window::WindowId) -> bool {
 /// main thread, when `window` has no native `NSView`/`NSWindow`, or when the pointer lies outside
 /// the view's bounds.
 pub(crate) fn pointer_in_window(window: &winit::window::Window) -> Option<(f64, f64)> {
-    let _mtm = MainThreadMarker::new()?;
-    let view = crate::platform::macos::content_view(window)?;
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let view = super::geometry::rune_content_view(window)?;
     let ns_window = view.window()?;
-    let win_pt = ns_window.mouseLocationOutsideOfEventStream();
-    let view_pt = view.convertPoint_fromView(win_pt, None);
+    // SAFETY: `ns_window` is a live `NSWindow` on the main thread; returns `NSPoint`.
+    let win_pt: NSPoint = unsafe { msg_send![&*ns_window, mouseLocationOutsideOfEventStream] };
+    let view_pt = view.convert_point_from_view(win_pt, None);
     let bounds = view.bounds();
-    let y = if view.isFlipped() {
+    let y = if view.is_flipped() {
         view_pt.y
     } else {
         bounds.size.height - view_pt.y
@@ -105,26 +106,18 @@ pub(crate) fn pointer_in_window(window: &winit::window::Window) -> Option<(f64, 
 
 pub(super) fn build_attributed_word(word: &str, font_size: f32) -> Retained<NSAttributedString> {
     let size = effective_font_size(font_size);
-    let font = NSFont::systemFontOfSize(size);
-    let font_obj: &AnyObject = &font;
-    // SAFETY: `NSFontAttributeName` is an immutable static AppKit attribute-key constant, and
-    // `font` is a live `NSFont` matching its documented value type.
-    let attrs = unsafe {
-        NSDictionary::<NSAttributedStringKey, AnyObject>::from_slices(
-            &[NSFontAttributeName],
-            &[font_obj],
-        )
+    let font = NSFont::system_font_of_size(size);
+    // SAFETY: `NSFontAttributeName` is an immutable static AppKit attribute-key constant.
+    let font_key = unsafe { NSFontAttributeName };
+    let attrs = if font_key.is_null() {
+        NSDictionary::new()
+    } else {
+        // SAFETY: `font_key` is a valid non-null `NSString *` and `font` is a live `NSFont *`.
+        unsafe { NSDictionary::from_pairs(&[font_key], &[font.as_objc_ptr().cast_const()]) }
     };
     let string = NSString::from_str(word);
-    // SAFETY: `NSAttributedString::alloc()` returns a freshly allocated instance, `string` is a
-    // live `NSString`, and `attrs` maps `NSFontAttributeName` to a live `NSFont`.
-    unsafe {
-        NSAttributedString::initWithString_attributes(
-            NSAttributedString::alloc(),
-            &string,
-            Some(&attrs),
-        )
-    }
+    // SAFETY: `string` is a live `NSString` and `attrs` maps `NSFontAttributeName` to `NSFont`.
+    unsafe { NSAttributedString::with_string_attributes(&string, Some(&attrs)) }
 }
 
 /// Presents the native macOS Look Up dictionary popover on `window`'s content view for `word` at
@@ -144,10 +137,10 @@ pub(crate) fn show_definition(
     {
         return;
     }
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return;
     }
-    let Some(view) = crate::platform::macos::content_view(window) else {
+    let Some(view) = super::geometry::rune_content_view(window) else {
         return;
     };
     show_definition_in_view(&view, word, baseline_origin_pt, font_size);
@@ -163,18 +156,18 @@ pub(crate) fn show_definition_deferred(
     let Some(term) = crate::look_up::sanitize_term(request.term()) else {
         return;
     };
-    if MainThreadMarker::new().is_none() {
+    if !NSThread::is_main_thread() {
         return;
     }
-    let Some(view) = crate::platform::macos::content_view(window) else {
+    let Some(view) = super::geometry::rune_content_view(window) else {
         return;
     };
     let rect = request.rect();
     crate::platform::macos::run_later("look up", move || {
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return;
         }
-        if view.window().filter(|w| w.isVisible()).is_none() {
+        if view.window().filter(|w| w.is_visible()).is_none() {
             return;
         }
         let (baseline, font_size) = match rect {
@@ -194,10 +187,10 @@ fn show_definition_in_view(
     baseline_origin_pt: [f64; 2],
     font_size: f32,
 ) {
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let attributed = build_attributed_word(word, font_size);
         let bounds = view.bounds();
-        let is_flipped = view.isFlipped();
+        let is_flipped = view.is_flipped();
         let [x, y] = view_baseline_point(
             baseline_origin_pt,
             (bounds.size.width, bounds.size.height),
@@ -211,7 +204,7 @@ fn show_definition_in_view(
         unsafe {
             let _: () = msg_send![
                 view,
-                showDefinitionForAttributedString: &*attributed,
+                showDefinitionForAttributedString: attributed.as_ptr(),
                 atPoint: point
             ];
         }

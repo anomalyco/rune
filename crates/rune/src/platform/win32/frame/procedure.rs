@@ -1,18 +1,16 @@
 //! Dispatches non-client messages for a window with a custom titlebar.
 
-use std::rc::Rc;
-
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows_sys::Win32::UI::Shell::DefSubclassProc;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
+use rune_win32::Win32::UI::WindowsAndMessaging::*;
+use winit::platform::windows::Win32Next;
 
 use super::menu::{client_top_right, track_window_menu};
 use super::{
-    FRAMED, SUBCLASS, State, SubclassRef, UnframedAction, adjust_track_height, borders, caption_hit,
-    client_point, client_size, dpi_scaled_outer_size, fit_maximized, framed, hit_code, hit_test,
-    nccalcsize_restored, own_caption_button, screen_to_client, unframed_action,
+    State, UnframedAction, adjust_track_height, borders, caption_hit, client_point, client_size,
+    dpi_scaled_outer_size, fit_maximized, framed, hit_code, hit_test, nccalcsize_restored,
+    own_caption_button, screen_to_client, unframed_action,
 };
 use crate::platform::win32::{dpi_drag, minmaxinfo, nccalcsize, paint_wake};
 use crate::titlebar::{CaptionButton, CaptionState};
@@ -20,40 +18,32 @@ use crate::titlebar::{CaptionButton, CaptionState};
 /// `WM_MOUSEMOVE`'s flag for the (logical) left button held.
 const MK_LBUTTON: WPARAM = 0x0001;
 
-pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    // SAFETY: `data` is this subclass's data, installed by `install`.
-    let subclass_ref = unsafe { SubclassRef::<State>::from_data(data) };
-    if message == WM_NCDESTROY {
-        FRAMED.with(|f| f.borrow_mut().retain(|&h| h != hwnd as usize));
-        // SAFETY: removes this subclass; if it was still installed, reclaims the ref `install` gave it.
-        unsafe {
-            subclass_ref.remove(hwnd, Some(subclass), SUBCLASS);
-            return DefSubclassProc(hwnd, message, wparam, lparam);
-        }
-    }
-    let state: Rc<State> = subclass_ref.value();
-    let state: &State = &state;
+pub(super) unsafe fn handle_message(
+    state: &State,
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    next: &mut Win32Next<'_>,
+) -> LRESULT {
     if !framed(hwnd) {
         // Full screen: no frame to adjust, but keep suppressing GDI background erases and
         // non-client repaints so the classic frame cannot flash across transitions.
-        // SAFETY: forwards to the next window procedure as documented for each message.
-        return unsafe {
-            match unframed_action(message) {
-                UnframedAction::EraseHandled => 1,
-                UnframedAction::SuppressNcActivate => DefSubclassProc(hwnd, message, wparam, -1),
-                UnframedAction::Forward => DefSubclassProc(hwnd, message, wparam, lparam),
-            }
+        return match unframed_action(message) {
+            UnframedAction::EraseHandled => 1,
+            UnframedAction::SuppressNcActivate => next.call_suppress_nc_paint(),
+            UnframedAction::Forward => next.call(),
         };
     }
     // SAFETY: each arm reads the message's own parameters as Windows documents them, on a
     // live window this thread owns; pointer parameters stay raw (`nccalcsize`, `minmaxinfo`, raw
-    // place reads and writes), so no reference to an OS buffer crosses `DefSubclassProc`.
+    // place reads and writes), so no reference to an OS buffer crosses `next`.
     unsafe {
         match message {
             WM_NCCALCSIZE if wparam != 0 => {
                 let params = nccalcsize::NcCalcSize::from_lparam(lparam);
                 let (outer, old_client) = (params.rect(0), params.rect(2));
-                DefSubclassProc(hwnd, message, wparam, lparam);
+                next.call();
                 let mut client = nccalcsize_restored(outer, params.rect(0));
                 if IsZoomed(hwnd) != 0 { fit_maximized(hwnd, &outer, &mut client); }
                 params.set_rect(0, client);
@@ -66,7 +56,7 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             WM_NCCALCSIZE => {
                 let rect = nccalcsize::NcCalcRect::from_lparam(lparam);
                 let outer = rect.get();
-                DefSubclassProc(hwnd, message, wparam, lparam);
+                next.call();
                 let mut client = nccalcsize_restored(outer, rect.get());
                 if IsZoomed(hwnd) != 0 {
                     fit_maximized(hwnd, &outer, &mut client);
@@ -77,9 +67,9 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             // Suppress oleacc/UIA's synthesized non-client TitleBar proxy (Rune's client tree owns
             // custom caption controls).
             WM_GETOBJECT if (lparam as i32) == OBJID_TITLEBAR => {
-                return windows_sys::Win32::Foundation::E_NOINTERFACE as LRESULT;
+                return rune_win32::Win32::Foundation::E_NOINTERFACE as LRESULT;
             }
-            WM_NCHITTEST => return hit_code(hwnd, wparam, lparam, |point| hit_test(state, hwnd, point)),
+            WM_NCHITTEST => return hit_code(hwnd, lparam, next, |point| hit_test(state, hwnd, point)),
             // The default procedure would paint the classic frame's background first.
             WM_ERASEBKGND => return 1,
             WM_NCMOUSEMOVE => {
@@ -169,11 +159,11 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
                 return 0;
             }
             // The default would repaint a title bar this window doesn't have.
-            WM_NCACTIVATE => return DefSubclassProc(hwnd, message, wparam, -1),
+            WM_NCACTIVATE => return next.call_suppress_nc_paint(),
             WM_GETMINMAXINFO => {
                 let info = minmaxinfo::MinMaxInfo::from_lparam(lparam);
                 let (min, max) = info.track_heights();
-                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                let result = next.call();
                 // winit sized them for a title bar: take it back off what it set.
                 let (standard, (set_min, set_max)) = (borders(hwnd, GetDpiForWindow(hwnd)), info.track_heights());
                 info.set_track_heights(adjust_track_height(min, set_min, standard), adjust_track_height(max, set_max, standard));
@@ -189,7 +179,7 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             // is right. A maximized window keeps its size.
             WM_DPICHANGED => {
                 if IsZoomed(hwnd) == 0 { state.dpi_rect.set(Some(std::ptr::with_exposed_provenance::<RECT>(lparam as usize).read())); }
-                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                let result = next.call();
                 state.dpi_rect.set(None);
                 return result;
             }
@@ -200,7 +190,7 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
             }
             _ => {}
         }
-        DefSubclassProc(hwnd, message, wparam, lparam)
+        next.call()
     }
 }
 

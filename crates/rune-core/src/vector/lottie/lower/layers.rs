@@ -6,7 +6,7 @@ use crate::fx::FxHashMap;
 use serde_json::{Map, Value};
 
 use crate::color::Color;
-use crate::shape::Path;
+use crate::shape::{Area, FillRule, Path};
 use crate::vector::{MAX_GROUP_DEPTH, Track, VectorGroup, VectorMatte, VectorMatteMode, VectorNode, VectorShape};
 use crate::vector::lottie::anim::{LowerCtx, TimeMap, path_track_vertex_count};
 use crate::vector::lottie::compose::parse_transform;
@@ -122,7 +122,9 @@ pub(super) fn lower_layers<'a>(
                 let sc = field_str(layer, "sc").and_then(parse_hex_color).unwrap_or(Color::BLACK);
                 if sw > 0.0 && sh > 0.0 {
                     ctx.count_shape()?;
-                    vec![VectorNode::Shape(VectorShape::rect([0.0, 0.0, sw, sh]).fill_color(sc))]
+                    ctx.count_vertices(4)?;
+                    let area = Area::from_rounded_rect([0.0, 0.0, sw, sh], [0.0; 4], FillRule::NonZero);
+                    vec![VectorNode::Shape(VectorShape::area(area).fill_color(sc))]
                 } else {
                     Vec::new()
                 }

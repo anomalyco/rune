@@ -1,6 +1,6 @@
 use super::*;
 use crate::layout::rich::TextInput;
-use parley::Alignment;
+use crate::Alignment;
 
 const KEY_BG: Color = Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 };
 const VAL_BG: Color = Color { r: 0.15, g: 0.4, b: 0.75, a: 1.0 };
@@ -17,7 +17,7 @@ fn layout_with_boxes(
     scale: f32,
     max_width: Option<f32>,
     dir: TextDir,
-) -> Rc<Layout<Ink>> {
+) -> Rc<BrokenParagraph> {
     let input = TextInput {
         content,
         spans: &[],
@@ -40,7 +40,7 @@ fn layout_with_boxes(
         masked_display: false,
         by_line: false,
         by_paragraph: false,
-        dir,
+        dir, language: None,
     };
     ts.layout_for_spec(&input, scale, max_width, Alignment::Start)
 }
@@ -635,7 +635,7 @@ fn double_underline_and_double_strike_emit_crisp_parallel_pairs_across_scales() 
         let fm = line
             .items()
             .find_map(|it| match it {
-                PositionedLayoutItem::GlyphRun(gr) => Some(*gr.run().font_metrics()),
+                PositionedItem::GlyphRun(gr) => Some(gr.run().font_metrics()),
                 _ => None,
             })
             .expect("glyph run");
@@ -798,7 +798,7 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
                     [db.x0.to_bits(), db.y0.to_bits(), db.x1.to_bits(), db.y1.to_bits()],
                     "RangeBoxCache must be 0-ULP identical for {dir:?} chip {i}");
                 let line = bl.get(cli).unwrap();
-                let gx = (cb.x0 as f32, cb.x1 as f32);
+                let gx = (cb.x0, cb.x1);
                 let cs = line_cache.entry(cli).or_insert_with(|| SpanBoxLine::new(&line)).scan((lead_id, trail_id), a..b, gx);
                 let ds = scan_span_box_line(&line, (lead_id, trail_id), a..b, gx);
                 assert_eq!(cs.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())), ds.lead_box.map(|(x, w)| (x.to_bits(), w.to_bits())));
@@ -808,8 +808,8 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
                 let (dy0, dy1) = eff(&ds);
                 assert_eq!((cy0.to_bits(), cy1.to_bits()), (dy0.to_bits(), dy1.to_bits()));
                 assert_eq!((cs.frag_start, cs.frag_end), (ds.frag_start, ds.frag_end));
-                assert_eq!(cs.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)), ds.left_cl.map(|(x, _, b0, r)| (x.to_bits(), b0, r)));
-                assert_eq!(cs.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)), ds.right_cl.map(|(x, _, b0)| (x.to_bits(), b0)));
+                assert_eq!(cs.left_cl.map(|(x, _, b0, r, _)| (x.to_bits(), b0, r)), ds.left_cl.map(|(x, _, b0, r, _)| (x.to_bits(), b0, r)));
+                assert_eq!(cs.right_cl.map(|(x, _, b0, _)| (x.to_bits(), b0)), ds.right_cl.map(|(x, _, b0, _)| (x.to_bits(), b0)));
             }
         }
     }
@@ -830,14 +830,14 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
         line_height_mode: crate::LineHeightMode::Relative, text_indent: 0.0,
         hanging_indent: crate::HangingIndent::None, line_layouts: &[], style, shape_key: None,
         wrap_anywhere: false, pretty: false, total_fit: false, redacted: false, masked_display: false,
-        by_line: false, by_paragraph: false, dir: TextDir::Fixed(Flow::Ltr),
+        by_line: false, by_paragraph: false, dir: TextDir::Fixed(Flow::Ltr), language: None,
     };
     let split_layout = ts.layout_for_spec(&split_input, scale, None, Alignment::Start);
     let split_line = split_layout.get(0).expect("single line");
     let mut glyph_run_count = 0usize;
     let mut shared_run_indices = FxHashSet::default();
     for item in split_line.items() {
-        if let PositionedLayoutItem::GlyphRun(gr) = item {
+        if let PositionedItem::GlyphRun(gr) = item {
             glyph_run_count += 1;
             shared_run_indices.insert(gr.run().index());
         }

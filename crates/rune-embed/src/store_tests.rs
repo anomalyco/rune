@@ -566,7 +566,7 @@ fn event_queue_caps_buffer_and_avoids_reentrant_deadlock() {
 #[test]
 fn props_patch_json_distinguishes_omitted_null_and_value() {
     let raw = r##"{"w":120.0,"h":null,"fill":"#ff0000"}"##;
-    let patch: PropsPatch = serde_json::from_str(raw).unwrap();
+    let patch: PropsPatch = crate::json::from_str(raw).unwrap();
     assert_eq!(patch.w, PropChange::Set(120.0));
     assert_eq!(patch.h, PropChange::Clear);
     assert_eq!(patch.gap, PropChange::Keep);
@@ -575,8 +575,8 @@ fn props_patch_json_distinguishes_omitted_null_and_value() {
         PropChange::Set(ColorSpec::Hex("#ff0000".into()))
     );
 
-    let round = serde_json::to_string(&patch).unwrap();
-    let again: PropsPatch = serde_json::from_str(&round).unwrap();
+    let round = crate::json::to_string(&patch).unwrap();
+    let again: PropsPatch = crate::json::from_str(&round).unwrap();
     assert_eq!(again, patch);
     assert!(!round.contains("\"gap\""));
 }

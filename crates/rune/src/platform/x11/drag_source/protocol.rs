@@ -2,7 +2,7 @@
 
 use crate::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
 use crate::platform::wayland::drag_source::mime::{
-    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item,
+    MIME_TEXT_PLAIN, MIME_TEXT_UTF8, OfferedMime, offers_from_item_without_portal,
 };
 
 /// Highest XDND protocol version spoken by Rune's X11 drag source.
@@ -226,10 +226,18 @@ pub(crate) const fn decode_enter_flags(flags: u32) -> (u32, bool) {
     (flags >> 24, (flags & 1) != 0)
 }
 
+/// Packs signed 16-bit X11 root coordinates into one 32-bit XDND word
+/// (`((x as u16 as u32) << 16) | (y as u16 as u32)`), preserving negative coordinates without
+/// clamping to zero or sign-extending `y` into `x`.
+#[inline]
+pub(crate) const fn pack_position_coords(x: i16, y: i16) -> u32 {
+    ((x as u16 as u32) << 16) | (y as u16 as u32)
+}
+
 /// Encodes `XdndPosition` `data.l[0..5]` per XDND v5:
 /// - `l[0]`: source window XID
 /// - `l[1]`: 0 (reserved)
-/// - `l[2]`: `((x as u16 as u32) << 16) | (y as u16 as u32)` in root coordinates
+/// - `l[2]`: `((x as u16 as u32) << 16) | (y as u16 as u32)` in signed root coordinates
 /// - `l[3]`: X server timestamp
 /// - `l[4]`: requested action atom
 #[inline]
@@ -240,17 +248,14 @@ pub(crate) const fn encode_position(
     timestamp: u32,
     action_atom: u32,
 ) -> [u32; 5] {
-    let x = if root_x < 0 { 0u32 } else { root_x as u16 as u32 };
-    let y = if root_y < 0 { 0u32 } else { root_y as u16 as u32 };
-    let packed = (x << 16) | y;
-    [source_window, 0, packed, timestamp, action_atom]
+    [source_window, 0, pack_position_coords(root_x, root_y), timestamp, action_atom]
 }
 
-/// Decodes `XdndPosition` `data.l[2]` back into root `(x, y)`.
-#[cfg(test)]
+/// Decodes packed signed 16-bit X11 root coordinates (`XdndPosition` or `XdndStatus` `data.l[2]`)
+/// back into `(x, y)`.
 #[inline]
 pub(crate) const fn decode_position_coords(packed: u32) -> (i16, i16) {
-    (((packed >> 16) & 0xFFFF) as u16 as i16, (packed & 0xFFFF) as u16 as i16)
+    ((packed >> 16) as u16 as i16, packed as u16 as i16)
 }
 
 /// Decodes `XdndStatus` `data.l[0..5]` sent by a target window.
@@ -259,8 +264,9 @@ pub(crate) const fn decode_status(data: [u32; 5], atoms: &XdndAtoms) -> XdndStat
     let target = data[0];
     let accepted = (data[1] & 1) != 0;
     let want_position = (data[1] & 2) != 0;
-    let rx = ((data[2] >> 16) & 0xFFFF) as i32;
-    let ry = (data[2] & 0xFFFF) as i32;
+    let (rx, ry) = decode_position_coords(data[2]);
+    let rx = rx as i32;
+    let ry = ry as i32;
     let rw = ((data[3] >> 16) & 0xFFFF) as i32;
     let rh = (data[3] & 0xFFFF) as i32;
     let suppress_rect = if !want_position && rw > 0 && rh > 0 {
@@ -351,7 +357,7 @@ pub(crate) fn parse_xds_destination(raw: &[u8]) -> Option<std::path::PathBuf> {
 /// local paths, and appends X11's `UTF8_STRING` target whenever plain text is offered (unless
 /// already supplied explicitly via `DragItem::data`).
 pub(crate) fn x11_offers_from_item(item: &DragItem) -> Vec<OfferedMime> {
-    let mut offers = offers_from_item(item);
+    let mut offers = offers_from_item_without_portal(item);
     if item.promises().len() == 1
         && item.paths().is_empty()
         && !offers.iter().any(|o| o.mime == TARGET_XDS)

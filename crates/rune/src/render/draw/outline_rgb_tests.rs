@@ -4,17 +4,21 @@
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn fused_outline_rgb_matches_three_sample_reference_rgb_and_bgr() {
-    use bytemuck::{Pod, Zeroable};
-
     use crate::TextStyle;
     use crate::render::{Gpu, variant};
     use crate::text::{FontSmoothing, SubpixelOrder, TextSystem, note_dual_source, outline};
 
     #[repr(C)]
-    #[derive(Clone, Copy, Pod, Zeroable)]
+    #[derive(Clone, Copy)]
     struct ParityUniform {
         pen_scale_zoom: [f32; 4],
         rec_hint_r_bgr: [f32; 4],
+    }
+
+    impl ParityUniform {
+        const fn to_rows(&self) -> [[f32; 4]; 2] {
+            [self.pen_scale_zoom, self.rec_hint_r_bgr]
+        }
     }
 
     let Some(gpu) = Gpu::test_headless() else { return };
@@ -232,7 +236,7 @@ fn fs_outline_rgb_ref(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f3
     });
 
     let render = |pipe: &rune_gpu::RenderPipeline, u: ParityUniform| -> Vec<[f32; 4]> {
-        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&u));
+        queue.write_buffer(&uniform_buf, 0, bytemuck::bytes_of(&u.to_rows()));
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {

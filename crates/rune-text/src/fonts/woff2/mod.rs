@@ -2,8 +2,6 @@
 //! (W3C WOFF File Format 2.0).
 
 use std::fmt;
-#[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
-use std::io::Read;
 use std::sync::Arc;
 
 use crate::fonts::blob::FontBlob;
@@ -494,8 +492,8 @@ fn parse_collection_directory(
     Ok(CollectionDirectory { version, fonts })
 }
 
-/// Decompresses a Brotli stream with strict streaming output bounds so zip-bomb inputs abort
-/// immediately without allocating beyond `min(expected, max_bytes)`.
+/// Decompresses a Brotli stream with strict output bounds so zip-bomb inputs abort before
+/// allocating or expanding beyond `min(expected, max_bytes)`.
 #[cfg(any(feature = "woff2", all(target_arch = "wasm32", target_os = "unknown")))]
 fn decompress_bounded(
     compressed: &[u8],
@@ -505,28 +503,17 @@ fn decompress_bounded(
     if expected > max_bytes {
         return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
     }
-    let mut decoder = brotli_decompressor::Decompressor::new(compressed, 4096);
-    let mut out = Vec::with_capacity(expected.min(256 * 1024));
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = decoder
-            .read(&mut chunk)
-            .map_err(|_| Woff2Error::BrotliDecompressFailed)?;
-        if n == 0 {
-            break;
+    let out = rune_brotli::decompress_limit(compressed, expected).map_err(|err| match err {
+        rune_brotli::BrotliError::OutputLimitExceeded { needed: Some(actual) }
+            if actual <= max_bytes =>
+        {
+            Woff2Error::DecompressedSizeMismatch { expected, actual }
         }
-        let next_len = out
-            .len()
-            .checked_add(n)
-            .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
-        if next_len > max_bytes {
-            return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
+        rune_brotli::BrotliError::OutputLimitExceeded { .. } => {
+            Woff2Error::SizeLimitExceeded { limit: max_bytes }
         }
-        if next_len > expected {
-            return Err(Woff2Error::DecompressedSizeMismatch { expected, actual: next_len });
-        }
-        out.extend_from_slice(&chunk[..n]);
-    }
+        _ => Woff2Error::BrotliDecompressFailed,
+    })?;
     if out.len() != expected {
         return Err(Woff2Error::DecompressedSizeMismatch {
             expected,

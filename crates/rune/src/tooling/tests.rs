@@ -256,7 +256,7 @@ fn single_window_snapshots_honor_transparency_and_physical_size() {
         let snap = dir.join(format!("{name}.png"));
         let args = Args { snap: Some(snap.clone()), scale: Some(2.0), size, ..Default::default() };
         if legacy { headless_configured(app, args, false); } else { headless(app, args); }
-        (std::fs::read(&snap).unwrap(), image::open(snap).unwrap().into_rgba8())
+        (std::fs::read(&snap).unwrap(), crate::tooling::test_png::open(snap).unwrap())
     };
     let plain = render("plain", crate::WindowOptions::default(), None, false);
     let legacy = render("legacy", crate::WindowOptions::default(), None, true);
@@ -467,7 +467,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let script = dir.join("script.json");
     // A click on the back window gives it the keyboard and brings it to the front.
     std::fs::write(&script, r#"[{"t": 0.1, "type": "tap", "x": 45, "y": 35}]"#).unwrap();
@@ -492,7 +492,7 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
     let (second_bytes, run) = render("b.png");
     assert_eq!(bytes, second_bytes, "byte-identical across runs");
     assert!(!std::ptr::eq(first_run, run), "consecutive runs return distinct reports");
-    let png = ::image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let png = crate::tooling::test_png::load_from_memory(&bytes).unwrap();
     let px = |x: u32, y: u32| png.get_pixel(x, y).0;
     assert_eq!(png.dimensions(), (240, 160));
     // The back window covers points (20, 20) to (70, 50); the panel (80, 50) to (100, 70).
@@ -516,8 +516,10 @@ fn desktop_composites_each_window_at_its_frame_with_a_shadow() {
 
 /// A `--desktop` window whose key handler does `act` to another window.
 struct Pair { name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>, act: fn(&crate::AppHandle<Pair>, &mut crate::Tx) }
-/// The windows `Pair`'s key handler ran in, in order.
-static KEYED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+thread_local! {
+    static KEYED: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REOPENED: std::cell::RefCell<Vec<(&'static str, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 const RED: crate::Color = crate::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
 const GREEN: crate::Color = crate::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
 const BLUE: crate::Color = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
@@ -525,7 +527,7 @@ const BLUE: crate::Color = crate::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 fn pair(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<Pair>>, act: fn(&crate::AppHandle<Pair>, &mut crate::Tx), options: crate::WindowOptions) -> (crate::WindowSpec<Pair>, crate::AppHandle<Pair>) {
     let spec = AppSpec {
         on_key: Some(|p: &mut Pair, _: &crate::KeyEvent, tx: &mut crate::Tx| {
-            KEYED.lock().unwrap().push(p.name);
+            KEYED.with(|k| k.borrow_mut().push(p.name));
             if let Some(other) = &p.other { (p.act)(other, tx); }
             true
         }),
@@ -538,20 +540,20 @@ fn pair(name: &'static str, color: crate::Color, other: Option<crate::AppHandle<
 }
 
 /// Runs `windows` over a grey 120x80-point backdrop at scale 2: the snap at `at`, and the run.
-fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (::image::RgbaImage, &'static HeadlessRun) {
+fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> (crate::tooling::test_png::RgbaImage, &'static HeadlessRun) {
     let dir = std::env::temp_dir().join(format!("rune-desktop-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, snap) = (dir.join("script.json"), dir.join("snap.png"));
     std::fs::write(&script_path, script).unwrap();
-    KEYED.lock().unwrap().clear();
+    KEYED.with(|k| k.borrow_mut().clear());
     let at = at.to_string();
     let mut args = vec!["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--at", &at, "--snap", snap.to_str().unwrap()];
     args.extend_from_slice(extra);
     let run = crate::try_run_windows_with_args_report(crate::RunOptions::default(), args.into_iter().map(String::from).collect::<Vec<_>>(), move |_| windows()).unwrap().unwrap();
-    let png = ::image::open(&snap).unwrap().into_rgba8();
+    let png = crate::tooling::test_png::open(&snap).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     (png, run)
 }
@@ -579,7 +581,7 @@ fn desktop_frame_shows_what_a_handler_did_to_another_window_that_frame() {
         }, right());
         vec![notes.boxed(), launcher.boxed()]
     });
-    assert_eq!(*KEYED.lock().unwrap(), ["launcher"]);
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["launcher"]);
     let p = png.get_pixel(70, 50).0;
     assert!(p[1] > 245 && p[0] < 10, "the note changed in this frame: {p:?}");
     assert_eq!((focus_of(run, 0.1, "notes"), focus_of(run, 0.1, "launcher")), ((true, true), (false, false)));
@@ -631,11 +633,11 @@ fn desktop_click_on_the_backdrop_deactivates_the_app_until_it_refocuses() {
     assert_eq!(tree["windows"][0]["focused"], json!(false), "--tree reports no focus while inactive");
     assert_eq!(focus_of(run, 0.0, "a"), (true, true));
     assert_eq!(focus_of(run, 0.2, "a"), (true, false));
-    assert!(KEYED.lock().unwrap().is_empty(), "keys while inactive go to another app");
+    assert!(KEYED.with(|k| k.borrow().is_empty()), "keys while inactive go to another app");
 
     let (_, run) = desktop_case("inactive", script, 0.5, &[], || vec![pair("a", RED, None, |_, _| {}, left()).0.boxed()]);
     assert_eq!(focus_of(run, 0.3, "a"), (true, true));
-    assert_eq!(*KEYED.lock().unwrap(), ["a"], "only the key after refocusing lands");
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["a"], "only the key after refocusing lands");
 }
 
 #[test]
@@ -651,14 +653,11 @@ fn desktop_click_through_window_never_takes_the_keyboard() {
         vec![a.boxed(), hud.boxed()]
     });
     assert_eq!((focus_of(run, 0.1, "a"), focus_of(run, 0.1, "hud")), ((true, true), (true, false)));
-    assert_eq!(*KEYED.lock().unwrap(), ["a", "a"]);
+    assert_eq!(KEYED.with(|k| k.borrow().clone()), ["a", "a"]);
 }
 
-/// The reopen hooks that ran: window, `has_visible_windows`.
-static REOPENED: std::sync::Mutex<Vec<(&'static str, bool)>> = std::sync::Mutex::new(Vec::new());
-
 /// Reopen hooks for `closer`: each records the reopen.
-fn record(p: &mut Pair, visible: bool, _: &mut crate::Tx) -> bool { REOPENED.lock().unwrap().push((p.name, visible)); false }
+fn record(p: &mut Pair, visible: bool, _: &mut crate::Tx) -> bool { REOPENED.with(|r| r.borrow_mut().push((p.name, visible))); false }
 fn handle(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool { record(p, visible, tx); true }
 /// Opens the other window and leaves the rest to the default.
 fn open_other(p: &mut Pair, visible: bool, tx: &mut crate::Tx) -> bool {
@@ -686,11 +685,12 @@ fn closer(name: &'static str, color: crate::Color, handles: bool, options: crate
 
 /// Runs `windows` on a headless desktop with `script`, as `desktop_case` does.
 fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crate::AnyWindowSpec> + 'static) -> &'static HeadlessRun {
-    REOPENED.lock().unwrap().clear();
-    let dir = std::env::temp_dir().join(format!("rune-reopen-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    REOPENED.with(|r| r.borrow_mut().clear());
+    let dir = std::env::temp_dir().join(format!("rune-reopen-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(240, 160, ::image::Rgba([128, 128, 128, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(240, 160, [128, 128, 128, 255]).save(&backdrop).unwrap();
     let (script_path, tree) = (dir.join("script.json"), dir.join("tree.json"));
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
@@ -712,7 +712,7 @@ fn desktop_reopen_shows_the_window_closed_last_with_the_keyboard() {
         closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((false, false), (false, false)));
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)], "every hook runs, before the default");
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false), ("b", false)], "every hook runs, before the default");
     assert!(run.events().iter().any(|e| matches!(e.event, ScriptEvent::Reopen)));
 }
 
@@ -724,7 +724,7 @@ fn desktop_reopen_with_a_window_showing_changes_nothing() {
     let run = reopen_case(script, false, || vec![closer("a", RED, false, left()),
         closer("b", BLUE, false, right())]);
     assert_eq!((focus_of(run, 0.2, "a"), focus_of(run, 0.2, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", true), ("b", true)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", true), ("b", true)]);
 }
 
 #[test]
@@ -742,7 +742,7 @@ fn desktop_reopen_default_sees_what_the_hooks_did() {
     });
     assert_eq!((focus_of(run, 0.3, "a"), focus_of(run, 0.3, "b")), ((false, false), (false, false)), "both closed");
     assert_eq!((focus_of(run, 0.4, "a"), focus_of(run, 0.4, "b")), ((true, true), (false, false)));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false), ("b", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false), ("b", false)]);
 }
 
 #[test]
@@ -752,7 +752,7 @@ fn desktop_reopen_hook_that_handles_it_skips_the_default() {
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
     let run = reopen_case(script, false, || vec![closer("a", RED, true, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false)]);
 }
 
 #[test]
@@ -780,7 +780,7 @@ fn desktop_reopen_never_brings_back_a_launcher_or_an_accessory_app_window() {
     let script = r#"[{"t": 0.1, "type": "key", "name": "Enter"}, {"t": 0.2, "reopen": true}]"#;
     let run = reopen_case(script, true, || vec![closer("a", RED, false, left())]);
     assert_eq!(focus_of(run, 0.2, "a"), (false, false));
-    assert_eq!(*REOPENED.lock().unwrap(), [("a", false)]);
+    assert_eq!(REOPENED.with(|r| r.borrow().clone()), [("a", false)]);
 }
 
 #[test]

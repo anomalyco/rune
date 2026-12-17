@@ -140,10 +140,11 @@ pub(crate) enum TextureFormatClass {
 
 /// Classifies `format` exhaustively without a wildcard so new upstream `wgpu::TextureFormat`
 /// variants fail to compile until audited.
-pub(crate) const fn classify_texture_format(format: TextureFormat) -> TextureFormatClass {
-    use TextureFormat as Tf;
+macro_rules! classify_texture_format_impl {
+    ($format:expr, $tf:ident) => {{
+    use $tf as Tf;
     use TextureFormatClass as C;
-    match format {
+    match $format {
         Tf::R8Unorm
         | Tf::R8Snorm
         | Tf::Rg8Unorm
@@ -213,7 +214,13 @@ pub(crate) const fn classify_texture_format(format: TextureFormat) -> TextureFor
         Tf::R16Snorm | Tf::Rg16Snorm | Tf::Rgba16Snorm => C::Norm16Snorm,
         Tf::R64Uint | Tf::NV12 | Tf::P010 => C::UnmappedOther,
     }
+    }};
 }
+
+pub(crate) const fn classify_texture_format(format: TextureFormat) -> TextureFormatClass {
+    classify_texture_format_impl!(format, TextureFormat)
+}
+
 
 /// Whether `format` is supported by Metal's hardware blit `generateMipmapsForTexture:` when
 /// `features` are enabled on the device.

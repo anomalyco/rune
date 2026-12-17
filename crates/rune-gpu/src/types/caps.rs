@@ -16,8 +16,8 @@ impl TextureFormat {
     #[must_use]
     pub fn required_features(&self) -> Features {
         match *self {
-            Self::R64Uint => Features::TEXTURE_INT64_ATOMIC,
             Self::Depth32FloatStencil8 => Features::DEPTH32FLOAT_STENCIL8,
+            Self::R64Uint => Features::TEXTURE_INT64_ATOMIC,
             Self::NV12 => Features::TEXTURE_FORMAT_NV12,
             Self::P010 => Features::TEXTURE_FORMAT_P010,
             Self::R16Unorm
@@ -60,6 +60,12 @@ impl TextureFormat {
 
     #[must_use]
     pub fn guaranteed_format_features(&self, device_features: Features) -> TextureFormatFeatures {
+        if !device_features.contains(self.required_features()) {
+            return TextureFormatFeatures {
+                allowed_usages: TextureUsages::empty(),
+                flags: TextureFormatFeatureFlags::empty(),
+            };
+        }
         let none = TextureFormatFeatureFlags::empty();
         let msaa = TextureFormatFeatureFlags::MULTISAMPLE_X4;
         let msaa_resolve = msaa | TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE;
@@ -74,11 +80,7 @@ impl TextureFormat {
         let storage = basic | TextureUsages::STORAGE_BINDING;
         let binding = TextureUsages::TEXTURE_BINDING;
         let all_flags = attachment | storage | binding;
-        let atomic_64 = if device_features.contains(Features::TEXTURE_ATOMIC) {
-            storage | binding | TextureUsages::STORAGE_ATOMIC
-        } else {
-            storage | binding
-        };
+        let atomic_64 = storage | binding;
         let atomic = attachment | atomic_64;
         let (rg11b10f_f, rg11b10f_u) =
             if device_features.contains(Features::RG11B10UFLOAT_RENDERABLE) {
@@ -335,26 +337,6 @@ impl VertexFormat {
             Self::Float32x4 | Self::Uint32x4 | Self::Sint32x4 | Self::Float64x2 => 16,
             Self::Float64x3 => 24,
             Self::Float64x4 => 32,
-        }
-    }
-
-    #[must_use]
-    pub const fn min_acceleration_structure_vertex_stride(&self) -> u64 {
-        match self {
-            Self::Float16x2 | Self::Snorm16x2 => 4,
-            Self::Float32x3 => 12,
-            Self::Float32x2 => 8,
-            Self::Float16x4 | Self::Snorm16x4 => 6,
-            _ => unreachable!(),
-        }
-    }
-
-    #[must_use]
-    pub const fn acceleration_structure_stride_alignment(&self) -> u64 {
-        match self {
-            Self::Float16x4 | Self::Float16x2 | Self::Snorm16x4 | Self::Snorm16x2 => 2,
-            Self::Float32x2 | Self::Float32x3 => 4,
-            _ => unreachable!(),
         }
     }
 }

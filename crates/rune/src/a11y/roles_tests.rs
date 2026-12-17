@@ -253,13 +253,13 @@ fn canonical_table_is_unique_complete_and_consistent() {
         }
         if let AkRole::Fixed(ak) = row.ak {
             assert!(
-                !(named_from_content(ak) && named_by_accesskit(ak)),
+                !(named_from_content(ak) && named_by_bridge(ak)),
                 "role {ak:?} cannot be named both by Rune and by AccessKit"
             );
         }
     }
-    assert!(!(named_from_content(Role::Button) && named_by_accesskit(Role::Button)));
-    assert!(!(named_from_content(Role::DefaultButton) && named_by_accesskit(Role::DefaultButton)));
+    assert!(!(named_from_content(Role::Button) && named_by_bridge(Role::Button)));
+    assert!(!(named_from_content(Role::DefaultButton) && named_by_bridge(Role::DefaultButton)));
 }
 
 #[test]

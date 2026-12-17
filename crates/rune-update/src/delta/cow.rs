@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[cfg(unix)]
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 #[cfg(unix)]
 use super::format;
@@ -59,7 +59,7 @@ impl PageCache {
         self.lens.fill(0);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "diff"))]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.data.len()
     }
@@ -80,7 +80,7 @@ pub(crate) fn read_at_exact_or_eof(file: &File, buf: &mut [u8], offset: u64) -> 
     Ok(filled)
 }
 
-/// Seeking reader backed by [`PageCache`] for `bipatch::Reader`'s random reads over the base file.
+/// Seeking reader backed by [`PageCache`] for `rune_patch::Reader`'s random reads over the base file.
 pub(crate) struct PagedBaseReader<'a> {
     #[cfg(unix)]
     file: &'a File,

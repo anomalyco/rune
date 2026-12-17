@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! [`MobileInspectHost`] adapter exposing Android's in-activity [`PageStack`] to the shared
-//! `--inspect-socket` v2 coordinator ([`crate::tooling::inspect_socket::mobile::MobileInspectBridge`]).
+//! [`MobileInspectTarget`] adapter exposing Android's in-activity [`PageStack`] to the shared
+//! mobile `--inspect-socket` v2 coordinator.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::runtime::tooling_hooks::mobile_inspect::{
+    MobileAppearancePatch, MobileInspectTarget, MobileWindowSummary,
+};
 use crate::runtime::{AppDriver, RuntimeCore};
-use crate::tooling::inspect_socket::mobile::{MobileInspectHost, MobileWindowSummary};
-use crate::tooling::inspect_socket::query::AppearancePatch;
 
 use super::PageStack;
 
@@ -91,12 +92,13 @@ impl<'a> PageStackInspect<'a> {
             && !rt.animating
             && !rt.stale()
             && !rt.has_pending_input()
+            && !rt.has_pending_clipboard()
             && !rt.has_pending_frame_captures()
             && !rt.has_pending_after_presented()
     }
 }
 
-impl MobileInspectHost for PageStackInspect<'_> {
+impl MobileInspectTarget for PageStackInspect<'_> {
     fn windows(&self) -> Vec<MobileWindowSummary> {
         let mut out = Vec::with_capacity(self.stack.slots.len());
         // Report top visible page first so it acts as the default window when none is named.
@@ -130,30 +132,30 @@ impl MobileInspectHost for PageStackInspect<'_> {
         out
     }
 
-    fn with_rt<R>(&self, key: &str, f: impl FnOnce(&RuntimeCore) -> R) -> Option<R> {
-        let slot = self.slot_for_key(key)?;
-        let page = self.stack.slots.get(slot)?.as_deref()?;
-        Some(f(page.inspect_rt()?))
+    fn with_rt_dyn(&self, key: &str, f: &mut dyn FnMut(&RuntimeCore)) {
+        if let Some(slot) = self.slot_for_key(key)
+            && let Some(page) = self.stack.slots.get(slot).and_then(Option::as_deref)
+            && let Some(rt) = page.inspect_rt()
+        {
+            f(rt);
+        }
     }
 
-    fn with_rt_driver<R>(
+    fn with_rt_driver_dyn(
         &mut self,
         key: &str,
-        f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R,
-    ) -> Option<R> {
-        let slot = self.slot_for_key(key)?;
+        f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver),
+    ) {
+        let Some(slot) = self.slot_for_key(key) else {
+            return;
+        };
         let env = self.stack.env.clone();
         let wake = self.stack.waker.clone();
-        let page = self.stack.slots.get_mut(slot)?.as_mut()?;
-        let mut cb = Some(f);
-        let mut result = None;
-        page.inspect_with_driver(env, &wake, &mut |rt, driver| {
-            if let Some(func) = cb.take() {
-                result = Some(func(rt, driver));
-            }
-        });
+        let Some(page) = self.stack.slots.get_mut(slot).and_then(Option::as_mut) else {
+            return;
+        };
+        page.inspect_with_driver(env, &wake, f);
         _ = self.stack.pump();
-        result
     }
 
     fn is_shown(&self, key: &str) -> bool {
@@ -178,12 +180,11 @@ impl MobileInspectHost for PageStackInspect<'_> {
             .is_some_and(|page| page.inspect_deny_input())
     }
 
-    fn apply_appearance(&mut self, key: &str, patch: AppearancePatch) -> bool {
+    fn apply_appearance(&mut self, key: &str, patch: MobileAppearancePatch) -> bool {
         let Some(slot) = self.slot_for_key(key) else {
             return false;
         };
-        if let Some(scheme) = patch.scheme {
-            let color_scheme = scheme.to_color_scheme();
+        if let Some(color_scheme) = patch.scheme {
             if let Some(page) = self.stack.slots.get_mut(slot).and_then(Option::as_mut) {
                 page.set_color_scheme(color_scheme, self.stack.env.dark);
             }

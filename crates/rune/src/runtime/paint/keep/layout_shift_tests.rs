@@ -9,7 +9,6 @@
 //!    instantaneous release, outer clip/viewport/soft-fade/rounded-corner crossings, offscreen
 //!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
-use super::*;
 use crate::render::Instance;
 use crate::text::outline::Support;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, col, el, row, text};
@@ -959,7 +958,7 @@ fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
         if !step_triple(&mut rts, 1.0 / 60.0) { break; }
     }
     for r in &mut rts {
-        r.update(|s, _| s.grow_tall = true);
+        r.update(|s, tx| { s.grow_tall = true; tx.keep_on_screen("vrow-0002"); tx.animated(); });
     }
     let mut saw_intermediate_growth = false;
     for step in 1..=24 {

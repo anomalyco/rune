@@ -6,13 +6,30 @@ mod evict;
 mod packed;
 
 pub(super) use packed::{
-    GlideKey, GlyphQuad, QuadStyle, band_pen_metrics, quantize_glide, quarter_pens_mode,
+    GlideKey, GlyphQuad, QuadStyle, band_pen_metrics_in_x, quantize_glide, quarter_pens_mode,
 };
 #[cfg(test)]
 use packed::{
-    MAX_EXTRA_STYLES, valid_axis_delta_for_test, x_half_dist_for_test, y_half_dist_for_test,
+    MAX_EXTRA_STYLES, band_pen_metrics, valid_axis_delta_for_test, x_half_dist_for_test,
+    y_half_dist_for_test,
 };
 use packed::{GLIDE_PHASE_SLOTS, StyleMap, fill_bufs, translation_delta};
+
+/// Sentinel `Entry::window` marking a full-band entry valid for any clip rectangle.
+pub(super) const UNWINDOWED_CLIP: [f32; 4] = [
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+#[inline]
+fn is_windowed_clip(window: [f32; 4]) -> bool {
+    window[0].is_finite()
+        || window[1].is_finite()
+        || window[2].is_finite()
+        || window[3].is_finite()
+}
 
 /// Entries kept at most across all text nodes and paragraphs.
 pub(in crate::runtime) const MAX_TEXT_QUAD_ENTRIES: usize = 4096;
@@ -119,6 +136,8 @@ pub(in crate::runtime) struct CachedQuads<'a> {
 struct Entry {
     layout: LayoutId,
     meta: QuadMeta,
+    /// Clip window at `meta.origin` this entry certifies (`UNWINDOWED_CLIP` for full-band entries).
+    window: [f32; 4],
     base_style: QuadStyle,
     complete: bool,
     carry: [i8; 2],
@@ -160,6 +179,11 @@ fn fill_page_gens(
 }
 
 impl Entry {
+    #[inline]
+    fn is_windowed(&self) -> bool {
+        is_windowed_clip(self.window)
+    }
+
     #[inline]
     fn heap_bytes(&self) -> usize {
         entry_bytes(
@@ -208,12 +232,17 @@ fn try_match_entry(
     tk: f32,
     raster: f32,
     current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+    cycles_open: bool,
     allow_empty: bool,
 ) -> Option<[f32; 2]> {
     if !e.complete || e.layout != layout || e.meta.key != key {
         return None;
     }
     if !allow_empty && e.instances.is_empty() {
+        return None;
+    }
+    let windowed = e.is_windowed();
+    if windowed && cycles_open {
         return None;
     }
     if e.pages.len() != e.page_gens.len()
@@ -223,17 +252,21 @@ fn try_match_entry(
     {
         return None;
     }
-    translation_delta(&e.meta, e.carry, &e.instances, origin, carry, clip, tk, raster)
+    let delta = translation_delta(&e.meta, e.carry, &e.instances, origin, carry, clip, tk, raster)?;
+    if windowed
+        && !(clip[0] - delta[0] >= e.window[0]
+            && clip[1] - delta[1] >= e.window[1]
+            && clip[2] - delta[0] <= e.window[2]
+            && clip[3] - delta[1] <= e.window[3])
+    {
+        return None;
+    }
+    Some(delta)
 }
 
 /// Each still text piece's quads as it last drew them, keyed by `(NodeId, piece_index)` so a
 /// changing text drops its superseded quads immediately instead of holding every recent value
 /// until the 64-frame sweep. Bounded in entries and heap bytes with least-recently-used eviction.
-enum HitTarget {
-    Entry(Slot),
-    Displaced(usize),
-}
-
 pub(in crate::runtime) struct TextQuads {
     entries: HashMap<Slot, Entry>,
     by_layout: HashMap<(LayoutId, u8), Slot>,
@@ -390,13 +423,160 @@ impl TextQuads {
         }
     }
 
-    /// Returns cached quads when `(node, piece, glide.phase)` — or a secondary `(layout, phase)`
-    /// match for a freshly mounted `NodeId` or shifted piece index — still holds `layout` under
-    /// `key`, every sampled atlas page keeps its recorded generation, and the quads translate
-    /// bit-identically to `(origin, glide.carry)`. Leaves superseded entries in place on a miss
-    /// so `insert_glided_with_pages` overwrites their buffers without bucket churn.
+    /// Single-probe primary slot lookup for `(node, piece, glide.phase)`.
+    ///
+    /// - `Ok(Some(quads))`: primary slot matched and LRU `(used, stamp)` was updated in place.
+    /// - `Ok(None)`: cache empty, piece out of range, or primary slot matched `(layout, key)`
+    ///   without a valid translation/page match (secondary fallback must be skipped).
+    /// - `Err(())`: primary slot absent or held a different `(layout, key)`; caller may try
+    ///   [`Self::get_fallback_glided_with_pages`] when `layout != 0`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    pub(super) fn get_primary_glided_with_pages(
+        &mut self,
+        node: NodeId,
+        piece: usize,
+        glide: GlideKey,
+        layout: LayoutId,
+        key: u64,
+        origin: [f32; 2],
+        clip: [f32; 4],
+        tk: f32,
+        raster: f32,
+        current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+        cycles_open: bool,
+    ) -> Result<Option<CachedQuads<'_>>, ()> {
+        if self.entries.is_empty() {
+            return Ok(None);
+        }
+        let Some(slot) = Slot::new(node, piece, glide.phase) else {
+            return Ok(None);
+        };
+        if let Some(e) = self.entries.get_mut(&slot)
+            && e.layout == layout
+            && e.meta.key == key
+        {
+            let Some(delta) = try_match_entry(
+                e,
+                layout,
+                key,
+                origin,
+                glide.carry,
+                clip,
+                tk,
+                raster,
+                current_page_gens,
+                cycles_open,
+                true,
+            ) else {
+                return if e.complete && e.is_windowed() && layout != 0 {
+                    Err(())
+                } else {
+                    Ok(None)
+                };
+            };
+            self.stamp += 1;
+            (e.used, e.stamp) = (self.frame, self.stamp);
+            return Ok(Some(CachedQuads {
+                instances: &e.instances,
+                base_style: e.base_style,
+                extra_styles: &e.extra_styles,
+                extra_uvs: &e.extra_uvs,
+                pages: &e.pages,
+                delta,
+                cull: e.meta.cull,
+            }));
+        }
+        if layout == 0 {
+            Ok(None)
+        } else {
+            Err(())
+        }
+    }
+
+    /// Cold secondary lookup by `(layout, glide.phase)` donor or same-frame displaced entry when
+    /// [`Self::get_primary_glided_with_pages`] returns `Err(())`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn get_fallback_glided_with_pages(
+        &mut self,
+        node: NodeId,
+        piece: usize,
+        glide: GlideKey,
+        layout: LayoutId,
+        key: u64,
+        origin: [f32; 2],
+        clip: [f32; 4],
+        tk: f32,
+        raster: f32,
+        current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+        cycles_open: bool,
+    ) -> Option<CachedQuads<'_>> {
+        let slot = Slot::new(node, piece, glide.phase)?;
+        if let Some(&donor) = self.by_layout.get(&(layout, glide.phase))
+            && donor != slot
+            && let Some(e) = self.entries.get_mut(&donor)
+            && let Some(delta) = try_match_entry(
+                e,
+                layout,
+                key,
+                origin,
+                glide.carry,
+                clip,
+                tk,
+                raster,
+                current_page_gens,
+                cycles_open,
+                false,
+            )
+        {
+            self.stamp += 1;
+            (e.used, e.stamp) = (self.frame, self.stamp);
+            return Some(CachedQuads {
+                instances: &e.instances,
+                base_style: e.base_style,
+                extra_styles: &e.extra_styles,
+                extra_uvs: &e.extra_uvs,
+                pages: &e.pages,
+                delta,
+                cull: e.meta.cull,
+            });
+        }
+        for (phase, e) in &mut self.displaced {
+            if *phase == glide.phase
+                && let Some(delta) = try_match_entry(
+                    e,
+                    layout,
+                    key,
+                    origin,
+                    glide.carry,
+                    clip,
+                    tk,
+                    raster,
+                    current_page_gens,
+                    cycles_open,
+                    false,
+                )
+            {
+                self.stamp += 1;
+                (e.used, e.stamp) = (self.frame, self.stamp);
+                return Some(CachedQuads {
+                    instances: &e.instances,
+                    base_style: e.base_style,
+                    extra_styles: &e.extra_styles,
+                    extra_uvs: &e.extra_uvs,
+                    pages: &e.pages,
+                    delta,
+                    cull: e.meta.cull,
+                });
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn get_glided_with_pages(
         &mut self,
         node: NodeId,
@@ -409,89 +589,34 @@ impl TextQuads {
         tk: f32,
         raster: f32,
         current_page_gens: &[u64; crate::text::MAX_OVERFLOW_PAGES],
+        cycles_open: bool,
     ) -> Option<CachedQuads<'_>> {
         if self.entries.is_empty() {
             return None;
         }
         let slot = Slot::new(node, piece, glide.phase)?;
-        let mut matched: Option<(HitTarget, [f32; 2])> = None;
-        let mut allow_layout_fallback = true;
-        if let Some(e) = self.entries.get(&slot)
-            && e.layout == layout
-            && e.meta.key == key
-        {
-            allow_layout_fallback = false;
-            if let Some(delta) = try_match_entry(
-                e,
-                layout,
-                key,
-                origin,
-                glide.carry,
-                clip,
-                tk,
-                raster,
-                current_page_gens,
-                true,
-            ) {
-                matched = Some((HitTarget::Entry(slot), delta));
-            }
+        let use_primary = self.entries.get(&slot).is_some_and(|e| {
+            e.layout == layout
+                && e.meta.key == key
+                && (!(e.complete && e.is_windowed())
+                    || try_match_entry(
+                        e, layout, key, origin, glide.carry, clip, tk, raster, current_page_gens, cycles_open, true,
+                    )
+                    .is_some())
+        });
+        if use_primary {
+            self.get_primary_glided_with_pages(
+                node, piece, glide, layout, key, origin, clip, tk, raster, current_page_gens, cycles_open,
+            )
+            .ok()
+            .flatten()
+        } else if layout != 0 {
+            self.get_fallback_glided_with_pages(
+                node, piece, glide, layout, key, origin, clip, tk, raster, current_page_gens, cycles_open,
+            )
+        } else {
+            None
         }
-        if matched.is_none() && allow_layout_fallback && layout != 0 {
-            if let Some(&donor) = self.by_layout.get(&(layout, glide.phase))
-                && donor != slot
-                && let Some(e) = self.entries.get(&donor)
-                && let Some(delta) = try_match_entry(
-                    e,
-                    layout,
-                    key,
-                    origin,
-                    glide.carry,
-                    clip,
-                    tk,
-                    raster,
-                    current_page_gens,
-                    false,
-                )
-            {
-                matched = Some((HitTarget::Entry(donor), delta));
-            } else {
-                for (idx, (phase, e)) in self.displaced.iter().enumerate() {
-                    if *phase == glide.phase
-                        && let Some(delta) = try_match_entry(
-                            e,
-                            layout,
-                            key,
-                            origin,
-                            glide.carry,
-                            clip,
-                            tk,
-                            raster,
-                            current_page_gens,
-                            false,
-                        )
-                    {
-                        matched = Some((HitTarget::Displaced(idx), delta));
-                        break;
-                    }
-                }
-            }
-        }
-        let (target, delta) = matched?;
-        let e = match target {
-            HitTarget::Entry(hit_slot) => self.entries.get_mut(&hit_slot)?,
-            HitTarget::Displaced(idx) => &mut self.displaced[idx].1,
-        };
-        self.stamp += 1;
-        (e.used, e.stamp) = (self.frame, self.stamp);
-        Some(CachedQuads {
-            instances: &e.instances,
-            base_style: e.base_style,
-            extra_styles: &e.extra_styles,
-            extra_uvs: &e.extra_uvs,
-            pages: &e.pages,
-            delta,
-            cull: e.meta.cull,
-        })
     }
 
     #[inline]
@@ -549,6 +674,18 @@ impl TextQuads {
         }
     }
 
+    #[inline]
+    fn index_layout(&mut self, layout: LayoutId, slot: Slot, window: [f32; 4]) {
+        if is_windowed_clip(window)
+            && let Some(&existing) = self.by_layout.get(&(layout, slot.phase))
+            && existing != slot
+            && self.entries.get(&existing).is_some_and(|e| !e.is_windowed())
+        {
+            return;
+        }
+        self.by_layout.insert((layout, slot.phase), slot);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_glided_with_pages(
         &mut self,
@@ -557,6 +694,7 @@ impl TextQuads {
         glide: GlideKey,
         layout: LayoutId,
         meta: QuadMeta,
+        window: [f32; 4],
         complete: bool,
         src: &[Instance],
         src_pages: &[(u16, u32)],
@@ -627,14 +765,14 @@ impl TextQuads {
             let non_empty = !e.instances.is_empty();
             self.stamp += 1;
             let s = self.stamp;
-            (e.layout, e.meta, e.base_style, e.complete, e.carry, e.used, e.stamp) =
-                (layout, meta, base, complete, glide.carry, self.frame, s);
+            (e.layout, e.meta, e.window, e.base_style, e.complete, e.carry, e.used, e.stamp) =
+                (layout, meta, window, base, complete, glide.carry, self.frame, s);
             self.bytes += cost;
             if prev_layout != layout || !complete || !non_empty {
                 Self::unindex_layout(&mut self.by_layout, slot, prev_layout);
             }
             if layout != 0 && complete && non_empty {
-                self.by_layout.insert((layout, slot.phase), slot);
+                self.index_layout(layout, slot, window);
             }
             s
         } else {
@@ -686,6 +824,7 @@ impl TextQuads {
                 Entry {
                     layout,
                     meta,
+                    window,
                     base_style: base,
                     complete,
                     carry: glide.carry,
@@ -699,7 +838,7 @@ impl TextQuads {
                 },
             );
             if layout != 0 && complete && non_empty {
-                self.by_layout.insert((layout, slot.phase), slot);
+                self.index_layout(layout, slot, window);
             }
             self.stamp
         };
@@ -737,6 +876,7 @@ impl TextQuads {
             tk,
             raster,
             &[1u64; crate::text::MAX_OVERFLOW_PAGES],
+            false,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -757,6 +897,7 @@ impl TextQuads {
             glide,
             layout,
             meta,
+            UNWINDOWED_CLIP,
             complete,
             src,
             src_pages,
@@ -866,3 +1007,11 @@ mod pool_tests;
 #[cfg(test)]
 #[path = "quads/admission_tests.rs"]
 mod admission_tests;
+
+#[cfg(test)]
+#[path = "quads/window_tests.rs"]
+mod window_tests;
+
+#[cfg(test)]
+#[path = "quads/probe_tests.rs"]
+mod probe_tests;

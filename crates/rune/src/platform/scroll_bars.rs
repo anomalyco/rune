@@ -27,72 +27,8 @@ mod win;
 #[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
 pub(crate) use portal::PortalOverlayScrolling;
 
-/// The system's "Show scroll bars" preference (System Settings › Appearance on macOS;
-/// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows; GNOME
-/// `org.gnome.desktop.interface` `overlay-scrolling` on Linux).
-///
-/// Read it with [`system_scroll_bars`], or in a view with [`Cx::scroll_bars`](crate::Cx::scroll_bars)
-/// and [`Cx::overlay_scroll_bars`](crate::Cx::overlay_scroll_bars), which re-run the view and its
-/// memos when the preference or connected pointing device changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ScrollBars {
-    /// Follow the connected pointing device (`NSScroller.preferredScrollerStyle` on macOS):
-    /// overlay with a trackpad or touch surface, always shown with a mouse.
-    Automatic,
-    /// Overlay over the content while scrolling and fade out after a short rest.
-    #[default]
-    WhenScrolling,
-    /// Show whenever content overflows.
-    Always,
-}
-
-impl ScrollBars {
-    /// Whether scroll bars overlay and fade out at rest, given whether the pointing device prefers
-    /// overlay scrollers (`NSScroller.preferredScrollerStyle == .overlay` on macOS). iOS always
-    /// uses overlay scroll bars.
-    pub const fn is_overlay(self, scroller_overlay: bool) -> bool {
-        #[cfg(target_os = "ios")]
-        {
-            let _ = scroller_overlay;
-            return true;
-        }
-        #[cfg(not(target_os = "ios"))]
-        match self {
-            Self::Automatic => scroller_overlay,
-            Self::WhenScrolling => true,
-            Self::Always => false,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SystemScrollBars {
-    pub bars: ScrollBars,
-    pub scroller_overlay: bool,
-    /// A click in the track jumps to the spot clicked instead of paging toward it.
-    pub jump_to_click: bool,
-}
-
-impl SystemScrollBars {
-    pub const DEFAULT: Self = Self { bars: ScrollBars::WhenScrolling, scroller_overlay: true, jump_to_click: false };
-
-    pub const fn is_overlay(self) -> bool {
-        self.bars.is_overlay(self.scroller_overlay)
-    }
-
-    pub const fn with_override(self, bars: Option<ScrollBars>) -> Self {
-        match bars {
-            Some(bars) => Self { bars, ..self },
-            None => self,
-        }
-    }
-}
-
-impl Default for SystemScrollBars {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
+pub use rune_core::system_prefs::ScrollBars;
+pub(crate) use rune_core::system_prefs::SystemScrollBars;
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_show_scroll_bars(raw: Option<&str>) -> ScrollBars {
@@ -246,6 +182,7 @@ thread_local! {
 pub(crate) struct Scope(Option<(SystemScrollBars, u64)>);
 
 pub(crate) fn scope(bars: SystemScrollBars, runtime_id: u64) -> Scope {
+    crate::ensure_el_hooks();
     Scope(VIEW_SCOPE.with(|c| c.replace(Some((bars, runtime_id)))))
 }
 
@@ -270,6 +207,7 @@ pub fn current_runtime_id() -> u64 {
 /// `org.gnome.desktop.interface` `overlay-scrolling` on Linux, [`ScrollBars::WhenScrolling`]
 /// elsewhere and headless).
 pub fn system_scroll_bars() -> ScrollBars {
+    crate::ensure_el_hooks();
     scoped().unwrap_or_else(current).bars
 }
 
@@ -383,7 +321,7 @@ pub(crate) fn notify_wm_setting_change() {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+pub(crate) fn attach_windows_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
     win::attach_ui_settings(settings);
 }
 
@@ -443,6 +381,7 @@ pub(crate) mod test_overrides {
     }
 
     pub(crate) fn set(state: SystemScrollBars) -> Guard {
+        crate::ensure_el_hooks();
         let prev = STATE.with(|c| c.replace(Some(state)));
         #[cfg(not(target_arch = "wasm32"))]
         bump();

@@ -245,16 +245,15 @@ mod native {
 
     use winit::event_loop::ActiveEventLoop;
     use winit::raw_window_handle::{RawDisplayHandle, RawWindowHandle, XcbDisplayHandle, XcbWindowHandle};
-    use x11rb::connection::Connection;
-    use x11rb::protocol::Event;
-    use x11rb::protocol::randr::ConnectionExt as _;
-    use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-    use x11rb::protocol::xproto::{
-        AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-        CreateWindowAux, EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass, WindowClass,
+    use rune_core::linux_x11::{
+        self as x11, Event, XcbConn,
+        shape::{SK, SO},
+        xproto::{
+            AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+            CreateWindowAux, EventMask, KeyButMask, PropMode, Rectangle, StackMode, VisualClass,
+            WindowClass,
+        },
     };
-    use x11rb::wrapper::ConnectionExt as _;
-    use x11rb::xcb_ffi::XCBConnection;
 
     use super::{DisplayHint, RandrMonitor, parse_xft_scale, select_monitor};
     use crate::overlay::Placement;
@@ -350,7 +349,7 @@ mod native {
         /// before `connection` closes its socket.
         watch: Option<Watch>,
         wake: Option<Waker>,
-        connection: XCBConnection,
+        connection: XcbConn,
         screen: usize,
         root: u32,
         window: u32,
@@ -379,7 +378,7 @@ mod native {
             event_loop: Option<&ActiveEventLoop>,
         ) -> Option<Self> {
             std::env::var_os("DISPLAY").filter(|display| !display.is_empty())?;
-            let (connection, screen) = XCBConnection::connect(None).ok()?;
+            let (connection, screen) = XcbConn::connect(None).ok()?;
             let version = connection.shape_query_version().ok()?.reply().ok()?;
             if (version.major_version, version.minor_version) < (1, 1) { return None; }
             let root_screen = connection.setup().roots.get(screen)?;
@@ -404,7 +403,7 @@ mod native {
             let c = &this.connection;
             c.change_property32(PropMode::REPLACE, window, kind, AtomEnum::ATOM, &[notification]).ok()?;
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, name.as_bytes()).ok()?;
-            let id = crate::tooling::app_id().unwrap_or(name);
+            let id = crate::app::app_id().unwrap_or(name);
             let class = [id.as_bytes(), b"\0", id.as_bytes(), b"\0"].concat();
             c.change_property8(PropMode::REPLACE, window, AtomEnum::WM_CLASS, AtomEnum::STRING, &class).ok()?;
             // Start unmapped with an empty input shape: a prewarmed overlay takes no clicks before
@@ -452,7 +451,7 @@ mod native {
             self.regions = None;
             let c = &self.connection;
             match input {
-                OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11rb::NONE).ok()?.check().ok(),
+                OverlayInput::All => c.shape_mask(SO::SET, SK::INPUT, self.window, 0, 0, x11::NONE).ok()?.check().ok(),
                 _ => c.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, self.window, 0, 0, &[]).ok()?.check().ok(),
             }
         }
@@ -562,7 +561,7 @@ mod native {
                     .map(|m| {
                         m.outputs
                             .iter()
-                            .map(|&out| self.connection.randr_get_output_info(out, x11rb::CURRENT_TIME).ok())
+                            .map(|&out| self.connection.randr_get_output_info(out, x11::CURRENT_TIME).ok())
                             .collect()
                     })
                     .collect()
@@ -689,7 +688,7 @@ mod native {
     }
 
     /// `Xft.dpi` from the root window's resource database, as a scale; 1 when unset.
-    fn xft_scale(connection: &XCBConnection, root: u32) -> f32 {
+    fn xft_scale(connection: &XcbConn, root: u32) -> f32 {
         let Some(reply) = connection.get_property(false, root, AtomEnum::RESOURCE_MANAGER, AtomEnum::STRING, 0, 1 << 16)
             .ok().and_then(|cookie| cookie.reply().ok()) else { return 1.0 };
         parse_xft_scale(&String::from_utf8_lossy(&reply.value))

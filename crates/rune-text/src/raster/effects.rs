@@ -7,7 +7,7 @@ use std::cell::{RefCell, RefMut};
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Cap, Join, Transform};
+use rune_svg::{Cap, Join, Transform};
 
 use super::synthetic_bold;
 use crate::atlas::fill::Residency;
@@ -349,7 +349,7 @@ pub(crate) fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<
 /// Alpha fallback for bitmap or colour glyphs (e.g. emoji) when outline extraction returns `None`.
 fn bitmap_or_color_alpha(
     color_faces: &mut crate::raster::color_glyph::ColorFaces,
-    font_data: &parley::FontData,
+    font_data: &crate::fonts::blob::FontData,
     font: &FontRef<'_>,
     coords: &[i16],
     glyph: u32,

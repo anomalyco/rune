@@ -93,12 +93,12 @@ pub(crate) fn left_to_app() -> bool {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn reduced_motion() -> bool {
-    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    rune_objc::app_kit::NSWorkspace::shared_workspace().accessibility_display_should_reduce_motion()
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn reduced_motion() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
     let mut animations: i32 = 1;
     // SAFETY: this SPI writes one BOOL to a valid, aligned local variable.
     unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut animations as *mut i32).cast(), 0) != 0 && animations == 0 }
@@ -129,26 +129,21 @@ pub(crate) fn reduced_motion() -> bool {
 /// Default double-click interval (milliseconds) when the desktop reports none.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const DEFAULT_DOUBLE_CLICK_MS: u32 = 500;
-/// Default double-click interval (seconds) when the platform reports none or headless.
-pub(crate) const DEFAULT_DOUBLE_CLICK_SECS: f64 = 0.5;
-/// Sane OS bounds for a double-click interval in seconds (matching `50..=5000` ms).
-pub(crate) const MIN_DOUBLE_CLICK_SECS: f64 = 0.05;
-pub(crate) const MAX_DOUBLE_CLICK_SECS: f64 = 5.0;
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(feature = "dbus"))
+    ))
+))]
+pub(crate) use rune_core::system_prefs::DEFAULT_DOUBLE_CLICK_SECS;
+pub(crate) use rune_core::system_prefs::sanitize_double_click_interval;
 /// Bounds for a Linux desktop's reported double-click interval (milliseconds).
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MIN_DOUBLE_CLICK_MS: u32 = 50;
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const MAX_DOUBLE_CLICK_MS: u32 = 5000;
-
-/// Sanitizes a double-click interval in seconds: finite values in `0.05..=5.0` s pass through,
-/// while NaN, infinite, non-positive, or out-of-range values fall back to `0.5` s.
-pub(crate) fn sanitize_double_click_interval(secs: f64) -> f64 {
-    if secs.is_finite() && (MIN_DOUBLE_CLICK_SECS..=MAX_DOUBLE_CLICK_SECS).contains(&secs) {
-        secs
-    } else {
-        DEFAULT_DOUBLE_CLICK_SECS
-    }
-}
 
 /// Clamps a positive millisecond double-click interval to `MIN_DOUBLE_CLICK_MS..=MAX_DOUBLE_CLICK_MS`,
 /// returning `None` for zero.
@@ -169,7 +164,7 @@ pub(crate) fn double_click_interval() -> f64 {
 #[cfg(target_os = "windows")]
 pub(crate) fn double_click_interval() -> f64 {
     // SAFETY: `GetDoubleClickTime` takes no arguments and reads the system setting.
-    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    let ms = unsafe { rune_win32::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
     sanitize_double_click_interval(f64::from(ms) / 1000.0)
 }
 
@@ -198,19 +193,19 @@ pub(crate) fn double_click_interval() -> f64 {
 #[cfg(target_os = "ios")]
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
-    fn UIAccessibilityIsReduceMotionEnabled() -> objc2::runtime::Bool;
-    fn UIAccessibilityDarkerSystemColorsEnabled() -> objc2::runtime::Bool;
-    fn UIAccessibilityIsReduceTransparencyEnabled() -> objc2::runtime::Bool;
-    fn UIAccessibilityIsBoldTextEnabled() -> objc2::runtime::Bool;
-    fn UIAccessibilityButtonShapesEnabled() -> objc2::runtime::Bool;
-    fn UIAccessibilityShouldDifferentiateWithoutColor() -> objc2::runtime::Bool;
-    fn UIAccessibilityIsInvertColorsEnabled() -> objc2::runtime::Bool;
+    fn UIAccessibilityIsReduceMotionEnabled() -> rune_objc::BOOL;
+    fn UIAccessibilityDarkerSystemColorsEnabled() -> rune_objc::BOOL;
+    fn UIAccessibilityIsReduceTransparencyEnabled() -> rune_objc::BOOL;
+    fn UIAccessibilityIsBoldTextEnabled() -> rune_objc::BOOL;
+    fn UIAccessibilityButtonShapesEnabled() -> rune_objc::BOOL;
+    fn UIAccessibilityShouldDifferentiateWithoutColor() -> rune_objc::BOOL;
+    fn UIAccessibilityIsInvertColorsEnabled() -> rune_objc::BOOL;
 }
 
 #[cfg(target_os = "ios")]
 pub(crate) fn reduced_motion() -> bool {
     // SAFETY: `UIAccessibilityIsReduceMotionEnabled` is a standard UIKit C function taking no arguments.
-    unsafe { UIAccessibilityIsReduceMotionEnabled().as_bool() }
+    unsafe { rune_objc::from_objc_bool(UIAccessibilityIsReduceMotionEnabled()) }
 }
 
 #[cfg(target_os = "android")]
@@ -254,7 +249,7 @@ pub(crate) fn increased_contrast_with(
     #[cfg(target_os = "macos")]
     {
         let _ = has_contrast;
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldIncreaseContrast()
+        rune_objc::app_kit::NSWorkspace::shared_workspace().accessibility_display_should_increase_contrast()
     }
     #[cfg(target_os = "windows")]
     { has_contrast }
@@ -277,7 +272,7 @@ pub(crate) fn increased_contrast_with(
     {
         let _ = has_contrast;
         // SAFETY: `UIAccessibilityDarkerSystemColorsEnabled` is a standard UIKit C function taking no arguments.
-        unsafe { UIAccessibilityDarkerSystemColorsEnabled().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityDarkerSystemColorsEnabled()) }
     }
     #[cfg(target_os = "android")]
     {
@@ -301,14 +296,14 @@ pub(crate) fn reduced_transparency() -> bool {
     if reduced_transparency_preset() { return true; }
     #[cfg(target_os = "macos")]
     {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency()
+        rune_objc::app_kit::NSWorkspace::shared_workspace().accessibility_display_should_reduce_transparency()
     }
     #[cfg(target_os = "windows")]
     { transparency::read_windows() }
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityIsReduceTransparencyEnabled` is a standard UIKit C function taking no arguments.
-        unsafe { UIAccessibilityIsReduceTransparencyEnabled().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityIsReduceTransparencyEnabled()) }
     }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     { crate::platform::portal_appearance::reduced_transparency() }
@@ -328,7 +323,7 @@ pub(crate) fn bold_text() -> bool {
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityIsBoldTextEnabled` is a standard UIKit C function taking no arguments.
-        unsafe { UIAccessibilityIsBoldTextEnabled().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityIsBoldTextEnabled()) }
     }
     #[cfg(not(target_os = "ios"))]
     { false }
@@ -343,24 +338,24 @@ pub(crate) fn button_shapes() -> bool {
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityButtonShapesEnabled` is a standard UIKit C function (iOS 14+).
-        unsafe { UIAccessibilityButtonShapesEnabled().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityButtonShapesEnabled()) }
     }
     #[cfg(target_os = "macos")]
     {
-        let ws = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let ws = rune_objc::app_kit::NSWorkspace::shared_workspace();
         // SAFETY: `NSWorkspace` is a live AppKit singleton; guard with `respondsToSelector:` so
         // macOS versions without `accessibilityDisplayShouldShowButtonShapes` safely return false.
         unsafe {
-            let responds: objc2::runtime::Bool = objc2::msg_send![
+            let responds: rune_objc::BOOL = rune_objc::msg_send![
                 &*ws,
-                respondsToSelector: objc2::sel!(accessibilityDisplayShouldShowButtonShapes)
+                respondsToSelector: rune_objc::sel!(accessibilityDisplayShouldShowButtonShapes)
             ];
-            if responds.as_bool() {
-                let enabled: objc2::runtime::Bool = objc2::msg_send![
+            if rune_objc::from_objc_bool(responds) {
+                let enabled: rune_objc::BOOL = rune_objc::msg_send![
                     &*ws,
                     accessibilityDisplayShouldShowButtonShapes
                 ];
-                enabled.as_bool()
+                rune_objc::from_objc_bool(enabled)
             } else {
                 false
             }
@@ -379,11 +374,16 @@ pub(crate) fn differentiate_without_color() -> bool {
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityShouldDifferentiateWithoutColor` is a standard UIKit C function (iOS 13+).
-        unsafe { UIAccessibilityShouldDifferentiateWithoutColor().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityShouldDifferentiateWithoutColor()) }
     }
     #[cfg(target_os = "macos")]
     {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldDifferentiateWithoutColor()
+        let ws = rune_objc::app_kit::NSWorkspace::shared_workspace();
+        // SAFETY: `NSWorkspace` is a live AppKit singleton; `accessibilityDisplayShouldDifferentiateWithoutColor` returns `BOOL`.
+        let enabled: rune_objc::BOOL = unsafe {
+            rune_objc::msg_send![&*ws, accessibilityDisplayShouldDifferentiateWithoutColor]
+        };
+        rune_objc::from_objc_bool(enabled)
     }
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     { false }
@@ -397,36 +397,22 @@ pub(crate) fn invert_colors() -> bool {
     #[cfg(target_os = "ios")]
     {
         // SAFETY: `UIAccessibilityIsInvertColorsEnabled` is a standard UIKit C function (iOS 4+).
-        unsafe { UIAccessibilityIsInvertColorsEnabled().as_bool() }
+        unsafe { rune_objc::from_objc_bool(UIAccessibilityIsInvertColorsEnabled()) }
     }
     #[cfg(target_os = "macos")]
     {
-        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldInvertColors()
+        let ws = rune_objc::app_kit::NSWorkspace::shared_workspace();
+        // SAFETY: `NSWorkspace` is a live AppKit singleton; `accessibilityDisplayShouldInvertColors` returns `BOOL`.
+        let enabled: rune_objc::BOOL = unsafe {
+            rune_objc::msg_send![&*ws, accessibilityDisplayShouldInvertColors]
+        };
+        rune_objc::from_objc_bool(enabled)
     }
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]
     { false }
 }
 
-/// The colours a system contrast theme asks every app to paint with (Windows' Contrast themes,
-/// CSS `forced-colors`' system colours), in linear sRGB as Rune's colours are.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SystemContrast {
-    /// A window's ground (`Canvas`, `COLOR_WINDOW`).
-    pub window: crate::Color,
-    /// Text on it (`CanvasText`, `COLOR_WINDOWTEXT`).
-    pub text: crate::Color,
-    /// A selection, a focus ring, a checked control (`Highlight`, `COLOR_HIGHLIGHT`).
-    pub highlight: crate::Color,
-    /// Text on [`Self::highlight`] (`HighlightText`, `COLOR_HIGHLIGHTTEXT`).
-    pub highlight_text: crate::Color,
-    /// Disabled text (`GrayText`, `COLOR_GRAYTEXT`).
-    pub disabled: crate::Color,
-    /// A button's face and text (`ButtonFace`, `ButtonText`).
-    pub button: crate::Color,
-    pub button_text: crate::Color,
-    /// A link (`LinkText`, `COLOR_HOTLIGHT`).
-    pub link: crate::Color,
-}
+pub use rune_core::system_prefs::SystemContrast;
 
 /// The system's contrast theme, when one is on (Windows: Settings > Accessibility > Contrast
 /// themes). Read when a window or overlay opens and when Windows says its settings or colours changed.
@@ -435,9 +421,9 @@ pub(crate) fn contrast() -> Option<SystemContrast> {
     #[cfg(test)]
     if let Some(v) = test_overrides::contrast() { return v; }
     if let Some(preset) = contrast_preset() { return Some(preset); }
-    use windows_sys::Win32::Graphics::Gdi::GetSysColor;
-    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    use rune_win32::Win32::Graphics::Gdi::GetSysColor;
+    use rune_win32::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW};
     let mut hc = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
     // SAFETY: SPI_GETHIGHCONTRAST fills a HIGHCONTRASTW whose size it is told.
     let read = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) } != 0;
@@ -577,8 +563,16 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
 /// and lists, as in AppKit. Windows and Linux always Tab through every control.
 #[cfg(target_os = "macos")]
 pub(crate) fn full_keyboard_access() -> bool {
-    objc2::MainThreadMarker::new()
-        .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled())
+    if !rune_objc::foundation::NSThread::is_main_thread() {
+        return false;
+    }
+    // SAFETY: verified main thread above; `NSApplication.sharedApplication` is a live AppKit
+    // singleton and `isFullKeyboardAccessEnabled` returns `BOOL`.
+    let enabled: rune_objc::BOOL = unsafe {
+        let app = rune_objc::app_kit::NSApplication::shared_application();
+        rune_objc::msg_send![&*app, isFullKeyboardAccessEnabled]
+    };
+    rune_objc::from_objc_bool(enabled)
 }
 
 #[cfg(not(target_os = "macos"))]

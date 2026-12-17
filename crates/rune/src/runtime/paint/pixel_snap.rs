@@ -176,7 +176,7 @@ impl Glide {
     /// Edge `k`'s correction with `m` px left to travel. Past the start (a retarget that carries
     /// it further away) it holds the starting correction.
     fn at(&self, k: usize, to: f32, m: f32, follow: f32) -> f32 {
-        to + (self.from[k] - to) * self.left(k, m, follow)
+        quantize_px(to + (self.from[k] - to) * self.left(k, m, follow))
     }
 
     /// How much of edge `k`'s glide is left, 1 to 0. An edge that doesn't move goes with its

@@ -2,6 +2,15 @@
 use super::*;
 
 impl RuntimeCore {
+    #[inline]
+    fn highlight_node_secure(&self, nodes: &[Node], i: usize) -> bool {
+        if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
+            self.tree.node_is_secure(i)
+        } else {
+            types::TreeState::node_is_secure_in(nodes, i)
+        }
+    }
+
     /// Node `i`'s highlight line boxes in window points (x0, y0, x1, y1) for border box `rect`.
     pub(in crate::runtime) fn highlight_boxes(&self, i: usize, rect: [f32; 4]) -> Vec<(usize, [f32; 4])> {
         self.highlight_boxes_in(&self.tree.nodes, i, rect, self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
@@ -63,13 +72,13 @@ impl RuntimeCore {
         #[cfg(test)]
         super::links::note_span_box_query();
         let bb = flow.caret(drawn_byte, h.caret_affinity(), style.width * s);
-        let line_h_px = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let line_h_px = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let px = s / z;
-        let unshifted_x = bb.x0 as f32 / px;
+        let unshifted_x = bb.x0 / px;
         let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
         let x0 = ox + local_x;
         let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
-            oy * s + bb.y0 as f32 * z,
+            oy * s + bb.y0 * z,
             line_h_px * z,
             z,
             s,
@@ -89,7 +98,7 @@ impl RuntimeCore {
     ) -> Vec<(usize, [f32; 4])> {
         let n = &nodes[i];
         let Some(spec) = n.text_spec() else { return Vec::new() };
-        if spec.cold.highlights.is_empty() || n.is_secure() { return Vec::new(); }
+        if spec.cold.highlights.is_empty() || self.highlight_node_secure(nodes, i) { return Vec::new(); }
         let mut ranges = Vec::new();
         let mut carets = Vec::new();
         for (k, h) in spec.cold.highlights.iter().enumerate() {
@@ -124,7 +133,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !n.is_secure()) else { return };
+            let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) else { return };
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -170,7 +179,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
             if !super::in_scope(&n.path, scope) {
                 return;
             }
@@ -201,7 +210,7 @@ impl RuntimeCore {
         let mut union: Option<[f32; 4]> = None;
         let mut visit = |i: usize| {
             let n = &nodes[i];
-            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !n.is_secure()) { return; }
+            if !n.text().is_some_and(|t| !t.cold.highlights.is_empty() && !self.highlight_node_secure(nodes, i)) { return; }
             if !in_subtree(&n.path) || self.subtree_exiting(i) || self.subtree_unmounted(i) { return; }
             for (_, r) in self.highlight_boxes_where(nodes, i, n.target, 1.0, |_, h| {
                 h.key.as_deref().is_some_and(|hkey| crate::flight::selects_under(key, &n.path, hkey))
@@ -278,15 +287,33 @@ impl RuntimeCore {
     /// Owning text node and first drawn line box `[x0, y0, x1, y1]` (in points) of the highlight
     /// keyed `key`.
     pub(in crate::runtime) fn find_highlight_box(&self, key: &str) -> Option<(usize, [f32; 4])> {
-        (0..self.tree.nodes.len()).filter(|&i| !self.subtree_exiting(i)).find_map(|i| {
-            let n = &self.tree.nodes[i];
-            let k = n.text()?.cold.highlights.iter().position(|h| {
-                h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk))
-            })?;
-            let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            let (_, r) = self.highlight_boxes_where(&self.tree.nodes, i, self.drawn_box(i), z, |j, _| j == k).into_iter().next()?;
-            Some((i, r))
-        })
+        (0..self.tree.nodes.len())
+            .filter(|&i| {
+                !self.subtree_exiting(i)
+                    && !self.subtree_unmounted(i)
+                    && !self.tree.node_is_secure(i)
+            })
+            .find_map(|i| {
+                let n = &self.tree.nodes[i];
+                let highlights = &n.text()?.cold.highlights;
+                let mut layout = None;
+                for (k, h) in highlights.iter().enumerate() {
+                    if !h.key.as_deref().is_some_and(|hk| crate::flight::selects_under(key, &n.path, hk)) {
+                        continue;
+                    }
+                    let (rect, z) = *layout.get_or_insert_with(|| {
+                        (self.drawn_box(i), self.paint.drawn_scale.get(i).copied().unwrap_or(1.0))
+                    });
+                    if let Some((_, r)) = self
+                        .highlight_boxes_where(&self.tree.nodes, i, rect, z, |j, _| j == k)
+                        .into_iter()
+                        .next()
+                    {
+                        return Some((i, r));
+                    }
+                }
+                None
+            })
     }
 
     /// Centre of the first drawn line box of the highlight keyed `key`, in points.
@@ -399,7 +426,7 @@ pub(super) fn push_replaced_inline_boxes(
         for li in piece.line_range() {
             let Some(line) = piece.layout.get(li) else { continue };
             for item in line.items() {
-                let parley::PositionedLayoutItem::InlineBox(ib) = item else { continue };
+                let crate::text::PositionedItem::InlineBox(ib) = item else { continue };
                 if ib.id & crate::text::INLINE_BOX == 0 || ib.width <= 0.0 {
                     continue;
                 }

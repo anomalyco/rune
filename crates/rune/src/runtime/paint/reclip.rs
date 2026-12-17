@@ -37,7 +37,7 @@ pub(super) fn changed_edges(old_c: [f32; 4], new_c: [f32; 4], old_pc: [f32; 4], 
 pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
-            || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
+            || rt.tree.nodes[i].parent().is_some_and(|p| crate::runtime::scroll::edge::sticky_band_for(&rt.scroll.sticky_bands, p).is_some()))
 }
 
 /// Bitmask of inherited hit or paint fade-origin edges that changed: bit `e` = edge `e` (0=L, 1=T, 2=R, 3=B).
@@ -238,6 +238,26 @@ impl super::PaintRec {
     #[inline(always)]
     pub(super) fn set_text_elided(&mut self, elided: bool) {
         if elided { self.flags |= super::REC_FLAG_TEXT_ELIDED; } else { self.flags &= !super::REC_FLAG_TEXT_ELIDED; }
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn has_marker(self) -> bool {
+        (self.flags & super::REC_FLAG_HAS_MARKER) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_has_marker(&mut self, has_marker: bool) {
+        if has_marker { self.flags |= super::REC_FLAG_HAS_MARKER; } else { self.flags &= !super::REC_FLAG_HAS_MARKER; }
+    }
+
+    #[inline(always)]
+    pub(super) fn sub_err(self) -> bool {
+        (self.flags & super::REC_FLAG_SUB_ERR) != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn set_sub_err(&mut self, sub_err: bool) {
+        if sub_err { self.flags |= super::REC_FLAG_SUB_ERR; } else { self.flags &= !super::REC_FLAG_SUB_ERR; }
     }
 
     #[inline(always)]

@@ -4,7 +4,6 @@
 pub(crate) mod fill;
 #[doc(hidden)]
 pub mod fill_bench;
-pub(crate) mod glyph_cache;
 pub(crate) mod glyph_emit;
 pub(crate) mod path_emit;
 pub mod mask_cache;
@@ -22,7 +21,9 @@ use shelf::Shelf;
 pub use sparse::AtlasBacking;
 use sparse::{SparsePage, clamp_rows, mark_dirty, union_rows};
 
-pub const ATLAS_SIZE: u32 = 2048;
+pub use rune_paint::atlas::ATLAS_SIZE;
+/// Monotonic unique identity generator for each [`Atlas`] instance (`0` is reserved as unowned).
+static NEXT_ATLAS_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Initial CPU backing rows allocated on a glyph atlas page's first mask (2048 × 128 = 256 KiB);
 /// grows in power-of-two row steps up to [`ATLAS_SIZE`] (4 MiB) as shelves fill.
 pub(crate) const ATLAS_CPU_START_ROWS: u32 = 128;
@@ -80,7 +81,7 @@ pub(super) struct AtlasGlyph {
 }
 
 // Keeping `lcd: bool` separate preserves its niche so `Option<AtlasGlyph>` (`Atlas::icons`) stays
-// 14 B and `Residency` stays 44 B; `GlyphCache` packs masks into 12 B inside 32 B `Glyph`s.
+// 14 B and `Residency` stays 44 B; inline `BrokenParagraph` packs masks into 8 B `Cell<PackedMask>` slots.
 const _: () = assert!(size_of::<AtlasGlyph>() == 14);
 const _: () = assert!(size_of::<Option<AtlasGlyph>>() == 14);
 const _: () = assert!(size_of::<Residency>() == 44);
@@ -250,6 +251,9 @@ pub struct Atlas {
     /// Secondary and overflow shelf pages (`page >= 1` lives at `pages[page - 1]`).
     #[doc(hidden)]
     pub pages: Vec<AtlasPage>,
+    /// Unique monotonic identity for this atlas instance so inline [`BrokenParagraph`] masks
+    /// never reuse placements or color indices across distinct [`TextSystem`] instances.
+    pub(crate) owner_id: u64,
     pub(crate) resets: u64,
     pub(crate) rasterized: u64,
     missed: u64,
@@ -470,6 +474,12 @@ impl Atlas {
         self.clock.wrapping_sub(self.page_clock)
     }
 
+    /// Advances `clock` (and therefore `global_clock()`) so inline `BrokenParagraph` masks
+    /// re-resolve against `self.map` on next paint without dropping atlas pages.
+    pub(crate) fn bump_global_clock(&mut self) {
+        self.clock = self.clock.wrapping_add(1);
+    }
+
     /// Snapshot of all per-page eviction generations (`0` for absent pages).
     #[doc(hidden)]
     #[inline]
@@ -524,6 +534,7 @@ impl Atlas {
             resident_caches: HashMap::new(),
             resident_cache_tiles: HashMap::new(),
             pages: Vec::new(),
+            owner_id: NEXT_ATLAS_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             resets: 0,
             rasterized: 0,
             missed: 0,

@@ -6,9 +6,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[cfg(test)]
-use objc2::rc::Retained;
+use rune_objc::Retained;
 #[cfg(test)]
-use objc2_app_kit::NSView;
+use rune_objc::app_kit::NSView;
 
 use crate::system_material::PresentFlag;
 
@@ -351,18 +351,12 @@ impl NativeViews {
 
     #[cfg(test)]
     pub(in crate::native_view) fn host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).host_view())
+        self.inner.borrow().as_deref().and_then(|inner| downcast_ref(inner).host_view())
     }
 
     #[cfg(test)]
     pub(in crate::native_view) fn under_host_view(&self) -> Option<Retained<NSView>> {
-        self.inner
-            .borrow()
-            .as_deref()
-            .and_then(|inner| downcast_ref(inner).under_host_view())
+        self.inner.borrow().as_deref().and_then(|inner| downcast_ref(inner).under_host_view())
     }
 
     #[cfg(test)]

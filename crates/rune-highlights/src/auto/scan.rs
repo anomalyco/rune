@@ -4,6 +4,7 @@ use std::num::NonZeroU8;
 
 use crate::Token;
 
+use super::quotes::{char_literal_end_at, is_word_char_before};
 use super::{
     AutoRun, BUILTIN_CONSTANTS, BUILTIN_TYPES, CONTROL_KEYWORDS, KEYWORDS, LexCtx, LineState,
     PREPROC_DIRECTIVES, ScanState, TOK_COMMENT, TOK_COMMENT_DOC, TOK_CONSTANT,
@@ -79,7 +80,7 @@ pub(super) fn scan_ident_from(line: &str, start: usize) -> usize {
             i += 1;
         } else if b >= 0x80 {
             let ch = line[i..].chars().next().unwrap_or('\0');
-            if unicode_ident::is_xid_continue(ch) {
+            if rune_unicode::is_xid_continue(ch) {
                 i += ch.len_utf8();
             } else {
                 break;
@@ -102,7 +103,7 @@ pub(super) fn scan_strict_ident(line: &str, start: usize) -> usize {
         scan_ascii_or_unicode_ident(line, start)
     } else if b >= 0x80 {
         let ch = line[start..].chars().next().unwrap_or('\0');
-        if unicode_ident::is_xid_start(ch) {
+        if rune_unicode::is_xid_start(ch) {
             scan_ident_from(line, start + ch.len_utf8())
         } else {
             start
@@ -157,7 +158,54 @@ pub(super) fn scan_block_comment(
 const MAX_ATTR_SCAN: usize = 512;
 const MAX_ATTR_DEPTH: u32 = 8;
 
-pub(super) fn try_hash_attribute(bytes: &[u8], i: usize, ctx: &mut LexCtx) -> Option<usize> {
+#[inline]
+fn can_start_raw_string(line: &str, r_at: usize) -> bool {
+    if !is_word_char_before(line, r_at) {
+        return true;
+    }
+    matches!(line.as_bytes()[r_at - 1], b'b' | b'c') && !is_word_char_before(line, r_at - 1)
+}
+
+fn scan_attr_raw_string(bytes: &[u8], r_at: usize, limit: usize) -> Option<usize> {
+    let mut hashes = 0usize;
+    while hashes <= u8::MAX as usize
+        && r_at + 1 + hashes < limit
+        && bytes[r_at + 1 + hashes] == b'#'
+    {
+        hashes += 1;
+    }
+    if hashes > u8::MAX as usize
+        || r_at + 1 + hashes >= limit
+        || bytes[r_at + 1 + hashes] != b'"'
+    {
+        return None;
+    }
+    let mut k = r_at + 2 + hashes;
+    #[cfg(test)]
+    super::record_scan_ops(hashes + 1);
+    while k < limit {
+        #[cfg(test)]
+        super::record_scan_ops(1);
+        if bytes[k] == b'"' {
+            let mut got = 0usize;
+            while got < hashes && k + 1 + got < limit && bytes[k + 1 + got] == b'#' {
+                got += 1;
+            }
+            #[cfg(test)]
+            super::record_scan_ops(got);
+            if got == hashes {
+                return Some(k + 1 + hashes);
+            }
+            k += 1 + got;
+        } else {
+            k += 1;
+        }
+    }
+    Some(limit)
+}
+
+pub(super) fn try_hash_attribute(line: &str, i: usize, ctx: &mut LexCtx) -> Option<usize> {
+    let bytes = line.as_bytes();
     let bracket_at = if bytes.get(i + 1) == Some(&b'[') {
         i + 1
     } else if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') {
@@ -193,6 +241,42 @@ pub(super) fn try_hash_attribute(bytes: &[u8], i: usize, ctx: &mut LexCtx) -> Op
             } else {
                 match b {
                     b'"' => in_str = true,
+                    b'/' if j + 1 < limit && bytes[j + 1] == b'/' => break,
+                    b'/' if j + 1 < limit && bytes[j + 1] == b'*' => {
+                        let mut cdepth = 1u32;
+                        j += 2;
+                        while j + 1 < limit && cdepth > 0 {
+                            #[cfg(test)]
+                            super::record_scan_ops(1);
+                            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                                cdepth = cdepth.saturating_add(1);
+                                j += 2;
+                            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                                cdepth -= 1;
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if cdepth > 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    b'\'' => {
+                        if let Some(lit_end) = char_literal_end_at(line, j)
+                            && lit_end <= limit
+                        {
+                            j = lit_end;
+                            continue;
+                        }
+                    }
+                    b'r' if can_start_raw_string(line, j) => {
+                        if let Some(raw_end) = scan_attr_raw_string(bytes, j, limit) {
+                            j = raw_end;
+                            continue;
+                        }
+                    }
                     b'#' if bytes.get(j + 1) == Some(&b'[') => break,
                     b'[' => {
                         depth += 1;

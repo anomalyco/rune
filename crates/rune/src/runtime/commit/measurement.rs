@@ -38,6 +38,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     pub(in crate::runtime) shader_statuses: cx::shader_status::ShaderStatusCell,
     pub(in crate::runtime) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(in crate::runtime) shortcuts_inhibit_status: Rc<std::cell::Cell<crate::ShortcutsInhibitStatus>>,
     pub(in crate::runtime) clock_generation: Rc<std::cell::Cell<u64>>,
     pub(in crate::runtime) wall_now_ns: Rc<std::cell::Cell<i128>>,
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -51,6 +52,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) window_backdrop_supported: u8,
     pub(in crate::runtime) renderer_kind: crate::RendererKind,
     pub(in crate::runtime) render_tier: Option<crate::RenderTier>,
+    pub(in crate::runtime) gpu_adapter_info: Option<std::sync::Arc<rune_core::AdapterInfo>>,
     /// Caption buttons drawn over the view's root.
     pub(in crate::runtime) caption: Option<crate::titlebar::Caption>,
     /// Resolved dark/light polarity for default own-frame caption button symbols.
@@ -90,6 +92,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     pub(in crate::runtime) tables: &'a mut types::NodeTables,
     pub(in crate::runtime) memo: &'a mut crate::memo::MemoCache,
+    pub(in crate::runtime) memo_reuse: &'a mut memo_reuse::MemoReuseCache,
     pub(in crate::runtime) next_id: &'a mut u64,
     pub(in crate::runtime) scrolls: &'a mut HashMap<NodeId, ScrollState>,
     pub(in crate::runtime) scroll_requests: &'a scroll::requests::Requests,
@@ -119,6 +122,8 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
     /// Active `RetainedRegion` splice rollback journal (`None` outside virtual splices).
     pub(in crate::runtime::commit) splice_undo: Option<retained::VirtualSpliceCheckpoint>,
+    /// True once `window_tree_axis` visits a subtree containing a virtual list this pass.
+    pub(in crate::runtime::commit) windowed_pass: bool,
     pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: cx::WindowSizeRead,
@@ -130,6 +135,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) edr_headroom_read: bool,
     pub(in crate::runtime) shader_status_reads: Vec<u64>,
     pub(in crate::runtime) network_status_read: bool,
+    pub(in crate::runtime) shortcuts_inhibit_status_read: bool,
     pub(in crate::runtime) clock_generation_read: bool,
     pub(in crate::runtime) view_wall_wake: Option<i128>,
     pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
@@ -140,6 +146,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) layout_seen: layout_read::LayoutRects,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, apply_scratch::ReleasedLayoutId)>>,
+    pub(in crate::runtime) departing_glides: &'a mut crate::runtime::motion::tracks::DepartingGlides,
     pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
     pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
     pub(in crate::runtime) reflow_widths: Option<&'a HashMap<NodeId, tracks::ReflowState>>,
@@ -172,5 +179,16 @@ impl Measurement<'_> {
         if let Some(slot) = self.view_reads.as_deref_mut() {
             *slot = None;
         }
+    }
+
+    /// Restores `memo` from an ended scope and evicts any runtime reuse spans whose `Built::id`
+    /// was superseded during that scope.
+    #[inline]
+    pub(super) fn restore_memo(&mut self, mut memo: crate::memo::MemoCache) {
+        if !memo.dead_built_ids().is_empty() {
+            self.memo_reuse.evict_built_ids(memo.dead_built_ids());
+            memo.clear_dead_built_ids();
+        }
+        *self.memo = memo;
     }
 }

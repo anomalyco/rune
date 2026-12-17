@@ -20,12 +20,16 @@ pub(crate) struct PendingIsland {
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
     pub(super) srgb_blend: bool,
+    pub(super) prewarm_effects: crate::PrewarmEffects,
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) confirm_leave: bool,
     pub(super) ambient_period: Option<std::time::Duration>,
     pub(super) unfocused_period: Option<std::time::Duration>,
+    pub(super) rest_after: std::time::Duration,
+    pub(super) web_idle_surface_reconfigure: Option<std::time::Duration>,
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) gpu: Option<crate::render::Gpu>,
@@ -94,12 +98,19 @@ pub(crate) fn pending_from_app<S: 'static>(
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
     let srgb_blend = app.runtime.srgb_blend;
+    let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
+        app.prewarm_effects,
+        app.prewarm_effects_explicit,
+    );
     let click_through_empty = app.click_through_empty;
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
+    let inhibit_shortcuts = app.inhibit_shortcuts;
     let confirm_leave = app.confirm_leave;
     let ambient_period = app.ambient_period;
     let unfocused_period = app.unfocused_period;
+    let rest_after = app.window_options.rest_after_override().unwrap_or(app.rest_after);
+    let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
     let cpu_first = app.cpu_first;
     let gpu_loss_policy = app.gpu_loss_policy;
     let gpu = app.gpu.take();
@@ -123,6 +134,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         Some(window_key.clone()),
         automation,
         keep_awake,
+        inhibit_shortcuts,
         #[cfg(debug_assertions)]
         restore_key,
     );
@@ -135,12 +147,16 @@ pub(crate) fn pending_from_app<S: 'static>(
         fit_height,
         transparent,
         srgb_blend,
+        prewarm_effects,
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave,
         ambient_period,
         unfocused_period,
+        rest_after,
+        web_idle_surface_reconfigure,
         cpu_first,
         gpu_loss_policy,
         gpu,
@@ -176,9 +192,12 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
     let srgb_blend = defaults.srgb_blend;
+    let prewarm_effects = defaults.prewarm_effects;
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
+    let inhibit_shortcuts = defaults.inhibit_shortcuts;
+    let web_idle_surface_reconfigure = island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
     let cpu_first = super::super::web_math::cpu_canvas::resolve_island_cpu_first(island.cpu_first, defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =
@@ -224,12 +243,16 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         fit_height,
         transparent,
         srgb_blend,
+        prewarm_effects,
         click_through_empty,
         preserve_host_focus,
         keep_awake,
+        inhibit_shortcuts,
         confirm_leave: false,
         ambient_period: None,
         unfocused_period: None,
+        rest_after: crate::window::rest::REST_AFTER,
+        web_idle_surface_reconfigure,
         cpu_first,
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         gpu: None,
@@ -262,6 +285,8 @@ pub fn mount_island<S: 'static>(
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     super::super::panic_hook::install();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    crate::time::install_browser_clock();
     super::super::segmenter::install();
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;

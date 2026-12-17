@@ -38,10 +38,10 @@ fn display_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize)
         .next()
         .unwrap_or_else(|| panic!("no box for {start}..{end} on {key:?}"));
     [
-        ox + bb.x0 as f32 / px - scroll_x,
-        oy + bb.y0 as f32 / px,
-        ox + bb.x1 as f32 / px - scroll_x,
-        oy + bb.y1 as f32 / px,
+        ox + bb.x0 / px - scroll_x,
+        oy + bb.y0 / px,
+        ox + bb.x1 / px - scroll_x,
+        oy + bb.y1 / px,
     ]
 }
 

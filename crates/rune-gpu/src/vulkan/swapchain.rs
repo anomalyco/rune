@@ -2,117 +2,72 @@
 //! one-shot acquire timeouts, Android `VK_SUBOPTIMAL_KHR` pass-through, frame-bound semaphore
 //! pairing, discard semaphore consumption, and device-lost-safe RAII teardown (P0-6, P0-7, P1-3, P1-10).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use ash::vk;
+use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
-use super::sync::{RetainedObject, VulkanQueue};
-use crate::types::{
-    CompositeAlphaMode, Extent3d, PresentMode, SurfaceColorSpace, SurfaceConfiguration,
-    SurfaceStatus, TextureFormat,
+use super::surface::VulkanSurfaceHandle;
+use super::sync::{RetainedObject, VulkanQueue, submit_empty_drain};
+use crate::types::{Extent3d, SurfaceConfiguration, SurfaceStatus, TextureFormat};
+
+#[path = "swapchain_policy.rs"]
+mod policy;
+
+pub use self::policy::{
+    PresentRects, PresentRectsMode, clamp_present_rect, select_pre_transform, select_present_mode,
 };
+pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
+use self::policy::{normalize_suboptimal, select_composite_alpha, surface_color_space_to_vk};
 
-/// Clamps a `[left, top, right, bottom]` pixel rectangle to `extent`, returning `None` if empty.
-#[must_use]
-pub fn clamp_present_rect(rect: [i32; 4], extent: vk::Extent2D) -> Option<vk::RectLayerKHR> {
-    let max_w = i32::try_from(extent.width).unwrap_or(i32::MAX);
-    let max_h = i32::try_from(extent.height).unwrap_or(i32::MAX);
-    let x0 = rect[0].clamp(0, max_w);
-    let y0 = rect[1].clamp(0, max_h);
-    let x1 = rect[2].clamp(0, max_w);
-    let y1 = rect[3].clamp(0, max_h);
-    if x1 <= x0 || y1 <= y0 { return None; }
-    Some(vk::RectLayerKHR {
-        offset: vk::Offset2D { x: x0, y: y0 },
-        extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
-        layer: 0,
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PresentRectsMode {
-    Unsupported,
-    AwaitingWholePresent,
-    Ready,
-}
-
-#[derive(Clone, Debug)]
-pub struct PresentRects {
-    mode: PresentRectsMode,
-    extent: vk::Extent2D,
-    rects: Vec<vk::RectLayerKHR>,
-}
-
-impl PresentRects {
-    #[must_use]
-    pub fn new(supported: bool, extent: vk::Extent2D) -> Self {
-        Self {
-            mode: if supported { PresentRectsMode::AwaitingWholePresent } else { PresentRectsMode::Unsupported },
-            extent,
-            rects: Vec::new(),
-        }
-    }
-
-    #[must_use] pub const fn mode(&self) -> PresentRectsMode { self.mode }
-    #[must_use] pub const fn supported(&self) -> bool { !matches!(self.mode, PresentRectsMode::Unsupported) }
-
-    pub fn set(&mut self, rects: &[[i32; 4]]) {
-        self.rects.clear();
-        if !self.supported() { return; }
-        for &rect in rects {
-            if let Some(clamped) = clamp_present_rect(rect, self.extent) {
-                self.rects.push(clamped);
-            }
-        }
-    }
-
-    pub fn on_acquire(&mut self) { self.rects.clear(); }
-    pub fn on_discard(&mut self) { self.rects.clear(); }
-
-    pub fn take_for_present(&mut self) -> Vec<vk::RectLayerKHR> {
-        let rects = core::mem::take(&mut self.rects);
-        match self.mode {
-            PresentRectsMode::Ready => rects,
-            PresentRectsMode::Unsupported | PresentRectsMode::AwaitingWholePresent => Vec::new(),
-        }
-    }
-
-    pub fn on_present_result(&mut self, ok: bool) {
-        if self.mode == PresentRectsMode::Unsupported { return; }
-        self.mode = if ok { PresentRectsMode::Ready } else { PresentRectsMode::AwaitingWholePresent };
-    }
-}
-
-pub(crate) struct AcquireSemSlot {
-    pub(crate) acquire: vk::Semaphore,
+pub(crate) struct BinarySemSlot {
+    pub(crate) raw: vk::Semaphore,
     pub(crate) previously_used_serial: u64,
+    pub(crate) poisoned: bool,
+}
+
+impl BinarySemSlot {
+    pub(crate) const fn new(raw: vk::Semaphore) -> Self {
+        Self { raw, previously_used_serial: 0, poisoned: false }
+    }
 }
 
 /// Cycle-free raw handles detached when a `SwapchainGeneration` retires (P0-6, P1-4).
+///
+/// `surface_handle` is held last and explicitly dropped only after `vkDestroySwapchainKHR` so
+/// `vkDestroySurfaceKHR` can never outrace concurrent swapchain destruction.
 pub struct SwapchainRetired {
     pub(crate) raw: vk::SwapchainKHR,
     pub(crate) views: Vec<vk::ImageView>,
     pub(crate) semaphores: Vec<vk::Semaphore>,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainRetired {
+    #[inline]
+    pub(crate) fn surface_raw(&self) -> vk::SurfaceKHR {
+        self.surface_handle.raw
+    }
+
     pub(crate) fn destroy(self, shared: &VulkanDeviceShared) {
-        for view in self.views {
+        let Self { raw, views, semaphores, surface_handle } = self;
+        for view in views {
             // SAFETY: all submissions referencing this swapchain generation have completed.
-            unsafe { shared.raw.destroy_image_view(view, None) };
+            unsafe { shared.raw.destroy_image_view(view) };
         }
-        for sem in self.semaphores {
+        for sem in semaphores {
             // SAFETY: all submissions referencing this swapchain generation have completed.
-            unsafe { shared.raw.destroy_semaphore(sem, None) };
+            unsafe { shared.raw.destroy_semaphore(sem) };
         }
-        if self.raw != vk::SwapchainKHR::null() {
-            // SAFETY: all acquired textures and submissions referencing `self.raw` have finished.
-            unsafe { shared.swapchain_loader.destroy_swapchain(self.raw, None) };
+        if raw != vk::SwapchainKHR::null() {
+            // SAFETY: all acquired textures and submissions referencing `raw` have finished, and
+            // `surface_handle` keeps the parent `VkSurfaceKHR` alive across this call.
+            unsafe { shared.raw.destroy_swapchain(raw) };
         }
+        drop(surface_handle);
     }
 }
 
@@ -124,10 +79,14 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) extent: vk::Extent2D,
     pub(crate) images: Vec<vk::Image>,
     pub(crate) views: Vec<vk::ImageView>,
-    pub(crate) acquire_semaphores: Vec<Mutex<AcquireSemSlot>>,
-    pub(crate) present_semaphores: Vec<vk::Semaphore>,
+    pub(crate) acquire_semaphores: Vec<Mutex<BinarySemSlot>>,
+    pub(crate) present_semaphores: Vec<Mutex<BinarySemSlot>>,
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) has_presented: AtomicBool,
+    pub(crate) needs_recreate: AtomicBool,
+    pub(crate) defer_retire: AtomicBool,
+    pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
 }
 
 impl SwapchainGeneration {
@@ -153,17 +112,25 @@ impl Drop for SwapchainGeneration {
     fn drop(&mut self) {
         let mut sems = Vec::with_capacity(self.acquire_semaphores.len() + self.present_semaphores.len());
         for slot in &self.acquire_semaphores {
-            let s = lock_unpoison(slot).acquire;
+            let s = lock_unpoison(slot).raw;
             if s != vk::Semaphore::null() { sems.push(s); }
         }
-        sems.append(&mut self.present_semaphores);
+        for slot in &self.present_semaphores {
+            let s = lock_unpoison(slot).raw;
+            if s != vk::Semaphore::null() { sems.push(s); }
+        }
         let retired = SwapchainRetired {
             raw: core::mem::replace(&mut self.raw, vk::SwapchainKHR::null()),
             views: core::mem::take(&mut self.views),
             semaphores: sems,
+            surface_handle: Arc::clone(&self.surface_handle),
         };
-        let used = self.last_used_serial.load(Ordering::Acquire);
-        self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        if self.defer_retire.load(Ordering::Acquire) {
+            self.device.sync.defer_retire(&self.device, RetainedObject::SwapchainGen(retired));
+        } else {
+            let used = self.last_used_serial.load(Ordering::Acquire);
+            self.device.sync.retire_at(&self.device, used, RetainedObject::SwapchainGen(retired));
+        }
     }
 }
 
@@ -179,15 +146,15 @@ impl Drop for SwapchainBuildGuard<'_> {
     fn drop(&mut self) {
         for v in self.views.drain(..) {
             // SAFETY: error-path teardown of freshly created views.
-            unsafe { self.device.raw.destroy_image_view(v, None) };
+            unsafe { self.device.raw.destroy_image_view(v) };
         }
         for s in self.semaphores.drain(..) {
             // SAFETY: error-path teardown of freshly created semaphores.
-            unsafe { self.device.raw.destroy_semaphore(s, None) };
+            unsafe { self.device.raw.destroy_semaphore(s) };
         }
         if self.raw != vk::SwapchainKHR::null() {
             // SAFETY: error-path teardown of freshly created swapchain.
-            unsafe { self.device.swapchain_loader.destroy_swapchain(self.raw, None) };
+            unsafe { self.device.raw.destroy_swapchain(self.raw) };
         }
     }
 }
@@ -207,7 +174,7 @@ pub struct VulkanSurfaceTexture {
     pub(crate) suboptimal: bool,
     pub(crate) acquire_consumed: bool,
     pub(crate) present_signaled: bool,
-    pub(crate) presented_or_discarded: bool,
+    pub(crate) presented: bool,
 }
 
 impl VulkanSurfaceTexture {
@@ -222,140 +189,177 @@ impl VulkanSurfaceTexture {
 
     #[must_use]
     pub fn acquire_semaphore(&self) -> vk::Semaphore {
-        lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx]).acquire
+        lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx]).raw
     }
 
     #[must_use]
     pub fn present_semaphore(&self) -> vk::Semaphore {
-        self.generation.present_semaphores[self.index as usize]
+        lock_unpoison(&self.generation.present_semaphores[self.index as usize]).raw
     }
 
-    pub(crate) fn record_layout_barrier(&self, raw: &ash::Device, cmd: vk::CommandBuffer, new: vk::ImageLayout) -> bool {
+    pub(crate) fn record_layout_barrier(&self, raw: &vk::Device, cmd: vk::CommandBuffer, new: vk::ImageLayout) -> bool {
         let old = self.generation.image_layout(self.index);
         let src = super::state_for_layout(old);
         let dst = super::state_for_layout(new);
         if old == new && !src.has_write_access() { return false; }
-        let barrier = vk::ImageMemoryBarrier::default()
-            .src_access_mask(src.access)
-            .dst_access_mask(dst.access)
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.raw_image())
-            .subresource_range(vk::ImageSubresourceRange {
+        let barrier = vk::ImageMemoryBarrier {
+            src_access_mask: src.access,
+            dst_access_mask: dst.access,
+            old_layout: old,
+            new_layout: new,
+            src_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: vk::QUEUE_FAMILY_IGNORED,
+            image: self.raw_image(),
+            subresource_range: vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
                 layer_count: 1,
-            });
+            },
+            ..Default::default()
+        };
         // SAFETY: `self.raw_image()` is kept alive by `self.generation` and `cmd` is recording.
         unsafe { raw.cmd_pipeline_barrier(cmd, src.stage, dst.stage, vk::DependencyFlags::empty(), &[], &[], &[barrier]) };
         self.generation.set_image_layout(self.index, new);
         true
     }
 
-    pub(crate) fn record_submit_consumption(&mut self, serial: u64) {
-        lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
-            .previously_used_serial = serial;
+    pub(crate) fn record_submit_consumption(&mut self, serial: u64, signal_present: bool) {
+        if !self.acquire_consumed {
+            lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
+                .previously_used_serial = serial;
+            self.acquire_consumed = true;
+        }
         self.generation.mark_used(serial);
-        self.acquire_consumed = true;
-        self.present_signaled = true;
+        if signal_present {
+            self.present_signaled = true;
+        }
     }
 
-    /// Consumes an unsubmitted binary acquire semaphore on discard/drop so it never stays
-    /// signaled across future `vkAcquireNextImageKHR` calls (P0-7).
-    pub(crate) fn consume_unsubmitted_acquire(&mut self) {
-        if self.acquire_consumed || self.generation.device.is_lost() {
-            self.acquire_consumed = true;
+    fn poison_pending_semaphores(&self, acq: bool, pres: bool, defer_retire: bool) {
+        if acq {
+            lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx]).poisoned = true;
+        }
+        if pres {
+            lock_unpoison(&self.generation.present_semaphores[self.index as usize]).poisoned = true;
+        }
+        self.generation.needs_recreate.store(true, Ordering::Release);
+        if defer_retire {
+            self.generation.defer_retire.store(true, Ordering::Release);
+        }
+    }
+
+    /// Consumes any unsubmitted binary acquire semaphore and/or signaled unpresented binary
+    /// present semaphore via a single empty `vkQueueSubmit` waiting at `TOP_OF_PIPE`, stamping
+    /// `previously_used_serial` and clearing pending flags only after submission succeeds
+    /// (P0-7, `VUID-00067`). On failure or device loss, keeps flags pending, poisons the affected
+    /// slots, and marks the generation as needing recreation.
+    pub(crate) fn consume_pending_semaphores(&mut self) {
+        self.consume_pending_semaphores_with(submit_empty_drain);
+    }
+
+    fn consume_pending_semaphores_with(
+        &mut self,
+        submit: impl FnOnce(&VulkanDeviceShared, &[vk::Semaphore]) -> Result<u64, VulkanError>,
+    ) {
+        let want_acquire = !self.acquire_consumed;
+        let want_present = self.present_signaled && !self.presented;
+        if !want_acquire && !want_present { return; }
+        let read_slot = |slot: &Mutex<BinarySemSlot>| {
+            let guard = lock_unpoison(slot);
+            (guard.raw, guard.poisoned)
+        };
+        let acq_slot = want_acquire.then(|| read_slot(&self.generation.acquire_semaphores[self.acquire_sem_idx]));
+        let pres_slot = want_present.then(|| read_slot(&self.generation.present_semaphores[self.index as usize]));
+        if acq_slot.is_some_and(|(raw, _)| raw.is_null()) { self.acquire_consumed = true; }
+        if pres_slot.is_some_and(|(raw, _)| raw.is_null()) { self.present_signaled = false; }
+        let acq_live = acq_slot.filter(|&(raw, poisoned)| !raw.is_null() && !poisoned).map(|(raw, _)| raw);
+        let pres_live = pres_slot.filter(|&(raw, poisoned)| !raw.is_null() && !poisoned).map(|(raw, _)| raw);
+        let pres_distinct = pres_live.filter(|&raw| acq_slot.map(|(a, _)| a) != Some(raw));
+        if acq_live.is_none() && pres_distinct.is_none() {
+            if pres_live.is_some() { self.poison_pending_semaphores(false, true, false); }
             return;
         }
-        let sem = self.acquire_semaphore();
-        let wait_sems = [sem];
-        let wait_stages = [vk::PipelineStageFlags::TOP_OF_PIPE];
         let dev = &self.generation.device;
-        let _sub = lock_unpoison(&dev.submit_lock);
-        if let Ok((serial, signal)) = dev.sync.prepare_submit(&dev.raw) {
-            let (mut sig_sems, mut sig_vals) = (Vec::new(), Vec::new());
-            let fence = match &signal {
-                super::sync::SubmitSignal::Timeline { semaphore, value } => {
-                    sig_sems.push(*semaphore);
-                    sig_vals.push(*value);
-                    vk::Fence::null()
+        if dev.is_lost() {
+            self.poison_pending_semaphores(acq_live.is_some(), pres_live.is_some(), !dev.is_hardware_lost());
+            return;
+        }
+        let wait_sems: Vec<vk::Semaphore> = acq_live.into_iter().chain(pres_distinct).collect();
+        match submit(dev, &wait_sems) {
+            Ok(serial) => {
+                if acq_live.is_some() {
+                    lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx]).previously_used_serial = serial;
+                    self.acquire_consumed = true;
                 }
-                super::sync::SubmitSignal::Fence { slot, .. } => slot.raw,
-            };
-            let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
-            let mut info = vk::SubmitInfo::default()
-                .wait_semaphores(&wait_sems)
-                .wait_dst_stage_mask(&wait_stages)
-                .signal_semaphores(&sig_sems);
-            if matches!(signal, super::sync::SubmitSignal::Timeline { .. }) {
-                info = info.push_next(&mut tl);
+                if pres_live.is_some() {
+                    lock_unpoison(&self.generation.present_semaphores[self.index as usize]).previously_used_serial = serial;
+                    self.present_signaled = false;
+                }
+                self.generation.mark_used(serial);
             }
-            let res = {
-                let _q = lock_unpoison(&dev.queue_lock);
-                // SAFETY: minimal empty submit consuming signaled `acquire` semaphore.
-                unsafe { dev.raw.queue_submit(dev.graphics_queue, &[info], fence) }
-            };
-            match res {
-                Ok(()) => {
-                    dev.sync.commit_submit(signal, Vec::new());
-                    lock_unpoison(&self.generation.acquire_semaphores[self.acquire_sem_idx])
-                        .previously_used_serial = serial;
-                    self.generation.mark_used(serial);
-                }
-                Err(err) => {
-                    dev.sync.rollback_submit(signal);
-                    if err == vk::Result::ERROR_DEVICE_LOST { dev.mark_lost(); }
-                }
+            Err(err) => {
+                let is_lost = matches!(err, VulkanError::DeviceLost) || dev.is_hardware_lost();
+                self.poison_pending_semaphores(acq_live.is_some(), pres_live.is_some(), !is_lost);
             }
         }
-        self.acquire_consumed = true;
     }
 }
 
 impl Drop for VulkanSurfaceTexture {
     fn drop(&mut self) {
-        if !self.acquire_consumed {
-            self.consume_unsubmitted_acquire();
+        self.consume_pending_semaphores();
+        // Without `VK_EXT_swapchain_maintenance1`, dropping an unpresented acquired image cannot
+        // release it back to the swapchain; require recreation on the next acquire.
+        if !self.presented {
+            self.generation.needs_recreate.store(true, Ordering::Release);
         }
     }
 }
 
-/// Active Vulkan swapchain owned by `VulkanSurface`.
-pub struct VulkanSwapchain {
-    generation: Arc<SwapchainGeneration>,
+struct SwapchainState {
     next_acquire_index: usize,
     next_acquire_timeout: Option<Duration>,
     present_rects: PresentRects,
 }
 
+/// Active Vulkan swapchain owned by `VulkanSurface` (shared via `Arc` so acquire waits and
+/// retirement run outside `VulkanSurface::state`).
+pub struct VulkanSwapchain {
+    generation: Arc<SwapchainGeneration>,
+    presents_rects_supported: bool,
+    retired: AtomicBool,
+    op_lock: Mutex<()>,
+    state: Mutex<SwapchainState>,
+}
+
 impl VulkanSwapchain {
     pub(crate) fn create(
         device: &Arc<VulkanDeviceShared>,
-        surface: vk::SurfaceKHR,
+        surface_handle: &Arc<VulkanSurfaceHandle>,
         config: &SurfaceConfiguration,
-        old: Option<VulkanSwapchain>,
-    ) -> Result<Self, VulkanError> {
-        let surface_loader = device
-            .instance
-            .surface_loader
-            .as_ref()
-            .ok_or(VulkanError::Unsupported("VK_KHR_surface"))?;
+        old: Option<&VulkanSwapchain>,
+    ) -> Result<Option<Self>, VulkanError> {
+        let surface = surface_handle.raw;
+        if !device.instance.raw.has_surface() {
+            return Err(VulkanError::Unsupported("VK_KHR_surface"));
+        }
+        let supports_mutable = device.has_image_format_list
+            && device.enabled_extensions.contains(&vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
+        let vk_view_formats =
+            resolve_swapchain_view_formats(config.format, &config.view_formats, supports_mutable)?;
         // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let caps = unsafe { surface_loader.get_physical_device_surface_capabilities(device.physical_device, surface) }
+        let caps = unsafe { device.instance.raw.get_physical_device_surface_capabilities(device.physical_device, surface) }
             .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
+        let Some(extent) = compute_swapchain_extent(config.width, config.height, &caps)? else {
+            return Ok(None);
+        };
         // SAFETY: `device.physical_device` and `surface` belong to `device.instance`.
-        let modes = unsafe { surface_loader.get_physical_device_surface_present_modes(device.physical_device, surface) }
+        let modes = unsafe { device.instance.raw.get_physical_device_surface_present_modes(device.physical_device, surface) }
             .map_err(|e| VulkanError::from_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
 
         let vk_format = super::texture_format_to_vk(config.format);
-        let extent = vk::Extent2D {
-            width: config.width.clamp(caps.min_image_extent.width.max(1), caps.max_image_extent.width.max(1)),
-            height: config.height.clamp(caps.min_image_extent.height.max(1), caps.max_image_extent.height.max(1)),
-        };
         let desired = config.desired_maximum_frame_latency.saturating_add(1).max(caps.min_image_count);
         let min_image_count = if caps.max_image_count > 0 { desired.min(caps.max_image_count) } else { desired };
 
@@ -363,52 +367,64 @@ impl VulkanSwapchain {
         if image_usage.is_empty() { image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT; }
 
         let old_handle = old
-            .as_ref()
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
 
-        let create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(surface)
-            .min_image_count(min_image_count)
-            .image_format(vk_format)
-            .image_color_space(surface_color_space_to_vk(config.color_space))
-            .image_extent(extent)
-            .image_array_layers(1)
-            .image_usage(image_usage)
-            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .pre_transform(caps.current_transform)
-            .composite_alpha(select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha))
-            .present_mode(select_present_mode(config.present_mode, &modes))
-            .clipped(true)
-            .old_swapchain(old_handle);
+        let flags = if vk_view_formats.is_some() {
+            vk::SwapchainCreateFlagsKHR::MUTABLE_FORMAT
+        } else {
+            vk::SwapchainCreateFlagsKHR::empty()
+        };
+        let mut create_info = vk::SwapchainCreateInfoKHR {
+            flags,
+            surface,
+            min_image_count,
+            image_format: vk_format,
+            image_color_space: surface_color_space_to_vk(config.color_space),
+            image_extent: extent,
+            image_array_layers: 1,
+            image_usage,
+            image_sharing_mode: vk::SharingMode::EXCLUSIVE,
+            pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
+            composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
+            present_mode: select_present_mode(config.present_mode, &modes),
+            clipped: vk::TRUE,
+            old_swapchain: old_handle,
+            ..Default::default()
+        };
+        let mut format_list = vk::ImageFormatListCreateInfo::default();
+        if let Some(formats) = &vk_view_formats {
+            format_list.view_format_count = formats.len() as u32;
+            format_list.p_view_formats = formats.as_ptr();
+            // SAFETY: `create_info`, `format_list`, and `vk_view_formats` stay live across `vkCreateSwapchainKHR`.
+            unsafe { vk::push_next(&mut create_info, &mut format_list) };
+        }
 
-        // SAFETY: `create_info` references a live `surface` and (if non-null) an `old_swapchain` on `device`.
-        let raw = unsafe { device.swapchain_loader.create_swapchain(&create_info, None) }
+        // SAFETY: `create_info` and any chained `format_list` reference live handles/slices on `device`.
+        let raw = unsafe { device.raw.create_swapchain(&create_info) }
             .map_err(|e| VulkanError::from_vk("vkCreateSwapchainKHR", e))?;
         let mut guard = SwapchainBuildGuard { device, raw, views: Vec::new(), semaphores: Vec::new() };
 
-        // Drop old `VulkanSwapchain` wrapper; its `Arc<SwapchainGeneration>` stays alive until
-        // any outstanding `VulkanSurfaceTexture` and in-flight submissions complete (P0-6).
-        drop(old);
-
         // SAFETY: `guard.raw` is a newly created live `VkSwapchainKHR`.
-        let images = unsafe { device.swapchain_loader.get_swapchain_images(guard.raw) }
+        let images = unsafe { device.raw.get_swapchain_images(guard.raw) }
             .map_err(|e| VulkanError::from_vk("vkGetSwapchainImagesKHR", e))?;
 
         for &image in &images {
-            let view_info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk_format)
-                .subresource_range(vk::ImageSubresourceRange {
+            let view_info = vk::ImageViewCreateInfo {
+                image,
+                view_type: vk::ImageViewType::TYPE_2D,
+                format: vk_format,
+                subresource_range: vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
                     level_count: 1,
                     base_array_layer: 0,
                     layer_count: 1,
-                });
+                },
+                ..Default::default()
+            };
             // SAFETY: `image` is a live swapchain image with `vk_format`.
-            let view = unsafe { device.raw.create_image_view(&view_info, None) }
+            let view = unsafe { device.raw.create_image_view(&view_info) }
                 .map_err(|e| VulkanError::from_vk("vkCreateImageView(swapchain)", e))?;
             guard.views.push(view);
         }
@@ -417,18 +433,18 @@ impl VulkanSwapchain {
         let mut acquire_semaphores = Vec::with_capacity(sem_count);
         for _ in 0..sem_count {
             // SAFETY: creates a binary acquire semaphore on `device.raw`.
-            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
                 .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(acquire)", e))?;
             guard.semaphores.push(s);
-            acquire_semaphores.push(Mutex::new(AcquireSemSlot { acquire: s, previously_used_serial: 0 }));
+            acquire_semaphores.push(Mutex::new(BinarySemSlot::new(s)));
         }
         let mut present_semaphores = Vec::with_capacity(images.len());
         for _ in 0..images.len() {
             // SAFETY: creates a binary present semaphore on `device.raw`.
-            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
+            let s = unsafe { device.raw.create_semaphore(&vk::SemaphoreCreateInfo::default()) }
                 .map_err(|e| VulkanError::from_vk("vkCreateSemaphore(present)", e))?;
             guard.semaphores.push(s);
-            present_semaphores.push(s);
+            present_semaphores.push(Mutex::new(BinarySemSlot::new(s)));
         }
 
         let final_raw = core::mem::replace(&mut guard.raw, vk::SwapchainKHR::null());
@@ -437,7 +453,7 @@ impl VulkanSwapchain {
         drop(guard);
 
         let image_layouts = Mutex::new(vec![vk::ImageLayout::UNDEFINED; images.len()]);
-        Ok(Self {
+        Ok(Some(Self {
             generation: Arc::new(SwapchainGeneration {
                 device: Arc::clone(device),
                 raw: final_raw,
@@ -449,193 +465,328 @@ impl VulkanSwapchain {
                 present_semaphores,
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
+                has_presented: AtomicBool::new(false),
+                needs_recreate: AtomicBool::new(false),
+                defer_retire: AtomicBool::new(false),
+                surface_handle: Arc::clone(surface_handle),
             }),
-            next_acquire_index: 0,
-            next_acquire_timeout: None,
-            present_rects: PresentRects::new(device.has_incremental_present, extent),
-        })
+            presents_rects_supported: device.has_incremental_present,
+            retired: AtomicBool::new(false),
+            op_lock: Mutex::new(()),
+            state: Mutex::new(SwapchainState {
+                next_acquire_index: 0,
+                next_acquire_timeout: None,
+                present_rects: PresentRects::new(device.has_incremental_present, extent),
+            }),
+        }))
     }
 
-    pub fn set_present_rects(&mut self, rects: &[[i32; 4]]) { self.present_rects.set(rects); }
-    #[must_use] pub const fn presents_rects(&self) -> bool { self.present_rects.supported() }
-    pub fn set_next_acquire_timeout(&mut self, timeout: Option<Duration>) { self.next_acquire_timeout = timeout; }
+    pub(crate) fn device(&self) -> &Arc<VulkanDeviceShared> { &self.generation.device }
+    pub(crate) fn has_presented(&self) -> bool { self.generation.has_presented.load(Ordering::Acquire) }
+    pub(crate) fn defer_retirement(&self) { self.generation.defer_retire.store(true, Ordering::Release); }
+    pub(crate) fn lock_for_retire(&self) -> MutexGuard<'_, ()> { lock_unpoison(&self.op_lock) }
+    pub(crate) fn mark_retired(&self) { self.retired.store(true, Ordering::Release); }
+    pub(crate) fn retire_now(&self) {
+        let _op = lock_unpoison(&self.op_lock);
+        self.retired.store(true, Ordering::Release);
+    }
+    pub fn set_present_rects(&self, rects: &[[i32; 4]]) { lock_unpoison(&self.state).present_rects.set(rects); }
+    #[must_use] pub const fn presents_rects(&self) -> bool { self.presents_rects_supported }
+    pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) {
+        lock_unpoison(&self.state).next_acquire_timeout = timeout;
+    }
 
-    pub fn acquire(&mut self, timeout: Option<Duration>) -> Result<AcquireOutcome, VulkanError> {
-        self.present_rects.on_acquire();
+    fn precheck_acquire(&self) -> Option<SurfaceStatus> {
         if self.generation.device.is_lost() {
-            return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+            Some(SurfaceStatus::Lost)
+        } else if self.retired.load(Ordering::Acquire) || self.generation.needs_recreate.load(Ordering::Acquire) {
+            Some(SurfaceStatus::Outdated)
+        } else {
+            None
         }
-        let effective = match (timeout, self.next_acquire_timeout.take()) {
-            (Some(t), Some(cap)) => Some(t.min(cap)),
-            (None, Some(cap)) => Some(cap),
+    }
+
+    pub fn acquire(&self, timeout: Option<Duration>) -> Result<AcquireOutcome, VulkanError> {
+        let cap = {
+            let mut state = lock_unpoison(&self.state);
+            state.present_rects.on_acquire();
+            if let Some(status) = self.precheck_acquire() {
+                return Ok(AcquireOutcome::Status(status));
+            }
+            state.next_acquire_timeout.take()
+        };
+        let effective = match (timeout, cap) {
+            (Some(t), Some(c)) => Some(t.min(c)),
+            (None, Some(c)) => Some(c),
             (t, None) => t,
         };
-        let timeout_ns = effective
-            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-            .unwrap_or(u64::MAX);
+        let deadline = effective.and_then(|d| rune_core::time::now().checked_add(d));
+        let remaining = || deadline.map(|dl| dl.saturating_duration_since(rune_core::time::now()));
 
-        let sem_idx = self.next_acquire_index;
-        let (acq_sem, prev_serial) = {
-            let slot = lock_unpoison(&self.generation.acquire_semaphores[sem_idx]);
-            (slot.acquire, slot.previously_used_serial)
-        };
-        // P0-7: if waiting for the previous submit using `acq_sem` times out, bail immediately so
-        // `vkAcquireNextImageKHR` never re-signals an in-flight binary semaphore.
-        if prev_serial > 0 && !self.generation.device.sync.wait_for_serial(
-            &self.generation.device, prev_serial, effective,
-        )? {
-            return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout));
-        }
-
-        // SAFETY: `self.generation.raw` and `acq_sem` are live and idle on `self.generation.device`.
-        let result = unsafe {
-            self.generation.device.swapchain_loader.acquire_next_image(
-                self.generation.raw, timeout_ns, acq_sem, vk::Fence::null(),
-            )
-        };
-        let (index, raw_suboptimal) = match result {
-            Ok(pair) => pair,
-            Err(vk::Result::TIMEOUT) => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
-            Err(vk::Result::NOT_READY) if timeout_ns == 0 => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
-            Err(vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)),
-            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Lost)),
-            Err(vk::Result::ERROR_DEVICE_LOST) => {
-                self.generation.device.mark_lost();
-                return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+        let (sem_idx, index, raw_suboptimal) = loop {
+            if let Some(status) = self.precheck_acquire() {
+                return Ok(AcquireOutcome::Status(status));
             }
-            Err(err) => return Err(VulkanError::from_vk("vkAcquireNextImageKHR", err)),
+            let sem_idx = lock_unpoison(&self.state).next_acquire_index;
+            let (prev_serial, poisoned) = {
+                let slot = lock_unpoison(&self.generation.acquire_semaphores[sem_idx]);
+                (slot.previously_used_serial, slot.poisoned)
+            };
+            if poisoned {
+                self.generation.needs_recreate.store(true, Ordering::Release);
+                return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated));
+            }
+            // P0-7: wait strictly outside `op_lock` and `state` so callbacks run while polling
+            // cannot deadlock, and bail on timeout instead of re-signaling an in-flight semaphore.
+            if prev_serial > 0 && !self.generation.device.sync.wait_for_serial_fence_only(
+                &self.generation.device, prev_serial, remaining(),
+            )? {
+                return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout));
+            }
+
+            let timeout_ns = remaining().map_or(u64::MAX, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            let acquire_res = {
+                let _op = lock_unpoison(&self.op_lock);
+                if let Some(status) = self.precheck_acquire() {
+                    return Ok(AcquireOutcome::Status(status));
+                }
+                if lock_unpoison(&self.state).next_acquire_index != sem_idx {
+                    continue;
+                }
+                let (acq_sem, cur_serial, cur_poisoned) = {
+                    let slot = lock_unpoison(&self.generation.acquire_semaphores[sem_idx]);
+                    (slot.raw, slot.previously_used_serial, slot.poisoned)
+                };
+                if cur_poisoned {
+                    self.generation.needs_recreate.store(true, Ordering::Release);
+                    return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated));
+                }
+                if cur_serial != prev_serial {
+                    continue;
+                }
+                // SAFETY: `self.generation.raw` is serialized by `op_lock`, and `acq_sem` is live,
+                // unpoisoned, and idle through `prev_serial` on `self.generation.device`.
+                let res = unsafe {
+                    self.generation.device.raw.acquire_next_image(
+                        self.generation.raw, timeout_ns, acq_sem, vk::Fence::null(),
+                    )
+                };
+                match res {
+                    Ok(pair) => {
+                        let len = self.generation.acquire_semaphores.len();
+                        lock_unpoison(&self.state).next_acquire_index = (sem_idx + 1) % len;
+                        self.generation.set_image_layout(pair.0, vk::ImageLayout::UNDEFINED);
+                        Ok(pair)
+                    }
+                    Err(vk::Result::ERROR_DEVICE_LOST) => {
+                        self.generation.device.mark_hardware_lost_locked();
+                        Err(vk::Result::ERROR_DEVICE_LOST)
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            match acquire_res {
+                Ok((idx, subopt)) => break (sem_idx, idx, subopt),
+                Err(vk::Result::TIMEOUT) => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
+                Err(vk::Result::NOT_READY) if timeout_ns == 0 => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
+                Err(vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)),
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Lost)),
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.generation.device.notify_hardware_lost();
+                    return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
+                }
+                Err(err) => return Err(VulkanError::from_vk("vkAcquireNextImageKHR", err)),
+            }
         };
 
-        self.next_acquire_index = (sem_idx + 1) % self.generation.acquire_semaphores.len();
-        self.generation.set_image_layout(index, vk::ImageLayout::UNDEFINED);
-        Ok(AcquireOutcome::Acquired(VulkanSurfaceTexture {
+        let texture = VulkanSurfaceTexture {
             generation: Arc::clone(&self.generation),
             index,
             acquire_sem_idx: sem_idx,
             suboptimal: normalize_suboptimal(raw_suboptimal),
             acquire_consumed: false,
             present_signaled: false,
-            presented_or_discarded: false,
-        }))
+            presented: false,
+        };
+        self.finalize_acquired(texture, |serial| {
+            self.generation.device.sync.wait_for_serial_fence_only(
+                &self.generation.device, serial, remaining(),
+            )
+        })
     }
 
-    pub fn discard(&mut self, mut texture: VulkanSurfaceTexture) {
-        self.present_rects.on_discard();
-        texture.presented_or_discarded = true;
-        texture.consume_unsubmitted_acquire();
+    fn finalize_acquired(
+        &self,
+        mut texture: VulkanSurfaceTexture,
+        wait_present: impl FnOnce(u64) -> Result<bool, VulkanError>,
+    ) -> Result<AcquireOutcome, VulkanError> {
+        let (present_prev, present_poisoned) = {
+            let slot = lock_unpoison(&self.generation.present_semaphores[texture.index as usize]);
+            (slot.previously_used_serial, slot.poisoned)
+        };
+        if present_poisoned || self.retired.load(Ordering::Acquire) {
+            texture.consume_pending_semaphores();
+            self.generation.needs_recreate.store(true, Ordering::Release);
+            return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated));
+        }
+        if present_prev > 0 && !wait_present(present_prev)? {
+            texture.consume_pending_semaphores();
+            self.generation.needs_recreate.store(true, Ordering::Release);
+            return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout));
+        }
+        if self.retired.load(Ordering::Acquire) {
+            texture.consume_pending_semaphores();
+            self.generation.needs_recreate.store(true, Ordering::Release);
+            return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated));
+        }
+        Ok(AcquireOutcome::Acquired(texture))
     }
 
-    pub fn present(&mut self, queue: &VulkanQueue, mut texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
-        check_same_device(&self.generation.device, &queue.shared)?;
+    pub fn discard(&self, mut texture: VulkanSurfaceTexture) {
+        lock_unpoison(&self.state).present_rects.on_discard();
+        texture.consume_pending_semaphores();
+        // Without `VK_EXT_swapchain_maintenance1`, an unpresented acquired image stays owned by
+        // the application until the swapchain is recreated with `old_swapchain`.
+        if !texture.presented {
+            texture.generation.needs_recreate.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn present(&self, queue: &VulkanQueue, texture: VulkanSurfaceTexture) -> Result<SurfaceStatus, VulkanError> {
+        self.present_with(queue, texture, |info| {
+            let _lock = lock_unpoison(&queue.shared.queue_lock);
+            // SAFETY: serialized by `op_lock` and `queue_lock`; `info` and any chained present regions outlive the call.
+            unsafe { self.generation.device.raw.queue_present(queue.shared.graphics_queue, info) }
+        })
+    }
+
+    fn present_with(
+        &self,
+        queue: &VulkanQueue,
+        mut texture: VulkanSurfaceTexture,
+        submit_present: impl FnOnce(&vk::PresentInfoKHR) -> Result<bool, vk::Result>,
+    ) -> Result<SurfaceStatus, VulkanError> {
+        if let Err(err) = check_same_device(&self.generation.device, &queue.shared) {
+            texture.consume_pending_semaphores();
+            return Err(err);
+        }
         if !Arc::ptr_eq(&texture.generation, &self.generation) {
+            texture.consume_pending_semaphores();
             return Err(VulkanError::InvalidArgument("surface texture belongs to stale swapchain generation"));
         }
         if !texture.present_signaled {
+            texture.consume_pending_semaphores();
             return Err(VulkanError::InvalidArgument("surface texture was not submitted via submit_for_surface before present"));
         }
+        let abort_lost = |tex: &mut VulkanSurfaceTexture| {
+            tex.poison_pending_semaphores(false, true, !self.generation.device.is_hardware_lost());
+            tex.present_signaled = false;
+            tex.consume_pending_semaphores();
+            Ok(SurfaceStatus::Lost)
+        };
         if self.generation.device.is_lost() {
-            texture.presented_or_discarded = true;
-            return Ok(SurfaceStatus::Lost);
+            return abort_lost(&mut texture);
         }
         let wait_sems = [texture.present_semaphore()];
         let swapchains = [self.generation.raw];
         let indices = [texture.index];
-        let mut info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&wait_sems)
-            .swapchains(&swapchains)
-            .image_indices(&indices);
-
-        let rects = self.present_rects.take_for_present();
-        let region;
-        let mut regions;
-        if !rects.is_empty() {
-            region = [vk::PresentRegionKHR::default().rectangles(&rects)];
-            regions = vk::PresentRegionsKHR::default().regions(&region);
-            info = info.push_next(&mut regions);
-        }
-
-        let present_result = {
-            let _lock = lock_unpoison(&queue.shared.queue_lock);
-            // SAFETY: serialized by `queue_lock`; `info`, `regions`, `region`, and `rects` outlive the call.
-            unsafe {
-                self.generation
-                    .device
-                    .swapchain_loader
-                    .queue_present(queue.shared.graphics_queue, &info)
+        let (present_result, device_lost) = {
+            let _op = lock_unpoison(&self.op_lock);
+            if self.retired.load(Ordering::Acquire) {
+                drop(_op);
+                texture.consume_pending_semaphores();
+                return Ok(SurfaceStatus::Outdated);
             }
+            if self.generation.device.is_lost() {
+                drop(_op);
+                return abort_lost(&mut texture);
+            }
+            let mut info = vk::PresentInfoKHR {
+                wait_semaphore_count: wait_sems.len() as u32,
+                p_wait_semaphores: wait_sems.as_ptr(),
+                swapchain_count: swapchains.len() as u32,
+                p_swapchains: swapchains.as_ptr(),
+                p_image_indices: indices.as_ptr(),
+                ..Default::default()
+            };
+            let rects = lock_unpoison(&self.state).present_rects.take_for_present();
+            let region;
+            let mut regions;
+            if !rects.is_empty() {
+                region = [vk::PresentRegionKHR {
+                    rectangle_count: rects.len() as u32,
+                    p_rectangles: rects.as_ptr(),
+                }];
+                regions = vk::PresentRegionsKHR {
+                    swapchain_count: region.len() as u32,
+                    p_regions: region.as_ptr(),
+                    ..Default::default()
+                };
+                // SAFETY: `info` and `regions` have Vulkan headers and outlive `vkQueuePresentKHR`.
+                unsafe { vk::push_next(&mut info, &mut regions) };
+            }
+            let res = submit_present(&info);
+            lock_unpoison(&self.state).present_rects.on_present_result(res.is_ok());
+            let mut lost = false;
+            match res {
+                Ok(_) => {
+                    // Only `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` enqueue the present on the queue.
+                    self.generation.has_presented.store(true, Ordering::Release);
+                    texture.presented = true;
+                }
+                Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
+                Err(err) => {
+                    // Wait-semaphore consumption is implementation-defined; set `has_presented`
+                    // under `op_lock` (keeping `texture.presented = false`) so retirement runs
+                    // `wait_graphics_queue_idle` and only defers if that wait fails.
+                    self.generation.has_presented.store(true, Ordering::Release);
+                    if err == vk::Result::ERROR_DEVICE_LOST {
+                        self.generation.device.mark_hardware_lost_locked();
+                        lost = true;
+                    }
+                }
+            }
+            (res, lost)
         };
-        texture.presented_or_discarded = true;
-        self.present_rects.on_present_result(present_result.is_ok());
-
+        if device_lost {
+            self.generation.device.notify_hardware_lost();
+        }
         match present_result {
             Ok(raw_suboptimal) => {
                 if normalize_suboptimal(raw_suboptimal) { Ok(SurfaceStatus::Suboptimal) } else { Ok(SurfaceStatus::Good) }
             }
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(SurfaceStatus::Outdated),
-            Err(vk::Result::ERROR_SURFACE_LOST_KHR) => Ok(SurfaceStatus::Lost),
-            Err(vk::Result::ERROR_DEVICE_LOST) => {
-                self.generation.device.mark_lost();
-                Ok(SurfaceStatus::Lost)
+            Err(err) => {
+                self.generation.needs_recreate.store(true, Ordering::Release);
+                // Per Vulkan `vkQueuePresentKHR` return-code semantics:
+                // - `OUT_OF_HOST_MEMORY` / `OUT_OF_DEVICE_MEMORY`: present was not enqueued and the
+                //   wait semaphore was NOT consumed, so drain via `consume_pending_semaphores`
+                //   (poisons if drain fails; `VK_EXT_full_screen_exclusive` is not enabled).
+                // - `OUT_OF_DATE_KHR` / `SURFACE_LOST_KHR` / `DEVICE_LOST` (and any other error):
+                //   wait-semaphore consumption is implementation-defined, so poison the slot and
+                //   clear `present_signaled` without pre-setting `defer_retire`; `has_presented`
+                //   ensures `retire_displaced_swapchain` waits for queue idle and frees immediately
+                //   once idle (or on hardware loss), deferring only on non-loss wait failure.
+                match err {
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+                        texture.consume_pending_semaphores();
+                        Err(VulkanError::from_vk("vkQueuePresentKHR", err))
+                    }
+                    other => {
+                        texture.poison_pending_semaphores(false, true, false);
+                        texture.present_signaled = false;
+                        texture.consume_pending_semaphores();
+                        match other {
+                            vk::Result::ERROR_OUT_OF_DATE_KHR => Ok(SurfaceStatus::Outdated),
+                            vk::Result::ERROR_SURFACE_LOST_KHR | vk::Result::ERROR_DEVICE_LOST => Ok(SurfaceStatus::Lost),
+                            code => Err(VulkanError::from_vk("vkQueuePresentKHR", code)),
+                        }
+                    }
+                }
             }
-            Err(err) => Err(VulkanError::from_vk("vkQueuePresentKHR", err)),
         }
     }
 }
 
-#[inline]
-const fn normalize_suboptimal(raw_suboptimal: bool) -> bool {
-    #[cfg(target_os = "android")]
-    {
-        let _ = raw_suboptimal;
-        false
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        raw_suboptimal
-    }
-}
-
-#[must_use]
-pub fn select_present_mode(requested: PresentMode, supported: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    let has = |m: vk::PresentModeKHR| supported.contains(&m);
-    match requested {
-        PresentMode::Immediate if has(vk::PresentModeKHR::IMMEDIATE) => vk::PresentModeKHR::IMMEDIATE,
-        PresentMode::Mailbox if has(vk::PresentModeKHR::MAILBOX) => vk::PresentModeKHR::MAILBOX,
-        PresentMode::FifoRelaxed if has(vk::PresentModeKHR::FIFO_RELAXED) => vk::PresentModeKHR::FIFO_RELAXED,
-        PresentMode::AutoNoVsync => {
-            if has(vk::PresentModeKHR::IMMEDIATE) { vk::PresentModeKHR::IMMEDIATE }
-            else if has(vk::PresentModeKHR::MAILBOX) { vk::PresentModeKHR::MAILBOX }
-            else { vk::PresentModeKHR::FIFO }
-        }
-        _ => vk::PresentModeKHR::FIFO,
-    }
-}
-
-fn select_composite_alpha(requested: CompositeAlphaMode, supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
-    let pref = match requested {
-        CompositeAlphaMode::Opaque => vk::CompositeAlphaFlagsKHR::OPAQUE,
-        CompositeAlphaMode::PreMultiplied => vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-        CompositeAlphaMode::PostMultiplied => vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
-        CompositeAlphaMode::Inherit => vk::CompositeAlphaFlagsKHR::INHERIT,
-        CompositeAlphaMode::Auto => {
-            if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
-            else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
-            else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
-        }
-    };
-    if supported.contains(pref) { pref }
-    else if supported.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) { vk::CompositeAlphaFlagsKHR::OPAQUE }
-    else if supported.contains(vk::CompositeAlphaFlagsKHR::INHERIT) { vk::CompositeAlphaFlagsKHR::INHERIT }
-    else { vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED }
-}
-
-const fn surface_color_space_to_vk(cs: SurfaceColorSpace) -> vk::ColorSpaceKHR {
-    match cs {
-        SurfaceColorSpace::Auto | SurfaceColorSpace::Srgb => vk::ColorSpaceKHR::SRGB_NONLINEAR,
-        SurfaceColorSpace::ExtendedSrgbLinear => vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT,
-        SurfaceColorSpace::ExtendedSrgb => vk::ColorSpaceKHR::EXTENDED_SRGB_NONLINEAR_EXT,
-        SurfaceColorSpace::DisplayP3 | SurfaceColorSpace::ExtendedDisplayP3 => vk::ColorSpaceKHR::DISPLAY_P3_NONLINEAR_EXT,
-        SurfaceColorSpace::Bt2100Pq => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
-        SurfaceColorSpace::Bt2100Hlg => vk::ColorSpaceKHR::HDR10_HLG_EXT,
-    }
-}
+#[cfg(test)]
+#[path = "swapchain_tests.rs"]
+mod tests;

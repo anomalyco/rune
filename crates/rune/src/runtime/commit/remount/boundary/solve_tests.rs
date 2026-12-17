@@ -201,13 +201,10 @@ fn masonry_oof_strips_preserve_bit_exact_parity_and_skip_reused_span_placement()
         if rt_bounded.core().commit.layout.supports_subtree_layout() {
             assert!(rt_bounded.stats.bounded_remounts > bounded0, "scale={scale}: must use LayoutBoundary");
             assert_eq!(rt_bounded.stats.remount_boundary_blocked_total(), 0, "scale={scale}: zero blockers");
-            #[cfg(not(feature = "baseline-taffy"))]
             assert!(
                 saw_clean_span_savings,
                 "scale={scale}: reused stationary OOF strips must skip per-node interior box_layout placement",
             );
-            #[cfg(feature = "baseline-taffy")]
-            let _ = saw_clean_span_savings;
         }
     }
 }

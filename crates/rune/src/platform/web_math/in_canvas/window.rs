@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::app::{CloseResponse, OnWindow, RuntimeConfig, Shared, WindowRequests};
+use crate::app::{AppSpec, CloseResponse, OnWindow, RuntimeConfig, Shared, WindowRequests, runtime_for_configured};
 use crate::el::Tx;
 use crate::runtime::{AppDriver, Runtime, RuntimeCore};
-use crate::tooling::{AppSpec, runtime_for_configured};
 use crate::window::WindowHandle;
 use crate::windows::{WindowPlacement, WindowSpec};
 use crate::{ColorScheme, Env, ResizeAnchor, Waker};
@@ -39,9 +38,12 @@ impl PendingInCanvasWindow {
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
         let on_rest = app.on_rest;
+        let rest_after = options.rest_after_override().unwrap_or(app.rest_after);
         let on_active_trim = app.on_active_trim;
         let keep_awake = app.keep_awake;
         handle.seed_keep_awake(keep_awake);
+        let inhibit_shortcuts = app.inhibit_shortcuts;
+        handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         let default_size = app.spec.size;
         let min_content = options
             .min_size
@@ -89,6 +91,7 @@ impl PendingInCanvasWindow {
             on_rest,
             on_active_trim,
             rest: crate::window::Rest::default(),
+            rest_after,
             pending: Some(PendingState { spec: app_spec, state, runtime_config }),
             rt: None,
             outer: [0.0, 0.0, 1.0, 1.0],
@@ -149,6 +152,7 @@ pub(super) trait InCanvasWindow {
     fn run_on_close(&mut self);
     fn rest(&self) -> crate::window::Rest;
     fn rest_mut(&mut self) -> &mut crate::window::Rest;
+    fn rest_after(&self) -> std::time::Duration;
     fn run_on_rest(&mut self) -> bool;
     fn run_on_active_trim(&mut self) -> bool;
     fn mark_presented(&mut self, canvas: (f32, f32), scale: f32) -> Option<(WindowHandle, OnWindow)>;
@@ -186,6 +190,7 @@ struct TypedInCanvasWindow<S: 'static> {
     on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     rest: crate::window::Rest,
+    rest_after: std::time::Duration,
     pending: Option<PendingState<S>>,
     rt: Option<Box<Runtime<S>>>,
     outer: [f32; 4],
@@ -394,6 +399,8 @@ impl<S: 'static> InCanvasWindow for TypedInCanvasWindow<S> {
     fn rest(&self) -> crate::window::Rest { self.rest }
 
     fn rest_mut(&mut self) -> &mut crate::window::Rest { &mut self.rest }
+
+    fn rest_after(&self) -> std::time::Duration { self.rest_after }
 
     fn run_on_rest(&mut self) -> bool {
         let Some(f) = self.on_rest else { return false };

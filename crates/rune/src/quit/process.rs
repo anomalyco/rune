@@ -140,11 +140,11 @@ pub(crate) fn end_process_with_code(code: i32) -> ! {
     // A process ends once each of its threads has run to its end: an idle-priority one (D3D12's
     // shader threads) on a busy machine can hold it for seconds.
     #[cfg(target_os = "windows")]
-    crate::platform::win32::raise_threads(|_| true, windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+    crate::platform::win32::raise_threads(|_| true, rune_win32::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
     #[cfg(target_os = "windows")]
     // SAFETY: the pseudo-handle names this process; TerminateProcess on it doesn't return.
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        use rune_win32::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         TerminateProcess(GetCurrentProcess(), code as u32);
     }
     #[cfg(unix)]

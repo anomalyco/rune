@@ -380,7 +380,13 @@ fn from_count_10_000_auto_and_virtual_row_heights_version_skip_offscreen_and_res
     );
     settle(&mut rt);
     assert!(row_builds.get() < 200, "virtual_row_heights must not build offscreen rows (got {})", row_builds.get());
-    assert!((live_el(&rt, "rows").unwrap().rect[3] - 400_000.0).abs() < 2.0);
+    // 400,000 pt exceeds VIRTUAL_REBASE_THRESHOLD (131,072 pt), so `rows.rect[3]` is rebased to
+    // local mounted coordinates; read the authoritative total extent via `scroll_max_f64`.
+    let content_h = |rt: &Runtime<LazyApp>| {
+        rt.scroll_max_f64("viewport").expect("viewport scroll max").1
+            + f64::from(live_el(rt, "viewport").expect("viewport").rect[3])
+    };
+    assert!((content_h(&rt) - 400_000.0).abs() < 2.0);
     assert!((live_el(&rt, "big-option-0").unwrap().rect[3] - 30.0).abs() < 0.5);
     assert!((live_el(&rt, "big-option-1").unwrap().rect[3] - 50.0).abs() < 0.5);
 
@@ -397,17 +403,20 @@ fn from_count_10_000_auto_and_virtual_row_heights_version_skip_offscreen_and_res
     assert!(row_builds.get() < 200);
 
     // Bumping version rescans all 10_000 heights while keeping offscreen row_fn uncalled.
+    // Pass an explicit vertical scroll offset (0.0) so lazy large-list reconciliation
+    // (`rows > LAZY_RECONCILE_THRESHOLD`) settles every row via `ExactNeed::All` immediately.
     row_builds.set(0);
     height_calls.set(0);
-    rt.update(|s, _| {
+    rt.update(|s, tx| {
         s.even_h = 42.0;
         s.odd_h = 42.0;
         s.version = 2;
+        tx.scroll_to_y("viewport", 0.0);
     });
     settle(&mut rt);
     assert!(height_calls.get() >= 10_000, "bumping version must rescan all 10_000 rows (got {})", height_calls.get());
     assert!(row_builds.get() < 200, "rescan must not call row_fn for offscreen rows (got {})", row_builds.get());
-    assert!((live_el(&rt, "rows").unwrap().rect[3] - 420_000.0).abs() < 2.0);
+    assert!((content_h(&rt) - 420_000.0).abs() < 2.0);
     assert!((live_el(&rt, "big-option-0").unwrap().rect[3] - 42.0).abs() < 0.5);
 }
 

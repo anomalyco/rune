@@ -22,17 +22,27 @@ pub(in crate::runtime::paint) struct BakedRetainedFallback {
 }
 
 impl RuntimeCore {
+    #[inline]
+    fn retained_subtree_end_exclusive(&self, root_idx: usize) -> usize {
+        let n_nodes = self.tree.nodes.len();
+        if root_idx >= n_nodes {
+            return n_nodes;
+        }
+        self.paint
+            .keep
+            .subtree_end_for_gen(root_idx, n_nodes, self.tree.nodes_gen())
+            .filter(|&e| e > root_idx && e <= n_nodes)
+            .unwrap_or_else(|| (self.tree.subtree_end(root_idx) + 1).min(n_nodes))
+    }
+
     /// Fast pre-paint check for static subtree traits that force a retained layer onto fallback.
     pub(super) fn subtree_has_static_fallback_trait(&self, root_idx: usize) -> bool {
         let root_scroll_axes = self.tree.nodes[root_idx]
             .scroll
             .map(|_| self.tree.nodes[root_idx].scroll_axes);
         let app_ime = self.edit.app_ime_composing();
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
+        let sub_end = self.retained_subtree_end_exclusive(root_idx);
+        for j in root_idx..sub_end {
             let node = &self.tree.nodes[j];
             let root_non_rect_clip = j == root_idx
                 && (node.vis.clip_radius.is_some()
@@ -104,11 +114,8 @@ impl RuntimeCore {
     /// unshiftable operations (unboxed `Op::Rect` / `Op::RectGradient`, expanded strokes, diagram
     /// paths, or gradient meshes) that must paint fresh across fractional poses.
     pub(in crate::runtime::paint) fn subtree_has_unshiftable_shape(&self, root_idx: usize) -> bool {
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
+        let sub_end = self.retained_subtree_end_exclusive(root_idx);
+        for j in root_idx..sub_end {
             let Some(vc) = self.tree.nodes[j].vis.cold.get() else {
                 continue;
             };
@@ -130,11 +137,8 @@ impl RuntimeCore {
     /// Returns `true` when `root_idx`'s subtree contains text, grid, or unshiftable shape leaves
     /// that emit integer-baked atlas glyph masks, `origin_pt`-snapped rects, or expanded strokes.
     fn subtree_has_integer_baked_leaves(&self, root_idx: usize) -> bool {
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
+        let sub_end = self.retained_subtree_end_exclusive(root_idx);
+        for j in root_idx..sub_end {
             let node = &self.tree.nodes[j];
             if node.text().is_some()
                 || node.text_spec().is_some()
@@ -150,11 +154,8 @@ impl RuntimeCore {
     /// non-quantized / expanded-stroke or gradient triangles whose `f32` vertices are not
     /// associative under `Instance::translate`.
     pub(super) fn subtree_has_unquantized_shape_ops(&self, root_idx: usize) -> bool {
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
+        let sub_end = self.retained_subtree_end_exclusive(root_idx);
+        for j in root_idx..sub_end {
             if let Some(vc) = self.tree.nodes[j].vis.cold.get()
                 && (vc.grid.is_some()
                     || vc
@@ -175,7 +176,9 @@ impl RuntimeCore {
     /// Bakes a falling-back retained layer's live pose directly into `pinh`/`pcold_buf` via
     /// `RigidGlide` before painting node `i` when retained slice replay cannot safely round or
     /// translate an integer-snapped slice (atlas masks, shapes, or active `pixel_snap.easing()`).
-    pub(in crate::runtime::paint) fn maybe_prepare_retained_fallback_paint(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn maybe_prepare_retained_fallback_paint_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -298,7 +301,9 @@ impl RuntimeCore {
     /// Applies a baked retained-fallback `scroll_delta` onto child `dx`/`dy`/`next_rigid` and
     /// `RigidGlide` so scrolled fallback descendants paint fresh at true eased coordinates.
     /// Returns `true` when it stepped `RigidGlide` for node `i` (skipping a duplicate step).
-    pub(in crate::runtime::paint) fn apply_baked_retained_fallback_scroll(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn apply_baked_retained_fallback_scroll_impl(
         &mut self,
         i: usize,
         s: f32,
@@ -373,7 +378,9 @@ impl RuntimeCore {
     /// Consumes a late retained-fallback rejection retry request (including stationary scrollports
     /// that failed post-paint scroll-chrome certification) and prepares `PresentBridge` + `layers`
     /// scratch for one fresh same-frame ordinary paint pass.
-    pub(in crate::runtime::paint) fn take_retained_fallback_retry(
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn take_retained_fallback_retry_impl(
         &mut self,
         layers: &mut Vec<(usize, usize, usize)>,
     ) -> bool {

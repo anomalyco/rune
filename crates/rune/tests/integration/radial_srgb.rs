@@ -46,14 +46,9 @@ fn snap_app<S: 'static>(app: App<S>, name: &str, extra_args: &[&str]) -> (u32, u
         args.push((*a).to_string());
     }
     app.args(args).try_run().unwrap();
-    let file = std::fs::File::open(&png_path).unwrap();
-    let decoder = png::Decoder::new(std::io::BufReader::new(file));
-    let mut reader = decoder.read_info().unwrap();
-    let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
-    let info = reader.next_frame(&mut buf).unwrap();
-    buf.truncate(info.buffer_size());
+    let decoded = rune_codecs::png::decode_rgba8(&std::fs::read(&png_path).unwrap(), rune_codecs::DecodeLimits::default()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (info.width, info.height, buf)
+    (decoded.info.width, decoded.info.height, decoded.pixels)
 }
 
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {

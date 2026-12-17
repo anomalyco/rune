@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use bitflags::bitflags;
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle};
+use rune_alloc::bitflags;
 
-use crate::backend::PlatformWindow;
+use crate::backend::{WindowBackend, WindowInner};
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError};
 use crate::monitor::{MonitorHandle, VideoModeHandle};
@@ -57,7 +57,7 @@ impl AsyncRequestSerial {
 
 bitflags! {
     /// Standard title-bar window control buttons.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WindowButtons: u32 {
         const CLOSE = 1 << 0;
         const MINIMIZE = 1 << 1;
@@ -202,7 +202,7 @@ impl WaylandTiledEdges {
 
 bitflags! {
     /// Compositor window-management capabilities reported by Wayland `xdg_toplevel` v5+.
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WaylandWmCapabilities: u16 {
         const WINDOW_MENU = 1 << 0;
         const MAXIMIZE = 1 << 1;
@@ -210,6 +210,8 @@ bitflags! {
         const MINIMIZE = 1 << 3;
     }
 }
+
+crate::impl_flags_debug!(WindowButtons, WaylandWmCapabilities);
 
 /// Confirmed Wayland `xdg_toplevel` / `xdg-decoration` configure snapshot.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
@@ -356,21 +358,18 @@ impl WindowAttributes {
     pub fn with_cursor(mut self, cursor: impl Into<Cursor>) -> Self { self.cursor = cursor.into(); self }
 }
 
-/// Owned handle to a live OS window backed by a [`PlatformWindow`] implementation.
+/// Owned handle to a live OS window backed directly by the target platform handle.
 pub struct Window {
-    inner: Box<dyn PlatformWindow>,
+    pub(crate) inner: WindowInner,
 }
 
 impl Window {
     /// Returns default attributes for constructing a new window.
     #[inline]
     pub fn default_attributes() -> WindowAttributes { WindowAttributes::default() }
-    /// Wraps a backend [`PlatformWindow`] implementation.
+    /// Wraps the concrete target platform window handle.
     #[inline]
-    pub fn from_platform(inner: Box<dyn PlatformWindow>) -> Self { Self { inner } }
-    /// Borrows the underlying platform window implementation.
-    #[inline]
-    pub fn platform(&self) -> &dyn PlatformWindow { self.inner.as_ref() }
+    pub(crate) fn from_inner(inner: WindowInner) -> Self { Self { inner } }
     #[inline]
     pub fn id(&self) -> WindowId { self.inner.id() }
     #[inline]
@@ -378,7 +377,7 @@ impl Window {
     #[inline]
     pub fn request_redraw(&self) { self.inner.request_redraw(); }
     #[inline]
-    pub fn pre_present_notify(&self) { self.inner.pre_present_notify(); }
+    pub fn pre_present_notify(&self) {}
     #[inline]
     pub fn reset_dead_keys(&self) { self.inner.reset_dead_keys(); }
     #[inline]

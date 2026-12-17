@@ -6,7 +6,7 @@
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jint, jlong, jobject, jstring, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jint, jlong, jobject, jstring, jvalue};
 
 use crate::user_presence::UserPresenceError;
 

@@ -97,6 +97,7 @@ impl PlatformNode {
     pub(crate) fn name(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).name().unwrap_or_default())) }
     pub(crate) fn description(&self) -> Result<String> { self.resolve(|n| Ok(NodeWrapper(&n).description().unwrap_or_default())) }
     pub(crate) fn accessible_id(&self) -> Result<String> { self.resolve(|n| Ok(n.author_id().unwrap_or_default().to_string())) }
+    pub(crate) fn locale(&self) -> Result<String> { self.resolve(|n| Ok(n.language().unwrap_or_default().to_string())) }
     pub(crate) fn role(&self) -> Result<AtspiRole> { self.resolve(|n| Ok(NodeWrapper(&n).role())) }
     pub(crate) fn localized_role_name(&self) -> Result<String> { self.resolve(|n| Ok(n.role_description().unwrap_or_default().to_string())) }
     pub(crate) fn attributes(&self) -> Result<HashMap<&'static str, String>> { self.resolve(|n| Ok(NodeWrapper(&n).attributes())) }
@@ -252,7 +253,7 @@ impl PlatformNode {
     pub(crate) fn accessible_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<Option<NodeId>> {
         self.resolve_with_context(|node, _, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let pt = node.transform().inverse() * pt;
             Ok(node.node_at_point(pt, &filter).map(|hit| hit.id()))
         })
@@ -289,7 +290,7 @@ impl PlatformNode {
     pub(crate) fn scroll_to_point(&self, coord_type: CoordType, x: i32, y: i32) -> Result<bool> {
         self.resolve_with_context(|node, tree, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), node.filtered_parent(&filter), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), node.filtered_parent(&filter), coord_type);
             let (target_node, target_tree) = tree.locate_node(self.id).ok_or(Error::Defunct)?;
             context.do_action(ActionRequest { action: Action::ScrollToPoint, target_tree, target_node, data: Some(ActionData::ScrollToPoint(pt)) });
             Ok(true)
@@ -431,11 +432,11 @@ impl PlatformRoot {
     pub(crate) fn role(&self) -> AtspiRole { AtspiRole::Application }
     pub(crate) fn index_in_parent(&self) -> i32 { -1 }
     pub(crate) fn state(&self) -> StateSet { StateSet::empty() }
-    pub(crate) fn toolkit_name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_name.clone().unwrap_or_default())) }
-    pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.clone().unwrap_or_default())) }
+    pub(crate) fn toolkit_name(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_name.unwrap_or_default().to_owned())) }
+    pub(crate) fn toolkit_version(&self) -> Result<String> { self.resolve_app_context(|c| Ok(c.toolkit_version.unwrap_or_default().to_owned())) }
     pub(crate) fn id(&self) -> Result<i32> { self.resolve_app_context(|c| Ok(c.id.unwrap_or(-1))) }
 
-    pub(crate) fn set_id(&mut self, id: i32) -> Result<()> {
+    pub(crate) fn set_id(&self, id: i32) -> Result<()> {
         let app_context = self.app_context.upgrade().ok_or(Error::Defunct)?;
         app_context.write().unwrap().id = Some(id);
         Ok(())

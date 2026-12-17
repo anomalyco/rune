@@ -38,47 +38,51 @@ fn a_full_cache_evicts_the_least_recently_used_entry_it_may() {
     assert_eq!(c.lru_keys().len(), c.entries.len());
 }
 
+fn src_key(src: &str, display: bool) -> MathSrcKey {
+    MathSrcKey::new(src, display)
+}
+
 #[test]
 fn finished_sources_stay_within_their_entry_and_byte_bounds() {
     let mut f = Finished::default();
     for i in 0..5000 {
-        f.record(Arc::from(format!("x^{i}")));
+        f.record(MathSrcKey::new(format!("x^{i}"), true));
     }
     assert_eq!(f.len(), 4096);
-    assert_eq!(f.get("x^4999"), 5000);
-    assert_eq!(f.get("x^904"), 905);
-    assert_eq!(f.get("x^903"), 904, "a dropped source reads as the newest dropped count");
+    assert_eq!(f.get("x^4999", true), 5000);
+    assert_eq!(f.get("x^904", true), 905);
+    assert_eq!(f.get("x^903", true), 904, "a dropped source reads as the newest dropped count");
 
     let mut f = Finished::with_limits(1000, 3 * (100 + 64));
     for i in 0..10 {
-        f.record(Arc::from(format!("{i:0>100}")));
+        f.record(MathSrcKey::new(format!("{i:0>100}"), true));
     }
     assert_eq!(f.len(), 3);
     assert!(f.bytes() <= 3 * (100 + 64));
     let big: Arc<str> = Arc::from("y".repeat(10_000));
-    f.record(big.clone());
+    f.record(MathSrcKey { src: big.clone(), display: true });
     assert_eq!(f.len(), 1, "the newest stays even alone over the bound");
-    assert_eq!(f.get(&big), 11);
+    assert_eq!(f.get(&big, true), 11);
 }
 
 #[test]
 fn a_row_still_sees_a_finish_whose_record_was_dropped_and_moves_once() {
     let mut f = Finished::with_limits(2, usize::MAX);
-    let s: Arc<str> = Arc::from("s");
-    let mut waiting = vec![(s.clone(), f.get(&s))];
-    f.record(s.clone());
-    f.record(Arc::from("t"));
-    f.record(Arc::from("u"));
+    let s = src_key("s", true);
+    let mut waiting = vec![(s.clone(), f.get(&s.src, s.display))];
+    f.record(s);
+    f.record(src_key("t", true));
+    f.record(src_key("u", true));
     assert_eq!(f.len(), 2);
     assert!(f.advance(&mut waiting), "the finish of s moves the row though s was dropped");
     assert!(!f.advance(&mut waiting), "and only once");
     // Re-recording a source drops no other.
-    f.record(Arc::from("u"));
+    f.record(src_key("u", true));
     assert_eq!(f.len(), 2);
     // Dropping sources when every window rests moves rows waiting on them too.
-    let t: Arc<str> = Arc::from("t");
-    let mut on_t = vec![(t.clone(), 0)];
-    f.retain(|src| &**src != "t");
+    let t = src_key("t", true);
+    let mut on_t = vec![(t, 0)];
+    f.retain(|sk| &*sk.src != "t");
     assert_eq!(f.len(), 1);
     assert!(f.advance(&mut on_t));
 }
@@ -112,7 +116,7 @@ fn rows_evict_empty_runtime_buckets() {
 #[test]
 fn a_row_waiting_on_math_counts_as_used_when_its_version_is_read() {
     let mut r = Rows::with_limit(3);
-    r.set_waiting(1, "w", vec![(Arc::from("s"), 0)]);
+    r.set_waiting(1, "w", vec![(src_key("s", true), 0)]);
     r.set_waiting(1, "a", Vec::new());
     r.set_waiting(1, "b", Vec::new());
     assert_eq!(r.version(1, "w", |w| {
@@ -154,10 +158,10 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
     fn view(s: &State, _: &mut rune::Cx<State>) -> El {
         s.rt_id.set(rune::current_runtime_id());
         if let Some(src) = s.pending {
-            let seen = cache().lock().unwrap().finished.get(src);
+            let seen = cache().lock().unwrap().finished.get(src, true);
             collect("shared-row", || {
                 COLLECTING.with_borrow_mut(|stack| {
-                    stack.last_mut().unwrap().push((Arc::from(src), seen));
+                    stack.last_mut().unwrap().push((src_key(src, true), seen));
                 });
             });
         }
@@ -165,6 +169,8 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
         el()
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let id_a = Rc::new(Cell::new(0));
     let id_b = Rc::new(Cell::new(0));
     let ver_a = Rc::new(Cell::new(u64::MAX));
@@ -191,7 +197,7 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
     assert_eq!((ver_a.get(), ver_b.get()), (0, 0));
 
     // Only SRC_A finishes: rt_a's row advances while rt_b's same-keyed row stays at 0.
-    cache().lock().unwrap().finished.record(Arc::from(SRC_A));
+    cache().lock().unwrap().finished.record(src_key(SRC_A, true));
     rt_a.update(|s, _| s.pending = None);
     rt_b.update(|s, _| s.pending = None);
     rt_b.frame(0.0);
@@ -200,7 +206,7 @@ fn rows_isolate_same_key_across_runtimes_on_one_thread() {
     assert_eq!(ver_a.get(), 1, "rt_a must advance when its math finishes");
 
     // Now SRC_B finishes: rt_b advances while rt_a stays at 1.
-    cache().lock().unwrap().finished.record(Arc::from(SRC_B));
+    cache().lock().unwrap().finished.record(src_key(SRC_B, true));
     rt_a.update(|s, _| s.pending = None);
     rt_b.update(|s, _| s.pending = None);
     rt_a.frame(0.0);
@@ -215,11 +221,13 @@ fn collect_pops_frame_when_closure_unwinds() {
     const SRC_INNER_PANIC: &str = "__test_4029_panic_inner__";
     const SRC_OUTER_OK: &str = "__test_4029_outer_ok__";
 
-    let seen_top = cache().lock().unwrap().finished.get(SRC_TOP_PANIC);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seen_top = cache().lock().unwrap().finished.get(SRC_TOP_PANIC, true);
     let top_res = std::panic::catch_unwind(|| {
         collect("panic-top-4029", || {
             COLLECTING.with_borrow_mut(|stack| {
-                stack.last_mut().unwrap().push((Arc::from(SRC_TOP_PANIC), seen_top));
+                stack.last_mut().unwrap().push((src_key(SRC_TOP_PANIC, true), seen_top));
             });
             panic!("intentional unwind in collect");
         });
@@ -228,26 +236,26 @@ fn collect_pops_frame_when_closure_unwinds() {
     assert!(COLLECTING.with_borrow(Vec::is_empty), "unwind must pop COLLECTING frame");
     assert!(!rows_slot().borrow().contains(0, "panic-top-4029"));
 
-    let seen_after = cache().lock().unwrap().finished.get(SRC_AFTER);
+    let seen_after = cache().lock().unwrap().finished.get(SRC_AFTER, true);
     collect("after-panic-4029", || {
         COLLECTING.with_borrow_mut(|stack| {
-            stack.last_mut().unwrap().push((Arc::from(SRC_AFTER), seen_after));
+            stack.last_mut().unwrap().push((src_key(SRC_AFTER, true), seen_after));
         });
     });
     assert!(COLLECTING.with_borrow(Vec::is_empty));
-    cache().lock().unwrap().finished.record(Arc::from(SRC_TOP_PANIC));
+    cache().lock().unwrap().finished.record(src_key(SRC_TOP_PANIC, true));
     assert_eq!(version("after-panic-4029"), 0, "stale panicked pending math must not leak");
-    cache().lock().unwrap().finished.record(Arc::from(SRC_AFTER));
+    cache().lock().unwrap().finished.record(src_key(SRC_AFTER, true));
     assert_eq!(version("after-panic-4029"), 1);
 
     // Nested unwind inside an outer collect must leave outer's frame intact at the top.
-    let seen_inner = cache().lock().unwrap().finished.get(SRC_INNER_PANIC);
-    let seen_outer = cache().lock().unwrap().finished.get(SRC_OUTER_OK);
+    let seen_inner = cache().lock().unwrap().finished.get(SRC_INNER_PANIC, true);
+    let seen_outer = cache().lock().unwrap().finished.get(SRC_OUTER_OK, true);
     collect("outer-4029", || {
         let inner_res = std::panic::catch_unwind(|| {
             collect("inner-4029", || {
                 COLLECTING.with_borrow_mut(|stack| {
-                    stack.last_mut().unwrap().push((Arc::from(SRC_INNER_PANIC), seen_inner));
+                    stack.last_mut().unwrap().push((src_key(SRC_INNER_PANIC, true), seen_inner));
                 });
                 panic!("intentional inner unwind");
             });
@@ -255,13 +263,13 @@ fn collect_pops_frame_when_closure_unwinds() {
         assert!(inner_res.is_err());
         COLLECTING.with_borrow_mut(|stack| {
             assert_eq!(stack.len(), 1);
-            stack.last_mut().unwrap().push((Arc::from(SRC_OUTER_OK), seen_outer));
+            stack.last_mut().unwrap().push((src_key(SRC_OUTER_OK, true), seen_outer));
         });
     });
     assert!(COLLECTING.with_borrow(Vec::is_empty));
-    cache().lock().unwrap().finished.record(Arc::from(SRC_INNER_PANIC));
+    cache().lock().unwrap().finished.record(src_key(SRC_INNER_PANIC, true));
     assert_eq!(version("outer-4029"), 0, "unwound inner frame must not contaminate outer");
-    cache().lock().unwrap().finished.record(Arc::from(SRC_OUTER_OK));
+    cache().lock().unwrap().finished.record(src_key(SRC_OUTER_OK, true));
     assert_eq!(version("outer-4029"), 1);
 }
 
@@ -328,6 +336,8 @@ fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
 fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
     const SRC_RECOVER: &str = "__test_base_url_epoch_recover__";
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Row built while assets were failed: no pending math recorded (`waiting` is empty).
     collect("fallback-row-epoch", || ());
     let v0 = version_with_epoch("fallback-row-epoch", 0);
@@ -344,16 +354,133 @@ fn base_url_epoch_invalidates_memoized_fallback_and_unseen_rows() {
     assert_ne!(version_with_epoch("unseen-row-epoch", 1), 0);
 
     // After recovery rebuilds and records a pending render, completion advances the version again.
-    let seen = cache().lock().unwrap().finished.get(SRC_RECOVER);
+    let seen = cache().lock().unwrap().finished.get(SRC_RECOVER, true);
     collect("fallback-row-epoch", || {
         COLLECTING.with_borrow_mut(|stack| {
-            stack.last_mut().unwrap().push((Arc::from(SRC_RECOVER), seen));
+            stack.last_mut().unwrap().push((src_key(SRC_RECOVER, true), seen));
         });
     });
     assert_eq!(version_with_epoch("fallback-row-epoch", 1), v1);
-    cache().lock().unwrap().finished.record(Arc::from(SRC_RECOVER));
+    cache().lock().unwrap().finished.record(src_key(SRC_RECOVER, true));
     let v_done = version_with_epoch("fallback-row-epoch", 1);
     assert_ne!(v_done, v1);
     assert_ne!(v_done, v0);
     assert_ne!(v_done, v2);
+}
+
+#[test]
+fn math_key_separates_inline_and_display_without_prefix_alloc() {
+    let mut c = MathCache::default();
+    let inline = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key");
+    let display = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key");
+    let inline_owned = inline.to_owned_key();
+    let display_owned = display.to_owned_key();
+    assert_ne!(inline_owned, display_owned);
+    assert_eq!(inline_owned.ratex_tex().as_ref(), "\\textstyle x^2");
+    assert_eq!(display_owned.ratex_tex().as_ref(), "x^2");
+
+    let mk = |id| RenderedMath {
+        id,
+        pixels: Pixels::new(),
+        width_pt: 12.0,
+        height_pt: 12.0,
+        baseline_pt: 9.0,
+        margin_pt: 2.0,
+        byte_len: 64,
+    };
+    c.insert(inline_owned, CacheEntry::Ready(mk(1)));
+    assert!(matches!(c.hit_borrowed(&inline, 1), Some(MathStatus::Ready(r)) if r.id == 1));
+    assert!(c.hit_borrowed(&display, 1).is_none());
+
+    c.insert(display_owned, CacheEntry::Ready(mk(2)));
+    assert!(matches!(c.hit_borrowed(&display, 1), Some(MathStatus::Ready(r)) if r.id == 2));
+}
+
+#[test]
+fn ready_inline_math_does_not_mark_display_ready_or_hide_from_find() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mk = |id| RenderedMath {
+        id,
+        pixels: Pixels::new(),
+        width_pt: 12.0,
+        height_pt: 12.0,
+        baseline_pt: 9.0,
+        margin_pt: 2.0,
+        byte_len: 64,
+    };
+
+    // Unit MathCache: inline readiness is independent of display readiness, including eviction.
+    let mut c = MathCache::default();
+    let inline_key = BorrowedMathKey::new("x^2", false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let display_key = BorrowedMathKey::new("x^2", true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    c.insert(inline_key.clone(), CacheEntry::Ready(mk(1)));
+    assert!(c.is_rendered_styled("x^2", false));
+    assert!(!c.is_rendered_styled("x^2", true), "ready inline $x^2$ must not mark display $$x^2$$ ready");
+
+    c.insert(display_key.clone(), CacheEntry::Ready(mk(2)));
+    assert!(c.is_rendered_styled("x^2", false));
+    assert!(c.is_rendered_styled("x^2", true));
+
+    // Evicting/removing inline keeps display ready; removing display clears display readiness.
+    c.remove_entry(&inline_key);
+    assert!(!c.is_rendered_styled("x^2", false));
+    assert!(c.is_rendered_styled("x^2", true));
+    c.remove_entry(&display_key);
+    assert!(!c.is_rendered_styled("x^2", true));
+
+    // Global cache + Markdown::find integration: ready inline `$x$` does NOT hide a pending/failed
+    // fenced `math` block with the same TeX source from conversation search.
+    const UNIQUE_TEX: &str = "alpha_inline_vs_display_8078";
+    let g_inline = BorrowedMathKey::new(UNIQUE_TEX, false, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    let g_display = BorrowedMathKey::new(UNIQUE_TEX, true, 14.0, Color::WHITE, 2.0).expect("valid key").to_owned_key();
+    cache().lock().unwrap().insert(g_inline.clone(), CacheEntry::Ready(mk(10)));
+    assert!(is_rendered_inline(UNIQUE_TEX));
+    assert!(!is_rendered(UNIQUE_TEX), "display is_rendered must stay false when only inline is ready");
+
+    #[cfg(feature = "markdown")]
+    {
+        let doc = format!("```math\n{UNIQUE_TEX}\n```\n");
+        let hits = crate::Markdown::find(&doc, UNIQUE_TEX, crate::markdown::Case::Insensitive);
+        assert_eq!(hits.len(), 1, "unrendered display fence must remain searchable when only inline is ready");
+
+        cache().lock().unwrap().insert(g_display.clone(), CacheEntry::Ready(mk(11)));
+        assert!(is_rendered(UNIQUE_TEX));
+        let hits_after = crate::Markdown::find(&doc, UNIQUE_TEX, crate::markdown::Case::Insensitive);
+        assert!(hits_after.is_empty(), "rendered display fence should be skipped by Markdown::find");
+        cache().lock().unwrap().remove_entry(&g_display);
+    }
+    cache().lock().unwrap().remove_entry(&g_inline);
+}
+
+#[test]
+fn finished_and_row_tracking_separate_inline_and_display_styles() {
+    const SRC: &str = "__test_8078_style_dep_isolation__";
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let seen_display = cache().lock().unwrap().finished.get(SRC, true);
+    let seen_inline = cache().lock().unwrap().finished.get(SRC, false);
+
+    collect("row-display-8078", || {
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().unwrap().push((src_key(SRC, true), seen_display));
+        });
+    });
+    collect("row-inline-8078", || {
+        COLLECTING.with_borrow_mut(|stack| {
+            stack.last_mut().unwrap().push((src_key(SRC, false), seen_inline));
+        });
+    });
+    assert_eq!(version("row-display-8078"), 0);
+    assert_eq!(version("row-inline-8078"), 0);
+
+    // Inline completion must advance ONLY the inline row, not the display row.
+    cache().lock().unwrap().finished.record(src_key(SRC, false));
+    assert_eq!(version("row-inline-8078"), 1);
+    assert_eq!(version("row-display-8078"), 0, "inline completion must not invalidate display row");
+
+    // Display completion must advance ONLY the display row, not re-advance the inline row.
+    cache().lock().unwrap().finished.record(src_key(SRC, true));
+    assert_eq!(version("row-display-8078"), 1);
+    assert_eq!(version("row-inline-8078"), 1, "display completion must not invalidate inline row");
 }

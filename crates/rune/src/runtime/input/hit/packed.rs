@@ -23,6 +23,30 @@ pub(super) const HIT_WINDOW_DRAG: u16 = 1 << 6;
 pub(super) const HIT_MAY_BE_SELECTABLE: u16 = 1 << 7;
 /// Node carries `TextFlags::SELECTABLE_CURSOR`; recheck `explicit_cursor` live in `cursor_target`.
 pub(super) const HIT_CHECK_CURSOR: u16 = 1 << 8;
+/// Full-box hit registered for `El::on_hover_offset` on non-selectable linked static text without
+/// its own primary press/drag handler: primary press/hover targeting applies only on `link_at`.
+pub(super) const HIT_LINK_ONLY_PRIMARY: u16 = 1 << 9;
+/// Node draws upright (`turn == 0`) at unit drawn scale (`drawn_scale == 1.0`) with a live `drawn` rect.
+pub(super) const HIT_UNIT_AXIS_ALIGNED: u16 = 1 << 10;
+/// `HitEntry::rect` reconstructs `paint.drawn[node_idx]` bit-for-bit as `[x0, y0, x1 - x0, y1 - y0]`.
+pub(super) const HIT_RECT_IS_DRAWN: u16 = 1 << 11;
+/// Node lies in `0..present_len` and the tree is proven to hold no `El::data` payloads.
+pub(super) const HIT_NO_EL_DATA: u16 = 1 << 12;
+
+/// Resolved pick hit returned by packed interactive and `PickGrid` queries for `RuntimeCore::picked_fast`.
+#[derive(Clone, Copy)]
+pub(in crate::runtime) struct PackedPick {
+    pub(in crate::runtime) node_idx: usize,
+    pub(in crate::runtime) drawn_rect: Option<[f32; 4]>,
+    pub(in crate::runtime) unit_axis_aligned: bool,
+    pub(in crate::runtime) no_el_data: bool,
+}
+
+#[inline(always)]
+pub(super) fn rect_matches_drawn_bits(r: [f32; 4], d: [f32; 4]) -> bool {
+    r[0].to_bits() == d[0].to_bits() && r[1].to_bits() == d[1].to_bits()
+        && (r[2] - r[0]).to_bits() == d[2].to_bits() && (r[3] - r[1]).to_bits() == d[3].to_bits()
+}
 
 /// Packed `24 B` hit-test entry carrying screen-space rect, resolved node index, baked flags,
 /// and 1-based turn index so upright unslanted point hit queries execute with zero `NodeIndex`
@@ -157,6 +181,9 @@ impl PackedHits {
 
 pub(super) const PICK_OPAQUE: u32 = 1 << 0;
 pub(super) const PICK_EXACT: u32 = 1 << 1;
+pub(super) const PICK_UNIT_AXIS_ALIGNED: u32 = 1 << 2;
+pub(super) const PICK_RECT_IS_DRAWN: u32 = 1 << 3;
+pub(super) const PICK_NO_EL_DATA: u32 = 1 << 4;
 
 /// Packed `24 B` element-pick entry in ascending paint order for [`PickGrid`].
 #[repr(C)]
@@ -241,6 +268,25 @@ impl PickGrid {
 }
 
 impl RuntimeCore {
+    /// Non-selectable static text whose full box was registered for `El::on_hover_offset` while
+    /// carrying inline `Link` spans and no primary press/drag handler of its own: its full box
+    /// receives hover (`top_hover_hit` -> `on_hover_offset`), while primary press/hover targeting
+    /// applies only over its actual links (`link_at`).
+    #[inline]
+    pub(super) fn is_link_only_primary_text(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        n.input.is_none()
+            && n.role() != "textbox"
+            && !n.has_primary_handler()
+            && !(n.role() == "button" && n.vis_flags.hit())
+            && n.window_drag() == crate::el::WindowDrag::None
+            && n.handlers.modal.is_none()
+            && !self.is_line_widget_child(i)
+            && n.text().is_some_and(|t| {
+                !t.selectable && !t.cold.links.is_empty() && t.cold.on_hover_offset.is_some()
+            })
+    }
+
     /// Bakes `(node_idx, flags, turn_plus_one)` for node `i` while `self.tree.nodes[i]` is hot.
     #[inline]
     pub(super) fn bake_hit_entry_meta(&self, i: usize) -> (u32, u16, u16) {
@@ -262,7 +308,11 @@ impl RuntimeCore {
         if !n.inert() {
             flags |= HIT_LIVE_ALLOWED;
         }
-        if self.is_primary_target_without_selectable(i) {
+        if self.is_link_only_primary_text(i) {
+            if !self.node_disabled(i) {
+                flags |= HIT_LINK_ONLY_PRIMARY;
+            }
+        } else if self.is_primary_target_without_selectable(i) {
             flags |= HIT_PRIMARY_TARGET;
         } else if n.input.is_none() && n.text().is_some_and(|t| t.selectable && !t.redacted) {
             flags |= HIT_MAY_BE_SELECTABLE;
@@ -286,6 +336,15 @@ impl RuntimeCore {
         }
         if n.window_drag() != crate::el::WindowDrag::None {
             flags |= HIT_WINDOW_DRAG;
+        }
+        if turn_plus_one == 0
+            && i < self.paint.drawn.len()
+            && self.paint.drawn_scale.get(i).copied().unwrap_or(1.0) == 1.0
+        {
+            flags |= HIT_UNIT_AXIS_ALIGNED;
+        }
+        if i < self.commit.memo.present_len && self.knows_no_el_data() {
+            flags |= HIT_NO_EL_DATA;
         }
         (node_idx, flags, turn_plus_one)
     }
@@ -321,23 +380,30 @@ impl RuntimeCore {
         packed.entries.reserve(self.hit.hits.len());
         let mut last_id = None;
         let mut last_meta = (u32::MAX, 0u16, 0u16);
+        let mut last_drawn: Option<[f32; 4]> = None;
         for &(id, rect) in &self.hit.hits {
-            let meta = if last_id == Some(id) {
-                last_meta
+            let (meta, drawn) = if last_id == Some(id) {
+                (last_meta, last_drawn)
             } else {
-                let m = self
-                    .tree
-                    .node_index
-                    .get(&id)
-                    .map_or((u32::MAX, 0, 0), |&i| self.bake_hit_entry_meta(i));
+                let (m, d) = self.tree.node_index.get(&id).map_or(
+                    ((u32::MAX, 0, 0), None),
+                    |&i| (self.bake_hit_entry_meta(i), self.paint.drawn.get(i).copied()),
+                );
                 last_id = Some(id);
                 last_meta = m;
-                m
+                last_drawn = d;
+                (m, d)
             };
+            let mut flags = meta.1;
+            if (flags & HIT_UNIT_AXIS_ALIGNED) != 0
+                && drawn.is_some_and(|d| rect_matches_drawn_bits(rect, d))
+            {
+                flags |= HIT_RECT_IS_DRAWN;
+            }
             packed.entries.push(HitEntry {
                 rect,
                 node_idx: meta.0,
-                flags: meta.1,
+                flags,
                 turn_plus_one: meta.2,
             });
         }
@@ -417,7 +483,7 @@ impl RuntimeCore {
         x: f32,
         y: f32,
         scope: Option<usize>,
-    ) -> Option<usize> {
+    ) -> Option<PackedPick> {
         let drawn_len = self.paint.drawn.len();
         let check_exit = !self.scene.exiting().is_empty();
         let check_modal = self.kbd.modal_scope.is_some();
@@ -436,7 +502,21 @@ impl RuntimeCore {
             {
                 return None;
             }
-            Some(i)
+            let unit_axis_aligned = (e.flags & HIT_UNIT_AXIS_ALIGNED) != 0;
+            let drawn_rect = ((e.flags & HIT_RECT_IS_DRAWN) != 0).then(|| {
+                [
+                    e.rect[0],
+                    e.rect[1],
+                    e.rect[2] - e.rect[0],
+                    e.rect[3] - e.rect[1],
+                ]
+            });
+            Some(PackedPick {
+                node_idx: i,
+                drawn_rect,
+                unit_axis_aligned,
+                no_el_data: (e.flags & HIT_NO_EL_DATA) != 0,
+            })
         })
     }
 
@@ -529,6 +609,22 @@ impl RuntimeCore {
             if exact {
                 flags |= PICK_EXACT;
             }
+            if !has_any_data {
+                flags |= PICK_NO_EL_DATA;
+            }
+            let unit_aligned = self.paint.inh_mod_of(h).turn == 0
+                && self.paint.drawn_scale.get(i).copied().unwrap_or(1.0) == 1.0;
+            if unit_aligned {
+                flags |= PICK_UNIT_AXIS_ALIGNED;
+                if self
+                    .paint
+                    .drawn
+                    .get(i)
+                    .is_some_and(|&d| rect_matches_drawn_bits(rect, d))
+                {
+                    flags |= PICK_RECT_IS_DRAWN;
+                }
+            }
             pg.entries.push(PickEntry {
                 rect,
                 node_idx,
@@ -561,7 +657,7 @@ impl RuntimeCore {
         y: f32,
         transparent: bool,
         scope: Option<usize>,
-    ) -> Option<Option<usize>> {
+    ) -> Option<Option<PackedPick>> {
         let order = self.paint.layer_paint_order();
         let count = if order.is_empty() {
             self.tree.nodes.len()
@@ -584,7 +680,7 @@ impl RuntimeCore {
         };
         let pg = borrow.as_deref()?;
         let check_exit = !self.scene.exiting().is_empty();
-        let check = |e: PickEntry| -> Option<usize> {
+        let check = |e: PickEntry| -> Option<PackedPick> {
             if !transparent && (e.flags & PICK_OPAQUE) == 0 {
                 return None;
             }
@@ -600,7 +696,23 @@ impl RuntimeCore {
             } else {
                 self.node_contains(i, x, y)
             };
-            hit.then_some(i)
+            if !hit {
+                return None;
+            }
+            let drawn_rect = ((e.flags & PICK_RECT_IS_DRAWN) != 0).then(|| {
+                [
+                    e.rect[0],
+                    e.rect[1],
+                    e.rect[2] - e.rect[0],
+                    e.rect[3] - e.rect[1],
+                ]
+            });
+            Some(PackedPick {
+                node_idx: i,
+                drawn_rect,
+                unit_axis_aligned: (e.flags & PICK_UNIT_AXIS_ALIGNED) != 0,
+                no_el_data: (e.flags & PICK_NO_EL_DATA) != 0,
+            })
         };
         let found = match pg.grid.query_fast(x, y) {
             Some(query) => find_rev_query(query, |idx| check(pg.entries[idx])),

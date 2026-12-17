@@ -30,6 +30,7 @@ pub(super) fn check_slack_text_leaf(
     pinh: &Inh,
     pcold: &InhCold,
     old_ent_sp: Option<pixel_snap::Parent>,
+    vis_clip: [f32; 4],
     s: f32,
 ) -> Option<SlackTextPatch> {
     if (r.range_mask & RANGE_HIT_ANY) != 0
@@ -88,6 +89,7 @@ pub(super) fn check_slack_text_leaf(
             || !tc.line_fills.is_empty()
             || !tc.line_layouts.is_empty()
             || tc.text_path.is_some()
+            || tc.text_gradient.is_some()
             || tc.text_columns.is_active()
             || tc.text_indent < 0.0
             || tc.trailing_last_line.is_some()
@@ -170,25 +172,29 @@ pub(super) fn check_slack_text_leaf(
         grid(old_drawn0[0] + old_drawn0[2], s) * s,
         r_paint_exact[3],
     ];
-    let (old_r, _) = pixel_snap::snap_with_shift(
+    let (old_r, old_rest) = pixel_snap::snap_with_shift(
         old_r_paint_exact,
         [0.0; 4],
         [rx, ry],
         eff,
         old_ent_sp.map(|sp| sp.rest()),
-        |_, _| 0.0,
+        |_, c| c,
     );
-    let (new_r, _) = pixel_snap::snap_with_shift(
+    let (new_r, new_rest) = pixel_snap::snap_with_shift(
         r_paint_exact,
         [0.0; 4],
         [rx, ry],
         eff,
         pcold.snap_parent.map(|sp| sp.rest()),
-        |_, _| 0.0,
+        |_, c| c,
     );
+    let (old_at, new_at) = (old_rest.at(), new_rest.at());
     if old_r[0].to_bits() != new_r[0].to_bits()
         || old_r[1].to_bits() != new_r[1].to_bits()
         || old_r[3].to_bits() != new_r[3].to_bits()
+        || old_at[0].to_bits() != new_at[0].to_bits()
+        || old_at[1].to_bits() != new_at[1].to_bits()
+        || old_at[3].to_bits() != new_at[3].to_bits()
     {
         return None;
     }
@@ -197,6 +203,16 @@ pub(super) fn check_slack_text_leaf(
     let bleed = spec.paint_bleed_pt() * s;
     let m = pcold.blur * s * 3.0 + bleed + 2.0;
     let new_cull = [sr0[0] - m, sr0[1] - m, sr0[2] + m, sr0[3] + m];
+    let cur_vp = rt.paint.keep.vp;
+    if !(vis_clip[2] > vis_clip[0]
+        && vis_clip[3] > vis_clip[1]
+        && sr0[2] >= vis_clip[0].max(cur_vp[0]) - m
+        && sr0[0] <= vis_clip[2].min(cur_vp[2]) + m
+        && sr0[3] >= vis_clip[1].max(cur_vp[1]) - m
+        && sr0[1] <= vis_clip[3].min(cur_vp[3]) + m)
+    {
+        return None;
+    }
     let mut new_bounds = shift::union_bounds(
         new_cull,
         [
@@ -223,13 +239,15 @@ pub(super) fn check_slack_text_leaf(
     ];
     new_bounds = shift::union_bounds(new_bounds, tb);
     let ins = raw_ins.map(|v| v * s);
+    let eo = new_rest.unshifted_exact_off();
+    let (zr_x0, zr_y0, zr_y1) = (new_r[0] + eo[0], new_r[1] + eo[1], new_r[3] + eo[1]);
     let eo_y = r_paint_exact[1] - new_r[1];
-    let text_x0 = new_r[0].min(r_paint_exact[0]) + ins[0];
-    let text_x1 = new_r[0].max(r_paint_exact[0]) + ins[0] + full_w;
-    let text_y0_lo = new_r[1].min(r_paint_exact[1]) + ins[1];
-    let text_y0_hi = new_r[1].max(r_paint_exact[1]) + ins[1];
-    let text_y1_lo = new_r[3] + eo_y.min(0.0) - ins[3];
-    let text_y1_hi = new_r[3] + eo_y.max(0.0) - ins[3];
+    let text_x0 = new_r[0].min(r_paint_exact[0]).min(zr_x0) + ins[0];
+    let text_x1 = new_r[0].max(r_paint_exact[0]).max(zr_x0) + ins[0] + full_w;
+    let text_y0_lo = new_r[1].min(r_paint_exact[1]).min(zr_y0) + ins[1];
+    let text_y0_hi = new_r[1].max(r_paint_exact[1]).max(zr_y0) + ins[1];
+    let text_y1_lo = (new_r[3] + eo_y.min(0.0)).min(zr_y1) - ins[3];
+    let text_y1_hi = (new_r[3] + eo_y.max(0.0)).max(zr_y1) - ins[3];
     let mut ink_bounds = [
         text_x0 - pad_x,
         text_y0_lo.min(text_y1_lo - full_h) - pad_y,
@@ -240,19 +258,60 @@ pub(super) fn check_slack_text_leaf(
     let k = &rt.paint.keep;
     let prev_inst = r.inst(&k.prev_rec_extras);
     let mut inst_bounds: Option<[f32; 4]> = None;
-    for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
-        if q.params[1] == crate::render::KIND_LAYER_END {
-            continue;
+    if prev_inst[0] < prev_inst[1] {
+        // Every emitted instance's `shift::reach(q)` was already unioned into `sr.bounds` by
+        // `shift::note_painted`. When `sr.bounds` is already enclosed by both `new_bounds` and
+        // `ink_bounds` (with strict or non-zero bit-identical edges so `f32::{min,max}` cannot
+        // flip signed zero), both unions are bit-identical and `inside(ink_bounds, ...)` already
+        // guarantees `inside(inst_bounds, ...)` with zero 128-byte `Instance` reads.
+        let min_covers = |nb: f32, sb: f32| nb < sb || (nb != 0.0 && nb.to_bits() == sb.to_bits());
+        let max_covers = |nb: f32, sb: f32| nb > sb || (nb != 0.0 && nb.to_bits() == sb.to_bits());
+        let encloses = |outer: [f32; 4], inner: [f32; 4]| {
+            min_covers(outer[0], inner[0])
+                && min_covers(outer[1], inner[1])
+                && max_covers(outer[2], inner[2])
+                && max_covers(outer[3], inner[3])
+        };
+        let enclosed = encloses(new_bounds, sr.bounds) && encloses(ink_bounds, sr.bounds);
+        if enclosed {
+            #[cfg(debug_assertions)]
+            {
+                let (mut exp_bounds, mut exp_ink) = (new_bounds, ink_bounds);
+                for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
+                    if q.params[1] == crate::render::KIND_LAYER_END {
+                        continue;
+                    }
+                    let rq = shift::reach(q);
+                    exp_bounds = shift::union_bounds(exp_bounds, rq);
+                    exp_ink = shift::union_bounds(exp_ink, rq);
+                }
+                debug_assert_eq!(
+                    new_bounds.map(f32::to_bits),
+                    exp_bounds.map(f32::to_bits),
+                    "slack_text O(1) bounds fast path must match instance reach union bit-for-bit"
+                );
+                debug_assert_eq!(
+                    ink_bounds.map(f32::to_bits),
+                    exp_ink.map(f32::to_bits),
+                    "slack_text O(1) ink_bounds fast path must match instance reach union bit-for-bit"
+                );
+            }
+        } else {
+            for q in &k.instances[prev_inst[0] as usize..prev_inst[1] as usize] {
+                if q.params[1] == crate::render::KIND_LAYER_END {
+                    continue;
+                }
+                let rq = shift::reach(q);
+                new_bounds = shift::union_bounds(new_bounds, rq);
+                inst_bounds = Some(match inst_bounds {
+                    Some(b) => shift::union_bounds(b, rq),
+                    None => rq,
+                });
+            }
+            if let Some(ib) = inst_bounds {
+                ink_bounds = shift::union_bounds(ink_bounds, ib);
+            }
         }
-        let rq = shift::reach(q);
-        new_bounds = shift::union_bounds(new_bounds, rq);
-        inst_bounds = Some(match inst_bounds {
-            Some(b) => shift::union_bounds(b, rq),
-            None => rq,
-        });
-    }
-    if let Some(ib) = inst_bounds {
-        ink_bounds = shift::union_bounds(ink_bounds, ib);
     }
     Some(SlackTextPatch {
         new_drawn_w: cur_drawn0[2],
@@ -262,3 +321,7 @@ pub(super) fn check_slack_text_leaf(
         inst_bounds,
     })
 }
+
+#[cfg(test)]
+#[path = "slack_text_bounds_tests.rs"]
+mod slack_text_bounds_tests;

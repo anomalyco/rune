@@ -303,7 +303,7 @@ impl RuntimeCore {
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
     pub(crate) fn has_continuous_pose_blocker(&self) -> bool {
-        self.has_continuous_pose_blocker_for(None)
+        !rune_core::render_used::retained_layer_used() || self.has_continuous_pose_blocker_for(None)
     }
 
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect
@@ -313,6 +313,21 @@ impl RuntimeCore {
         &self,
         target_viewport: Option<NodeId>,
     ) -> bool {
+        if self.host.renderer_kind.is_cpu() {
+            return true;
+        }
+        let capture_blocks = if self.touch_pan_active() {
+            self.pointer.has_non_pan_capture()
+        } else {
+            self.pointer.captured()
+        };
+        if capture_blocks
+            || self.pointer.drags_open > 0
+            || self.has_active_drag_out()
+            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
+        {
+            return true;
+        }
         let now_clock = self.now_clock();
         let mut exempt_anim = AnimSource::SCROLL | TRANSIENT_POSE_ANIM_SOURCES;
         if self.all_loops_ca_offloaded()
@@ -356,8 +371,8 @@ impl RuntimeCore {
     /// Returns `true` when the runtime is otherwise ready for `PoseOnly` and the only runtime
     /// blocker is a due `frame` poll wake (`poll.cadence` / `wake_after`), or when the runtime is
     /// already `PoseOnly`-ready and the host wants to drain a pure `app_wake_pending`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn can_pre_poll_for_pose_impl(&self, app_wake_pending: bool) -> bool {
         let now_clock = self.now_clock();
         let frame_poll_due = self
             .frame
@@ -376,8 +391,8 @@ impl RuntimeCore {
     /// `TimerWake::Asked` armed so the ensuing `Full` frame never double-polls), or `false` if
     /// the poll was a pure no-op (re-arming subsequent wakes from the poll clock so `PoseOnly`
     /// proceeds without disarming).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn pre_poll_for_pose(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn pre_poll_for_pose_impl(&mut self, app: &mut dyn crate::runtime::AppDriver) -> bool {
         if !self.any_wheel_ease_active()
             && let Err((reason, ran)) = self.try_slide_armed_visible_rows_for_pose(app)
         {
@@ -400,7 +415,8 @@ impl RuntimeCore {
             || self.host.window_frame.is_some()
             || self.host.window_opacity.is_some()
             || steps
-            || self.commit.virtual_fill.resuming(self.clock)
+            || (self.commit.virtual_fill.resuming(self.clock)
+                && !self.armed_scrollport_sole_virtual_fill())
             || self.commit.virtual_items.fill_resuming(self.clock);
         if !needs_full {
             // Schedule pending wakes immediately while arming `TimerWake::Asked` so any late
@@ -418,8 +434,8 @@ impl RuntimeCore {
     /// Like [`Self::step_retained_pose_only`], passing `app` so a certified virtual list's
     /// read-only `on_visible_rows` callback can slide `VirtualWindowCertificate` bounds in-place
     /// without breaking out of `PoseOnly`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step_retained_pose_only_with_driver(
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::runtime::paint::retained) fn step_retained_pose_only_with_driver_impl(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
         target_size_px: [u32; 2],
@@ -468,9 +484,17 @@ impl RuntimeCore {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
         let (sx, sy) = (st.x.offset, st.offset);
-        let sy_cl = sy.clamp(0.0, cert.scroll_max_y_pt);
+        let max_y = cert.scroll_max_y_pt;
+        if !max_y.is_finite() || max_y < 0.0 {
+            return Err((PoseRejectReason::GenerationMismatch, false));
+        }
+        let snapped_raw = f64::from(grid(sy as f32, armed.dpi_scale));
+        if !sy.is_finite() || !snapped_raw.is_finite() {
+            return Err((PoseRejectReason::OutsidePaintedCoverage, false));
+        }
+        let sy_cl = sy.clamp(0.0, max_y);
         let lo = cert.list_offset_at(sy_cl);
-        let snapped_y = f64::from(grid(sy as f32, armed.dpi_scale)).clamp(0.0, cert.scroll_max_y_pt);
+        let snapped_y = snapped_raw.clamp(0.0, max_y);
         let snapped_lo = cert.list_offset_at(snapped_y);
         if cert.preserves_visible_range_at(lo) && cert.preserves_visible_range_at(snapped_lo) {
             return Ok(());
@@ -576,6 +600,8 @@ impl RuntimeCore {
     /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
     /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
     /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn sync_scroll_observers_before_build(
         &mut self,
         app: &mut dyn crate::runtime::AppDriver,
@@ -585,23 +611,33 @@ impl RuntimeCore {
         waits: &mut Option<f64>,
         animating: &mut bool,
     ) -> bool {
+        let allow_visible =
+            usize::from(self.frame.visible_rows_followups) < crate::runtime::layout_read::PASSES;
         self.report_at_bottom();
         self.report_near_top();
-        let _ = self.report_visible_rows();
+        if allow_visible {
+            let _ = self.report_visible_rows();
+        }
         let mut obs_tx = crate::Tx::default();
-        let (mut dirty, mut shared) = (false, false);
+        let (mut dirty, mut shared, mut visible_dirty) = (false, false, false);
         for q in std::mem::take(&mut self.frame.queue) {
-            if matches!(
+            let is_visible = matches!(
                 q.action,
-                crate::runtime::Action::AtBottom(..)
-                    | crate::runtime::Action::FarFromBottom(..)
-                    | crate::runtime::Action::NearTop(..)
-                    | crate::runtime::Action::VisibleRows(..)
+                crate::runtime::Action::VisibleRows(..)
                     | crate::runtime::Action::FullyVisibleRows(..)
                     | crate::runtime::Action::VisibleRowsDetail(..)
-            ) {
+            );
+            if (allow_visible && is_visible)
+                || matches!(
+                    q.action,
+                    crate::runtime::Action::AtBottom(..)
+                        | crate::runtime::Action::FarFromBottom(..)
+                        | crate::runtime::Action::NearTop(..)
+                )
+            {
                 let res = self.run_action(app, q.action, None, None, &mut obs_tx);
                 dirty |= res.ran;
+                visible_dirty |= is_visible && res.ran;
                 shared |= res.shared;
             } else {
                 self.frame.queue.push_queued(q);
@@ -628,6 +664,10 @@ impl RuntimeCore {
                 crate::runtime::input::action::merge(&mut follow_tx, obs_tx);
                 self.commit.dirty = false;
                 self.commit.set_state_unchanged(false);
+                if visible_dirty {
+                    self.frame.visible_rows_followups =
+                        self.frame.visible_rows_followups.saturating_add(1);
+                }
                 self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
                 self.apply_keeps(app);
                 self.scene.present();

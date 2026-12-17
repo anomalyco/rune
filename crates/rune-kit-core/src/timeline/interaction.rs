@@ -10,10 +10,13 @@ use super::paint::{
     build_overlay_shape, build_ruler_shape,
 };
 use super::state::{DragValidator, TimelineState};
-use super::transaction::{PreviewInput, apply_diffs, compute_drag_preview};
+use super::transaction::{
+    PreviewInput, apply_diffs, build_diffs_and_validate, compute_drag_preview,
+};
 use super::types::{
     ClipId, ClipSnapshot, Frame, RippleScope, SnapSource, TimelineDragKind, TimelineDragPreview,
     TimelineDragTransaction, TimelineHit, TimelineRejectReason, TimelineTrack, TrackId,
+    sanitize_track_height,
 };
 use crate::Kit;
 
@@ -27,13 +30,14 @@ impl TimelineState {
         if !lane_y.is_finite() {
             return None;
         }
-        let content_y = lane_y + self.scroll_y;
-        if content_y < 0.0 {
+        let sy = if self.scroll_y.is_finite() { self.scroll_y.max(0.0) } else { 0.0 };
+        let content_y = lane_y + sy;
+        if !content_y.is_finite() || content_y < 0.0 {
             return None;
         }
         let mut cursor_y = 0.0_f32;
         for track in &self.tracks {
-            let h = track.height.max(16.0);
+            let h = sanitize_track_height(track.height);
             if content_y >= cursor_y && content_y < cursor_y + h {
                 return Some(track);
             }
@@ -244,6 +248,7 @@ impl TimelineState {
             preview: None,
             moved: true,
         };
+        self.preview_validated_by_custom = false;
         Ok(TimelineDragTransaction::Begin { id: tx_id, kind, anchor_frame, snapshot })
     }
 
@@ -283,6 +288,7 @@ impl TimelineState {
             Err(reason) => return self.reject_drag(reason),
         };
         self.readout_text.set(preview.delta_readout());
+        self.preview_validated_by_custom = validator.is_some() && preview.is_valid();
         if let TimelinePhase::DraggingClip { kind: phase_kind, preview: slot, moved, .. } =
             &mut self.phase
         {
@@ -303,7 +309,7 @@ impl TimelineState {
             self.phase = prev;
             return None;
         };
-        Some(self.finalize_commit(tx_id, kind, snapshot, preview))
+        Some(self.finalize_commit(tx_id, kind, snapshot, preview, None))
     }
 
     /// Explicitly rejects and rolls back an active drag with `reason`.
@@ -313,6 +319,7 @@ impl TimelineState {
             self.phase = prev;
             return None;
         };
+        self.preview_validated_by_custom = false;
         self.readout_text.set("");
         self.sync_lanes_shape();
         self.sync_overlay_shape();
@@ -330,8 +337,10 @@ impl TimelineState {
         kind: TimelineDragKind,
         snapshot: Vec<ClipSnapshot>,
         preview: Option<TimelineDragPreview>,
+        validator: Option<DragValidator<'_>>,
     ) -> TimelineDragTransaction {
         self.readout_text.set("");
+        let preview_validated_by_custom = std::mem::take(&mut self.preview_validated_by_custom);
         let Some(p) = preview else {
             self.sync_lanes_shape();
             self.sync_overlay_shape();
@@ -352,11 +361,64 @@ impl TimelineState {
                 restored: snapshot,
             };
         }
-        let mut diffs = p.all_diffs();
+        let clip_id = kind.clip_id().clone();
+        let Some(primary) = self.clip(&clip_id) else {
+            self.sync_lanes_shape();
+            self.sync_overlay_shape();
+            return TimelineDragTransaction::Reject {
+                id: tx_id,
+                kind,
+                reason: TimelineRejectReason::ClipMissing { clip_id },
+                restored: snapshot,
+            };
+        };
+        let (primary_diff, ripple_diffs, mut rejection) = build_diffs_and_validate(
+            &self.tracks,
+            &self.clips,
+            primary,
+            &kind,
+            p.delta,
+            self.ripple_scope,
+        );
+        let validated = TimelineDragPreview {
+            kind: kind.clone(),
+            raw_delta: p.raw_delta,
+            delta: p.delta,
+            snap: p.snap,
+            alt_bypass: p.alt_bypass,
+            primary_diff,
+            ripple_diffs,
+            rejection: None,
+        };
+        if rejection.is_none() {
+            if let Some(validate) = validator {
+                if let Err(msg) = validate(&validated) {
+                    rejection = Some(TimelineRejectReason::Custom(msg));
+                }
+            } else if preview_validated_by_custom
+                && (validated.primary_diff != p.primary_diff
+                    || validated.ripple_diffs != p.ripple_diffs)
+            {
+                rejection = Some(TimelineRejectReason::Custom(
+                    "drag preview changed after custom validation".to_owned(),
+                ));
+            }
+        }
+        if let Some(reason) = rejection {
+            self.sync_lanes_shape();
+            self.sync_overlay_shape();
+            return TimelineDragTransaction::Reject {
+                id: tx_id,
+                kind,
+                reason,
+                restored: snapshot,
+            };
+        }
+        let mut diffs = validated.all_diffs();
         diffs.retain(|d| !d.is_noop());
         apply_diffs(&mut self.clips, &diffs);
         self.sync_live_shapes();
-        TimelineDragTransaction::Commit { id: tx_id, kind, delta: p.delta, diffs }
+        TimelineDragTransaction::Commit { id: tx_id, kind, delta: validated.delta, diffs }
     }
 
     /// Steps the explicit [`TimelinePhase`] state machine for `event` and executes its effects.
@@ -378,24 +440,34 @@ impl TimelineState {
                     }
                 }
                 TimelineEffect::PanTo { scroll_frame, scroll_y, travel } => {
-                    let next_scroll = if self.px_per_frame > 0.0 {
-                        (scroll_frame - f64::from(travel[0]) / self.px_per_frame).max(0.0)
+                    let base_scroll = if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 };
+                    let base_y = if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 };
+                    let dx = if travel[0].is_finite() { travel[0] } else { 0.0 };
+                    let dy = if travel[1].is_finite() { travel[1] } else { 0.0 };
+                    let next_scroll = if self.px_per_frame.is_finite() && self.px_per_frame > 0.0 {
+                        let candidate = base_scroll - f64::from(dx) / self.px_per_frame;
+                        if candidate.is_finite() { candidate.max(0.0) } else { 0.0 }
                     } else {
-                        scroll_frame
+                        base_scroll
                     };
-                    let next_y = (scroll_y - travel[1]).clamp(0.0, self.max_scroll_y());
+                    let candidate_y = base_y - dy;
+                    let next_y = (if candidate_y.is_finite() { candidate_y } else { 0.0 })
+                        .clamp(0.0, self.max_scroll_y());
                     self.scroll_frame = next_scroll;
                     self.scroll_y = next_y;
                     self.sync_live_shapes();
                     tx.instant();
                 }
                 TimelineEffect::RestoreViewport { scroll_frame, scroll_y } => {
-                    self.scroll_frame = scroll_frame.max(0.0);
-                    self.scroll_y = scroll_y.clamp(0.0, self.max_scroll_y());
+                    self.scroll_frame =
+                        if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 };
+                    let next_y = if scroll_y.is_finite() { scroll_y } else { 0.0 };
+                    self.scroll_y = next_y.clamp(0.0, self.max_scroll_y());
                     self.sync_live_shapes();
                     tx.instant();
                 }
                 TimelineEffect::DragBegin { tx_id, kind, anchor_frame, snapshot } => {
+                    self.preview_validated_by_custom = false;
                     self.readout_text.set("Δ 0f");
                     self.sync_lanes_shape();
                     self.sync_overlay_shape();
@@ -438,6 +510,8 @@ impl TimelineState {
                     match compute_drag_preview(&input, validator) {
                         Ok(preview) => {
                             self.readout_text.set(preview.delta_readout());
+                            self.preview_validated_by_custom =
+                                validator.is_some() && preview.is_valid();
                             if let TimelinePhase::DraggingClip {
                                 kind: phase_kind,
                                 preview: slot,
@@ -461,11 +535,12 @@ impl TimelineState {
                     }
                 }
                 TimelineEffect::DragCommit { tx_id, kind, snapshot, preview } => {
-                    let result = self.finalize_commit(tx_id, kind, snapshot, preview);
+                    let result = self.finalize_commit(tx_id, kind, snapshot, preview, validator);
                     tx.instant();
                     emitted.push(result);
                 }
                 TimelineEffect::DragReject { tx_id, kind, reason, snapshot } => {
+                    self.preview_validated_by_custom = false;
                     self.readout_text.set("");
                     self.sync_lanes_shape();
                     self.sync_overlay_shape();
@@ -478,6 +553,9 @@ impl TimelineState {
                     });
                 }
             }
+        }
+        if !self.phase.is_dragging_clip() {
+            self.preview_validated_by_custom = false;
         }
         emitted
     }

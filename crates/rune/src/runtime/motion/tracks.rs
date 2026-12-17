@@ -9,6 +9,7 @@ mod scrolling;
 mod wrap_glide;
 
 pub(in crate::runtime) use loops::{scene_color, shadow_at_in, shadow_loop_alpha_in};
+pub(in crate::runtime) use wrap_glide::{DepartingGlide, DepartingGlides, record_departing_glide};
 pub(in crate::runtime) use scrolling::{
     SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64,
     virtual_layout_origin_between_in, virtual_omitted_under_in,
@@ -500,6 +501,7 @@ impl MotionState {
         &mut self.flight_clips
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.launches.take_trace_events()
     }
@@ -581,6 +583,7 @@ impl MotionState {
 
     /// Drops landed matched/launch flights from `flying` and `launches`; returns
     /// `(any_pruned, any_gate_flipped)`.
+    #[inline]
     pub(in crate::runtime) fn prune_landed_flights(
         &mut self,
         scene: &Scene,
@@ -589,6 +592,12 @@ impl MotionState {
         if self.flying.is_empty() {
             return (false, false);
         }
+        self.prune_landed_flights_cold(scene, tracing)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prune_landed_flights_cold(&mut self, scene: &Scene, tracing: bool) -> (bool, bool) {
         let before = self.flying.len();
         // Screen travel ends once it lands and no ancestor still moves. An exiting flight
         // stays lifted until it's gone.

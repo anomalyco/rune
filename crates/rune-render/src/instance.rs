@@ -57,7 +57,7 @@ pub use rune_paint::unturn_point_3x3;
 pub use rune_paint::word;
 
 const _: () = {
-    assert!(shader_consts::OUTLINE_TEX_WIDTH == rune_text::outline::WIDTH);
+    assert!(shader_consts::OUTLINE_TEX_WIDTH == rune_paint::atlas::OUTLINE_WIDTH);
 };
 
 /// Maximum pairwise-disjoint leaf primitives eligible for inline clip/fade/opacity folding in

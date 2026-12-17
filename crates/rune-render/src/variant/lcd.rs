@@ -311,7 +311,7 @@ impl Renderer {
     /// Subpixel text can blend by channel from now on: it switches at its next frame, on the CPU
     /// and the GPU together, which the window is asked for.
     fn lcd_built(&self) {
-        rune_text::note_dual_source(true);
+        rune_paint::atlas::note_dual_source(true);
         if let Some(wake) = &self.frame_wake {
             wake.notify();
         }
@@ -331,7 +331,7 @@ impl Renderer {
 
     fn refuse_lcd(why: &str) -> Lcd {
         Self::emit_lcd_refused(why);
-        rune_text::note_dual_source(false);
+        rune_paint::atlas::note_dual_source(false);
         Lcd::Refused
     }
 
@@ -436,7 +436,7 @@ impl Renderer {
                 .name("rune-subpixel-shader".into())
                 .spawn(move || {
                     #[cfg(target_vendor = "apple")]
-                    objc2::rc::autoreleasepool(|_| run_lcd_worker(job));
+                    rune_objc::autoreleasepool(|| run_lcd_worker(job));
                     #[cfg(not(target_vendor = "apple"))]
                     run_lcd_worker(job);
                 })

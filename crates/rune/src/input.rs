@@ -1,6 +1,5 @@
 pub(crate) mod canvas_input;
 pub(crate) mod chord;
-mod chord_label;
 pub(crate) mod cursor;
 pub(crate) mod dead_key;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

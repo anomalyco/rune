@@ -858,3 +858,116 @@ fn memoized_triggers_stay_synced_past_64_live_menubars() {
         );
     }
 }
+
+#[test]
+fn memoized_triggers_without_open_dep_toggle_close_reopen_and_rest_cleanly() {
+    #[derive(Default)]
+    struct StaticMemoApp {
+        open: Option<String>,
+        builds: Rc<Cell<usize>>,
+    }
+
+    fn make_bar(open: Option<&str>, non_blocking: bool) -> Menubar {
+        let file = Menu::new("sm-file")
+            .item(MenuItem::new("New").key("sm-file-new").on_select(|s: &mut StaticMemoApp| s.open = None));
+        let edit = Menu::new("sm-edit")
+            .item(MenuItem::new("Undo").key("sm-edit-undo").on_select(|s: &mut StaticMemoApp| s.open = None));
+        Menubar::new("sm-bar")
+            .open(open)
+            .non_blocking_dismiss(non_blocking)
+            .on_open_change(|s: &mut StaticMemoApp, next| s.open = next.map(str::to_owned))
+            .menu(MenubarMenu::new("File", file))
+            .menu(MenubarMenu::new("Edit", edit))
+    }
+
+    fn view(s: &StaticMemoApp, _: &mut Cx<StaticMemoApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let builds = s.builds.clone();
+        let km = k.clone();
+        let triggers = rune::memo("static-menubar-triggers", (), move || {
+            builds.set(builds.get() + 1);
+            make_bar(None, false).build_triggers(&km)
+        });
+        make_bar(s.open.as_deref(), true).build_overlay(&k, &mut layer);
+        root(col().w_full().h_full().child(triggers), layer)
+    }
+
+    let builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        StaticMemoApp { open: None, builds: builds.clone() },
+        view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+    assert_eq!(builds.get(), 1);
+
+    click_key(&mut rt, "sm-file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("sm-file"));
+    assert_eq!(builds.get(), 1);
+
+    click_key(&mut rt, "sm-file-trigger");
+    assert_eq!(rt.state.open, None, "memoized trigger must toggle close without rebuilding");
+    assert_eq!(builds.get(), 1);
+
+    click_key(&mut rt, "sm-file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("sm-file"), "memoized trigger must reopen without rebuilding");
+    assert_eq!(builds.get(), 1);
+
+    rt.pointer_down(600.0, 400.0);
+    rt.pointer_up(600.0, 400.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.open, None);
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    let store = super::menubar_store();
+    super::rest_menubar_store(&mut store.borrow_mut(), 0);
+    let keep = super::menubar_shared("sm-shrink-keep");
+    let dead: Vec<_> = (0..80).map(|i| super::menubar_shared(&format!("sm-shrink-dead-{i}"))).collect();
+    let peak_cap = store.borrow().bars.capacity();
+    drop(dead);
+    assert!(peak_cap > crate::budget::hash_usable_cap(8));
+    super::rest_menubar_store(&mut store.borrow_mut(), 0);
+    let kept_cap = store.borrow().bars.capacity();
+    assert!(kept_cap < peak_cap, "rest must shrink excess menubar capacity: {kept_cap} vs {peak_cap}");
+    assert!(store.borrow().bars.contains_key("sm-shrink-keep"));
+    drop(keep);
+    super::rest_menubar_store(&mut store.borrow_mut(), 0);
+    assert!(store.borrow().bars.is_empty());
+    assert_eq!(store.borrow().bars.capacity(), 0);
+}
+
+#[test]
+fn non_blocking_same_frame_hover_enter_and_press_keeps_sibling_open() {
+    let mut rt = Runtime::new(
+        SplitApp { non_blocking: true, ..Default::default() },
+        clipped_titlebar_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    click_key(&mut rt, "file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("file"));
+
+    let (ex, ey) = rt.find("edit-trigger").unwrap();
+    rt.pointer_move(ex, ey);
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.open.as_deref(),
+        Some("edit"),
+        "same-frame hover-enter then press on a non-blocking sibling must keep it open",
+    );
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+
+    // A later-frame click on the hover-opened sibling still toggles it closed.
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open, None, "next-frame click on hover-opened sibling must close it");
+}

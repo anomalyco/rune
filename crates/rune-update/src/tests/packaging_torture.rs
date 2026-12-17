@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use sha2::{Digest as _, Sha256, Sha512};
+use rune_sha::{Sha256, Sha512};
 
 use crate::feed::{CheckCtx, FeedCandidate, FeedOutcome, StaticJsonFeed};
 use crate::model::{
@@ -34,13 +34,13 @@ impl Transport for UnusedTransport {
 fn sha256_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha256::new();
     h.update(bytes);
-    Checksum::Sha256(h.finalize().into())
+    Checksum::Sha256(h.finalize())
 }
 
 fn sha512_of(bytes: &[u8]) -> Checksum {
     let mut h = Sha512::new();
     h.update(bytes);
-    Checksum::Sha512(h.finalize().into())
+    Checksum::Sha512(h.finalize())
 }
 
 fn platform(os: TargetOs, arch: TargetArch) -> TargetPlatform {

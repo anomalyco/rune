@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,10 +205,10 @@ fn shadow_copy_filenames_and_stale_generation_cleanup_keep_last_two() {
     assert!(staging.join("notes.txt").exists());
     assert!(staging.join("current.json").is_file());
 
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-    assert_eq!(manifest["generation"], 5);
-    assert!(manifest["path"].as_str().unwrap().ends_with("gen-5.dll"));
+    let manifest =
+        crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+    assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(5));
+    assert!(manifest.get("path").and_then(rune_json::Value::as_str).unwrap().ends_with("gen-5.dll"));
 
     assert_eq!(cleanup_stale_generations(&staging, 1), 1);
     assert!(!staging.join("gen-4.dll").exists());
@@ -232,18 +232,18 @@ fn notify_callback_fires_after_atomic_rename_and_before_manifest_and_cleanup() {
         callback_ran = true;
         assert_eq!(dest, staging.join("gen-3.dll"));
         assert_eq!(fs::read(dest).unwrap(), b"v3");
-        let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-        assert_eq!(manifest["generation"], 2);
+        let manifest =
+            crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+        assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(2));
         assert!(staging.join("gen-1.dll").exists());
     })
     .unwrap();
 
     assert!(callback_ran);
     assert_eq!(staged, staging.join("gen-3.dll"));
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
-    assert_eq!(manifest["generation"], 3);
+    let manifest =
+        crate::json::parse_slice(&fs::read(staging.join("current.json")).unwrap()).unwrap();
+    assert_eq!(manifest.get("generation").and_then(rune_json::Value::as_u64), Some(3));
     assert!(!staging.join("gen-1.dll").exists());
     assert!(staging.join("gen-2.dll").exists());
     assert!(staging.join("gen-3.dll").exists());
@@ -831,4 +831,60 @@ shared-dylib = false
             PathBuf::from("/sysroot/lib"),
         ]
     );
+}
+
+#[test]
+fn cdylib_control_disconnects_oversized_unterminated_client_and_keeps_serving() {
+    let control = CdylibControl::new(None).unwrap();
+    let addr = control.control_addr();
+    let mut oversized = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    oversized
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    for _ in 0..400 {
+        if !control.inner.state.lock().unwrap().clients.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(control.inner.state.lock().unwrap().clients.len(), 1);
+
+    let limit = crate::dev::state::MAX_CONTROL_LINE_BYTES;
+    let mut payload = Vec::with_capacity(limit + 84);
+    payload.extend_from_slice(b"RESTART_REQUIRED 42 ");
+    payload.resize(limit + 84, b' ');
+    oversized.write_all(&payload).ok();
+    oversized.flush().ok();
+
+    for _ in 0..400 {
+        if control.inner.state.lock().unwrap().clients.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(control.inner.state.lock().unwrap().clients.is_empty());
+    let mut reader = BufReader::new(oversized);
+    match reader.fill_buf() {
+        Ok(&[]) => {}
+        Err(err)
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("expected disconnect after oversized line, got {other:?}"),
+    }
+    assert_eq!(control.take_restart_required(), None);
+
+    let mut healthy = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    healthy.write_all(b"RESTART_REQUIRED 7\n").unwrap();
+    healthy.flush().unwrap();
+    let mut received = None;
+    for _ in 0..400 {
+        if let Some(generation) = control.take_restart_required() {
+            received = Some(generation);
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(received, Some(7));
 }

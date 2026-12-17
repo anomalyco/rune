@@ -8,7 +8,7 @@ pub use drift::FillDrift;
 pub(crate) use drift::fill_drift_enabled;
 
 use super::*;
-use rune_text::QueuedFill;
+use rune_paint::atlas::QueuedFill;
 
 /// Byte size of one packed `FillPass` `vec4<f32>` projection uniform (`[0, 0, ATLAS_SIZE, h]`).
 pub(crate) const FILL_PROJECTION_BYTES: u64 = crate::layers::slab::PROJ_BYTES;
@@ -111,7 +111,9 @@ impl FillPass {
                 device,
                 super::pipelines::fullscreen::FullscreenPipeline::shaders(
                     "atlas fill", layout, s, rune_gpu::TextureFormat::R8Unorm,
-                ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+                )
+                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                .uber_cache(),
             )
         };
         // Prefer the Windfoil `Kind::Glyph`-pinned DXBC fragment (`uber.fs-k2.dxbc`) when fresh
@@ -433,12 +435,39 @@ fn atlas_copy_src() -> bool {
 }
 
 impl Renderer {
-    /// A glyph atlas page; a Windfoil renderer also draws into its pages (`FillPass`).
+    /// Whether glyph atlas pages on this renderer include `RENDER_ATTACHMENT` for GPU `FillPass`.
+    #[inline]
+    pub(crate) fn atlas_needs_render_attachment(&self) -> bool {
+        !self.cpu_atlas_fills
+            && variant::windfoil_warm::atlas_needs_render_attachment(self.uber.outlines().is_some())
+    }
+
+    /// Allocates a glyph atlas page honoring this renderer's CPU-fill and T2T-copy policies.
+    #[inline]
+    pub(crate) fn new_atlas_texture(&self, device: &rune_gpu::Device, rows: u32) -> rune_gpu::Texture {
+        Self::atlas_texture_for(device, self.atlas_needs_render_attachment(), self.allow_atlas_t2t_copy, rows)
+    }
+
     /// A glyph atlas page `rows` texels tall (`ATLAS_SIZE` wide): each starts at
     /// `ATLAS_START_ROWS` and grows with what its shelves hold (`prepare`).
     pub fn atlas_texture(device: &rune_gpu::Device, filled: bool, rows: u32) -> rune_gpu::Texture {
+        let allow_t2t_copy =
+            !rune_gpu::present_policy::dx12_disables_sub4byte_t2t_copy(&device.adapter_info());
+        Self::atlas_texture_for(device, filled, allow_t2t_copy, rows)
+    }
+
+    /// Like [`Self::atlas_texture`], using an explicit `allow_t2t_copy` gate so legacy Intel DX12
+    /// adapters (and policy tests) omit `COPY_SRC` when sub-4-byte T2T copies are disabled.
+    pub(crate) fn atlas_texture_for(
+        device: &rune_gpu::Device,
+        filled: bool,
+        allow_t2t_copy: bool,
+        rows: u32,
+    ) -> rune_gpu::Texture {
         let mut extra = if filled { rune_gpu::TextureUsages::RENDER_ATTACHMENT } else { rune_gpu::TextureUsages::empty() };
-        if backend_atlas_copy_src(device.adapter_info().backend) || (filled && atlas_copy_src()) {
+        if (allow_t2t_copy && backend_atlas_copy_src(device.adapter_info().backend))
+            || (filled && atlas_copy_src())
+        {
             extra |= rune_gpu::TextureUsages::COPY_SRC;
         }
         device.create_texture(&rune_gpu::TextureDescriptor {
@@ -455,7 +484,7 @@ impl Renderer {
 
     /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
     /// can shrink oversized non-Apple pages without disturbing externally populated pages.
-    pub fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
+    pub fn sync_atlas_used_rows(&mut self, atlas: &dyn GlyphAtlas) {
         self.uploads.atlas_used_rows.clear();
         let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
         self.uploads.atlas_used_rows.push(used0);
@@ -476,14 +505,15 @@ impl Renderer {
     /// blank rows for masks drained by another renderer.
     pub(crate) fn can_copy_grown_atlas_page(
         &self,
-        atlas: &Atlas,
+        atlas: &dyn GlyphAtlas,
         page: usize,
         old: &rune_gpu::Texture,
         staging_lost: bool,
     ) -> bool {
         let epoch = atlas.page_epoch(page);
         let drained = atlas.page_drained_rev(page);
-        !staging_lost
+        self.allow_atlas_t2t_copy
+            && !staging_lost
             && old.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
             && self.uploads.external_atlas_rows(page) == 0
             && atlas.page_data(page).is_none_or(<[u8]>::is_empty)
@@ -495,7 +525,7 @@ impl Renderer {
     /// Snapshots each glyph atlas page's pre-upload `(epoch, drained_rev, full_resend)` before
     /// growth, upload, and fill draining so multi-renderer sync advances `atlas_page_epochs` only
     /// when this renderer actually received every revision up to `page_content_rev`.
-    pub(crate) fn snapshot_atlas_page_states(atlas: &Atlas) -> [(u64, u64, bool); 8] {
+    pub(crate) fn snapshot_atlas_page_states(atlas: &dyn GlyphAtlas) -> [(u64, u64, bool); 8] {
         let mut pre = [(0u64, 0u64, false); 8];
         for (page, slot) in pre.iter_mut().enumerate().take(atlas.page_count()) {
             *slot = (
@@ -512,7 +542,7 @@ impl Renderer {
     /// prior revisions that this renderer never uploaded or full-resent.
     pub(crate) fn sync_atlas_page_epochs(
         &mut self,
-        atlas: &Atlas,
+        atlas: &dyn GlyphAtlas,
         pre_pages: &[(u64, u64, bool); 8],
     ) {
         let total = 1 + self.atlas_pages.len();
@@ -611,8 +641,8 @@ impl Renderer {
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to
     /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
     /// when any fill pass was staged.
-    pub fn fill_atlas(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &rune_staging::Staging, atlas: &mut Atlas) -> bool {
-        if !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
+    pub fn fill_atlas(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue, staging: &rune_staging::Staging, atlas: &mut dyn GlyphAtlas) -> bool {
+        if self.cpu_atlas_fills || !matches!(self.uber, variant::Uber::Windfoil { .. }) { return false; }
         let mut fills = atlas.take_fills();
         if cfg!(debug_assertions) && drift::fill_stats_enabled() && fills.iter().any(|(_, f)| !f.is_empty()) {
             let masks: usize = fills.iter().map(|(_, f)| f.len()).sum();
@@ -671,21 +701,30 @@ impl Renderer {
         fill.encode(encoder, &pages);
     }
 
-    /// Submits the fills `prepare` staged on their own, the uploads ahead of them, for a draw
-    /// into a pass its caller opened (`draw_range`), or a prepare no draw followed.
-    pub fn submit_fills(&self) {
-        let handles = {
-            let fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
-            fills.as_ref().map(|p| (p.device.clone(), p.queue.clone()))
-        };
-        let Some((device, queue)) = handles else {
-            return;
-        };
+    /// Returns cloned `(device, queue)` handles for pending staged fills, if any.
+    pub(crate) fn pending_fill_handles(&self) -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+        let fills = self.fills.lock().unwrap_or_else(|e| e.into_inner());
+        fills.as_ref().map(|p| (p.device.clone(), p.queue.clone()))
+    }
+
+    /// Submits staged fills (and the uploads ahead of them) on a dedicated encoder without
+    /// synchronizing `unsubmitted_flush` or globals fallback tracking. Called only by
+    /// [`Self::submit_pending_fills_synchronized`].
+    pub(crate) fn submit_fills_raw(&self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) {
         let mut encoder = self.track_command_encoder(
             device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("atlas fill") }),
         );
         self.flush_uploads(encoder.encoder_mut());
-        encoder.submit_on(&queue);
+        encoder.submit_on(queue);
+    }
+
+    /// Submits the fills `prepare` staged on their own, the uploads ahead of them, for a draw
+    /// into a pass its caller opened (`draw_range`), or a prepare no draw followed.
+    ///
+    /// Delegates through `submit_pending_fills_synchronized` so `unsubmitted_flush` and staged
+    /// globals fallback tracking stay synchronized across every caller.
+    pub fn submit_fills(&self) {
+        let _ = self.submit_pending_fills_synchronized();
     }
 }
 

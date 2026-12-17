@@ -11,13 +11,15 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 use rune_core::fx::FxHashMap;
 use winit::platform::wayland::WindowExtWayland;
 use winit::window::Window;
 
 mod controller;
 mod dispatch;
+#[cfg(test)]
+mod grab_focus_tests;
 mod input;
 #[cfg(test)]
 mod input_wire_tests;
@@ -48,8 +50,37 @@ fn display_owners() -> &'static Mutex<FxHashMap<usize, ThreadId>> {
     DISPLAY_OWNERS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
+/// Set once any popup controller slot is initialized so event checks and display-dead cleanup skip
+/// `CONTROLLERS` TLS access (and let LTO dead-strip `DisplayPopups`) when no popup is ever opened.
+static HAS_CONTROLLERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+fn has_any_controller() -> bool {
+    HAS_CONTROLLERS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn register_shutdown() {
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Popup,
+        shutdown,
+    );
+}
+
+fn register_controller_teardown() {
+    HAS_CONTROLLERS.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
+        mark_display_dead,
+    );
+    register_shutdown();
+}
+
 /// Registers the current thread as the sole UI thread allowed to access `display_ptr`.
 pub(crate) fn register_display_thread(display_ptr: usize) {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Popup,
+        mark_display_dead,
+    );
     crate::sync::lock_unpoisoned(display_owners()).insert(display_ptr, std::thread::current().id());
 }
 
@@ -145,13 +176,10 @@ pub(crate) fn window_wayland_ids(window: &Window) -> Option<(usize, u32)> {
 
 /// Validates that `window` is a Wayland window on the owning UI thread with a live `xdg_surface`.
 pub(crate) fn check_wayland_window(window: &Window) -> Result<usize, PopupFallbackReason> {
-    let display = window
-        .display_handle()
-        .map_err(|_| PopupFallbackReason::ParentNotAvailable)?;
-    let RawDisplayHandle::Wayland(wl) = display.as_raw() else {
+    let Some(wl) = window.wayland_display_ptr() else {
         return Err(PopupFallbackReason::UnsupportedBackend);
     };
-    let display_ptr = wl.display.as_ptr() as usize;
+    let display_ptr = wl.as_ptr() as usize;
     verify_display_thread(display_ptr, true)?;
     if window.xdg_surface().is_none() {
         return Err(PopupFallbackReason::ParentNotAvailable);
@@ -254,6 +282,7 @@ pub(crate) fn set_host_waker(display_ptr: usize, host_id: u64, waker: Option<Rc<
                 let mut map = map.borrow_mut();
                 match waker {
                     Some(w) => {
+                        register_shutdown();
                         map.insert((display_ptr, host_id), w);
                     }
                     None => {
@@ -298,24 +327,25 @@ pub(crate) fn open_for_window(
     if !surface::has_live_gpu() {
         return Err(PopupFallbackReason::NoSurfaceRenderer);
     }
-    let display = window
-        .display_handle()
-        .map_err(|_| PopupFallbackReason::ParentNotAvailable)?;
-    let (parent_xdg_surface, parent_geometry) = if parent_popup.is_none() {
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        window.wayland_display_ptr().ok_or(PopupFallbackReason::ParentNotAvailable)?,
+    ));
+    let (parent_xdg_surface, parent_geometry, parent_surface_id) = if parent_popup.is_none() {
         let xdg = window
             .xdg_surface()
             .ok_or(PopupFallbackReason::ParentNotAvailable)?;
         let geom = parent_window_geometry(window);
-        (Some(xdg), geom)
+        let sid = wayland_ids(window).map(|(_, sid)| sid);
+        (Some(xdg), geom, sid)
     } else {
-        (None, None)
+        (None, None, None)
     };
     // SAFETY: `check_wayland_window` confirmed this thread owns `display`'s `wl_display`, `window`
     // is borrowed alive for this synchronous call, and `event_loop.rs` / `teardown.rs` mark dead
     // and shut down before `wl_display` disconnects.
     unsafe {
         open_raw_inner(
-            display.as_raw(),
+            display,
             RawOpenParams {
                 key,
                 parent_xdg_surface,
@@ -326,6 +356,7 @@ pub(crate) fn open_for_window(
                 grab,
                 passive,
             },
+            parent_surface_id,
             SurfaceMode::Wgpu,
         )
     }
@@ -340,6 +371,7 @@ pub(crate) fn open_for_window(
 unsafe fn open_raw_inner(
     display: RawDisplayHandle,
     req: RawOpenParams<'_>,
+    parent_surface_id: Option<u32>,
     surface_mode: SurfaceMode,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     let RawDisplayHandle::Wayland(wl_display) = display else {
@@ -350,6 +382,7 @@ unsafe fn open_raw_inner(
     let (result, wakers) = CONTROLLERS.with(|cell| {
         let mut map = cell.borrow_mut();
         let slot = map.entry(display_ptr).or_insert_with(|| {
+            register_controller_teardown();
             // SAFETY: guaranteed by `open_raw_inner` caller contract.
             unsafe { DisplayPopups::open(display_ptr) }
         });
@@ -359,7 +392,9 @@ unsafe fn open_raw_inner(
                 Vec::new(),
             ),
             // SAFETY: guaranteed by `open_raw_inner` caller contract.
-            DisplaySlot::Live(controller) => unsafe { controller.open_popup(req, surface_mode) },
+            DisplaySlot::Live(controller) => unsafe {
+                controller.open_popup(req, parent_surface_id, surface_mode)
+            },
         }
     });
     invoke_wakers(wakers);
@@ -377,7 +412,7 @@ pub(crate) unsafe fn open_raw(
     req: RawOpenParams<'_>,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, SurfaceMode::NoneForWireTest) }
+    unsafe { open_raw_inner(display, req, None, SurfaceMode::NoneForWireTest) }
 }
 
 /// Test-only raw socket entry point with an injected spy [`PopupSurfaceFactory`].
@@ -392,7 +427,7 @@ pub(crate) unsafe fn open_raw_with_surface(
     factory: PopupSurfaceFactory,
 ) -> Result<OpenWireResult, PopupFallbackReason> {
     // SAFETY: forwarded from caller.
-    unsafe { open_raw_inner(display, req, SurfaceMode::Factory(factory)) }
+    unsafe { open_raw_inner(display, req, None, SurfaceMode::Factory(factory)) }
 }
 
 pub(crate) fn commit_configured(
@@ -465,6 +500,125 @@ pub(crate) fn destroy_popup(display_ptr: usize, key: WirePopupKey) {
     invoke_wakers(wakers);
 }
 
+/// True when `key` currently has an in-flight `wl_surface.frame` callback awaiting
+/// `wl_callback.done` on `display_ptr`.
+pub(crate) fn is_frame_pending(display_ptr: usize, key: WirePopupKey) -> bool {
+    try_with_live_controller(display_ptr, |c| {
+        !c.dead
+            && c.state
+                .staged
+                .get(&key)
+                .is_some_and(|s| !s.frame_state.ready())
+    })
+    .unwrap_or(false)
+}
+
+enum ParentEventKind {
+    FocusLost,
+    Key {
+        raw_key: Option<u32>,
+        pressed: bool,
+        repeat: bool,
+    },
+    ImeText,
+}
+
+fn classify_parent_event(event: &winit::event::WindowEvent) -> Option<ParentEventKind> {
+    use winit::event::{ElementState, Ime, WindowEvent};
+    use winit::platform::scancode::PhysicalKeyExtScancode;
+
+    match event {
+        WindowEvent::Focused(false) | WindowEvent::Destroyed => Some(ParentEventKind::FocusLost),
+        WindowEvent::KeyboardInput {
+            event: key_ev,
+            is_synthetic: false,
+            ..
+        } => Some(ParentEventKind::Key {
+            raw_key: key_ev.physical_key.to_scancode(),
+            pressed: key_ev.state == ElementState::Pressed,
+            repeat: key_ev.repeat,
+        }),
+        WindowEvent::Ime(Ime::Preedit(..) | Ime::Commit(..)) => Some(ParentEventKind::ImeText),
+        _ => None,
+    }
+}
+
+fn consume_parent_event_on_state(
+    state: &mut dispatch::QueueState,
+    surface_id: u32,
+    kind: ParentEventKind,
+) -> bool {
+    match kind {
+        ParentEventKind::FocusLost => {
+            state.key_suppressor.clear_surface(surface_id);
+            false
+        }
+        ParentEventKind::Key {
+            raw_key,
+            pressed,
+            repeat,
+        } => {
+            let all_routed = state.all_focused_seats_routed(surface_id);
+            state.key_suppressor.consume_parent_key(
+                surface_id,
+                raw_key,
+                pressed,
+                repeat,
+                all_routed,
+            )
+        }
+        ParentEventKind::ImeText => state.all_focused_seats_routed(surface_id),
+    }
+}
+
+fn consume_parent_event_inner(display_ptr: usize, surface_id: u32, kind: ParentEventKind) -> bool {
+    let (consumed, wakers) = CONTROLLERS
+        .try_with(|cell| {
+            let Ok(mut map) = cell.try_borrow_mut() else {
+                return (false, Vec::new());
+            };
+            let Some(DisplaySlot::Live(controller)) = map.get_mut(&display_ptr) else {
+                return (false, Vec::new());
+            };
+            if controller.popups.is_empty() && !controller.state.key_suppressor.has_active() {
+                return (false, Vec::new());
+            }
+            let wakers = if controller.has_pending() {
+                controller.drain_pending()
+            } else {
+                Vec::new()
+            };
+            let consumed = consume_parent_event_on_state(&mut controller.state, surface_id, kind);
+            (consumed, wakers)
+        })
+        .unwrap_or((false, Vec::new()));
+    invoke_wakers(wakers);
+    consumed
+}
+
+/// Returns `true` when a grabbing Wayland `xdg_popup` on `window`'s display consumed `event`
+/// via parent-surface keyboard routing (for example on Hyprland), so the parent window must drop
+/// it instead of double-delivering keys or IME text.
+///
+/// O(1) when no popups are live and no suppressed keys are active; when unread popup events are
+/// buffered by winit, drains them first and invokes host wakers strictly after releasing the
+/// `CONTROLLERS` borrow.
+pub(crate) fn consumes_parent_window_event(
+    window: &Window,
+    event: &winit::event::WindowEvent,
+) -> bool {
+    if !has_any_controller() {
+        return false;
+    }
+    let Some(kind) = classify_parent_event(event) else {
+        return false;
+    };
+    let Some((display_ptr, surface_id)) = wayland_ids(window) else {
+        return false;
+    };
+    consume_parent_event_inner(display_ptr, surface_id, kind)
+}
+
 pub(crate) fn drain_events(display_ptr: usize, host_id: u64) -> Vec<WirePopupEvent> {
     let (events, wakers) =
         try_with_live_controller(display_ptr, |c| c.drain_for_host(host_id)).unwrap_or_default();
@@ -490,6 +644,15 @@ pub(crate) fn forget_host(display_ptr: usize, host_id: u64) {
 /// GPU surface so neither `PopupSurface` nor `DisplayPopups::drop` touches a freed `wl_display`.
 pub(crate) fn mark_display_dead(display_ptr: usize) {
     unregister_display_thread(display_ptr);
+    if !has_any_controller() {
+        return;
+    }
+    mark_controllers_dead_cold(display_ptr);
+}
+
+#[cold]
+#[inline(never)]
+fn mark_controllers_dead_cold(display_ptr: usize) {
     let dropped_watch = try_with_live_controller(display_ptr, DisplayPopups::mark_dead).flatten();
     drop(dropped_watch);
 }
@@ -504,6 +667,9 @@ pub(crate) fn shutdown() {
             }
         })
         .ok();
+    if !has_any_controller() {
+        return;
+    }
     let drained = CONTROLLERS
         .try_with(|cell| cell.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
         .unwrap_or_default();

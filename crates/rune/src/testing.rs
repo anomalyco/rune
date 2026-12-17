@@ -8,7 +8,35 @@
 //! main thread before libtest starts) runs the body and exits with its result. The parent test
 //! passes only when that run succeeds, so a body that panics fails the test.
 
-use objc2::MainThreadMarker;
+use std::marker::PhantomData;
+
+/// Zero-sized, `!Send + !Sync` witness proving the current thread is the macOS main thread,
+/// backed by `rune_objc::foundation::NSThread::is_main_thread()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MainThreadMarker(PhantomData<*mut ()>);
+
+impl MainThreadMarker {
+    /// Returns a marker when called on the macOS main thread, or `None` otherwise.
+    #[inline]
+    pub(crate) fn new() -> Option<Self> {
+        rune_objc::foundation::NSThread::is_main_thread().then_some(Self(PhantomData))
+    }
+
+    /// Returns a marker without re-checking `NSThread::is_main_thread()` in release builds.
+    ///
+    /// # Safety
+    ///
+    /// The caller must currently execute on the macOS main thread.
+    #[inline]
+    #[allow(dead_code, unsafe_code)]
+    pub(crate) unsafe fn new_unchecked() -> Self {
+        debug_assert!(
+            rune_objc::foundation::NSThread::is_main_thread(),
+            "MainThreadMarker::new_unchecked called off the macOS main thread",
+        );
+        Self(PhantomData)
+    }
+}
 
 /// A main-thread test's body, and the name libtest gives the test: its module path without the
 /// crate name (`tray::native::tests::x`).
@@ -40,7 +68,7 @@ fn body_for(name: &str) -> Option<fn(MainThreadMarker)> {
 /// Runs the registered body for `name` on the main thread.
 fn run(name: &str, mtm: MainThreadMarker) {
     let body = body_for(name).unwrap_or_else(|| panic!("{name}: no main-thread body is registered for this test"));
-    objc2::rc::autoreleasepool(|_| body(mtm));
+    rune_objc::autoreleasepool(|| body(mtm));
 }
 
 /// Whether a registered key names the test libtest calls `name`: libtest drops the crate name
@@ -58,7 +86,7 @@ fn run_child() {
     // Each file's initializer registers its own bodies then calls this: a file that isn't this
     // test's returns above, and the initializer that registers the body runs it here.
     let Some(body) = body_for(&name) else { return };
-    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| objc2::rc::autoreleasepool(|_| body(mtm)))).is_ok();
+    let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rune_objc::autoreleasepool(|| body(mtm)))).is_ok();
     std::process::exit(if passed { 0 } else { 1 });
 }
 
@@ -85,11 +113,13 @@ pub(crate) fn on_main() {
 
 /// Registers this file's main-thread test bodies at image load, so a child re-run for one of them
 /// can run it on the real main thread before libtest spawns anything. Each entry pairs the
-/// `#[test]` fn calling [`on_main`] with the body it runs (taking an `objc2::MainThreadMarker`).
+/// `#[test]` fn calling [`on_main`] with the body it runs (taking a [`MainThreadMarker`]).
 macro_rules! register_main_thread_tests {
     ($($test:ident => $body:ident),+ $(,)?) => {
-        const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] =
-            &[$((concat!(module_path!(), "::", stringify!($test)), $body as fn(::objc2::MainThreadMarker))),+];
+        const MAIN_THREAD_TESTS: &[$crate::testing::MainThreadTest] = &[$((
+            concat!(module_path!(), "::", stringify!($test)),
+            $body as fn($crate::testing::MainThreadMarker),
+        )),+];
 
         #[allow(unsafe_code)]
         extern "C" fn register_main_thread_bodies() {

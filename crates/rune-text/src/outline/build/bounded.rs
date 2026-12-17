@@ -1,7 +1,7 @@
 //! Budget checks and packing for closed diagram outlines.
 
 use rune_core::shape::{DiagramPathSpec, PathBudget, PathFallbackReason};
-use zeno::Command;
+use rune_svg::Command;
 
 use super::{
     BoundedBuilt, Built, DiagramBuildStats, Element, MAX_BANDS, Quad, SORT_MIN, TARGET_PER_BAND,
@@ -12,7 +12,7 @@ use super::{
 const HARD_MAX_RAW_SEGMENTS: usize = 4_096;
 
 /// Builds a strictly closed, non-self-intersecting, budget-bounded quadratic outline record from
-/// y-up `zeno::Command`s for opt-in monochrome solid diagram fills.
+/// y-up `rune_svg::Command`s for opt-in monochrome solid diagram fills.
 ///
 /// Unlike font glyph [`super::build`], open contours are rejected rather than implicitly closed,
 /// CoreGraphics dilation connectors are omitted (`radius == 0`), cubic error is bounded by
@@ -121,7 +121,7 @@ pub(crate) fn build_bounded_closed(
     })
 }
 
-fn finite_point(v: zeno::Point) -> Result<[f64; 2], PathFallbackReason> {
+fn finite_point(v: rune_svg::Point) -> Result<[f64; 2], PathFallbackReason> {
     if v.x.is_finite() && v.y.is_finite() {
         Ok([f64::from(v.x), f64::from(v.y)])
     } else {

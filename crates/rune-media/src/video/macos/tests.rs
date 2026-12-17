@@ -417,22 +417,23 @@ fn fail_poster_job_resets_busy_records_error_and_wakes_windows() {
 
 #[allow(unsafe_code)]
 fn with_solid_cgimage<R>(
-    space_name: &objc2_core_foundation::CFString,
+    space_name: rune_objc::cf::CFStringRef,
     rgba: [u8; 4],
-    f: impl FnOnce(&objc2_core_graphics::CGImage) -> R,
+    f: impl FnOnce(&rune_objc::core_graphics::CGImage) -> R,
 ) -> R {
-    use objc2_core_graphics::{
-        CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
+    use rune_objc::core_graphics::{
+        CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
     let (w, h) = (2usize, 2usize);
     let mut buf = rgba.repeat(w * h);
-    let space = CGColorSpace::with_name(Some(space_name)).expect("valid CGColorSpace");
+    // SAFETY: caller passes an immutable static CoreGraphics color space name `CFStringRef`.
+    let space = unsafe { CGColorSpace::with_name(space_name) }.expect("valid CGColorSpace");
     let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
     // SAFETY: `buf` has length `w * h * 4` matching 8-bpc 32-bpp `info` with stride `w * 4`,
     // and outlives both `ctx` and `img`.
-    let ctx = unsafe { CGBitmapContextCreate(buf.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info) }
+    let ctx = unsafe { CGContext::new_bitmap(buf.as_mut_ptr().cast(), w, h, 8, w * 4, Some(&space), info) }
         .expect("CGBitmapContextCreate");
-    let img = CGBitmapContextCreateImage(Some(&ctx)).expect("CGBitmapContextCreateImage");
+    let img = ctx.create_image().expect("CGBitmapContextCreateImage");
     let out = f(&img);
     drop(img);
     drop(ctx);
@@ -443,7 +444,7 @@ fn with_solid_cgimage<R>(
 #[allow(unsafe_code)]
 #[test]
 fn cgimage_wide_gamut_preserves_display_p3_in_rgba_and_bgra() {
-    use objc2_core_graphics::{
+    use rune_objc::core_graphics::{
         kCGColorSpaceDisplayP3, kCGColorSpaceITUR_709, kCGColorSpaceITUR_2020, kCGColorSpaceSRGB,
     };
     use rune_image::ColorGamut;

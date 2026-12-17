@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Direction, El, Pixels, Waker, col, el};
@@ -52,10 +52,83 @@ const MAX_WAITING: usize = 1024;
 /// Tight vertical padding around display math (on top of Markdown's block margins).
 const DISPLAY_PAD_Y: f32 = 2.0;
 
-/// Exact cache key (no keyless `u64` hash collisions).
+/// Prefix prepended when sending non-display inline TeX to RaTeX (only allocated on cache miss).
+const TEXTSTYLE_PREFIX: &str = "\\textstyle ";
+
+/// Style-aware math source key separating inline text-style (`display = false`) and display-style
+/// (`display = true`) equations without allocating a `"\\textstyle "` prefix string.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MathSrcKey {
+    pub(super) src: Arc<str>,
+    pub(super) display: bool,
+}
+
+impl Hash for MathSrcKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.src.as_ref().hash(state);
+        self.display.hash(state);
+    }
+}
+
+impl MathSrcKey {
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn new(src: impl Into<Arc<str>>, display: bool) -> Self {
+        Self { src: src.into(), display }
+    }
+}
+
+/// Zero-allocation lookup view over [`MathSrcKey`] for `HashMap<MathSrcKey, _>` probes.
+pub(super) trait MathSrcRef {
+    fn as_parts(&self) -> (&str, bool);
+}
+
+impl MathSrcRef for MathSrcKey {
+    #[inline]
+    fn as_parts(&self) -> (&str, bool) {
+        (&self.src, self.display)
+    }
+}
+
+impl MathSrcRef for (&str, bool) {
+    #[inline]
+    fn as_parts(&self) -> (&str, bool) {
+        *self
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn MathSrcRef + 'a> for MathSrcKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn MathSrcRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn MathSrcRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_parts() == other.as_parts()
+    }
+}
+
+impl Eq for dyn MathSrcRef + '_ {}
+
+impl Hash for dyn MathSrcRef + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (src, display) = self.as_parts();
+        src.hash(state);
+        display.hash(state);
+    }
+}
+
+/// Exact cache key (no keyless `u64` hash collisions). Keyed by `(raw_tex, display)` so inline
+/// `$...$` / `\(...\)` cache hits never allocate a `"\\textstyle "` prefix `String`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MathKey {
     src: Arc<str>,
+    display: bool,
     em_bits: u32,
     ink: [u8; 4],
     scale_bits: u32,
@@ -65,6 +138,7 @@ impl Hash for MathKey {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.src.as_ref().hash(state);
+        self.display.hash(state);
         self.em_bits.hash(state);
         self.ink.hash(state);
         self.scale_bits.hash(state);
@@ -74,13 +148,32 @@ impl Hash for MathKey {
 impl MathKey {
     #[cfg(test)]
     fn new(src: &str, body_pt: f32, ink: Color, scale: f32) -> Self {
-        BorrowedMathKey::new(src, body_pt, ink, scale).to_owned_key()
+        BorrowedMathKey::new(src, true, body_pt, ink, scale).expect("valid math key").to_owned_key()
+    }
+
+    #[inline]
+    pub(super) fn src_key(&self) -> MathSrcKey {
+        MathSrcKey { src: self.src.clone(), display: self.display }
+    }
+
+    /// Returns the TeX input fed to RaTeX, prepending `"\\textstyle "` only on cache-miss renders
+    /// for inline text-style equations.
+    pub(super) fn ratex_tex(&self) -> Cow<'_, str> {
+        if self.display {
+            Cow::Borrowed(self.src.as_ref())
+        } else {
+            let mut out = String::with_capacity(TEXTSTYLE_PREFIX.len() + self.src.len());
+            out.push_str(TEXTSTYLE_PREFIX);
+            out.push_str(&self.src);
+            Cow::Owned(out)
+        }
     }
 }
 
 /// Zero-allocation lookup key for probing `MathCache::entries` without allocating an `Arc<str>`.
 struct BorrowedMathKey<'a> {
     src: &'a str,
+    display: bool,
     em_bits: u32,
     ink: [u8; 4],
     scale_bits: u32,
@@ -88,25 +181,16 @@ struct BorrowedMathKey<'a> {
 
 impl<'a> BorrowedMathKey<'a> {
     #[inline]
-    fn new(src: &'a str, body_pt: f32, ink: Color, scale: f32) -> Self {
-        let ink_rgba = [
-            (ink.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-            (ink.a.clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        Self {
-            src,
-            em_bits: body_pt.clamp(8.0, 72.0).to_bits(),
-            ink: ink_rgba,
-            scale_bits: scale.clamp(0.5, 3.0).to_bits(),
-        }
+    fn new(src: &'a str, display: bool, body_pt: f32, ink: Color, scale: f32) -> Option<Self> {
+        let (em_pt, ink, scale) = raster::resolve_params(body_pt, ink, scale)?;
+        Some(Self { src, display, em_bits: em_pt.to_bits(), ink, scale_bits: scale.to_bits() })
     }
 
     #[inline]
     fn to_owned_key(&self) -> MathKey {
         MathKey {
             src: Arc::from(self.src),
+            display: self.display,
             em_bits: self.em_bits,
             ink: self.ink,
             scale_bits: self.scale_bits,
@@ -115,20 +199,20 @@ impl<'a> BorrowedMathKey<'a> {
 }
 
 trait MathKeyRef {
-    fn key_parts(&self) -> (&str, u32, [u8; 4], u32);
+    fn key_parts(&self) -> (&str, bool, u32, [u8; 4], u32);
 }
 
 impl MathKeyRef for MathKey {
     #[inline]
-    fn key_parts(&self) -> (&str, u32, [u8; 4], u32) {
-        (self.src.as_ref(), self.em_bits, self.ink, self.scale_bits)
+    fn key_parts(&self) -> (&str, bool, u32, [u8; 4], u32) {
+        (self.src.as_ref(), self.display, self.em_bits, self.ink, self.scale_bits)
     }
 }
 
 impl MathKeyRef for BorrowedMathKey<'_> {
     #[inline]
-    fn key_parts(&self) -> (&str, u32, [u8; 4], u32) {
-        (self.src, self.em_bits, self.ink, self.scale_bits)
+    fn key_parts(&self) -> (&str, bool, u32, [u8; 4], u32) {
+        (self.src, self.display, self.em_bits, self.ink, self.scale_bits)
     }
 }
 
@@ -144,8 +228,9 @@ impl Eq for dyn MathKeyRef + '_ {}
 impl Hash for dyn MathKeyRef + '_ {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let (src, em_bits, ink, scale_bits) = self.key_parts();
+        let (src, display, em_bits, ink, scale_bits) = self.key_parts();
         src.hash(state);
+        display.hash(state);
         em_bits.hash(state);
         ink.hash(state);
         scale_bits.hash(state);
@@ -184,10 +269,13 @@ static CLIENTS: Mutex<Vec<std::sync::Weak<ClientState>>> = Mutex::new(Vec::new()
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static BASE_URL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static RESTING_ALL: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::default()))
 }
+
+fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } notify_clients(); }
 
 #[derive(Default)]
 struct ClientState {
@@ -205,10 +293,11 @@ impl Default for Client {
     fn default() -> Self {
         let state = Arc::new(ClientState::default());
         state.seen.store(GENERATION.load(Ordering::Acquire), Ordering::Relaxed);
-        if let Ok(mut list) = CLIENTS.lock() {
+        if CLIENTS.lock().is_ok_and(|mut list| {
             list.retain(|c| c.strong_count() > 0);
             list.push(Arc::downgrade(&state));
-        }
+            RESTING_ALL.swap(false, Ordering::AcqRel)
+        }) { resume_from_rest(); }
         Self(state)
     }
 }
@@ -232,33 +321,55 @@ impl Client {
 
     /// This window shows math again (after [`Client::rest`]).
     pub fn hold(&self) {
-        self.0.resting.store(false, Ordering::Relaxed);
+        self.0.resting.store(false, Ordering::Release);
+        if CLIENTS.lock().is_ok_and(|_guard| RESTING_ALL.swap(false, Ordering::AcqRel)) { resume_from_rest(); }
     }
 
     /// This window shows no math now. Cached bitmaps go only once every window rests: another
     /// window's rows still draw them.
     pub fn rest(&self) {
-        self.0.resting.store(true, Ordering::Relaxed);
-        let all_rest = CLIENTS.lock().is_ok_and(|list| list.iter().filter_map(std::sync::Weak::upgrade).all(|c| c.resting.load(Ordering::Relaxed)));
+        self.0.resting.store(true, Ordering::Release);
+        let all_rest = CLIENTS.lock().is_ok_and(|mut list| {
+            let mut all = true;
+            list.retain(|weak| {
+                let Some(client) = weak.upgrade() else { return false };
+                all &= client.resting.load(Ordering::Acquire);
+                true
+            });
+            RESTING_ALL.store(all, Ordering::Release);
+            all
+        });
         if all_rest {
-            let mut dropped_bitmaps = Vec::new();
-            if let Some(c) = CACHE.get()
-                && let Ok(mut guard) = c.lock()
-            {
+            let (mut dropped_bitmaps, mut still_resting) = (Vec::new(), false);
+            if let Ok(mut guard) = cache().lock() && RESTING_ALL.load(Ordering::Acquire) {
                 dropped_bitmaps = guard.take_bitmaps();
                 let MathCache { entries, finished, .. } = &mut *guard;
-                let kept: std::collections::HashSet<&str> = entries.keys().map(|k| k.src.as_ref()).collect();
-                finished.retain(|src| kept.contains(src.as_ref()));
+                let kept: std::collections::HashSet<(&str, bool)> =
+                    entries.keys().map(|k| (k.src.as_ref(), k.display)).collect();
+                finished.retain(|sk| kept.contains(&(sk.src.as_ref(), sk.display)));
+                still_resting = true;
             }
             drop(dropped_bitmaps);
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            sandbox::request_rest();
-            raster::clear_font_store();
+            if still_resting {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                sandbox::request_rest();
+                raster::clear_font_store();
+            }
         }
     }
 }
 
-type PendingMath = Vec<(Arc<str>, u64)>;
+impl Drop for Client {
+    fn drop(&mut self) {
+        // `Client` is `!Clone`, so dropping it always ends this window's lease even if
+        // `notify_clients` momentarily holds an upgraded `Arc<ClientState>`.
+        let waker = self.0.waker.lock().ok().and_then(|mut w| w.take());
+        drop(waker);
+        self.rest();
+    }
+}
+
+type PendingMath = Vec<(MathSrcKey, u64)>;
 
 thread_local! {
     // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
@@ -352,15 +463,19 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
         }),
         None => CacheEntry::Failed,
     };
-    let evicted = if let Ok(mut guard) = cache().lock() {
-        let src = key.src.clone();
-        let evicted = guard.insert_returning_evicted(key, entry);
-        guard.finished.record(src);
-        evicted
-    } else {
-        Vec::new()
-    };
+    let (evicted, discarded) = if let Ok(mut guard) = cache().lock() {
+        let src_key = key.src_key();
+        let out = if matches!(entry, CacheEntry::Ready(_)) && RESTING_ALL.load(Ordering::Acquire) {
+            guard.remove_entry(&key);
+            (Vec::new(), Some(entry))
+        } else {
+            (guard.insert_returning_evicted(key, entry), None)
+        };
+        guard.finished.record(src_key);
+        out
+    } else { (Vec::new(), Some(entry)) };
     drop(evicted);
+    drop(discarded);
     notify_clients();
 }
 
@@ -374,6 +489,25 @@ fn notify_clients() {
             w();
         }
     }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) fn read_stamped_math_urls() -> (Option<String>, Option<String>) {
+    let Some(window) = web_sys::window() else {
+        return (None, None);
+    };
+    let Ok(map) = js_sys::Reflect::get(&window, &wasm_bindgen::JsValue::from_str("__runeAssetUrls")) else {
+        return (None, None);
+    };
+    if !map.is_object() {
+        return (None, None);
+    }
+    let read = |key: &str| {
+        js_sys::Reflect::get(&map, &wasm_bindgen::JsValue::from_str(key))
+            .ok()
+            .and_then(|v| v.as_string())
+    };
+    (read("math/ratex-math.wasm.deflate"), read("math/katex-fonts.pack.deflate"))
 }
 
 /// Marks every render buffered in `MathCache::waiting` as `Failed` (called on browser `wasm32`
@@ -416,7 +550,7 @@ fn set_web_math_base_url_inner(base_url: &str) {
 /// Sends what a full queue held back while it has room (on the UI thread: the web worker's queue
 /// lives there).
 fn pump_waiting() {
-    loop {
+    while !RESTING_ALL.load(Ordering::Acquire) {
         let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { return };
         if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
             if let Ok(mut guard) = cache().lock() {
@@ -462,9 +596,10 @@ pub(crate) fn may_have_inline_math(src: &str) -> bool {
     src.contains('$') || src.contains("\\(") || src.contains("\\[")
 }
 
-/// The TeX of inline math as written (`$…$`, `\(…\)`, `$$…$$`): `$$` keeps display style, the
-/// others set text style, as KaTeX's inline mode does.
-fn inline_tex(raw: &str) -> Option<Cow<'_, str>> {
+/// Extracts `(trimmed_tex, display)` from inline math as written (`$…$`, `\(…\)`, `$$…$$`) with
+/// zero allocation: `$$` keeps display style, the others set text style (`display = false`), as
+/// KaTeX's inline mode does.
+fn inline_tex(raw: &str) -> Option<(&str, bool)> {
     let (tex, display) = if let Some(t) = raw.strip_prefix("$$").and_then(|t| t.strip_suffix("$$")) {
         (t, true)
     } else if let Some(t) = raw.strip_prefix("\\(").and_then(|t| t.strip_suffix("\\)")) {
@@ -473,30 +608,30 @@ fn inline_tex(raw: &str) -> Option<Cow<'_, str>> {
         (raw.strip_prefix('$').and_then(|t| t.strip_suffix('$'))?, false)
     };
     let tex = tex.trim();
-    if tex.is_empty() {
-        return None;
-    }
-    if display {
-        Some(Cow::Borrowed(tex))
-    } else {
-        let mut out = String::with_capacity("\\textstyle ".len() + tex.len());
-        out.push_str("\\textstyle ");
-        out.push_str(tex);
-        Some(Cow::Owned(out))
-    }
+    (!tex.is_empty()).then_some((tex, display))
 }
 
 /// [`poll_or_enqueue`] for inline math as written (`raw`, delimiters and all) at `body_pt`.
 pub(crate) fn poll_inline(raw: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
     match inline_tex(raw) {
-        Some(tex) => poll_or_enqueue(&tex, body_pt, ink, scale),
+        Some((tex, display)) => poll_or_enqueue_styled(tex, display, body_pt, ink, scale),
         None => MathStatus::Failed,
     }
 }
 
-/// Whether `source` currently has a ready rendered math bitmap in the cache (used by
-/// `Markdown::find` so conversation search skips rendered math without skipping fallback code).
+/// Whether `source` currently has a ready rendered display-style math bitmap in the cache (used by
+/// `Markdown::find` so conversation search skips rendered fenced math without skipping fallback
+/// code or conflating an inline `$x$` render with a display `$$x$$` fence).
 pub(crate) fn is_rendered(source: &str) -> bool {
+    is_rendered_styled(source, true)
+}
+
+#[cfg(test)]
+pub(super) fn is_rendered_inline(source: &str) -> bool {
+    is_rendered_styled(source, false)
+}
+
+fn is_rendered_styled(source: &str, display: bool) -> bool {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return false;
@@ -506,37 +641,44 @@ pub(crate) fn is_rendered(source: &str) -> bool {
     };
     c.lock()
         .ok()
-        .is_some_and(|guard| guard.rendered_srcs.contains_key(trimmed))
+        .is_some_and(|guard| guard.is_rendered_styled(trimmed, display))
 }
 
 /// Looks up `(source, body_pt, ink, scale)` without blocking the UI thread, enqueueing a
 /// background render on the first miss. A source still rendering is noted for the row being
 /// built ([`collect`]).
 pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
+    poll_or_enqueue_styled(source, true, body_pt, ink, scale)
+}
+
+fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
     let trimmed = source.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_INPUT_BYTES {
+    let wire_len = trimmed.len().saturating_add(if display { 0 } else { TEXTSTYLE_PREFIX.len() });
+    if trimmed.is_empty() || wire_len > MAX_INPUT_BYTES {
         return MathStatus::Failed;
     }
+    let Some(lookup) = BorrowedMathKey::new(trimmed, display, body_pt, ink, scale) else {
+        return MathStatus::Failed;
+    };
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     if web_worker::assets_failed() {
         return MathStatus::Failed;
     }
     pump_waiting();
-    let lookup = BorrowedMathKey::new(trimmed, body_pt, ink, scale);
     let commit = rune::commit_generation();
     enum Outcome {
         Hit(MathStatus),
         Miss(MathKey),
     }
     let (outcome, seen, evicted) = {
-        let Ok(mut guard) = cache().lock() else {
-            return MathStatus::Failed;
-        };
+        let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
         guard.commit = guard.commit.max(commit);
         // Read with the status, so a render finishing before the row's build ends still moves it.
-        let seen = guard.finished.get(trimmed);
+        let seen = guard.finished.get(trimmed, display);
         if let Some(status) = guard.hit_borrowed(&lookup, commit) {
             (Outcome::Hit(status), seen, Vec::new())
+        } else if RESTING_ALL.load(Ordering::Acquire) {
+            (Outcome::Hit(MathStatus::Pending), seen, Vec::new())
         } else {
             let key = lookup.to_owned_key();
             let evicted = guard.insert_returning_evicted(key.clone(), CacheEntry::Pending);
@@ -553,7 +695,7 @@ pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32
                 // The queue is full: the render waits its turn (still Pending), or, past that, this build
                 // shows the code and the next build of the row asks again.
                 let Ok(mut guard) = cache().lock() else { return MathStatus::Failed };
-                if guard.waiting.len() < MAX_WAITING {
+                if !RESTING_ALL.load(Ordering::Acquire) && guard.waiting.len() < MAX_WAITING {
                     guard.waiting.push_back(Waiting { key: key.clone(), em_pt: body_pt, ink, scale });
                     MathStatus::Pending
                 } else {
@@ -568,7 +710,7 @@ pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32
         COLLECTING.with_borrow_mut(|stack| {
             if let Some(top) = stack.last_mut() {
                 let src = pending_src.unwrap_or_else(|| Arc::from(trimmed));
-                top.push((src, seen));
+                top.push((MathSrcKey { src, display }, seen));
             }
         });
     }
@@ -590,7 +732,7 @@ pub(crate) fn view(
         .label(source.trim().to_owned())
         .size(rendered.width_pt, rendered.height_pt)
         .pixels(&rendered.pixels);
-    let needs_scroll = match avail_width {
+    let needs_scroll = match avail_width.filter(|w| w.is_finite() && *w >= 0.0) {
         Some(avail) => rendered.width_pt > avail,
         None => scroll_wide,
     };
@@ -603,7 +745,7 @@ pub(crate) fn view(
             .child(img);
     }
     let mut scroller = col().key("scroll").w_full().scroll_x();
-    if wide_fade > 0.0 {
+    if wide_fade.is_finite() && wide_fade > 0.0 {
         scroller = scroller.scroll_edge_fade(wide_fade);
     }
     col()
@@ -629,12 +771,14 @@ pub(crate) fn hibernate_worker_for_test() {
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
-    let Some(tex) = inline_tex(raw) else { return };
-    let key = MathKey::new(tex.trim(), body_pt, ink, scale);
-    let rendered = eval_wire_for_proof(&tex).and_then(|bytes| {
+    let Some((tex, display)) = inline_tex(raw) else { return };
+    let Some(key) = BorrowedMathKey::new(tex, display, body_pt, ink, scale).map(|k| k.to_owned_key()) else { return };
+    let ratex_input = key.ratex_tex();
+    let rendered = eval_wire_for_proof(&ratex_input).and_then(|bytes| {
         let dl = wire::decode(&bytes)?;
         raster::rasterize(&dl, body_pt, ink, scale)
     });
+    RESTING_ALL.store(false, Ordering::Release);
     finish_job(key, rendered);
 }
 

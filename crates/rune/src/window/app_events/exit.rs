@@ -81,7 +81,7 @@ pub(in crate::window) fn cleanup_hosts(
     if no_main && !exiting {
         for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
         display_queue::stop_all();
-        crate::desktop_pointer::shutdown();
+        crate::window::shell_hooks::desktop_pointer_shutdown();
         run_display_close(on_display_close);
     }
     // The last window closing ends a fast-exiting app: its host isn't dropped first, which
@@ -157,7 +157,7 @@ pub(in crate::window) fn exiting_hosts(
     for host in hosts.iter_mut().flatten() { host.cancel_menus(); }
     for host in hosts.iter_mut().flatten() { host.release_window_hook(); }
     display_queue::stop_all();
-    crate::desktop_pointer::shutdown();
+    crate::window::shell_hooks::desktop_pointer_shutdown();
     run_display_close(on_display_close);
     if !error_exit && flags.fast_exit {
         return ExitStep::FastExit;
@@ -209,8 +209,8 @@ pub(in crate::window) fn finish_wayland_teardown(event_loop: &ActiveEventLoop, h
             // Any external `Arc<SharedGlobals>` handle that outlives `finish_orderly_exiting`
             // will drop after winit disconnects `wl_display`; mark it dead now so its `Drop`
             // skips `libwayland-client` calls. Normal exits already dropped the last handle above.
-            if let winit::raw_window_handle::RawDisplayHandle::Wayland(wl) = display.as_raw() {
-                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.display.as_ptr().addr());
+            if let Some(wl) = winit::platform::wayland::ActiveEventLoopExtWayland::wayland_display_ptr(event_loop) {
+                crate::platform::layer_shell::SharedGlobals::mark_display_dead(wl.as_ptr().addr());
             }
         }
     }

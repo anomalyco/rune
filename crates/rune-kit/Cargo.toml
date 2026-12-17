@@ -75,10 +75,11 @@ name = "markdown_large_bench"
 required-features = ["markdown"]
 
 [dev-dependencies]
+rune-codecs = { workspace = true, default-features = false }
 procwatch = { workspace = true }
-# Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
-resvg = { workspace = true }
 rune = { workspace = true, default-features = true }
+# Reference rasteriser for the built-in glyphs (tests/integration/glyphs.rs).
+rune-svg = { workspace = true, features = ["svg"] }
 # The fixture goldens render with the OpenCode theme's tokens and fonts (tests/mermaid/markdown_fixture.rs).
 rune-theme-opencode = { workspace = true }
 # The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).

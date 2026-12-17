@@ -8,13 +8,22 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use rune::{Chord, Cx, El, KeyEvent, KeyHandler, Label, MenuItemAction, MenuLocation, Tx};
+use rune::{
+    BoolHandler, Chord, Cx, El, ErasedMenuItem, KeyEvent, KeyHandler, Label, MenuItemAction,
+    MenuLocation, StateAccess, Tx, TxHandler,
+};
 
 use super::super::{Menu, MenuEntry, MenuItem as KitMenuItem};
 use super::{Menubar, MenubarMenu};
 use crate::Kit;
 
-type StateAccess<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut MenubarState>;
+type OptLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut MenubarState>>;
+
+fn pin_opt_lens<F: for<'a> Fn(StateAccess<'a>) -> Option<&'a mut MenubarState> + 'static>(
+    f: F,
+) -> F {
+    f
+}
 
 /// Controlled open-menu and nested-submenu state for an in-window [`Menubar`] built from native
 /// [`rune::MenuItem`] entries via [`Menubar::from_menu_items`] or [`native_menu_bar`].
@@ -75,9 +84,9 @@ impl<S> Default for CollectedShortcuts<S> {
     }
 }
 
-struct BuildCtx<'a, S> {
+struct BuildCtx<'a> {
     bar_key: &'a str,
-    access: &'a StateAccess<S>,
+    access: &'a OptLens,
 }
 
 /// Standard desktop menu bar ordering matching `rune`'s Win32 native menu planner:
@@ -159,7 +168,7 @@ fn order_entries<'a, S>(entries: &[&'a rune::MenuItem<S>]) -> Vec<&'a rune::Menu
 }
 
 fn map_entries<S: 'static>(
-    ctx: &BuildCtx<'_, S>,
+    ctx: &BuildCtx<'_>,
     entries: &[&rune::MenuItem<S>],
     ancestors_enabled: bool,
     menu_open: bool,
@@ -205,8 +214,10 @@ fn map_entries<S: 'static>(
             if effective_enabled {
                 let toggle_access = Rc::clone(ctx.access);
                 let toggle_path: Rc<[usize]> = Rc::from(path);
-                row = row.on_submenu(move |s: &mut S, open: bool| {
-                    let st = toggle_access(s);
+                row.sub_toggle = Some(BoolHandler::from_erased(move |s, open, _| {
+                    let Some(st) = toggle_access(s) else {
+                        return;
+                    };
                     if open {
                         st.open_submenu.clear();
                         st.open_submenu.extend_from_slice(&toggle_path);
@@ -217,7 +228,7 @@ fn map_entries<S: 'static>(
                             st.open_submenu.truncate(toggle_path.len() - 1);
                         }
                     }
-                });
+                }));
             }
             out.push(MenuEntry::item(row));
             continue;
@@ -247,7 +258,7 @@ fn map_entries<S: 'static>(
             row = row.checked(on);
         }
         if let Some(shortcut) = item.key_equivalent_shortcut() {
-            row = row.shortcut(shortcut.menu_display());
+            row = row.shortcut(shortcut.menu_display()).with_auto_keycaps(shortcut.menu_keycaps());
         }
         if effective_enabled
             && let Some(action) = item.action()
@@ -264,11 +275,13 @@ fn map_entries<S: 'static>(
                 }
             }
             let select_access = Rc::clone(ctx.access);
-            row = row.on_select_tx(move |s: &mut S, tx: &mut Tx| {
-                select_access(s).close();
+            row.selects.push(TxHandler::from_erased(move |mut s, tx| {
+                if let Some(st) = select_access(s.reborrow()) {
+                    st.close();
+                }
                 tx.set_keyboard_cues(false);
-                action.call(s, tx);
-            });
+                action.try_call_erased(s, tx);
+            }));
         }
         out.push(MenuEntry::item(row));
     }
@@ -278,18 +291,19 @@ fn map_entries<S: 'static>(
 
 fn build_shortcut_handler<S: 'static>(
     entries: Vec<BoundShortcut<S>>,
-    access: StateAccess<S>,
+    access: OptLens,
 ) -> Option<KeyHandler> {
     if entries.is_empty() {
         return None;
     }
-    Some(KeyHandler::new(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+    Some(KeyHandler::from_erased(move |mut s: StateAccess<'_>, ev: &KeyEvent, tx: &mut Tx| {
         for entry in &entries {
             if entry.chord.matches_tx(ev, tx) {
-                access(s).close();
+                if let Some(st) = access(s.reborrow()) {
+                    st.close();
+                }
                 tx.set_keyboard_cues(false);
-                entry.action.call(s, tx);
-                return true;
+                return entry.action.try_call_erased(s, tx);
             }
         }
         false
@@ -340,8 +354,49 @@ impl Menubar {
         state: &MenubarState,
         access: impl for<'a> Fn(&'a mut S) -> &'a mut MenubarState + 'static,
     ) -> Menubar {
-        let bar_key = key.into();
-        let access: StateAccess<S> = Rc::new(access);
+        let access: OptLens = Rc::new(pin_opt_lens(move |s| match s.cast::<S>() {
+            Some(s) => Some(access(s)),
+            None => None,
+        }));
+        Self::from_menu_items_inner(key.into(), items, app_title, state, access)
+    }
+
+    /// Like [`Self::from_menu_items`], accepting non-generic [`rune::ErasedMenuItem`] entries
+    /// and a type-erased [`MenubarState`] lens over [`rune::StateAccess`].
+    ///
+    /// Shares the exact menu grouping, ordering, localization, shortcut routing, and submenu
+    /// behavior of [`Self::from_menu_items`] without monomorphizing over an application state
+    /// type `S`. Returning `None` from `access` safely skips state updates.
+    pub fn from_erased_menu_items(
+        key: impl Into<String>,
+        items: &[ErasedMenuItem],
+        state: &MenubarState,
+        access: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut MenubarState> + 'static,
+    ) -> Menubar {
+        Self::from_erased_menu_items_with_app_title(key, items, None, state, access)
+    }
+
+    /// Like [`Self::from_menu_items_with_app_title`], accepting non-generic
+    /// [`rune::ErasedMenuItem`] entries and a type-erased [`MenubarState`] lens over
+    /// [`rune::StateAccess`].
+    pub fn from_erased_menu_items_with_app_title(
+        key: impl Into<String>,
+        items: &[ErasedMenuItem],
+        app_title: Option<&str>,
+        state: &MenubarState,
+        access: impl for<'a> Fn(StateAccess<'a>) -> Option<&'a mut MenubarState> + 'static,
+    ) -> Menubar {
+        let access: OptLens = Rc::new(access);
+        Self::from_menu_items_inner(key.into(), items, app_title, state, access)
+    }
+
+    fn from_menu_items_inner<S: 'static>(
+        bar_key: String,
+        items: &[rune::MenuItem<S>],
+        app_title: Option<&str>,
+        state: &MenubarState,
+        access: OptLens,
+    ) -> Menubar {
         let app_title = app_title.map(str::trim).filter(|s| !s.is_empty());
         let mut app_items: Vec<&rune::MenuItem<S>> = Vec::new();
         let mut groups: Vec<(&str, Vec<&rune::MenuItem<S>>)> = Vec::new();
@@ -417,13 +472,65 @@ impl Menubar {
 
         let mut bar = Menubar::new(bar_key)
             .open(state.open_menu())
-            .on_open_change(move |s: &mut S, open: Option<&str>| {
-                open_access(s).set_open_menu(open);
-            })
             .menus(slots);
+        bar.change = Some(Rc::new(move |s: StateAccess<'_>, open: Option<&str>, _| {
+            if let Some(st) = open_access(s) {
+                st.set_open_menu(open);
+            }
+        }));
         bar.shortcut_eager = eager;
         bar.shortcut_fallback = fallback;
         bar
+    }
+}
+
+impl Menubar {
+    /// Builds a configurable in-window [`Menubar`] from `items` when `!cx.has_native_menubar()`
+    /// (Linux desktop, web, and Windows custom-titlebar or borderless windows), forwarding
+    /// [`rune::Cx::app_menu_title`] into [`Self::from_menu_items_with_app_title`] (omitted on iOS
+    /// where UIKit already installs [`MenuLocation::App`] items in `UIMenuSystem.mainSystem`),
+    /// and returning `None` when the OS already displays a native menu bar.
+    ///
+    /// Unlike [`native_menu_bar`], this returns the [`Menubar`] builder before rendering so custom
+    /// titlebars can configure styling (such as [`Self::keybind_shortcuts`] or
+    /// [`Self::compact_trigger`]), split rendering via [`Self::build_triggers`] /
+    /// [`Self::build_overlay`], or detach slots via [`Self::attach_shortcuts`] and
+    /// [`Self::into_menus`].
+    pub fn native<S: 'static>(
+        key: impl Into<String>,
+        items: &[rune::MenuItem<S>],
+        state: &MenubarState,
+        access: impl for<'a> Fn(&'a mut S) -> &'a mut MenubarState + 'static,
+        cx: &Cx<S>,
+    ) -> Option<Menubar> {
+        if cx.has_native_menubar() {
+            return None;
+        }
+        // iOS/iPadOS reports `has_native_menubar() == false`, yet UIKit already installs
+        // `MenuLocation::App` items into `UIMenuSystem.mainSystem`: omit slot 0 to avoid duplication.
+        let app_title = if cfg!(target_os = "ios") { None } else { cx.app_menu_title() };
+        Some(Self::from_menu_items_with_app_title(key, items, app_title, state, access))
+    }
+
+    /// Moves collected eager and fallback menu shortcut handlers onto `host`
+    /// (`El::on_menu_shortcut_handler` / `El::on_menu_shortcut_fallback_handler`) so custom
+    /// titlebars or window roots keep shortcuts active when extracting menus via
+    /// [`Self::into_menus`] instead of rendering with [`Self::build`].
+    pub fn attach_shortcuts(&mut self, mut host: El) -> El {
+        if let Some(eager) = self.shortcut_eager.take() {
+            host = host.on_menu_shortcut_handler(eager);
+        }
+        if let Some(fallback) = self.shortcut_fallback.take() {
+            host = host.on_menu_shortcut_fallback_handler(fallback);
+        }
+        host
+    }
+
+    /// Consumes this [`Menubar`] and returns its top-level [`MenubarMenu`] slots for custom
+    /// titlebar or menu-chrome layouts. Call [`Self::attach_shortcuts`] first if collected native
+    /// shortcuts should stay routed on a host element.
+    pub fn into_menus(self) -> Vec<MenubarMenu> {
+        self.slots
     }
 }
 
@@ -442,16 +549,7 @@ pub fn native_menu_bar<S: 'static>(
     kit: &Kit,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    if cx.has_native_menubar() {
-        return None;
-    }
-    // iOS/iPadOS reports `has_native_menubar() == false`, yet UIKit already installs
-    // `MenuLocation::App` items into `UIMenuSystem.mainSystem`: omit slot 0 to avoid duplication.
-    let app_title = if cfg!(target_os = "ios") { None } else { cx.app_menu_title() };
-    Some(
-        Menubar::from_menu_items_with_app_title(key, items, app_title, state, access)
-            .build(kit, layer),
-    )
+    Menubar::native(key, items, state, access, cx).map(|bar| bar.build(kit, layer))
 }
 
 #[cfg(test)]

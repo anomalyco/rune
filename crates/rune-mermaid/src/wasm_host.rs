@@ -318,10 +318,32 @@ fn instantiate_zero_import(module: &WebAssembly::Module) -> Option<JsInstance> {
     }))
 }
 
+fn read_stamped_mermaid_url() -> Option<String> {
+    let window = web_sys::window()?;
+    let map = Reflect::get(&window, &JsValue::from_str("__runeAssetUrls")).ok()?;
+    if !map.is_object() {
+        return None;
+    }
+    Reflect::get(&map, &JsValue::from_str("mermaid.wasm"))
+        .ok()
+        .and_then(|v| v.as_string())
+}
+
+fn apply_stamped_if_needed() {
+    if LOADER.with(|cell| cell.borrow().machine.can_apply_stamped_url())
+        && let Some(url) = read_stamped_mermaid_url()
+    {
+        LOADER.with(|cell| {
+            cell.borrow_mut().machine.apply_stamped_url(Some(&url));
+        });
+    }
+}
+
 fn ensure_instance() -> Result<(), MermaidError> {
     if INSTANCE.with(|cell| cell.borrow().is_some()) {
         return Ok(());
     }
+    apply_stamped_if_needed();
     let (compiled, effect) = LOADER.with(|cell| {
         let mut loader = cell.borrow_mut();
         if let Some(c) = loader.machine.ready_module() {
@@ -477,6 +499,7 @@ pub(crate) fn render_scene_or_enqueue(
         return SceneDispatch::Settled(Err(MermaidError::InternalError), None);
     }
 
+    apply_stamped_if_needed();
     let (compiled, effect) = LOADER.with(|cell| {
         let mut loader = cell.borrow_mut();
         if let Some(c) = loader.machine.ready_module() {

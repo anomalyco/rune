@@ -1,9 +1,9 @@
 use std::cell::Cell;
 
-use rune::accesskit::{Action as Ak, ActionData};
+use rune::a11y::{Action as Ak, ActionData};
 use rune::{
-    Cx, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col, el, row,
-    text,
+    Cx, Direction, El, Env, Haptic, ImpactStrength, Key, KeyEvent, Mods, Runtime, TouchPhase, col,
+    el, row, text,
 };
 
 use super::{
@@ -454,4 +454,372 @@ fn desktop_dialog_presentation_pads_body_matching_sheet_and_respects_custom_padd
         40.0,
         "zero padding headerless height",
     );
+}
+
+#[test]
+fn landscape_sheet_insets_content_for_horizontal_safe_area() {
+    struct SafeApp {
+        sheet: SheetState,
+        with_header: bool,
+        with_footer: bool,
+        padding: Option<f32>,
+    }
+
+    fn safe_view(s: &SafeApp, cx: &mut Cx<SafeApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut builder = Sheet::new("land", &s.sheet)
+            .desktop_presentation(SheetDesktopPresentation::Sheet)
+            .reduced_motion(true)
+            .child(el().key("body-fill").w_full().h(32.0))
+            .bind(|s: &mut SafeApp| &mut s.sheet);
+        if s.with_header {
+            builder = builder
+                .title("Share document")
+                .description("Choose who can view this file")
+                .close_button(true);
+        }
+        if s.with_footer {
+            builder = builder.footer(
+                row().child(Button::new("Done").on_press(|_: &mut SafeApp| {}).build(&k).key("done-btn")),
+            );
+        }
+        if let Some(p) = s.padding {
+            builder = builder.padding(p);
+        }
+        builder.build(&k, cx, &mut layer);
+        root(col().w_full().h_full(), layer)
+    }
+
+    let step = |rt: &mut Runtime<SafeApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let mount = |with_header: bool, with_footer: bool, padding: Option<f32>, safe: [f32; 4]| {
+        let mut sheet = SheetState::new();
+        drop(sheet.open_at(SheetDetent::Large));
+        let mut rt = Runtime::new(
+            SafeApp { sheet, with_header, with_footer, padding },
+            safe_view,
+            (844.0, 390.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_safe_area(safe);
+        step(&mut rt);
+        rt
+    };
+    let assert_full_width = |rt: &Runtime<SafeApp>| {
+        let panel = elem(rt, &sheet_key("land"));
+        let grabber = elem(rt, &sheet_grabber_key("land"));
+        let pill = elem(rt, "pill");
+        assert_near(panel.rect[0], 0.0, "panel starts at left viewport edge");
+        assert_near(panel.rect[2], 844.0, "panel spans full viewport width");
+        assert_near(grabber.rect[0], 0.0, "grabber starts at left viewport edge");
+        assert_near(grabber.rect[2], 844.0, "grabber spans full viewport width");
+        assert_near(pill.rect[0] + pill.rect[2] * 0.5, 422.0, "grabber pill stays centered");
+    };
+    let assert_within = |r: [f32; 4], safe_left: f32, safe_right: f32, label: &str| {
+        assert!(r[0] >= safe_left, "{label} left {} intrudes into safe_left {safe_left}", r[0]);
+        assert!(
+            r[0] + r[2] <= 844.0 - safe_right,
+            "{label} right {} intrudes into safe_right {safe_right}",
+            r[0] + r[2]
+        );
+    };
+
+    // Asymmetric landscape safe area (notch on left): [top, right, bottom, left].
+    let mut rt = mount(true, true, None, [0.0, 18.0, 21.0, 59.0]);
+    assert_full_width(&rt);
+    assert_eq!(elem(&rt, "header").inset, [75.0, 4.0, 34.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [75.0, 4.0, 34.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [75.0, 12.0, 34.0, 33.0]);
+    let fill = elem(&rt, "body-fill");
+    assert_near(fill.rect[0], 75.0, "body child left inset");
+    assert_near(fill.rect[0] + fill.rect[2], 844.0 - 34.0, "body child right inset");
+    assert_within(fill.rect, 59.0, 18.0, "body-fill");
+    assert_within(elem(&rt, "close").rect, 59.0, 18.0, "close");
+    assert_within(elem(&rt, "done-btn").rect, 59.0, 18.0, "done-btn");
+
+    // Rotate 180 deg so notch moves to the right edge.
+    rt.set_safe_area([0.0, 59.0, 21.0, 18.0]);
+    step(&mut rt);
+    assert_full_width(&rt);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    let fill_rot = elem(&rt, "body-fill");
+    assert_near(fill_rot.rect[0], 34.0, "rotated body child left inset");
+    assert_near(fill_rot.rect[0] + fill_rot.rect[2], 844.0 - 75.0, "rotated body child right inset");
+    assert_within(fill_rot.rect, 18.0, 59.0, "rotated body-fill");
+    assert_within(elem(&rt, "close").rect, 18.0, 59.0, "rotated close");
+    assert_within(elem(&rt, "done-btn").rect, 18.0, 59.0, "rotated done-btn");
+
+    // Custom padding (24 pt) without header or footer combines padding with horizontal + bottom insets.
+    let rt_bare = mount(false, false, Some(24.0), [0.0, 18.0, 21.0, 59.0]);
+    assert!(rt_bare.elements().iter().all(|e| e.key.as_deref() != Some("header") && e.key.as_deref() != Some("footer")));
+    assert_full_width(&rt_bare);
+    assert_eq!(elem(&rt_bare, "body").inset, [83.0, 4.0, 42.0, 45.0]);
+    let bare_fill = elem(&rt_bare, "body-fill");
+    assert_near(bare_fill.rect[0], 83.0, "custom padded body child left");
+    assert_near(bare_fill.rect[0] + bare_fill.rect[2], 844.0 - 42.0, "custom padded body child right");
+}
+
+#[test]
+fn landscape_sheet_preserves_physical_safe_area_insets_in_rtl() {
+    struct RtlSafeApp {
+        sheet: SheetState,
+        rtl: bool,
+    }
+
+    fn rtl_safe_view(s: &RtlSafeApp, cx: &mut Cx<RtlSafeApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        Sheet::new("land-rtl", &s.sheet)
+            .desktop_presentation(SheetDesktopPresentation::Sheet)
+            .reduced_motion(true)
+            .title("Share document")
+            .description("Choose who can view this file")
+            .close_button(true)
+            .child(el().key("body-fill").w_full().h(32.0))
+            .footer(
+                row().child(
+                    Button::new("Done").on_press(|_: &mut RtlSafeApp| {}).build(&k).key("done-btn"),
+                ),
+            )
+            .bind(|s: &mut RtlSafeApp| &mut s.sheet)
+            .build(&k, cx, &mut layer);
+        let tree = root(col().w_full().h_full(), layer);
+        if s.rtl { tree.dir(Direction::Rtl) } else { tree }
+    }
+
+    let step = |rt: &mut Runtime<RtlSafeApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let assert_within = |r: [f32; 4], safe_left: f32, safe_right: f32, label: &str| {
+        assert!(
+            r[0] > safe_left,
+            "{label} left {} does not stay strictly inside safe_left {safe_left}",
+            r[0]
+        );
+        assert!(
+            r[0] + r[2] < 844.0 - safe_right,
+            "{label} right {} does not stay strictly inside safe_right {safe_right}",
+            r[0] + r[2]
+        );
+    };
+    let assert_rtl_left_notch = |rt: &Runtime<RtlSafeApp>| {
+        let panel = elem(rt, &sheet_key("land-rtl"));
+        let grabber = elem(rt, &sheet_grabber_key("land-rtl"));
+        let pill = elem(rt, "pill");
+        assert_near(panel.rect[0], 0.0, "panel starts at left viewport edge");
+        assert_near(panel.rect[2], 844.0, "panel spans full viewport width");
+        assert_near(grabber.rect[0], 0.0, "grabber starts at left viewport edge");
+        assert_near(grabber.rect[2], 844.0, "grabber spans full viewport width");
+        assert_near(pill.rect[0] + pill.rect[2] * 0.5, 422.0, "grabber pill stays centered");
+        assert_eq!(elem(rt, "header").inset, [75.0, 4.0, 34.0, 8.0]);
+        assert_eq!(elem(rt, "body").inset, [75.0, 4.0, 34.0, 16.0]);
+        assert_eq!(elem(rt, "footer").inset, [75.0, 12.0, 34.0, 33.0]);
+        let fill = elem(rt, "body-fill");
+        assert_near(fill.rect[0], 75.0, "RTL body child physical left inset");
+        assert_near(fill.rect[0] + fill.rect[2], 844.0 - 34.0, "RTL body child physical right inset");
+        assert_within(fill.rect, 59.0, 18.0, "RTL body-fill");
+        let close = elem(rt, "close");
+        let done = elem(rt, "done-btn");
+        assert_within(close.rect, 59.0, 18.0, "RTL close");
+        assert_within(done.rect, 59.0, 18.0, "RTL done-btn");
+        assert!(close.rect[0] < 422.0, "RTL close button stays mirrored to physical left: {:?}", close.rect);
+        assert!(done.rect[0] < 422.0, "RTL done button stays mirrored to physical left: {:?}", done.rect);
+    };
+
+    let mut sheet = SheetState::new();
+    drop(sheet.open_at(SheetDetent::Large));
+    let mut rt = Runtime::new(
+        RtlSafeApp { sheet, rtl: true },
+        rtl_safe_view,
+        (844.0, 390.0),
+        Env::new(true, 1.0),
+    );
+    // Asymmetric landscape safe area (notch on physical left): [top, right, bottom, left].
+    rt.set_safe_area([0.0, 18.0, 21.0, 59.0]);
+    rt.frame(0.0);
+    assert_rtl_left_notch(&rt);
+    step(&mut rt);
+    assert_rtl_left_notch(&rt);
+
+    // Rotate 180 deg in RTL so the 59 pt notch moves to the physical right edge.
+    rt.set_safe_area([0.0, 59.0, 21.0, 18.0]);
+    step(&mut rt);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    let fill_rot = elem(&rt, "body-fill");
+    assert_near(fill_rot.rect[0], 34.0, "rotated RTL body child physical left inset");
+    assert_near(fill_rot.rect[0] + fill_rot.rect[2], 844.0 - 75.0, "rotated RTL body child physical right inset");
+    assert_within(fill_rot.rect, 18.0, 59.0, "rotated RTL body-fill");
+    assert_within(elem(&rt, "close").rect, 18.0, 59.0, "rotated RTL close");
+    assert_within(elem(&rt, "done-btn").rect, 18.0, 59.0, "rotated RTL done-btn");
+
+    // Flipping direction back to LTR without changing safe_area keeps the same physical insets.
+    rt.update(|s, _| s.rtl = false);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(elem(&rt, "header").inset, [34.0, 4.0, 75.0, 8.0]);
+    assert_eq!(elem(&rt, "body").inset, [34.0, 4.0, 75.0, 16.0]);
+    assert_eq!(elem(&rt, "footer").inset, [34.0, 12.0, 75.0, 33.0]);
+    assert!(elem(&rt, "close").rect[0] > 422.0, "LTR close button returns to physical right");
+}
+
+#[test]
+fn desktop_popover_forwards_focus_return_and_omits_close_when_non_dismissible() {
+    struct PopApp {
+        sheet: SheetState,
+        close_button: Option<bool>,
+        closes: usize,
+    }
+
+    fn pop_view(s: &PopApp, cx: &mut Cx<PopApp>) -> El {
+        let mut k = Kit::neutral(true);
+        k.popover_escape = true;
+        let mut layer = Vec::new();
+        let ret_btn = Button::new("Return target")
+            .on_press(|_: &mut PopApp| {})
+            .build(&k)
+            .key("custom-return");
+        let mut builder = Sheet::new("pop", &s.sheet)
+            .title("Details")
+            .description("Info")
+            .desktop_presentation(SheetDesktopPresentation::Popover)
+            .focus_return("custom-return")
+            .trigger(Button::new("Open").on_press(|_: &mut PopApp| {}).build(&k).key("open-btn"))
+            .child(Button::new("Inside").on_press(|_: &mut PopApp| {}).build(&k).key("inside-btn"))
+            .bind(|s: &mut PopApp| &mut s.sheet)
+            .on_close(|s: &mut PopApp| s.closes += 1);
+        if let Some(show) = s.close_button {
+            builder = builder.close_button(show);
+        }
+        let anchored = builder.build_with_trigger(&k, cx, &mut layer);
+        root(col().size(1024.0, 768.0).padding(24.0).gap(12.0).child(ret_btn).child(anchored), layer)
+    }
+
+    let step = |rt: &mut Runtime<PopApp>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    };
+    let has_key = |rt: &Runtime<PopApp>, key: &str| {
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    };
+
+    let mut sheet = SheetState::new();
+    drop(sheet.open_at(SheetDetent::Medium));
+    let mut rt = Runtime::new(PopApp { sheet, close_button: None, closes: 0 }, pop_view, (1024.0, 768.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    step(&mut rt);
+    assert!(has_key(&rt, "close"), "dismissible popover mounts close button by default");
+    assert_eq!(find_a11y(&rt.accessibility_json(), "pop-content").unwrap()["name"], "Details");
+
+    rt.update(|_, tx| tx.focus("inside-btn", true));
+    step(&mut rt);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    step(&mut rt);
+    assert!(!rt.state.sheet.is_open());
+    assert_eq!(rt.state.closes, 1);
+    assert_eq!(rt.presented_focus_key(), Some("custom-return"));
+
+    rt.update(|s, _| {
+        s.sheet.set_config(SheetConfig::default().dismissible(false));
+        drop(s.sheet.open_at(SheetDetent::Medium));
+    });
+    step(&mut rt);
+    assert!(!has_key(&rt, "close"), "non-dismissible popover must omit close button");
+    assert!(has_key(&rt, "header") && has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "non-dismissible popover must render title above description",
+    );
+    assert_eq!(find_a11y(&rt.accessibility_json(), "pop-content").unwrap()["name"], "Details");
+
+    rt.update(|s, _| {
+        s.sheet.set_config(SheetConfig::default().dismissible(true));
+        s.close_button = Some(false);
+    });
+    step(&mut rt);
+    assert!(!has_key(&rt, "close"), "close_button(false) popover must omit close button");
+    assert!(has_key(&rt, "title") && has_key(&rt, "description"));
+    assert!(
+        elem(&rt, "title").rect[1] < elem(&rt, "description").rect[1],
+        "close_button(false) popover must render title above description",
+    );
+}
+
+#[test]
+fn sheet_map_rest_prunes_unmounted_retains_dragging_and_isolates_runtimes() {
+    use std::cell::{OnceCell, RefCell};
+    use std::rc::Rc;
+
+    struct MapApp {
+        sheet: SheetState,
+        mount: bool,
+        extra: usize,
+        map: OnceCell<Rc<RefCell<super::SheetMap>>>,
+    }
+
+    fn map_view(s: &MapApp, cx: &mut Cx<MapApp>) -> El {
+        s.map.get_or_init(super::sheet_map);
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        if s.mount {
+            Sheet::new("s-keep", &s.sheet).build(&k, cx, &mut layer);
+        }
+        for i in 0..s.extra {
+            Sheet::new(format!("s-tmp-{i}"), &s.sheet).build(&k, cx, &mut layer);
+        }
+        root(col().w_full().h_full(), layer)
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            MapApp { sheet: SheetState::new(), mount: true, extra: 0, map: OnceCell::new() },
+            map_view,
+            (400.0, 600.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let map = rt.state.map.get().expect("sheet map slot").clone();
+        (rt, map)
+    };
+
+    let (mut rt_a, map_a) = make();
+    let (mut rt_b, map_b) = make();
+    assert!(!Rc::ptr_eq(&map_a, &map_b));
+
+    rt_a.rest();
+    assert!(map_a.borrow().0.contains_key("s-keep"), "mounted sheet survives rest");
+
+    map_a.borrow().0["s-keep"].drag_active.set(true);
+    rt_a.update(|s, _| s.mount = false);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert!(map_a.borrow().0.contains_key("s-keep"), "dragging sheet survives rest");
+
+    map_a.borrow().0["s-keep"].drag_active.set(false);
+    rt_a.rest();
+    assert!(map_a.borrow().0.is_empty());
+    assert_eq!(map_a.borrow().0.capacity(), 0);
+    assert!(map_b.borrow().0.contains_key("s-keep"), "resting rt_a must not clear sibling rt_b");
+
+    rt_a.update(|s, _| {
+        s.mount = true;
+        s.extra = 40;
+    });
+    rt_a.frame(0.0);
+    let peak = map_a.borrow().0.capacity();
+    rt_a.update(|s, _| s.extra = 0);
+    rt_a.frame(0.0);
+    rt_a.rest();
+    assert_eq!(map_a.borrow().0.len(), 1);
+    assert!(map_a.borrow().0.capacity() < peak, "rest must shrink excess sheet map capacity");
 }

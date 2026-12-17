@@ -36,6 +36,8 @@ pub(crate) enum Kind {
     Power(crate::PowerEvent),
     /// An OS clipboard change notification (`App::on_clipboard_change`).
     ClipboardChange,
+    /// Seeds the in-memory clipboard (`{"clipboard": ...}` / `{"type": "clipboard", ...}`).
+    Clipboard(crate::ClipboardContent),
     /// A user-initiated close request (`App::on_close_request`).
     CloseRequest,
     /// An OS-initiated application quit request (`App::on_quit_request` /
@@ -125,7 +127,7 @@ impl Kind {
             | Kind::SmartMagnify | Kind::ButtonDown(_) | Kind::ButtonUp(_) => true,
             Kind::Physical(ev) => !matches!(ev, crate::PhysicalInput::FocusLost),
             Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Focus(_)
-            | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
+            | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::Clipboard(_)
             | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
             | Kind::Service { .. } | Kind::Share(_) | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
             | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::FileDialogChoice(_)
@@ -183,6 +185,7 @@ pub(crate) fn script_input_at(
         Kind::Key(k, false) => core.key(k.clone()),
         Kind::Key(k, true) => core.repeat_key(k.clone()),
         Kind::Physical(event) => core.physical_input(event.clone()),
+        Kind::Clipboard(content) => seed_script_clipboard(core, None, content),
         Kind::Paste(content) => core.paste_content(content.clone()),
         Kind::Ime(ime) => core.ime(ime.clone()),
         Kind::Wheel(dx, dy) => { let z = core.zoom(); wheel(core, (x, y), *dx / z, *dy / z, seed_time); }
@@ -338,6 +341,7 @@ impl Ev {
             Kind::Reopen => ScriptEvent::Reopen,
             Kind::Power(event) => ScriptEvent::Power(*event),
             Kind::ClipboardChange => ScriptEvent::ClipboardChange,
+            Kind::Clipboard(content) => ScriptEvent::Clipboard(content.clone()),
             Kind::CloseRequest => ScriptEvent::CloseRequest,
             Kind::QuitRequest(None) => ScriptEvent::QuitRequest,
             Kind::QuitRequest(Some(reason)) => ScriptEvent::QuitRequestWithReason(*reason),
@@ -402,6 +406,24 @@ pub(crate) fn load_script(script: &Value) -> Vec<Ev> {
 pub(crate) fn try_load_script(script: &Value) -> Result<Vec<Ev>, String> {
     let list = match script { Value::Object(o) => o.get("events").cloned().unwrap_or_else(|| json!([])), v => v.clone() };
     try_parse_script(list)
+}
+
+/// Seeds `rt`'s in-memory clipboard with `content` as an untrusted multi-format offer,
+/// attaching `board` (or a fresh memory clipboard) only when `!rt.has_memory_clipboard()`.
+pub(crate) fn seed_script_clipboard(
+    rt: &mut crate::runtime::RuntimeCore,
+    board: Option<&crate::clipboard::MemoryClipboard>,
+    content: &crate::ClipboardContent,
+) {
+    let target = if let Some(existing) = rt.memory_clipboard().cloned() {
+        existing
+    } else {
+        let next = board.cloned().unwrap_or_else(crate::clipboard::memory);
+        rt.use_clipboard(&next);
+        next
+    };
+    crate::clipboard::register_clipboard();
+    target.set_offer(crate::ClipboardOffer::from_content(&content.clone().untrusted()));
 }
 
 /// Feeds a script's file drag step to `rt`, at `at` in window points.

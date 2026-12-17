@@ -233,24 +233,61 @@ pub fn stage_with_channel(
     };
     let value = serde_json::to_value(&rel)
         .map_err(|e| format!("could not serialize staged receipt: {e}"))?;
-    let _lock = acquire_stage_lock(root)
-        .ok_or_else(|| format!("could not acquire stage lock for {}", root.display()))?;
-    store
-        .modify(&mut |data| {
-            data.staged_bundle = Some(value.clone());
-            true
-        })
-        .map_err(|e| format!("could not update updater store: {e}"))?;
-    #[cfg(feature = "win-install")]
-    if let Some(dir_name) = dir.as_deref() {
-        crate::win_install::ready::write_stage_receipt_with_channel_unlocked(
-            root,
-            dir_name,
-            version,
-            clean_channel.as_deref(),
-        );
+    let mut prev_dir: Option<String> = None;
+    {
+        let _lock = acquire_stage_lock(root)
+            .ok_or_else(|| format!("could not acquire stage lock for {}", root.display()))?;
+        store
+            .modify(&mut |data| {
+                prev_dir = data
+                    .staged_bundle
+                    .as_ref()
+                    .and_then(|v| Release::deserialize(v).ok())
+                    .and_then(|r| r.staged_dir_name(root));
+                data.staged_bundle = Some(value.clone());
+                true
+            })
+            .map_err(|e| format!("could not update updater store: {e}"))?;
+        #[cfg(feature = "win-install")]
+        if prev_dir.is_none() {
+            prev_dir = crate::win_install::read_stage_receipt(root).map(|r| r.dir);
+        }
+        #[cfg(feature = "win-install")]
+        if let Some(dir_name) = dir.as_deref() {
+            crate::win_install::ready::write_stage_receipt_with_channel_unlocked(
+                root,
+                dir_name,
+                version,
+                clean_channel.as_deref(),
+            );
+        }
+    }
+    if let (Some(prev), Some(new_name)) = (prev_dir.as_deref(), dir.as_deref())
+        && !prev.eq_ignore_ascii_case(new_name)
+        && let Some(parent) = root.parent()
+    {
+        let folder = super::dir_name(root);
+        let ready_prefix = format!(".{folder}.ready-");
+        let self_pid = std::process::id();
+        if let Some(rest) = super::strip_prefix_ci(prev, &ready_prefix)
+            && let Some(pid) = displaced_ready_pid(rest)
+            && (pid == self_pid || bundle::process_gone(pid))
+        {
+            super::plain::retire_retrying(&parent.join(prev), Some(exe_name)).ok();
+        }
     }
     Ok(rel)
+}
+
+fn displaced_ready_pid(rest: &str) -> Option<u32> {
+    let (sha, tail) = rest.split_once('-')?;
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (pid_s, seq_s) = tail.split_once('-')?;
+    let pid: u32 = pid_s.parse().ok()?;
+    let _seq: u64 = seq_s.parse().ok()?;
+    (pid != 0).then_some(pid)
 }
 
 /// Returns the verified staged directory path if `store`'s staged receipt matches `(version, sha256)`

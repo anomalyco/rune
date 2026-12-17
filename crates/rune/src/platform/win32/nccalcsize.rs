@@ -1,6 +1,6 @@
 //! `WM_NCCALCSIZE` carries a pointer to an OS-owned buffer (`NCCALCSIZE_PARAMS` when `wParam != 0`,
 //! or `RECT` when `wParam == 0`) that the next window procedure reads and writes while
-//! `DefSubclassProc` forwards the message (and that a procedure it re-enters may touch again). A
+//! `RuneWndProc` forwards the message (and that a procedure it re-enters may touch again). A
 //! Rust `&mut NCCALCSIZE_PARAMS` or `&mut RECT` held across that call would claim exclusive access
 //! to memory the callee mutates, which Rust's aliasing model makes undefined behaviour even when
 //! no pixel shows it. `NcCalcSize` and `NcCalcRect` hold only the raw pointer: each rect is copied
@@ -9,8 +9,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
+use rune_win32::Win32::Foundation::{LPARAM, RECT};
+use rune_win32::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
 
 /// The `NCCALCSIZE_PARAMS` of one `WM_NCCALCSIZE` message, held only as a raw pointer so no Rust
 /// reference to the OS buffer exists while the message is forwarded. `rgrc[0]` is the proposed
@@ -33,7 +33,7 @@ impl NcCalcSize {
         // SAFETY: `from_lparam`'s contract keeps `self.0` valid and aligned for reads during this
         // message's dispatch. `&raw const` projects to the bounds-checked array element without
         // creating a reference, and the copy ends the access, so nothing outlives this call into
-        // a later `DefSubclassProc`.
+        // a later `RuneWndProc`.
         unsafe { (&raw const (*self.0).rgrc[index]).read() }
     }
 

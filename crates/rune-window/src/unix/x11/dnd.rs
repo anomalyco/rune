@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 use std::sync::Arc;
 
-use x11rb::protocol::xproto::{self, ConnectionExt as _, EventMask};
+use rune_core::linux_x11::{self as x11, xproto::{self, EventMask}};
 
 use super::connection::XConnection;
 
@@ -60,7 +60,7 @@ impl Dnd {
         let atoms = self.xconn.atoms();
         let (flags, action) = match state {
             DndState::Accepted => (1u32, atoms.XdndActionPrivate),
-            DndState::Rejected => (0u32, x11rb::NONE),
+            DndState::Rejected => (0u32, x11::NONE),
         };
         self.xconn.send_client_msg(
             target_window,
@@ -80,7 +80,7 @@ impl Dnd {
         let atoms = self.xconn.atoms();
         let (flags, action) = match state {
             DndState::Accepted => (1u32, atoms.XdndActionPrivate),
-            DndState::Rejected => (0u32, x11rb::NONE),
+            DndState::Rejected => (0u32, x11::NONE),
         };
         self.xconn.send_client_msg(
             target_window,

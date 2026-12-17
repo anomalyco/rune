@@ -276,17 +276,14 @@ fn macos_cpu_frames_uploads_premultiplied_transparent_glass_punch_through() {
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod macos_live {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::msg_send;
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use rune_motion::NodeId;
+    use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, NO, Retained, YES, lookup_class, msg_send};
 
     use super::super::macos::Materials;
     use super::super::{CONTENT_LAYER_Z_POSITION, MaterialDraw, MaterialParams, Mode, SystemMaterial};
 
     fn make_offwindow_view_and_cpu_layer() -> (Retained<AnyObject>, Retained<AnyObject>) {
-        let ns_view = AnyClass::get(c"NSView").expect("AppKit NSView");
+        let ns_view = lookup_class(c"NSView").expect("AppKit NSView");
         // SAFETY: creates an off-window NSView in memory without any NSWindow or Metal.
         let view: Retained<AnyObject> = unsafe {
             let alloc: *mut AnyObject = msg_send![ns_view, alloc];
@@ -297,19 +294,20 @@ mod macos_live {
                     size: CGSize { width: 200.0, height: 120.0 },
                 }
             ];
-            let view = Retained::from_raw(raw).expect("NSView init");
-            let _: () = msg_send![&*view, setWantsLayer: true];
+            let view = Retained::from_retained(raw).expect("NSView init");
+            let (): () = msg_send![&view, setWantsLayer: YES];
             view
         };
-        let ca_layer = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+        let ca_layer = lookup_class(c"CALayer").expect("QuartzCore CALayer");
         // SAFETY: allocates a plain CALayer without Metal and attaches it to `view`'s root layer.
         let cpu_layer: Retained<AnyObject> = unsafe {
-            let layer: Retained<AnyObject> = msg_send![ca_layer, new];
-            let root: *mut AnyObject = msg_send![&*view, layer];
+            let raw: *mut AnyObject = msg_send![ca_layer, new];
+            let layer = Retained::from_retained(raw).expect("CALayer new");
+            let root: *mut AnyObject = msg_send![&view, layer];
             let root = root.as_ref().expect("content view backing layer");
-            let _: () = msg_send![&*layer, setOpaque: Bool::NO];
-            let _: () = msg_send![&*layer, setZPosition: CONTENT_LAYER_Z_POSITION];
-            let _: () = msg_send![root, addSublayer: &*layer];
+            let (): () = msg_send![&layer, setOpaque: NO];
+            let (): () = msg_send![&layer, setZPosition: CONTENT_LAYER_Z_POSITION];
+            let (): () = msg_send![root, addSublayer: layer.as_ptr()];
             layer
         };
         (view, cpu_layer)
@@ -341,7 +339,7 @@ mod macos_live {
     }
 
     fn macos_cpu_materials_attach_update_hide_and_handover_to_metal_without_duplicates_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
@@ -437,9 +435,12 @@ mod macos_live {
         assert!(materials.present(&d1, 2.0, || true));
         assert_eq!(materials.shown_slot_count(), 1);
 
-        let metal_cls = AnyClass::get(c"CAMetalLayer").expect("QuartzCore CAMetalLayer");
+        let metal_cls = lookup_class(c"CAMetalLayer").expect("QuartzCore CAMetalLayer");
         // SAFETY: allocates a bare off-screen CAMetalLayer (no MTLDevice or wgpu::Surface).
-        let metal_layer: Retained<AnyObject> = unsafe { msg_send![metal_cls, new] };
+        let metal_layer: Retained<AnyObject> = unsafe {
+            let raw: *mut AnyObject = msg_send![metal_cls, new];
+            Retained::from_retained(raw).expect("CAMetalLayer new")
+        };
         assert!(
             materials.attach_metal_layer_for_test(&view, &metal_layer),
             "handover from CPU CALayer to CAMetalLayer must report new attachment"
@@ -479,7 +480,7 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    fn macos_cpu_materials_respects_mode_off_body(_mtm: objc2::MainThreadMarker) {
+    fn macos_cpu_materials_respects_mode_off_body(_mtm: crate::testing::MainThreadMarker) {
         let (view, cpu_layer) = make_offwindow_view_and_cpu_layer();
         let mut materials = Materials::new_with_mode(Mode::Off);
         assert!(!materials.update_cpu_for_view(true, true, &view, &cpu_layer));

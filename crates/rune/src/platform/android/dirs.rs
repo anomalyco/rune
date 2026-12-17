@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::ptr;
 
 #[cfg(target_os = "android")]
-use jni_sys::{JNIEnv, jclass, jobject};
+use rune_core::android_ffi::{JNIEnv, jclass, jobject};
 
 #[cfg(target_os = "android")]
 use crate::platform::android::bridge::{self, LocalRef};

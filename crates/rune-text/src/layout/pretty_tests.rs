@@ -1,20 +1,15 @@
-use std::sync::atomic::Ordering;
-
 use crate::layout::rich::TextInput;
 use crate::{Alignment, TextStyle, TextSystem};
 
-use super::{SEGMENTER_INITS, line_breaks, line_segmenter};
+use super::line_breaks;
 
 #[test]
-fn cached_line_segmenter_initializes_once_across_calls_and_paragraphs() {
-    let first = line_segmenter();
-    let second = line_segmenter();
-    assert_eq!(SEGMENTER_INITS.load(Ordering::Relaxed), 1);
-
+fn line_breaks_are_deterministic_across_calls_and_paragraphs() {
     let sample = "alpha beta gamma delta";
-    let breaks_a: Vec<usize> = first.segment_str(sample).collect();
-    let breaks_b: Vec<usize> = second.segment_str(sample).collect();
+    let breaks_a = line_breaks(sample, 0..sample.len(), &[]);
+    let breaks_b = line_breaks(sample, 0..sample.len(), &[]);
     assert_eq!(breaks_a, breaks_b);
+    assert_eq!(breaks_a, vec![6, 11, 17]);
 
     for text in [
         "Short prose line one.",
@@ -34,12 +29,6 @@ fn cached_line_segmenter_initializes_once_across_calls_and_paragraphs() {
         let laid = ts.layout_for_spec(&input, 1.0, Some(max_width), Alignment::Start);
         assert!(laid.len() >= 4, "expected both paragraphs to wrap at width {max_width}");
     }
-
-    assert_eq!(
-        SEGMENTER_INITS.load(Ordering::Relaxed),
-        1,
-        "pretty::paragraph must reuse the process-wide cached LineSegmenter",
-    );
 }
 
 #[test]
@@ -58,25 +47,26 @@ fn line_breaks_respect_span_and_no_wrap_ranges() {
     assert_eq!(filtered, vec![expected_gamma]);
 }
 
-#[cfg(any(
-    feature = "segmenter-dictionaries",
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
-fn southeast_asian_line_breaks_match_parley_dictionaries() {
-    #[cfg(all(
-        any(target_os = "windows", target_vendor = "apple", target_os = "linux"),
-        not(feature = "segmenter-dictionaries"),
-    ))]
+fn southeast_asian_line_breaks_match_engine_dictionaries() {
+    #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
     crate::segmenter::install();
 
-    fn parley_soft_breaks(text: &str) -> Vec<usize> {
-        let mut analyzer = parley_engine::Analyzer::new();
-        let mut analysis = parley_engine::Analysis::new();
-        analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
+    fn engine_soft_breaks(text: &str) -> Vec<usize> {
+        let mut analyzer = crate::engine::Analyzer::default();
+        let mut analysis = crate::engine::Analysis::default();
+        analyzer.analyze(
+            text,
+            crate::engine::BaseDirection::Auto,
+            crate::engine::AnalysisMode::default(),
+            crate::engine::LineBreakConfig::default(),
+            &[],
+            &mut analysis,
+        );
         text.char_indices()
-            .zip(analysis.char_info())
-            .filter_map(|((byte, _), info)| info.is_soft_wrap_opportunity().then_some(byte))
+            .zip(analysis.info.iter())
+            .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
             .collect()
     }
 
@@ -87,10 +77,9 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
         ("Burmese", "မြန်မာဘာသာစကားသည်မြန်မာနိုင်ငံ၏ရုံးသုံးဘာသာစကားဖြစ်သည်"),
     ] {
         let pretty_breaks = line_breaks(sample, 0..sample.len(), &[]);
-        let parley_breaks = parley_soft_breaks(sample);
-        if cfg!(feature = "segmenter-dictionaries")
-            || cfg!(not(any(target_os = "windows", target_os = "linux")))
-            || !parley_breaks.is_empty()
+        let engine_breaks = engine_soft_breaks(sample);
+        if cfg!(target_vendor = "apple")
+            || !engine_breaks.is_empty()
         {
             assert!(
                 !pretty_breaks.is_empty(),
@@ -98,8 +87,8 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
             );
         }
         assert_eq!(
-            pretty_breaks, parley_breaks,
-            "{script}: pretty line breaks must match Parley's line-dictionary opportunities",
+            pretty_breaks, engine_breaks,
+            "{script}: pretty line breaks must match engine line-dictionary opportunities",
         );
     }
 
@@ -115,11 +104,7 @@ fn southeast_asian_line_breaks_match_parley_dictionaries() {
     }
 }
 
-#[cfg(all(
-    target_arch = "wasm32",
-    target_os = "unknown",
-    not(feature = "segmenter-dictionaries"),
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[test]
 fn non_complex_targets_keep_rule_based_line_segmenter() {
     let thai = "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย";

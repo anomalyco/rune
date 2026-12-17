@@ -52,15 +52,12 @@ pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
+pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
 
 #[cfg(test)]
 mod prefix_tests;
 #[cfg(test)]
 mod streaming_tests;
-
-fn pack((w, h): (u32, u32)) -> u64 {
-    u64::from(w) << 32 | u64::from(h)
-}
 
 /// Whether `device_type` is a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. Windows WARP
 /// or Mesa `llvmpipe`/`lavapipe`) whose Windfoil atlas masks must fill on CPU instead of GPU
@@ -71,44 +68,16 @@ pub(crate) const fn is_software_device_type(device_type: rune_gpu::DeviceType) -
 }
 
 /// Flushes queued Windfoil masks that must be rasterized on CPU before `sync_glyph_atlas_pages`:
-/// all pending fills on software adapters (`is_software_adapter == true`), or CPU-only BGR fills
-/// on hardware GPUs.
+/// all pending fills when `cpu_atlas_fills` is `true` (software adapters or legacy Intel DX12),
+/// or CPU-only BGR fills on hardware GPUs.
 #[inline]
-pub(crate) fn flush_pre_upload_fills(atlas: &mut Atlas, is_software_adapter: bool) -> bool {
-    if is_software_adapter {
+pub(crate) fn flush_pre_upload_fills(atlas: &mut dyn GlyphAtlas, cpu_atlas_fills: bool) -> bool {
+    if cpu_atlas_fills {
         let flushed = atlas.flush_all_fills_on_cpu();
         atlas.ensure_cpu_outlines();
         flushed
     } else {
         atlas.flush_cpu_only_fills()
-    }
-}
-
-/// How dirty `Globals` fields are uploaded to the GPU uniform buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GlobalsWritePlan {
-    None,
-    ViewportOnly,
-    ModeOnly,
-    /// Single 32-byte write (`viewport` + `pad` + `flags`) cutting one JS/WebIDL
-    /// `GPUQueue.writeBuffer` crossing on `wasm32` when both halves change together.
-    Combined,
-    /// Separate `viewport` (`8 B`) and `pad`/`flags` (`24 B`) writes into a mapped native chunk.
-    Separate,
-}
-
-#[inline]
-pub(crate) const fn plan_globals_write(
-    viewport_changed: bool,
-    mode_changed: bool,
-    coalesce_combined: bool,
-) -> GlobalsWritePlan {
-    match (viewport_changed, mode_changed) {
-        (false, false) => GlobalsWritePlan::None,
-        (true, false) => GlobalsWritePlan::ViewportOnly,
-        (false, true) => GlobalsWritePlan::ModeOnly,
-        (true, true) if coalesce_combined => GlobalsWritePlan::Combined,
-        (true, true) => GlobalsWritePlan::Separate,
     }
 }
 
@@ -180,8 +149,18 @@ impl Renderer {
         self.uploads
             .unsubmitted_flush
             .store(true, Ordering::Release);
+        let mut flushed_fallback = false;
         if let Some(s) = &self.uploads.staging {
+            flushed_fallback = self.uploads.take_staged_globals_fallback();
             s.flush(encoder);
+        }
+        if flushed_fallback {
+            let seq = self.layers.encode_tracker.alloc_seq();
+            self.uploads.globals_fallback_sync.on_record(seq);
+            self.layers.encode_tracker.record_encoder(
+                encoder,
+                vec![(std::sync::Arc::clone(&self.uploads.globals_fallback_sync), seq)],
+            );
         }
         self.layers.descriptor_commit.track_outstanding_encoder(encoder, &self.uploads.outstanding_encoders);
         self.layers.descriptor_commit.attach_to_encoder(encoder);
@@ -197,15 +176,55 @@ impl Renderer {
         }
     }
 
+    /// Submits any staged atlas fills (and the staging writes preceding them) on a dedicated
+    /// encoder, claiming any staged globals fallback write before calling [`Self::submit_fills_raw`]
+    /// so `flush_uploads` still copies the staged bytes into the encoder without recording an
+    /// unconfirmed `EncodeTracker` token for the immediately submitted encoder.
+    ///
+    /// Restores `unsubmitted_flush` to its prior value on return and on unwind (callers such as
+    /// [`Self::submit_uploads`] then clear it to `false`), and resets claimed globals fallback
+    /// tracking if submission unwinds. Returns `true` when pending fills were present.
+    pub(crate) fn submit_pending_fills_synchronized(&self) -> bool {
+        struct FillSubmitGuard<'a> {
+            uploads: &'a Uploads,
+            prev_unsubmitted: bool,
+            claimed_fallback: bool,
+            committed: bool,
+        }
+        impl Drop for FillSubmitGuard<'_> {
+            fn drop(&mut self) {
+                if self.committed {
+                    if self.claimed_fallback {
+                        self.uploads.confirm_flushed_fills_globals_fallback();
+                    }
+                } else if self.claimed_fallback {
+                    self.uploads.reset_globals_fallback();
+                }
+                self.uploads
+                    .unsubmitted_flush
+                    .store(self.prev_unsubmitted, Ordering::Release);
+            }
+        }
+        let Some((device, queue)) = self.pending_fill_handles() else {
+            return false;
+        };
+        let prev_unsubmitted = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
+        let claimed_fallback =
+            self.uploads.staging.is_some() && self.uploads.take_staged_globals_fallback();
+        let mut guard = FillSubmitGuard {
+            uploads: &self.uploads,
+            prev_unsubmitted,
+            claimed_fallback,
+            committed: false,
+        };
+        self.submit_fills_raw(&device, &queue);
+        guard.committed = true;
+        true
+    }
+
     /// Submits pending uploads (and atlas fills) ahead of commands already recorded.
     pub fn submit_uploads(&self) {
-        if self
-            .fills
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            self.submit_fills();
+        if self.submit_pending_fills_synchronized() {
             self.uploads
                 .unsubmitted_flush
                 .store(false, Ordering::Release);
@@ -213,6 +232,7 @@ impl Renderer {
         }
         if let Some(s) = &self.uploads.staging {
             s.submit();
+            self.uploads.confirm_staged_globals_fallback();
         }
         self.uploads
             .unsubmitted_flush
@@ -263,7 +283,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         lists: &[&[Instance]],
         viewport: (u32, u32),
     ) -> Vec<std::ops::Range<u32>> {
@@ -292,7 +312,7 @@ impl Renderer {
     pub fn instance_buffer(device: &rune_gpu::Device, capacity: usize) -> rune_gpu::Buffer {
         device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("instances"),
-            size: (capacity * std::mem::size_of::<Instance>()) as u64,
+            size: (capacity as u64).saturating_mul(std::mem::size_of::<Instance>() as u64),
             usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
@@ -302,10 +322,10 @@ impl Renderer {
     /// recorded into the encoder it draws into, which must then be submitted, or submitted ahead
     /// of a `draw_range` and of `submit`.
     /// Registers lazy render hooks on demand for direct `rune-render` callers (`prepare`,
-    /// `prepare_lists`, `prepare_with_precision`) when `instances` or pending shader slices
-    /// actually contain those effects. Never called on the `prepare_ui` path used by plain Rune apps.
-    fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
-        let need_layers = layers::hooks::get().is_none();
+    /// `prepare_lists`, `prepare_with_precision`, `prepare_scaled`, `draw_scaled_target_range_with`)
+    /// when `instances` or pending shader slices contain those effects. Never called on `prepare_ui`.
+    pub(crate) fn register_direct_prepare_hooks(&self, instances: &[Instance]) {
+        let need_layers = layers::hooks::shader_effects().is_none();
         let need_bb = backdrop_blur::hooks::get().is_none();
         if need_layers || need_bb {
             let mut has_layer = false;
@@ -336,7 +356,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -355,12 +375,13 @@ impl Renderer {
     }
 
     /// The default UI pass draws the root into one known target. Its float intermediate layers
-    /// have their own projection and keep their source precision in the shader.
+    /// have their own projection and keep their source precision in the shader; direct callers
+    /// passing shader-backed layers must call `layers::register_layer_effects` first (or `prepare`).
     pub fn prepare_ui(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -381,7 +402,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
@@ -397,7 +418,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -420,7 +441,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -444,7 +465,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -470,7 +491,7 @@ impl Renderer {
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
         instances: &[Instance],
         viewport: (u32, u32),
         byte_source: bool,
@@ -496,6 +517,7 @@ impl Renderer {
         super::report_pinned();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.swap(false, Ordering::AcqRel)
             || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
+        let _ = self.submit_pending_fills_synchronized();
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
         #[cfg(target_arch = "wasm32")]
@@ -513,13 +535,13 @@ impl Renderer {
             && ((0..atlas.page_count()).any(|p| atlas.page_needs_upload(p))
                 || atlas.has_pending_fills()
                 || atlas.page_rows(0) > self.atlas.height()
-                || self.atlas_pages.len() != atlas.pages.len()
+                || self.atlas_pages.len() != atlas.overflow_page_count()
                 || self
                     .atlas_pages
                     .iter()
                     .enumerate()
                     .any(|(i, (t, _))| atlas.page_rows(i + 1) > t.height())
-                || self.outlines_need_upload(&atlas.outlines, staging_lost));
+                || self.outlines_need_upload(atlas.outlines(), staging_lost));
         let mut glyph_atlas_stage = if atlas_work {
             StageGuard::enter(FrameStage::GlyphAtlas)
         } else {
@@ -533,11 +555,10 @@ impl Renderer {
             self.uploads.atlas_resets = atlas.resets();
             self.uploads.atlas_external_rows.clear();
         }
-        // Flush pending CPU-only masks (`COVERAGE_LCD_BGR`), or all queued Windfoil masks when
-        // running on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP), into their atlas
-        // pages strictly before glyph atlas page uploads so touched pages reach the GPU without
-        // invoking GPU `FillPass`.
-        flush_pre_upload_fills(atlas, self.is_software_adapter);
+        // Flush CPU-only masks (`COVERAGE_LCD_BGR`), or all Windfoil masks when `cpu_atlas_fills`
+        // is `true`, before page uploads; retain CPU outlines whenever T2T growth copy is off.
+        flush_pre_upload_fills(atlas, self.cpu_atlas_fills);
+        if !self.allow_atlas_t2t_copy { atlas.ensure_cpu_outlines(); }
         let (atlas_mutated, glyph_dropped_or_replaced, atlas_changed) =
             self.adopt_windfoil_for_atlas(device, atlas);
         let pages::GlyphPageSync {
@@ -566,7 +587,7 @@ impl Renderer {
             self.layers.prune_stale_glyph_bindings();
         }
         let outlines_mutated = self.upload_outlines(device, &staging, atlas);
-        let fills_mutated = !self.is_software_adapter
+        let fills_mutated = !self.cpu_atlas_fills
             && atlas.has_pending_fills()
             && crate::outlines::fill_atlas_hooked(self, device, queue, &staging, atlas);
         self.sync_atlas_page_epochs(atlas, &pre_pages);
@@ -588,7 +609,7 @@ impl Renderer {
         } else if atlas_mutated || atlas_changed || outlines_mutated || fills_mutated {
             self.layers.bump_atlas_content_gen();
         }
-        Self::release_cpu_outlines(atlas, retain_cpu || self.is_software_adapter);
+        Self::release_cpu_outlines(atlas, retain_cpu || self.retains_cpu_outlines());
         glyph_atlas_stage.end();
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
@@ -637,92 +658,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
-        let viewport_changed = self
-            .uploads
-            .viewport
-            .swap(pack(viewport), Ordering::Relaxed)
-            != pack(viewport);
-        let mode_changed = self.uploads.srgb.replace(mode) != Some(mode);
-        let globals_plan =
-            plan_globals_write(viewport_changed, mode_changed, cfg!(target_arch = "wasm32"));
-        if globals_plan != GlobalsWritePlan::None {
-            const _: () = {
-                assert!(std::mem::size_of::<Globals>() == 32);
-                assert!(std::mem::offset_of!(Globals, viewport) == 0);
-                assert!(std::mem::offset_of!(Globals, pad) == 8);
-                assert!(std::mem::offset_of!(Globals, flags) == 16);
-            };
-            let vp = [viewport.0 as f32, viewport.1 as f32];
-            let build_tail = || -> [f32; 6] {
-                #[cfg(any(test, feature = "test-hooks"))]
-                let plain_enabled = !self.uploads.disable_plain_image_view
-                    && crate::pipelines::descriptors::supports_plain_image_view(device);
-                #[cfg(not(any(test, feature = "test-hooks")))]
-                let plain_enabled =
-                    crate::pipelines::descriptors::supports_plain_image_view(device);
-                [
-                    plain_enabled as u8 as f32,
-                    0.0,
-                    self.srgb_blend as u8 as f32,
-                    byte_source as u8 as f32,
-                    self.fade_stops[0],
-                    self.fade_stops[1],
-                ]
-            };
-            match globals_plan {
-                GlobalsWritePlan::None => {}
-                GlobalsWritePlan::ViewportOnly => {
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, viewport) as u64,
-                        bytemuck::cast_slice(&vp),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::ModeOnly => {
-                    let tail = build_tail();
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, pad) as u64,
-                        bytemuck::cast_slice(&tail),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::Combined => {
-                    let tail = build_tail();
-                    let all: [f32; 8] =
-                        [vp[0], vp[1], tail[0], tail[1], tail[2], tail[3], tail[4], tail[5]];
-                    staging.write_buffer(&self.globals, 0, bytemuck::cast_slice(&all));
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 1;
-                    }
-                }
-                GlobalsWritePlan::Separate => {
-                    let tail = build_tail();
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, viewport) as u64,
-                        bytemuck::cast_slice(&vp),
-                    );
-                    staging.write_buffer(
-                        &self.globals,
-                        std::mem::offset_of!(Globals, pad) as u64,
-                        bytemuck::cast_slice(&tail),
-                    );
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        self.uploads.globals_writes += 2;
-                    }
-                }
-            }
-        }
+        self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
         {

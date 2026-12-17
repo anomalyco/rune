@@ -66,14 +66,19 @@ impl Browser {
         let mut side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
-                if let Some(cpu) = r.draw.cpu_mut() { cpu.set_boot_cap(false); }
+                if let Some(cpu) = r.draw.cpu_mut() { cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent); }
                 side
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
+                let (native_scale, paint_native) = {
+                    let rt = r.app.rt();
+                    (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
+                };
+                let allow_scaled = !(r.app.has_compositor() && r.app.compositor_supports_cpu()) && !r.in_canvas.manager.has_visible();
                 let upgrade = r.draw.cpu_mut().is_some_and(|cpu| {
-                    cpu.set_boot_cap(false);
-                    web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
+                    cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+                    web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled))
                 });
                 if upgrade && let Some(w) = window {
                     r.request_redraw(w);
@@ -110,8 +115,10 @@ impl Browser {
         r.in_canvas.release_gpu();
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
+        self.shared.set_gpu_adapter_info(None);
         crate::window::cpu_takes_atlases_back(rt);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.set_gpu_adapter_info(None);
         rt.reset_shader_statuses();
         if let Some(w) = window.or(self.window.as_ref()) {
             let _ = r.sync_surface_scale(w);
@@ -317,6 +324,7 @@ impl Browser {
         };
         let reject_software = web_math::gpu_recovery::reject_software_adapters(self.start);
         let transparent = self.transparent;
+        let prewarm_effects = self.prewarm_effects;
         let probe_target = self.webgpu_probe_target(&window, Some(size), srgb_blend);
         let (pending, proxy, shared) = (
             self.pending_webgpu_recovery.clone(),
@@ -334,7 +342,7 @@ impl Browser {
                 Ok((gpu, surface)) => {
                     let renderer = if let Some((_, format, _)) = gpu::canvas_config(&gpu, &surface, size, srgb_blend, transparent)
                     {
-                        let warmed = pipelines::warm(&gpu.device, format).await;
+                        let warmed = pipelines::warm(&gpu.device, format, prewarm_effects, &shared).await;
                         if warmed.is_some() {
                             crate::marks::mark("web.gpu.warmed");
                         }
@@ -396,7 +404,6 @@ impl Browser {
                 gpu::gpu_side(
                     ready,
                     gpu::GpuSideConfig {
-                        canvas: self.window.as_ref().and_then(|w| w.html_canvas()),
                         size: r.size,
                         start_covered: web_math::web_surface_covered(
                             !r.shared.is_visible(),
@@ -422,12 +429,15 @@ impl Browser {
                     let mut mode = r.draw.mode();
                     match mode.step(WebDrawEvent::WebGpuRecovered).into_iter().next() {
                         Some(WebDrawEffect::InstallGpu) => {
+                            let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                             r.draw = Draw::Gpu(side);
                             r.gpu_device_lost = false;
                             r.shares_gpu_device = shares_device;
                             r.sync_gpu_panic_state();
+                            self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
+                            rt.set_gpu_adapter_info(Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {

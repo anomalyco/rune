@@ -2,6 +2,8 @@
 //! across desktop windows (`window::host`), window-backed overlays (`overlay`), and Wayland
 //! layer-shell overlays.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::window::Window;
 
@@ -445,6 +447,7 @@ pub(crate) fn winit_ime_purpose(purpose: crate::ImePurpose) -> winit::window::Im
         crate::ImePurpose::Normal => winit::window::ImePurpose::Normal,
         crate::ImePurpose::Password => winit::window::ImePurpose::Password,
         crate::ImePurpose::Terminal => winit::window::ImePurpose::Terminal,
+        _ => winit::window::ImePurpose::Normal,
     }
 }
 
@@ -525,8 +528,8 @@ pub(crate) const fn windows_hkl_is_cjk(hkl: usize) -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_active_layout_uses_ime() -> bool {
-    use windows_sys::Win32::UI::Input::Ime::ImmIsIME;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use rune_win32::Win32::UI::Input::Ime::ImmIsIME;
+    use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
     // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active `HKL`.
     let hkl = unsafe { GetKeyboardLayout(0) };
     // SAFETY: `ImmIsIME` accepts any `HKL` returned by `GetKeyboardLayout`.

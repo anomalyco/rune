@@ -4,11 +4,28 @@
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{class, msg_send};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use rune_objc::app_kit::{NSPasteboard, NSPasteboardItem};
+use rune_objc::foundation::{NSArray, NSURL};
+use rune_objc::{AnyObject, BOOL, NSString, Retained, class, from_objc_bool, lookup_class, msg_send};
+
+fn pasteboard_items_vec(pb: &NSPasteboard) -> Vec<Retained<NSPasteboardItem>> {
+    let Some(list) = pb.pasteboard_items() else { return Vec::new() };
+    let count = list.count();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        if let Some(obj) = list.object_at_index(i) {
+            // SAFETY: `NSPasteboard.pasteboardItems` contains `NSPasteboardItem` instances.
+            out.push(unsafe { obj.cast::<NSPasteboardItem>() });
+        }
+    }
+    out
+}
+
+fn array_contains_nsstring(array: &NSArray, needle: &NSString) -> bool {
+    // SAFETY: `needle` is a live toll-free bridged `NSString *`.
+    let obj = unsafe { &*needle.as_objc_ptr() };
+    array.contains_object(obj)
+}
 
 use crate::window::FileStep;
 
@@ -51,27 +68,27 @@ impl Item {
 }
 
 pub(super) fn has_text_item(pb: &NSPasteboard) -> bool {
-    pb.pasteboardItems().is_some_and(|list| {
-        if list.is_empty() {
-            return false;
-        }
-        let (utf8, plain) = (NSString::from_str(UTF8_TEXT), NSString::from_str(PLAIN_TEXT));
-        list.iter().any(|item| {
-            item.types().iter().any(|t| &*t == &*utf8 || &*t == &*plain)
-        })
+    let list = pasteboard_items_vec(pb);
+    if list.is_empty() {
+        return false;
+    }
+    let (utf8, plain) = (NSString::from_str(UTF8_TEXT), NSString::from_str(PLAIN_TEXT));
+    list.iter().any(|item| {
+        let types = item.types();
+        array_contains_nsstring(&types, &utf8) || array_contains_nsstring(&types, &plain)
     })
 }
 
 pub(super) fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
-    let list = pb.pasteboardItems()?;
+    let list = pasteboard_items_vec(pb);
     if list.is_empty() {
         return None;
     }
     let (utf8, plain) = (NSString::from_str(UTF8_TEXT), NSString::from_str(PLAIN_TEXT));
     let mut out = String::new();
-    for item in list.iter() {
-        if let Some(s) = item.stringForType(&utf8).or_else(|| item.stringForType(&plain)) {
-            let s = s.to_string();
+    for item in &list {
+        if let Some(s) = item.string_for_type(&utf8).or_else(|| item.string_for_type(&plain)) {
+            let s = s.to_string_utf8();
             if !s.is_empty() {
                 if !out.is_empty() { out.push('\n'); }
                 out.push_str(&s);
@@ -81,7 +98,7 @@ pub(super) fn text_from_pasteboard(pb: &NSPasteboard) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-pub(super) fn registered_types() -> Vec<Retained<NSString>> {
+pub(super) fn registered_types() -> Vec<NSString> {
     let promises = promise_types();
     let mut types = Vec::with_capacity(4 + IMAGES.len() + promises.len());
     types.extend(
@@ -95,28 +112,46 @@ pub(super) fn registered_types() -> Vec<Retained<NSString>> {
 }
 
 /// The types a file promise's item carries, new (`NSFilePromiseProvider`) and old.
-fn promise_types() -> Vec<Retained<NSString>> {
-    // SAFETY: a class method returning an array of strings.
-    unsafe {
-        let types: Retained<NSArray<NSString>> = msg_send![class!(NSFilePromiseReceiver), readableDraggedTypes];
-        types.to_vec()
+fn promise_types() -> Vec<NSString> {
+    // SAFETY: `+[NSFilePromiseReceiver readableDraggedTypes]` returns an autoreleased `NSArray<NSString *>`.
+    let raw: *mut NSArray = unsafe { msg_send![class!(NSFilePromiseReceiver), readableDraggedTypes] };
+    // SAFETY: Retains the returned array if non-null.
+    let Some(types) = (unsafe { Retained::retain_raw(raw) }) else { return Vec::new() };
+    let count = types.count();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let Some(obj) = types.object_at_index(i) else { continue };
+        // SAFETY: Verify element is an `NSString` before retaining as `NSString`.
+        let is_str: BOOL = unsafe { msg_send![&*obj, isKindOfClass: class!(NSString)] };
+        if from_objc_bool(is_str) {
+            // SAFETY: Confirmed `NSString *` above.
+            if let Some(s) = unsafe { NSString::retain_ptr(obj.as_ptr()) } {
+                out.push(s);
+            }
+        }
     }
+    out
 }
 
 fn uttype_preferred_extension(uti: &str) -> Option<String> {
     if matches!(uti, "" | "public.data" | "public.item") {
         return None;
     }
-    let ut_cls = AnyClass::get(c"UTType")?;
+    let ut_cls = lookup_class(c"UTType")?;
     let uti_ns = NSString::from_str(uti);
-    // SAFETY: `UTType` is a UniformTypeIdentifiers class; `+typeWithIdentifier:` and
-    // `-preferredFilenameExtension` return autoreleased objects or nil.
-    unsafe {
-        let ut_obj: Option<Retained<AnyObject>> = msg_send![ut_cls, typeWithIdentifier: &*uti_ns];
-        let ut_obj = ut_obj?;
-        let ext: Option<Retained<NSString>> = msg_send![&*ut_obj, preferredFilenameExtension];
-        ext.map(|s| s.to_string()).filter(|s| !s.is_empty())
+    // SAFETY: `UTType` is a UniformTypeIdentifiers class; `+typeWithIdentifier:` returns a
+    // nullable autoreleased `UTType *`.
+    let ut_raw: *mut AnyObject = unsafe { msg_send![ut_cls, typeWithIdentifier: uti_ns.as_objc_ptr()] };
+    // SAFETY: Retains the returned `UTType` if non-null.
+    let ut_obj = unsafe { Retained::retain_raw(ut_raw) }?;
+    // SAFETY: `-preferredFilenameExtension` returns a nullable autoreleased `NSString *`.
+    let ext_raw: *const AnyObject = unsafe { msg_send![&*ut_obj, preferredFilenameExtension] };
+    if ext_raw.is_null() {
+        return None;
     }
+    // SAFETY: `ext_raw` is a non-null `NSString *` kept alive by `ut_obj` / autorelease pool.
+    let ext = unsafe { NSString::read_ptr(ext_raw) };
+    (!ext.is_empty()).then_some(ext)
 }
 
 fn clean_extension(raw: &str) -> Option<String> {
@@ -137,7 +172,7 @@ fn promised_extension(
     promised_name: &NSString,
     file_url: &NSString,
 ) -> Option<String> {
-    if let Some(uti) = item.stringForType(promised_type).map(|s| s.to_string()) {
+    if let Some(uti) = item.string_for_type(promised_type).map(|s| s.to_string_utf8()) {
         if let Some(ext) = extension(&uti) {
             return Some(ext.to_owned());
         }
@@ -145,12 +180,12 @@ fn promised_extension(
             return Some(ext);
         }
     }
-    if let Some(name) = item.stringForType(promised_name).map(|s| s.to_string())
+    if let Some(name) = item.string_for_type(promised_name).map(|s| s.to_string_utf8())
         && let Some(ext) = path_extension(Path::new(&name))
     {
         return Some(ext);
     }
-    item.stringForType(file_url)
+    item.string_for_type(file_url)
         .and_then(|u| file_path(&u))
         .and_then(|p| path_extension(&p))
 }
@@ -162,7 +197,7 @@ fn promised_extension(
 /// `NSFilePromiseReceiver`. Missing or unreadable `public.file-url` strings fall through cleanly
 /// to bare image representations instead of dropping the item.
 pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)> {
-    let Some(list) = pb.pasteboardItems() else { return Vec::new() };
+    let list = pasteboard_items_vec(pb);
     if list.is_empty() {
         return Vec::new();
     }
@@ -171,15 +206,15 @@ pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)
     let promised_type = NSString::from_str(PROMISED_TYPE);
     let promised_name = NSString::from_str(PROMISED_NAME);
     let image_types = IMAGES.map(|(t, ext)| (NSString::from_str(t), t, ext));
-    list.iter()
+    list.into_iter()
         .filter_map(|item| {
             let types = item.types();
-            let has = |needle: &NSString| types.iter().any(|x| &*x == needle);
-            let found = if types.iter().any(|t| promises.iter().any(|p| &*t == &**p)) {
+            let has = |needle: &NSString| array_contains_nsstring(&types, needle);
+            let found = if promises.iter().any(&has) {
                 Some(Item::Promise(promised_extension(&item, &promised_type, &promised_name, &file_url)))
             } else {
                 has(&file_url)
-                    .then(|| item.stringForType(&file_url).and_then(|u| file_path(&u)).map(Item::File))
+                    .then(|| item.string_for_type(&file_url).and_then(|u| file_path(&u)).map(Item::File))
                     .flatten()
                     .or_else(|| {
                         image_types
@@ -195,7 +230,7 @@ pub(super) fn items(pb: &NSPasteboard) -> Vec<(Retained<NSPasteboardItem>, Item)
 
 /// The path of a `file://` URL, resolving the file-reference form (`file:///.file/id=…`).
 pub(crate) fn file_path(url: &NSString) -> Option<PathBuf> {
-    NSURL::URLWithString(url)?.filePathURL()?.path().map(|p| PathBuf::from(p.to_string()))
+    NSURL::with_string(url)?.file_path_url()?.path().map(|p| PathBuf::from(p.to_string_utf8()))
 }
 
 /// A file extension for a few common types a promise names.
@@ -318,8 +353,8 @@ pub(super) fn snapshot_stem_and_ext(path: &Path) -> (String, Option<String>) {
 
 /// The name an image takes from the URL it came from, if the item has one (a browser's image).
 fn image_stem(item: &NSPasteboardItem) -> String {
-    item.stringForType(&NSString::from_str("public.url"))
-        .and_then(|u| url_stem(&u.to_string()))
+    item.string_for_type(&NSString::from_str("public.url"))
+        .and_then(|u| url_stem(&u.to_string_utf8()))
         .unwrap_or_else(|| "Image".into())
 }
 
@@ -380,9 +415,8 @@ impl StagedEntry {
 /// Copies an image item's pasteboard bytes and URL-derived stem on the main thread while the drag
 /// pasteboard is live. Performs no filesystem I/O or image transcoding.
 pub(super) unsafe fn stage_image(item: &NSPasteboardItem, kind: &'static str, ext: &'static str) -> Option<StagedImage> {
-    let data = item.dataForType(&NSString::from_str(kind))?;
-    // SAFETY: `data` is retained for the duration of this call and is not mutated while borrowed.
-    let bytes = unsafe { data.as_bytes_unchecked() }.to_vec();
+    let data = item.data_for_type(&NSString::from_str(kind))?;
+    let bytes = data.to_vec();
     Some(StagedImage { kind, ext, stem: image_stem(item), bytes })
 }
 
@@ -391,7 +425,7 @@ pub(super) unsafe fn stage_first_image(item: &NSPasteboardItem) -> Option<Staged
     let types = item.types();
     for (kind, ext) in IMAGES {
         let ns = NSString::from_str(kind);
-        if types.iter().any(|t| &*t == &*ns) {
+        if array_contains_nsstring(&types, &ns) {
             // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
             if let Some(staged) = unsafe { stage_image(item, kind, ext) } {
                 return Some(staged);
@@ -439,7 +473,7 @@ pub(super) unsafe fn stage_file_item(item: &NSPasteboardItem, path: &Path) -> Op
 /// `IMAGES`) when `NSFilePromiseReceiver` setup fails.
 pub(super) unsafe fn stage_promise_fallback(item: &NSPasteboardItem) -> Option<StagedEntry> {
     let file_url = NSString::from_str(FILE_URL);
-    if let Some(path) = item.stringForType(&file_url).and_then(|u| file_path(&u)) {
+    if let Some(path) = item.string_for_type(&file_url).and_then(|u| file_path(&u)) {
         // SAFETY: caller guarantees `item` is a live `NSPasteboardItem` on the main thread.
         return unsafe { stage_file_item(item, &path) };
     }

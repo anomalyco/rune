@@ -57,10 +57,10 @@ pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "macos")))]
 #[path = "platform/macos/popup/geometry.rs"]
 pub(crate) mod macos_popup_geometry;
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "macos")))]
 #[path = "platform/macos/popup/lifecycle.rs"]
 pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
@@ -77,6 +77,7 @@ pub(crate) mod scroll_bars;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) mod session_lock;
 pub(crate) mod session_lock_machine;
+pub(crate) mod shortcuts_inhibit;
 pub(crate) mod text_offsets;
 pub(crate) mod text_scale;
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -116,7 +117,7 @@ mod win32_maximize_no_activate_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/paint_wake.rs"]
 pub(crate) mod win32_paint_wake;
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(all(feature = "desktop-shell", test, not(target_os = "windows")))]
 #[path = "platform/win32/popup"]
 pub(crate) mod win32_popup {
     pub(crate) mod geometry;

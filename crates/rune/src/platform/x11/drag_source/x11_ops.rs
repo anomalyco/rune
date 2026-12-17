@@ -8,17 +8,16 @@ mod grab;
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use x11rb::connection::Connection;
-use x11rb::protocol::Event as XEvent;
-use x11rb::protocol::xproto::{
-    AtomEnum, ConnectionExt as _, EventMask, KeyButMask, MapState, PropMode,
+use winit::platform::x11::WindowExtX11;
+use rune_core::linux_x11::{
+    self as x11, ConnectionError, Event as XEvent, ReplyError, XcbConn,
+    xproto::{
+        AtomEnum, ClientMessageEvent, EventMask, KeyButMask, MapState, MotionNotifyEvent, PropMode,
+        Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, WindowClass,
+    },
 };
-use x11rb::rust_connection::RustConnection;
-use x11rb::wrapper::ConnectionExt as _;
 
 use super::icon::window::DragIconWindow;
 use super::machine::TargetInfo;
@@ -31,7 +30,7 @@ pub(super) use grab::setup_session;
 const XK_ESCAPE: u32 = 0xFF1B;
 const MAX_TREE_DEPTH: usize = 64;
 
-pub(super) fn intern_xdnd_atoms(conn: &RustConnection) -> Option<XdndAtoms> {
+pub(super) fn intern_xdnd_atoms(conn: &XcbConn) -> Option<XdndAtoms> {
     let c_aware = conn.intern_atom(false, b"XdndAware").ok()?;
     let c_sel = conn.intern_atom(false, b"XdndSelection").ok()?;
     let c_enter = conn.intern_atom(false, b"XdndEnter").ok()?;
@@ -77,38 +76,284 @@ pub(super) fn intern_xdnd_atoms(conn: &RustConnection) -> Option<XdndAtoms> {
     })
 }
 
-pub(super) fn acquire_timestamp(conn: &RustConnection, window: u32, prop: u32) -> u32 {
-    if conn.change_property8(PropMode::REPLACE, window, prop, AtomEnum::STRING, &[]).is_err() {
-        return x11rb::CURRENT_TIME;
+/// `poll(2)` `revents` bits that mean the X11 socket is no longer usable.
+pub(super) const DEAD_POLL_REVENTS: libc::c_short =
+    libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
+/// Returns `true` when `err` indicates a closed or broken X11 transport socket.
+#[inline]
+pub(super) fn is_conn_dead(err: &ConnectionError) -> bool {
+    matches!(err, ConnectionError::ConnectionClosed | ConnectionError::IoError(_))
+}
+
+#[inline]
+pub(super) fn check_conn<T>(res: Result<T, ConnectionError>) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(ref err) => !is_conn_dead(err),
     }
-    if conn.flush().is_err() {
-        return x11rb::CURRENT_TIME;
+}
+
+pub(super) fn send_client_msg(
+    conn: &XcbConn,
+    window: u32,
+    dest: u32,
+    type_: u32,
+    data: [u32; 5],
+) -> bool {
+    let ev = ClientMessageEvent::new(32, window, type_, data);
+    check_conn(conn.send_event(false, dest, EventMask::NO_EVENT, ev))
+}
+
+pub(super) fn send_selection_notify(
+    conn: &XcbConn,
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+    time: u32,
+) -> bool {
+    let notify = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time,
+        requestor,
+        selection,
+        target,
+        property,
+    };
+    check_conn(conn.send_event(false, requestor, EventMask::NO_EVENT, notify))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepControl {
+    Continue,
+    Done,
+    Disconnected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DrainOutcome {
+    Empty,
+    FlushedMotion,
+    Done,
+    Disconnected,
+}
+
+pub(super) trait DragDriver {
+    fn is_finished(&self) -> bool;
+    fn is_dragging(&self) -> bool;
+    fn poll_event(&mut self) -> Result<Option<XEvent>, Disconnected>;
+    fn is_immediate_cancel(&self, ev: &XEvent) -> bool;
+    fn on_motion(&mut self, motion: MotionNotifyEvent) -> StepControl;
+    fn on_event(&mut self, ev: XEvent) -> StepControl;
+    fn check_cancel_and_timeout(&mut self) -> StepControl;
+    fn flush_if_needed(&mut self) -> bool;
+    fn wait(&mut self) -> PollWait;
+    fn on_stop(&mut self);
+    fn on_display_lost(&mut self);
+}
+
+fn is_relevant_event(ev: &XEvent) -> bool {
+    match ev {
+        XEvent::ButtonRelease(b) => b.detail == 1,
+        XEvent::KeyPress(_) | XEvent::KeyRelease(_) | XEvent::SelectionRequest(_) | XEvent::SelectionClear(_) => true,
+        XEvent::ClientMessage(cm) => cm.format == 32,
+        XEvent::PropertyNotify(pn) => pn.state == Property::DELETE,
+        _ => false,
     }
-    let deadline = crate::time::now() + Duration::from_millis(100);
-    let fd = conn.stream().as_raw_fd();
+}
+
+/// Drains queued X11 events, coalescing consecutive `MotionNotify` events to the latest sample
+/// before calling `on_motion` so 1,000 Hz bursts never issue one target lookup per event.
+pub(super) fn drain_pending_events(driver: &mut impl DragDriver) -> DrainOutcome {
+    let mut pending_motion: Option<MotionNotifyEvent> = None;
     loop {
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            if let XEvent::PropertyNotify(pn) = ev
-                && pn.window == window
-                && pn.atom == prop
-            {
-                return pn.time;
+        match driver.poll_event() {
+            Ok(Some(XEvent::MotionNotify(m))) => {
+                if driver.is_dragging() {
+                    pending_motion = Some(m);
+                }
             }
-        }
-        let rem = deadline.saturating_duration_since(crate::time::now());
-        if rem.is_zero() {
-            return x11rb::CURRENT_TIME;
-        }
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: `fd` is the live X11 connection socket owned by `conn`.
-        let ret = unsafe { libc::poll(&mut pfd, 1, timeout_ms(rem)) };
-        if ret <= 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return x11rb::CURRENT_TIME;
+            Ok(Some(ev)) if !is_relevant_event(&ev) => {}
+            Ok(Some(ev)) => {
+                let motion = if driver.is_immediate_cancel(&ev) {
+                    pending_motion = None;
+                    None
+                } else if let XEvent::ButtonRelease(b) = &ev {
+                    // Supersede buffered motion with the release's exact `(root_x, root_y, time, state)`.
+                    pending_motion = None;
+                    driver.is_dragging().then_some(*b)
+                } else {
+                    pending_motion.take()
+                };
+                if let Some(m) = motion {
+                    match driver.on_motion(m) {
+                        StepControl::Continue => {}
+                        StepControl::Done => return DrainOutcome::Done,
+                        StepControl::Disconnected => return DrainOutcome::Disconnected,
+                    }
+                }
+                match driver.on_event(ev) {
+                    StepControl::Continue => {}
+                    StepControl::Done => return DrainOutcome::Done,
+                    StepControl::Disconnected => return DrainOutcome::Disconnected,
+                }
+            }
+            Ok(None) => {
+                let Some(m) = pending_motion.take().filter(|_| driver.is_dragging()) else {
+                    return DrainOutcome::Empty;
+                };
+                return match driver.on_motion(m) {
+                    StepControl::Continue => DrainOutcome::FlushedMotion,
+                    StepControl::Done => DrainOutcome::Done,
+                    StepControl::Disconnected => DrainOutcome::Disconnected,
+                };
+            }
+            Err(Disconnected) => return DrainOutcome::Disconnected,
         }
     }
 }
 
-pub(super) fn find_escape_keycode(conn: &RustConnection) -> Option<u8> {
+/// Runs the drag drain/wait loop until completion, cancellation, or display disconnect.
+/// Re-drains after flushing a trailing coalesced motion because the synchronous target-lookup
+/// round-trip may pull newer events into `libxcb`'s internal queue before `poll(2)`.
+pub(super) fn run_drag_loop(driver: &mut impl DragDriver) {
+    while !driver.is_finished() {
+        let flushed_motion = match drain_pending_events(driver) {
+            DrainOutcome::Empty => false,
+            DrainOutcome::FlushedMotion => true,
+            DrainOutcome::Done => break,
+            DrainOutcome::Disconnected => {
+                driver.on_display_lost();
+                break;
+            }
+        };
+        match driver.check_cancel_and_timeout() {
+            StepControl::Continue => {}
+            StepControl::Done => break,
+            StepControl::Disconnected => {
+                driver.on_display_lost();
+                break;
+            }
+        }
+        if !driver.flush_if_needed() {
+            driver.on_display_lost();
+            break;
+        }
+        if flushed_motion || driver.is_finished() {
+            continue;
+        }
+        match driver.wait() {
+            PollWait::Readable | PollWait::Timeout | PollWait::Interrupted => {}
+            PollWait::Stop => {
+                driver.on_stop();
+                break;
+            }
+            PollWait::Dead => {
+                driver.on_display_lost();
+                break;
+            }
+        }
+    }
+}
+
+/// Normalized outcome of polling the X11 connection fd (and an optional stop fd).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PollWait {
+    Readable,
+    Stop,
+    Dead,
+    Timeout,
+    Interrupted,
+}
+
+/// Classifies one `poll(2)` result for the X11 connection and optional stop fd (`0` when unused).
+#[inline]
+pub(super) fn classify_poll(
+    ret: libc::c_int,
+    interrupted: bool,
+    conn_revents: libc::c_short,
+    stop_revents: libc::c_short,
+) -> PollWait {
+    if ret < 0 {
+        return if interrupted { PollWait::Interrupted } else { PollWait::Dead };
+    }
+    if ret == 0 {
+        return PollWait::Timeout;
+    }
+    if conn_revents & DEAD_POLL_REVENTS != 0 {
+        return PollWait::Dead;
+    }
+    if stop_revents != 0 {
+        return PollWait::Stop;
+    }
+    if conn_revents & libc::POLLIN != 0 {
+        return PollWait::Readable;
+    }
+    PollWait::Dead
+}
+
+pub(super) fn acquire_timestamp_with(
+    deadline: Instant,
+    window: u32,
+    prop: u32,
+    mut now: impl FnMut() -> Instant,
+    mut poll_event: impl FnMut() -> Result<Option<XEvent>, Disconnected>,
+    mut wait: impl FnMut(i32) -> PollWait,
+) -> u32 {
+    loop {
+        loop {
+            match poll_event() {
+                Ok(Some(XEvent::PropertyNotify(pn))) if pn.window == window && pn.atom == prop => {
+                    return pn.time;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(Disconnected) => return x11::CURRENT_TIME,
+            }
+        }
+        let rem = deadline.saturating_duration_since(now());
+        if rem.is_zero() {
+            return x11::CURRENT_TIME;
+        }
+        match wait(timeout_ms(rem)) {
+            PollWait::Readable | PollWait::Interrupted => {}
+            PollWait::Timeout | PollWait::Stop | PollWait::Dead => return x11::CURRENT_TIME,
+        }
+    }
+}
+
+pub(super) fn acquire_timestamp(conn: &XcbConn, window: u32, prop: u32) -> u32 {
+    if conn.change_property8(PropMode::REPLACE, window, prop, AtomEnum::STRING, &[]).is_err() {
+        return x11::CURRENT_TIME;
+    }
+    if conn.flush().is_err() {
+        return x11::CURRENT_TIME;
+    }
+    let fd = conn.as_raw_fd();
+    if fd < 0 {
+        return x11::CURRENT_TIME;
+    }
+    let deadline = crate::time::now() + Duration::from_millis(100);
+    acquire_timestamp_with(
+        deadline,
+        window,
+        prop,
+        crate::time::now,
+        || conn.poll_for_event().map_err(|_| Disconnected),
+        |ms| {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fd` is the live X11 connection socket owned by `conn`.
+            let ret = unsafe { libc::poll(&mut pfd, 1, ms) };
+            let interrupted = ret < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+            classify_poll(ret, interrupted, pfd.revents, 0)
+        },
+    )
+}
+
+pub(super) fn find_escape_keycode(conn: &XcbConn) -> Option<u8> {
     let min = conn.setup().min_keycode;
     let max = conn.setup().max_keycode;
     if max < min {
@@ -138,159 +383,323 @@ pub(super) fn mods_from_mask(mask: KeyButMask) -> Mods {
     }
 }
 
-/// Releases winit's implicit ButtonPress pointer grab synchronously on the UI thread so our
-/// private X11 connection can call `GrabPointer` without `AlreadyGrabbed`.
+/// Releases `rune-window`'s implicit ButtonPress pointer grab synchronously on the primary
+/// X11 connection so our drag connection can call `GrabPointer` without `AlreadyGrabbed`.
 pub(super) fn ungrab_winit_pointer(window: &winit::window::Window) {
-    let Ok(display) = window.display_handle() else { return };
-    match display.as_raw() {
-        RawDisplayHandle::Xlib(handle) => {
-            let Some(dpy) = handle.display else { return };
-            type XUngrabPointerFn = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_ulong) -> std::ffi::c_int;
-            type XSyncFn = unsafe extern "C" fn(*mut std::ffi::c_void, std::ffi::c_int) -> std::ffi::c_int;
-            static XLIB: OnceLock<Option<(XUngrabPointerFn, XSyncFn)>> = OnceLock::new();
-            let fns = XLIB.get_or_init(|| {
-                // SAFETY: looks up standard Xlib symbols already loaded by winit (or loads libX11.so.6).
-                unsafe {
-                    let mut ungrab = libc::dlsym(libc::RTLD_DEFAULT, c"XUngrabPointer".as_ptr());
-                    let mut sync = libc::dlsym(libc::RTLD_DEFAULT, c"XSync".as_ptr());
-                    if ungrab.is_null() || sync.is_null() {
-                        let lib = libc::dlopen(c"libX11.so.6".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                        if !lib.is_null() {
-                            ungrab = libc::dlsym(lib, c"XUngrabPointer".as_ptr());
-                            sync = libc::dlsym(lib, c"XSync".as_ptr());
-                        }
-                    }
-                    if ungrab.is_null() || sync.is_null() {
-                        return None;
-                    }
-                    Some((
-                        std::mem::transmute::<*mut std::ffi::c_void, XUngrabPointerFn>(ungrab),
-                        std::mem::transmute::<*mut std::ffi::c_void, XSyncFn>(sync),
-                    ))
-                }
-            });
-            if let Some((ungrab, sync)) = *fns {
-                // SAFETY: called on the UI thread with winit's live Xlib Display pointer.
-                unsafe {
-                    ungrab(dpy.as_ptr(), 0);
-                    sync(dpy.as_ptr(), 0);
-                }
-            }
-        }
-        RawDisplayHandle::Xcb(handle) => {
-            let Some(conn_ptr) = handle.connection else { return };
-            // SAFETY: non-owning borrow of winit's live xcb_connection_t on the UI thread;
-            // `should_drop == false` ensures libxcb does not disconnect it.
-            if let Ok(xcb) = unsafe {
-                x11rb::xcb_ffi::XCBConnection::from_raw_xcb_connection(conn_ptr.as_ptr(), false)
-            } {
-                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-                xcb.sync().ok();
-            }
-        }
-        _ => {}
+    window.x11_ungrab_pointer();
+}
+
+/// Error marker returned when an X11 query fails because the display connection closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Disconnected;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WindowGeom {
+    pub(super) x: i16,
+    pub(super) y: i16,
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) border_width: u16,
+}
+
+impl WindowGeom {
+    #[inline]
+    fn contains(self, px: i16, py: i16) -> bool {
+        let x0 = i32::from(self.x);
+        let y0 = i32::from(self.y);
+        let border = 2 * i32::from(self.border_width);
+        let x1 = x0 + i32::from(self.width) + border;
+        let y1 = y0 + i32::from(self.height) + border;
+        let px = i32::from(px);
+        let py = i32::from(py);
+        px >= x0 && px < x1 && py >= y0 && py < y1
     }
 }
 
-/// Walks the X11 window tree from `root` at `(root_x, root_y)` to find the first XDND-aware
-/// target window (skipping `source_window` and `icon_window`), validating `XdndProxy` if set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WindowAttrs {
+    pub(super) viewable: bool,
+    pub(super) input_output: bool,
+}
+
+impl WindowAttrs {
+    #[inline]
+    const fn is_drop_candidate(self) -> bool {
+        self.viewable && self.input_output
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TranslatedPoint {
+    pub(super) same_screen: bool,
+    pub(super) child: u32,
+    pub(super) dst_x: i16,
+    pub(super) dst_y: i16,
+}
+
+pub(super) trait TargetLookupOps {
+    fn translate_coordinates(
+        &mut self,
+        src: u32,
+        dst: u32,
+        src_x: i16,
+        src_y: i16,
+    ) -> Result<Option<TranslatedPoint>, Disconnected>;
+    fn query_tree_children(&mut self, window: u32) -> Result<Option<Vec<u32>>, Disconnected>;
+    fn window_attrs(&mut self, window: u32) -> Result<Option<WindowAttrs>, Disconnected>;
+    fn window_attrs_and_geom(
+        &mut self,
+        window: u32,
+    ) -> Result<Option<(WindowAttrs, WindowGeom)>, Disconnected>;
+    fn query_xdnd_aware(&mut self, window: u32) -> Result<Option<TargetInfo>, Disconnected>;
+}
+
+#[inline]
+fn map_send<T>(res: Result<T, ConnectionError>) -> Result<Option<T>, Disconnected> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) if is_conn_dead(&err) => Err(Disconnected),
+        Err(_) => Ok(None),
+    }
+}
+
+#[inline]
+fn map_reply<T>(res: Result<T, ReplyError>) -> Result<Option<T>, Disconnected> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(ReplyError::X11Error(_)) => Ok(None),
+        Err(ReplyError::ConnectionError(err)) if is_conn_dead(&err) => Err(Disconnected),
+        Err(ReplyError::ConnectionError(_)) => Ok(None),
+    }
+}
+
+struct XcbTargetOps<'a> {
+    conn: &'a XcbConn,
+    atoms: &'a XdndAtoms,
+}
+
+impl TargetLookupOps for XcbTargetOps<'_> {
+    fn translate_coordinates(
+        &mut self,
+        src: u32,
+        dst: u32,
+        src_x: i16,
+        src_y: i16,
+    ) -> Result<Option<TranslatedPoint>, Disconnected> {
+        let Some(c) = map_send(self.conn.translate_coordinates(src, dst, src_x, src_y))? else {
+            return Ok(None);
+        };
+        Ok(map_reply(c.reply())?.map(|r| TranslatedPoint {
+            same_screen: r.same_screen,
+            child: r.child,
+            dst_x: r.dst_x,
+            dst_y: r.dst_y,
+        }))
+    }
+
+    fn query_tree_children(&mut self, window: u32) -> Result<Option<Vec<u32>>, Disconnected> {
+        let Some(c) = map_send(self.conn.query_tree(window))? else { return Ok(None) };
+        Ok(map_reply(c.reply())?.map(|r| r.children))
+    }
+
+    fn window_attrs(&mut self, window: u32) -> Result<Option<WindowAttrs>, Disconnected> {
+        let Some(c) = map_send(self.conn.get_window_attributes(window))? else { return Ok(None) };
+        Ok(map_reply(c.reply())?.map(|a| WindowAttrs {
+            viewable: a.map_state == MapState::VIEWABLE,
+            input_output: a.class == WindowClass::INPUT_OUTPUT,
+        }))
+    }
+
+    fn window_attrs_and_geom(
+        &mut self,
+        window: u32,
+    ) -> Result<Option<(WindowAttrs, WindowGeom)>, Disconnected> {
+        let Some(attr_c) = map_send(self.conn.get_window_attributes(window))? else {
+            return Ok(None);
+        };
+        let Some(geom_c) = map_send(self.conn.get_geometry(window))? else { return Ok(None) };
+        let Some(attr) = map_reply(attr_c.reply())? else { return Ok(None) };
+        let Some(geom) = map_reply(geom_c.reply())? else { return Ok(None) };
+        Ok(Some((
+            WindowAttrs {
+                viewable: attr.map_state == MapState::VIEWABLE,
+                input_output: attr.class == WindowClass::INPUT_OUTPUT,
+            },
+            WindowGeom {
+                x: geom.x,
+                y: geom.y,
+                width: geom.width,
+                height: geom.height,
+                border_width: geom.border_width,
+            },
+        )))
+    }
+
+    fn query_xdnd_aware(&mut self, window: u32) -> Result<Option<TargetInfo>, Disconnected> {
+        query_xdnd_aware(self.conn, window, self.atoms)
+    }
+}
+
+/// Walks the X11 window tree from `root` at `(root_x, root_y)` to find the topmost XDND-aware
+/// `InputOutput` target window (skipping `source_window`, `icon_window`, unmapped windows, and
+/// `InputOnly` barriers), validating `XdndProxy` if set.
 pub(super) fn find_xdnd_target(
-    conn: &RustConnection,
+    conn: &XcbConn,
     root: u32,
     root_x: i16,
     root_y: i16,
     source_window: u32,
     icon_window: u32,
     atoms: &XdndAtoms,
-) -> Option<TargetInfo> {
-    let mut cur = topmost_child_at(conn, root, root_x, root_y, source_window, icon_window)?;
-    for _ in 0..MAX_TREE_DEPTH {
-        if let Some(info) = query_xdnd_aware(conn, cur, atoms) {
-            return Some(info);
-        }
-        let tr = conn.translate_coordinates(root, cur, root_x, root_y).ok()?.reply().ok()?;
-        let next = tr.child;
-        if next == 0 || next == cur || next == source_window || next == icon_window {
-            break;
-        }
-        cur = next;
-    }
-    None
+) -> Result<Option<TargetInfo>, Disconnected> {
+    let mut ops = XcbTargetOps { conn, atoms };
+    find_xdnd_target_with(&mut ops, root, root_x, root_y, source_window, icon_window)
 }
 
-fn topmost_child_at(
-    conn: &RustConnection,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildLookup {
+    Hit(u32),
+    Empty,
+    OffScreen,
+}
+
+pub(super) fn find_xdnd_target_with(
+    ops: &mut impl TargetLookupOps,
     root: u32,
+    root_x: i16,
+    root_y: i16,
+    source_window: u32,
+    icon_window: u32,
+) -> Result<Option<TargetInfo>, Disconnected> {
+    let mut cur = match topmost_input_output_child(
+        ops,
+        root,
+        root,
+        root_x,
+        root_y,
+        source_window,
+        icon_window,
+    )? {
+        ChildLookup::Hit(win) => win,
+        ChildLookup::Empty => return ops.query_xdnd_aware(root),
+        ChildLookup::OffScreen => return Ok(None),
+    };
+    for _ in 0..MAX_TREE_DEPTH {
+        if let Some(info) = ops.query_xdnd_aware(cur)? {
+            return Ok(Some(info));
+        }
+        match topmost_input_output_child(
+            ops,
+            root,
+            cur,
+            root_x,
+            root_y,
+            source_window,
+            icon_window,
+        )? {
+            ChildLookup::Hit(next) if next != cur => cur = next,
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
+fn topmost_input_output_child(
+    ops: &mut impl TargetLookupOps,
+    root: u32,
+    parent: u32,
     root_x: i16,
     root_y: i16,
     skip_a: u32,
     skip_b: u32,
-) -> Option<u32> {
-    let tr = conn.translate_coordinates(root, root, root_x, root_y).ok()?.reply().ok()?;
+) -> Result<ChildLookup, Disconnected> {
+    let Some(tr) = ops.translate_coordinates(root, parent, root_x, root_y)? else {
+        return Ok(ChildLookup::Empty);
+    };
+    if !tr.same_screen {
+        return Ok(ChildLookup::OffScreen);
+    }
     let child = tr.child;
     if child == 0 {
-        return Some(root);
+        return Ok(ChildLookup::Empty);
     }
-    if child != skip_a && child != skip_b {
-        return Some(child);
+    let skipped = child == skip_a || child == skip_b;
+    if !skipped && ops.window_attrs(child)?.is_some_and(WindowAttrs::is_drop_candidate) {
+        return Ok(ChildLookup::Hit(child));
     }
-    // Our click-through drag preview window was topmost at `(root_x, root_y)`; walk root's
-    // children top-to-bottom (reverse of `query_tree` order) to find the window beneath it.
-    let tree = conn.query_tree(root).ok()?.reply().ok()?;
-    for &win in tree.children.iter().rev() {
-        if win == skip_a || win == skip_b {
+    // `child` is our source/icon window, an `InputOnly`/non-viewable barrier, or vanished
+    // mid-query; walk `parent`'s children top-to-bottom in `parent`-relative coordinates.
+    let Some(children) = ops.query_tree_children(parent)? else {
+        return Ok(ChildLookup::Empty);
+    };
+    for &win in children.iter().rev() {
+        if win == 0 || win == child || win == skip_a || win == skip_b {
             continue;
         }
-        let Ok(attr_c) = conn.get_window_attributes(win) else { continue };
-        let Ok(geom_c) = conn.get_geometry(win) else { continue };
-        let (Ok(attr), Ok(geom)) = (attr_c.reply(), geom_c.reply()) else { continue };
-        if attr.map_state != MapState::VIEWABLE {
+        let Some((attrs, geom)) = ops.window_attrs_and_geom(win)? else {
             continue;
-        }
-        let x0 = i32::from(geom.x);
-        let y0 = i32::from(geom.y);
-        let x1 = x0 + i32::from(geom.width) + 2 * i32::from(geom.border_width);
-        let y1 = y0 + i32::from(geom.height) + 2 * i32::from(geom.border_width);
-        let px = i32::from(root_x);
-        let py = i32::from(root_y);
-        if px >= x0 && px < x1 && py >= y0 && py < y1 {
-            return Some(win);
+        };
+        if attrs.is_drop_candidate() && geom.contains(tr.dst_x, tr.dst_y) {
+            return Ok(ChildLookup::Hit(win));
         }
     }
-    Some(root)
+    Ok(ChildLookup::Empty)
 }
 
-fn query_xdnd_aware(conn: &RustConnection, window: u32, atoms: &XdndAtoms) -> Option<TargetInfo> {
-    // Check XdndProxy first per XDND v4/v5: proxy must point back to itself and hold XdndAware.
-    if let Ok(c) = conn.get_property(false, window, atoms.proxy, AtomEnum::WINDOW, 0, 1)
-        && let Ok(r) = c.reply()
+fn read_window_prop32_first(
+    conn: &XcbConn,
+    window: u32,
+    prop: u32,
+    ty: AtomEnum,
+) -> Result<Option<u32>, Disconnected> {
+    let Some(c) = map_send(conn.get_property(false, window, prop, ty, 0, 1))? else {
+        return Ok(None);
+    };
+    let Some(r) = map_reply(c.reply())? else { return Ok(None) };
+    Ok(r.value32().and_then(|mut it| it.next()))
+}
+
+fn query_xdnd_aware(
+    conn: &XcbConn,
+    window: u32,
+    atoms: &XdndAtoms,
+) -> Result<Option<TargetInfo>, Disconnected> {
+    // Pipeline XdndProxy and XdndAware reads into one round-trip; check XdndProxy first per
+    // XDND v4/v5 (proxy must point back to itself and hold XdndAware).
+    let Some(c_proxy) =
+        map_send(conn.get_property(false, window, atoms.proxy, AtomEnum::WINDOW, 0, 1))?
+    else {
+        return Ok(None);
+    };
+    let Some(c_aware) =
+        map_send(conn.get_property(false, window, atoms.aware, AtomEnum::ATOM, 0, 1))?
+    else {
+        return Ok(None);
+    };
+    if let Some(r) = map_reply(c_proxy.reply())?
         && r.format == 32
         && let Some(proxy) = r.value32().and_then(|mut it| it.next())
         && proxy != 0
         && proxy != window
-        && let Ok(cp) = conn.get_property(false, proxy, atoms.proxy, AtomEnum::WINDOW, 0, 1)
-        && let Ok(rp) = cp.reply()
-        && rp.format == 32
-        && rp.value32().and_then(|mut it| it.next()) == Some(proxy)
-        && let Some(version) = read_aware_version(conn, proxy, atoms.aware)
+        && read_window_prop32_first(conn, proxy, atoms.proxy, AtomEnum::WINDOW)? == Some(proxy)
+        && let Some(raw_ver) =
+            read_window_prop32_first(conn, proxy, atoms.aware, AtomEnum::ATOM)?
+        && let Some(version) = parse_xdnd_aware_version(&[raw_ver])
     {
-        return Some(TargetInfo { window, proxy, version });
+        return Ok(Some(TargetInfo { window, proxy, version }));
     }
-    let version = read_aware_version(conn, window, atoms.aware)?;
-    Some(TargetInfo { window, proxy: window, version })
-}
-
-fn read_aware_version(conn: &RustConnection, window: u32, aware_atom: u32) -> Option<u32> {
-    let reply = conn
-        .get_property(false, window, aware_atom, AtomEnum::ATOM, 0, 1)
-        .ok()?
-        .reply()
-        .ok()?;
-    if reply.format != 32 {
-        return None;
+    let Some(r_aware) = map_reply(c_aware.reply())? else { return Ok(None) };
+    if r_aware.format != 32 {
+        return Ok(None);
     }
-    let vals: Vec<u32> = reply.value32()?.collect();
-    parse_xdnd_aware_version(&vals)
+    let Some(raw_ver) = r_aware.value32().and_then(|mut it| it.next()) else {
+        return Ok(None);
+    };
+    Ok(parse_xdnd_aware_version(&[raw_ver]).map(|version| TargetInfo {
+        window,
+        proxy: window,
+        version,
+    }))
 }
 
 pub(super) struct XdsState {
@@ -300,7 +709,7 @@ pub(super) struct XdsState {
 }
 
 pub(super) struct SessionSetup {
-    pub(super) conn: RustConnection,
+    pub(super) conn: XcbConn,
     pub(super) root: u32,
     pub(super) source_window: u32,
     pub(super) atoms: XdndAtoms,
@@ -315,8 +724,8 @@ pub(super) struct SessionSetup {
 }
 
 pub(super) fn cleanup_setup(setup: SessionSetup) {
-    setup.conn.ungrab_pointer(x11rb::CURRENT_TIME).ok();
-    setup.conn.ungrab_keyboard(x11rb::CURRENT_TIME).ok();
+    setup.conn.ungrab_pointer(x11::CURRENT_TIME).ok();
+    setup.conn.ungrab_keyboard(x11::CURRENT_TIME).ok();
     setup.conn.unmap_window(setup.source_window).ok();
     if let Some(icon) = setup.icon_window {
         icon.destroy(&setup.conn);
@@ -331,13 +740,13 @@ pub(super) fn cleanup_setup(setup: SessionSetup) {
 /// was sent, `false` otherwise.
 pub(super) fn handle_xds_selection(
     setup: &SessionSetup,
-    sr: &x11rb::protocol::xproto::SelectionRequestEvent,
+    sr: &SelectionRequestEvent,
 ) -> bool {
     let Some(xds) = &setup.xds else { return false };
     if sr.selection != setup.atoms.selection || sr.target != xds.xds_atom {
         return false;
     }
-    let dest_prop = if sr.property == x11rb::NONE { sr.target } else { sr.property };
+    let dest_prop = if sr.property == x11::NONE { sr.target } else { sr.property };
     let status: u8 = setup
         .conn
         .get_property(false, setup.source_window, xds.xds_atom, AtomEnum::ANY, 0, 1024)
@@ -352,16 +761,8 @@ pub(super) fn handle_xds_selection(
         .conn
         .change_property8(PropMode::REPLACE, sr.requestor, dest_prop, xds.text_plain_atom, &[status])
         .is_ok();
-    let notify = x11rb::protocol::xproto::SelectionNotifyEvent {
-        response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
-        sequence: 0,
-        time: sr.time,
-        requestor: sr.requestor,
-        selection: sr.selection,
-        target: sr.target,
-        property: if write_ok { dest_prop } else { x11rb::NONE },
-    };
-    setup.conn.send_event(false, sr.requestor, EventMask::NO_EVENT, notify).ok();
+    let prop = if write_ok { dest_prop } else { x11::NONE };
+    send_selection_notify(&setup.conn, sr.requestor, sr.selection, sr.target, prop, sr.time);
     setup.conn.flush().ok();
     true
 }

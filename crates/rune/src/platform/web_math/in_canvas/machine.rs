@@ -349,7 +349,8 @@ impl InCanvasManager {
         if !win.is_started() {
             return out;
         }
-        for effect in crate::window::rest::step(win.rest_mut(), event) {
+        let rest_after = win.rest_after();
+        for effect in crate::window::rest::step_with_delay(win.rest_mut(), event, rest_after) {
             match effect {
                 RestEffect::TrimUnused => {
                     if let Some(rt) = win.rt_mut() {
@@ -406,7 +407,8 @@ impl InCanvasManager {
     }
 
     /// Steps `Rest` across all eligible in-canvas secondary windows: every started window for
-    /// `RestEvent::Unseen`, or every visible window for `RestEvent::Drew` / `RestEvent::Woke`.
+    /// `RestEvent::Unseen`, or every visible window for `RestEvent::Drew` / `RestEvent::Woke` /
+    /// `RestEvent::CheckSustainedTrim`.
     pub(crate) fn step_rest_windows(&mut self, event: RestEvent) -> InCanvasRestOutcome {
         let mut merged = InCanvasRestOutcome::default();
         let include_hidden = matches!(event, RestEvent::Unseen);

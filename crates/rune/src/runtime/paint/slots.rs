@@ -57,6 +57,37 @@ pub(in crate::runtime::paint) fn shift_effect_backdrops_folded(
     }
 }
 
+/// Adjusts `BackdropFilterDraw::instance` indices after `end_layer` folds a scope at `start`
+/// (removing the opening `Kind::Layer` instance and shifting its folded body at `start..` down by
+/// 1). Matches post-fold `instances[start..]` from the tail of `draws` so isolated paint walks
+/// (`PaintCarry`) that retain the live frame's `backdrop_filters` prefix before their own entries
+/// never shift live indices when folding an isolated layer.
+#[inline]
+pub(in crate::runtime::paint) fn shift_backdrop_filters_folded(
+    draws: &mut [crate::render::BackdropFilterDraw],
+    instances: &[Instance],
+    start: usize,
+) {
+    if draws.is_empty() {
+        return;
+    }
+    for (new_idx, inst) in instances.iter().enumerate().skip(start) {
+        if inst.params[1] != KIND_BACKDROP_BLUR
+            || inst.params[2] != crate::render::BACKDROP_FILTER_PARAM
+        {
+            continue;
+        }
+        let Some(old_idx) = new_idx.checked_add(1).and_then(|i| u32::try_from(i).ok()) else {
+            break;
+        };
+        if let Some(draw) = draws.iter_mut().rev().find(|draw| {
+            draw.instance == old_idx && inst.uv == crate::render::pack_u64_f32(draw.state_hash)
+        }) {
+            draw.instance = old_idx - 1;
+        }
+    }
+}
+
 /// Pushes the effect slot `effect` tagged `mark` over `rect` with corner `radii`, clipped by
 /// `clip` and the packed `fade`, at window scale `s`, element scale `sc` (`k_px = sc * s`),
 /// and paint opacity `o`.
@@ -64,6 +95,8 @@ pub(in crate::runtime::paint) fn shift_effect_backdrops_folded(
 /// that applies the opacity, instead of a factor it could forget. When `effect.applies_opacity`
 /// is set, the slot skips that layer and carries `o` in `fill[3]` (`EffectSite::opacity`).
 /// Returns the index of the slot when wrapped in an isolated layer.
+#[cold]
+#[inline(never)]
 pub(in crate::runtime) fn push_effect(
     instances: &mut Vec<Instance>,
     effect_backdrops: &mut Vec<EffectBackdropDraw>,
@@ -109,6 +142,8 @@ pub(in crate::runtime) fn push_effect(
 /// `El::effect_applies_opacity(true)`) ahead of the element's own opacity-only layer, so the
 /// compositor samples the backdrop behind the element while applying `o` (`EffectSite::opacity`).
 /// Returns the signed corner radius an outer shadow leaves clear over the slot.
+#[cold]
+#[inline(never)]
 pub(in crate::runtime) fn push_backdrop_effect(
     instances: &mut Vec<Instance>,
     effect_backdrops: &mut Vec<EffectBackdropDraw>,
@@ -144,6 +179,8 @@ pub(in crate::runtime) fn push_backdrop_effect(
 /// `radii` (continuous when `continuous`), cut by `clip`, the soft edges `fade` from
 /// `fade_origin` and an ancestor's rounded clip `rounded`, at `k_px` device pixels per point and
 /// opacity `o`. Returns the signed corner radius an outer shadow leaves clear over the blur.
+#[cold]
+#[inline(never)]
 pub(in crate::runtime) fn push_backdrop_blur(instances: &mut Vec<Instance>, backdrop_filters: &mut Vec<crate::render::BackdropFilterDraw>, sigma: f32, filter: Option<crate::color_matrix::ColorMatrix>, (rect, radii, continuous): ([f32; 4], [f32; 4], bool),
     (clip, fade, fade_origin): ([f32; 4], [f32; 4], [f32; 4]), rounded: Option<([f32; 4], [f32; 4])>, k_px: f32, o: f32) -> f32 {
     // One clip rectangle fits the packed ABI: a rounded clip cut by `clip` keeps only the cut.

@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::app::SharedCore;
 
@@ -20,76 +20,17 @@ use super::app::HeadlessApp;
 mod cpu;
 #[path = "frame/host.rs"]
 mod host;
+#[path = "frame/settle.rs"]
+pub(super) mod settle;
 
 pub(super) use cpu::{
     HeadlessCpu, HeadlessGpuInitError, allow_headless_software_gl,
     classify_headless_gpu_setup_error, headless_cpu_eligible, report_headless_cpu_fallback,
 };
+pub(super) use settle::{SettleReadyOutcome, SettleSummary};
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
 pub(in crate::tooling) use super::SETTLE_PASSES;
-
-/// Maximum sleep interval between readiness polls when a background worker does not call `wake()`.
-const SETTLE_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// Outcome of an `App::settle_ready` wait during headless `--settle`.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct SettleReadyOutcome {
-    pub(super) ready: bool,
-    pub(super) timed_out: bool,
-    pub(super) wait_ms: f64,
-}
-
-impl SettleReadyOutcome {
-    pub(super) fn to_json(self) -> Value {
-        json!({
-            "ready": self.ready,
-            "timedOut": self.timed_out,
-            "waitMs": round_ms(self.wait_ms),
-        })
-    }
-}
-
-/// Aggregate `App::settle_ready` statistics across settled capture frames in a headless run.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct SettleSummary {
-    pub(super) frames: usize,
-    pub(super) timeouts: usize,
-    pub(super) total_wait_ms: f64,
-    pub(super) max_wait_ms: f64,
-}
-
-impl SettleSummary {
-    pub(super) fn record(&mut self, outcome: SettleReadyOutcome) {
-        self.frames += 1;
-        if outcome.timed_out {
-            self.timeouts += 1;
-        }
-        self.total_wait_ms += outcome.wait_ms;
-        self.max_wait_ms = self.max_wait_ms.max(outcome.wait_ms);
-    }
-
-    pub(super) fn timeout_summary_line(&self) -> Option<String> {
-        (self.timeouts > 0).then(|| format!(
-            "rune: --settle timed out on {} of {} frame(s) (total wait {:.1} ms, max {:.1} ms)",
-            self.timeouts, self.frames, self.total_wait_ms, self.max_wait_ms,
-        ))
-    }
-
-    pub(super) fn to_json(&self) -> Option<Value> {
-        (self.frames > 0).then(|| json!({
-            "frames": self.frames,
-            "timeouts": self.timeouts,
-            "totalWaitMs": round_ms(self.total_wait_ms),
-            "maxWaitMs": round_ms(self.max_wait_ms),
-        }))
-    }
-}
-
-#[inline]
-fn round_ms(ms: f64) -> f64 {
-    (ms * 1000.0).round() / 1000.0
-}
 
 pub(super) fn shot_for(
     k: usize,
@@ -246,12 +187,11 @@ impl HeadlessGpu {
                 match prewarmed {
                     Some(pair) => pair,
                     None => {
-                        let (gpu, renderer) = Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
+                        Gpu::for_headless_setup_with_policy(features, allow_software_gl, |gpu| {
                             Renderer::try_new_classified(&gpu.device, target_format)
                                 .map_err(crate::render::SurfaceSetupError::from_shader)
                         })
-                        .map_err(classify_headless_gpu_setup_error)?;
-                        (Arc::new(gpu), renderer)
+                        .map_err(classify_headless_gpu_setup_error)?
                     }
                 }
             }
@@ -299,10 +239,12 @@ pub(super) struct PreparedGpuFrame {
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     gpu_frame: Option<super::gpu_sink::AcquiredGpuFrame>,
     copy_for_implicit_snap: bool,
+    prerendered_comp_animating: Option<bool>,
 }
 
 pub(super) struct PreparedCpuFrame {
     shot: FrameShot,
+    prerendered_comp_animating: Option<bool>,
 }
 
 pub(super) enum PreparedHeadlessFrame {
@@ -414,9 +356,10 @@ impl HeadlessLoop<'_> {
         if self.gpu.is_some() || self.cpu.is_some() {
             return Ok(());
         }
+        let has_gpu_only_comp = self.has_comp && !app.compositor_supports_cpu();
         let cpu_eligible = cfg!(feature = "cpu-boot")
             && headless_cpu_eligible(
-                self.has_comp,
+                has_gpu_only_comp,
                 false,
                 false,
                 self.args.cpu_boot.is_some(),
@@ -495,7 +438,7 @@ impl HeadlessLoop<'_> {
                     .map_err(|err| format!("CPU renderer cannot draw {} and GPU promotion failed: {err}", hard.name()))?;
             }
             if let Some(c) = self.cpu.as_deref_mut() {
-                c.paint_runtime(win.app.rt_mut())
+                c.paint_app(win.app.as_mut(), 0.0, 0.0)
                     .map_err(|why| format!("headless CPU renderer could not paint final snapshot ({})", why.name()))?;
                 #[cfg(test)]
                 super::run_pool::note_headless_raster_frame();
@@ -537,6 +480,7 @@ impl HeadlessLoop<'_> {
                     crate::frame::host_step::draw_ui(&mut g.renderer, &g.gpu, &mut encoder, view, rt, (wp, hp), clear);
                 }
             }
+            let mut overlay_drawn = false;
             if let Some((ov, ui)) = g.overlay.as_mut() {
                 let _mask = crate::frame::stage::mask_outer_scope();
                 let rt = win.app.rt();
@@ -551,12 +495,16 @@ impl HeadlessLoop<'_> {
                     ui.set_effect_backdrops(ort.effect_backdrops());
                     ui.prepare_ui(&g.gpu.device, &g.gpu.queue, &mut ort.text.atlas, &ort.instances, (wp, hp));
                     ui.draw_over(&mut encoder, view);
+                    overlay_drawn = true;
                 }
             }
             if let Some(alpha) = &g.alpha {
                 alpha.draw(&mut encoder, out_view);
             }
             g.target.copy(&mut encoder);
+            if overlay_drawn && let Some((_, ui)) = g.overlay.as_ref() {
+                ui.before_submit(&mut encoder);
+            }
             let submission = g.renderer.submit(&g.gpu.queue, encoder);
             g.in_flight.push(submission);
             #[cfg(test)]
@@ -609,63 +557,6 @@ pub(super) struct HeadlessFrame<'a, 'b, F> {
     pub(super) fp_cpu0: Option<crate::frame::profile::ThreadCpuMark>,
     #[cfg(feature = "frame-profile")]
     pub(super) fp_events: usize,
-}
-
-impl<F> HeadlessFrame<'_, '_, F> {
-    fn wait_settle_ready(&mut self, timeout: std::time::Duration, animating: &mut bool) -> SettleReadyOutcome {
-        let start = crate::time::now();
-        if self.app.is_settle_ready() {
-            return SettleReadyOutcome { ready: true, timed_out: false, wait_ms: 0.0 };
-        }
-        let deadline = start.checked_add(timeout);
-        loop {
-            let remaining = deadline.map(|d| d.saturating_duration_since(crate::time::now()));
-            match remaining {
-                Some(r) if r.is_zero() => {}
-                Some(r) => { self.state.wake.wait_timeout(r.min(SETTLE_POLL_STEP)); }
-                None => { self.state.wake.wait_timeout(SETTLE_POLL_STEP); }
-            }
-            self.shortcuts.drain();
-            self.menus.drain();
-            self.app.drain_updates(self.menus);
-            let ready_before = self.app.is_settle_ready();
-            *animating = self.app.frame(0.0);
-            if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                *animating = settled;
-            }
-            if ready_before {
-                return SettleReadyOutcome {
-                    ready: true,
-                    timed_out: false,
-                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-            if self.app.is_settle_ready() {
-                // Ready flipped during or right before the drain/frame above: run one
-                // final zero-dt pass so any state published alongside readiness is built.
-                self.shortcuts.drain();
-                self.menus.drain();
-                self.app.drain_updates(self.menus);
-                *animating = self.app.frame(0.0);
-                if let (_, Some(settled)) = self.app.settle_layout_passes(SETTLE_PASSES) {
-                    *animating = settled;
-                }
-                return SettleReadyOutcome {
-                    ready: true,
-                    timed_out: false,
-                    wait_ms: start.elapsed().as_secs_f64() * 1000.0,
-                };
-            }
-            if deadline.is_some_and(|d| crate::time::now() >= d) {
-                let wait_ms = start.elapsed().as_secs_f64() * 1000.0;
-                eprintln!(
-                    "rune: --settle timed out on frame {} (t={:.3}s) after {wait_ms:.1} ms waiting for settle_ready (capture may be incomplete)",
-                    self.k, self.real_t
-                );
-                return SettleReadyOutcome { ready: false, timed_out: true, wait_ms };
-            }
-        }
-    }
 }
 
 /// Takes the size handlers asked for a headless window, inside the limits the app set; its

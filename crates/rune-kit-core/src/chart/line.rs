@@ -41,8 +41,8 @@ pub struct LineChart {
     labels: Vec<String>,
     series: Vec<Series>,
     range: Option<[f32; 2]>,
-    height: f32,
-    width: f32,
+    pub(super) height: f32,
+    pub(super) width: f32,
     format: Format,
     hovered: Option<usize>,
     hover: Option<Hover>,
@@ -109,12 +109,16 @@ impl LineChart {
     }
     /// The plot's height in points (160 by default); the chart fills its width.
     pub fn height(mut self, h: f32) -> Self {
-        self.height = h.max(1.0);
+        if h.is_finite() {
+            self.height = h.max(1.0);
+        }
         self
     }
     /// The lines' width in points (2 by default).
     pub fn line_width(mut self, w: f32) -> Self {
-        self.width = w;
+        if w.is_finite() && w > 0.0 {
+            self.width = w;
+        }
         self
     }
     /// How ticks and the readout write values (two decimals at most by default).

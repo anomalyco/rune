@@ -2,7 +2,7 @@
 
 pub(crate) mod inner;
 
-pub(crate) use self::inner::{Visibility, X11WindowInner};
+pub(crate) use self::inner::{Visibility, X11WindowInner, X11WindowState};
 
 use std::num::NonZeroU32;
 use std::ptr::NonNull;
@@ -14,20 +14,20 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WindowHandle, XcbDisplayHandle,
     XcbWindowHandle,
 };
-use x11rb::connection::Connection;
-use x11rb::properties::WmHints;
-use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
-use x11rb::protocol::xproto::{
-    self, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, Rectangle,
+use rune_core::linux_x11::{
+    self as x11,
+    properties::WmHints,
+    shape::{SK, SO},
+    xproto::{self, ClipOrdering, ConfigureWindowAux, EventMask, PropMode, Rectangle},
 };
-use x11rb::wrapper::ConnectionExt as _;
 
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::MonitorHandle;
+use crate::platform::x11::should_defer_x11_fullscreen;
 use crate::window::{
     CursorGrabMode, Fullscreen, ResizeDirection, Theme, UserAttentionType, WindowButtons, WindowId,
     WindowLevel,
@@ -57,7 +57,7 @@ impl Drop for X11Window {
     }
 }
 
-impl PlatformWindowHandle for X11Window {
+impl WindowBackend for X11Window {
     #[allow(unsafe_code)]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let win = NonZeroU32::new(self.inner.xwindow).ok_or(HandleError::Unavailable)?;
@@ -76,9 +76,6 @@ impl PlatformWindowHandle for X11Window {
         // SAFETY: `self.inner.xconn` keeps the `xcb_connection_t*` alive for `&self`.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for X11Window {
     fn id(&self) -> WindowId {
         make_window_id(self.inner.xwindow)
     }
@@ -291,13 +288,29 @@ impl PlatformWindow for X11Window {
     }
 
     fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            if st.visibility == Visibility::YesWait {
-                st.desired_fullscreen = Some(fullscreen);
-                return;
+        let want_fs = fullscreen.is_some();
+        let mut st = self.inner.state.lock().unwrap();
+        if should_defer_x11_fullscreen(st.visibility) {
+            st.desired_fullscreen = Some(fullscreen);
+            if st.visibility == Visibility::No {
+                let atoms = self.inner.xconn.atoms();
+                if want_fs {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                        &[],
+                    );
+                } else {
+                    self.inner.update_unmapped_net_wm_state_locked(
+                        &st,
+                        &[],
+                        &[atoms._NET_WM_STATE_FULLSCREEN],
+                    );
+                }
             }
+            return;
         }
+        drop(st);
         self.inner.apply_fullscreen(fullscreen);
     }
 
@@ -455,7 +468,7 @@ impl PlatformWindow for X11Window {
             .xconn
             .xcb()
             .warp_pointer(
-                x11rb::NONE,
+                x11::NONE,
                 self.inner.xwindow,
                 0,
                 0,
@@ -474,7 +487,7 @@ impl PlatformWindow for X11Window {
         let xcb = self.inner.xconn.xcb();
         match mode {
             CursorGrabMode::None => {
-                xcb.ungrab_pointer(x11rb::CURRENT_TIME).ok();
+                xcb.ungrab_pointer(x11::CURRENT_TIME).ok();
             }
             CursorGrabMode::Confined | CursorGrabMode::Locked => {
                 let mask = EventMask::BUTTON_PRESS
@@ -487,8 +500,8 @@ impl PlatformWindow for X11Window {
                     xproto::GrabMode::ASYNC,
                     xproto::GrabMode::ASYNC,
                     self.inner.xwindow,
-                    x11rb::NONE,
-                    x11rb::CURRENT_TIME,
+                    x11::NONE,
+                    x11::CURRENT_TIME,
                 )
                 .map_err(|e| ExternalError::Os(OsError::new(format!("X11 grab_pointer failed: {e}"))))?
                 .reply()
@@ -522,7 +535,7 @@ impl PlatformWindow for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,
@@ -555,7 +568,7 @@ impl PlatformWindow for X11Window {
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer failed: {e}"))))?
             .reply()
             .map_err(|e| ExternalError::Os(OsError::new(format!("X11 query_pointer reply failed: {e}"))))?;
-        self.inner.xconn.xcb().ungrab_pointer(x11rb::CURRENT_TIME).ok();
+        self.inner.xconn.xcb().ungrab_pointer(x11::CURRENT_TIME).ok();
         let atoms = self.inner.xconn.atoms();
         self.inner.xconn.send_client_msg(
             self.inner.xwindow,
@@ -579,7 +592,7 @@ impl PlatformWindow for X11Window {
             root,
             atoms._GTK_SHOW_WINDOW_MENU,
             EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-            [0, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
+            [2, (origin.x + pos.x) as u32, (origin.y + pos.y) as u32, 0, 0],
         );
         self.inner.xconn.xcb().flush().ok();
     }
@@ -612,13 +625,5 @@ impl PlatformWindow for X11Window {
 
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         self.inner.xconn.primary_monitor()
-    }
-
-    fn x11_take_wm_state_changed(&self) -> bool {
-        self.inner.take_wm_state_changed()
-    }
-
-    fn x11_ack_sync_request(&self) -> bool {
-        self.inner.ack_sync_request()
     }
 }

@@ -200,7 +200,7 @@ pub(crate) fn build_layer_blur_impl(
     if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_layer_blur(target_format, precompiled)) {
         return Ok(cached);
     }
-    let built = checked_build(device, || layer_blur::Pipeline::new_uncached(device, target_format))?;
+    let built = checked_build(device, || layer_blur::Pipeline::new_uncached_inner(device, target_format))?;
     if let Some(c) = &device_cache {
         c.put_layer_blur(target_format, precompiled, built.clone());
     }
@@ -290,7 +290,7 @@ pub(crate) fn build_backdrop_blur_impl(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
+pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
     let WarmJob {
         device,
         layout,
@@ -366,7 +366,7 @@ fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
         } else if effect == PrewarmEffects::LAYER_BLUR {
             // Release cloned uber ShaderModule refcount before compiling standalone passes.
             shader = None;
-            let Some(lh) = layers::hooks::get() else { continue; };
+            let Some(lh) = layers::hooks::shader_effects() else { continue; };
             let primary = (lh.build_layer_blur)(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
@@ -393,17 +393,17 @@ fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
             });
         } else if effect == PrewarmEffects::AFFINE {
             shader = None;
-            part.affine = layers::hooks::get().and_then(|lh| {
+            part.affine = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_affine)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         } else if effect == PrewarmEffects::MASK {
             shader = None;
-            part.mask = layers::hooks::get().and_then(|lh| {
+            part.mask = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_mask)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         } else {
             shader = None;
-            part.scroll_fade_blur = layers::hooks::get().and_then(|lh| {
+            part.scroll_fade_blur = layers::hooks::shader_effects().and_then(|lh| {
                 (lh.build_scroll_fade_blur)(&device, &bind_layout, uber_key, format, layer_format, &cancelled)
             });
         }
@@ -471,7 +471,7 @@ impl Renderer {
             .name("rune-effect-warm".into())
             .spawn(move || {
                 #[cfg(target_vendor = "apple")]
-                objc2::rc::autoreleasepool(|_| run_worker(job, prefer_backdrop_blit));
+                rune_objc::autoreleasepool(|| run_worker(job, prefer_backdrop_blit));
                 #[cfg(not(target_vendor = "apple"))]
                 run_worker(job, prefer_backdrop_blit);
             });
@@ -494,7 +494,7 @@ impl Renderer {
 
     /// The effects whose pipelines this renderer has built (or tried to), by any path.
     #[cfg(not(target_arch = "wasm32"))]
-    fn built_effects(&self) -> PrewarmEffects {
+    pub(crate) fn built_effects(&self) -> PrewarmEffects {
         let mut built = PrewarmEffects::NONE;
         for feature in [breaker::Feature::Isolation, breaker::Feature::PlusLighter, breaker::Feature::LayerBlur] {
             if !matches!(self.breakers.health(feature), breaker::Health::Untried) { built = built.with(effect_of(feature)); }
@@ -647,8 +647,8 @@ impl Renderer {
     pub fn harvest_warmed_feature(
         &mut self,
         _device: &rune_gpu::Device,
-        _feature: breaker::Feature,
-    ) -> Option<breaker::Verdict> {
+        _feature: crate::breaker::Feature,
+    ) -> Option<crate::breaker::Verdict> {
         None
     }
 
@@ -740,7 +740,7 @@ impl Renderer {
     /// ```no_run
     /// use rune_render::{OFFSCREEN_FORMAT, PrewarmEffects, Renderer};
     ///
-    /// fn renderer_with_blur(device: &wgpu::Device) -> Renderer {
+    /// fn renderer_with_blur(device: &rune_gpu::Device) -> Renderer {
     ///     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     ///     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
     ///     assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);

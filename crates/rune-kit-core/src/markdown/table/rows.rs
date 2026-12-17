@@ -19,7 +19,7 @@ impl Rows<'_> {
         let pad = renderer.head_pad();
         let card = s.table_body.is_some();
         let round = geom.ring.is_some();
-        let radius = if card && !round { 0.0 } else { (6.0 - geom.inset).max(0.0) };
+        let radius = if card && !round { 0.0 } else { (s.table_radius - geom.inset).max(0.0) };
         let bottom = if t.rows.is_empty() { radius } else { 0.0 };
         let clip = round && !(card && geom.fixed.is_some());
         let extra = if card {
@@ -96,13 +96,14 @@ impl Renderer<'_> {
     ) -> El {
         let s = self.s;
         let font = self.body_font();
-        let key = format!("r{i}");
+        let mut key_buf = [0u8; 24];
+        let key = fmt_prefixed_usize(&mut key_buf, b'r', i);
         let live = self.has_streaming_motion();
         let last = i + 1 == row_count;
         let card = s.table_body.is_some();
         let card_rule = if top_card_rule { i > 0 } else { !last };
         let rounded = last && geom.ring.is_some() && s.table_row_hover.is_some();
-        let radius = (6.0 - geom.inset).max(0.0);
+        let radius = (s.table_radius - geom.inset).max(0.0);
         let extra = if card {
             hash_of((2u8, card_rule, top_card_rule, live))
         } else if rounded {
@@ -126,7 +127,7 @@ impl Renderer<'_> {
                     s.text,
                     s.table_pad,
                     "cell",
-                    &key,
+                    key,
                     extra,
                 )
             },
@@ -142,7 +143,7 @@ impl Renderer<'_> {
                 }
             },
             || {
-                let row = self.table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell").key(key.as_str());
+                let row = self.table_row(cells, maps, align, geom, font, s.text, s.table_pad, "cell").key(key);
                 let Some(color) = s.table_row_hover else { return row };
                 let row = row.hover(color);
                 match s.hover_motion {
@@ -154,6 +155,22 @@ impl Renderer<'_> {
     }
 }
 
+#[inline]
+fn fmt_prefixed_usize(buf: &mut [u8; 24], prefix: u8, mut n: usize) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = prefix;
+    std::str::from_utf8(&buf[i..]).expect("ASCII row key")
+}
+
 impl Renderer<'_> {
     pub(super) fn table_rule(&self, before: Option<usize>, empty: bool) -> El {
         let color = if before == Some(0) || empty {
@@ -161,7 +178,8 @@ impl Renderer<'_> {
         } else {
             self.s.table_rule
         };
-        let key = before.map_or_else(|| "s-end".into(), |i| format!("s{i}"));
+        let mut key_buf = [0u8; 24];
+        let key = before.map_or("s-end", |i| fmt_prefixed_usize(&mut key_buf, b's', i));
         col_motion(el().key(key).w_full().h(0.5).fill(color).a11y_hidden(), self.has_streaming_motion())
     }
 }

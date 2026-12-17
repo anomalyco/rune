@@ -632,10 +632,12 @@ impl RuntimeCore {
             node,
             link_index,
             on_pressing_change,
+            delivered,
         } = std::mem::take(&mut self.kbd.armed_space)
         else {
             return false;
         };
+        self.pointer.hover_dirty = true;
         tx.by_keys = true;
         let target = self.focused_index().filter(|&i| {
             self.tree.nodes[i].id == node
@@ -647,17 +649,21 @@ impl RuntimeCore {
                 && !self.subtree_exiting(i)
                 && self.space_activates_on_release(i)
         });
-        let pressing_cb = target
-            .and_then(|i| {
-                self.tree.nodes[i]
-                    .handlers
-                    .get()
-                    .and_then(|h| h.on_pressing_change.clone())
-                    .map(|f| (f, self.is_node_local_only(i)))
+        let pressing_cb = delivered
+            .then(|| {
+                target
+                    .and_then(|i| {
+                        self.tree.nodes[i]
+                            .handlers
+                            .get()
+                            .and_then(|h| h.on_pressing_change.clone())
+                            .map(|f| (f, self.is_node_local_only(i)))
+                    })
+                    .or(on_pressing_change)
             })
-            .or(on_pressing_change);
+            .flatten();
         let saved = pressing_cb.map(|(f, node_local)| {
-            f(app.states(), false, tx);
+            tx.with_physical_key(None, |tx| f(app.states(), false, tx));
             if node_local {
                 tx.local_only = true;
             }

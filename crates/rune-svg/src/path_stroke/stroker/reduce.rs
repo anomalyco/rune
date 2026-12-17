@@ -7,7 +7,7 @@
 //! Curve linearity reduction, conic evaluation, and stroke-quad geometric tests for
 //! [`super::PathStroker`].
 
-use zeno::Point;
+use crate::geom::Point;
 
 use crate::path_stroke::geom::{
     NormalizedF32, NormalizedF32Exclusive, eval_cubic_pos_at, eval_quad_at,

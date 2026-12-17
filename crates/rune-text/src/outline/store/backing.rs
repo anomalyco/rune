@@ -3,17 +3,8 @@
 
 use super::{OUTLINE_GROW_ROWS, OUTLINE_MAX_GROW_ROWS, OutlineStore, WIDTH};
 
-/// Where an [`OutlineStore`]'s texels live after GPU upload.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OutlineBacking {
-    /// Full `[u32; 4]` texel shadow retained on the CPU (`cpu_boot`, recordings, CPU fallback).
-    #[default]
-    Cpu,
-    /// GPU texture owns uploaded texels; CPU retains only the un-uploaded pending tail
-    /// (`texel_base..used`) and drops it to `0 B` immediately after [`OutlineStore::drain_dirty_rects`].
-    Gpu,
-}
+pub use rune_paint::atlas::OutlineBacking;
 
 impl OutlineStore {
     /// Current backing mode (`OutlineBacking::Cpu` or `OutlineBacking::Gpu`).
@@ -247,6 +238,18 @@ impl OutlineStore {
         let end = self.used.min(self.texel_base.saturating_add(self.texels.len()));
         self.dirty_texels = (end > 0).then_some((self.texel_base, end));
         false
+    }
+
+    /// Returns the cached entry for `key` if present without invoking extraction or scratch.
+    #[inline]
+    pub(crate) fn cached_glyph(&self, key: &super::Key) -> Option<super::Found> {
+        self.glyphs.get(key).map(|g| g.map_or(super::Found::Empty, super::Found::Outline))
+    }
+
+    /// Records a glyph key that produced no outline (e.g. space) in the bounded empty-glyph cache.
+    #[inline]
+    pub(crate) fn record_empty(&mut self, key: super::Key) {
+        self.record_empty_glyph(key);
     }
 }
 

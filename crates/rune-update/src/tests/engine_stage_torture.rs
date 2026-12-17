@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(all(feature = "tar-zst", feature = "delta", feature = "packaging"))]
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::apply::{
     LinuxApplyArgs, MacosApplyArgs, WindowsApplyArgs, build_linux_apply_argv,
@@ -27,7 +27,7 @@ use crate::model::Checksum;
 
 #[cfg(all(feature = "tar-zst", feature = "delta", feature = "packaging"))]
 fn sha256_of(bytes: &[u8]) -> Checksum {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let digest: [u8; 32] = Sha256::digest(bytes);
     Checksum::Sha256(digest)
 }
 

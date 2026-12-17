@@ -1,0 +1,1 @@
+- Fixed the missing `rune_objc::AnyObject` import in `crates/rune/src/frame/present_time_tests.rs` exposed by the first post-`objc2` macOS test build.

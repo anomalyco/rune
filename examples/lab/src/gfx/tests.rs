@@ -161,8 +161,7 @@ fn lab_gfx_release_gpu_drops_resources_and_rebuilds_cleanly() {
 #[allow(unsafe_code)]
 #[test]
 fn amd_removed_device_recreation_needs_release_gpu() {
-    use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
-    use windows::core::Interface;
+    use rune_gpu::win_com::{DxWrapper, ID3D12Device5};
 
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
@@ -181,8 +180,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
 
     let request_amd = |adapter: &rune_gpu::Adapter| -> Result<(rune_gpu::Device, rune_gpu::Queue), String> {
         let optional = rune_gpu::Features::TIMESTAMP_QUERY
-            | rune_gpu::Features::DUAL_SOURCE_BLENDING
-            | rune_gpu::Features::PASSTHROUGH_SHADERS;
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
@@ -199,9 +197,9 @@ fn amd_removed_device_recreation_needs_release_gpu() {
     };
 
     let device_removed_reason = |device: &rune_gpu::Device| -> Option<String> {
-        // SAFETY: inspecting the live DX12 HAL device's removal reason.
-        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .and_then(|hal| unsafe { hal.raw_device().GetDeviceRemovedReason() }.err().map(|e| format!("{e:?}")))
+        device
+            .try_raw_d3d12_device()
+            .and_then(|raw| unsafe { raw.GetDeviceRemovedReason() }.err().map(|e| format!("{e:?}")))
     };
     let device_is_removed = |device: &rune_gpu::Device| -> bool {
         device_removed_reason(device).is_some()
@@ -247,8 +245,8 @@ fn amd_removed_device_recreation_needs_release_gpu() {
     // while LabGfx still owns LabGfx::res (the exact pre-fix Host::reattach state).
     // SAFETY: triggering intentional device removal on the test's own DX12 device.
     unsafe {
-        let hal = dev1.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 device");
-        let dev5: ID3D12Device5 = hal.raw_device().cast().expect("ID3D12Device5");
+        let raw = dev1.try_raw_d3d12_device().expect("DX12 device");
+        let dev5: ID3D12Device5 = raw.cast().expect("ID3D12Device5");
         dev5.RemoveDevice();
     }
     // Drop the old adapter too, just like `self.gpu = None` drops `Gpu { adapter, device, queue }`:
@@ -326,8 +324,7 @@ fn amd_removed_device_recreation_needs_release_gpu() {
 fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     use std::time::Duration;
     use rune_gpu::fallback::{GpuMode, LossEffect, LossEvent, LossState, Policy, step_loss};
-    use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
-    use windows::core::Interface;
+    use rune_gpu::win_com::{DxWrapper, ID3D12Device5};
 
     let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance = Gpu::instance();
@@ -346,8 +343,7 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
 
     let open_device = |adapter: &rune_gpu::Adapter| -> (rune_gpu::Device, rune_gpu::Queue) {
         let optional = rune_gpu::Features::TIMESTAMP_QUERY
-            | rune_gpu::Features::DUAL_SOURCE_BLENDING
-            | rune_gpu::Features::PASSTHROUGH_SHADERS;
+            | rune_gpu::Features::DUAL_SOURCE_BLENDING;
         let required_features = adapter.features() & optional;
         let limits = adapter.limits();
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
@@ -366,16 +362,16 @@ fn amd_repeated_removals_fall_back_to_warp_then_give_up() {
     let remove_d3d12 = |device: &rune_gpu::Device| {
         // SAFETY: triggering intentional device removal on the test's own DX12 device.
         unsafe {
-            let hal = device.as_hal::<rune_gpu::hal::api::Dx12>().expect("DX12 device");
-            let dev5: ID3D12Device5 = hal.raw_device().cast().expect("ID3D12Device5");
+            let raw = device.try_raw_d3d12_device().expect("DX12 device");
+            let dev5: ID3D12Device5 = raw.cast().expect("ID3D12Device5");
             dev5.RemoveDevice();
         }
     };
 
     let is_removed = |device: &rune_gpu::Device| -> bool {
-        // SAFETY: inspecting the test's own DX12 device removal status.
-        unsafe { device.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .is_some_and(|hal| unsafe { hal.raw_device().GetDeviceRemovedReason() }.is_err())
+        device
+            .try_raw_d3d12_device()
+            .is_some_and(|raw| unsafe { raw.GetDeviceRemovedReason() }.is_err())
     };
 
     let size = (320, 200);

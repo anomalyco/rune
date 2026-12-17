@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::config::UpdaterConfig;
 use crate::engine::UpdateEngine;
@@ -36,7 +36,7 @@ use crate::trust::SignatureMode;
 use super::loopback_server::{FaultBehavior, LoopbackFaultServer};
 
 fn sha256_of(bytes: &[u8]) -> Checksum {
-    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let digest: [u8; 32] = Sha256::digest(bytes);
     Checksum::Sha256(digest)
 }
 
@@ -589,9 +589,10 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
     // Per-request timeout honored on UreqTransport (short 150ms request against stalled peer).
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind stall listener");
     let addr = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let stall_thread = thread::spawn(move || {
         if let Ok((_stream, _)) = listener.accept() {
-            thread::sleep(Duration::from_millis(800));
+            let _waited = release_rx.recv_timeout(Duration::from_secs(2));
         }
     });
     let transport = UreqTransport::new();
@@ -607,6 +608,7 @@ fn resolve_asset_url_redirects_timeouts_and_verified_body_reader_eintr_finish() 
         elapsed < Duration::from_secs(2),
         "per-request timeout took too long: {elapsed:?}"
     );
+    let _sent = release_tx.send(());
     stall_thread.join().ok();
 
     // VerifiedBodyReader surviving EINTR + with_progress + finish() catching trailing byte.

@@ -787,9 +787,6 @@ fn make_no_copy_dst_target(
 #[test]
 fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and_catchup() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if !gpu.adapter.get_downlevel_capabilities().flags.contains(rune_gpu::DownlevelFlags::BASE_VERTEX) {
-        return;
-    }
     let (size, clear) = ((320u32, 240u32), [0.07, 0.08, 0.10, 1.0]);
     let (mut rp_ren, mut cp_ren, mut fresh) = (
         Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
@@ -858,9 +855,6 @@ fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and
 #[test]
 fn gpu_scroll_blit_render_pass_horizontal_slide_and_mixed_srgb_unorm_view_formats() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    if !gpu.adapter.get_downlevel_capabilities().flags.contains(rune_gpu::DownlevelFlags::BASE_VERTEX) {
-        return;
-    }
 
     // 1. Horizontal pane slide (dx != 0, both directions) on copy_dst = false.
     let (size, clear) = ((400u32, 240u32), [0.05, 0.06, 0.08, 1.0]);

@@ -64,7 +64,11 @@ pub struct InlineBox {
     height: f32,
     align: InlineAlign,
     baseline: Option<f32>,
+    keep_with_prev: bool,
+    keep_with_next: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<InlineBox>() == 20);
 
 impl InlineBox {
     /// Reserves a `width` by `height` box in points, aligned on the [`InlineAlign::Baseline`].
@@ -75,6 +79,8 @@ impl InlineBox {
             height: nonneg_pt(height),
             align: InlineAlign::Baseline,
             baseline: None,
+            keep_with_prev: false,
+            keep_with_next: false,
         }
     }
 
@@ -89,6 +95,21 @@ impl InlineBox {
     /// values clamp to `0.0`.
     pub const fn baseline(mut self, points: f32) -> Self {
         self.baseline = Some(nonneg_pt(points));
+        self
+    }
+
+    /// Keeps this box on the same line as the content immediately following it (suppressing soft
+    /// and emergency breaks after the box, including across an intervening space, while still
+    /// honouring explicit newlines). Useful for verse numbers or leading badges.
+    pub const fn keep_with_next(mut self, keep: bool) -> Self {
+        self.keep_with_next = keep;
+        self
+    }
+
+    /// Keeps this box on the same line as the content immediately preceding it (suppressing soft
+    /// and emergency breaks before the box). Useful for footnote markers or trailing badges.
+    pub const fn keep_with_prev(mut self, keep: bool) -> Self {
+        self.keep_with_prev = keep;
         self
     }
 
@@ -111,6 +132,16 @@ impl InlineBox {
     pub const fn baseline_offset(&self) -> Option<f32> {
         self.baseline
     }
+
+    #[doc(hidden)]
+    pub const fn keeps_with_prev(&self) -> bool {
+        self.keep_with_prev
+    }
+
+    #[doc(hidden)]
+    pub const fn keeps_with_next(&self) -> bool {
+        self.keep_with_next
+    }
 }
 
 /// An [`InlineBox`] attached before UTF-8 byte offset `at` of a text element, bound to child
@@ -122,6 +153,8 @@ pub struct InlineBoxRun {
     pub slot: InlineBox,
     pub child: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<InlineBoxRun>() == 28);
 
 /// Height mode for a full-width block widget attached to a multi-line text field via
 /// `El::line_widget_with_height` (or `El::line_widget` / `El::line_widget_auto`).

@@ -20,7 +20,9 @@ use std::sync::Arc;
 ))]
 use std::sync::Weak;
 
-use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
+use super::{Decoded, ImageError, ImageLimits, MipChain};
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
+use super::Mip;
 
 #[cfg(any(
     feature = "png",

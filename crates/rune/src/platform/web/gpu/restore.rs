@@ -162,12 +162,12 @@ pub(in crate::platform::web) fn unconfigure_surface(side: &mut GpuSide) -> bool 
     if !should_unconfigure {
         return false;
     }
+    side.configure_gen
+        .set(side.configure_gen.get().wrapping_add(1));
     side.retry_due.set(None);
     side.damage.reset();
     side.renderer.disarm_pose();
-    if let Some(canvas) = side.canvas.as_ref() {
-        super::super::health::unconfigure_webgpu_canvas(canvas);
-    }
+    side.surface.unconfigure();
     true
 }
 

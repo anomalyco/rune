@@ -6,8 +6,8 @@
 
 #![allow(unsafe_code)]
 
-use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+use rune_win32::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute};
+use rune_win32::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
 
 /// Hides `window` with no transition and waits for DWM to compose without it. False when it has
 /// no HWND.

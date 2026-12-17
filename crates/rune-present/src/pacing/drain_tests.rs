@@ -141,7 +141,7 @@ impl SimFifo {
 
 fn median_ms(samples: &[Duration]) -> f64 {
     let mut vals: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1000.0).collect();
-    vals.sort_by(f64::total_cmp);
+    vals.sort_unstable_by(f64::total_cmp);
     vals[vals.len() / 2]
 }
 

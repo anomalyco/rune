@@ -5,7 +5,7 @@
 
 enum FullscreenShaders<'a> {
     Raw { vertex: &'a rune_gpu::ShaderModule, fragment: &'a rune_gpu::ShaderModule },
-    Tracked { vertex: &'a crate::dxbc::TrackedShader, fragment: &'a crate::dxbc::TrackedShader },
+    Tracked { vertex: &'a rune_gpu::ShaderModule, fragment: &'a rune_gpu::ShaderModule },
 }
 
 /// One fullscreen pass's inputs. [`FullscreenPipeline::new`] takes the common shape
@@ -22,6 +22,7 @@ pub struct FullscreenPipeline<'a> {
     vertex_buffers: &'a [Option<rune_gpu::VertexBufferLayout<'a>>],
     blend: Option<rune_gpu::BlendState>,
     constants: &'a [(&'a str, f64)],
+    use_uber_cache: bool,
 }
 
 impl<'a> FullscreenPipeline<'a> {
@@ -38,7 +39,7 @@ impl<'a> FullscreenPipeline<'a> {
     pub(crate) fn tracked(
         label: &'a str,
         layout: &'a rune_gpu::PipelineLayout,
-        shader: &'a crate::dxbc::TrackedShader,
+        shader: &'a rune_gpu::ShaderModule,
         format: rune_gpu::TextureFormat,
     ) -> Self {
         Self::with_shaders(label, layout, FullscreenShaders::Tracked { vertex: shader, fragment: shader }, format)
@@ -75,6 +76,7 @@ impl<'a> FullscreenPipeline<'a> {
             vertex_buffers: &[],
             blend: None,
             constants: &[],
+            use_uber_cache: false,
         }
     }
 
@@ -103,11 +105,21 @@ impl<'a> FullscreenPipeline<'a> {
         self.constants = constants;
         self
     }
+
+    /// Routes Vulkan pipeline caching to the startup-critical uber tier (`vku-*.bin`).
+    pub(crate) fn uber_cache(mut self) -> Self {
+        self.use_uber_cache = true;
+        self
+    }
 }
 
 /// Builds the render pipeline described by `pass`.
 pub fn fullscreen_pipeline(device: &rune_gpu::Device, pass: FullscreenPipeline<'_>) -> rune_gpu::RenderPipeline {
-    let pipeline_cache = super::cache::borrow_pipeline_cache(device);
+    let pipeline_cache = if pass.use_uber_cache {
+        super::cache::borrow_uber_pipeline_cache(device)
+    } else {
+        super::cache::borrow_pipeline_cache(device)
+    };
     let targets =
         [Some(rune_gpu::ColorTargetState { format: pass.format, blend: pass.blend, write_mask: rune_gpu::ColorWrites::ALL })];
     let pipeline = match pass.shaders {
@@ -142,6 +154,7 @@ pub fn fullscreen_pipeline(device: &rune_gpu::Device, pass: FullscreenPipeline<'
             device,
             vertex,
             fragment,
+            false,
             &crate::dxbc::RenderPipelineSpec {
                 label: Some(pass.label),
                 layout: Some(pass.layout),
@@ -156,7 +169,11 @@ pub fn fullscreen_pipeline(device: &rune_gpu::Device, pass: FullscreenPipeline<'
         ),
     };
     if pipeline_cache.is_some() {
-        super::cache::note_pipeline_compiled(device);
+        if pass.use_uber_cache {
+            super::cache::note_uber_pipeline_compiled(device);
+        } else {
+            super::cache::note_pipeline_compiled(device);
+        }
     }
     pipeline
 }

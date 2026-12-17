@@ -251,7 +251,7 @@ impl RuntimeCore {
         let region = at.map(|i| {
             if self.tree.under(i, |k| k == "playground-side") {
                 Region::Side
-            } else if self.tree.under(i, crate::playground::is_stage) {
+            } else if self.tree.under(i, crate::runtime::tooling_hooks::is_playground_stage) {
                 Region::Stage
             } else {
                 Region::List
@@ -282,7 +282,7 @@ impl RuntimeCore {
     /// aside for it, and the keyboard goes back where the person left it.
     pub(super) fn route_stage_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, one: &mut Tx) -> input::KeyOutcome {
         let Some(region) = app.playground().filter(|p| p.is_open()).map(|p| p.region()) else { return self.route_key(app, ev, false, one) };
-        let aside = self.focused_index().filter(|&i| !self.tree.under(i, crate::playground::is_stage)).and_then(|_| self.kbd.focus.set_aside());
+        let aside = self.focused_index().filter(|&i| !self.tree.under(i, crate::runtime::tooling_hooks::is_playground_stage)).and_then(|_| self.kbd.focus.set_aside());
         if let Some(p) = app.playground_mut() {
             p.moved(Moved::Hold(Region::Stage));
             p.set_pressing(true);
@@ -330,6 +330,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn latch_playground(&mut self, _: &mut dyn AppDriver, _: &mut Tx) {}
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline(always)]
     pub(crate) fn prepare_plan_shot(
         &mut self,

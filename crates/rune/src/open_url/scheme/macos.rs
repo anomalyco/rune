@@ -48,10 +48,11 @@ pub(super) fn bundle_name_from_path(path: &Path) -> Option<String> {
 mod live {
     use std::path::{Path, PathBuf};
 
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyObject, Bool};
-    use objc2::{class, msg_send, sel};
-    use objc2_foundation::{NSError, NSOperationQueue, NSString, NSURL};
+    use rune_objc::foundation::{NSError, NSOperationQueue, NSURL};
+    use rune_objc::{
+        AnyObject, BOOL, NSString, RcBlock, Retained, autoreleasepool, class, from_objc_bool,
+        msg_send, sel,
+    };
 
     use super::{bundle_name_from_path, macos_handler_matches_current};
     use crate::open_url::scheme::token::{RestorePayload, UrlSchemeRestoreToken};
@@ -91,7 +92,7 @@ mod live {
 
         fn into_status(self) -> UrlSchemeStatus {
             if !self.has_handler {
-                return UrlSchemeStatus { handler: None, can_claim: self.can_claim };
+                return UrlSchemeStatus::from_parts(None, self.can_claim);
             }
             let is_current_app = self.main_is_app_bundle
                 && macos_handler_matches_current(
@@ -100,15 +101,7 @@ mod live {
                     self.main_path.as_deref(),
                     self.main_id.as_deref(),
                 );
-            UrlSchemeStatus {
-                handler: Some(UrlSchemeHandler {
-                    name: self.handler_name,
-                    path: self.handler_path,
-                    id: self.handler_id,
-                    is_current_app,
-                }),
-                can_claim: self.can_claim,
-            }
+            UrlSchemeStatus::from_parts(Some(UrlSchemeHandler::from_parts(self.handler_name, self.handler_path, self.handler_id, is_current_app)), self.can_claim)
         }
     }
 
@@ -119,14 +112,19 @@ mod live {
         if bundle.is_null() {
             return MainBundleInfo { path: None, id: None, url: None, is_app_bundle: false };
         }
-        // SAFETY: `bundle` was verified non-null above.
-        let path: Option<Retained<NSString>> = unsafe { msg_send![bundle, bundlePath] };
-        // SAFETY: `bundle` was verified non-null above.
-        let id: Option<Retained<NSString>> = unsafe { msg_send![bundle, bundleIdentifier] };
-        // SAFETY: `bundle` was verified non-null above.
-        let url: Option<Retained<NSURL>> = unsafe { msg_send![bundle, bundleURL] };
-        let path_str = path.map(|p| p.to_string());
-        let id_str = id.map(|s| s.to_string()).filter(|s| !s.is_empty());
+        // SAFETY: `bundle` was verified non-null above; each getter returns `+0` or nil.
+        let (path, id, url) = unsafe {
+            let path_raw: *const AnyObject = msg_send![bundle, bundlePath];
+            let id_raw: *const AnyObject = msg_send![bundle, bundleIdentifier];
+            let url_raw: *mut NSURL = msg_send![bundle, bundleURL];
+            (
+                NSString::retain_ptr(path_raw),
+                NSString::retain_ptr(id_raw),
+                Retained::retain_raw(url_raw),
+            )
+        };
+        let path_str = path.map(|p| p.to_string_utf8());
+        let id_str = id.map(|s| s.to_string_utf8()).filter(|s| !s.is_empty());
         let is_app_bundle = path_str.as_deref().is_some_and(|p| p.ends_with(".app"))
             && id_str.is_some()
             && url.is_some();
@@ -141,29 +139,33 @@ mod live {
     /// SAFETY: `workspace` must be a valid non-null `NSWorkspace` pointer on the main thread.
     unsafe fn workspace_supports_set_default(workspace: *mut AnyObject) -> bool {
         // SAFETY: `respondsToSelector:` is valid on any `NSObject`.
-        let responds: Bool = unsafe {
+        let responds: BOOL = unsafe {
             msg_send![
                 workspace,
                 respondsToSelector: sel!(setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:)
             ]
         };
-        responds.as_bool()
+        from_objc_bool(responds)
     }
 
     /// SAFETY: `bundle` must be a valid non-null `NSBundle` instance inside an `autoreleasepool`.
     unsafe fn read_bundle_display_name(bundle: &AnyObject) -> Option<String> {
         for key in ["CFBundleDisplayName", "CFBundleName"] {
             let ns_key = NSString::from_str(key);
-            // SAFETY: `objectForInfoDictionaryKey:` returns an optional plist object.
-            let obj: Option<Retained<AnyObject>> =
-                unsafe { msg_send![bundle, objectForInfoDictionaryKey: &*ns_key] };
+            // SAFETY: `objectForInfoDictionaryKey:` returns an optional `+0` plist object.
+            let obj: Option<Retained<AnyObject>> = unsafe {
+                let raw: *mut AnyObject =
+                    msg_send![bundle, objectForInfoDictionaryKey: ns_key.as_objc_ptr()];
+                Retained::retain_raw(raw)
+            };
             let Some(obj) = obj else { continue };
-            // SAFETY: `isKindOfClass:` checks dynamic class membership safely before casting.
-            let is_str: Bool = unsafe { msg_send![&*obj, isKindOfClass: class!(NSString)] };
-            if is_str.as_bool() {
+            // SAFETY: `isKindOfClass:` checks dynamic class membership safely before reading.
+            let is_str: BOOL = unsafe {
+                msg_send![obj.as_ptr(), isKindOfClass: std::ptr::from_ref(class!(NSString))]
+            };
+            if from_objc_bool(is_str) {
                 // SAFETY: `isKindOfClass: NSString` returned true above.
-                let ns_str: &NSString = unsafe { &*Retained::as_ptr(&obj).cast::<NSString>() };
-                let text = ns_str.to_string();
+                let text = unsafe { NSString::read_ptr(obj.as_ptr().cast_const()) };
                 if !text.trim().is_empty() {
                     return Some(text);
                 }
@@ -189,12 +191,15 @@ mod live {
             main.is_app_bundle && unsafe { workspace_supports_set_default(workspace) };
 
         let probe_str = NSString::from_str(&format!("{scheme}:"));
-        let Some(probe_url) = NSURL::URLWithString(&probe_str) else {
+        let Some(probe_url) = NSURL::with_string(&probe_str) else {
             return Err(UrlSchemeError::Invalid);
         };
-        // SAFETY: `URLForApplicationToOpenURL:` takes a valid `NSURL` and returns an optional `NSURL`.
-        let app_url: Option<Retained<NSURL>> =
-            unsafe { msg_send![workspace, URLForApplicationToOpenURL: &*probe_url] };
+        // SAFETY: `URLForApplicationToOpenURL:` takes a valid `NSURL` and returns an optional `+0` `NSURL`.
+        let app_url: Option<Retained<NSURL>> = unsafe {
+            let raw: *mut NSURL =
+                msg_send![workspace, URLForApplicationToOpenURL: probe_url.as_ptr()];
+            Retained::retain_raw(raw)
+        };
         let Some(app_url) = app_url else {
             return Ok(RawStatusSnapshot {
                 handler_name: None,
@@ -209,22 +214,27 @@ mod live {
         };
 
         let path = app_url
-            .filePathURL()
+            .file_path_url()
             .and_then(|u| u.path())
             .or_else(|| app_url.path())
-            .map(|p| PathBuf::from(p.to_string()));
+            .map(|p| PathBuf::from(p.to_string_utf8()));
 
-        // SAFETY: `bundleWithURL:` returns an optional `NSBundle` for a file URL.
-        let app_bundle: Option<Retained<AnyObject>> =
-            unsafe { msg_send![class!(NSBundle), bundleWithURL: &*app_url] };
+        // SAFETY: `bundleWithURL:` returns an optional `+0` `NSBundle` for a file URL.
+        let app_bundle: Option<Retained<AnyObject>> = unsafe {
+            let raw: *mut AnyObject = msg_send![class!(NSBundle), bundleWithURL: app_url.as_ptr()];
+            Retained::retain_raw(raw)
+        };
         let (name, id) = match app_bundle {
             Some(bundle) => {
-                // SAFETY: `bundle` is a live `NSBundle`.
-                let id: Option<Retained<NSString>> = unsafe { msg_send![&*bundle, bundleIdentifier] };
+                // SAFETY: `bundle` is a live `NSBundle`; `bundleIdentifier` returns `+0` or nil.
+                let id = unsafe {
+                    let raw: *const AnyObject = msg_send![bundle.as_ptr(), bundleIdentifier];
+                    NSString::retain_ptr(raw)
+                };
                 // SAFETY: `bundle` is a live `NSBundle`.
                 let name = unsafe { read_bundle_display_name(&bundle) }
                     .or_else(|| path.as_deref().and_then(bundle_name_from_path));
-                (name, id.map(|s| s.to_string()).filter(|s| !s.is_empty()))
+                (name, id.map(|s| s.to_string_utf8()).filter(|s| !s.is_empty()))
             }
             None => (path.as_deref().and_then(bundle_name_from_path), None),
         };
@@ -243,7 +253,7 @@ mod live {
 
     pub(in super::super) fn status(scheme: String, reply: Reply<UrlSchemeStatus>) {
         // SAFETY: runs on the UI (main) thread, which AppKit's `NSWorkspace` requires.
-        let raw = autoreleasepool(|_| unsafe { query_raw_status(&scheme) });
+        let raw = autoreleasepool(|| unsafe { query_raw_status(&scheme) });
         let snapshot = match raw {
             Ok(s) => s,
             Err(e) => {
@@ -265,57 +275,68 @@ mod live {
     }
 
     pub(in super::super) fn register(scheme: String, reply: Reply<()>) {
-        // SAFETY: runs on the UI (main) thread; `NSWorkspace` copies the completion block.
-        autoreleasepool(|_| unsafe {
+        autoreleasepool(|| {
             let unsupported = |why: &str| reply.send(Err(UrlSchemeError::Unsupported(why.into())));
-            let main = main_bundle_info();
+            // SAFETY: runs on the UI (main) thread inside an `autoreleasepool`.
+            let main = unsafe { main_bundle_info() };
             let Some(url) = main.url.filter(|_| main.is_app_bundle) else {
                 return unsupported(
                     "the app isn't running from an .app bundle with a bundle identifier",
                 );
             };
-            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            // SAFETY: `NSWorkspace.sharedWorkspace` returns the process singleton or null.
+            let workspace: *mut AnyObject = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
             if workspace.is_null() {
                 return unsupported("NSWorkspace unavailable");
             }
-            if !workspace_supports_set_default(workspace) {
+            // SAFETY: `workspace` is non-null on the main thread.
+            if !unsafe { workspace_supports_set_default(workspace) } {
                 return unsupported("needs macOS 12 or later");
             }
             let ns_scheme = NSString::from_str(&scheme);
             let answer = reply.clone();
-            let done = block2::RcBlock::new(move |error: *mut NSError| {
-                answer.send(match error.as_ref() {
-                    Some(e) => Err(UrlSchemeError::Failed(e.localizedDescription().to_string())),
+            let done = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: AppKit passes null on success or a live `NSError *` on failure.
+                let res = match unsafe { error.as_ref() } {
+                    Some(e) => Err(UrlSchemeError::Failed(e.localized_description().to_string_utf8())),
                     None => Ok(()),
-                });
+                };
+                answer.send(res);
             });
-            let _: () = msg_send![
-                workspace,
-                setDefaultApplicationAtURL: &*url,
-                toOpenURLsWithScheme: &*ns_scheme,
-                completionHandler: &*done
-            ];
+            // SAFETY: `workspace` responded to `setDefaultApplicationAtURL:toOpenURLsWithScheme:completionHandler:`
+            // above and copies `done` before invoking it asynchronously.
+            unsafe {
+                let _: () = msg_send![
+                    workspace,
+                    setDefaultApplicationAtURL: url.as_ptr(),
+                    toOpenURLsWithScheme: ns_scheme.as_objc_ptr(),
+                    completionHandler: done.as_ptr()
+                ];
+            }
         });
     }
 
     pub(in super::super) fn claim(scheme: String, reply: Reply<UrlSchemeRestoreToken>) {
-        // SAFETY: runs on the UI (main) thread; snapshots prior handler before claiming.
-        autoreleasepool(|_| unsafe {
+        autoreleasepool(|| {
             let unsupported = |why: &str| reply.send(Err(UrlSchemeError::Unsupported(why.into())));
-            let main = main_bundle_info();
+            // SAFETY: runs on the UI (main) thread inside an `autoreleasepool`.
+            let main = unsafe { main_bundle_info() };
             let Some(url) = main.url.filter(|_| main.is_app_bundle) else {
                 return unsupported(
                     "the app isn't running from an .app bundle with a bundle identifier",
                 );
             };
-            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            // SAFETY: `NSWorkspace.sharedWorkspace` returns the process singleton or null.
+            let workspace: *mut AnyObject = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
             if workspace.is_null() {
                 return unsupported("NSWorkspace unavailable");
             }
-            if !workspace_supports_set_default(workspace) {
+            // SAFETY: `workspace` is non-null on the main thread.
+            if !unsafe { workspace_supports_set_default(workspace) } {
                 return unsupported("needs macOS 12 or later");
             }
-            let previous_app_path = query_raw_status(&scheme)
+            // SAFETY: runs on the UI (main) thread inside an `autoreleasepool`.
+            let previous_app_path = unsafe { query_raw_status(&scheme) }
                 .ok()
                 .filter(|s| s.has_handler)
                 .and_then(|s| s.handler_path)
@@ -332,18 +353,23 @@ mod live {
             };
             let ns_scheme = NSString::from_str(&scheme);
             let answer = reply.clone();
-            let done = block2::RcBlock::new(move |error: *mut NSError| {
-                answer.send(match error.as_ref() {
-                    Some(e) => Err(UrlSchemeError::Failed(e.localizedDescription().to_string())),
+            let done = RcBlock::new(move |error: *mut NSError| {
+                // SAFETY: AppKit passes null on success or a live `NSError *` on failure.
+                let res = match unsafe { error.as_ref() } {
+                    Some(e) => Err(UrlSchemeError::Failed(e.localized_description().to_string_utf8())),
                     None => Ok(token.clone()),
-                });
+                };
+                answer.send(res);
             });
-            let _: () = msg_send![
-                workspace,
-                setDefaultApplicationAtURL: &*url,
-                toOpenURLsWithScheme: &*ns_scheme,
-                completionHandler: &*done
-            ];
+            // SAFETY: `workspace` responded to the selector above and copies `done`.
+            unsafe {
+                let _: () = msg_send![
+                    workspace,
+                    setDefaultApplicationAtURL: url.as_ptr(),
+                    toOpenURLsWithScheme: ns_scheme.as_objc_ptr(),
+                    completionHandler: done.as_ptr()
+                ];
+            }
         });
     }
 
@@ -354,48 +380,56 @@ mod live {
         prev_path: String,
         reply: Reply<UrlSchemeRestore>,
     ) {
-        autoreleasepool(|_| {
-            let block = block2::RcBlock::new(move || {
-                // SAFETY: executes on `NSOperationQueue.mainQueue`, which AppKit requires.
-                autoreleasepool(|_| unsafe {
+        autoreleasepool(|| {
+            let block = RcBlock::new(move || {
+                autoreleasepool(|| {
+                    // SAFETY: executes on `NSOperationQueue.mainQueue`, which AppKit requires.
                     let workspace: *mut AnyObject =
-                        msg_send![class!(NSWorkspace), sharedWorkspace];
+                        unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
                     if workspace.is_null() {
                         reply.send(Err(UrlSchemeError::Unsupported(
                             "NSWorkspace unavailable".into(),
                         )));
                         return;
                     }
-                    if !workspace_supports_set_default(workspace) {
+                    // SAFETY: `workspace` is non-null on the main thread.
+                    if !unsafe { workspace_supports_set_default(workspace) } {
                         reply.send(Err(UrlSchemeError::Unsupported(
                             "needs macOS 12 or later".into(),
                         )));
                         return;
                     }
-                    let target_url =
-                        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&prev_path), true);
+                    let target_url = NSURL::file_url_with_path_is_directory(
+                        &NSString::from_str(&prev_path),
+                        true,
+                    );
                     let ns_scheme = NSString::from_str(&scheme);
                     let answer = reply.clone();
-                    let done = block2::RcBlock::new(move |error: *mut NSError| {
-                        answer.send(match error.as_ref() {
-                            Some(e) => {
-                                Err(UrlSchemeError::Failed(e.localizedDescription().to_string()))
-                            }
+                    let done = RcBlock::new(move |error: *mut NSError| {
+                        // SAFETY: AppKit passes null on success or a live `NSError *` on failure.
+                        let res = match unsafe { error.as_ref() } {
+                            Some(e) => Err(UrlSchemeError::Failed(
+                                e.localized_description().to_string_utf8(),
+                            )),
                             None => Ok(UrlSchemeRestore::Restored),
-                        });
+                        };
+                        answer.send(res);
                     });
-                    let _: () = msg_send![
-                        workspace,
-                        setDefaultApplicationAtURL: &*target_url,
-                        toOpenURLsWithScheme: &*ns_scheme,
-                        completionHandler: &*done
-                    ];
+                    // SAFETY: `workspace` responded to the selector above and copies `done`.
+                    unsafe {
+                        let _: () = msg_send![
+                            workspace,
+                            setDefaultApplicationAtURL: target_url.as_ptr(),
+                            toOpenURLsWithScheme: ns_scheme.as_objc_ptr(),
+                            completionHandler: done.as_ptr()
+                        ];
+                    }
                 });
             });
-            let main = NSOperationQueue::mainQueue();
+            let main = NSOperationQueue::main_queue();
             // SAFETY: `block` captures only `Send` values (`String`, `Reply`) and dispatches
             // AppKit `NSWorkspace` work onto `NSOperationQueue.mainQueue`.
-            unsafe { main.addOperationWithBlock(&block) };
+            unsafe { main.add_operation_with_block(&block) };
         });
     }
 
@@ -423,7 +457,7 @@ mod live {
 
         // Step 1 (UI thread, zero filesystem I/O): snapshot current AppKit handler metadata.
         // SAFETY: runs on the UI (main) thread, which AppKit's `NSWorkspace` requires.
-        let snapshot = match autoreleasepool(|_| unsafe { query_raw_status(&scheme) }) {
+        let snapshot = match autoreleasepool(|| unsafe { query_raw_status(&scheme) }) {
             Ok(s) => s,
             Err(e) => {
                 reply.send(Err(e));

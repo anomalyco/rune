@@ -177,3 +177,105 @@ fn turned_layer_inside_a_turned_layer_turns_twice() {
     let layer = turned(r, FRAC_PI_2, [4.0, 32.0], &inner);
     assert!(painted(&layer).unwrap() == painted(&[rect([48.0, 16.0, 10.0, 8.0], RED)]).unwrap(), "the inner turn's frame is its parent's");
 }
+
+#[test]
+fn quarter_rejects_large_non_quarter_angles_and_non_finite_pivots_while_keeping_multi_turns() {
+    use std::f32::consts::{PI, TAU};
+    use super::super::super::bin::quarter;
+    use crate::render::{Blend, LayerSpec};
+
+    let pivot = [4.0, 8.0];
+    let mk = |angle: f32, p: [f32; 2]| {
+        Instance::begin_layer([0.0, 0.0, 16.0, 16.0], NO_CLIP, LayerSpec::default()).turned(angle, p)
+    };
+    for (angle, want) in [
+        (FRAC_PI_2, [0.0, 1.0]),
+        (PI, [-1.0, 0.0]),
+        (-FRAC_PI_2, [0.0, -1.0]),
+        (TAU, [1.0, 0.0]),
+        (5.0 * FRAC_PI_2, [0.0, 1.0]),
+        (-3.0 * FRAC_PI_2, [0.0, 1.0]),
+        (100.0 * FRAC_PI_2, [1.0, 0.0]),
+        (-102.0 * FRAC_PI_2, [-1.0, 0.0]),
+    ] {
+        assert_eq!(quarter(&mk(angle, pivot)), Some((want, pivot)), "angle={angle}");
+    }
+    for angle in [
+        0.0, -0.0, FRAC_PI_2 + 2.0e-4, 1.0e8, -1.0e8, 1.0e20, 1.0e30,
+        f32::MAX, f32::MIN, f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+    ] {
+        assert_eq!(quarter(&mk(angle, pivot)), None, "angle={angle}");
+    }
+    for bad_pivot in [[f32::NAN, 0.0], [0.0, f32::NAN], [f32::INFINITY, 0.0], [0.0, f32::NEG_INFINITY]] {
+        assert_eq!(quarter(&mk(FRAC_PI_2, bad_pivot)), None, "pivot={bad_pivot:?}");
+    }
+    let mut cached = mk(FRAC_PI_2, pivot);
+    cached.params[3] = 1.0;
+    assert_eq!(quarter(&cached), None);
+    let add = Instance::begin_layer(
+        [0.0, 0.0, 16.0, 16.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..Default::default() },
+    ).turned(FRAC_PI_2, pivot);
+    assert_eq!(quarter(&add), None);
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    for bad in [
+        turned([16.0, 24.0, 32.0, 16.0], 1.0e8, pivot, &[rect([16.0, 24.0, 32.0, 16.0], RED)]),
+        turned([16.0, 24.0, 32.0, 16.0], FRAC_PI_2, [f32::NAN, 0.0], &[rect([16.0, 24.0, 32.0, 16.0], RED)]),
+    ] {
+        assert_eq!(Scene::new(&bad, &atlas, &images, SIZE, CLEAR).needs_gpu(), Some(NeedsGpu::TurnedLayer));
+    }
+}
+
+#[test]
+fn turned_layer_handles_nan_or_overshoot_opacity_and_extreme_pivots_without_overflow() {
+    use super::super::Spawn;
+    use super::super::super::bin::{Layer, Show, Turn, plan_layers};
+    use super::super::super::effect::{CpuEffectScratch, prerender_one_effect_layer};
+    use crate::render::BlendMode;
+
+    let r = [16.0, 24.0, 32.0, 16.0];
+    let dim = [0.4, 0.0, 0.0, 0.4];
+    let clear = painted(&[]).unwrap();
+    let full = turned(r, FRAC_PI_2, [32.0, 32.0], &[rect(r, dim)]);
+    let full_px = painted(&full).unwrap();
+
+    for op in [f32::NAN, -0.5, f32::NEG_INFINITY] {
+        let mut layer = full.clone();
+        layer[0].fill[3] = op;
+        let (plans, _) = plan_layers(&layer, SIZE);
+        assert_eq!(plans[0].show, Show::Hidden, "opacity={op}");
+        assert!(painted(&layer).unwrap() == clear, "opacity={op}");
+    }
+    for op in [2.5, f32::INFINITY] {
+        let mut layer = full.clone();
+        layer[0].fill[3] = op;
+        assert!(painted(&layer).unwrap() == full_px, "opacity={op}");
+    }
+    let far = [2.0e8, 2.0e8 - 96.0, 64.0, 96.0];
+    for (bounds, pivot) in [(far, [2.0e8, 0.0]), (r, [1.0e12, 1.0e12]), (r, [f32::MAX, -f32::MAX])] {
+        let layer = turned(bounds, FRAC_PI_2, pivot, &[rect(bounds, RED)]);
+        let (plans, _) = plan_layers(&layer, SIZE);
+        assert_eq!(plans[0].show, Show::Hidden, "pivot={pivot:?}");
+        assert!(painted(&layer).unwrap() == clear, "pivot={pivot:?}");
+    }
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(&full, &atlas, &images, SIZE, CLEAR);
+    let mut scratch = CpuEffectScratch::default();
+    for bad in [
+        [i32::MIN, 0, i32::MAX, 4],
+        [0, 0, i32::MAX, i32::MAX],
+        #[cfg(target_pointer_width = "32")]
+        [0, 0, 1 << 29, 1],
+    ] {
+        let layer = Layer {
+            begin: 0, end: 2, show: Show::Render, bounds: bad, vis: bad, edges: bad,
+            additive: false, blend_mode: BlendMode::Normal, hole: [0.0; 4],
+            turn: Some(Turn { cs: [0.0, 1.0], pivot: [32.0, 32.0], target: bad }),
+            cache: None, cache_ref: None, cpu_effect: false,
+        };
+        assert!(super::prerender_one(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
+        assert!(prerender_one_effect_layer(&scene, layer, &Spawn(1), &Spawn(1), &mut scratch, None).is_none());
+    }
+}

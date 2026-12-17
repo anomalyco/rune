@@ -2,10 +2,10 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
 use std::ptr::NonNull;
 
-use xkbcommon_dl::{
+use rune_xkb::{
     self as xkb, xkb_keycode_t, xkb_keysym_t, xkb_layout_index_t, xkb_mod_mask_t, xkb_state,
     xkb_state_component,
 };
@@ -14,7 +14,7 @@ use crate::keyboard::{ModifiersState, SmolStr};
 
 #[cfg(feature = "x11")]
 use super::xkbxh;
-use super::{XkbKeymap, make_string_with, xkbh};
+use super::{Keycode, Keysym, XkbKeymap, make_string_with, read_utf8_snprintf, xkbh};
 
 /// Resolved real-modifier bitmasks for virtual modifiers (`Alt`, `Super`, `Hyper`, `Meta`,
 /// `AltGraph`, `ScrollLock`) computed by forward-probing a fresh `xkb_state`.
@@ -111,19 +111,26 @@ impl ResolvedModMasks {
     }
 }
 
+/// Owned `xkb_state` handle paired with a retained reference to its [`XkbKeymap`].
 #[derive(Debug)]
-pub(crate) struct XkbState {
+pub struct XkbState {
+    keymap: XkbKeymap,
     state: NonNull<xkb_state>,
     modifiers: ModifiersState,
     mod_masks: ResolvedModMasks,
 }
 
 impl XkbState {
-    #[cfg(feature = "wayland")]
-    pub(crate) fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
+    /// Creates a new `xkb_state` from `keymap`.
+    pub fn new(keymap: &XkbKeymap) -> Option<Self> {
         // SAFETY: `keymap.as_ptr()` is a valid live `xkb_keymap`.
         let state = NonNull::new(unsafe { (xkbh().xkb_state_new)(keymap.as_ptr()) })?;
         Some(Self::new_inner(state, keymap))
+    }
+
+    #[cfg(feature = "wayland")]
+    pub(crate) fn new_wayland(keymap: &XkbKeymap) -> Option<Self> {
+        Self::new(keymap)
     }
 
     #[cfg(feature = "x11")]
@@ -141,9 +148,82 @@ impl XkbState {
 
     fn new_inner(state: NonNull<xkb_state>, keymap: &XkbKeymap) -> Self {
         let mod_masks = ResolvedModMasks::from_keymap(keymap);
-        let mut this = Self { state, modifiers: ModifiersState::empty(), mod_masks };
+        let mut this = Self {
+            keymap: keymap.clone(),
+            state,
+            modifiers: ModifiersState::empty(),
+            mod_masks,
+        };
         this.reload_modifiers();
         this
+    }
+
+    /// Returns the retained [`XkbKeymap`] backing this state.
+    #[inline]
+    pub fn keymap(&self) -> &XkbKeymap {
+        &self.keymap
+    }
+
+    /// Updates modifier and layout masks directly (`xkb_state_update_mask`).
+    pub fn update_mask(
+        &mut self,
+        depressed_mods: u32,
+        latched_mods: u32,
+        locked_mods: u32,
+        depressed_layout: u32,
+        latched_layout: u32,
+        locked_layout: u32,
+    ) {
+        self.update_modifiers(
+            depressed_mods,
+            latched_mods,
+            locked_mods,
+            depressed_layout,
+            latched_layout,
+            locked_layout,
+        );
+    }
+
+    /// Serializes modifier bits matching `components`.
+    pub fn serialize_mods(&self, components: xkb_state_component) -> u32 {
+        // SAFETY: `self.state` is a live `xkb_state`.
+        unsafe { (xkbh().xkb_state_serialize_mods)(self.state.as_ptr(), components) }
+    }
+
+    /// Returns whether modifier `name` is active in `components`.
+    pub fn mod_name_is_active(&self, name: &CStr, components: xkb_state_component) -> bool {
+        // SAFETY: `self.state` is live and `name` is NUL-terminated.
+        unsafe {
+            (xkbh().xkb_state_mod_name_is_active)(self.state.as_ptr(), name.as_ptr(), components)
+                == 1
+        }
+    }
+
+    /// Returns whether LED index `idx` is active (`false` if invalid).
+    pub fn led_index_is_active(&self, idx: u32) -> bool {
+        // SAFETY: `self.state` is live; libxkbcommon returns 1 if active, 0 if inactive, -1 if invalid.
+        unsafe { (xkbh().xkb_state_led_index_is_active)(self.state.as_ptr(), idx) == 1 }
+    }
+
+    /// Returns the active layout index for `key`.
+    pub fn key_get_layout(&self, key: Keycode) -> u32 {
+        // SAFETY: `self.state` is a valid live `xkb_state`.
+        unsafe { (xkbh().xkb_state_key_get_layout)(self.state.as_ptr(), key.raw()) }
+    }
+
+    /// Returns the single resolved [`Keysym`] for `key`.
+    pub fn key_get_one_sym(&self, key: Keycode) -> Keysym {
+        // SAFETY: `self.state` is a valid live `xkb_state`.
+        Keysym::new(unsafe { (xkbh().xkb_state_key_get_one_sym)(self.state.as_ptr(), key.raw()) })
+    }
+
+    /// Returns the UTF-8 string produced by `key` in the current state (empty if none).
+    pub fn key_get_utf8(&self, key: Keycode) -> String {
+        read_utf8_snprintf(|ptr, len| {
+            // SAFETY: `self.state` is live; `read_utf8_snprintf` passes a writable buffer.
+            unsafe { (xkbh().xkb_state_key_get_utf8)(self.state.as_ptr(), key.raw(), ptr, len) }
+        })
+        .unwrap_or_default()
     }
 
     pub(crate) fn get_one_sym_raw(&mut self, keycode: xkb_keycode_t) -> xkb_keysym_t {
@@ -207,17 +287,17 @@ impl XkbState {
             )
         };
         let mut mods = ModifiersState::empty();
-        mods.set(ModifiersState::CONTROL, self.mod_name_is_active(xkb::XKB_MOD_NAME_CTRL));
+        mods.set(ModifiersState::CONTROL, self.mod_bytes_active(xkb::XKB_MOD_NAME_CTRL));
         mods.set(ModifiersState::ALT, ResolvedModMasks::active(self.mod_masks.alt, effective));
-        mods.set(ModifiersState::SHIFT, self.mod_name_is_active(xkb::XKB_MOD_NAME_SHIFT));
-        mods.set(ModifiersState::CAPS_LOCK, self.mod_name_is_active(xkb::XKB_MOD_NAME_CAPS));
+        mods.set(ModifiersState::SHIFT, self.mod_bytes_active(xkb::XKB_MOD_NAME_SHIFT));
+        mods.set(ModifiersState::CAPS_LOCK, self.mod_bytes_active(xkb::XKB_MOD_NAME_CAPS));
         mods.set(
             ModifiersState::SUPER,
             ResolvedModMasks::active(self.mod_masks.super_mod, effective),
         );
         mods.set(ModifiersState::HYPER, ResolvedModMasks::active(self.mod_masks.hyper, effective));
         mods.set(ModifiersState::XKB_META, ResolvedModMasks::active(self.mod_masks.meta, effective));
-        mods.set(ModifiersState::NUM_LOCK, self.mod_name_is_active(xkb::XKB_MOD_NAME_NUM));
+        mods.set(ModifiersState::NUM_LOCK, self.mod_bytes_active(xkb::XKB_MOD_NAME_NUM));
         mods.set(
             ModifiersState::SCROLL_LOCK,
             ResolvedModMasks::active(self.mod_masks.scroll_lock, effective),
@@ -229,7 +309,7 @@ impl XkbState {
         self.modifiers = mods;
     }
 
-    fn mod_name_is_active(&self, name: &[u8]) -> bool {
+    fn mod_bytes_active(&self, name: &[u8]) -> bool {
         // SAFETY: `self.state` is live and `name` is a static NUL-terminated XKB mod name.
         unsafe {
             (xkbh().xkb_state_mod_name_is_active)(

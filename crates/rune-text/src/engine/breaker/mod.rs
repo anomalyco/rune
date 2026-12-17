@@ -5,18 +5,24 @@
 #![forbid(unsafe_code)]
 
 pub mod align;
+pub mod glyph_masks;
+pub(crate) mod splice;
+mod step;
 
-use std::ops::Range;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::bidi::reorder_visual;
 use super::shaped::{LogicalItem, ShapedParagraph};
 use super::spans::{SPAN_FLAG_VA_BOTTOM, SPAN_FLAG_VA_TOP};
-use super::unicode::Whitespace;
 use super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
 
 pub use align::{FitLine, TotalFitConfig};
+pub use glyph_masks::{
+    BrokenGlyph, BrokenRunMeta, LARGE_BROKEN_GLYPH_ID, MASK_COLOR, MASK_EMPTY, MASK_PLACED,
+    MASK_UNKNOWN, MAX_INLINE_GLYPHS, MaskEpochStamp, PackedMask,
+};
 
 /// Compact `24 B` hot per-line record in [`BrokenParagraph::lines`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -137,6 +143,7 @@ const _: () = assert!(std::mem::size_of::<BreakerCursor>() == 48);
 
 const BC_HAS_CONTENT: u32 = 1 << 0;
 const BC_TEXT_WRAP: u32 = 1 << 1;
+const BC_NO_BREAK_AFTER: u32 = 1 << 2;
 
 impl BreakerCursor {
     fn reset_for_line(&mut self, shaped: &ShapedParagraph) {
@@ -170,6 +177,8 @@ impl BreakerCursor {
     #[inline] fn has_content(self) -> bool { (self.flags & BC_HAS_CONTENT) != 0 }
     #[inline] fn text_wrap(self) -> bool { (self.flags & BC_TEXT_WRAP) != 0 }
     #[inline] fn set_text_wrap(&mut self, v: bool) { if v { self.flags |= BC_TEXT_WRAP; } else { self.flags &= !BC_TEXT_WRAP; } }
+    #[inline] fn no_break_after(self) -> bool { (self.flags & BC_NO_BREAK_AFTER) != 0 }
+    #[inline] fn set_no_break_after(&mut self, v: bool) { if v { self.flags |= BC_NO_BREAK_AFTER; } else { self.flags &= !BC_NO_BREAK_AFTER; } }
 }
 
 /// Parameters controlling Stage-2 line breaking and alignment.
@@ -197,11 +206,45 @@ impl Default for BreakParams<'_> {
     }
 }
 
+/// Per-line constraint returned by a caller-supplied callback during [`BrokenParagraph::rebreak_into_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct LineConstraint {
+    pub line_x: f32,
+    pub break_max: f32,
+    pub align_width: Option<f32>,
+    pub indent: f32,
+    pub char_cap: Option<u32>,
+}
+
+impl Default for LineConstraint {
+    fn default() -> Self {
+        Self {
+            line_x: 0.0,
+            break_max: f32::MAX,
+            align_width: None,
+            indent: 0.0,
+            char_cap: None,
+        }
+    }
+}
+
 /// Reusable scratch buffer for Stage-2 breaking.
 #[derive(Default)]
 pub struct BreakerScratch {
     raw_items: Vec<PendingItem>,
     sub_slices: Vec<(u32, u32, u32)>,
+    inline_bytes: Vec<u32>,
+}
+
+impl BreakerScratch {
+    pub(super) fn clear_and_shrink(&mut self) {
+        self.raw_items.clear();
+        self.raw_items.shrink_to(0);
+        self.sub_slices.clear();
+        self.sub_slices.shrink_to(0);
+        self.inline_bytes.clear();
+        self.inline_bytes.shrink_to(0);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +265,22 @@ pub struct BrokenParagraph {
     pub line_extras: Vec<LineExtra>,
     /// Lossless overflow table for lines with `>= u16::MAX` visual items `(line_idx, item_len)`.
     pub large_line_item_lens: Vec<(u32, u32)>,
+    /// Per-line `(glyph_start, glyph_end)` ranges into `broken_glyphs` / `glyph_masks`.
+    pub line_glyph_ranges: Vec<(u32, u32)>,
+    /// Per-run emission metadata (`16 B` each, referencing `shaped.runs` directly).
+    pub broken_runs: Vec<BrokenRunMeta>,
+    /// Inline `16 B` glyph pen records populated during `rebreak_inner` (`<= 32,768` glyphs).
+    pub broken_glyphs: Vec<BrokenGlyph>,
+    /// Inline `8 B` `Cell<PackedMask>` atlas-mask slots 1:1 with `broken_glyphs`.
+    pub glyph_masks: Vec<Cell<PackedMask>>,
+    /// Sparse `(glyph_idx, full_id)` overflow table for glyph IDs `>= u16::MAX`.
+    pub large_broken_glyph_ids: Vec<(u32, u32)>,
+    /// `104 B` `Cell<MaskEpochStamp>` validating `glyph_masks` across owner/atlas/color/scale changes.
+    pub mask_stamp: Cell<MaskEpochStamp>,
+    /// Inline monotonic `LayoutId` (`0` when unstamped), replacing `LayoutIds` address hashing.
+    pub(crate) layout_id: Cell<u64>,
+    /// Stamped `shape_key` from `TextSystem::layouts` (`0` when unstamped or uncached).
+    pub(crate) cache_shape_key: Cell<u64>,
     pub width: f32,
     pub full_width: f32,
     pub height: f32,
@@ -229,35 +288,41 @@ pub struct BrokenParagraph {
     pub max_width: Option<f32>,
 }
 
+impl Clone for BrokenParagraph {
+    fn clone(&self) -> Self {
+        Self {
+            shaped: Arc::clone(&self.shaped),
+            lines: self.lines.clone(),
+            line_byte_ranges: self.line_byte_ranges.clone(),
+            items: self.items.clone(),
+            glyph_slices: self.glyph_slices.clone(),
+            line_extras: self.line_extras.clone(),
+            large_line_item_lens: self.large_line_item_lens.clone(),
+            line_glyph_ranges: self.line_glyph_ranges.clone(),
+            broken_runs: self.broken_runs.clone(),
+            broken_glyphs: self.broken_glyphs.clone(),
+            glyph_masks: self.glyph_masks.clone(),
+            large_broken_glyph_ids: self.large_broken_glyph_ids.clone(),
+            mask_stamp: Cell::new(self.mask_stamp.get()),
+            // A cloned paragraph is a distinct instance; never inherit the source's LayoutId.
+            layout_id: Cell::new(0),
+            cache_shape_key: Cell::new(0),
+            width: self.width,
+            full_width: self.full_width,
+            height: self.height,
+            alignment: self.alignment,
+            max_width: self.max_width,
+        }
+    }
+}
+
+impl Default for BrokenParagraph {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl BrokenParagraph {
-    #[inline] pub fn is_rtl(&self) -> bool { self.shaped.base_level.is_rtl() }
-    #[inline] pub fn line_count(&self) -> usize { self.lines.len() }
-
-    /// Lossless item range in `self.items` for line `line_idx`.
-    #[inline]
-    pub fn line_item_range(&self, line_idx: usize) -> Range<usize> {
-        let rec = self.lines[line_idx];
-        let start = rec.item_start as usize;
-        let len = if rec.item_len < u16::MAX {
-            usize::from(rec.item_len)
-        } else {
-            self.large_line_item_lens
-                .binary_search_by_key(&(line_idx as u32), |&(li, _)| li)
-                .map_or(usize::from(rec.item_len), |p| self.large_line_item_lens[p].1 as usize)
-        };
-        start..(start + len)
-    }
-
-    pub fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.lines.capacity() * std::mem::size_of::<LineRecord>()
-            + self.line_byte_ranges.capacity() * std::mem::size_of::<(u32, u32)>()
-            + self.items.capacity() * std::mem::size_of::<VisualItem>()
-            + self.glyph_slices.capacity() * std::mem::size_of::<GlyphSliceRecord>()
-            + self.line_extras.capacity() * std::mem::size_of::<LineExtra>()
-            + self.large_line_item_lens.capacity() * std::mem::size_of::<(u32, u32)>()
-    }
-
     /// Re-breaks `shaped` directly into `self`, reusing all `Vec` capacities with zero heap
     /// allocations once warm.
     pub fn rebreak_into(
@@ -266,6 +331,30 @@ impl BrokenParagraph {
         params: &BreakParams<'_>,
         scratch: &mut BreakerScratch,
     ) {
+        self.rebreak_inner(shaped, params, scratch, None::<fn(usize, usize) -> LineConstraint>);
+    }
+
+    /// Re-breaks `shaped` directly into `self` with per-line constraints (for indented blocks,
+    /// `LineLayout`, pretty wrapping, and multi-pass pill/span-box fixup).
+    pub fn rebreak_into_with(
+        &mut self,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+        scratch: &mut BreakerScratch,
+        constraint_for: impl FnMut(usize, usize) -> LineConstraint,
+    ) {
+        self.rebreak_inner(shaped, params, scratch, Some(constraint_for));
+    }
+
+    fn rebreak_inner<F: FnMut(usize, usize) -> LineConstraint>(
+        &mut self,
+        shaped: Arc<ShapedParagraph>,
+        params: &BreakParams<'_>,
+        scratch: &mut BreakerScratch,
+        constraint_for: Option<F>,
+    ) {
+        self.layout_id.set(0);
+        self.cache_shape_key.set(0);
         self.shaped = shaped;
         self.lines.clear();
         self.line_byte_ranges.clear();
@@ -273,22 +362,15 @@ impl BrokenParagraph {
         self.glyph_slices.clear();
         self.line_extras.clear();
         self.large_line_item_lens.clear();
-        break_into_vecs(
-            &self.shaped,
-            params,
-            scratch,
-            &mut self.lines,
-            &mut self.line_byte_ranges,
-            &mut self.items,
-            &mut self.glyph_slices,
-            &mut self.line_extras,
-            &mut self.large_line_item_lens,
-            &mut self.width,
-            &mut self.full_width,
-            &mut self.height,
+        step::break_into_vecs(
+            &self.shaped, params, scratch, &mut self.lines, &mut self.line_byte_ranges,
+            &mut self.items, &mut self.glyph_slices, &mut self.line_extras,
+            &mut self.large_line_item_lens, &mut self.width, &mut self.full_width,
+            &mut self.height, constraint_for,
         );
         self.alignment = params.alignment;
         self.max_width = params.max_width;
+        self.populate_inline_glyphs(&mut scratch.inline_bytes);
     }
 }
 
@@ -298,35 +380,15 @@ pub fn break_paragraph(
     params: &BreakParams<'_>,
     scratch: &mut BreakerScratch,
 ) -> Rc<BrokenParagraph> {
-    let mut bp = BrokenParagraph {
-        shaped,
-        lines: Vec::new(),
-        line_byte_ranges: Vec::new(),
-        items: Vec::new(),
-        glyph_slices: Vec::new(),
-        line_extras: Vec::new(),
-        large_line_item_lens: Vec::new(),
-        width: 0.0,
-        full_width: 0.0,
-        height: 0.0,
-        alignment: params.alignment,
-        max_width: params.max_width,
-    };
-    break_into_vecs(
-        &bp.shaped,
-        params,
-        scratch,
-        &mut bp.lines,
-        &mut bp.line_byte_ranges,
-        &mut bp.items,
-        &mut bp.glyph_slices,
-        &mut bp.line_extras,
-        &mut bp.large_line_item_lens,
-        &mut bp.width,
-        &mut bp.full_width,
-        &mut bp.height,
-    );
+    let mut bp = BrokenParagraph::empty();
+    bp.rebreak_into(shaped, params, scratch);
     Rc::new(bp)
+}
+
+#[inline]
+fn intact_atom_boundaries(shaped: &ShapedParagraph, start: u32, end: u32) -> bool {
+    !shaped.clusters[start as usize].is_ligature_cont()
+        && shaped.clusters.get(end as usize).is_none_or(|c| !c.is_ligature_cont())
 }
 
 struct LineSink<'a> {
@@ -340,6 +402,8 @@ struct LineSink<'a> {
     line_y: f64,
     gap_cursor: usize,
     line_gaps: &'a [(usize, f64)],
+    isolate_cursor: align::IsolateCursor,
+    overlay_cursor: usize,
 }
 
 impl<'a> LineSink<'a> {
@@ -385,11 +449,13 @@ impl<'a> LineSink<'a> {
             if ii == end_item { break; }
             ii += 1;
         }
-        let line_range = if lo_byte == u32::MAX { (self.shaped.text_len, self.shaped.text_len) } else { (lo_byte, hi_byte) };
+        let has_text = lo_byte != u32::MAX;
+        let is_last_commit = matches!(reason, BreakReason::None);
+        let line_range = if !has_text { (self.shaped.text_len, self.shaped.text_len) } else { (lo_byte, hi_byte) };
         let para_level = self.shaped.paragraph_level_at_byte(line_range.0);
 
         // Apply line-local UAX #9 Rule L1 BEFORE hanging whitespace & L2 visual reorder.
-        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level);
+        let needs_reorder = align::apply_line_l1(self.shaped, &mut scratch.raw_items, para_level, matches!(reason, BreakReason::Regular | BreakReason::Emergency), &mut self.isolate_cursor);
 
         let overflow = match reason {
             BreakReason::Regular | BreakReason::Emergency => f32::INFINITY,
@@ -406,6 +472,8 @@ impl<'a> LineSink<'a> {
         }
 
         let vis_start = self.items.len() as u32;
+        let can_reuse_line_x =
+            !matches!(reason, BreakReason::Explicit) && scratch.raw_items.len() == 1;
         let mut vis_x = 0.0_f32;
         for &it in &scratch.raw_items {
             match it {
@@ -416,7 +484,27 @@ impl<'a> LineSink<'a> {
                 PendingItem::Text { run_idx, cluster_start, cluster_end, bidi_level } => {
                     let run = &self.shaped.runs[run_idx as usize];
                     if !run.has_multi_span() || self.shaped.cluster_style_indices.is_empty() {
-                        let adv = align::slice_advance(self.shaped, cluster_start as usize, cluster_end as usize);
+                        let adv = if can_reuse_line_x
+                            && intact_atom_boundaries(self.shaped, cluster_start, cluster_end)
+                        {
+                            let adv = cur.x;
+                            debug_assert_eq!(
+                                adv.to_bits(),
+                                align::slice_advance(
+                                    self.shaped,
+                                    cluster_start as usize,
+                                    cluster_end as usize,
+                                )
+                                .to_bits()
+                            );
+                            adv
+                        } else {
+                            align::slice_advance(
+                                self.shaped,
+                                cluster_start as usize,
+                                cluster_end as usize,
+                            )
+                        };
                         let slice_idx = self.glyph_slices.len() as u32;
                         let style_idx = self.shaped.cluster_style_index(run_idx as usize, cluster_start as usize);
                         self.glyph_slices.push(GlyphSliceRecord { run_index: run_idx, cluster_start, cluster_end });
@@ -439,8 +527,21 @@ impl<'a> LineSink<'a> {
                         if bidi_level.is_rtl() {
                             scratch.sub_slices.reverse();
                         }
+                        let reuse_sub_slice = can_reuse_line_x && scratch.sub_slices.len() == 1;
                         for &(ss, se, si) in &scratch.sub_slices {
-                            let adv = align::slice_advance(self.shaped, ss as usize, se as usize);
+                            let adv = if reuse_sub_slice
+                                && intact_atom_boundaries(self.shaped, ss, se)
+                            {
+                                let adv = cur.x;
+                                debug_assert_eq!(
+                                    adv.to_bits(),
+                                    align::slice_advance(self.shaped, ss as usize, se as usize)
+                                        .to_bits()
+                                );
+                                adv
+                            } else {
+                                align::slice_advance(self.shaped, ss as usize, se as usize)
+                            };
                             let slice_idx = self.glyph_slices.len() as u32;
                             self.glyph_slices.push(GlyphSliceRecord { run_index: run_idx, cluster_start: ss, cluster_end: se });
                             self.items.push(VisualItem::text_run(vis_x, adv, slice_idx, si, bidi_level));
@@ -448,6 +549,59 @@ impl<'a> LineSink<'a> {
                         }
                     }
                 }
+            }
+        }
+        if !self.shaped.runs.is_empty() && self.overlay_cursor < self.shaped.inline_boxes.len() {
+            let text_items_end = self.items.len();
+            while self.overlay_cursor < self.shaped.inline_boxes.len() {
+                let bi = self.overlay_cursor;
+                let sb = self.shaped.inline_boxes[bi];
+                if !sb.inline_box.is_transparent_overlay() {
+                    self.overlay_cursor += 1;
+                    continue;
+                }
+                let at = sb.inline_box.index;
+                let line_items = &self.items[vis_start as usize..text_items_end];
+                let prev_same_byte_box = (0..bi)
+                    .rev()
+                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
+                    .find(|&j| {
+                        let oib = self.shaped.inline_boxes[j].inline_box;
+                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
+                    });
+                let next_same_byte_box = ((bi + 1)..self.shaped.inline_boxes.len())
+                    .take_while(|&j| self.shaped.inline_boxes[j].inline_box.index == at)
+                    .find(|&j| {
+                        let oib = self.shaped.inline_boxes[j].inline_box;
+                        oib.kind != InlineBoxKind::OutOfFlow && !oib.is_transparent_overlay()
+                    });
+                let due = if let Some(target_box) = prev_same_byte_box.or(next_same_byte_box) {
+                    is_last_commit
+                        || line_items
+                            .iter()
+                            .any(|&it| it.is_inline_box() && it.index as usize == target_box)
+                } else {
+                    is_last_commit || (has_text && at < hi_byte as usize)
+                };
+                if !due {
+                    break;
+                }
+                let (box_x, box_lvl) = resolve_overlay_x(
+                    self.shaped,
+                    line_items,
+                    self.glyph_slices,
+                    bi,
+                    at,
+                    vis_x,
+                    para_level,
+                );
+                self.items.push(VisualItem::inline_box(box_x, 0.0, bi as u32, sb.span_id, box_lvl));
+                cur.flags |= BC_HAS_CONTENT;
+                cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
+                cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
+                cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
+                cur.content_under = cur.content_under.max(sb.descent - sb.baseline_offset);
+                self.overlay_cursor += 1;
             }
         }
         let line_idx = self.lines.len();
@@ -501,171 +655,112 @@ impl<'a> LineSink<'a> {
     }
 }
 
+/// Resolves `(x, bidi_level)` for a zero-width transparent overlay box at UTF-8 byte `at`
+/// against a line's already-positioned visual items (before justification).
 #[allow(clippy::too_many_arguments)]
-fn break_into_vecs(
+fn resolve_overlay_x(
     shaped: &ShapedParagraph,
-    params: &BreakParams<'_>,
-    scratch: &mut BreakerScratch,
-    lines: &mut Vec<LineRecord>,
-    line_byte_ranges: &mut Vec<(u32, u32)>,
-    items: &mut Vec<VisualItem>,
-    glyph_slices: &mut Vec<GlyphSliceRecord>,
-    line_extras: &mut Vec<LineExtra>,
-    large_line_item_lens: &mut Vec<(u32, u32)>,
-    out_width: &mut f32,
-    out_full_width: &mut f32,
-    out_height: &mut f32,
-) {
-    let fit_plan = params.total_fit.as_ref().map(|(text, cfg)| {
-        align::plan_total_fit(shaped, text, cfg, |para_idx, is_first| {
-            let w = params.max_width?;
-            let indent = if para_idx == 0 && is_first { params.first_indent } else if !is_first { params.hanging_indent } else { 0.0 };
-            Some((w - indent).max(1.0))
-        })
-    });
-
-    let mut sink = LineSink {
-        shaped, lines, line_byte_ranges, items, glyph_slices, line_extras, large_line_item_lens,
-        line_y: params.y_frac, gap_cursor: 0, line_gaps: params.line_gaps,
-    };
-    let mut cur = BreakerCursor::default();
-    cur.reset_for_line(shaped);
-    let (mut start_item, mut start_cluster) = (0_u32, 0_u32);
-    let (mut para_idx, mut line_in_para) = (0_usize, 0_usize);
-    let item_count = shaped.logical_items.len() as u32;
-    let is_empty_layout = shaped.text_len == 0 && shaped.inline_boxes.is_empty();
-    let (mut soft_break, mut emerg_break) = (None::<BreakerCursor>, None::<BreakerCursor>);
-
-    let constraints = |p_idx: usize, l_in_p: usize| -> (f32, f32, f32, Option<f32>) {
-        let indent = if p_idx == 0 && l_in_p == 0 { params.first_indent } else if l_in_p > 0 { params.hanging_indent } else { 0.0 };
-        let (lx, mut lm) = params.line_boxes.iter().find(|&&(p, l, _, _)| p == p_idx && l == l_in_p)
-            .map_or((0.0, params.max_width.unwrap_or(f32::MAX)), |&(_, _, x, w)| (x, w));
-        let mut ao = None;
-        if let Some(fit) = fit_plan.as_ref().and_then(|m| m.get(&(p_idx, l_in_p))) {
-            lm = fit.cap + indent;
-            ao = Some(fit.width + indent);
+    line_items: &[VisualItem],
+    glyph_slices: &[GlyphSliceRecord],
+    target_bi: usize,
+    at: usize,
+    fallback_x: f32,
+    para_level: BidiLevel,
+) -> (f32, BidiLevel) {
+    let mut best_prev_box: Option<(usize, f32, BidiLevel)> = None;
+    let mut best_next_box: Option<(usize, f32, BidiLevel)> = None;
+    for &it in line_items {
+        if !it.is_inline_box() {
+            continue;
         }
-        (lx, lm, indent, ao)
-    };
-    let (mut line_x, mut line_max, mut line_indent, mut align_ov) = constraints(0, 0);
-    let mut avail = if is_empty_layout { f32::MAX } else { line_max - line_indent };
+        let obi = it.index as usize;
+        let oib = shaped.inline_boxes[obi].inline_box;
+        if oib.is_transparent_overlay() || oib.index != at {
+            continue;
+        }
+        let lvl = it.bidi_level();
+        let rtl = lvl.is_rtl();
+        if obi < target_bi && best_prev_box.is_none_or(|(p, _, _)| obi > p) {
+            let trail_x = if rtl { it.x } else { it.x + it.advance };
+            best_prev_box = Some((obi, trail_x, lvl));
+        } else if obi > target_bi && best_next_box.is_none_or(|(n, _, _)| obi < n) {
+            let lead_x = if rtl { it.x + it.advance } else { it.x };
+            best_next_box = Some((obi, lead_x, lvl));
+        }
+    }
+    if let Some((_, x, lvl)) = best_prev_box {
+        return (x, lvl);
+    }
+    if let Some((_, x, lvl)) = best_next_box {
+        return (x, lvl);
+    }
 
-    while cur.item_idx < item_count {
-        match shaped.logical_items[cur.item_idx as usize] {
-            LogicalItem::InlineBox(bi) => {
-                let sb = shaped.inline_boxes[bi as usize];
-                if sb.inline_box.kind == InlineBoxKind::OutOfFlow { cur.item_idx += 1; continue; }
-                let next_x = cur.x + sb.inline_box.width;
-                if next_x <= avail || !cur.text_wrap() {
-                    cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
-                    cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
-                    cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
-                    cur.content_over = cur.content_over.max(sb.ascent + sb.baseline_offset);
-                    cur.content_under = cur.content_under.max(sb.descent - sb.baseline_offset);
-                    cur.item_idx += 1;
-                    if cur.text_wrap() { soft_break = Some(cur); }
-                } else {
-                    let reason = if cur.x == 0.0 {
-                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
-                        cur.max_over = cur.max_over.max(sb.ascent + sb.baseline_offset);
-                        cur.max_under = cur.max_under.max(sb.descent - sb.baseline_offset);
-                        cur.item_idx += 1;
-                        BreakReason::Emergency
-                    } else { BreakReason::Regular };
-                    sink.commit(&mut cur, &mut start_item, &mut start_cluster, reason, line_x, line_max, line_indent, align_ov, scratch);
-                    soft_break = None; emerg_break = None; line_in_para += 1;
-                    (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                    avail = line_max - line_indent;
-                }
+    let total_clusters = shaped.clusters.len();
+    let mut best_after: Option<(usize, f32, BidiLevel)> = None;
+    for &it in line_items {
+        if it.is_inline_box() {
+            let obi = it.index as usize;
+            let oib = shaped.inline_boxes[obi].inline_box;
+            if !oib.is_transparent_overlay()
+                && oib.index <= at
+                && best_after.is_none_or(|(prev_end, _, _)| oib.index >= prev_end)
+            {
+                let lvl = it.bidi_level();
+                let end_x = if lvl.is_rtl() { it.x } else { it.x + it.advance };
+                best_after = Some((oib.index, end_x, lvl));
             }
-            LogicalItem::TextRun(ri) => {
-                let run = &shaped.runs[ri as usize];
-                if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
-                let mut broke = false;
-                while cur.cluster_idx < run.cluster_end {
-                    let ci = cur.cluster_idx as usize;
-                    let mut atom_end = ci + 1;
-                    while atom_end < run.cluster_end as usize && shaped.clusters[atom_end].is_ligature_cont() { atom_end += 1; }
-                    let c = shaped.clusters[ci];
-                    let ws = c.whitespace();
-                    let style_idx = shaped.cluster_style_index(ri as usize, ci);
-                    let prev_wrap = cur.text_wrap();
-                    cur.set_text_wrap(shaped.span_text_wrap(style_idx));
-                    let overflow_wrap = params.wrap_anywhere || shaped.span_overflow_wrap(style_idx);
-
-                    if ws == Whitespace::Newline {
-                        cur.add_span_box(shaped, style_idx);
-                        cur.flags |= BC_HAS_CONTENT;
-                        cur.cluster_idx = atom_end as u32;
-                        if cur.cluster_idx >= run.cluster_end { cur.item_idx += 1; }
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Explicit, line_x, line_max, line_indent, align_ov, scratch);
-                        soft_break = None; emerg_break = None; para_idx += 1; line_in_para = 0;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
-                        broke = true; break;
-                    }
-                    if c.is_soft_wrap_before() && prev_wrap && cur.x != 0.0 { soft_break = Some(cur); }
-                    else if overflow_wrap && prev_wrap && cur.x != 0.0 { emerg_break = Some(cur); }
-
-                    let next_x = cur.x + shaped.atom_raw_advance(ci, atom_end);
-                    let hangs_full = matches!(ws, Whitespace::Space | Whitespace::Tab | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator);
-                    if next_x <= avail || hangs_full {
-                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
-                        if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
-                        if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                        cur.cluster_idx = atom_end as u32;
-                    } else if let Some(prev) = soft_break.take() {
-                        cur = prev; emerg_break = None;
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Regular, line_x, line_max, line_indent, align_ov, scratch);
-                        line_in_para += 1;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
-                        broke = true; break;
-                    } else if let Some(prev) = emerg_break.take() {
-                        cur = prev;
-                        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::Emergency, line_x, line_max, line_indent, align_ov, scratch);
-                        line_in_para += 1;
-                        (line_x, line_max, line_indent, align_ov) = constraints(para_idx, line_in_para);
-                        avail = line_max - line_indent;
-                        broke = true; break;
-                    } else {
-                        cur.x = next_x; cur.flags |= BC_HAS_CONTENT;
-                        if style_idx != cur.last_style_idx { cur.add_span_box(shaped, style_idx); cur.last_style_idx = style_idx; }
-                        if ws.is_space_or_nbsp() { cur.num_word_separators += 1; }
-                        cur.cluster_idx = atom_end as u32;
+            continue;
+        }
+        let sl = glyph_slices[it.index as usize];
+        let sl_start = sl.cluster_start as usize;
+        let sl_end = sl.cluster_end as usize;
+        if sl_start >= sl_end {
+            continue;
+        }
+        let lvl = it.bidi_level();
+        let rtl = lvl.is_rtl();
+        let mut local_x = 0.0_f32;
+        let mut ci = sl_start;
+        while ci < sl_end {
+            let cr = shaped.cluster_byte_range(ci);
+            if at >= cr.start && at < cr.end {
+                let x = if rtl { it.x + it.advance - local_x } else { it.x + local_x };
+                return (x, lvl);
+            }
+            if shaped.clusters[ci].is_ligature_cont() {
+                local_x += shaped.clusters[ci].advance;
+                ci += 1;
+                continue;
+            }
+            let mut atom_end = ci + 1;
+            while atom_end < total_clusters && shaped.clusters[atom_end].is_ligature_cont() {
+                atom_end += 1;
+            }
+            if atom_end <= sl_end {
+                let atom_adv = shaped.atom_raw_advance(ci, atom_end);
+                if atom_end > ci + 1 {
+                    let mut sub_x = local_x + shaped.clusters[ci].advance;
+                    for cj in (ci + 1)..atom_end {
+                        let cjr = shaped.cluster_byte_range(cj);
+                        if at >= cjr.start && at < cjr.end {
+                            let x = if rtl { it.x + it.advance - sub_x } else { it.x + sub_x };
+                            return (x, lvl);
+                        }
+                        sub_x += shaped.clusters[cj].advance;
                     }
                 }
-                if !broke { cur.item_idx += 1; }
+                local_x += atom_adv;
+                ci = atom_end;
+            } else {
+                local_x += shaped.clusters[ci].advance;
+                ci += 1;
             }
         }
-    }
-
-    let trailing_after_nl = sink.lines.last().is_some_and(|l| l.break_reason() == BreakReason::Explicit);
-    if cur.has_content() || sink.lines.is_empty() || trailing_after_nl {
-        sink.commit(&mut cur, &mut start_item, &mut start_cluster, BreakReason::None, line_x, line_max, line_indent, align_ov, scratch);
-    }
-
-    let (mut width, mut full_width) = (0.0_f32, 0.0_f32);
-    for (idx, line) in sink.lines.iter().enumerate() {
-        let extra = line.extra_pos(idx as u32, sink.line_extras).map(|p| sink.line_extras[p]);
-        let (x0, ind, hang) = extra.map_or((0.0, 0.0, 0.0), |e| (e.inline_min_coord, e.indent, e.hanging_advance));
-        width = width.max(x0 + ind + line.advance - hang);
-        full_width = full_width.max(x0 + ind + line.advance);
-    }
-    if params.max_width.is_none() {
-        for ex in sink.line_extras.iter_mut() {
-            if ex.inline_max_coord >= f32::MAX * 0.5 {
-                ex.inline_max_coord = ex.inline_min_coord + width;
-            }
+        let last_end = shaped.cluster_byte_range(sl_end - 1).end;
+        if last_end <= at && best_after.is_none_or(|(prev_end, _, _)| last_end >= prev_end) {
+            let end_x = if rtl { it.x } else { it.x + it.advance };
+            best_after = Some((last_end, end_x, lvl));
         }
     }
-    let mut align_opts = params.alignment_options;
-    if fit_plan.is_some() { align_opts.last_line_alignment = Some(Alignment::Justify); }
-    align::align_lines(
-        shaped, sink.lines, sink.line_byte_ranges, sink.line_extras,
-        params.max_width.unwrap_or(width), params.alignment, align_opts,
-    );
-    *out_width = width;
-    *out_full_width = full_width;
-    *out_height = if sink.lines.is_empty() { 0.0 } else { (sink.line_y - params.y_frac) as f32 };
+    best_after.map_or((fallback_x, para_level), |(_, x, lvl)| (x, lvl))
 }

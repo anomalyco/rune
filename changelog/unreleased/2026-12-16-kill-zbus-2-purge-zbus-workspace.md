@@ -1,0 +1,1 @@
+- Linux: migrated `rune-notify` and all 17 Linux D-Bus subsystems in `rune` onto first-party synchronous `rune-dbus`, decoupled `rune`'s `dbus` feature (`dbus = ["dep:rune-dbus"]`) from `serde`/`json`, and removed `zbus`, `zvariant`, `async-io`, `async-executor`, `async-channel`, and `futures-lite` from the workspace.

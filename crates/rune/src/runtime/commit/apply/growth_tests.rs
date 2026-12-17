@@ -9,16 +9,16 @@ fn naive_merge(old_order: &[NodeId], new_ids: &[NodeId], keep_removed: &HashSet<
     let mut ni = 0;
     for &old in old_order {
         if new_set.contains(&old) {
-            while ni < new_ids.len() && new_ids[ni] != old {
-                if !order.contains(&new_ids[ni]) {
-                    order.push(new_ids[ni]);
+            if !order.contains(&old) {
+                while ni < new_ids.len() && new_ids[ni] != old {
+                    if !order.contains(&new_ids[ni]) {
+                        order.push(new_ids[ni]);
+                    }
+                    ni += 1;
                 }
+                order.push(old);
                 ni += 1;
             }
-            if !order.contains(&old) {
-                order.push(old);
-            }
-            ni += 1;
         } else if keep_removed.contains(&old) {
             order.push(old);
         }
@@ -867,7 +867,7 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering { .. })),
+        matches!(rt.scene.phase(off_keep_id), Some(PresencePhase::Entering)),
         "surviving previously-unseen row must re-enter as Entering on replaced_view(), got {:?}",
         rt.scene.phase(off_keep_id)
     );
@@ -875,4 +875,85 @@ fn assume_old_present_drew_nothing_and_reenter_unseen_row_work_with_exiting_grow
         rt.core().commit.apply_scratch.entering_ids.contains(&off_keep_id),
         "re-entered row must be tracked in entering_ids"
     );
+}
+
+#[test]
+fn merge_growth_order_keeps_closing_row_in_place_after_upward_reorder() {
+    let ids = |xs: &[u64]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let mut order = Vec::new();
+    let mut order_seen = HashSet::default();
+    let mut check = |label: &str,
+                     old_raw: &[u64],
+                     new_raw: &[u64],
+                     kept_raw: &[u64],
+                     want_raw: &[u64],
+                     want_prev: &[(u64, Option<u64>)]| {
+        let old_order = ids(old_raw);
+        let new_ids = ids(new_raw);
+        let new_set: HashSet<NodeId> = new_ids.iter().copied().collect();
+        let keep_set: HashSet<NodeId> = kept_raw.iter().copied().map(NodeId).collect();
+        let mut seen_prev = Vec::new();
+        merge_growth_order(&old_order, &new_ids, &new_set, &mut order, &mut order_seen, |id, prev| {
+            seen_prev.push((id, prev));
+            keep_set.contains(&id)
+        });
+        let want = ids(want_raw);
+        let want_prev: Vec<_> = want_prev.iter().map(|&(id, prev)| (NodeId(id), prev.map(NodeId))).collect();
+        assert_eq!(order, want, "{label}");
+        assert_eq!(seen_prev, want_prev, "{label}: on_removed predecessor");
+        assert_eq!(naive_merge(&old_order, &new_ids, &keep_set), want, "{label}: naive oracle");
+        assert!(order_seen.is_empty(), "{label}: scratch set cleared");
+    };
+    check("below threshold: upward swap before removed row", &[1, 2, 3, 4], &[2, 1, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("below threshold: interleaved upward reorder", &[1, 3, 2, 4], &[2, 1, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("boundary (old + new == 8) with duplicate in new_ids", &[1, 2, 3, 4], &[2, 1, 2, 4], &[3], &[2, 1, 3, 4], &[(3, Some(1))]);
+    check("above threshold (> 8): upward swap before removed row", &[1, 2, 3, 4, 5], &[2, 1, 4, 5], &[3], &[2, 1, 3, 4, 5], &[(3, Some(1))]);
+    check("above threshold (> 8): interleaved with two removed rows", &[1, 3, 2, 5, 4, 6], &[2, 1, 4, 6], &[3, 5], &[2, 1, 3, 5, 4, 6], &[(3, Some(1)), (5, Some(3))]);
+}
+
+#[test]
+fn growth_stack_upward_reorder_with_removal_keeps_closing_gap_above_tail_rows() {
+    use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, Transition, col, el};
+    use rune_motion::SpringPair;
+
+    struct State {
+        rows: Vec<u32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let fade = Transition::opacity().springs(SpringPair {
+            enter: Spring::new(0.4, 0.0),
+            exit: Spring::new(0.4, 0.0),
+        });
+        col().key("root").size(300.0, 240.0).child(
+            col().key("list").w_full().growth(GrowthSpec::default()).children(s.rows.iter().map(|&id| {
+                el().key(format!("r{id}")).w_full().h(30.0).fill(Color::WHITE).transition(fade)
+            })),
+        )
+    }
+
+    let mut rt = Runtime::new(State { rows: vec![1, 2, 3, 4, 5] }, view, (300.0, 240.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+
+    let key_id = |rt: &Runtime<State>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let list_id = key_id(&rt, "list");
+    let [r1, r2, r3, r4, r5] = ["r1", "r2", "r3", "r4", "r5"].map(|k| key_id(&rt, k));
+
+    rt.update(|s, tx| {
+        s.rows = vec![2, 1, 4, 5];
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let motion = &rt.core().motion;
+    let stack = motion.stacks.get(&list_id).expect("growth stack present");
+    assert!(stack.closing.contains_key(&r3), "removed row r3 must stay in stack.closing");
+    assert_eq!(stack.order, [r2, r1, r3, r4, r5], "closing row r3 must remain above tail rows");
+    let top = |id| stack.presented_row_top(&stack.order, &motion.grows, id).expect("row in stack order");
+    assert!((top(r1) - 30.0).abs() <= 1e-3, "expected r1 at y=30, got {}", top(r1));
+    assert!((top(r3) - 60.0).abs() <= 1e-3, "expected closing r3 at y=60, got {}", top(r3));
+    assert!((top(r4) - 90.0).abs() <= 1e-3, "expected tail r4 below closing r3 at y=90, got {}", top(r4));
+    assert!((top(r5) - 120.0).abs() <= 1e-3, "expected tail r5 at y=120, got {}", top(r5));
 }

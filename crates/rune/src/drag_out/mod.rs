@@ -28,6 +28,8 @@ pub(crate) use rune_transfer::drag_out::{
 pub(crate) use snapshot::snapshot;
 #[cfg(target_os = "macos")]
 pub(crate) use start::consume_macos_escape;
+#[cfg(all(target_os = "linux", feature = "dbus"))]
+pub(crate) use start::ensure_portal_probe;
 #[cfg(x11)]
 pub(crate) use start::{pump_x11, shutdown_x11};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -36,6 +38,7 @@ pub(crate) use start::{SnapshotSource, begin_from, capture_and_notify};
 
 /// Registers the OS drag-out host hooks on first `El::drag_out`, `Tx::handoff_drag_out`, or
 /// `text_input` construction.
+#[cfg_attr(not(any(feature = "text-edit", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn register_drag_out() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -58,6 +61,7 @@ pub(crate) fn drag_out_hook_registered() -> bool {
     )),
     allow(unused_variables)
 )]
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
 pub(crate) fn begin(
     window: &winit::window::Window,
     start: DragOutStart,
@@ -79,6 +83,7 @@ pub(crate) fn begin(
     }
     #[cfg(target_os = "windows")]
     {
+        use winit::platform::windows::WindowExtWindows;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else {
             return done(DragOutcome::Cancelled);
         };
@@ -89,6 +94,7 @@ pub(crate) fn begin(
             start,
             picture,
             crate::platform::win32::drop_target::mute,
+            |run| window.post_win32_deferred_action(run),
             done,
         );
     }
@@ -109,12 +115,14 @@ pub(crate) fn begin(
         let offers = crate::platform::wayland::drag_source::mime::offers_from_item(&start.item);
         let actions_mask =
             crate::platform::wayland::drag_source::mime::dnd_action_mask(start.item.operations());
+        let has_viewporter = crate::platform::wayland::drop::has_viewporter(window);
         let icon = picture.as_ref().and_then(|img| {
-            crate::platform::wayland::drag_source::icon::prepare_icon(
+            crate::platform::wayland::drag_source::icon::prepare_icon_with_viewport(
                 img,
                 start.bounds,
                 start.press,
                 scale,
+                has_viewporter,
             )
         });
         crate::platform::wayland::drop::begin_drag(

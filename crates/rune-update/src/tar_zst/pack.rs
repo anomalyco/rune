@@ -93,8 +93,13 @@ pub fn pack_dir_to_writer<W: Write>(
         return Err(Error::format(format!("invalid pack root prefix: {root:?}")));
     }
 
-    let mut encoder = zstd::stream::write::Encoder::new(writer, opts.zstd_level)
-        .map_err(|e| Error::memory(format!("could not create zstd encoder: {e}")))?;
+    // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
+    let level = if opts.zstd_level == 0 {
+        rune_zstd::DEFAULT_LEVEL
+    } else {
+        opts.zstd_level
+    };
+    let mut encoder = rune_zstd::Encoder::new(writer, level);
     let wlog = opts.window_log.min(MAX_WINDOW_LOG);
     encoder
         .window_log(wlog)

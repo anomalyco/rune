@@ -7,10 +7,8 @@
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use windows::core::PCSTR;
+use crate::win_com::d3d12::*;
+use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::Dx12PipelineLayout;
 use crate::dx12::shader::{Dx12ShaderModule, ShaderStageKind};
@@ -32,6 +30,7 @@ pub struct Dx12VertexState<'a> {
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
     pub buffers: &'a [Option<types::VertexBufferLayout<'a>>],
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Fragment stage descriptor for [`Dx12RenderPipelineDescriptor`].
@@ -39,6 +38,7 @@ pub struct Dx12FragmentState<'a> {
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
     pub targets: &'a [Option<types::ColorTargetState>],
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Descriptor for creating a [`Dx12RenderPipeline`].
@@ -75,6 +75,7 @@ impl Dx12RenderPipeline {
                 desc.vertex.entry_point,
                 ShaderStageKind::Vertex,
                 &desc.layout.bindings,
+                desc.vertex.constants,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let fs_bytes = match &desc.fragment {
@@ -84,6 +85,7 @@ impl Dx12RenderPipeline {
                         frag.entry_point,
                         ShaderStageKind::Fragment,
                         &desc.layout.bindings,
+                        frag.constants,
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),
@@ -108,7 +110,7 @@ impl Dx12RenderPipeline {
             };
             for attr in vbuf.attributes {
                 input_elements.push(D3D12_INPUT_ELEMENT_DESC {
-                    SemanticName: PCSTR(c"LOC".as_ptr().cast()),
+                    SemanticName: c"LOC".as_ptr().cast(),
                     SemanticIndex: attr.shader_location,
                     Format: map_vertex_format(attr.format),
                     InputSlot: slot as u32,
@@ -274,6 +276,7 @@ pub struct Dx12ComputePipelineDescriptor<'a> {
     pub layout: &'a Dx12PipelineLayout,
     pub module: &'a Dx12ShaderModule,
     pub entry_point: &'a str,
+    pub constants: &'a [(&'a str, f64)],
 }
 
 /// Concrete zero-vtable DX12 compute pipeline state (zero retained shader IR).
@@ -294,6 +297,7 @@ impl Dx12ComputePipeline {
                 desc.entry_point,
                 ShaderStageKind::Compute,
                 &desc.layout.bindings,
+                desc.constants,
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

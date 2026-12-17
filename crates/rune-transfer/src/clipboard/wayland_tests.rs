@@ -93,7 +93,7 @@ mod data_control_keep_alive_tests {
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Duration;
 
-    use wayland_client::Connection;
+    use rune_core::linux_wayland::Connection;
 
     use super::super::DataControlBoard;
     use super::super::super::native::WorkerSlot;

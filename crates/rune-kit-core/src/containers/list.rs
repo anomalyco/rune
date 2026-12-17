@@ -114,6 +114,7 @@ impl List {
         let item_font = k.text(TextStyle::new(14.0, 500.0).lh(21.0));
         let mut root = col().w_full().gap(12.0);
         if let Some((edit, placeholder)) = self.search {
+            let line_h = k.text_size(20.0);
             let mut input = text_input(&edit, k.text(TextStyle::new(14.0, 400.0).lh(20.0)))
                 .single_line()
                 .key("input")
@@ -122,23 +123,38 @@ impl List {
                 .shrink()
                 .color(c.text_strong)
                 .placeholder(placeholder, c.text_weak);
+            if k.touch_controls() {
+                let pad_y = ((crate::tokens::metrics::TOUCH_TARGET_MIN - line_h) * 0.5).max(8.0);
+                input = input.py(pad_y).min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            }
             if let Some(f) = self.edit {
                 input = f(input);
             }
-            root = root.child(
-                row().key("search-wrapper").w_full().mb(4.0).gap(8.0).center_y().child(
-                    row()
-                        .key("search")
-                        .grow(1.0)
-                        .padding(8.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(k.radius.md)
-                        .fill(c.surface_base)
-                        .child(icon(k.glyph.search, k.text_size(16.0)).color(c.std_icon))
-                        .child(input),
-                ),
-            );
+            let search_box = if k.touch_controls() {
+                crate::headless::TextField::textbox_container(row())
+                    .key("search")
+                    .grow(1.0)
+                    .min_h(crate::tokens::metrics::TOUCH_TARGET_MIN)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.surface_base)
+                    .child(icon(k.glyph.search, k.text_size(16.0)).color(c.std_icon))
+                    .child(input)
+            } else {
+                row()
+                    .key("search")
+                    .grow(1.0)
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(c.surface_base)
+                    .child(icon(k.glyph.search, k.text_size(16.0)).color(c.std_icon))
+                    .child(input)
+            };
+            root = root.child(row().key("search-wrapper").w_full().mb(4.0).gap(8.0).center_y().child(search_box));
         }
         let mut scroll = col().key("scroll").role("list").w_full().gap(12.0);
         // Rows with an action are one Tab stop; arrows move between them (AppKit lists).
@@ -204,6 +220,9 @@ impl List {
                 .radius(k.radius.md)
                 .gap(4.0)
                 .child(text(item.label).font(item_font).color(c.text_strong).shrink().truncate().a11y_hidden());
+            if k.touch_controls() {
+                r = r.min_h(crate::tokens::metrics::TOUCH_TARGET_MIN);
+            }
             if item.selected {
                 r = r.child(icon(k.glyph.check_small, k.text_size(16.0)).color(c.std_icon_strong));
             }

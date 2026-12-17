@@ -38,7 +38,7 @@ use super::Source;
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
 use super::{
     PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE, Uber, compile,
-    image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
+    compile_flat, image_fast_wgsl, rect_fast_wgsl, rect_opaque_wgsl,
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 use super::{
@@ -322,9 +322,9 @@ impl Renderer {
                                 // 150 ms compile, which mustn't compete with the first input.
                                 // SAFETY: this thread's pseudo-handle.
                                 unsafe {
-                                    windows_sys::Win32::System::Threading::SetThreadPriority(
-                                        windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                                    rune_win32::Win32::System::Threading::SetThreadPriority(
+                                        rune_win32::Win32::System::Threading::GetCurrentThread(),
+                                        rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                                     )
                                 };
                                 make_pinned(&device_w, &layout_w, format, cancel)
@@ -364,9 +364,9 @@ impl Renderer {
                     // 150 ms compile, which mustn't compete with the first input.
                     // SAFETY: this thread's pseudo-handle.
                     unsafe {
-                        windows_sys::Win32::System::Threading::SetThreadPriority(
-                            windows_sys::Win32::System::Threading::GetCurrentThread(),
-                            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                        rune_win32::Win32::System::Threading::SetThreadPriority(
+                            rune_win32::Win32::System::Threading::GetCurrentThread(),
+                            rune_win32::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
                         )
                     };
                     let Some(pinned) = make_pinned(&device, &layout, format, &cancel) else { return; };
@@ -636,7 +636,7 @@ fn make_pinned(
     };
     pinned[PINNED_SLOT_RECT_FAST] = dxbc::rect_fast(device, rect_fast_wgsl(), &make_fast)
         .map(|(_, p)| p)
-        .or_else(|| compile(device, rect_fast_wgsl(), &make_fast).ok().map(|(_, p)| p));
+        .or_else(|| compile_flat(device, rect_fast_wgsl(), &make_fast).ok().map(|(_, p)| p));
     if cancel.load(Ordering::Acquire) {
         return None;
     }
@@ -695,7 +695,7 @@ fn make_pinned_vulkan(
 ) -> Option<Vec<Option<rune_gpu::RenderPipeline>>> {
     let slot = |wgsl: &str, label: &str| {
         compile(device, wgsl, |s| {
-            Renderer::pipeline_with(device, layout, s, format, "vs", label, super::super::blend_state(Blend::SourceOver))
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", label, Some(super::super::blend_state(Blend::SourceOver)))
         })
         .ok()
         .map(|(_, p)| p)
@@ -709,11 +709,15 @@ fn make_pinned_vulkan(
         PINNED_SLOT_GLYPH_ATLAS => pinned_classic_wgsl(Kind::Glyph.as_u32()).and_then(|w| slot(&w, "uber pinned glyph atlas")),
         PINNED_SLOT_LAYER => pinned_classic_wgsl(Kind::Layer.as_u32()).and_then(|w| slot(&w, "uber pinned layer")),
         PINNED_SLOT_RECT_OPAQUE => compile(device, rect_opaque_wgsl(), |s| {
-            Renderer::pipeline_with_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect opaque", None)
         })
         .ok()
         .map(|(_, p)| p),
-        PINNED_SLOT_RECT_FAST => slot(rect_fast_wgsl(), "uber pinned rect fast"),
+        PINNED_SLOT_RECT_FAST => compile_flat(device, rect_fast_wgsl(), |s| {
+            Renderer::pipeline_with_aux_blend(device, layout, s, format, "vs", "uber pinned rect fast", Some(super::super::blend_state(Blend::SourceOver)))
+        })
+        .ok()
+        .map(|(_, p)| p),
         _ => None,
     })?;
     Some(if pinned.iter().any(Option::is_some) { pinned } else { Vec::new() })

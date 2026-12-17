@@ -1,0 +1,2 @@
+- Added `Runtime::text_at_in`, `Tx::text_at_in`, `Tx::text_at_in_erased`, and `TextHit` for same-frame subtree text hit-testing (respecting paint order, visibility/clipping, and `.selection_enabled(false)` markers/gutters) with optional nearest-band fallback.
+- Added `Runtime::text_offset_on_edge_line`, `Tx::text_offset_on_edge_line`, `Tx::text_offset_on_edge_line_erased`, `Runtime::input_caret`, and synchronous `Tx::input_caret` so multi-block editors can preserve caret columns across stacked text fields in a single commit.

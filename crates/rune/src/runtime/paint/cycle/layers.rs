@@ -77,6 +77,7 @@ impl paint_state::PaintState {
         if folded {
             self.shift_selection_rect_indices_signed(start + 1, -1);
             crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.effect_backdrops, start);
+            crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.backdrop_filters, instances, start);
             if (is_cycle || is_track) && primitives > 1 {
                 self.keep.cycles.exclude_multi_fold_geometry_slots(start);
             }
@@ -236,6 +237,8 @@ impl RuntimeCore {
 
     /// Records an un-isolated `OpacityCycle` leaf node's emitted instances (text, fill + text,
     /// static icon, border, dashed border, pixels, or empty leaf) for `loop_step`.
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime::paint) fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {

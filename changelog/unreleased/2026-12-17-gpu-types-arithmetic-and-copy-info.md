@@ -1,0 +1,6 @@
+- **Guard GPU extent/footprint arithmetic, non-copyable copy info, HDR headroom, and counter subtraction (`rune-gpu`):**
+  - Saturated `Extent3d::physical_size` block rounding with `saturating_mul` and replaced `>> level` in `Extent3d::mip_level_size` with `checked_shr(level).unwrap_or(0)` (preserving `D2` array layer counts while clamping width, `D2`/`D3` height, and `D3` depth to at least `1`).
+  - Saturated `TextureFormat::theoretical_memory_footprint` multiplications with `saturating_mul` to avoid `u64` overflow.
+  - Added `BufferTextureCopyInfoError::UnknownFormatCopySize` and returned it from `TexelCopyBufferLayout::get_buffer_texture_copy_info` when `TextureFormat::block_copy_size(Some(aspect))` is `None` instead of panicking on `.unwrap()`.
+  - Required finite, strictly positive `headroom.current`, `luminance` bounds, and computed `max / sdr` ratio in `DisplayHdrInfo::tone_map_headroom` so zero, negative, overflowing, or underflowing values do not propagate.
+  - Replaced `fetch_add(-_val, Ordering::Relaxed)` with `fetch_sub(_val, Ordering::Relaxed)` in `InternalCounter::sub` to avoid negation overflow on `isize::MIN`.

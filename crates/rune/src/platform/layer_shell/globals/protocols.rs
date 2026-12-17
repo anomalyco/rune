@@ -3,26 +3,26 @@
 #[cfg(test)]
 use std::sync::Arc;
 
-use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
-use wayland_client::protocol::wl_subsurface::WlSubsurface;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Proxy, QueueHandle};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
-use wayland_protocols::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
-use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
-use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
-use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
-use wayland_protocols_plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
+use rune_core::linux_wayland::protocol::wl_data_device_manager::WlDataDeviceManager;
+use rune_core::linux_wayland::protocol::wl_output::WlOutput;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_shm::WlShm;
+use rune_core::linux_wayland::protocol::wl_subcompositor::WlSubcompositor;
+use rune_core::linux_wayland::protocol::wl_subsurface::WlSubsurface;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use rune_core::linux_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1;
+use rune_core::linux_wayland::wp::idle_inhibit::zv1::client::zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1;
+use rune_core::linux_wayland::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
+use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_core::linux_wayland::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_core::linux_wayland::plasma::appmenu::client::org_kde_kwin_appmenu::OrgKdeKwinAppmenu;
+use rune_core::linux_wayland::plasma::appmenu::client::org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager;
 
 use super::super::State;
 use super::state::release_output;
@@ -280,9 +280,12 @@ impl SharedGlobals {
 
     /// Returns the shared `zwp_keyboard_shortcuts_inhibit_manager_v1`, binding it at most once
     /// while advertised.
-    pub(in crate::platform::layer_shell) fn shortcuts_inhibit_manager(
+    pub(crate) fn shortcuts_inhibit_manager(
         &self,
     ) -> Option<ZwpKeyboardShortcutsInhibitManagerV1> {
+        if self.is_dead() {
+            return None;
+        }
         self.bind_singleton("zwp_keyboard_shortcuts_inhibit_manager_v1", 1, |s| {
             &mut s.shortcuts_inhibit_manager
         })
@@ -460,6 +463,17 @@ impl SharedGlobals {
 
     /// Binds a per-surface `wl_seat` on the caller's `EventQueue` (released on surface drop).
     pub(in crate::platform::layer_shell) fn bind_seat(&self, qh: &QueueHandle<State>) -> Option<WlSeat> {
+        self.bind_seat_on(qh)
+    }
+
+    /// Binds a `wl_seat` on any caller-owned `EventQueue` (released when the caller drops it).
+    pub(crate) fn bind_seat_on<D>(&self, qh: &QueueHandle<D>) -> Option<WlSeat>
+    where
+        D: rune_core::linux_wayland::Dispatch<WlSeat, ()> + 'static,
+    {
+        if self.is_dead() {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.drain_globals_queue(&mut inner);
         let globals = inner.globals.as_ref()?;
@@ -471,19 +485,19 @@ impl SharedGlobals {
     }
 
     #[cfg(test)]
-    pub(crate) fn registry_id(&self) -> wayland_backend::client::ObjectId {
+    pub(crate) fn registry_id(&self) -> rune_core::linux_wayland::backend::ObjectId {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.globals.as_ref().expect("live globals").registry().id()
     }
 
     #[cfg(test)]
-    pub(in crate::platform::layer_shell) fn registry_object_data(&self) -> Option<std::sync::Weak<dyn wayland_backend::client::ObjectData>> {
+    pub(in crate::platform::layer_shell) fn registry_object_data(&self) -> Option<std::sync::Weak<dyn rune_core::linux_wayland::backend::ObjectData>> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.globals.as_ref()?.registry().object_data().map(Arc::downgrade)
     }
 
     #[cfg(test)]
-    pub(in crate::platform::layer_shell) fn optional_object_data(&self) -> Vec<(&'static str, std::sync::Weak<dyn wayland_backend::client::ObjectData>)> {
+    pub(in crate::platform::layer_shell) fn optional_object_data(&self) -> Vec<(&'static str, std::sync::Weak<dyn rune_core::linux_wayland::backend::ObjectData>)> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         if let Some((_, p)) = &inner.state.subcompositor && let Some(d) = p.object_data() {

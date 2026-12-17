@@ -41,6 +41,8 @@ mod keyframes;
 mod layer;
 mod looping;
 pub mod math;
+#[cfg(test)]
+mod numerical_tests;
 mod playback;
 mod props;
 mod rate;
@@ -48,6 +50,8 @@ mod scene;
 mod sequence;
 pub mod snap;
 mod spring;
+#[cfg(test)]
+mod spring_tests;
 mod store;
 pub mod tokens;
 mod trace;
@@ -116,6 +120,7 @@ pub use sequence::ShadowBeat;
 pub use sequence::ShadowSequence;
 pub use spring::Spring;
 pub use spring::SpringPair;
+pub use spring::SpringTrack;
 pub use store::AnimationStore;
 #[doc(hidden)]
 pub use store::Fx;

@@ -1,0 +1,11 @@
+[package]
+name = "rune-avif-parse"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, #![no_std] ISOBMFF parser for AVIF image containers."
+
+[dependencies]
+
+[lints]
+workspace = true

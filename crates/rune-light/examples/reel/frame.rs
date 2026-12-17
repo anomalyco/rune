@@ -142,7 +142,7 @@ impl Reel {
                 last = b;
                 let mut vps = [VP::default(); 1];
                 vps[0].a = [ws[k as usize] / wsum, 0.0, 0.0, 0.0];
-                ctx.queue.write_buffer(&ctx.viz.vp, (60 * std::mem::size_of::<VP>()) as u64, bytemuck::cast_slice(&vps));
+                ctx.queue.write_buffer(&ctx.viz.vp, (60 * std::mem::size_of::<VP>()) as u64, bytemuck::bytes_of(&vps[0].to_rows()));
                 let bg = ctx.viz_bg(0, Some(&view));
                 let mut enc = ctx.device.create_command_encoder(&Default::default());
                 {
@@ -383,7 +383,7 @@ impl Reel {
             gi: [texel, t, 2.0, 0.0],
             hp: [[self.hp[0][0], self.hp[0][1], self.hp[1][0], self.hp[1][1]], [0.0; 4]],
         };
-        ctx.queue.write_buffer(&ctx.viz.g, 0, bytemuck::bytes_of(&gu));
+        ctx.queue.write_buffer(&ctx.viz.g, 0, bytemuck::bytes_of(&gu.to_rows()));
         let mut vps = vec![VP::default(); MAX_VP];
         let mut enc = ctx.device.create_command_encoder(&Default::default());
         ctx.means(&mut enc);
@@ -466,7 +466,8 @@ impl Reel {
             let q = [project(&cam, 0.0, 0.0, *z), project(&cam, W as f32, 0.0, *z), project(&cam, 0.0, H as f32, *z), project(&cam, W as f32, H as f32, *z)];
             vps[first_vp + k] = VP { a: [0.0; 4], b: [0.0; 4], c: [0.0, *alpha, 0.55 * tilt, 0.0], q };
         }
-        ctx.queue.write_buffer(&ctx.viz.vp, 0, bytemuck::cast_slice(&vps));
+        let vp_rows = core::array::from_fn::<_, MAX_VP, _>(|i| vps[i].to_rows());
+        ctx.queue.write_buffer(&ctx.viz.vp, 0, bytemuck::cast_slice(&vp_rows));
         let bgc = oklch(BG.0, BG.1, BG.2);
         {
             let bgs: Vec<rune_gpu::BindGroup> = order.iter().map(|&i| ctx.viz_bg(0, Some(&ctx.layers[stack[i].0].t.view))).collect();

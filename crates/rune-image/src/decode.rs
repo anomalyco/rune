@@ -1,7 +1,7 @@
 //! Decoders: the process's decoder queue, the raster/SVG/AVIF decode paths, and the header and
 //! file reads an untrusted image goes through first.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::{Mutex, Weak};
 
@@ -9,9 +9,9 @@ use crate::animated;
 use crate::avif;
 use crate::heif;
 use crate::jxl;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
 mod gif;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "jpeg"))]
 pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
@@ -19,7 +19,7 @@ mod png;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod queue;
 mod raster;
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
 mod webp;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use queue::{
@@ -28,7 +28,9 @@ pub(crate) use queue::{
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "ico"))]
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
-pub(crate) use png::png_buffer_to_rgba8;
+pub(crate) use png::png_filter_overhead;
+#[cfg(feature = "svg-raster")]
+pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(
     feature = "png",
     all(
@@ -57,9 +59,8 @@ pub use raster::{png_rgba_bytes, png_rgba_bytes_srgb, png_rgba8};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::image::Image;
 use crate::mips::{
-    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_with_options_alive,
+    ResizeTarget, downsample_rgba_to_with_max_source_alive, mip_chain_from_owned_alive,
 };
-use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::DecodeFailure;
 use crate::{ColorGamut, Decoded, ImageError, ImageLimits, State, MAX_SIDE};
@@ -78,16 +79,96 @@ pub(crate) fn reset_aging_if_empty_for_test() {
     d.reset_aging_if_empty();
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+struct DecodeHooks {
+    decode_later: fn(Job) -> bool,
+    publish_tail_later: fn(Weak<State>) -> bool,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct DecodeHooks {
+    reload_gpu_only: fn(Arc<crate::GpuOnlyImage>, crate::image::Input),
+}
+
+/// Lazy dispatch table for the native decode worker queue and `wasm32` `gpu_only` reload entry
+/// point. Binaries that never construct an [`crate::ImageCache`], [`crate::GpuOnlyImage`], or
+/// deferred GPU tail leave `DECODE_HOOKS` unset so LTO and linker GC dead-strip `decode_jobs`,
+/// `DECODING`, and the reachable codec/header/KTX2/icon decode graph.
+static DECODE_HOOKS: OnceLock<DecodeHooks> = OnceLock::new();
+
+/// Registers [`DECODE_HOOKS`] once so `gpu_only` reloads and deferred GPU tail publication can
+/// dispatch work without statically rooting the decode subsystem from `Pixels`, `ImageAtlas`, or
+/// `gpu_upload`.
+#[inline]
+pub(crate) fn register_decode_hooks() {
+    if DECODE_HOOKS.get().is_some() {
+        return;
+    }
+    register_decode_hooks_cold();
+}
+
+#[cold]
+#[inline(never)]
+fn register_decode_hooks_cold() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    DECODE_HOOKS
+        .set(DecodeHooks {
+            decode_later: decode_later_impl,
+            publish_tail_later: publish_tail_later_impl,
+        })
+        .ok();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    DECODE_HOOKS
+        .set(DecodeHooks { reload_gpu_only: crate::gpu_only::run_reload_wasm })
+        .ok();
+}
+
 /// Queues `job`, and starts a decoder for it while fewer than one per core (at most
-/// [`DECODERS`]) run. False when no decoder runs and none could start.
+/// [`DECODERS`]) run. False when [`DECODE_HOOKS`] is unregistered or no decoder runs and none
+/// could start.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn decode_later(job: Job) -> bool {
-    enqueue_work(DecodeWork::Job(job))
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "decode_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.decode_later)(job)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn decode_later_impl(job: Job) -> bool {
+    enqueue_work(DecodeWork::Job(job))
+}
+
+/// Queues deferred GPU tail publication for `state`. False when [`DECODE_HOOKS`] is unregistered
+/// or no decoder runs and none could start.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn publish_tail_later(state: Weak<State>) -> bool {
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "publish_tail_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.publish_tail_later)(state)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn publish_tail_later_impl(state: Weak<State>) -> bool {
     enqueue_work(DecodeWork::PublishTail(state))
+}
+
+/// Schedules an on-demand `wasm32` reload for a `with_gpu_only(true)` image through
+/// [`DECODE_HOOKS`]. Returns `false` when [`DECODE_HOOKS`] is unregistered.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn reload_gpu_only_later(
+    handle: Arc<crate::GpuOnlyImage>,
+    input: crate::image::Input,
+) -> bool {
+    let Some(hooks) = DECODE_HOOKS.get() else {
+        debug_assert!(false, "reload_gpu_only_later called without register_decode_hooks()");
+        return false;
+    };
+    (hooks.reload_gpu_only)(handle, input);
+    true
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -254,10 +335,16 @@ fn decode_jobs() {
                         match attach {
                             AttachState::Decoding => {}
                             AttachState::AwaitingTail => {
-                                Image::new(state).populate_decoded_from_canonical(&canonical, true);
+                                let pending = Image::new(state).populate_decoded_from_canonical_deferred(&canonical);
+                                drop(canonical);
+                                pending.complete();
                             }
                             AttachState::Done => {
-                                Image::new(state).finish_from_canonical(&canonical, Some(&job.waker));
+                                let pending = Image::new(state).finish_from_canonical_pending(&canonical);
+                                drop(canonical);
+                                if let Some(pending) = pending {
+                                    pending.complete(Some(&job.waker));
+                                }
                             }
                         }
                     }
@@ -430,6 +517,7 @@ pub(crate) fn hash_limits(hash: &mut rune_core::blake3::Hasher, limits: ImageLim
         u8::from(limits.mips()),
         u8::from(limits.gpu_only()),
     ]);
+    hash.update(&limits.max_encoded_bytes().to_le_bytes());
 }
 
 #[cfg(test)]
@@ -494,9 +582,9 @@ fn finish_rgba_decoded_alive(
             Err(e) => return Some(Err(e)),
         };
         let intrinsic = target.preserve_intrinsic.then_some([w as f32, h as f32]);
-        mip_chain_with_options_alive(rw, rh, &rgba, intrinsic, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(rw, rh, rgba, intrinsic, gamut, limits.mips(), alive)
     } else {
-        mip_chain_with_options_alive(w, h, &rgba, None, gamut, limits.mips(), alive)
+        mip_chain_from_owned_alive(w, h, rgba, None, gamut, limits.mips(), alive)
     }
 }
 
@@ -527,12 +615,7 @@ fn decode_alive(
         if let Some(target) = resize {
             return crate::scaled::decode_svg_resized_alive(&bytes, target, limits, alive);
         }
-        let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, 0, limits) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        if !alive() { return None; }
-        return mip_chain_with_options_alive(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips(), alive);
+        return crate::svg::svg_mip_chain_alive(&bytes, 0, limits, alive);
     }
     let src_limits = if resize.is_some() { limits.for_source_decode() } else { limits };
     if avif::is_avif(&bytes) {
@@ -617,10 +700,10 @@ fn decode_alive(
         }
     };
     if !alive() { return None; }
-    mip_chain_with_options_alive(
+    mip_chain_from_owned_alive(
         raster.width,
         raster.height,
-        &raster.rgba,
+        raster.rgba,
         raster.intrinsic,
         raster.gamut,
         limits.mips(),

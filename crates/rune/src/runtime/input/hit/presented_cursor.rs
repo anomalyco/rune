@@ -372,7 +372,7 @@ impl RuntimeCore {
             };
         };
         let point = Vec2::new(x, y);
-        let selected = bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())).ok();
+        let selected = bridge.select_frame_for_query(&bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))).ok();
         let use_grid = allow_grid && self.should_use_grid(base_len, x, y);
         if use_grid { self.ensure_grid(GridKind::Hits, slice, |&e| e); }
         if let Some((ref frame, _, _)) = selected { self.ensure_presented_runs(bridge, frame, base_len); }
@@ -515,7 +515,7 @@ impl RuntimeCore {
             return;
         };
         let point = Vec2::new(x, y);
-        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&HitQuery::hover(point, self.present_event_time_s())) else {
+        let Ok((frame, _, targets)) = bridge.select_frame_for_query(&bridge.effective_hit_query(&HitQuery::hover(point, self.present_event_time_s()))) else {
             self.for_each_base_hit_at(x, y, f);
             return;
         };

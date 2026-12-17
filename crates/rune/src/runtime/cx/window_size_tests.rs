@@ -288,7 +288,7 @@ fn web_document_page_mode_reports_layout_viewport_height_not_overscan_band() {
 #[test]
 fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_0() {
     if !crate::render::Gpu::test_adapter_available() { return; }
-    let _turn = crate::tooling::headless_run::test_turn();
+    let _turn = crate::app::headless_run::test_turn();
 
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         let (w, h) = cx.window_size();
@@ -320,9 +320,9 @@ fn headless_snap_and_tree_at_size_without_settle_renders_narrow_layout_on_frame_
         "--size".into(), "800x870".into(),
         "--scale".into(), "1".into(),
     ];
-    crate::tooling::headless(App::new(spec), crate::tooling::Args::parse_from(argv));
+    crate::tooling::headless(App::new(spec), crate::app::Args::parse_from(argv));
 
-    let img = image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 

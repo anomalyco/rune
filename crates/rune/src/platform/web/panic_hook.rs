@@ -333,6 +333,8 @@ fn unconfigure_registered_webgpu_canvases() {
 fn disconnect_all_observers_and_listeners() {
     super::platform::dispose_all_viewports();
     super::platform::dispose_all_clipboard_writes();
+    super::platform::dispose_all_idle_tasks();
+    super::input::shutdown_warmup();
     health::dispose_all_gpu_watches();
     unconfigure_registered_webgpu_canvases();
     run_registered_cleanups();

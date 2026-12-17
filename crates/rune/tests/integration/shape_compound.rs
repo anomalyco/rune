@@ -26,7 +26,7 @@ fn render_gpu<S>(gpu: &Gpu, rt: &mut Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0; 4]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 

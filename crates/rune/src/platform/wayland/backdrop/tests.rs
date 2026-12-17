@@ -5,7 +5,7 @@ use super::policy::{
 };
 use super::region::{
     RegionRect, RegionSpec, build_blur_rects, logical_surface_size,
-    normalize_bottom_corner_radius,
+    normalize_corner_radius,
 };
 use crate::WindowBackdrop;
 
@@ -488,42 +488,97 @@ fn region_geometry_scales_csd_corners_and_degenerate_sizes() {
         vec![RegionRect { x: 0, y: 0, width: 800, height: 600 }]
     );
 
-    // CSD rounded bottom corners: symmetric 1-pt horizontal spans clipped strictly inside
-    // [0, 0, w, h] and strictly inside the bottom quarter-circles of radius `r`.
+    // CSD 4-corner rounding: symmetric 1-pt horizontal spans for BOTH top and bottom `r` rows
+    // plus the `[0, r, w, h - 2 * r]` interior band, clipped strictly inside all four arcs.
     let w = 800;
     let h = 600;
     let r = 12;
     let rounded = RegionSpec::from_surface((w as u32 * 2, h as u32 * 2), 2.0, r as f32);
     assert_eq!(rounded.logical_size, (w, h));
-    assert_eq!(rounded.bottom_corner_radius, r);
+    assert_eq!(rounded.corner_radius, r);
     let rects = build_blur_rects(rounded);
-    assert_eq!(rects[0], RegionRect { x: 0, y: 0, width: w, height: h - r });
-    assert_eq!(rects.len(), 1 + r as usize);
-    let mut prev_inset = 0;
-    for (idx, rect) in rects[1..].iter().enumerate() {
+    let r_usize = r as usize;
+    assert_eq!(rects.len(), r_usize * 2 + 1);
+    let top_rows = &rects[..r_usize];
+    let middle = rects[r_usize];
+    let bottom_rows = &rects[r_usize + 1..];
+    assert_eq!(middle, RegionRect { x: 0, y: r, width: w, height: h - r * 2 });
+
+    let mut prev_top_inset = w / 2;
+    for (idx, rect) in top_rows.iter().enumerate() {
+        assert_eq!(rect.height, 1);
+        assert_eq!(rect.y, idx as i32);
+        assert!(rect.x <= prev_top_inset, "top inset must monotonically shrink toward interior");
+        assert!(rect.x >= 0 && rect.width > 0 && rect.x + rect.width <= w);
+        assert_eq!(rect.x, w - (rect.x + rect.width));
+        let dy = f64::from(r - idx as i32);
+        let dx_corner = f64::from(r - rect.x);
+        assert!(
+            dx_corner * dx_corner + dy * dy <= f64::from(r * r) + 1e-6,
+            "top row {idx} corner ({dx_corner}, {dy}) bleeds outside radius {r}"
+        );
+        prev_top_inset = rect.x;
+    }
+
+    let mut prev_bottom_inset = 0;
+    for (idx, rect) in bottom_rows.iter().enumerate() {
         assert_eq!(rect.height, 1);
         assert_eq!(rect.y, h - r + idx as i32);
-        assert!(rect.x >= prev_inset, "inset must monotonically grow toward bottom");
+        assert!(rect.x >= prev_bottom_inset, "bottom inset must monotonically grow toward bottom");
         assert!(rect.x >= 0 && rect.width > 0 && rect.x + rect.width <= w);
-        // Symmetric around horizontal centerline.
         assert_eq!(rect.x, w - (rect.x + rect.width));
-        // Bottom-left and bottom-right corners of the 1-pt strip lie inside the arc of radius r.
+        let mirror = top_rows[r_usize - 1 - idx];
+        assert_eq!((rect.x, rect.width), (mirror.x, mirror.width), "bottom row {idx} mirrors top row");
         let dy = f64::from(idx as i32 + 1);
         let dx_corner = f64::from(r - rect.x);
         assert!(
             dx_corner * dx_corner + dy * dy <= f64::from(r * r) + 1e-6,
-            "row {idx} corner ({dx_corner}, {dy}) bleeds outside radius {r}"
+            "bottom row {idx} corner ({dx_corner}, {dy}) bleeds outside radius {r}"
         );
-        prev_inset = rect.x;
+        prev_bottom_inset = rect.x;
     }
 
-    // Tiny surface with oversized radius still produces a non-empty clipped region.
-    assert_eq!(normalize_bottom_corner_radius(40.0, (10, 6)), 5);
-    let tiny = build_blur_rects(RegionSpec::from_surface((2, 1), 1.0, 8.0));
-    assert!(!tiny.is_empty());
-    for rect in tiny {
-        assert!(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= 2 && rect.y + rect.height <= 1);
-    }
+    // Tiny surface with oversized radius clamps to `min(w / 2, h / 2)`.
+    assert_eq!(normalize_corner_radius(40.0, (10, 6)), 3);
+    // A 2x1 surface has `min(2/2, 1/2) == 0` (unrounded), so it keeps its full 2x1 rect.
+    let strip = build_blur_rects(RegionSpec::from_surface((2, 1), 1.0, 8.0));
+    assert_eq!(strip, vec![RegionRect { x: 0, y: 0, width: 2, height: 1 }]);
+    // A tiny rounded surface (2x2 with radius 1) has zero valid interior arc spans and must return
+    // an empty region instead of falling back to a full rectangular blur outside the rounded arcs.
+    let tiny_rounded = RegionSpec::from_surface((2, 2), 1.0, 1.0);
+    assert_eq!(tiny_rounded.corner_radius, 1);
+    assert!(build_blur_rects(tiny_rounded).is_empty());
+}
+
+#[test]
+fn maximize_restore_updates_backdrop_from_square_back_to_rounded_four_corners() {
+    let mut tracker = SurfaceBlurTracker::default();
+    let mut seam = FakeSeam::default();
+    let inputs = wayland_ext_inputs(WindowBackdrop::Blur);
+
+    // 1. Floating rounded window: 21 rects (10 top + middle + 10 bottom).
+    let floating = RegionSpec::from_surface((800, 600), 1.0, 10.0);
+    let out1 = tracker.sync(inputs, floating, false, false, &mut seam);
+    assert_eq!(out1.active, WindowBackdrop::Blur);
+    assert!(out1.needs_commit);
+
+    // 2. Maximized square window: 1 full-surface rect.
+    seam.ops.clear();
+    let maximized = RegionSpec::from_surface((1920, 1080), 1.0, 0.0);
+    let out2 = tracker.sync(inputs, maximized, false, false, &mut seam);
+    assert_eq!(out2.active, WindowBackdrop::Blur);
+    assert!(out2.needs_commit);
+    let max_adds = seam.ops.iter().filter(|op| matches!(op, Op::RegionAdd(..))).count();
+    assert_eq!(max_adds, 1);
+
+    // 3. Restored floating window: immediately re-emits all 21 rounded 4-corner rects.
+    seam.ops.clear();
+    let restored = RegionSpec::from_surface((800, 600), 1.0, 10.0);
+    let out3 = tracker.sync(inputs, restored, false, false, &mut seam);
+    assert_eq!(out3.active, WindowBackdrop::Blur);
+    assert!(out3.needs_commit);
+    let restored_adds = seam.ops.iter().filter(|op| matches!(op, Op::RegionAdd(..))).count();
+    assert_eq!(restored_adds, 21);
 }
 
 #[test]

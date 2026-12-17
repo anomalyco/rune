@@ -112,9 +112,7 @@ fn recovers_once_server_returns_after_disconnect() {
 #[cfg(x11)]
 #[test]
 fn classify_reply_distinguishes_protocol_errors_from_disconnects() {
-    use x11rb::errors::{ConnectionError, ReplyError};
-    use x11rb::protocol::ErrorKind;
-    use x11rb::x11_utils::X11Error;
+    use rune_core::linux_x11::{ConnectionError, ErrorKind, ReplyError, X11Error};
 
     assert_eq!(classify_reply::<u32>(Ok(Some(7))), QueryOutcome::Answer(7));
     assert_eq!(classify_reply::<u32>(Ok(None)), QueryOutcome::NoAnswer);
@@ -147,9 +145,7 @@ fn classify_reply_distinguishes_protocol_errors_from_disconnects() {
 #[cfg(x11)]
 #[test]
 fn classify_reply_or_id_distinguishes_protocol_errors_from_disconnects() {
-    use x11rb::errors::{ConnectionError, ReplyOrIdError};
-    use x11rb::protocol::ErrorKind;
-    use x11rb::x11_utils::X11Error;
+    use rune_core::linux_x11::{ConnectionError, ErrorKind, ReplyOrIdError, X11Error};
 
     assert_eq!(classify_reply_or_id::<u32>(Ok(Some(7))), QueryOutcome::Answer(7));
     assert_eq!(classify_reply_or_id::<u32>(Ok(None)), QueryOutcome::NoAnswer);

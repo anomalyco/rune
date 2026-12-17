@@ -1,11 +1,12 @@
 //! Explicit `ShowWindow` transition planning and `WH_CBT` non-activating maximize guard.
 
 use std::cell::RefCell;
+use std::ptr;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, HCBT_ACTIVATE, HCBT_SETFOCUS,
     HHOOK, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SetWindowLongW, SetWindowsHookExW, ShowWindow,
@@ -97,17 +98,17 @@ unsafe extern "system" fn cbt_no_activate_hook(
     lparam: LPARAM,
 ) -> LRESULT {
     if code >= 0 && (code == HCBT_ACTIVATE as i32 || code == HCBT_SETFOCUS as i32) {
-        let raw_hwnd = wparam.0 as isize;
+        let raw_hwnd = wparam as isize;
         let veto = NO_ACTIVATE_CBT_TARGETS.with(|targets| match targets.try_borrow() {
             Ok(list) => list.contains(&raw_hwnd),
             Err(_) => false,
         });
         if veto {
-            return LRESULT(1);
+            return 1;
         }
     }
     // SAFETY: forwards unhandled CBT hook notifications to the next hook in the chain.
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
 /// Scoped RAII guard installing a thread-local `WH_CBT` hook (`HCBT_ACTIVATE`/`HCBT_SETFOCUS`
@@ -122,19 +123,19 @@ impl NoActivateShowGuard {
     pub(crate) unsafe fn enter(window: HWND) -> Self {
         // SAFETY: reads/writes extended window style on the UI thread owning `window`.
         let prev_ex = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
-        let added_no_activate = (prev_ex & WS_EX_NOACTIVATE.0) == 0;
+        let added_no_activate = (prev_ex & WS_EX_NOACTIVATE) == 0;
         if added_no_activate {
             // SAFETY: sets temporary `WS_EX_NOACTIVATE` preserving all other extended bits.
             unsafe {
-                SetWindowLongW(window, GWL_EXSTYLE, (prev_ex | WS_EX_NOACTIVATE.0) as i32);
+                SetWindowLongW(window, GWL_EXSTYLE, (prev_ex | WS_EX_NOACTIVATE) as i32);
             }
         }
-        NO_ACTIVATE_CBT_TARGETS.with(|targets| targets.borrow_mut().push(window.0 as isize));
+        NO_ACTIVATE_CBT_TARGETS.with(|targets| targets.borrow_mut().push(window as isize));
         // SAFETY: installs a thread-scoped `WH_CBT` hook for the current UI thread.
-        let hook = unsafe {
-            SetWindowsHookExW(WH_CBT, Some(cbt_no_activate_hook), None, GetCurrentThreadId())
-        }
-        .ok();
+        let raw_hook = unsafe {
+            SetWindowsHookExW(WH_CBT, Some(cbt_no_activate_hook), ptr::null_mut(), GetCurrentThreadId())
+        };
+        let hook = (!raw_hook.is_null()).then_some(raw_hook);
         Self { window, added_no_activate, hook }
     }
 }
@@ -145,7 +146,7 @@ impl Drop for NoActivateShowGuard {
             // SAFETY: removes the hook installed in `enter`.
             crate::win32::ignore(unsafe { UnhookWindowsHookEx(hook) });
         }
-        let raw = self.window.0 as isize;
+        let raw = self.window as isize;
         NO_ACTIVATE_CBT_TARGETS.with(|targets| {
             let mut list = targets.borrow_mut();
             if let Some(pos) = list.iter().rposition(|&h| h == raw) {
@@ -156,7 +157,7 @@ impl Drop for NoActivateShowGuard {
             // SAFETY: clears only the temporary `WS_EX_NOACTIVATE` bit added in `enter`.
             unsafe {
                 let cur_ex = GetWindowLongW(self.window, GWL_EXSTYLE) as u32;
-                SetWindowLongW(self.window, GWL_EXSTYLE, (cur_ex & !WS_EX_NOACTIVATE.0) as i32);
+                SetWindowLongW(self.window, GWL_EXSTYLE, (cur_ex & !WS_EX_NOACTIVATE) as i32);
             }
         }
     }
@@ -193,5 +194,5 @@ pub(crate) unsafe fn execute_maximize_action(window: HWND, action: MaximizeActio
 #[cfg(test)]
 #[inline]
 pub(crate) fn dummy_null_hwnd() -> HWND {
-    HWND(std::ptr::null_mut())
+    ptr::null_mut()
 }

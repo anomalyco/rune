@@ -3,12 +3,14 @@
 //! changed, rebasing node paths and ids only when its parent path moved.
 use super::*;
 
+mod cache;
 mod cache_commit;
 mod clean_spans;
 mod parked;
 mod same;
 mod siblings;
 mod spans;
+pub(crate) use cache::{CleanScrollport, MemoReuseCache};
 pub(crate) use clean_spans::CleanApplySpan;
 pub(in crate::runtime) use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
 pub(crate) use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
@@ -71,6 +73,7 @@ pub(crate) struct InheritedFlatten {
     /// The parent's flow (`El::dir`).
     pub(in crate::runtime) flow: crate::el::Flow,
     pub(in crate::runtime) directed: bool,
+    pub(in crate::runtime) lang: Option<crate::text::Language>,
     pub(in crate::runtime) in_whole_rows: bool,
     pub(in crate::runtime) trace_namespace: Option<(&'static str, &'static str)>,
     pub(in crate::runtime) scale_bits: u32,
@@ -219,6 +222,7 @@ pub(in crate::runtime) fn inherited_for(
             in_secure: parent.is_some_and(|p| nodes[p].in_secure()),
             flow: parent.map_or(crate::el::Flow::Ltr, |p| nodes[p].flow()),
             directed: parent.is_some_and(|p| nodes[p].directed()),
+            lang: parent.and_then(|p| tables.node_lang(&nodes[p])),
             in_whole_rows: parent.is_some_and(|p| nodes[p].in_whole_rows()),
             trace_namespace,
             scale_bits: scale.to_bits(),
@@ -358,16 +362,16 @@ fn reuse_flattened_slice(
     let root_taffy = old_slice[0].taffy;
 
     if can_move {
+        taffy.reuse_slots_iter(
+            ctx.old_nodes[flat.start..end].iter().map(|n| n.taffy),
+            new_start as u32,
+        );
         for k in 0..flat.len {
-            let new_idx = new_start + k;
             let slot = &mut ctx.old_nodes[flat.start + k];
-            taffy.reuse_slot(slot.taffy, new_idx as u32);
             let n = if has_input && slot.input.is_some() {
                 clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
             } else {
-                let mut n = if (has_overflow && slot.has_table_overflow()) || slot.glide_layout().is_some() {
-                    // A departing wrap must survive measurement. This span now
-                    // owns an old node, so clear_old_nodes must drop it.
+                let mut n = if has_overflow && slot.has_table_overflow() {
                     moved = false;
                     Node::clone_moved(slot)
                 } else {
@@ -385,9 +389,8 @@ fn reuse_flattened_slice(
             nodes.push(n);
         }
     } else if same_path {
+        taffy.reuse_slots_iter(old_slice.iter().map(|n| n.taffy), new_start as u32);
         for (k, old) in old_slice.iter().enumerate() {
-            let new_idx = new_start + k;
-            taffy.reuse_slot(old.taffy, new_idx as u32);
             nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, old.id, None));
         }
     } else {
@@ -544,6 +547,7 @@ pub(in crate::runtime) fn restore_moved_nodes(
     old_nodes: &mut [Node],
     nodes: &mut [Node],
     reused: &[ReusedSpan],
+    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
 ) {
     for span in reused.iter().filter(|s| s.moved || s.same_path) {
         for k in 0..span.len {
@@ -558,12 +562,24 @@ pub(in crate::runtime) fn restore_moved_nodes(
             n.copy_inset_from(stub);
             n.set_scale_track(stub.scale_track());
             n.set_group_fade(stub.group_fade());
-            if n.is_secure() || !same_box { n.set_text_layout(None); n.set_elided(None); }
+            if let Some((layout, _, _)) = departing_glides.remove(&n.id) {
+                n.set_text_layout(Some(crate::text::TextLayout::Single(layout)));
+                n.set_elided(None);
+            } else if n.is_secure() {
+                n.set_text_layout(None);
+                n.set_elided(None);
+            } else if !same_box {
+                if !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_))) {
+                    n.set_text_layout(None);
+                }
+                n.set_elided(None);
+            }
             n.clear_run_layout();
             if !n.text().is_some_and(|t| t.cold.live.is_some()) { n.clear_tabular_layout(); }
             std::mem::swap(&mut old_nodes[span.old_start + k], n);
         }
     }
+    departing_glides.clear();
 }
 
 #[cfg(test)]
@@ -575,3 +591,6 @@ mod live_text_tests;
 #[cfg(test)]
 #[path = "../memo_reuse_scaling_tests.rs"]
 mod scaling_tests;
+#[cfg(test)]
+#[path = "wrap_glide_reuse_tests.rs"]
+mod wrap_glide_reuse_tests;

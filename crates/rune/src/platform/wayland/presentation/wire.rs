@@ -8,17 +8,17 @@
 
 use std::cell::RefCell;
 
-use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rune_core::fx::FxHashMap;
-use wayland_backend::client::{Backend, ObjectId};
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
-use wayland_protocols::wp::presentation_time::client::wp_presentation::{
+use rune_core::linux_wayland::backend::{Backend, ObjectId};
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::presentation_time::client::wp_presentation::{
     self, WpPresentation,
 };
-use wayland_protocols::wp::presentation_time::client::wp_presentation_feedback::{
+use rune_core::linux_wayland::wp::presentation_time::client::wp_presentation_feedback::{
     self, WpPresentationFeedback,
 };
 
@@ -220,6 +220,17 @@ impl Drop for DisplayController {
     }
 }
 
+fn register_teardown() {
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Presentation,
+        mark_display_dead,
+    );
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Presentation,
+        shutdown,
+    );
+}
+
 /// Per-surface Wayland `wp_presentation` handle attached to one live `wl_surface`.
 ///
 /// Must be dropped strictly before the owning `wl_surface` drops (stored in `Win::native`).
@@ -234,9 +245,13 @@ impl SurfacePresentation {
     /// `wp_presentation` global if supported. Returns `None` off Wayland or when the compositor
     /// does not advertise `wp_presentation`.
     pub(crate) fn for_window(window: &winit::window::Window) -> Option<Self> {
-        let display = window.display_handle().ok()?.as_raw();
-        let handle = window.window_handle().ok()?.as_raw();
-        Self::from_raw_handles(display, handle)
+        use winit::platform::wayland::WindowExtWayland;
+        let display_ptr = window.wayland_display_ptr()?;
+        let surface_ptr = window.wayland_surface_ptr()?;
+        Self::from_raw_handles(
+            RawDisplayHandle::Wayland(raw_window_handle::WaylandDisplayHandle::new(display_ptr)),
+            RawWindowHandle::Wayland(raw_window_handle::WaylandWindowHandle::new(surface_ptr)),
+        )
     }
 
     /// Attaches to a raw Wayland `(wl_display, wl_surface)` pair (for windows and layer-shell
@@ -254,7 +269,11 @@ impl SurfacePresentation {
             let mut map = map.borrow_mut();
             let controller = match map.entry(display_ptr) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(DisplayController::new(display.display.as_ptr().cast())?),
+                Entry::Vacant(entry) => {
+                    let controller = DisplayController::new(display.display.as_ptr().cast())?;
+                    register_teardown();
+                    entry.insert(controller)
+                }
             };
             if controller.is_dead() || controller.state.clock_id.is_none() {
                 return None;

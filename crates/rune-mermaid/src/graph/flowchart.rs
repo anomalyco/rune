@@ -95,14 +95,53 @@ pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: 
 /// which ranks the edge, and marks that end to stop on the subgraph's border. An edge from inside
 /// the subgraph to itself keeps the member.
 fn resolve_subgraph_endpoints(f: &mut Flowchart) {
-    let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
-    for (sg_idx, sg) in f.subgraphs.iter().enumerate() {
-        let Some(id) = &sg.id else { continue };
-        let Some(node_idx) = f.nodes.iter().position(|n| &n.id == id && !n.explicit_shape) else { continue };
-        let members: Vec<usize> = (0..f.nodes.len())
-            .filter(|&i| i != node_idx && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs))
+    let candidates: Vec<(usize, usize)> = f
+        .subgraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(sg_idx, sg)| {
+            let id = sg.id.as_deref()?;
+            let node_idx = f.nodes.iter().position(|n| n.id == id && !n.explicit_shape)?;
+            Some((sg_idx, node_idx))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    // A dense mask of candidate placeholders; simultaneously unmark any whose subgraph has no kept
+    // member so nested or mutual placeholders never redirect to a removed node.
+    let mut gone = vec![false; f.nodes.len()];
+    for &(_, node_idx) in &candidates {
+        gone[node_idx] = true;
+    }
+    loop {
+        let clear: Vec<usize> = candidates
+            .iter()
+            .filter_map(|&(sg_idx, node_idx)| {
+                if !gone[node_idx] {
+                    return None;
+                }
+                let has_kept = (0..f.nodes.len())
+                    .any(|i| !gone[i] && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs));
+                (!has_kept).then_some(node_idx)
+            })
             .collect();
-        if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
+        if clear.is_empty() {
+            break;
+        }
+        for node_idx in clear {
+            gone[node_idx] = false;
+        }
+    }
+    let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+    for &(sg_idx, node_idx) in &candidates {
+        if !gone[node_idx] {
+            continue;
+        }
+        let mut members = (0..f.nodes.len())
+            .filter(|&i| !gone[i] && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs));
+        if let Some(first) = members.next() {
+            let last = members.next_back().unwrap_or(first);
             redirects.insert(node_idx, (first, last, sg_idx));
         }
     }
@@ -124,12 +163,6 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
             e.on_cluster[1] = (!inside(from, sg)).then_some(sg);
         }
     }
-    // A dense mask of the placeholders that go, then one in-place `retain`: no per-node hash
-    // probes and no rebuilding every node through a map keyed by its index.
-    let mut gone = vec![false; f.nodes.len()];
-    for &i in redirects.keys() {
-        gone[i] = true;
-    }
     let mut remap = vec![0usize; f.nodes.len()];
     let mut kept = 0;
     for (slot, &g) in remap.iter_mut().zip(&gone) {
@@ -138,12 +171,13 @@ fn resolve_subgraph_endpoints(f: &mut Flowchart) {
             kept += 1;
         }
     }
-    let mut gone = gone.into_iter();
-    f.nodes.retain(|_| !gone.next().unwrap_or(false));
     for e in &mut f.edges {
+        debug_assert!(!gone[e.from] && !gone[e.to]);
         e.from = remap[e.from];
         e.to = remap[e.to];
     }
+    let mut gone = gone.into_iter();
+    f.nodes.retain(|_| !gone.next().unwrap_or(false));
 }
 
 fn in_cluster(node_idx: usize, target: usize, nodes: &[Node], subgraphs: &[Subgraph]) -> bool {

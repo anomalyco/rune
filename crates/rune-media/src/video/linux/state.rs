@@ -7,6 +7,7 @@ use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, MediaStream, Meta};
 use crate::native_surface::ByteFrame;
 use rune_core::time::Instant;
+use std::ffi::CStr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -87,6 +88,28 @@ pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
         Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
         None => base.to_owned(),
     }
+}
+
+/// `playbin`/`playbin3` `flags` property string for a playback session.
+///
+/// Video-only and headless video pipelines omit `audio` and `soft-volume` so `playbin` never
+/// instantiates or probes a system audio sink (`pulsesink`/`alsasink`).
+pub(super) const fn playbin_flags(kind: Kind, headless: bool, video_only: bool) -> &'static CStr {
+    match (kind, headless, video_only) {
+        (Kind::Video, true, _) | (Kind::Video, false, true) => c"video",
+        (Kind::Video, false, false) => c"video+audio+soft-volume",
+        (Kind::Audio, true, _) => c"audio",
+        (Kind::Audio, false, _) => c"audio+soft-volume",
+    }
+}
+
+/// Whether a direct child element name of `playbin`/`playbin3` identifies its `playsink`
+/// child (which owns the audio sink that may block inside ALSA/PipeWire `prepare()`).
+pub(super) fn is_playsink_element_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("playsink") else {
+        return false;
+    };
+    rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Validated playback target passed to the GStreamer pipeline builder.
@@ -304,7 +327,10 @@ pub(super) struct StubDmabuf {
 /// One decoded video frame ready to push into [`NativeSurface`](crate::NativeSurface).
 pub(super) enum DecodedFrame {
     /// System-memory frame unpacked on CPU (`push_bytes`).
+    #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),
+    /// System-memory frame unpacked into reusable pooled plane buffers.
+    PooledBytes(super::pool::PooledByteFrame),
     /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
     #[cfg(target_os = "linux")]
     Dmabuf(crate::native_surface::linux::Dmabuf),
@@ -319,9 +345,10 @@ pub(super) trait LinuxMediaHost {
     fn has_worker(&self) -> bool;
     fn start_worker(
         &mut self,
-        source: &ResolvedSource,
+        source: &MediaSource,
         headers: &[(String, String)],
         kind: Kind,
+        video_only: bool,
         muted: bool,
         volume: f32,
     ) -> Result<(), String>;
@@ -646,14 +673,9 @@ pub(super) fn run_linux_turn(
     }
 
     if !c.stage.has_player() || !host.has_worker() {
-        let resolved = match resolve_source_for_open(source, headers) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                c.fail(err);
-                return false;
-            }
-        };
-        if let Err(err) = host.start_worker(&resolved, headers, c.kind, c.muted, c.volume) {
+        if let Err(err) =
+            host.start_worker(source, headers, c.kind, c.video_only, c.muted, c.volume)
+        {
             c.fail(err);
             return false;
         }

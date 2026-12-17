@@ -8,19 +8,19 @@ description = "Core implementation of generic, themable components for Rune (`Ki
 [dependencies]
 procwatch = { workspace = true }
 rune = { workspace = true }
-rune-core = { workspace = true, optional = true }
+rune-deflate = { workspace = true, default-features = false, optional = true }
+rune-font = { workspace = true, optional = true }
 rune-headless = { workspace = true }
 # The built-in syntax highlighter: Desktop's own lexers (syntax).
 rune-highlights = { workspace = true, optional = true }
+rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
-# Search's accent folding (`search`): NFD, the data Parley already links.
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
-pulldown-cmark = { version = "0.13", default-features = false, optional = true }
-skrifa = { workspace = true, optional = true }
+# Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
+rune-unicode = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-tiny-skia = { workspace = true, optional = true }
+rune-svg = { workspace = true, optional = true }
 wasmi = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
@@ -89,7 +89,7 @@ syntax = ["dep:rune-highlights"]
 # `syntax` feature; with `default-features = false, features = ["markdown"]`, fenced code blocks
 # draw as plain monospace text unless a custom highlighter is passed. Add `"syntax"` to keep
 # the built-in `rune-highlights` lexers.
-markdown = ["dep:pulldown-cmark"]
+markdown = ["dep:rune-markdown"]
 # Native ```mermaid diagrams in `Markdown` (17 diagram types), and `mermaid`.
 mermaid = ["markdown", "dep:rune-mermaid"]
 # Sandboxed LaTeX display math for closed ```latex and ```math fences in `Markdown`, and `math`:
@@ -97,9 +97,9 @@ mermaid = ["markdown", "dep:rune-mermaid"]
 # background worker (native), or browser WebAssembly in a terminable Web Worker (`wasm32`).
 math = [
     "markdown",
-    "dep:rune-core",
-    "dep:skrifa",
-    "dep:tiny-skia",
+    "dep:rune-deflate",
+    "dep:rune-font",
+    "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",
     "dep:wasm-bindgen",

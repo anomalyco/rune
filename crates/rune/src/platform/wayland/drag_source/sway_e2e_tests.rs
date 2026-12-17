@@ -18,25 +18,27 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_pointer::{self, WlPointer};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
-use wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
-use wayland_protocols::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
-use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
-use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
-use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
+use rune_core::linux_wayland::globals::{GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_pointer::{self, WlPointer};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, Capability, WlSeat};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{self, XdgToplevel};
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
+use rune_core::linux_wayland::wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
+use rune_core::linux_wayland::wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 use super::icon::prepare_icon;
 use super::machine::DragId;
@@ -169,6 +171,12 @@ impl Dispatch<WlBuffer, ()> for SourceState {
 impl Dispatch<WlSurface, ()> for SourceState {
     fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
+impl Dispatch<WpViewporter, ()> for SourceState {
+    fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+impl Dispatch<WpViewport, ()> for SourceState {
+    fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
 impl Dispatch<XdgWmBase, ()> for SourceState {
     fn event(_: &mut Self, base: &XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let xdg_wm_base::Event::Ping { serial } = ev { base.pong(serial); }
@@ -192,7 +200,7 @@ impl Dispatch<WlDataDevice, ()> for SourceState {
     fn event(_: &mut Self, _: &WlDataDevice, ev: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let wl_data_device::Event::DataOffer { id } = ev { id.destroy(); }
     }
-    wayland_client::event_created_child!(SourceState, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(SourceState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -340,7 +348,7 @@ impl Dispatch<WlDataDevice, ()> for TargetState {
             _ => {}
         }
     }
-    wayland_client::event_created_child!(TargetState, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(TargetState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -525,11 +533,18 @@ fn headless_sway_second_wl_pointer_serial_and_end_to_end_custom_mime_drag() {
     });
     assert_eq!(src_state.primary_enter_surface, Some(origin_surface_id));
 
-    // Now call serial::wire::latest_press: dispatches buffered private queue without blocking
-    // and MUST return the exact same press serial as winit's primary pointer!
+    // Feed Sway's primary wl_pointer enter + button events into rune-window's primary WaylandSerialTracker.
+    serial::wire::test_record_event(
+        display_ptr,
+        serial::SerialEvent::PointerEnter { seat: seat_name, surface: origin_surface_id },
+    );
+    serial::wire::test_record_event(
+        display_ptr,
+        serial::SerialEvent::PointerButton { seat: seat_name, serial: primary_serial, pressed: true },
+    );
     let captured = serial::wire::latest_press(display_ptr, origin_surface_id)
-        .expect("second wl_pointer must capture press serial via dispatch_pending");
-    assert_eq!(captured.serial, primary_serial, "second wl_pointer serial must match primary wl_pointer");
+        .expect("serial tracker must return recorded press serial");
+    assert_eq!(captured.serial, primary_serial);
     assert_eq!(captured.seat, seat_name);
 
     // 5. Start real wl_data_device.start_drag with custom MIME (>64 KiB) + wl_shm drag icon.

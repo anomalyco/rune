@@ -1,12 +1,25 @@
 name: check
 
-# Fast Linux and Windows MSVC compile checks for core crates (rune and rune-kit) on pull requests
-# and pushes to dev, plus the Win32 lParam pointer convention guard.
+# Fast parallel Linux (native workspace), Web/Wasm (core/guest targets and companion crates),
+# and Windows MSVC compile checks on pull requests, with path-filtered `dev` pushes and a
+# 12-hourly schedule warming the read-only `Swatinem/rust-cache` shared keys. Heavy test suites,
+# feature-matrix loops, and motion audits run on the 2-hourly sharded cron in
+# linux-windows-tests.yml and macos-tests.yml.
 on:
-  push:
-    branches: [dev]
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [dev]
+    paths:
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "rust-toolchain.toml"
+      - "tools/**/rust-toolchain.toml"
+      - ".cargo/config.toml"
+      - ".github/workflows/check.yml"
+  schedule:
+    - cron: "17 */12 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,69 +34,62 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check
+          shared-key: check-linux
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
-      - run: cargo check -p rune -p rune-headless -p rune-kit -p rune-speech
-      - name: Check lean rune-kit-core (studio off) and no-default-features facade
+      - name: Check workspace (lib, bins, tests, unified feature set)
+        run: >-
+          cargo check --workspace --lib --bins --tests
+          --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
+
+  wasm-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-wasm
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Check Web/Wasm core and guest targets
         run: |
-          cargo check -p rune-kit-core -p rune-theme-opencode
-          cargo check -p rune-kit-core --no-default-features --tests
-          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
-          for feat in ansi-log chart code-editor media-viewer node-graph number-pad sortable swipe-row timeline wheel-picker zoom-pan; do
-            cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
-          done
-          cargo check -p rune-kit --no-default-features --tests
-      - name: Check rune-perf-monitor ui feature
-        run: |
-          cargo check -p rune-perf-monitor --features ui --all-targets
-          cargo check -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
-      - name: Check rune-highlights on wasm32-unknown-unknown
-        run: cargo check --locked -p rune-highlights --target wasm32-unknown-unknown --lib
-      - name: Check rune-mermaid and mermaid-wasm guest on wasm32-unknown-unknown
-        run: |
-          cargo check --locked -p rune-mermaid --target wasm32-unknown-unknown --lib
+          cargo check-wasm
+          cargo check-webgl
+          cargo check-webgl --release
+          cargo check --locked -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/mermaid-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
-      - name: Check rune-spell and spell-wasm guest on wasm32-unknown-unknown
-        run: |
-          cargo check --locked -p rune-spell --target wasm32-unknown-unknown --lib
-          cargo check --locked -p rune-spell --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/spell-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
-      - name: Check and test rune-speech (native + wasm32 + rune/speech feature)
+
+  wasm-check-companions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-wasm-companions
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          cache-on-failure: true
+      - name: Check Web/Wasm companion crates
         run: |
-          cargo test --locked -p rune-speech --no-fail-fast
-          cargo check --locked -p rune-speech --target wasm32-unknown-unknown --lib
-          cargo check -p rune --features speech --lib --tests
-      - name: Check browser wasm32 without svg feature
-        run: cargo check --locked -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
-      - name: Check hot feature
-        run: cargo check -p rune --features hot --lib --tests
-      - name: Check test-support feature
-        run: cargo check -p rune --features test-support --lib --tests
-      - name: Check Linux Wayland-only (x11 off)
-        run: |
-          cargo check -p rune --no-default-features --lib --tests
-          cargo check -p rune --no-default-features --features dbus,accessibility,embedded-fonts,hunspell,ogg-audio,png,svg,wayland-csd-title --lib
-      - name: Test rune-psychoscript feature matrix (no-compiler, compiler-only, stripped .psbc)
-        run: |
-          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-          cargo test --locked -p rune-psychoscript --all-features --no-fail-fast -- sources::tests::precompile_module_stripped
-      - name: Check and test rune-update (all-features, no-default-features, wasm32)
-        run: |
-          cargo test --locked -p rune-update --all-features --no-fail-fast
-          cargo check --locked -p rune-update --no-default-features --lib
-          cargo check --locked -p rune-update --target wasm32-unknown-unknown --lib
+          cargo check --locked -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
+          cargo check --locked -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update --target wasm32-unknown-unknown --lib
 
   windows-check:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - name: Rust toolchain
@@ -91,78 +97,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-check
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
-      - run: |
-          cargo check -p rune -p rune-headless -p rune-kit -p rune-notify -p rune-speech
-          cargo check -p rune --features speech --lib --tests
-      - name: Check lean rune-kit-core (studio off) and no-default-features facade
-        run: |
-          cargo check -p rune-kit-core -p rune-theme-opencode
-          cargo check -p rune-kit-core --no-default-features --tests
-          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
-          cargo check -p rune-kit --no-default-features --tests
-      - name: Check rune-perf-monitor ui feature
-        run: cargo check -p rune-perf-monitor --features ui --all-targets
-      - name: Check and test rune-update (all-features, no-default-features)
-        run: |
-          cargo test --locked -p rune-update --all-features --no-fail-fast
-          cargo check --locked -p rune-update --no-default-features --lib
-
-  # A lexical coding-convention check (seconds, no Rust toolchain), not a proof of alias safety:
-  # no raw-pointer cast of, or reference through, an lParam in the production files of
-  # crates/rune/src/platform/win32/, crates/rune/src/window/win32/ and
-  # crates/rune/src/platform/ime/. Each run first checks the rule against built-in detections
-  # and permitted forms. The script's header says what it enforces, what it can't see, and how
-  # test-only files are handled.
-  win32-lparam-casts:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v5
-      - run: node scripts/check-win32-lparam-casts.mjs
-
-  motion-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      CARGO_PROFILE_TEST_QUICK_DEBUG: "0"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-      - name: Check motion-sensitive paths
-        id: paths
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            CHANGED=$(git diff --name-only "${{ github.event.pull_request.base.sha }}...HEAD")
-          else
-            CHANGED=$(git diff --name-only HEAD~1..HEAD 2>/dev/null || echo "crates/rune/")
-          fi
-          if echo "$CHANGED" | grep -Eq '^(crates/(rune|rune-core|rune-motion|rune-paint|rune-text|rune-taffy|rune-kit-core)/|scripts/motion-audit/|\.github/workflows/check\.yml$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Motion audit script tests
-        if: steps.paths.outputs.run == 'true'
-        run: |
-          python3 scripts/motion-audit/test_analyze.py
-          python3 scripts/motion-audit/test_retargets.py
-      - name: Install Linux link libraries and mold
-        if: steps.paths.outputs.run == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev mold
-      - name: Rust toolchain
-        if: steps.paths.outputs.run == 'true'
-        run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        if: steps.paths.outputs.run == 'true'
-        with:
-          shared-key: motion-check
-          cache-on-failure: true
-      - name: Motion stability and gate tests
-        if: steps.paths.outputs.run == 'true'
-        run: |
-          cargo test --profile test-quick --config 'profile.test-quick.debug=0' -p rune --test nested_fold_stability --test pixel_stability --test stationary_fold_paint_stability --test motion_gate_ci --no-fail-fast
+      - name: Check core Windows crates (lib, bins, tests, unified feature set)
+        run: >-
+          cargo check
+          -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
+          --lib --bins --tests
+          --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging

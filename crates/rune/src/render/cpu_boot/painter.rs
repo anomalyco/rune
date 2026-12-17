@@ -6,17 +6,20 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use super::bin::{Bins, BinsScratch, TILE_H, TILE_W};
+use super::bin::{Bins, BinsScratch, Show, TILE_H, TILE_W};
 use super::cache::LayerCache;
 #[cfg(test)]
 pub(crate) use super::cache::LayerCacheStats;
+use super::effect::{self, CpuEffectHook};
 use super::image_stamps::ImageStamps;
 #[cfg(test)]
 use super::image_stamps::ImageStampStats;
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, backdrop, damage, fill, raster, scroll};
 
+mod move_tiles;
 mod patch;
+pub(super) use move_tiles::move_tiles;
 
 #[cfg(test)]
 #[path = "painter_tests.rs"]
@@ -70,9 +73,11 @@ pub struct CpuPainter {
     bins_scratch: BinsScratch,
     flats: Vec<(u32, damage::Flat)>,
     redo: Vec<bool>,
-    /// Persistent scratch buffers reused across scroll, backdrop-blur, and mask-fill frames.
+    /// Persistent scratch buffers reused across scroll, backdrop-blur, effect-backdrop, and mask-fill frames.
     scroll_scratch: scroll::ScrollScratch,
     blur_scratch: backdrop::BlurScratch,
+    effect_scratch: effect::CpuEffectScratch,
+    effect_backdrops_hash: u64,
     fill_scratch: Mutex<fill::FillScratch>,
     /// Bounded LRU cache of offscreen `El::cache()` layer bitmaps. Retained across `forget()`
     /// (which only invalidates the destination swap buffer, e.g. on Wayland double-buffering) and
@@ -92,6 +97,12 @@ const fn next_generation(current: u64) -> u64 {
     if next == 0 { 1 } else { next }
 }
 
+/// Whether two scenes share every switch that alters rasterized pixels (`fade_stops` by bits).
+#[inline]
+pub(super) fn same_render_flags(a: super::Flags, b: super::Flags) -> bool {
+    a.dither == b.dither && a.lcd == b.lcd && a.srgb_blend == b.srgb_blend && a.fade_stops == b.fade_stops
+}
+
 /// What a frame painted.
 #[derive(Clone, Debug, Default)]
 pub struct Painted {
@@ -109,11 +120,11 @@ pub struct Painted {
     /// Of that, telling whether the frame scrolled (`scroll.rs`), and moving the rows.
     pub plan_ns: u64,
     pub move_ns: u64,
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) generation: u64,
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) size: (u32, u32),
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) stride: usize,
 }
 
@@ -147,6 +158,8 @@ impl CpuPainter {
             redo: Vec::new(),
             scroll_scratch: scroll::ScrollScratch::default(),
             blur_scratch: backdrop::BlurScratch::default(),
+            effect_scratch: effect::CpuEffectScratch::default(),
+            effect_backdrops_hash: 0,
             fill_scratch: Mutex::new(fill::FillScratch::default()),
             layer_cache: LayerCache::default(),
             image_stamps: ImageStamps::default(),
@@ -189,6 +202,8 @@ impl CpuPainter {
         self.redo.clear();
         self.scroll_scratch.clear();
         self.blur_scratch.release_all();
+        self.effect_scratch.release_all();
+        self.effect_backdrops_hash = 0;
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         self.image_stamps.clear_observed();
     }
@@ -213,6 +228,7 @@ impl CpuPainter {
         self.pool.trim_scratch();
         self.scroll_scratch.trim_unused();
         self.blur_scratch.trim_unused();
+        self.effect_scratch.trim_unused();
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).trim_unused();
         let tiles = self.hashes.len();
         self.rect_scratch.trim_unused();
@@ -241,6 +257,8 @@ impl CpuPainter {
         self.pool.give_back_scratch(all);
         self.scroll_scratch.release_all();
         self.blur_scratch.release_all();
+        self.effect_scratch.release_all();
+        self.effect_backdrops_hash = 0;
         self.fill_scratch.get_mut().unwrap_or_else(|e| e.into_inner()).release_all();
         if dropped_active {
             self.image_stamps.clear_observed();
@@ -284,6 +302,10 @@ impl CpuPainter {
     pub(crate) fn reset_image_stamp_stats(&mut self) { self.image_stamps.reset_stats(); }
     #[cfg(test)]
     pub(super) fn scratch_stats(&self) -> raster::ScratchPoolStats { self.pool.scratch_pool().stats() }
+    #[cfg(test)]
+    pub(super) fn effect_scratch_bytes(&self) -> usize { self.effect_scratch.retained_bytes() }
+    #[cfg(test)]
+    pub(super) fn effect_scratch_gauge_bytes(&self) -> usize { self.effect_scratch.gauge_bytes() }
 
     /// Fills the masks the text system queued (`fill_masks`) on this painter's threads.
     pub fn fill_masks(&self, atlas: &mut crate::text::Atlas) -> super::FillReport {
@@ -297,7 +319,7 @@ impl CpuPainter {
     /// stride with retained tile state intact and scrolled cleanly, returns the validated in-surface
     /// blit, the dirty-only upload strips (`uploads`), and the conservative full changed footprint
     /// (`present_rects`); otherwise falls back to no blit with `uploads == present_rects == &painted.rects`.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn upload_plan_for<'a>(
         &'a self,
         painted: &'a Painted,
@@ -329,7 +351,7 @@ impl CpuPainter {
     }
 
     /// Convenience wrapper around [`Self::upload_plan_for`] using `painted`'s recorded stride.
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn upload_plan<'a>(&'a self, painted: &'a Painted, size: (u32, u32)) -> scroll::UploadPlan<'a> {
         self.upload_plan_for(painted, size, painted.stride)
     }
@@ -337,19 +359,46 @@ impl CpuPainter {
     /// Paints `scene` into `target`, which holds the frame this painter painted last unless
     /// `forget` was called since.
     pub fn paint(&mut self, scene: &Scene<'_>, target: &mut Target<'_>) -> Result<Painted, NeedsGpu> {
+        self.paint_impl(scene, target, None)
+    }
+
+    /// Paints `scene` into retained `target`, invoking `hook` in painter order for each visible
+    /// `El::effect` slot (with `site.backdrop` populated when `El::effect_backdrop(true)` is set).
+    pub fn paint_with(
+        &mut self,
+        scene: &Scene<'_>,
+        target: &mut Target<'_>,
+        hook: &mut CpuEffectHook<'_>,
+    ) -> Result<Painted, NeedsGpu> {
+        let with_fx = scene.with_cpu_effects(true);
+        self.paint_impl(&with_fx, target, Some(hook))
+    }
+
+    fn paint_impl(
+        &mut self,
+        scene: &Scene<'_>,
+        target: &mut Target<'_>,
+        mut effect_hook: Option<&mut CpuEffectHook<'_>>,
+    ) -> Result<Painted, NeedsGpu> {
         super::check_target(scene, target)?;
         let start = crate::time::now();
         // Try the bounded localized-patch fast path (unchanged, recolour, or local leaf update).
-        if self.flags == Some(scene.flags()) && let Some(p) = self.localized_patch(scene, target, start) { return Ok(p); }
+        let scene_flags = scene.flags();
+        if self.flags == Some(scene_flags)
+            && let Some(p) = self.localized_patch(scene, target, start, effect_hook.as_deref_mut())
+        {
+            return Ok(p);
+        }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
-        self.flags = Some(scene.flags());
+        let render_flags_changed = self.flags.is_some_and(|f| !same_render_flags(f, scene_flags));
+        self.flags = Some(scene_flags);
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
         self.spare_bins.refill_with_cache(scene, &mut self.bins_scratch, Some((&mut self.layer_cache, &mut self.image_stamps, &wide)));
         let binned = crate::time::now();
         damage::hashes(scene, &self.spare_bins, &mut self.each, &mut self.next, &mut self.flats, &mut self.image_stamps, &wide);
         self.peak_flats = self.peak_flats.max(self.flats.len());
-        // Pixels stay where they were only in rows as far apart as before.
-        if self.stride != target.stride { self.hashes.clear(); }
+        // Pixels stay reusable only with the same stride and raster-affecting scene flags.
+        if self.stride != target.stride || render_flags_changed { self.hashes.clear(); }
         self.dirty.clear();
         let all = self.hashes.is_empty();
         let resized = self.size != scene.size;
@@ -366,14 +415,17 @@ impl CpuPainter {
             (whole(tx, ty, old) && whole(tx, ty, scene.size)).then(|| self.hashes[(ty * ocols + tx) as usize])
         };
         let hash_changed = |t: usize| before(t) != Some(self.next[t]);
-        // A backdrop blur reads every pixel of its region: when any tile there is dirty, the whole
-        // region paints again (what's under the blur first, then the blur), propagated to a fixed
-        // point across overlapping blurs in both paint orders.
+        // Backdrop blurs and CPU effect slots read/write their whole region: mark active effect
+        // slots dirty unless `scene.effects_unchanged` holds, then propagate to a fixed point so
+        // retained buffers never sample previous-frame post-effect pixels or double-blend.
         let mut redo = std::mem::take(&mut self.redo);
         redo.clear();
         redo.extend((0..self.next.len()).map(hash_changed));
         if !all {
-            propagate_blur_damage(bins, &mut redo);
+            if scene.cpu_effects && !scene.effects_unchanged {
+                mark_active_effect_tiles(bins, &mut redo);
+            }
+            propagate_backdrop_damage(bins, &mut redo);
         }
         let by_hash = redo.iter().filter(|&&d| d).count();
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
@@ -411,7 +463,7 @@ impl CpuPainter {
                 };
                 shift_dirty.clear();
                 shift_dirty.extend((0..self.next.len()).map(|t| if in_box(t) { bins.quiet[t] || !s.clean[t] } else { redo[t] }));
-                propagate_blur_damage(bins, &mut shift_dirty);
+                propagate_backdrop_damage(bins, &mut shift_dirty);
                 if shift_dirty.iter().filter(|&&d| d).count() >= by_hash {
                     shift = None;
                 }
@@ -434,10 +486,11 @@ impl CpuPainter {
         self.glyph_pages = patch::glyph_page_mask(scene);
         self.has_outlines = scene.outlines.is_some();
         self.clear = scene.clear.map(f32::to_bits);
+        self.effect_backdrops_hash = effect_backdrops_hash(scene);
         self.image_stamps.observe_scene(scene);
         let hashed = crate::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
-        let ctx = raster::RunScratch { cached: Some(&self.layer_cache), blur: Some(&mut self.blur_scratch) };
+        let ctx = raster::RunScratch { cached: Some(&self.layer_cache), blur: Some(&mut self.blur_scratch), effect_scratch: Some(&mut self.effect_scratch), effect_hook };
         let mut report = raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, ctx);
         let done = crate::time::now();
         report.bin_ns = super::ns(binned - start);
@@ -485,6 +538,7 @@ impl CpuPainter {
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
                 prev.atlas_resets = scene.atlas_resets;
+                prev.flags = scene_flags;
             }
             None => {
                 let mut image_hashes = Vec::new();
@@ -494,6 +548,7 @@ impl CpuPainter {
                     bins: std::mem::take(&mut self.spare_bins),
                     image_hashes,
                     atlas_resets: scene.atlas_resets,
+                    flags: scene_flags,
                 });
             }
         }
@@ -501,13 +556,58 @@ impl CpuPainter {
     }
 }
 
-/// Expands `dirty` to a fixed point across overlapping `BackdropBlur` regions.
+pub(super) fn effect_backdrops_hash(scene: &Scene<'_>) -> u64 {
+    if scene.effect_backdrops.is_empty() {
+        return 0;
+    }
+    let mix = |h: u64, w: u64| (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut h = scene.effect_backdrops.len() as u64;
+    for d in scene.effect_backdrops {
+        h = mix(h, u64::from(d.at) | (u64::from(d.coalesce) << 32));
+        if let Some(r) = d.rect_px {
+            let b = r.map(f32::to_bits);
+            h = mix(mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)), u64::from(b[2]) | (u64::from(b[3]) << 32));
+        }
+    }
+    h
+}
+
+fn mark_active_effect_tiles(bins: &Bins, dirty: &mut [bool]) {
+    for m in &bins.effect_members {
+        for t in effect::rect_tiles(m.scissor, bins.cols, bins.rows) {
+            dirty[t] = true;
+        }
+        if m.needs_backdrop && m.snapshot_rect != m.scissor {
+            for t in effect::rect_tiles(m.snapshot_rect, bins.cols, bins.rows) {
+                dirty[t] = true;
+            }
+        }
+    }
+    for l in &bins.layers {
+        if !l.cpu_effect || l.show != Show::Render {
+            continue;
+        }
+        let b = bins.bounds[l.end as usize];
+        if b[2] > b[0] && b[3] > b[1] {
+            let r = [b[0] as u32, b[1] as u32, (b[2] - b[0]) as u32, (b[3] - b[1]) as u32];
+            for t in effect::rect_tiles(r, bins.cols, bins.rows) {
+                dirty[t] = true;
+            }
+        }
+    }
+}
+
+/// Expands `dirty` to a fixed point across overlapping `BackdropBlur` and `Kind::Effect` regions.
 ///
-/// Whenever any tile sampled by a blur is dirty (including transitively through another blur
-/// earlier or later in paint order), every tile in that blur's sampled region must repaint from
-/// below so `backdrop::blur` never samples previous-frame post-blur pixels.
-fn propagate_blur_damage(bins: &Bins, dirty: &mut [bool]) {
-    let max_passes = bins.blurs.len().min(dirty.len());
+/// Whenever any tile sampled or written by a blur or CPU effect slot is dirty, every tile in its
+/// read/write region repaints cleanly from below so retained buffers never sample stale
+/// post-effect pixels or double-blend while keeping stationary tiles outside bounded slots clean.
+fn propagate_backdrop_damage(bins: &Bins, dirty: &mut [bool]) {
+    let total = bins.blurs.len().saturating_add(bins.effect_members.len());
+    if total == 0 {
+        return;
+    }
+    let max_passes = total.min(dirty.len());
     for _ in 0..max_passes {
         let mut expanded = false;
         for (_, rec) in &bins.blurs {
@@ -520,243 +620,34 @@ fn propagate_blur_damage(bins: &Bins, dirty: &mut [bool]) {
                 }
             }
         }
+        for m in &bins.effect_members {
+            let touched = effect::rect_tiles(m.scissor, bins.cols, bins.rows).any(|t| dirty[t])
+                || (m.needs_backdrop
+                    && m.snapshot_rect != m.scissor
+                    && effect::rect_tiles(m.snapshot_rect, bins.cols, bins.rows).any(|t| dirty[t]));
+            if touched {
+                for t in effect::rect_tiles(m.scissor, bins.cols, bins.rows) {
+                    if !dirty[t] {
+                        dirty[t] = true;
+                        expanded = true;
+                    }
+                }
+                if m.needs_backdrop && m.snapshot_rect != m.scissor {
+                    for t in effect::rect_tiles(m.snapshot_rect, bins.cols, bins.rows) {
+                        if !dirty[t] {
+                            dirty[t] = true;
+                            expanded = true;
+                        }
+                    }
+                }
+            }
+        }
         if !expanded {
             break;
         }
     }
 }
 
-/// Minimum vertical shift (in rows) before `move_tiles` splits work into parallel row waves.
-/// Smaller shifts copy sequentially with merged row spans so rows stay hot in cache without
-/// paying per-wave thread-pool barriers.
-const MIN_WAVE_ROWS: u32 = TILE_H * 2;
-
-struct MoveGrid<'a> {
-    size: (u32, u32),
-    stride: usize,
-    cols: u32,
-    clean: &'a [bool],
-}
-
-impl MoveGrid<'_> {
-    fn row_clean(&self, ty: u32) -> &[bool] {
-        let a = (ty * self.cols) as usize;
-        &self.clean[a..a + self.cols as usize]
-    }
-
-    fn any_clean_in_rows(&self, y0: u32, y1: u32) -> bool {
-        let a = ((y0 / TILE_H) * self.cols) as usize;
-        let b = (y1.div_ceil(TILE_H) * self.cols) as usize;
-        self.clean[a..b].iter().any(|&c| c)
-    }
-
-    /// Copies every contiguous run of clean tiles in tile-row `ty` from `src_row` to `dst_row`,
-    /// reading `dx` pixels back horizontally (safe for any `dx` because `src_row` and `dst_row`
-    /// are disjoint scanlines).
-    fn copy_spans(&self, dst_row: &mut [u8], src_row: &[u8], ty: u32, dx: i32) {
-        let row_clean = self.row_clean(ty);
-        let mut tx = 0u32;
-        while tx < self.cols {
-            if !row_clean[tx as usize] { tx += 1; continue; }
-            let start = tx;
-            while tx < self.cols && row_clean[tx as usize] { tx += 1; }
-            let (dst_x0, dst_x1) = (start * TILE_W, (tx * TILE_W).min(self.size.0));
-            let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
-            let (dst_b0, dst_b1) = (dst_x0 as usize * 4, dst_x1 as usize * 4);
-            dst_row[dst_b0..dst_b1].copy_from_slice(&src_row[src_b0..src_b1]);
-        }
-    }
-
-    /// Shifts every clean tile span in scanline `row` horizontally by `dx` in place via
-    /// `copy_within`: right-to-left when `dx > 0` and left-to-right when `dx < 0` so no span
-    /// overwrites source pixels still needed by a later span on the same row.
-    fn copy_row_horiz(&self, row: &mut [u8], ty: u32, dx: i32) {
-        let row_clean = self.row_clean(ty);
-        let shift_span = |row: &mut [u8], start: u32, end: u32| {
-            let (dst_x0, dst_x1) = (start * TILE_W, (end * TILE_W).min(self.size.0));
-            let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
-            row.copy_within(src_b0..src_b1, dst_x0 as usize * 4);
-        };
-        if dx > 0 {
-            let mut tx = self.cols;
-            while tx > 0 {
-                if !row_clean[(tx - 1) as usize] { tx -= 1; continue; }
-                let end = tx;
-                while tx > 0 && row_clean[(tx - 1) as usize] { tx -= 1; }
-                shift_span(row, tx, end);
-            }
-        } else {
-            let mut tx = 0u32;
-            while tx < self.cols {
-                if !row_clean[tx as usize] { tx += 1; continue; }
-                let start = tx;
-                while tx < self.cols && row_clean[tx as usize] { tx += 1; }
-                shift_span(row, start, tx);
-            }
-        }
-    }
-
-    /// Shifts clean tiles horizontally (`dy == 0`) across independent scanlines, parallelizing row
-    /// bands across `exec` when multiple threads are available.
-    fn move_horizontal(&self, exec: &dyn raster::Exec, pixels: &mut [u8], dx: i32) {
-        let row_bytes = self.size.0 as usize * 4;
-        let used_bytes = (self.size.1 as usize - 1) * self.stride + row_bytes;
-        let active = &mut pixels[..used_bytes];
-        if exec.threads() <= 1 {
-            let tile_rows = self.size.1.div_ceil(TILE_H);
-            for ty in 0..tile_rows {
-                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
-                let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
-                for y in a..b {
-                    let at = y as usize * self.stride;
-                    self.copy_row_horiz(&mut active[at..at + row_bytes], ty, dx);
-                }
-            }
-            return;
-        }
-        let stride = self.stride;
-        let total = self.size.1 as usize;
-        let workers = exec.threads().max(1);
-        let band = (total / (workers * 2)).max(8).min(total.max(1));
-        let work = Mutex::new((0u32, active.chunks_mut(band * stride)));
-        exec.run(&|| loop {
-            let next = {
-                let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
-                guard.1.next().map(|chunk| {
-                    let y = guard.0;
-                    guard.0 += chunk.len().div_ceil(stride) as u32;
-                    (y, chunk)
-                })
-            };
-            let Some((y_start, chunk)) = next else { break };
-            for (i, dst_row) in chunk.chunks_mut(stride).enumerate() {
-                let ty = (y_start + i as u32) / TILE_H;
-                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
-                self.copy_row_horiz(dst_row, ty, dx);
-            }
-        });
-    }
-
-    /// Copies one disjoint wave of destination rows starting at `dst_start` from `src_buf` (whose
-    /// first byte is row `src_origin`) across `exec`'s threads.
-    #[allow(clippy::too_many_arguments)]
-    fn copy_wave(
-        &self,
-        exec: &dyn raster::Exec,
-        dst_buf: &mut [u8],
-        src_buf: &[u8],
-        dst_start: u32,
-        src_origin: u32,
-        dx: i32,
-        dy: i32,
-    ) {
-        let stride = self.stride;
-        let row_bytes = self.size.0 as usize * 4;
-        let shift = dy.unsigned_abs();
-        let total = dst_buf.len().div_ceil(stride);
-        let workers = exec.threads().max(1);
-        let band = (total / (workers * 2)).max(8).min(total.max(1));
-        let work = Mutex::new((dst_start, dst_buf.chunks_mut(band * stride)));
-        exec.run(&|| loop {
-            let next = {
-                let mut guard = work.lock().unwrap_or_else(|e| e.into_inner());
-                guard.1.next().map(|chunk| {
-                    let y = guard.0;
-                    guard.0 += chunk.len().div_ceil(stride) as u32;
-                    (y, chunk)
-                })
-            };
-            let Some((y_start, chunk)) = next else { break };
-            for (i, dst_row) in chunk.chunks_mut(stride).enumerate() {
-                let y = y_start + i as u32;
-                let ty = y / TILE_H;
-                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
-                let src_y = if dy > 0 { y - shift } else { y + shift };
-                let src_at = (src_y - src_origin) as usize * stride;
-                let src_row = &src_buf[src_at..src_at + row_bytes];
-                self.copy_spans(dst_row, src_row, ty, dx);
-            }
-        });
-    }
-
-    /// Copies clean tile runs row by row in-place via `copy_within` (`dy != 0`), merging adjacent
-    /// clean tiles into contiguous horizontal spans.
-    fn move_sequential(&self, pixels: &mut [u8], dx: i32, dy: i32) {
-        let tile_rows = self.size.1.div_ceil(TILE_H);
-        let shift = dy.unsigned_abs();
-        let copy_row = |pixels: &mut [u8], ty: u32, y: u32, src_y: u32| {
-            let row_clean = self.row_clean(ty);
-            let (dst_row, src_row) = (y as usize * self.stride, src_y as usize * self.stride);
-            let mut tx = 0u32;
-            while tx < self.cols {
-                if !row_clean[tx as usize] { tx += 1; continue; }
-                let start = tx;
-                while tx < self.cols && row_clean[tx as usize] { tx += 1; }
-                let (dst_x0, dst_x1) = (start * TILE_W, (tx * TILE_W).min(self.size.0));
-                let (src_b0, src_b1) = ((dst_x0 as i32 - dx) as usize * 4, (dst_x1 as i32 - dx) as usize * 4);
-                pixels.copy_within(src_row + src_b0..src_row + src_b1, dst_row + dst_x0 as usize * 4);
-            }
-        };
-        if dy > 0 {
-            for ty in (0..tile_rows).rev() {
-                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
-                let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
-                for y in (a..b).rev() { copy_row(pixels, ty, y, y - shift); }
-            }
-        } else {
-            for ty in 0..tile_rows {
-                if !self.row_clean(ty).iter().any(|&c| c) { continue; }
-                let (a, b) = (ty * TILE_H, ((ty + 1) * TILE_H).min(self.size.1));
-                for y in a..b { copy_row(pixels, ty, y, y + shift); }
-            }
-        }
-    }
-}
-
-/// Moves the tiles the shift left clean by `(dx, dy)` (right/down when positive): each takes what
-/// was `(dx, dy)` pixels back. Pure horizontal shifts (`dy == 0`) parallelize directly across
-/// independent scanlines with direction-safe `copy_within` spans; vertical and 2D shifts (`dy != 0`)
-/// split large vertical moves (`|dy| >= MIN_WAVE_ROWS`) into disjoint `|dy|`-row waves across
-/// `threads`'s workers in non-clobbering row order, or copy sequentially for small shifts.
-pub(super) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, size: (u32, u32), cols: u32, clean: &[bool], dx: i32, dy: i32) {
-    let (sx, sy) = (dx.unsigned_abs(), dy.unsigned_abs());
-    if (sx == 0 && sy == 0) || sx >= size.0 || sy >= size.1 || size.0 == 0 || size.1 == 0 { return; }
-    let grid = MoveGrid { size, stride: target.stride, cols, clean };
-    if sy == 0 {
-        grid.move_horizontal(threads, target.pixels, dx);
-        return;
-    }
-    if threads.threads() <= 1 || sy < MIN_WAVE_ROWS {
-        grid.move_sequential(target.pixels, dx, dy);
-        return;
-    }
-    if dy > 0 {
-        let mut dst_end = size.1;
-        while dst_end > sy {
-            let dst_start = dst_end.saturating_sub(sy).max(sy);
-            if grid.any_clean_in_rows(dst_start, dst_end) {
-                let split = dst_start as usize * grid.stride;
-                let (src_buf, dst_rest) = target.pixels.split_at_mut(split);
-                let wave_bytes = ((dst_end - dst_start) as usize * grid.stride).min(dst_rest.len());
-                grid.copy_wave(threads, &mut dst_rest[..wave_bytes], src_buf, dst_start, 0, dx, dy);
-            }
-            dst_end = dst_start;
-        }
-    } else {
-        let limit = size.1 - sy;
-        let mut dst_start = 0u32;
-        while dst_start < limit {
-            let dst_end = (dst_start + sy).min(limit);
-            if grid.any_clean_in_rows(dst_start, dst_end) {
-                let split = dst_end as usize * grid.stride;
-                let (dst_all, src_buf) = target.pixels.split_at_mut(split);
-                let dst_buf = &mut dst_all[dst_start as usize * grid.stride..];
-                grid.copy_wave(threads, dst_buf, src_buf, dst_start, dst_end, dx, dy);
-            }
-            dst_start = dst_end;
-        }
-    }
-}
 /// Extra worker threads for painting `dirty` tiles, scaling by both tile count and binned
 /// instance work while never waking more workers than `dirty.len() - 1`.
 fn raster_extra_threads(pool_threads: usize, dirty: &[u32], bins: &Bins) -> usize {

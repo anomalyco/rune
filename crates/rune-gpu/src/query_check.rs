@@ -7,15 +7,15 @@
 
 #![forbid(unsafe_code)]
 
-/// Maximum queries allowed in a single `wgpu::QuerySet` (matches WebGPU / `wgpu-core`).
-pub(crate) const MAX_QUERIES: u32 = wgpu::QUERY_SET_MAX_QUERIES;
+/// Maximum queries allowed in a single `crate::types::QuerySet` (matches WebGPU / `wgpu-core`).
+pub(crate) const MAX_QUERIES: u32 = crate::types::QUERY_SET_MAX_QUERIES;
 
 /// Byte size of one resolved occlusion or timestamp query slot (`8` bytes, little-endian `u64`).
-pub(crate) const QUERY_BYTES: u64 = wgpu::QUERY_SIZE as u64;
+pub(crate) const QUERY_BYTES: u64 = crate::types::QUERY_SIZE as u64;
 
 /// Required byte alignment for `CommandEncoder::resolve_query_set` destination offsets (`256`).
 #[cfg(test)]
-pub(crate) const RESOLVE_ALIGNMENT: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+pub(crate) const RESOLVE_ALIGNMENT: u64 = crate::types::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 
 /// Formats a rejected query call out of line: only a bad call pays for the message.
 #[cold]
@@ -42,7 +42,7 @@ impl QueryKind {
     }
 }
 
-/// Validates a `wgpu::QuerySetDescriptor::count` (`1..=QUERY_SET_MAX_QUERIES`) and returns the
+/// Validates a `crate::types::QuerySetDescriptor::count` (`1..=QUERY_SET_MAX_QUERIES`) and returns the
 /// backing byte size (`count * QUERY_SIZE`) for occlusion query visibility buffers.
 pub(crate) fn validate_query_set_count(count: u32, label: &str) -> Result<u64, String> {
     if count == 0 {

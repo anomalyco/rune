@@ -94,8 +94,8 @@ fn sync_args(manifest: &Path, rune_manifest: &Path, rev: &str) -> SyncArgs {
     }
 }
 
-fn git_rev_in(table: Option<&dyn toml_edit::TableLike>, name: &str) -> Option<(String, String)> {
-    let spec = table?.get(name)?.as_table_like()?;
+fn git_rev_in(table: Option<&rune_toml::Value>, name: &str) -> Option<(String, String)> {
+    let spec = table?.get(name)?;
     Some((
         spec.get("git")?.as_str()?.to_string(),
         spec.get("rev")?.as_str()?.to_string(),
@@ -103,28 +103,18 @@ fn git_rev_in(table: Option<&dyn toml_edit::TableLike>, name: &str) -> Option<(S
 }
 
 fn dependency_git_rev(text: &str, name: &str) -> Option<(String, String)> {
-    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let doc = rune_toml::parse(text).ok()?;
     let tables = [
-        doc.get("dependencies")
-            .and_then(toml_edit::Item::as_table_like),
-        doc.get("dev-dependencies")
-            .and_then(toml_edit::Item::as_table_like),
-        doc.get("workspace")
-            .and_then(toml_edit::Item::as_table_like)
-            .and_then(|workspace| workspace.get("dependencies"))
-            .and_then(toml_edit::Item::as_table_like),
+        doc.get("dependencies"),
+        doc.get("dev-dependencies"),
+        doc.get_path(&["workspace", "dependencies"]),
     ];
     tables.into_iter().find_map(|table| git_rev_in(table, name))
 }
 
 fn patch_git_rev(text: &str, source: &str, name: &str) -> Option<(String, String)> {
-    let doc: toml_edit::DocumentMut = text.parse().ok()?;
-    let table = doc
-        .get("patch")?
-        .as_table_like()?
-        .get(source)?
-        .as_table_like();
-    git_rev_in(table, name)
+    let doc = rune_toml::parse(text).ok()?;
+    git_rev_in(doc.get_path(&["patch", source]), name)
 }
 
 fn rune_at(rev: &str) -> Option<(String, String)> {
@@ -155,7 +145,7 @@ rune = {{ git = "https://github.com/anomalyco/rune.git", rev = "{OLD_REV}" }}
 # App-owned comment that must survive.
 [patch.crates-io]
 wgpu-hal = {{ git = "https://github.com/anomalyco/rune", rev = "{OLD_REV}" }}
-accesskit_macos = {{ git = "https://github.com/anomalyco/rune/", rev = "{OLD_REV}" }}
+sctk-adwaita = {{ git = "https://github.com/anomalyco/rune/", rev = "{OLD_REV}" }}
 app-owned-sys = {{ path = "vendor/app-owned-sys" }}
 forked-sys = {{ git = "https://github.com/example/forked-sys", rev = "abc1234" }}
 
@@ -219,7 +209,7 @@ rune = {{ git = "https://github.com/anomalyco/rune", rev = "{OLD_REV}" }}
     assert_eq!(crates_io("naga"), rune_at(NEW_REV));
     assert_eq!(crates_io("winit"), rune_at(NEW_REV));
     assert!(
-        crates_io("accesskit_macos").is_none(),
+        crates_io("sctk-adwaita").is_none(),
         "stale Rune patch must be removed"
     );
     assert!(
@@ -370,7 +360,7 @@ fn sync_reads_required_patches_from_the_rune_checkout_at_the_target_rev() {
     git(&rune_root, &["init", "-q"]);
     write(
         &rune_root.join("Cargo.toml"),
-        &rune_manifest(&["winit", "accesskit_macos"]),
+        &rune_manifest(&["winit", "sctk-adwaita"]),
     );
     git(&rune_root, &["add", "Cargo.toml"]);
     git(&rune_root, &["commit", "-q", "-m", "old"]);
@@ -398,7 +388,7 @@ rune = {{ git = "{RUNE_URL}", rev = "{OLD_REV}" }}
 
     // An older rev reads the manifest as committed there, not the checked-out one.
     let plan = plan_sync(&sync_args(&manifest, &rune_toml, &old), tmp.path()).unwrap();
-    assert_eq!(plan.required_patches, vec!["accesskit_macos", "winit"]);
+    assert_eq!(plan.required_patches, vec!["sctk-adwaita", "winit"]);
 
     // With no --rev, the checkout's HEAD is the target (it has no upstream remote to compare).
     let args = SyncArgs {

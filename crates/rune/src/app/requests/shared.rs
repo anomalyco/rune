@@ -64,6 +64,7 @@ impl<S: 'static> Shared<S> {
     /// Runs the queued updates with `run`, then takes the other requests, so a window an update
     /// opens (or shows, focuses, places, quits) applies in this turn. Updates the updates queue
     /// wait for the next turn, which their wake brings.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drain(&self, mut run: impl FnMut(Update<S>)) -> WindowRequests {
         for f in self.take_updates() { run(f); }
         self.core.take_window()
@@ -77,7 +78,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
     where S: 'static {
@@ -90,7 +91,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
@@ -103,7 +104,7 @@ impl<S: 'static> Shared<S> {
         &self,
         rt: &mut impl DrainRuntime<S>,
         on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
-        on_spotlight_open: Option<&crate::spotlight::OnSpotlightOpen<S>>,
+        on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         on_share: Option<&crate::share::incoming::OnShare<S>>,
         mut after: impl FnMut(bool),
@@ -344,6 +345,7 @@ impl<S: 'static> Shared<S> {
 
     /// Whether any typed updates, `App::on_open_args`, or `App::on_spotlight_open` payloads wait
     /// to be drained.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_updates(&self) -> bool {
         !self.updates.lock().unwrap().is_empty()
             || self.core.has_open_args()
@@ -404,5 +406,24 @@ impl<S: 'static> Shared<S> {
                 drop(spec);
             }
         }
+    }
+}
+
+impl SharedCore {
+    pub(crate) fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        if self.is_closed() {
+            return None;
+        }
+        if let Some(info) = crate::sync::lock_unpoisoned(&self.gpu_adapter_info).as_deref() {
+            return Some(info.clone());
+        }
+        crate::sync::lock_unpoisoned(&self.native_window)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)?
+            .gpu_adapter_info()
+    }
+
+    pub(crate) fn set_gpu_adapter_info(&self, info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>) {
+        *crate::sync::lock_unpoisoned(&self.gpu_adapter_info) = info;
     }
 }

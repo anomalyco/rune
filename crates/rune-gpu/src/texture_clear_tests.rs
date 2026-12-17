@@ -1,4 +1,4 @@
-use wgpu::{Extent3d, ImageSubresourceRange, TextureAspect, TextureDimension, TextureFormat};
+use crate::types::{Extent3d, ImageSubresourceRange, TextureAspect, TextureDimension, TextureFormat};
 
 use super::{
     ClearAspect, ClearMode, ClearTarget, ClearTextureError, buffer_copy_layout, mip_extent,
@@ -106,8 +106,8 @@ fn plans_buffer_copy_for_non_renderable_compressed_1d_and_3d() {
     );
     let astc = target_2d(
         TextureFormat::Astc {
-            block: wgpu::AstcBlock::B5x4,
-            channel: wgpu::AstcChannel::Hdr,
+            block: crate::types::AstcBlock::B5x4,
+            channel: crate::types::AstcChannel::Hdr,
         },
         10,
         8,

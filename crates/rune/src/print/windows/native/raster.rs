@@ -2,15 +2,15 @@
 
 use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Foundation::{GlobalFree, HGLOBAL};
+use rune_win32::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DEVMODEW, DIB_RGB_COLORS, DM_COPIES,
     DM_ORIENTATION, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DeleteDC, GetDeviceCaps, HALFTONE,
     HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, PHYSICALHEIGHT, PHYSICALOFFSETX, PHYSICALOFFSETY,
     PHYSICALWIDTH, RGBQUAD, SRCCOPY, SetStretchBltMode, StretchDIBits, VERTRES,
 };
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+use rune_win32::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
 use super::super::{GdiPageCaps, compute_gdi_dest_rect, encode_wide, rgba_to_top_down_bgrx_on_white};
 use super::{DocInfoW, PrintDlgWStruct, resolve_comdlg, resolve_gdi_print};

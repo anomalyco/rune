@@ -1,5 +1,5 @@
 //! Browser `wasm32-unknown-unknown` host executing the lazily-fetched `spell.wasm` engine via
-//! the browser's native `WebAssembly` runtime instead of compiling `spellbook` into the main web
+//! the browser's native `WebAssembly` runtime instead of compiling `rune-hunspell` into the main web
 //! bundle.
 //!
 //! - On the first spellcheck request (when at least one web dictionary tag is configured), fetches
@@ -37,7 +37,7 @@ use crate::wasm_state::{
 };
 
 /// Maximum decoded UTF-8 byte size accepted for a single `.aff` or `.dic` buffer (64 MiB: a
-/// 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `spellbook`).
+/// 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `rune-hunspell`).
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a single checked or suggested word.
 const MAX_WORD_BYTES: usize = 512;
@@ -200,6 +200,9 @@ pub(crate) fn set_url(url: &str) {
 /// Returns `true` if `spell.wasm` is already compiled and validated; otherwise starts lazy
 /// fetching (if unloaded) and returns `false`.
 pub(crate) fn ensure_requested() -> bool {
+    if let Some(url) = LOADER.with(|c| c.borrow().can_apply_stamped_url()).then(bridge::read_stamped_spell_url).flatten() {
+        LOADER.with(|c| c.borrow_mut().apply_stamped_url(Some(&url)));
+    }
     let (ready, effect) = LOADER.with(|cell| {
         let mut machine = cell.borrow_mut();
         if machine.ready_module().is_some() {

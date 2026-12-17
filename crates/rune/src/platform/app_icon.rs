@@ -96,7 +96,7 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use std::sync::atomic::Ordering;
-        if icon.images().any(|bytes| decode(bytes).is_none()) {
+        if icon.images().any(|bytes| decode_image(bytes).is_none()) {
             return Err("set_app_icon_choice: the bytes aren't an image AppKit reads".into());
         }
         let prev = {
@@ -312,15 +312,19 @@ pub(crate) fn settle() {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn decode(bytes: &[u8]) -> Option<objc2::rc::Retained<objc2_app_kit::NSImage>> {
-    use objc2::AnyThread;
-    use objc2_app_kit::NSImage;
-    use objc2_foundation::NSData;
+fn decode_image(bytes: &[u8]) -> Option<rune_objc::Retained<rune_objc::app_kit::NSImage>> {
+    use rune_objc::app_kit::NSImage;
+    use rune_objc::foundation::NSData;
     // NSImage may be created and read on any thread; it's nil for data it can't read.
-    let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(bytes))?;
+    let image = NSImage::with_data(&NSData::with_bytes(bytes))?;
     // An image with no readable representation has no size.
     let size = image.size();
     (size.width > 0.0 && size.height > 0.0).then_some(image)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn decode(bytes: &[u8]) -> Option<rune_objc::Retained<rune_objc::app_kit::NSImage>> {
+    decode_image(bytes)
 }
 
 #[cfg(target_os = "macos")]

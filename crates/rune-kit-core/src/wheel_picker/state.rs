@@ -535,7 +535,39 @@ impl WheelPickerState {
         labels: &[String],
         disabled: &[bool],
     ) -> Option<usize> {
-        if labels.is_empty() || !fragment.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
+        self.apply_typeahead_with(
+            fragment,
+            now,
+            labels.len(),
+            |idx| labels[idx].as_str(),
+            |idx| disabled.get(idx).copied().unwrap_or(false),
+        )
+    }
+
+    pub(crate) fn apply_typeahead_options<T>(
+        &mut self,
+        fragment: &str,
+        now: f64,
+        options: &[super::WheelOption<T>],
+    ) -> Option<usize> {
+        self.apply_typeahead_with(
+            fragment,
+            now,
+            options.len(),
+            |idx| options[idx].label.as_str(),
+            |idx| options[idx].disabled,
+        )
+    }
+
+    fn apply_typeahead_with<'a>(
+        &mut self,
+        fragment: &str,
+        now: f64,
+        len: usize,
+        label_at: impl Fn(usize) -> &'a str,
+        disabled_at: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        if len == 0 || !fragment.chars().any(|c| !c.is_control() && !c.is_whitespace()) {
             return None;
         }
         let clock = if now.is_finite() { now } else { 0.0 };
@@ -565,15 +597,14 @@ impl WheelPickerState {
         }
         self.typeahead_at = clock;
 
-        let len = labels.len();
         let start = self.selected.map_or(0, |s| if self.typeahead.len() == 1 { (s + 1) % len } else { s % len });
         let find_prefix = |needle: &str| -> Option<usize> {
             for step in 0..len {
                 let idx = (start + step) % len;
-                if disabled.get(idx).copied().unwrap_or(false) {
+                if disabled_at(idx) {
                     continue;
                 }
-                if starts_with_lowercase(&labels[idx], needle) {
+                if starts_with_lowercase(label_at(idx), needle) {
                     return Some(idx);
                 }
             }

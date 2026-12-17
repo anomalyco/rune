@@ -16,7 +16,7 @@ use wall::WallWakeState;
 pub(crate) struct FrameState {
     /// What `update` asked of the next commit.
     pub(in crate::runtime) pending: Tx,
-    pub(super) idle_meter: crate::tooling::perf_warn::IdleMeter,
+    pub(super) idle_meter: crate::runtime::tooling_hooks::IdleMeterSlot,
     /// Hover/focus recorded by `rune::scene_hover` / `rune::scene_focus`, applied once after initial layout.
     scene_setup: Option<Box<crate::SceneSetup>>,
     /// When the frame being built will present; videos pull the picture for it.
@@ -55,6 +55,8 @@ pub(crate) struct FrameState {
     pub(in crate::runtime) live_size_scratch: commit::live_size::LiveSizeScratch,
     pub(in crate::runtime) live_size_springs: bool,
     pub(in crate::runtime) frame_seq: u64,
+    public_frame_id: u64,
+    active_frame_id: u64,
     pub(in crate::runtime) cache_counts: crate::FrameCacheCounts,
     pub(in crate::runtime) last_damage: crate::runtime::elements::LastDamage,
     last_dt: f64,
@@ -71,6 +73,8 @@ pub(crate) struct FrameState {
     timer_wake: TimerWake,
     /// Whether the latest `frame_step` hit `frame::drain::MAX_POLL_ROUNDS`.
     poll_capped: bool,
+    /// `on_visible_rows*` follow-up commits run in the current `frame_step` (capped at `layout_read::PASSES`).
+    pub(in crate::runtime) visible_rows_followups: u8,
     /// One-shot redraw requested by `Compositor::render` (`Frame::request_redraw`); cleared at
     /// the start of the follow-up compositor render so the window returns to idle automatically.
     compositor_redraw: bool,
@@ -97,9 +101,12 @@ impl FrameState {
             keyed_wake_mutations: 0,
             timer_wake: Default::default(),
             poll_capped: false,
+            visible_rows_followups: 0,
             compositor_redraw: false,
             default_ui_prepared: DefaultUiPrepared::None,
             frame_seq: 0,
+            public_frame_id: 0,
+            active_frame_id: 0,
             cache_counts: crate::FrameCacheCounts::default(),
             last_damage: crate::runtime::elements::LastDamage::default(),
             idle_meter: Default::default(),
@@ -134,6 +141,41 @@ impl FrameState {
             #[cfg(feature = "hot")]
             hot: None,
         }
+    }
+
+    /// Begins an outer frame if one is not already active, returning `true` when this call owns
+    /// the outer frame scope and must call [`Self::end_outer_frame`] on exit (including panics).
+    #[inline]
+    pub(in crate::runtime) fn begin_outer_frame(&mut self) -> bool {
+        if self.active_frame_id != 0 {
+            return false;
+        }
+        self.public_frame_id = self.public_frame_id.wrapping_add(1);
+        if self.public_frame_id == 0 {
+            self.public_frame_id = 1;
+        }
+        self.active_frame_id = self.public_frame_id;
+        true
+    }
+
+    /// Ends the outer frame scope started by [`Self::begin_outer_frame`].
+    #[inline]
+    pub(in crate::runtime) fn end_outer_frame(&mut self) {
+        self.active_frame_id = 0;
+    }
+
+    /// Monotonic public frame ID while an outer frame is actively executing, or `0` outside a frame.
+    #[inline]
+    pub(in crate::runtime) fn active_frame_id(&self) -> u64 {
+        self.active_frame_id
+    }
+
+    /// Monotonic outer-frame ID of the current or most recently completed outer frame (`0` before
+    /// the first frame). Unlike [`Self::active_frame_id`], this stays set after `end_outer_frame`
+    /// so post-frame render planning (`prepare_gpu_frame`) can compare against per-frame stamps.
+    #[inline]
+    pub(in crate::runtime) fn last_outer_frame_id(&self) -> u64 {
+        self.public_frame_id
     }
 
     pub(crate) fn merge_scene_setup(&mut self, setup: crate::SceneSetup) {
@@ -294,6 +336,7 @@ impl FrameState {
         self.trace_channels.is_some()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_channels(&self) -> Option<&HashMap<&'static str, (&'static str, f32)>> {
         #[cfg(target_arch = "wasm32")]
@@ -302,6 +345,7 @@ impl FrameState {
         self.trace_channels.as_ref()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn enable_trace_channels(&mut self, enabled: bool) {
         #[cfg(target_arch = "wasm32")]
@@ -714,7 +758,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || self.host.keyboard_inset_animating() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || (self.time_scale.is_finite() && self.time_scale > 0.0 && self.host.keyboard_inset_animating()) { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }

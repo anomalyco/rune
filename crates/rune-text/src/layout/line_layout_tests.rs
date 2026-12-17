@@ -1,7 +1,8 @@
 //! Unit tests for per-source-line [`LineLayout`] horizontal offsets (hanging indents / outdents)
 //! and per-line `nowrap` control across `Single` and `ParagraphLayout` flows.
 
-use parley::{Alignment, PositionedLayoutItem, layout::Affinity};
+use crate::{Alignment, PositionedItem};
+use crate::Affinity;
 use rune_core::tok::{Family, TextStyle};
 
 use crate::{Flow, HangingIndent, LineLayout, TextDir, TextInput, TextLayout, TextSystem};
@@ -24,12 +25,12 @@ fn spec<'a>(
     }
 }
 
-fn line_x0(line: &parley::Line<'_, crate::Ink>) -> f32 {
+fn line_x0(line: &crate::LineView<'_>) -> f32 {
     let m = line.metrics();
     m.inline_min_coord + m.offset
 }
 
-fn line_x1(line: &parley::Line<'_, crate::Ink>) -> f32 {
+fn line_x1(line: &crate::LineView<'_>) -> f32 {
     let m = line.metrics();
     m.inline_min_coord + m.offset + m.advance - m.hanging_advance
 }
@@ -47,7 +48,7 @@ fn assert_hit_caret_glyph_selection_parity(laid: &TextLayout, scale: f32) {
             let mid_y = piece.y + (m.block_min_coord + m.block_max_coord) * 0.5;
             // Verify painted GlyphRun::offset matches line_x0 on the first run.
             if let Some(first_gr) = line.items().find_map(|it| match it {
-                PositionedLayoutItem::GlyphRun(gr) => Some(gr),
+                PositionedItem::GlyphRun(gr) => Some(gr),
                 _ => None,
             }) {
                 assert!(
@@ -60,12 +61,7 @@ fn assert_hit_caret_glyph_selection_parity(laid: &TextLayout, scale: f32) {
                 );
             }
             for run in line.runs() {
-                let mut cx = m.inline_min_coord
-                    + run
-                        .visual_clusters()
-                        .next()
-                        .and_then(|c| c.visual_offset())
-                        .unwrap_or(m.offset);
+                let mut cx = run.offset();
                 for cl in run.visual_clusters() {
                     let adv = cl.advance();
                     if cl.is_hard_line_break() || adv <= 0.0 {
@@ -80,7 +76,7 @@ fn assert_hit_caret_glyph_selection_parity(laid: &TextLayout, scale: f32) {
                     let bb = flow.caret(cs, Affinity::Downstream, caret_w);
                     let expected_caret_x = if rtl { cx + adv } else { cx };
                     assert!(
-                        (bb.x0 as f32 - expected_caret_x).abs() < 0.15,
+                        (bb.x0 - expected_caret_x).abs() < 0.15,
                         "caret x0 {} != expected {} at byte {cs} (piece {} line {li}, rtl={rtl})",
                         bb.x0,
                         expected_caret_x,
@@ -91,7 +87,7 @@ fn assert_hit_caret_glyph_selection_parity(laid: &TextLayout, scale: f32) {
                     assert_eq!(boxes.len(), 1, "single cluster {cs}..{ce} should yield 1 box");
                     let (sb, _) = boxes[0];
                     assert!(
-                        (sb.x0 as f32 - cx).abs() < 0.15 && (sb.x1 as f32 - (cx + adv)).abs() < 0.15,
+                        (sb.x0 - cx).abs() < 0.15 && (sb.x1 - (cx + adv)).abs() < 0.15,
                         "selection box [{}, {}] != cluster [{}, {}] at {cs}..{ce}",
                         sb.x0,
                         sb.x1,
@@ -360,7 +356,7 @@ fn rtl_mirrors_offsets_and_keeps_nowrap_finite() {
     let TextLayout::Paragraphs(pl) = &laid else { panic!("expected ParagraphLayout") };
     let p0 = &pl.paragraphs[0].layout;
     assert!(p0.len() >= 2, "RTL paragraph 0 must wrap");
-    let rtl_right = |ln: parley::Line<'_, crate::Ink>| {
+    let rtl_right = |ln: crate::LineView<'_>| {
         let m = ln.metrics();
         m.inline_min_coord + m.offset + m.advance
     };
@@ -388,7 +384,7 @@ fn empty_and_blank_paragraphs_and_oversized_indents() {
     let empty_ll = [LineLayout { first_line_x: 24.0, wrap_x: 0.0, nowrap: false }];
     let empty = ts.layout_text(&spec("", &empty_ll, TextDir::Fixed(Flow::Ltr), true), true, scale, Some(max_w), Alignment::Start, None);
     let bb = empty.view().caret(0, Affinity::Downstream, 1.5 * scale);
-    assert!((bb.x0 as f32 - 48.0).abs() < 0.05, "empty line caret x0={} != 48.0", bb.x0);
+    assert!((bb.x0 - 48.0).abs() < 0.05, "empty line caret x0={} != 48.0", bb.x0);
 
     // Interior blank paragraph with negative outdent.
     let multi = "top\n\nbottom";
@@ -399,7 +395,7 @@ fn empty_and_blank_paragraphs_and_oversized_indents() {
     ];
     let laid = ts.layout_text(&spec(multi, &multi_ll, TextDir::Fixed(Flow::Ltr), true), true, scale, Some(max_w), Alignment::Start, None);
     let blank_caret = laid.view().caret(4, Affinity::Downstream, 1.5 * scale);
-    assert!((blank_caret.x0 as f32 - (-36.0)).abs() < 0.05, "blank line 1 caret x0={} != -36.0", blank_caret.x0);
+    assert!((blank_caret.x0 - (-36.0)).abs() < 0.05, "blank line 1 caret x0={} != -36.0", blank_caret.x0);
     // Oversized indent never panics or yields non-finite metrics (even combined with HangingIndent::Chars).
     let huge = TextInput {
         line_layouts: &[LineLayout { first_line_x: 9999.0, wrap_x: 9999.0, nowrap: false }],

@@ -1,15 +1,21 @@
 //! Native Linux and BSD windowing backend (Wayland and X11).
 //!
 //! Connects directly to Wayland (`wayland-client` + `wayland-protocols`) and/or X11 (`x11rb` +
-//! optional `libloading` XIM) on a single `libc::poll` event loop with a wake pipe and
+//! optional `rune-unix` XIM) on a single `libc::poll` event loop with a wake pipe and
 //! `BinaryHeap` timer queue — zero `smithay-client-toolkit`, zero `calloop`, zero `x11-dl`.
 
+pub(crate) mod backend;
 pub(crate) mod poll_loop;
 #[cfg(feature = "wayland")]
 pub mod wayland;
 #[cfg(feature = "x11")]
 pub mod x11;
-pub(crate) mod xkb;
+pub(crate) mod xcursor;
+pub mod xkb;
+
+pub(crate) use self::backend::{
+    UnixActiveLoop, UnixDisplayHandle, UnixEventLoop, UnixProxy, UnixWindow,
+};
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +60,39 @@ impl EventSink {
 
     pub(crate) fn push_window_event(&mut self, event: WindowEvent, window_id: WindowId) {
         self.events.push_back(QueuedEvent::Window { window_id, event });
+    }
+
+    /// Enqueues [`WindowEvent::Resized`] while dropping any earlier superseded queued resize for
+    /// `window_id` after the most recent scale-factor or close/destroy barrier for that window.
+    #[cfg_attr(not(feature = "wayland"), allow(dead_code))]
+    pub(crate) fn push_resized_coalesced(
+        &mut self,
+        size: PhysicalSize<u32>,
+        window_id: WindowId,
+    ) {
+        let mut stale_idx = None;
+        for (idx, queued) in self.events.iter().enumerate().rev() {
+            match queued {
+                QueuedEvent::Window { window_id: w, event: WindowEvent::Resized(_) }
+                    if *w == window_id =>
+                {
+                    stale_idx = Some(idx);
+                    break;
+                }
+                QueuedEvent::ScaleFactorChanged { window_id: w, .. }
+                | QueuedEvent::Window {
+                    window_id: w,
+                    event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
+                } if *w == window_id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(idx) = stale_idx {
+            self.events.remove(idx);
+        }
+        self.events.push_back(QueuedEvent::Window { window_id, event: WindowEvent::Resized(size) });
     }
 
     pub(crate) fn push_device_event(&mut self, event: DeviceEvent, device_id: DeviceId) {
@@ -109,11 +148,11 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
             #[cfg(all(feature = "wayland", feature = "x11"))]
             {
                 match wayland::WaylandEventLoop::<T>::new() {
-                    Ok(el) => Ok(EventLoop::from_platform(Box::new(el))),
+                    Ok(el) => Ok(EventLoop::from_inner(UnixEventLoop::Wayland(el))),
                     Err(wl_err) => {
-                        log::debug!("Wayland connection unavailable ({wl_err}); falling back to X11");
+                        crate::diag_log!(debug, "Wayland connection unavailable ({wl_err}); falling back to X11");
                         x11::X11EventLoop::<T>::new()
-                            .map(|el| EventLoop::from_platform(Box::new(el)))
+                            .map(|el| EventLoop::from_inner(UnixEventLoop::X11(el)))
                             .map_err(|x11_err| {
                                 EventLoopError::Os(OsError::new(format!(
                                     "failed to connect to Wayland ({wl_err}) and X11 ({x11_err})"
@@ -137,7 +176,8 @@ pub(crate) fn build_event_loop<T: Send + 'static>(
 fn build_wayland<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
     #[cfg(feature = "wayland")]
     {
-        wayland::WaylandEventLoop::<T>::new().map(|el| EventLoop::from_platform(Box::new(el)))
+        wayland::WaylandEventLoop::<T>::new()
+            .map(|el| EventLoop::from_inner(UnixEventLoop::Wayland(el)))
     }
     #[cfg(not(feature = "wayland"))]
     {
@@ -150,7 +190,8 @@ fn build_wayland<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
 fn build_x11<T: Send + 'static>() -> Result<EventLoop<T>, EventLoopError> {
     #[cfg(feature = "x11")]
     {
-        x11::X11EventLoop::<T>::new().map(|el| EventLoop::from_platform(Box::new(el)))
+        x11::X11EventLoop::<T>::new()
+            .map(|el| EventLoop::from_inner(UnixEventLoop::X11(el)))
     }
     #[cfg(not(feature = "x11"))]
     {

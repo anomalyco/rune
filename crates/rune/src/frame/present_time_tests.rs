@@ -174,51 +174,88 @@ fn spread_uses_nearest_rank() {
 #[test]
 #[allow(unsafe_code)]
 fn kvo_observed_layer_hook_in_both_orders() {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    use objc2_foundation::{NSObject, NSString};
+    use std::ffi::CStr;
 
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
+    use rune_objc::foundation::{NSKeyValueObservingOptions, NSObject};
+    use rune_objc::runtime::{Class, class_getName, object_getClass};
+    use rune_objc::{AnyObject, NSString, Retained, autoreleasepool};
 
-    // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let below: Retained<AnyObject> = msg_send![class!(NSObject), new];
+    let isa_of = |obj: &NSObject| -> *const Class {
+        // SAFETY: `obj` is a live `NSObject`; `object_getClass` reads the real `isa` pointer
+        // rather than `-[NSObject class]`, which KVO (`NSKVONotifying_*`) overrides.
+        unsafe { object_getClass(obj.as_objc_ptr()) }
+    };
+    let class_name = |cls: *const Class| -> &'static [u8] {
+        // SAFETY: `cls` is a non-null registered Objective-C class returned by `object_getClass`.
+        unsafe { CStr::from_ptr(class_getName(cls)).to_bytes() }
+    };
+    let to_any = |obj: &Retained<NSObject>| -> Retained<AnyObject> {
+        // SAFETY: `NSObject` is an Objective-C object; `cast` preserves the `+1` retain count.
+        unsafe { obj.clone().cast::<AnyObject>() }
+    };
+
+    autoreleasepool(|| {
+        let key = NSString::from_str("probe");
+        let observer = NSObject::new();
+
+        // Order 1: LayerHook first, then KVO observes, hook drops, observer comes off, re-hook reuses class.
+        let below = NSObject::new();
         let log = Arc::new(metal::Log::untraced());
-        let hook = metal::LayerHook::hook_instance(below.clone(), log.clone()).expect("hook plain object");
-        let hooked_class = below.class();
-        assert!(hooked_class.name().to_bytes().starts_with(b"RunePresentTimed_"));
+        let hook =
+            metal::LayerHook::hook_instance(to_any(&below), log.clone()).expect("hook plain object");
+        let hooked_class = isa_of(&below);
+        assert!(class_name(hooked_class).starts_with(b"RunePresentTimed_"));
 
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = below.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            below.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&below);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         drop(hook);
-        assert!(std::ptr::eq(below.class(), kvo_class), "dropping hook while KVO is on top leaves KVO intact");
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
+        assert!(
+            std::ptr::eq(isa_of(&below), kvo_class),
+            "dropping hook while KVO is on top leaves KVO intact"
+        );
+        // SAFETY: `observer` was registered on `below` for `key` immediately above.
+        unsafe { below.remove_observer_for_key_path(observer.as_any_object(), &key) };
 
         // After KVO restores our leftover class, re-hooking reuses it rather than stacking a second one.
-        let again = metal::LayerHook::hook_instance(below.clone(), log).expect("re-hook leftover class");
-        assert!(std::ptr::eq(below.class(), hooked_class));
+        let again =
+            metal::LayerHook::hook_instance(to_any(&below), log).expect("re-hook leftover class");
+        assert!(std::ptr::eq(isa_of(&below), hooked_class));
         drop(again);
-        assert!(!below.class().name().to_bytes().starts_with(b"RunePresentTimed_"));
-    }
+        assert!(!class_name(isa_of(&below)).starts_with(b"RunePresentTimed_"));
 
-    // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
-    // SAFETY: live `NSObject` instances; KVO selectors match Foundation.
-    unsafe {
-        let above: Retained<AnyObject> = msg_send![class!(NSObject), new];
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
+        // Order 2: KVO observes first, then LayerHook skips it, then observer comes off.
+        let above = NSObject::new();
+        // SAFETY: live `NSObject` instances; observer is removed before either drops.
+        unsafe {
+            above.add_observer_for_key_path(
+                observer.as_any_object(),
+                &key,
+                NSKeyValueObservingOptions::empty(),
+                std::ptr::null_mut(),
+            );
+        }
+        let kvo_class = isa_of(&above);
+        assert!(class_name(kvo_class).starts_with(b"NSKVONotifying_"));
 
         let log = Arc::new(metal::Log::untraced());
-        assert!(metal::LayerHook::hook_instance(above.clone(), log).is_none(), "skip already KVO-observed object");
-        assert!(std::ptr::eq(above.class(), kvo_class), "KVO's class must stay on top");
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+        assert!(
+            metal::LayerHook::hook_instance(to_any(&above), log).is_none(),
+            "skip already KVO-observed object"
+        );
+        assert!(std::ptr::eq(isa_of(&above), kvo_class), "KVO's class must stay on top");
+        // SAFETY: `observer` was registered on `above` for `key` immediately above.
+        unsafe { above.remove_observer_for_key_path(observer.as_any_object(), &key) };
+    });
 }
 
 #[test]
@@ -449,4 +486,52 @@ fn metal_log_tracks_scanout_cadence_and_gated_completed_present_times() {
     assert_eq!(sc.bunched_under_2ms, 1);
     assert_eq!(sc.missed_over_1p5x, 1);
     assert_eq!(sc.metal_skipped_drawables, 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn metal_log_poll_up_to_retains_unregistered_completions_for_next_drain() {
+    let _marks = crate::marks::test_scope();
+    let log = metal_log::Log::new(false, true);
+    let now = crate::time::now();
+
+    // Interleaved worker completions (including an out-of-order seq 3 arriving before seq 1 and 2).
+    assert!(!log.record_presented_with(3, 100.375, || (now, 100.0)));
+    assert!(!log.record_presented_with(1, 100.125, || (now, 100.0)));
+    assert!(!log.record_presented_with(2, 100.250, || (now, 100.0)));
+
+    // Below all buffered seqs: nothing drained, clock not called, watch flag still updated.
+    let mut out = Vec::new();
+    let mut clock_calls = 0usize;
+    log.poll_and_watch_up_to_with(&mut out, true, 0, || {
+        clock_calls += 1;
+        (now, 100.0)
+    });
+    assert!(out.is_empty());
+    assert_eq!(clock_calls, 0);
+    assert!(log.callback_watching());
+
+    // Drain up to registered seq 1: keeps 2 and 3 buffered for later passes.
+    log.poll_and_watch_up_to_with(&mut out, true, 1, || (now, 100.0));
+    assert_eq!(out, vec![(1, Some(now + Duration::from_millis(125)))]);
+    out.clear();
+
+    // Register seq 2 and drain: keeps 3 buffered.
+    log.poll_and_watch_up_to_with(&mut out, true, 2, || (now, 100.0));
+    assert_eq!(out, vec![(2, Some(now + Duration::from_millis(250)))]);
+    out.clear();
+
+    // Register seq 3 and drain with watch=false: delivers 3 and clears watch.
+    log.poll_and_watch_up_to_with(&mut out, false, 3, || (now, 100.0));
+    assert_eq!(out, vec![(3, Some(now + Duration::from_millis(375)))]);
+    assert!(!log.callback_watching());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_wake_main_signals_shared_source_from_any_thread() {
+    super::metal::wake_main();
+    std::thread::spawn(super::metal::wake_main)
+        .join()
+        .expect("wake_main from worker thread must not panic");
 }

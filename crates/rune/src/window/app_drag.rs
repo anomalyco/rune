@@ -15,21 +15,23 @@ type RouteCrossWindowFn = fn(
 
 static APP_DRAG_ROUTE_HOOK: OnceLock<RouteCrossWindowFn> = OnceLock::new();
 
-/// Registers the cross-window in-app drag router and `AnyHost` vtable hooks once on first
-/// [`crate::DragPayload`] construction.
-#[inline]
-pub(crate) fn register_app_drag_hooks() {
-    if APP_DRAG_ROUTE_HOOK.get().is_some() {
-        return;
-    }
-    register_app_drag_hooks_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_app_drag_hooks_cold() {
     super::host::any_host::register_app_drag_host_hooks();
     APP_DRAG_ROUTE_HOOK.set(route_cross_window_app_drag_impl).ok();
+}
+
+#[inline(always)]
+fn app_drag_route_hook() -> Option<&'static RouteCrossWindowFn> {
+    if let Some(route) = APP_DRAG_ROUTE_HOOK.get() {
+        return Some(route);
+    }
+    if crate::el::used::app_drag_used() {
+        register_app_drag_hooks_cold();
+        return APP_DRAG_ROUTE_HOOK.get();
+    }
+    None
 }
 
 /// Result of asking the OS which top-level native window is visually frontmost under a screen point.
@@ -207,7 +209,7 @@ pub(in crate::window) fn route_cross_window_app_drag(
     source_slot: usize,
     event: DragRouteEvent,
 ) -> DragRouteOutcome {
-    if let Some(route) = APP_DRAG_ROUTE_HOOK.get() {
+    if let Some(route) = app_drag_route_hook() {
         return route(hosts, focus_order, source_slot, event);
     }
     #[cfg(test)]

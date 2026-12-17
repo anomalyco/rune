@@ -161,7 +161,7 @@ pub(crate) fn compile_wgsl_now(
         immediate_size: 0,
     });
     let wgsl = source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("affine layer composite"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("affine layer composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -260,7 +260,7 @@ impl AffinePipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("affine layer composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("affine layer composite"), &wgsl)
         });
         self.shader = Some(shaders);
     }
@@ -309,7 +309,7 @@ impl AffinePipelines {
                 return;
             }
             let wgsl = source();
-            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("affine layer composite"),
                 &wgsl,

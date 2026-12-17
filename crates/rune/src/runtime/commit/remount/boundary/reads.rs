@@ -81,6 +81,7 @@ pub(super) fn validate_layout_reads(
     for (index, r) in reads.iter().enumerate() {
         let key = r.key.as_str();
         if key == layout_read::SELECTION
+            || key == layout_read::TOUCH_SELECTION
             || key.starts_with(anchor_prefix.as_str())
             || layout_read::field_selection_read_key(key).is_some()
             || !seen.contains_key(key)

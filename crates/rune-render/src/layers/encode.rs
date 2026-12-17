@@ -106,9 +106,8 @@ impl Renderer {
     /// `draw`/`draw_timed` do this automatically. Contents are redrawn each presentation so newly
     /// latched native surfaces stay live; textures, not content, are pooled.
     pub fn encode_layers(&self, encoder: &mut rune_gpu::CommandEncoder) {
-        if !self.layers.plan.is_empty() {
-            super::hooks::register_layer_effects();
-        }
+        // `self.layers.plan` is only populated behind `LAYER_EFFECTS_HOOK` (`layers::scan`), and
+        // `encode_layers_timed` dispatches through that hook directly without rooting it here.
         self.encode_layers_timed(encoder, None, &mut |_, _| {});
     }
 
@@ -189,6 +188,9 @@ impl Renderer {
 
     pub fn encode_layers_timed(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
         let _ = self.encode_layers_timed_inner(encoder, timestamps, hook);
+        if !self.layers.tiled.active.is_empty() {
+            self.record_tiled_layer_reads(encoder);
+        }
     }
 
     pub(crate) fn encode_layers_timed_inner(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) -> bool {
@@ -219,6 +221,7 @@ impl Renderer {
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
+        let mut read_tiled = false;
         #[cfg(any(test, feature = "test-hooks"))]
         self.layers.blur_atlas.reset_encode_counters();
 
@@ -352,6 +355,7 @@ impl Renderer {
                 && (rect[3] as u32) <= layer_tex.height();
             let mut active = ActivePass::owned(pass, encoder, draw_view).with_unscaled_viewport(unscaled);
             self.draw_layer_range(&mut active, self.layer_format(), l.begin + 1..l.end, Some(index), hook);
+            read_tiled |= active.read_tiled();
             drop(active);
             if let Some(shader) = target.shader.as_ref().filter(|s| s.active())
                 && let Some(sh) = element_shader::hooks::get()
@@ -381,6 +385,9 @@ impl Renderer {
         }
         if !recorded_targets.is_empty() {
             self.layers.encode_tracker.record_encoder(encoder, recorded_targets);
+        }
+        if read_tiled {
+            self.record_tiled_layer_reads(encoder);
         }
         !first && begin_ts.is_some()
     }
@@ -541,13 +548,18 @@ impl Renderer {
                     &self.layers.additive.as_ref().expect("prepared dissolve").1
                 } else { self.layer_composite_pipeline(format) };
                 pass.set_pipeline(pipeline);
+                let mut drew_tile = false;
                 for tile in &al.tiles {
                     if let Some(quad) = self.layers.slabs.quad_slice(tile.target.slab_slot.index()) {
                         pass.set_bind_group(0, &tile.target.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
                         self.frame_draw_counters.add_draws(1);
                         pass.draw(0..4, 0..1);
+                        drew_tile = true;
                     }
+                }
+                if drew_tile {
+                    pass.mark_read_tiled();
                 }
             } else if let Disposition::InlineCutout(slot) = disposition {
                 self.draw_inline_cutout(pass, format, slot, target);
@@ -664,6 +676,11 @@ impl Renderer {
     }
 
     pub fn validate_layer_range(&self, range: &Range<u32>) {
+        assert!(
+            range.start <= self.count && range.end <= self.count,
+            "draw_range {range:?} exceeds instance count {}",
+            self.count,
+        );
         for l in &self.layers.plan {
             assert!(!(l.begin < range.start && range.start <= l.end)
                 && !(l.begin < range.end && range.end <= l.end), "draw_range must not split a layer scope");

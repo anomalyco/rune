@@ -239,12 +239,12 @@ pub(crate) fn retry_due(last_failure: Option<(i32, Instant)>, now: Instant) -> b
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod native {
+    use std::ptr::NonNull;
     use std::sync::Arc;
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::{MainThreadMarker, msg_send};
-    use objc2_foundation::NSString;
+    use rune_objc::app_kit::{NSWindow, NSWorkspace};
+    use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread};
+    use rune_objc::{AnyObject, NSString, RcBlock, Retained, autoreleasepool, lookup_class};
 
     use super::{DisplayNotice, WakeSignal};
 
@@ -253,9 +253,9 @@ mod native {
     /// `CGDirectDisplayID` and `NSView*` stay unchanged and no `WindowEvent::Occluded` arrives.
     /// Every observer token is removed in `Drop`.
     pub(crate) struct DisplayWakeObserver {
-        workspace_center: Option<Retained<AnyObject>>,
+        workspace_center: Option<Retained<NSNotificationCenter>>,
         workspace_tokens: Vec<Retained<AnyObject>>,
-        default_center: Option<Retained<AnyObject>>,
+        default_center: Option<Retained<NSNotificationCenter>>,
         default_tokens: Vec<Retained<AnyObject>>,
     }
 
@@ -265,35 +265,24 @@ mod native {
             signal: Arc<WakeSignal>,
             wake: crate::runtime::Waker,
         ) -> Option<Self> {
-            let _mtm = MainThreadMarker::new()?;
-            let workspace_center: Option<Retained<AnyObject>> =
-                AnyClass::get(c"NSWorkspace").and_then(|cls| {
-                    // SAFETY: called on the main thread; `NSWorkspace.sharedWorkspace` and its
-                    // `notificationCenter` are AppKit singletons for the process lifetime.
-                    unsafe {
-                        let workspace: *mut AnyObject = msg_send![cls, sharedWorkspace];
-                        if workspace.is_null() {
-                            return None;
-                        }
-                        msg_send![workspace, notificationCenter]
-                    }
-                });
-            let default_center: Option<Retained<AnyObject>> =
-                AnyClass::get(c"NSNotificationCenter").and_then(|cls| {
-                    // SAFETY: `+[NSNotificationCenter defaultCenter]` is a Foundation singleton.
-                    unsafe { msg_send![cls, defaultCenter] }
-                });
-            let ns_win = crate::platform::macos::ns_window(window);
-            let window_obj: Option<&AnyObject> = ns_win.as_deref().map(|w| {
-                let obj: &AnyObject = w;
-                obj
+            if !NSThread::is_main_thread() {
+                return None;
+            }
+            let (workspace_center, default_center) = autoreleasepool(|| {
+                let ws = lookup_class(c"NSWorkspace")
+                    .map(|_| NSWorkspace::shared_workspace().notification_center());
+                let def = lookup_class(c"NSNotificationCenter")
+                    .map(|_| NSNotificationCenter::default_center());
+                (ws, def)
             });
+            let ns_win = crate::platform::macos::geometry::rune_ns_window(window);
+            let window_obj = ns_win.as_deref().map(NSWindow::as_any_object);
             Self::from_centers(workspace_center, default_center, window_obj, signal, wake)
         }
 
         pub(crate) fn from_centers(
-            workspace_center: Option<Retained<AnyObject>>,
-            default_center: Option<Retained<AnyObject>>,
+            workspace_center: Option<Retained<NSNotificationCenter>>,
+            default_center: Option<Retained<NSNotificationCenter>>,
             window_obj: Option<&AnyObject>,
             signal: Arc<WakeSignal>,
             wake: crate::runtime::Waker,
@@ -310,13 +299,11 @@ mod native {
                 ] {
                     let signal = Arc::clone(&signal);
                     let wake = Arc::clone(&wake);
-                    if let Some(token) = add_observer(center, name, None, move || {
+                    workspace_tokens.push(add_observer(center, name, None, move || {
                         if signal.record_notice(notice) {
                             wake();
                         }
-                    }) {
-                        workspace_tokens.push(token);
-                    }
+                    }));
                 }
             }
             let mut default_tokens = Vec::with_capacity(if default_center.is_some() {
@@ -327,7 +314,7 @@ mod native {
             if let Some(center) = &default_center {
                 let signal_params = Arc::clone(&signal);
                 let wake_params = Arc::clone(&wake);
-                if let Some(token) = add_observer(
+                default_tokens.push(add_observer(
                     center,
                     "NSApplicationDidChangeScreenParametersNotification",
                     None,
@@ -336,13 +323,11 @@ mod native {
                             wake_params();
                         }
                     },
-                ) {
-                    default_tokens.push(token);
-                }
+                ));
                 if let Some(window_obj) = window_obj {
                     let signal_win = Arc::clone(&signal);
                     let wake_win = Arc::clone(&wake);
-                    if let Some(token) = add_observer(
+                    default_tokens.push(add_observer(
                         center,
                         "NSWindowDidChangeScreenNotification",
                         Some(window_obj),
@@ -351,9 +336,7 @@ mod native {
                                 wake_win();
                             }
                         },
-                    ) {
-                        default_tokens.push(token);
-                    }
+                    ));
                 }
             }
             if workspace_tokens.is_empty() && default_tokens.is_empty() {
@@ -367,49 +350,37 @@ mod native {
         fn drop(&mut self) {
             if let Some(center) = &self.workspace_center {
                 for token in self.workspace_tokens.drain(..) {
-                    // SAFETY: `token` was returned by `center`'s `addObserverForName:object:queue:usingBlock:`.
-                    unsafe {
-                        let _: () = msg_send![&**center, removeObserver: &*token];
-                    }
+                    center.remove_observer(&token);
                 }
             }
             if let Some(center) = &self.default_center {
                 for token in self.default_tokens.drain(..) {
-                    // SAFETY: `token` was returned by `center`'s `addObserverForName:object:queue:usingBlock:`.
-                    unsafe {
-                        let _: () = msg_send![&**center, removeObserver: &*token];
-                    }
+                    center.remove_observer(&token);
                 }
             }
         }
     }
 
     fn add_observer(
-        center: &AnyObject,
+        center: &NSNotificationCenter,
         name: &str,
         object: Option<&AnyObject>,
         handler: impl Fn() + 'static,
-    ) -> Option<Retained<AnyObject>> {
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+    ) -> Retained<AnyObject> {
+        let handler: Box<dyn Fn()> = Box::new(handler);
+        let block = RcBlock::new(move |_: NonNull<NSNotification>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)).is_err() {
                 eprintln!("rune: display link notification callback panicked");
             }
         });
         let ns_name = NSString::from_str(name);
-        let object_ptr: *const AnyObject = object.map_or(std::ptr::null(), std::ptr::from_ref);
-        // SAFETY: `center` is a live `NSNotificationCenter` and `object_ptr` is either null or a
-        // live Objective-C object valid for the registration call;
-        // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained opaque
-        // observer token removed in `DisplayWakeObserver::drop`.
-        unsafe {
-            msg_send![
-                center,
-                addObserverForName: &*ns_name,
-                object: object_ptr,
-                queue: std::ptr::null::<AnyObject>(),
-                usingBlock: &*block
-            ]
-        }
+        autoreleasepool(|| {
+            // SAFETY: `center` is a live `NSNotificationCenter`, `object` is `None` or a live
+            // Objective-C object valid for the registration call, and `block` boxes its generic
+            // handler (align <= 16) and catches panics. The returned token is retained and removed
+            // in `DisplayWakeObserver::drop`.
+            unsafe { center.add_observer_for_name(Some(&ns_name), object, None, &block) }
+        })
     }
 }
 
@@ -467,14 +438,10 @@ mod space_change_tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use objc2::msg_send;
-        use objc2::rc::Retained;
-        use objc2::runtime::{AnyClass, AnyObject};
-        use objc2_foundation::NSString;
+        use rune_objc::NSString;
+        use rune_objc::foundation::NSNotificationCenter;
 
-        let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-        // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a retained instance.
-        let workspace: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+        let workspace = NSNotificationCenter::new();
         let signal = Arc::new(WakeSignal::default());
         let wakes = Arc::new(AtomicUsize::new(0));
         let wakes_cb = Arc::clone(&wakes);
@@ -493,13 +460,7 @@ mod space_change_tests {
         let post_space_change = || {
             let ns_name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
             // SAFETY: `workspace` is a live local `NSNotificationCenter` owned by this test.
-            unsafe {
-                let _: () = msg_send![
-                    &*workspace,
-                    postNotificationName: &*ns_name,
-                    object: std::ptr::null::<AnyObject>()
-                ];
-            }
+            unsafe { workspace.post_notification_name(&ns_name, None, None) };
         };
 
         // Idle/stopped link: active-Space change latches stale with 0 wakes.

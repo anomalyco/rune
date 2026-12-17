@@ -17,7 +17,7 @@ use self::flags::{
     F_HOVER_OR_PRESS, F_HOVER_SCALE, F_HOVER_SHARE, F_ICON_HELP, F_KEY_UP, F_LINK_HELP,
     F_LINK_HOVER, F_LIVE_PIXELS, F_LOOP, F_MOUNT, F_NON_PREORDER, F_PAINT_ORDER, F_PIXEL_ASPECT,
     F_POINTER_LOCK, F_POINTER_MOVE, F_RAISE, F_RETAINED_LAYER, F_SECURE, F_STICKY, F_TEXT_HELP,
-    F_UNMOUNT, classify_node_flags, propagate_secure_flags,
+    F_TEXT_HOVER_OFFSET, F_UNMOUNT, classify_node_flags, propagate_secure_flags,
 };
 
 impl RuntimeCore {
@@ -43,7 +43,7 @@ impl RuntimeCore {
         } = self;
         tree.path_ids.retain(|_, id| {
             tree.node_index.contains_key(id)
-                || (keep_parked && commit.memo.parked.contains_node_id(*id))
+                || (keep_parked && commit.memo_reuse.parked.contains_node_id(*id))
                 || scroll.scrolls.contains_key(id)
                 || motion.stacks.contains_key(id)
                 || motion.grows.contains_key(id)
@@ -69,7 +69,7 @@ impl RuntimeCore {
         }
         for (path, id) in &tree.path_ids {
             if !tree.node_index.contains_key(id)
-                && !commit.memo.parked.contains_node_id(*id)
+                && !commit.memo_reuse.parked.contains_node_id(*id)
                 && (scroll.scrolls.contains_key(id)
                     || motion.stacks.contains_key(id)
                     || motion.grows.contains_key(id)
@@ -83,9 +83,9 @@ impl RuntimeCore {
 
     fn prune_path_ids_inner(&mut self, keep_parked: bool) {
         let parked_count = if keep_parked {
-            self.commit.memo.parked.parked_id_count()
+            self.commit.memo_reuse.parked.parked_id_count()
         } else {
-            self.commit.memo.parked.mark_path_ids_pruned();
+            self.commit.memo_reuse.parked.mark_path_ids_pruned();
             self.tree.parked_paths_exact = false;
             0
         };
@@ -163,7 +163,7 @@ impl RuntimeCore {
                         return false;
                     };
                     if tree.node_index.contains_key(&id)
-                        || commit.memo.parked.contains_node_id(id)
+                        || commit.memo_reuse.parked.contains_node_id(id)
                     {
                         return false;
                     }
@@ -187,7 +187,7 @@ impl RuntimeCore {
                             return;
                         };
                         if tree.node_index.contains_key(&id)
-                            || commit.memo.parked.contains_node_id(id)
+                            || commit.memo_reuse.parked.contains_node_id(id)
                         {
                             return;
                         }
@@ -384,6 +384,7 @@ impl RuntimeCore {
         self.tree.has_key_up = (bits & F_KEY_UP) != 0;
         self.tree.has_any_press = !self.tree.input_indices.any_press_nodes.is_empty();
         self.tree.has_link_hover = (bits & F_LINK_HOVER) != 0;
+        self.tree.has_text_hover_offset = (bits & F_TEXT_HOVER_OFFSET) != 0;
         self.tree.has_link_help = (bits & F_LINK_HELP) != 0;
         self.tree.has_icon_help = (bits & F_ICON_HELP) != 0;
         self.tree.has_text_help = (bits & F_TEXT_HELP) != 0;
@@ -531,6 +532,8 @@ impl RuntimeCore {
         any_loop
     }
 
+    #[cold]
+    #[inline(never)]
     pub(in crate::runtime) fn prune_exited(&mut self) {
         let _apply_time = (!self.tree.nodes.is_empty())
             .then(|| crate::frame::profile::Scope::new(crate::frame::profile::Phase::Apply));
@@ -565,7 +568,10 @@ impl RuntimeCore {
                     if old_idx < old_present_len {
                         present_unchanged = false;
                     }
-                    pruned_text_layout |= n.text_layout().is_some();
+                    if let Some(tl) = n.take_text_layout() {
+                        pruned_text_layout = true;
+                        self.text.retire_text_layout(tl);
+                    }
                     if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
                         self.tree.retired_paths.push(n.path.as_str().to_owned());
                     }
@@ -591,7 +597,10 @@ impl RuntimeCore {
             self.text.touch_kept_layouts_now();
             self.text.end_commit();
         }
-        self.commit.memo.on_prune(&remap);
+        self.commit.memo.present_len = remap
+            .get(..self.commit.memo.present_len.min(remap.len()))
+            .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
+        self.commit.memo_reuse.on_prune(&remap);
         self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
         remap.clear();
         self.commit.apply_scratch.remap = remap;

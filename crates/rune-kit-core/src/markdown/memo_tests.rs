@@ -139,6 +139,7 @@ Paragraph with [link](https://example.com/a).
         (3, 4),
         0,
         None,
+        false,
         Box::default(),
         (65_534, 65_535, 65_536),
         Box::default(),

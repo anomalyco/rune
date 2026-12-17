@@ -181,6 +181,7 @@ impl HeadlessCpu {
     /// and clears any stale `El::cache()` residency entries from a previous renderer.
     pub(in crate::tooling::headless) fn attach_runtime(&self, rt: &mut RuntimeCore) {
         rt.set_renderer_kind(crate::RendererKind::Cpu);
+        rt.set_gpu_adapter_info(None);
         attach_text(&mut rt.text.atlas);
         let had_caches = !rt.text.atlas.resident_caches.is_empty()
             || !rt.text.atlas.resident_cache_tiles.is_empty();
@@ -242,6 +243,80 @@ impl HeadlessCpu {
         let clear = rt.clear_color_for([wp as f32, hp as f32]);
         let scene = build_scene(rt, (wp, hp), clear).degraded(true);
         scene.blocking_needs_gpu_cause().map(|(why, _)| why)
+    }
+
+    /// Paints `app` into the retained premultiplied BGRA8 buffer, routing CPU-capable compositors
+    /// through `render_cpu_compositor` and returning whether the compositor requests another frame.
+    pub(in crate::tooling::headless) fn paint_app(
+        &mut self,
+        app: &mut dyn super::super::app::HeadlessApp,
+        dt: f64,
+        update_ms: f64,
+    ) -> Result<bool, NeedsGpu> {
+        if !(app.has_compositor() && app.compositor_supports_cpu()) {
+            return self.paint_runtime(app.rt_mut()).map(|()| false);
+        }
+        {
+            let rt = app.rt_mut();
+            if rt.text.atlas.has_pending_fills() {
+                let _masks = StageGuard::enter(FrameStage::GlyphAtlas);
+                self.painter.fill_masks(&mut rt.text.atlas);
+            }
+        }
+        let (wp, hp) = self.size;
+        let expected = (wp as usize).saturating_mul(hp as usize).saturating_mul(4);
+        if self.buffer.len() != expected {
+            self.buffer.resize(expected, 0);
+            self.painter.forget();
+        }
+        let lcd = {
+            let rt = app.rt();
+            !rt.transparent && rt.text.atlas.lcd
+        };
+        let stride = wp as usize * 4;
+        let outcome = {
+            let _encode = StageGuard::enter(FrameStage::Encode);
+            let first = app.render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                painter: &mut self.painter,
+                pixels: &mut self.buffer,
+                size: (wp, hp),
+                stride,
+                lcd,
+                degraded: false,
+                dt,
+                update_ms,
+            });
+            match first.painted {
+                Ok(_) => Ok((None, first.animating)),
+                Err(why) if why.is_degradable() => {
+                    let deg = app.render_cpu_compositor(crate::frame::compositor::CpuCompositorArgs {
+                        painter: &mut self.painter,
+                        pixels: &mut self.buffer,
+                        size: (wp, hp),
+                        stride,
+                        lcd,
+                        degraded: true,
+                        dt,
+                        update_ms,
+                    });
+                    match deg.painted {
+                        Ok(_) => Ok((Some(why), deg.animating)),
+                        Err(hard) => Err(hard),
+                    }
+                }
+                Err(hard) => Err(hard),
+            }
+        };
+        match outcome {
+            Ok((degraded, animating)) => {
+                if let Some(reason) = degraded {
+                    self.log_degraded_once(reason);
+                }
+                self.painter.sync_resident_caches(&mut app.rt_mut().text.atlas.resident_caches);
+                Ok(animating)
+            }
+            Err(hard) => Err(hard),
+        }
     }
 
     /// Paints `rt` into the retained premultiplied BGRA8 buffer, retrying with
@@ -397,6 +472,7 @@ fn build_scene(rt: &RuntimeCore, size: (u32, u32), clear: [f32; 4]) -> Scene<'_>
         .srgb_blend(rt.srgb_blend())
         .fade_stops(rt.fade_stops())
         .backdrop_filters(rt.backdrop_filters())
+        .effect_backdrops(rt.effect_backdrops())
         .native_surfaces(!rt.surfaces.is_empty())
         .compositor(false)
         .font_smoothing(rt.font_smoothing())

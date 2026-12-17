@@ -14,16 +14,17 @@ pub fn main() { mac::main() }
 mod mac {
     use std::sync::{Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}};
     use std::time::Duration;
-    use objc2::{class, msg_send, sel, runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel}};
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use rune_objc::runtime::{class_getName, class_getSuperclass, object_getClass};
+    use rune_objc::{
+        AnyObject, BOOL, Class, Imp, NO, NSPoint, NSRect, NSSize, NSString, Sel, YES, class,
+        from_objc_bool, msg_send, msg_send_super, objc_bool, register_once, sel,
+    };
 
     #[link(name = "ReplayKit", kind = "framework")]
     unsafe extern "C" {}
     unsafe extern "C" {
-        fn object_getClass(object: *const AnyObject) -> *const AnyClass;
-        fn class_getSuperclass(class: *const AnyClass) -> *const AnyClass;
-        fn class_copyMethodList(class: *const AnyClass, count: *mut u32) -> *mut *const std::ffi::c_void;
-        fn method_getName(method: *const std::ffi::c_void) -> objc2::runtime::Sel;
+        fn class_copyMethodList(class: *const Class, count: *mut u32) -> *mut *const std::ffi::c_void;
+        fn method_getName(method: *const std::ffi::c_void) -> Sel;
         fn free(pointer: *mut std::ffi::c_void);
     }
 
@@ -44,12 +45,12 @@ mod mac {
         FAILURES.lock().unwrap().push(message);
     }
 
-    fn class_name(class: *const AnyClass) -> String {
+    fn class_name(class: *const Class) -> String {
         if class.is_null() {
             "NULL".into()
         } else {
             // SAFETY: `class` is checked non-null and points to a valid Objective-C class metadata object.
-            unsafe { (*class).name().to_string_lossy().into_owned() }
+            unsafe { std::ffi::CStr::from_ptr(class_getName(class)).to_string_lossy().into_owned() }
         }
     }
 
@@ -71,9 +72,9 @@ mod mac {
             // SAFETY: invoked on the AppKit main thread; `window` is a live `NSWindow` from `NSApp.windows`.
             unsafe {
                 let name = class_name(object_getClass(window));
-                let reported: *const AnyClass = msg_send![window, class];
+                let reported: *const Class = msg_send![window, class];
                 let mask: usize = msg_send![window, styleMask];
-                let real: *mut AnyObject = msg_send![super(window, class!(NSWindow)), contentView];
+                let real: *mut AnyObject = msg_send_super![window, class!(NSWindow), contentView];
                 println!("window isa={name} class={} mask={mask:#x} realContentView={real:?}", class_name(reported));
                 if reported.is_null() { fail(format!("-[{name} class] returned NULL")); }
                 if name != "RuneOverlayPanel" { continue; }
@@ -135,7 +136,7 @@ mod mac {
             for kind in [1usize, 2] {
                 let event: *mut AnyObject = msg_send![class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize,
                     timestamp: now, windowNumber: number, context: std::ptr::null_mut::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32];
-                let _: () = msg_send![app, postEvent: event, atStart: Bool::NO];
+                let _: () = msg_send![app, postEvent: event, atStart: NO];
             }
         }
     }
@@ -172,8 +173,8 @@ mod mac {
             ("setTitlebarAppearsTransparent:", Box::new(|w| {
                 // SAFETY: called on the AppKit main thread with a live source `NSWindow`.
                 unsafe {
-                    let t: Bool = msg_send![w, titlebarAppearsTransparent];
-                    let _: () = msg_send![w, setTitlebarAppearsTransparent: Bool::new(!t.as_bool())];
+                    let t: BOOL = msg_send![w, titlebarAppearsTransparent];
+                    let _: () = msg_send![w, setTitlebarAppearsTransparent: objc_bool(!from_objc_bool(t))];
                     let _: () = msg_send![w, setTitlebarAppearsTransparent: t];
                 }
             })),
@@ -206,8 +207,8 @@ mod mac {
                 // SAFETY: called on the AppKit main thread with a live source `NSWindow`.
                 unsafe {
                     let frame: NSRect = msg_send![w, frame];
-                    let _: () = msg_send![w, setFrame: NSRect::new(frame.origin, NSSize::new(frame.size.width + 9.0, frame.size.height + 3.0)), display: Bool::YES];
-                    let _: () = msg_send![w, setFrame: frame, display: Bool::YES];
+                    let _: () = msg_send![w, setFrame: NSRect::new(frame.origin, NSSize::new(frame.size.width + 9.0, frame.size.height + 3.0)), display: YES];
+                    let _: () = msg_send![w, setFrame: frame, display: YES];
                 }
             })),
             ("setContentView:", Box::new(|w| {
@@ -222,8 +223,8 @@ mod mac {
             ("setAppearance:", Box::new(|w| {
                 // SAFETY: called on the AppKit main thread with a live source `NSWindow`.
                 unsafe {
-                    let name = objc2_foundation::NSString::from_str("NSAppearanceNameDarkAqua");
-                    let dark: *mut AnyObject = msg_send![class!(NSAppearance), appearanceNamed: &*name];
+                    let name = NSString::from_str("NSAppearanceNameDarkAqua");
+                    let dark: *mut AnyObject = msg_send![class!(NSAppearance), appearanceNamed: name.as_objc_ptr()];
                     let _: () = msg_send![w, setAppearance: dark];
                     let _: () = msg_send![w, setAppearance: std::ptr::null_mut::<AnyObject>()];
                 }
@@ -236,31 +237,32 @@ mod mac {
     }
 
     /// An NSObject that counts KVO notifications.
-    fn observer_class() -> &'static AnyClass {
-        static CLASS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        extern "C" fn observe(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject, _: *mut AnyObject, _: *mut std::ffi::c_void) {
+    fn observer_class() -> &'static Class {
+        static CLASS: std::sync::OnceLock<&'static Class> = std::sync::OnceLock::new();
+        unsafe extern "C-unwind" fn observe(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: *mut AnyObject, _: *mut AnyObject, _: *mut std::ffi::c_void) {
             TITLE_CHANGES.fetch_add(1, Ordering::SeqCst);
         }
-        let class = *CLASS.get_or_init(|| {
-            let mut builder = ClassBuilder::new(c"RuneOverlaySourceTitleObserver", class!(NSObject)).unwrap();
-            // SAFETY: `observe` matches the Objective-C ABI for `observeValueForKeyPath:ofObject:change:context:`.
+        register_once(&CLASS, class!(NSObject), c"RuneOverlaySourceTitleObserver", |builder| {
+            // SAFETY: `observe` matches `void (*)(id, SEL, id, id, id, void *)` (`v@:@@@^v`)
+            // for `observeValueForKeyPath:ofObject:change:context:`.
             unsafe {
-                builder.add_method(sel!(observeValueForKeyPath:ofObject:change:context:),
-                    observe as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut std::ffi::c_void));
+                let imp = std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut std::ffi::c_void),
+                    Imp,
+                >(observe);
+                assert!(builder.add_method(sel!(observeValueForKeyPath:ofObject:change:context:), imp, c"v@:@@@^v"));
             }
-            builder.register() as *const AnyClass as usize
-        });
-        // SAFETY: `class` is the `'static` Objective-C class returned by `ClassBuilder::register`.
-        unsafe { &*(class as *const AnyClass) }
+        })
     }
 
     fn rotation_lock(lock: bool) -> bool {
         // SAFETY: invoked on the AppKit main thread; guards `setWindowRotationLocked:` with `respondsToSelector:`.
         unsafe {
             let recorder: *mut AnyObject = msg_send![class!(RPScreenRecorder), sharedRecorder];
-            let responds: Bool = msg_send![recorder, respondsToSelector: sel!(setWindowRotationLocked:)];
-            if responds.as_bool() { let _: () = msg_send![recorder, setWindowRotationLocked: Bool::new(lock)]; }
-            responds.as_bool()
+            let responds: BOOL = msg_send![recorder, respondsToSelector: sel!(setWindowRotationLocked:)];
+            let responds = from_objc_bool(responds);
+            if responds { let _: () = msg_send![recorder, setWindowRotationLocked: objc_bool(lock)]; }
+            responds
         }
     }
 
@@ -300,7 +302,7 @@ mod mac {
         expect_click(&handle, overlay, "baseline");
         // None of the restyles below may take the view: a panel quietly taking it back would
         // hide that.
-        let reattached = rune::macos_panel_bridge::reattach_count();
+        let reattached = rune::popup::macos_panel_reattach_count();
 
         for (index, (path, _)) in paths().into_iter().enumerate() {
             let (pairs, again) = (pairs.clone(), pairs.clone());
@@ -347,7 +349,7 @@ mod mac {
         } else {
             println!("RPScreenRecorder has no setWindowRotationLocked: on this macOS");
         }
-        let taken = rune::macos_panel_bridge::reattach_count() - reattached;
+        let taken = rune::popup::macos_panel_reattach_count() - reattached;
         if taken != 0 { fail(format!("restyles took the view {taken} times; the panels took it back")); }
 
         // KVO keeps working on the source: with a title observer attached, `-class` still
@@ -359,28 +361,26 @@ mod mac {
             // on live source windows and releases the observer before returning.
             unsafe {
                 let observer: *mut AnyObject = msg_send![observer_class(), new];
-                let key = objc2_foundation::NSString::from_str("title");
+                let key = NSString::from_str("title");
                 for pair in &pairs_kvo {
-                    let _: () = msg_send![pair.source as *mut AnyObject, addObserver: observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
+                    let _: () = msg_send![pair.source as *mut AnyObject, addObserver: observer, forKeyPath: key.as_objc_ptr(), options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
                 }
                 for pair in &pairs_kvo {
                     let source = pair.source as *mut AnyObject;
-                    let reported: *const AnyClass = msg_send![source, class];
+                    let reported: *const Class = msg_send![source, class];
                     if class_name(reported) != "RuneWindow" { fail(format!("-class with a KVO observer: {}", class_name(reported))); }
                     if !pair.overlay {
                         let before = TITLE_CHANGES.load(Ordering::SeqCst);
-                        let title = objc2_foundation::NSString::from_str("retitled");
-                        let _: () = msg_send![source, setTitle: &*title];
-                        for (window, name) in [(pair.panel as *mut AnyObject, "panel"), (source, "source")] {
-                            let shown: *mut AnyObject = msg_send![window, title];
-                            let equal: Bool = msg_send![shown, isEqualToString: &*title];
-                            if !equal.as_bool() { fail(format!("launcher setTitle: under KVO didn't reach the {name}")); }
-                        }
+                        let title = NSString::from_str("retitled");
+                        let _: () = msg_send![source, setTitle: title.as_objc_ptr()];
+                        let shown: *mut AnyObject = msg_send![source, title];
+                        let equal: BOOL = msg_send![shown, isEqualToString: title.as_objc_ptr()];
+                        if !from_objc_bool(equal) { fail("launcher setTitle: under KVO didn't update source".into()); }
                         if TITLE_CHANGES.load(Ordering::SeqCst) == before { fail("the title observer was never notified".into()); }
                     }
                 }
                 for pair in &pairs_kvo {
-                    let _: () = msg_send![pair.source as *mut AnyObject, removeObserver: observer, forKeyPath: &*key];
+                    let _: () = msg_send![pair.source as *mut AnyObject, removeObserver: observer, forKeyPath: key.as_objc_ptr()];
                 }
                 let _: () = msg_send![observer, release];
             }

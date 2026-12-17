@@ -1,0 +1,541 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rune_fs_watch::{
+    Error, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode, Result, WalkDir, WatchEvent,
+    Watcher, recommended_watcher,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::disallowed_methods)]
+fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+#[allow(clippy::disallowed_methods)]
+fn unique_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "rune-fs-watch-{label}-{}-{}-{id}",
+            std::process::id(),
+            unique_nanos()
+        );
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir_all(&path).expect("create temp directory");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).ok();
+    }
+}
+
+fn rel_posix(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    parts.join("/")
+}
+
+fn wait_for<F>(rx: &Receiver<Result<WatchEvent>>, timeout: Duration, mut pred: F) -> WatchEvent
+where
+    F: FnMut(&WatchEvent) -> bool,
+{
+    let deadline = monotonic_now() + timeout;
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(monotonic_now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for expected watch event; saw: {seen:?}"
+        );
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(event)) => {
+                if pred(&event) {
+                    return event;
+                }
+                seen.push(event);
+            }
+            Ok(Err(err)) => panic!("unexpected watcher error: {err}"),
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("timed out waiting for expected watch event; saw: {seen:?}");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("watcher channel disconnected unexpectedly; saw: {seen:?}");
+            }
+        }
+    }
+}
+
+fn has_file_name(event: &WatchEvent, expected: &str) -> bool {
+    event
+        .paths
+        .iter()
+        .any(|p| p.file_name().and_then(std::ffi::OsStr::to_str) == Some(expected))
+}
+
+fn assert_disconnected(rx: &Receiver<Result<WatchEvent>>, timeout: Duration) {
+    let deadline = monotonic_now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(monotonic_now());
+        match rx.recv_timeout(remaining) {
+            Ok(_) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("watcher channel did not disconnect after drop");
+            }
+        }
+    }
+}
+
+#[test]
+fn public_types_are_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Watcher>();
+    assert_send::<RecommendedWatcher>();
+    assert_send::<PollWatcher>();
+    assert_send::<WalkDir>();
+    assert_send::<WatchEvent>();
+    assert_send::<Error>();
+}
+
+#[test]
+fn walkdir_depth_and_sorting() {
+    let tmp = TempDir::new("walk-depth");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("b_dir/deep")).expect("mkdir b_dir/deep");
+    fs::create_dir_all(root.join("a_dir")).expect("mkdir a_dir");
+    fs::write(root.join("z.txt"), "z").expect("write z");
+    fs::write(root.join("a.txt"), "a").expect("write a");
+    fs::write(root.join("a_dir/inner.txt"), "i").expect("write inner");
+    fs::write(root.join("b_dir/deep/leaf.txt"), "l").expect("write leaf");
+
+    let all: Vec<String> = WalkDir::new(root)
+        .sorted(true)
+        .into_iter()
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+    assert_eq!(
+        all,
+        vec![
+            "",
+            "a.txt",
+            "a_dir",
+            "a_dir/inner.txt",
+            "b_dir",
+            "b_dir/deep",
+            "b_dir/deep/leaf.txt",
+            "z.txt",
+        ]
+    );
+
+    let depth0: Vec<String> = WalkDir::new(root)
+        .max_depth(0)
+        .sorted(true)
+        .into_iter()
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+    assert_eq!(depth0, vec![""]);
+
+    let depth1: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(1)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+    assert_eq!(depth1, vec!["a.txt", "a_dir", "b_dir", "z.txt"]);
+
+    let depth2: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(2)
+        .sorted(true)
+        .into_iter()
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+    assert_eq!(
+        depth2,
+        vec!["a.txt", "a_dir", "a_dir/inner.txt", "b_dir", "b_dir/deep", "z.txt"]
+    );
+}
+
+#[test]
+fn walkdir_filter_entry_prunes_subtrees_and_respects_max_depth() {
+    let tmp = TempDir::new("walk-filter");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("target/debug")).expect("mkdir target");
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::write(root.join("target/debug/bin"), "x").expect("write target file");
+    fs::write(root.join("src/lib.rs"), "pub fn f() {}").expect("write lib.rs");
+    fs::write(root.join("Cargo.toml"), "[package]").expect("write Cargo.toml");
+
+    let mut visited = Vec::new();
+    let kept: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .sorted(true)
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            visited.push(name.clone());
+            name != "target"
+        })
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+
+    assert_eq!(kept, vec!["Cargo.toml", "src", "src/lib.rs"]);
+    assert!(!visited.iter().any(|n| n == "debug" || n == "bin"));
+
+    // Rejecting a directory right at `max_depth` must not skip its following sibling.
+    let at_cap: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(1)
+        .sorted(true)
+        .filter_entry(|entry| entry.file_name() != "src")
+        .map(|e| rel_posix(root, e.expect("walk entry").path()))
+        .collect();
+    assert_eq!(at_cap, vec!["Cargo.toml", "target"]);
+}
+
+#[test]
+fn walkdir_single_file_and_missing_root() {
+    let tmp = TempDir::new("walk-single");
+    let file = tmp.path().join("only.txt");
+    fs::write(&file, "hello").expect("write file");
+
+    let entries: Vec<_> = WalkDir::new(&file)
+        .into_iter()
+        .map(|e| e.expect("file entry"))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path(), file.as_path());
+    assert_eq!(entries[0].depth(), 0);
+    assert!(entries[0].file_type().is_file());
+
+    let missing = tmp.path().join("does-not-exist");
+    let mut iter = WalkDir::new(&missing).into_iter();
+    assert!(iter.next().expect("error item").is_err());
+    assert!(iter.next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn walkdir_unix_symlink_cycle_guard() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("walk-symlink");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::write(root.join("sub/file.txt"), "ok").expect("write file");
+    symlink(root, root.join("sub/loop")).expect("create symlink loop");
+
+    let no_follow: Vec<String> = WalkDir::new(root)
+        .min_depth(1)
+        .sorted(true)
+        .into_iter()
+        .map(|e| rel_posix(root, e.expect("entry").path()))
+        .collect();
+    assert_eq!(no_follow, vec!["sub", "sub/file.txt", "sub/loop"]);
+
+    let mut saw_loop_err = false;
+    let mut count = 0usize;
+    for item in WalkDir::new(root).follow_links(true).sorted(true) {
+        count += 1;
+        assert!(count < 32, "symlink loop was not halted");
+        if item.is_err() {
+            saw_loop_err = true;
+        }
+    }
+    assert!(saw_loop_err, "expected cycle guard error on symlink loop");
+}
+
+#[test]
+fn watcher_create_modify_delete_and_shutdown() {
+    let tmp = TempDir::new("live");
+    let root = tmp.path();
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = recommended_watcher(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+
+    assert!(watcher.watch(&root.join("missing"), RecursiveMode::Recursive).is_err());
+    assert!(matches!(watcher.unwatch(root), Err(Error::WatchNotFound(_))));
+
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .expect("watch root");
+
+    let file = root.join("alpha.txt");
+    fs::write(&file, "v1").expect("create alpha.txt");
+    let created = wait_for(&rx, Duration::from_secs(5), |ev| {
+        ev.kind.is_create() && has_file_name(ev, "alpha.txt")
+    });
+    assert_eq!(created.kind, EventKind::Create);
+
+    fs::write(&file, "version-two-longer").expect("modify alpha.txt");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        ev.kind.is_modify() && has_file_name(ev, "alpha.txt")
+    });
+
+    fs::remove_file(&file).expect("remove alpha.txt");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        ev.kind.is_remove() && has_file_name(ev, "alpha.txt")
+    });
+
+    let nested_dir = root.join("nested");
+    fs::create_dir(&nested_dir).expect("mkdir nested");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        ev.kind.is_create() && has_file_name(ev, "nested")
+    });
+    let nested_file = nested_dir.join("beta.txt");
+    fs::write(&nested_file, "hi").expect("create nested/beta.txt");
+    wait_for(&rx, Duration::from_secs(5), |ev| {
+        (ev.kind.is_create() || ev.kind.is_modify()) && has_file_name(ev, "beta.txt")
+    });
+
+    // Drop while the watch is still active (no `unwatch`) so Windows exercises overlapped
+    // `CancelIoEx` + `GetOverlappedResult` teardown and Linux exercises active `eventfd` wake.
+    let drop_start = monotonic_now();
+    drop(watcher);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "watcher drop blocked too long"
+    );
+    assert_disconnected(&rx, Duration::from_millis(500));
+}
+
+#[test]
+fn watcher_unwatch_and_unknown_path() {
+    let tmp = TempDir::new("unwatch");
+    let root = tmp.path();
+    let (tx, _rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+
+    watcher.watch(root, RecursiveMode::NonRecursive).expect("watch root");
+    watcher.unwatch(root).expect("unwatch root");
+    assert!(matches!(watcher.unwatch(root), Err(Error::WatchNotFound(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_alias_unwatch_and_moved_out_subtree_retirement() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("linux-edge");
+    let root = tmp.path();
+    let real = root.join("real");
+    let alias_a = root.join("alias_a");
+    let alias_b = root.join("alias_b");
+    let watched = root.join("watched");
+    let moving = watched.join("moving");
+    let outside = root.join("outside");
+    fs::create_dir_all(&real).expect("mkdir real");
+    fs::create_dir_all(&moving).expect("mkdir moving");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    symlink(&real, &alias_a).expect("symlink alias_a");
+    symlink(&real, &alias_b).expect("symlink alias_b");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+    watcher.watch(&alias_a, RecursiveMode::NonRecursive).expect("watch alias_a");
+    watcher.watch(&alias_b, RecursiveMode::NonRecursive).expect("watch alias_b");
+    watcher.watch(&watched, RecursiveMode::Recursive).expect("watch watched");
+
+    // Unwatching alias_a must keep alias_b active on the shared inotify descriptor.
+    watcher.unwatch(&alias_a).expect("unwatch alias_a");
+    fs::write(real.join("shared.txt"), "ok").expect("write shared.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths.iter().any(|p| p.starts_with(&alias_b) && has_file_name(ev, "shared.txt"))
+    });
+
+    // Moving a subdir outside the watched root must retire its watch after cookie expiry
+    // (wait past the 50 ms `IN_MOVED_FROM` TTL so an immediate `IN_MOVE_SELF` does not race).
+    let moved_dest = outside.join("moving");
+    fs::rename(&moving, &moved_dest).expect("move dir outside");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_rename() && has_file_name(ev, "moving")
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    while rx.try_recv().is_ok() {}
+    fs::write(moved_dest.join("leaked.txt"), "nope").expect("write leaked.txt");
+    fs::write(watched.join("sentinel.txt"), "yes").expect("write sentinel.txt");
+    let mut saw_sentinel = false;
+    let deadline = monotonic_now() + Duration::from_secs(3);
+    while !saw_sentinel {
+        let remaining = deadline.saturating_duration_since(monotonic_now());
+        assert!(!remaining.is_zero(), "timed out waiting for sentinel.txt");
+        let ev = rx.recv_timeout(remaining).expect("recv").expect("ok event");
+        assert!(!has_file_name(&ev, "leaked.txt"), "received stale event from moved-out dir");
+        if has_file_name(&ev, "sentinel.txt") {
+            saw_sentinel = true;
+        }
+    }
+}
+
+#[test]
+fn event_and_error_helpers() {
+    let rename = WatchEvent::new(EventKind::Rename, vec![PathBuf::from("a")]);
+    assert!(rename.kind.is_rename());
+    assert!(rename.kind.is_modify());
+    assert!(!rename.need_rescan());
+
+    let rescan = WatchEvent::rescan();
+    assert!(rescan.kind.is_other());
+    assert!(rescan.need_rescan());
+    assert!(rescan.paths.is_empty());
+
+    let err = Error::io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+    assert!(err.io_error().is_some());
+    assert!(err.to_string().contains("gone"));
+}
+
+#[test]
+fn poll_watcher_create_modify_delete_and_shutdown() {
+    let tmp = TempDir::new("poll");
+    let root = tmp.path();
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new_polling(
+        move |event| {
+            tx.send(event).ok();
+        },
+        Duration::from_millis(25),
+    )
+    .expect("create poll watcher");
+
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .expect("watch root");
+
+    let file = root.join("item.txt");
+    fs::write(&file, "a").expect("create item.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Create && has_file_name(ev, "item.txt")
+    });
+
+    fs::write(&file, "much-longer-payload").expect("modify item.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Modify && has_file_name(ev, "item.txt")
+    });
+
+    fs::remove_file(&file).expect("remove item.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Remove && has_file_name(ev, "item.txt")
+    });
+
+    assert!(!watcher.is_event_driven());
+
+    let drop_start = monotonic_now();
+    drop(watcher);
+    assert!(drop_start.elapsed() < Duration::from_secs(2));
+    assert_disconnected(&rx, Duration::from_millis(500));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_follow_symlinks_watches_linked_dir_and_skips_cycles() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("linux-follow-symlinks");
+    let root = tmp.path().join("root");
+    let shared = tmp.path().join("shared");
+    let added = tmp.path().join("added");
+    fs::create_dir_all(&root).expect("mkdir root");
+    fs::create_dir_all(&shared).expect("mkdir shared");
+    fs::create_dir_all(&added).expect("mkdir added");
+    symlink(&shared, root.join("shared")).expect("symlink shared");
+    symlink(&root, shared.join("cycle")).expect("symlink cycle");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::with_config(
+        move |event| {
+            tx.send(event).ok();
+        },
+        rune_fs_watch::WatchConfig::new().follow_symlinks(true),
+    )
+    .expect("create watcher");
+    assert!(watcher.is_event_driven());
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .expect("watch root with symlink cycle");
+
+    fs::write(shared.join("hello.ts"), "export const x = 1;\n").expect("write hello.ts");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        has_file_name(ev, "hello.ts")
+    });
+
+    symlink(&added, root.join("added")).expect("symlink added");
+    fs::write(added.join("later.ts"), "export const y = 2;\n").expect("write later.ts");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        has_file_name(ev, "later.ts")
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_rename_over_watched_dir_relocates_subtree_and_detaches_target() {
+    let tmp = TempDir::new("linux-rename-overwrite");
+    let root = tmp.path();
+    let src = root.join("src");
+    let src_nested = src.join("nested");
+    let dst = root.join("dst");
+    fs::create_dir_all(&src_nested).expect("mkdir src/nested");
+    fs::create_dir(&dst).expect("mkdir dst");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::new(move |event| {
+        tx.send(event).ok();
+    })
+    .expect("create watcher");
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .expect("watch root");
+
+    fs::rename(&src, &dst).expect("rename src over empty dst");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind == EventKind::Rename
+            && ev.paths.len() == 2
+            && ev.paths[0].ends_with("src")
+            && ev.paths[1].ends_with("dst")
+    });
+
+    fs::write(dst.join("nested/after.txt"), "ok").expect("write dst/nested/after.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        assert!(
+            !ev.paths.iter().any(|p| p.ends_with("src/nested/after.txt")),
+            "received stale source path after rename overwrite: {ev:?}"
+        );
+        assert!(
+            !(ev.kind.is_remove() && ev.paths.iter().any(|p| p.ends_with("dst"))),
+            "received stale remove from overwritten target directory: {ev:?}"
+        );
+        ev.paths.iter().any(|p| p.ends_with("dst/nested/after.txt"))
+    });
+}

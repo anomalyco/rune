@@ -1,22 +1,21 @@
 //! AppKit class lookups and material view construction for [`super::Materials`].
 
+use std::ptr;
+
 use super::Slot;
 #[cfg(feature = "macos-backdrop")]
 use crate::system_material::BackdropConfig;
 use crate::system_material::{MaterialParams, Mode, SystemMaterial, visual_effect_config};
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, Class, Retained, YES, lookup_class, msg_send};
 
 pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
 }
 
 /// Cached lookup of AppKit's `NSGlassEffectView` class (present on macOS 26+).
-pub(super) fn glass_effect_class() -> Option<&'static AnyClass> {
-    static CLASS: std::sync::OnceLock<Option<&'static AnyClass>> = std::sync::OnceLock::new();
-    *CLASS.get_or_init(|| AnyClass::get(c"NSGlassEffectView"))
+pub(super) fn glass_effect_class() -> Option<&'static Class> {
+    static CLASS: std::sync::OnceLock<Option<&'static Class>> = std::sync::OnceLock::new();
+    *CLASS.get_or_init(|| lookup_class(c"NSGlassEffectView"))
 }
 
 /// Returns `(base_available, tone_filters_available)` for opt-in `SystemMaterial::Backdrop`.
@@ -70,7 +69,10 @@ impl Mode {
 
 /// A transparent material view in `host` with default parameters (used by tests).
 #[cfg(test)]
-pub(in crate::system_material) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
+pub(in crate::system_material) fn make_view(
+    material: SystemMaterial,
+    host: &AnyObject,
+) -> Option<Slot> {
     make_view_with_params(material, MaterialParams::new(), host)
 }
 
@@ -91,55 +93,64 @@ pub(super) fn make_view_with_params(
         }
     }
     let glass = material == SystemMaterial::Glass;
-    let class = if glass { glass_effect_class() } else { AnyClass::get(c"NSVisualEffectView") }?;
+    let class = if glass { glass_effect_class() } else { lookup_class(c"NSVisualEffectView") }?;
     // SAFETY: AppKit initializers and setters on the main thread; the view is retained by its slot.
-    unsafe {
+    let (view, ve_config) = unsafe {
         let alloc: *mut AnyObject = msg_send![class, alloc];
         let view: *mut AnyObject = msg_send![alloc, initWithFrame: rect(0.0, 0.0, 0.0, 0.0)];
-        let view = Retained::from_raw(view)?;
-        let _: () = msg_send![&*view, setWantsLayer: true];
+        let view = Retained::from_retained(view)?;
+        let (): () = msg_send![&*view, setWantsLayer: YES];
         let ve_config = if glass {
             // NSGlassEffectViewStyleRegular.
-            let _: () = msg_send![&*view, setStyle: 0isize];
+            let (): () = msg_send![&*view, setStyle: 0isize];
             None
         } else {
             let config = visual_effect_config(material, MaterialParams::new());
             let (ve_material, blending, state) = config;
-            let _: () = msg_send![&*view, setMaterial: ve_material];
-            let _: () = msg_send![&*view, setBlendingMode: blending];
-            let _: () = msg_send![&*view, setState: state];
+            let (): () = msg_send![&*view, setMaterial: ve_material];
+            let (): () = msg_send![&*view, setBlendingMode: blending];
+            let (): () = msg_send![&*view, setState: state];
             let layer: *mut AnyObject = msg_send![&*view, layer];
-            if let Some(layer) = layer.as_ref() { let _: () = msg_send![layer, setMasksToBounds: true]; }
+            if let Some(layer) = layer.as_ref() {
+                let (): () = msg_send![layer, setMasksToBounds: YES];
+            }
             Some(config)
         };
         // Built visible at zero alpha: AppKit skips a hidden glass view's backdrop layers until
         // its first visible frame, which then shows unrefracted.
-        let _: () = msg_send![&*view, setAlphaValue: 0.0f64];
-        let _: () = msg_send![host, addSubview: &*view];
-        let _: () = msg_send![&*view, displayIfNeeded];
-        Some(Slot {
-            view,
-            material,
-            glass,
-            owner: None,
-            shape: None,
-            shown: None,
-            ve_config,
-            fade: None,
-            backdrop: None,
-            backdrop_cutout_digest: 0,
-        })
-    }
+        let (): () = msg_send![&*view, setAlphaValue: 0.0f64];
+        let (): () = msg_send![host, addSubview: view.as_ptr()];
+        let (): () = msg_send![&*view, displayIfNeeded];
+        (view, ve_config)
+    };
+    Some(Slot {
+        view,
+        material,
+        glass,
+        owner: None,
+        shape: None,
+        shown: None,
+        ve_config,
+        fade: None,
+        backdrop: None,
+        backdrop_cutout_digest: 0,
+    })
 }
 
 /// Retains winit's content `NSView` as `AnyObject`.
-pub(super) fn retain_content_view(window: &winit::window::Window) -> Option<Retained<AnyObject>> {
+pub(super) fn retain_content_view(
+    window: &winit::window::Window,
+) -> Option<Retained<AnyObject>> {
     let view = crate::platform::macos::content_view(window)?;
-    // SAFETY: winit's content view outlives this retain, which only adds a reference.
-    unsafe { Retained::retain(Retained::as_ptr(&view).cast::<AnyObject>().cast_mut()) }
+    // SAFETY: `NSView` is an Objective-C object; `cast` preserves the `+1` retain count.
+    Some(unsafe { view.cast::<AnyObject>() })
 }
 
 /// The surface's CAMetalLayer, when it is one on Metal.
 pub(super) fn metal_layer(surface: &rune_gpu::Surface<'_>) -> Option<Retained<AnyObject>> {
-    crate::gpu::with_layer(surface, objc2::Message::retain)
+    crate::gpu::with_layer(surface, |layer| {
+        // SAFETY: `layer` is a live `CAMetalLayer` borrowed for the closure duration.
+        unsafe { Retained::retain_raw(ptr::from_ref(layer).cast_mut()) }
+    })
+    .flatten()
 }

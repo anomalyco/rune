@@ -8,12 +8,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_keyboard;
-use wayland_client::protocol::wl_pointer;
-use wayland_client::protocol::wl_seat;
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::globals::registry_queue_init;
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_keyboard;
+use rune_core::linux_wayland::protocol::wl_pointer;
+use rune_core::linux_wayland::protocol::wl_seat;
+use rune_core::linux_wayland::{Connection, Proxy};
 
 use super::dispatch::QueueState;
 use super::types::{MAX_PENDING_EVENTS_PER_HOST, WireKeyEvent, WirePopupEvent, WirePopupKey};
@@ -534,12 +534,18 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         ServerCmd::PtrButton {
             ptr: ptr_id,
             serial: 16,
+            button: BTN_RIGHT,
+            pressed: false,
+        },
+        ServerCmd::PtrButton {
+            ptr: ptr_id,
+            serial: 17,
             button: BTN_LEFT,
             pressed: true,
         },
         ServerCmd::PtrLeave {
             ptr: ptr_id,
-            serial: 17,
+            serial: 18,
             surface: parent_sid,
         },
     ] {
@@ -618,7 +624,7 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         })
         .expect("enter child");
     assert!(leave_root < enter_child);
-    // Only the pressed button on parent_wl emitted OutsidePointerPress (not release serial 15).
+    // Only the pressed button on parent_wl emitted OutsidePointerPress (not releases serial 15/16).
     let outside_count = evs
         .iter()
         .filter(|e| matches!(e, WirePopupEvent::OutsidePointerPress))
@@ -791,6 +797,12 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
     );
     state.push_event(
         1,
+        WirePopupEvent::PointerCancel {
+            id: k_root.popup_id,
+        },
+    );
+    state.push_event(
+        1,
         WirePopupEvent::KeyboardFocus {
             id: k_root.popup_id,
             focused: false,
@@ -836,6 +848,9 @@ fn wire_pointer_wheel_keyboard_outside_click_coalescing_and_lazy_release() -> st
         WirePopupEvent::KeyboardKey(k) if k.serial == 503 && !k.pressed
     )));
     assert!(tiered.contains(&WirePopupEvent::PointerLeave {
+        id: k_root.popup_id
+    }));
+    assert!(tiered.contains(&WirePopupEvent::PointerCancel {
         id: k_root.popup_id
     }));
     assert!(tiered.contains(&WirePopupEvent::KeyboardFocus {

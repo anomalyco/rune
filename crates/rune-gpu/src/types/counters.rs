@@ -55,7 +55,7 @@ impl InternalCounter {
     #[inline]
     pub fn sub(&self, _val: isize) {
         #[cfg(feature = "test-gpu-counters")]
-        self.value.fetch_add(-_val, Ordering::Relaxed);
+        self.value.fetch_sub(_val, Ordering::Relaxed);
     }
 
     #[inline]
@@ -95,7 +95,6 @@ pub struct HalCounters {
     pub bind_group_layouts: InternalCounter,
     pub render_pipelines: InternalCounter,
     pub compute_pipelines: InternalCounter,
-    pub ray_tracing_pipelines: InternalCounter,
     pub pipeline_layouts: InternalCounter,
     pub samplers: InternalCounter,
     pub command_encoders: InternalCounter,
@@ -104,7 +103,6 @@ pub struct HalCounters {
     pub fences: InternalCounter,
     pub buffer_memory: InternalCounter,
     pub texture_memory: InternalCounter,
-    pub acceleration_structure_memory: InternalCounter,
     pub memory_allocations: InternalCounter,
 }
 

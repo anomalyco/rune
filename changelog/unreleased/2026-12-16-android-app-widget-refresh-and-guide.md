@@ -1,0 +1,1 @@
+- Android (`rune`): add `dev.rune.RuneAppWidget` and `rune::android::{request_widget_update, notify_widget_view_data_changed}` to trigger home screen `AppWidget` refreshes from any Rust thread without AndroidX dependencies, and document the atomic snapshot + `AppWidgetProvider` + `App::on_open_url` deep-link pattern in `ANDROID.md`.

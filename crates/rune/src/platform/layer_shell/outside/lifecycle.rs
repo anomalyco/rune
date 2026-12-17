@@ -1,7 +1,7 @@
 //! Reconciles per-output catcher lifetimes and applies their Wayland protocol effects.
 
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
 
 use super::{
     CatcherLayer, CatcherObjects, CatcherSurface, CatcherWireEvent, area_ref,

@@ -286,8 +286,8 @@ pub(crate) fn dispatch_share_intent(
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
 unsafe fn from_jstring_strict(
-    env: *mut jni_sys::JNIEnv,
-    jstr: jni_sys::jstring,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    jstr: rune_core::android_ffi::jstring,
     max_len: usize,
 ) -> Option<String> {
     if env.is_null() || jstr.is_null() {
@@ -320,7 +320,7 @@ unsafe fn from_jstring_strict(
 
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)]
-unsafe fn read_jlong_array(env: *mut jni_sys::JNIEnv, arr: jni_sys::jlongArray) -> Vec<i64> {
+unsafe fn read_jlong_array(env: *mut rune_core::android_ffi::JNIEnv, arr: rune_core::android_ffi::jlongArray) -> Vec<i64> {
     if env.is_null() || arr.is_null() {
         return Vec::new();
     }
@@ -338,7 +338,7 @@ unsafe fn read_jlong_array(env: *mut jni_sys::JNIEnv, arr: jni_sys::jlongArray) 
         let Some(get_region) = (**env).GetLongArrayRegion else {
             return Vec::new();
         };
-        get_region(env, arr, 0, count as jni_sys::jsize, buf.as_mut_ptr());
+        get_region(env, arr, 0, count as rune_core::android_ffi::jsize, buf.as_mut_ptr());
         if super::bridge::jni_clear_exception(env) {
             return Vec::new();
         }
@@ -354,20 +354,20 @@ unsafe fn read_jlong_array(env: *mut jni_sys::JNIEnv, arr: jni_sys::jlongArray) 
 #[allow(unsafe_code)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "system" fn native_receive_share(
-    env: *mut jni_sys::JNIEnv,
-    this: jni_sys::jobject,
-    text: jni_sys::jstring,
-    subject: jni_sys::jstring,
-    html: jni_sys::jstring,
-    mime: jni_sys::jstring,
-    file_uris: jni_sys::jobjectArray,
-    file_names: jni_sys::jobjectArray,
-    file_mimes: jni_sys::jobjectArray,
-    file_sizes: jni_sys::jlongArray,
-) -> jni_sys::jboolean {
+    env: *mut rune_core::android_ffi::JNIEnv,
+    this: rune_core::android_ffi::jobject,
+    text: rune_core::android_ffi::jstring,
+    subject: rune_core::android_ffi::jstring,
+    html: rune_core::android_ffi::jstring,
+    mime: rune_core::android_ffi::jstring,
+    file_uris: rune_core::android_ffi::jobjectArray,
+    file_names: rune_core::android_ffi::jobjectArray,
+    file_mimes: rune_core::android_ffi::jobjectArray,
+    file_sizes: rune_core::android_ffi::jlongArray,
+) -> rune_core::android_ffi::jboolean {
     use std::sync::Arc;
 
-    use jni_sys::{JNI_FALSE, JNI_TRUE};
+    use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE};
 
     super::bridge::jni_guard(JNI_FALSE, || {
         // SAFETY: `env` and each handle (possibly null) are valid JNI refs from `RuneView`.

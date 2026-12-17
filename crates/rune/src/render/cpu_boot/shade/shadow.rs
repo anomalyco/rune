@@ -1,6 +1,8 @@
 //! Analytic Gaussian rounded-box shadow shading and per-row `ShadowRow` reuse, matching
 //! `shader.wgsl`.
 
+use rune_paint::dither::dither_alpha;
+
 use super::{clamp01, scale4, sd_rounded};
 use crate::render::Instance;
 use crate::render::instance::shader_consts;
@@ -274,7 +276,7 @@ pub(in crate::render::cpu_boot) fn inset_shadow_row(i: &Instance, py: f32) -> Sh
 
 /// Applies `KIND_SHADOW`'s optional cutout hole at `p` to blur coverage `cov` and tints by fill.
 #[inline]
-pub(super) fn shadow_cutout(i: &Instance, p: [f32; 2], mut cov: f32) -> [f32; 4] {
+pub(super) fn shadow_cutout(i: &Instance, p: [f32; 2], mut cov: f32, dither: bool) -> [f32; 4] {
     if i.uv[2] > 0.0 {
         let hole = [i.uv[2] * 0.5, i.uv[3] * 0.5];
         let at = [
@@ -283,15 +285,32 @@ pub(super) fn shadow_cutout(i: &Instance, p: [f32; 2], mut cov: f32) -> [f32; 4]
         ];
         cov *= clamp01(0.5 + sd_rounded(at, hole, [i.radii[3]; 4]));
     }
-    scale4(i.fill, cov)
+    let c = scale4(i.fill, cov);
+    if dither && i.params[2] > 0.5 {
+        dither_alpha(c, [p[0] - i.rect[0], p[1] - i.rect[1]])
+    } else {
+        c
+    }
 }
 
 /// `KIND_SHADOW`'s colour at `px` given its blur `cov` there: cut by its hole, if it has one.
+#[cfg(test)]
 pub(in crate::render::cpu_boot) fn shadow_cov(
     i: &Instance,
     row: &ShadowRow,
     px: f32,
     cov: f32,
 ) -> [f32; 4] {
-    shadow_cutout(i, [px, row.py], cov)
+    shadow_cutout(i, [px, row.py], cov, false)
+}
+
+/// `KIND_SHADOW`'s colour at `px` given its blur `cov` there, with optional soft-shadow dithering.
+pub(in crate::render::cpu_boot) fn shadow_cov_dithered(
+    i: &Instance,
+    row: &ShadowRow,
+    px: f32,
+    cov: f32,
+    dither: bool,
+) -> [f32; 4] {
+    shadow_cutout(i, [px, row.py], cov, dither)
 }

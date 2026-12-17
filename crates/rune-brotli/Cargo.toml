@@ -1,0 +1,15 @@
+[package]
+name = "rune-brotli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, pure-Rust #![no_std] RFC 7932 Brotli decompressor."
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[lints]
+workspace = true

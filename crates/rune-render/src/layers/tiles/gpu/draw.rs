@@ -23,9 +23,20 @@ impl Renderer {
         tile_size: [u32; 2],
         outer_scissor: Option<[u32; 4]>,
     ) {
-        if !has_visible_in_range(visible_runs, &range) {
+        let target_size = [target.texture.width(), target.texture.height()];
+        let bounds = [tile_size[0].min(target_size[0]), tile_size[1].min(target_size[1])];
+        if bounds[0] == 0 || bounds[1] == 0 || !has_visible_in_range(visible_runs, &range) {
             return;
         }
+        let clamped_outer = match outer_scissor {
+            Some(rect) => {
+                let Some(clamped) = saturate_tile_scissor(rect, bounds) else {
+                    return;
+                };
+                Some(clamped)
+            }
+            None => None,
+        };
         let mut cursor = range.start;
         let plan_start = self.layers.plan.partition_point(|l| l.begin < range.start);
         for l in &self.layers.plan[plan_start..] {
@@ -48,9 +59,9 @@ impl Renderer {
                 && has_visible_in_range(visible_runs, &(l.begin + 1..l.end))
             {
                 let inner = if l.clip == NO_CLIP {
-                    Some(outer_scissor)
+                    Some(clamped_outer)
                 } else {
-                    let next = tile_scissor(l.clip, tile_origin, tile_size, outer_scissor);
+                    let next = tile_scissor(l.clip, tile_origin, bounds, clamped_outer);
                     if let Some([x, y, w, h]) = next {
                         pass.set_scissor_rect(x, y, w, h);
                     }
@@ -65,12 +76,15 @@ impl Renderer {
                         target,
                         visible_runs,
                         tile_origin,
-                        tile_size,
+                        bounds,
                         inner,
                     );
-                    if l.clip != NO_CLIP {
-                        let [x, y, w, h] =
-                            outer_scissor.unwrap_or([0, 0, tile_size[0], tile_size[1]]);
+                    if l.clip != NO_CLIP
+                        && let Some([x, y, w, h]) = saturate_tile_scissor(
+                            clamped_outer.unwrap_or([0, 0, bounds[0], bounds[1]]),
+                            bounds,
+                        )
+                    {
                         pass.set_scissor_rect(x, y, w, h);
                     }
                 }
@@ -183,25 +197,61 @@ impl Renderer {
     }
 }
 
+/// Clamps a scissor rect `[x, y, width, height]` against `target_size` using saturating
+/// arithmetic, returning `None` when empty or outside the attachment.
+#[inline]
+pub(in super::super) fn saturate_tile_scissor(rect: [u32; 4], target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let [x, y, w, h] = rect;
+    let [tw, th] = target_size;
+    if x >= tw || y >= th || w == 0 || h == 0 {
+        return None;
+    }
+    let cw = w.min(tw.saturating_sub(x));
+    let ch = h.min(th.saturating_sub(y));
+    (cw > 0 && ch > 0).then_some([x, y, cw, ch])
+}
+
 /// Device scissor `[x, y, w, h]` for an inline `clip` in the tile at `origin`/`size`, inside `outer`.
-fn tile_scissor(
+/// Rejects non-finite coordinates, zero/empty rects, and rects completely outside `size` or `outer`.
+pub(in super::super) fn tile_scissor(
     clip: [f32; 4],
     origin: [f32; 2],
     size: [u32; 2],
     outer: Option<[u32; 4]>,
 ) -> Option<[u32; 4]> {
-    let (cx0, cy0) = (clip[0].max(origin[0]), clip[1].max(origin[1]));
-    let cx1 = clip[2].min(origin[0] + size[0] as f32);
-    let cy1 = clip[3].min(origin[1] + size[1] as f32);
+    if size[0] == 0
+        || size[1] == 0
+        || !clip.iter().all(|v| v.is_finite())
+        || !origin.iter().all(|v| v.is_finite())
+        || !(clip[2] > clip[0] && clip[3] > clip[1])
+    {
+        return None;
+    }
+    let (ox, oy) = (f64::from(origin[0]), f64::from(origin[1]));
+    let (tw, th) = (f64::from(size[0]), f64::from(size[1]));
+    let (cx0, cy0) = (f64::from(clip[0]).max(ox), f64::from(clip[1]).max(oy));
+    let (cx1, cy1) = (f64::from(clip[2]).min(ox + tw), f64::from(clip[3]).min(oy + th));
     if !(cx1 > cx0 && cy1 > cy0) {
         return None;
     }
-    let px =
-        |v: f32, a: usize, r: fn(f32) -> f32| r(v - origin[a]).clamp(0.0, size[a] as f32) as u32;
-    let (mut x0, mut y0) = (px(cx0, 0, f32::floor), px(cy0, 1, f32::floor));
-    let (mut x1, mut y1) = (px(cx1, 0, f32::ceil), px(cy1, 1, f32::ceil));
-    if let Some([ox, oy, ow, oh]) = outer {
-        (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+    let px = |v: f64, o: f64, max: u32, round: fn(f64) -> f64| -> u32 {
+        let rel = round(v - o);
+        if !rel.is_finite() || rel <= 0.0 {
+            0
+        } else if rel >= f64::from(max) {
+            max
+        } else {
+            (rel as u32).min(max)
+        }
+    };
+    let (mut x0, mut y0) = (px(cx0, ox, size[0], f64::floor), px(cy0, oy, size[1], f64::floor));
+    let (mut x1, mut y1) = (px(cx1, ox, size[0], f64::ceil), px(cy1, oy, size[1], f64::ceil));
+    if let Some(outer_rect) = outer {
+        let [sx, sy, sw, sh] = saturate_tile_scissor(outer_rect, size)?;
+        x0 = x0.max(sx);
+        y0 = y0.max(sy);
+        x1 = x1.min(sx.saturating_add(sw));
+        y1 = y1.min(sy.saturating_add(sh));
     }
-    (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
+    saturate_tile_scissor([x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)], size)
 }

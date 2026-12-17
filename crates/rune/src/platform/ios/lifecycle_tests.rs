@@ -92,10 +92,7 @@ impl MockView {
                     f(effect, view);
                 }
                 if is_draw {
-                    queue.push(Event::FrameDone {
-                        animating: false,
-                        wake_after_secs: None,
-                    });
+                    queue.push(Event::frame_done(false, None));
                 }
             }
             view.inner.borrow_mut().on_effect = cb;
@@ -197,7 +194,7 @@ fn reentrant_destroy_inside_frame_is_deferred_and_completes_teardown() {
         }
     });
 
-    MockView::step(&view, Event::DisplayLinkTick { target_timestamp: None });
+    MockView::step(&view, Event::display_link_tick(None));
 
     let inner = view.inner.borrow();
     assert!(inner.state.destroyed, "deferred Destroy must run once frame ends");
@@ -241,7 +238,7 @@ fn reentrant_window_detach_inside_frame_is_not_lost() {
         }
     });
 
-    MockView::step(&view, Event::DisplayLinkTick { target_timestamp: None });
+    MockView::step(&view, Event::display_link_tick(None));
 
     let inner = view.inner.borrow();
     assert!(!inner.state.window_attached);
@@ -269,7 +266,7 @@ fn reentrant_layout_change_during_idle_frame_is_not_swallowed_by_frame_done() {
         }
     });
 
-    MockView::step(&view, Event::DisplayLinkTick { target_timestamp: None });
+    MockView::step(&view, Event::display_link_tick(None));
 
     let inner = view.inner.borrow();
     assert_eq!(
@@ -374,8 +371,8 @@ fn nested_reentrant_detach_then_destroy_drains_in_fifo_order() {
     let pump = EventPump::new();
     let order = RefCell::new(Vec::new());
 
-    pump.dispatch(Event::DisplayLinkTick { target_timestamp: None }, |ev| {
-        let is_tick = matches!(ev, Event::DisplayLinkTick { target_timestamp: None });
+    pump.dispatch(Event::display_link_tick(None), |ev| {
+        let is_tick = matches!(ev, Event::DisplayLinkTick { target_timestamp: None, .. });
         let is_detach = matches!(ev, Event::WindowDetached);
         order.borrow_mut().push(ev);
         if is_tick {
@@ -389,7 +386,7 @@ fn nested_reentrant_detach_then_destroy_drains_in_fifo_order() {
 
     assert_eq!(
         *order.borrow(),
-        vec![Event::DisplayLinkTick { target_timestamp: None }, Event::WindowDetached, Event::Destroy]
+        vec![Event::display_link_tick(None), Event::WindowDetached, Event::Destroy]
     );
 }
 
@@ -399,7 +396,7 @@ fn panic_during_active_dispatch_unwinds_guard_so_dealloc_destroy_still_runs() {
     let ran = RefCell::new(Vec::new());
 
     let res = catch_unwind(AssertUnwindSafe(|| {
-        pump.dispatch(Event::DisplayLinkTick { target_timestamp: None }, |ev| {
+        pump.dispatch(Event::display_link_tick(None), |ev| {
             ran.borrow_mut().push(ev);
             // Queue a reentrant Destroy, then panic before the outer loop drains it.
             pump.dispatch(Event::Destroy, |_| unreachable!());
@@ -412,7 +409,7 @@ fn panic_during_active_dispatch_unwinds_guard_so_dealloc_destroy_still_runs() {
     pump.dispatch(Event::Destroy, |ev| {
         ran.borrow_mut().push(ev);
     });
-    assert_eq!(*ran.borrow(), vec![Event::DisplayLinkTick { target_timestamp: None }, Event::Destroy]);
+    assert_eq!(*ran.borrow(), vec![Event::display_link_tick(None), Event::Destroy]);
 }
 
 

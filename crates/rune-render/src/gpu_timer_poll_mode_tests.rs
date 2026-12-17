@@ -191,3 +191,106 @@ fn has_idle_slot_tracks_ring_occupancy_through_saturation() {
     );
     assert!(ring.arm_frame(1000, false));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device_with_features(
+    required_features: rune_gpu::Features,
+) -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
+    let instance = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    if let Ok(adapter) =
+        rune_core::task::block_on(instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()))
+        && adapter.features().contains(required_features)
+        && let Ok(pair) = rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+    {
+        return Some(pair);
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = rune_gpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        descriptor.backend_options.noop.features = Some(required_features);
+        let instance = rune_gpu::Instance::new(descriptor);
+        let adapter = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+        .ok()
+    }
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn encoder_bracketed_gpu_timer_suppresses_nested_pass_writes_and_unwritten_pass_timer_returns_false() {
+    let ts_only = rune_gpu::Features::TIMESTAMP_QUERY;
+    let ts_enc = ts_only | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+
+    if let Some((device, queue)) = test_device_with_features(ts_only) {
+        let mut renderer = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if !device.features().contains(rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+            assert!(
+                !renderer.begin_gpu_timer_encoder(&device, &queue, 1, &mut encoder),
+                "encoder-bracketed timer must require TIMESTAMP_QUERY_INSIDE_ENCODERS",
+            );
+        }
+        assert!(renderer.begin_gpu_timer(&device, &queue, 2, false));
+        assert!(renderer.claim_active_gpu_timestamp_writes().is_some());
+        assert!(
+            !renderer.resolve_gpu_timer(&mut encoder),
+            "unwritten pass-level timer must abort and return false",
+        );
+        let ring = renderer.gpu_timer.as_deref().expect("timestamp ring");
+        assert_eq!(ring.active_slot, None);
+        assert_eq!(ring.slots[0].phase, SlotPhase::Idle);
+    }
+
+    let Some((device, queue)) = test_device_with_features(ts_enc) else {
+        return;
+    };
+    let mut renderer = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(renderer.begin_gpu_timer_encoder(&device, &queue, 10, &mut encoder));
+    {
+        let ring = renderer.gpu_timer.as_deref_mut().expect("timestamp ring");
+        assert!(ring.encoder_bracketed);
+        assert!(ring.active_writes().is_none());
+        assert!(ring.active_continuation_end_writes().is_none());
+        ring.defer_end_to_post_pass = true;
+        assert!(ring.active_post_pass_end_writes().is_none());
+        ring.defer_end_to_post_pass = false;
+    }
+    renderer.frame_draw_counters.mark_timestamps_written();
+    assert!(renderer.claim_active_gpu_timestamp_writes().is_none());
+    assert!(renderer.active_gpu_post_pass_end_writes().is_none());
+
+    assert!(renderer.resolve_gpu_timer(&mut encoder));
+    let ring = renderer.gpu_timer.as_deref_mut().expect("timestamp ring");
+    assert!(!ring.encoder_bracketed);
+    assert!(!renderer.frame_draw_counters.timestamps_written());
+    assert_eq!(ring.slots[0].phase, SlotPhase::Recorded { frame_seq: 10 });
+
+    ring.encoder_bracketed = true;
+    ring.abort_active();
+    assert!(!ring.encoder_bracketed);
+
+    ring.encoder_bracketed = true;
+    assert!(ring.arm_frame(11, false));
+    assert!(!ring.encoder_bracketed);
+    ring.abort_active();
+
+    ring.encoder_bracketed = true;
+    ring.on_submitted(&queue);
+    assert!(!ring.encoder_bracketed);
+}

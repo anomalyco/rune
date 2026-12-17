@@ -23,6 +23,32 @@ pub(in crate::runtime) enum Gesture {
     Button { button: PointerButton, x: f32, y: f32, released: Option<(f32, f32)> },
 }
 
+impl Gesture {
+    /// Prunes a queued phased gesture after a reentrant `cancel_pointer()`, preserving the first
+    /// `Ended` for each channel still owning an unended `Began` (for example when both fingers
+    /// lifted before frame dispatch) and redirecting it to that owner with `cancelled = true`.
+    pub(in crate::runtime) fn retain_after_cancel(&mut self, chain: &mut Vec<String>, unended: Option<&mut capture::GestureOwners>) -> bool {
+        let (channel, phase, cancelled) = match self {
+            Self::TouchWheel(ev) => (PhasedChannel::TouchWheel, ev.phase, &mut ev.cancelled),
+            Self::Rotate(ev) => (PhasedChannel::Rotate, ev.phase, &mut ev.cancelled),
+            Self::Magnify(ev) if !ev.wheel => (PhasedChannel::Magnify, ev.phase, &mut ev.cancelled),
+            Self::Magnify(_) | Self::SmartMagnify(..) | Self::Button { .. } => return true,
+        };
+        if phase != GesturePhase::Ended { return false; }
+        if *cancelled && !chain.is_empty() { return true; }
+        let Some(unended) = unended else { return false };
+        let slot = match channel {
+            PhasedChannel::Magnify => &mut unended.magnify,
+            PhasedChannel::Rotate => &mut unended.rotate,
+            PhasedChannel::TouchWheel => &mut unended.touch_wheel,
+        };
+        let capture::GestureOwner::Owned(owner) = std::mem::take(slot) else { return false };
+        *cancelled = true;
+        *chain = vec![owner];
+        true
+    }
+}
+
 /// Where a wheel delta's chain starts (`Runtime::chain_start`), when it was already found on the
 /// way to scrolling, so one delta looks it up once.
 #[derive(Clone, Copy, Debug)]
@@ -33,7 +59,7 @@ pub(crate) enum WheelStart {
 
 /// Which phased canvas gesture channel owns a `GestureOwner` slot on `PointerState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhasedChannel {
+pub(super) enum PhasedChannel {
     Magnify,
     Rotate,
     TouchWheel,
@@ -42,7 +68,7 @@ enum PhasedChannel {
 /// Effective phased-gesture state at queue time, taking already-queued actions on the same
 /// channel into account ahead of `PointerState::gesture_owners`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QueuedPhased {
+pub(super) enum QueuedPhased {
     Idle,
     Active,
     Declined,
@@ -82,7 +108,7 @@ impl RuntimeCore {
     pub fn wheel_event(&mut self, ev: WheelEvent) {
         let (x, y) = self.locked_point(ev.x, ev.y);
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
-        let ev = WheelEvent { x, y, time: Some(time), ..ev };
+        let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
         if ev.touch {
             self.touch_wheel_event_at(ev, (x, y));
             return;
@@ -106,15 +132,15 @@ impl RuntimeCore {
         let ev = if moved {
             let notched = self.scroll.wheel_notched(self.now_clock(), ev.notch);
             if ev.notch && !notched {
-                WheelEvent { notch: false, precise: true, ticks: None, ticks_x: None, ..ev }
+                { let mut _ev = ev; _ev.notch = false; _ev.precise = true; _ev.ticks = None; _ev.ticks_x = None; _ev }
             } else {
-                WheelEvent { notch: notched, ..ev }
+                { let mut _ev = ev; _ev.notch = notched; _ev }
             }
         } else {
             ev
         };
         if moved || ev.phase != GesturePhase::Moved {
-            let ev = WheelEvent { momentum: ev.momentum || self.scroll.wheel_momentum(), ..ev };
+            let ev = { let mut _ev = ev; _ev.momentum = ev.momentum || self.scroll.wheel_momentum(); _ev };
             let gesture = self.scroll.wheel_gesture();
             let phased = self.scroll.wheel_phased();
             if !(moved && self.dismiss_modal_on_wheel(gesture, ev, phased))
@@ -215,7 +241,7 @@ impl RuntimeCore {
     /// or mutating `WheelLock`.
     pub(in crate::runtime) fn touch_wheel_event_at(&mut self, ev: WheelEvent, hit: (f32, f32)) {
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(true));
-        let ev = WheelEvent { touch: true, time: Some(time), ..ev };
+        let ev = { let mut _ev = ev; _ev.touch = true; _ev.time = Some(time); _ev };
         self.offer_phased_gesture(
             PhasedChannel::TouchWheel,
             ev.phase,
@@ -278,7 +304,7 @@ impl RuntimeCore {
         }
     }
 
-    fn gesture_owner_mut(&mut self, channel: PhasedChannel) -> &mut capture::GestureOwner {
+    pub(super) fn gesture_owner_mut(&mut self, channel: PhasedChannel) -> &mut capture::GestureOwner {
         match channel {
             PhasedChannel::Magnify => &mut self.pointer.gesture_owners.magnify,
             PhasedChannel::Rotate => &mut self.pointer.gesture_owners.rotate,
@@ -324,7 +350,7 @@ impl RuntimeCore {
         }
     }
 
-    fn queued_phased_state(&self, channel: PhasedChannel) -> (QueuedPhased, bool) {
+    pub(super) fn queued_phased_state(&self, channel: PhasedChannel) -> (QueuedPhased, bool) {
         let mut has_queued_phased = false;
         let mut latest = None;
         for action in self.frame.queue.iter() {
@@ -372,14 +398,17 @@ impl RuntimeCore {
     /// Positive `ticks` or `dy` moves content down, so the wheel turned away from the user (or the
     /// fingers spread) zooms in, as in a browser.
     pub(crate) fn pinch_wheel(&mut self, x: f32, y: f32, dy: f32, ticks: Option<f32>) -> bool {
-        let delta = match ticks {
-            Some(t) if t != 0.0 => PINCH_WHEEL_STEP.powf(t) - 1.0,
+        if !dy.is_finite() { return false; }
+        let (delta, ticks) = match ticks {
+            Some(t) if t.is_finite() && t != 0.0 => (PINCH_WHEEL_STEP.powf(t) - 1.0, Some(t)),
             Some(_) => return false,
-            None if dy != 0.0 => dy / PINCH_WHEEL,
+            None if dy != 0.0 => (dy / PINCH_WHEEL, None),
             None => return false,
         };
-        if self.gesture_chain(x, y, |g| g.magnify.is_some()).is_empty() { return false; }
-        self.magnify_event(MagnifyEvent::new(delta).at(x, y).wheel(true));
+        if !delta.is_finite() || self.gesture_chain(x, y, |g| g.magnify.is_some()).is_empty() {
+            return false;
+        }
+        self.magnify_event(MagnifyEvent::new(delta).at(x, y).wheel(true).ticks(ticks));
         true
     }
 
@@ -389,20 +418,22 @@ impl RuntimeCore {
     }
 
     fn call_magnify(&mut self, app: &mut dyn AppDriver, path: &str, ev: MagnifyEvent, tx: &mut Tx) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.magnify.clone())?;
+        let cancelled_end = !ev.wheel && ev.phase == GesturePhase::Ended && ev.cancelled;
+        let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.magnify.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
-        let took = Tx::took(f(app.states(), MagnifyEvent { x, y, ..ev }, tx), tx);
+        let took = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved && !ev.wheel, prev);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)
     }
 
     fn call_rotate(&mut self, app: &mut dyn AppDriver, path: &str, ev: RotateEvent, tx: &mut Tx) -> Option<bool> {
-        let (i, f) = self.gesture_handler(path, |g| g.rotate.clone())?;
+        let cancelled_end = ev.phase == GesturePhase::Ended && ev.cancelled;
+        let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.rotate.clone())?;
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let prev = begin_gesture_motion(tx);
-        let took = Tx::took(f(app.states(), RotateEvent { x, y, ..ev }, tx), tx);
+        let took = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, took, ev.phase == GesturePhase::Moved, prev);
         if took && self.is_node_local_only(i) { tx.local_only = true; }
         Some(took)
@@ -588,9 +619,18 @@ impl RuntimeCore {
         })
     }
 
-    /// Element `path` (not exiting or inert) and the handler `pick` takes from its canvas input.
+    /// Element `path` (not exiting, unmounted, inert, or disabled) and the handler `pick` takes.
     fn gesture_handler<F>(&self, path: &str, pick: impl Fn(&CanvasInput) -> Option<F>) -> Option<(usize, F)> {
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i) && !self.node_disabled(i))?;
+        self.gesture_handler_at(path, false, pick)
+    }
+
+    /// Like [`Self::gesture_handler`], bypassing `allowed` (modal/inert) and `node_disabled` when
+    /// `allow_blocked` is `true` so cancelled `GesturePhase::Ended` events reach an existing owner.
+    fn gesture_handler_at<F>(&self, path: &str, allow_blocked: bool, pick: impl Fn(&CanvasInput) -> Option<F>) -> Option<(usize, F)> {
+        let i = self.tree.find_path(path, |i| {
+            !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+                && (allow_blocked || (self.allowed(i) && !self.node_disabled(i)))
+        })?;
         Some((i, pick(self.tree.nodes[i].handlers.gestures.as_deref()?)?))
     }
 
@@ -644,6 +684,7 @@ impl RuntimeCore {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }
         if self.record_raw_pointer_button(button, true) {
+            let _ = self.disarm_space_for_pointer(None);
             return;
         }
         let (x, y) = self.locked_point(x, y);
@@ -651,7 +692,7 @@ impl RuntimeCore {
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_button_down(button);
         self.queue_press_finish_ime();
-        if self.pointer.autoscroll_press(button) { self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
+        if self.pointer.autoscroll_press(button) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); self.pointer.pos = Some((x, y)); return; }
         if self.pointer.press.is_held() { self.pointer.clear_press_clicks(); return; }
         let activation = Some(self.classify_mouse_press());
         let prev_pos = self.pointer.pos;
@@ -660,11 +701,11 @@ impl RuntimeCore {
         if button == PointerButton::Middle { self.tint_down(x, y, button); }
         // On Linux a middle click in a text field pastes the primary selection there.
         #[cfg(any(target_os = "linux", test))]
-        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { self.pointer.clear_press_clicks(); return; }
+        if primary_paste && button == PointerButton::Middle && self.primary_paste_down(x, y) { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         #[cfg(not(any(target_os = "linux", test)))]
         let _ = primary_paste;
         self.dismiss_help();
-        if self.modal_blocking_point(x, y).is_some() { self.pointer.clear_press_clicks(); return; }
+        if self.modal_blocking_point(x, y).is_some() { let _ = self.disarm_space_for_pointer(None); self.pointer.clear_press_clicks(); return; }
         let hit = self.top_hit_id_at(x, y).and_then(|id| self.tree.node_index.get(&id).copied());
         let middle = button == PointerButton::Middle;
         let target = std::iter::successors(hit, |&i| self.tree.nodes[i].parent())
@@ -678,6 +719,7 @@ impl RuntimeCore {
                 h.on_middle_press.is_some().then_some((i, None))
             });
         let Some((i, link)) = target else {
+            let _ = self.disarm_space_for_pointer(None);
             self.pointer.clear_press_clicks();
             let chain = self.gesture_chain_from(self.raw_chain_start(x, y), |g| g.button.is_some());
             if !chain.is_empty() {
@@ -692,11 +734,12 @@ impl RuntimeCore {
         let clicks = self.pointer.press_click(&path, button, now, (x, y), self.double_click_interval, false);
         let d = self.down_drag(i, x, y, clicks, false);
         let drag_handler = self.drags_with(i, button).then(|| self.tree.nodes[i].handlers.on_drag.clone()).flatten();
-        if drag_handler.is_some() { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
+        let has_drag = drag_handler.is_some();
         let mut held = capture::Held::new(path.to_string(), d, button, (x, y), now, false, None).on_link(link).drag_handler(drag_handler).activation(activation).velocity(self.start_drag_velocity(false));
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
+        if has_drag { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

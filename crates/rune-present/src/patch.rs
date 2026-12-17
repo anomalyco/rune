@@ -2,6 +2,8 @@
 //! coalesceable [`PropertyUpdate`]s, [`PatchBatch`] coalescing across structural and phase
 //! barriers, and full [`SceneSnapshot`] recovery payloads.
 
+use std::sync::Arc;
+
 use rune_motion::{Decay, Spring, Vec2};
 
 use super::geom::{PopulatedRange, PresentRect};
@@ -41,12 +43,12 @@ pub enum StructuralOp {
     ReplaceHitRegions {
         id: RetainedLayerId,
         generation: TargetGeneration,
-        hit_regions: Vec<HitRegion>,
+        hit_regions: Arc<[HitRegion]>,
     },
     /// Replace a layer's referenced resource lifetime fences and mark its content dirty.
     UpdateResourceFences {
         id: RetainedLayerId,
-        fences: Vec<ResourceFence>,
+        fences: Arc<[ResourceFence]>,
     },
     /// Mark a retained layer's drawn pixels dirty in place (optionally updating `content_id`).
     MarkContentDirty {

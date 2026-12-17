@@ -1,7 +1,68 @@
 //! [`ImageAtlas`] page allocation: first fit across pages, reclaiming idle shelf pages and stale
 //! unshown slots once the atlas reaches its page or byte bound.
 
-use super::{Backing, IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_SIZE, ImageAtlas, ImagePage};
+use std::sync::Arc;
+
+use rune_core::FxHashMap;
+
+use super::{
+    Backing, IMAGE_ATLAS_MAX_BYTES, IMAGE_ATLAS_MAX_PAGES, IMAGE_ATLAS_MAX_SLOTS,
+    IMAGE_ATLAS_MAX_STANDALONE_PAGES, IMAGE_ATLAS_SIZE, ImageAtlas, ImagePage, max_side,
+};
+use crate::slots::SlotKey;
+
+fn standalone_page_source_id(page: &ImagePage) -> Option<u64> {
+    page.block_meta()
+        .map(|m| m.source_id)
+        .or_else(|| page.standalone_meta().map(|m| m.source_id))
+}
+
+fn standalone_page_generation(page: &ImagePage) -> u64 {
+    page.block_meta()
+        .map(|m| m.generation)
+        .or_else(|| page.standalone_meta().map(|m| m.generation))
+        .unwrap_or(0)
+}
+
+fn standalone_page_gpu_bytes(page: &ImagePage) -> usize {
+    if !page.is_active() {
+        return 0;
+    }
+    if let Some(meta) = page.block_meta() {
+        return meta.total_block_bytes;
+    }
+    let Some(meta) = page.standalone_meta() else {
+        return 0;
+    };
+    let [bw, bh] = meta.base_size;
+    let total_mips = (meta.mip_count as usize).min(crate::mips::mip_count_for(bw, bh));
+    if bw == 0 || bh == 0 || total_mips == 0 {
+        return 0;
+    }
+    let limit = max_side();
+    let mut base_mip = 0usize;
+    while base_mip < total_mips {
+        let (mw, mh) = crate::mips::mip_dimensions(bw, bh, base_mip);
+        if mw > 0 && mh > 0 && mw.max(mh) <= limit {
+            break;
+        }
+        base_mip += 1;
+    }
+    let mut total = 0usize;
+    for lv in base_mip..total_mips {
+        let (mw, mh) = crate::mips::mip_dimensions(bw, bh, lv);
+        let level_bytes = (mw as usize)
+            .checked_mul(mh as usize)
+            .and_then(|px| px.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        total = total.saturating_add(level_bytes);
+    }
+    total
+}
+
+fn standalone_page_gpu_rank(page: &ImagePage) -> (u64, usize) {
+    (standalone_page_generation(page), standalone_page_gpu_bytes(page))
+}
 
 impl ImageAtlas {
     pub(super) fn try_allocate_within(
@@ -47,12 +108,12 @@ impl ImageAtlas {
             return Some((i, x, y, disjoint));
         }
         // Still over the atlas bound: reclaim the least-recently-used idle page or stale unshown
-        // slots on shelf pages.
-        let budget_active = self.gpu_budget_active();
+        // slots on shelf pages, never overwriting standalone or tail pages.
         if let Some(i) = self.lru_idle_page(limit, |i, p| {
             !p.shown
                 && !p.touched
-                && !(budget_active && (p.is_standalone_image() || p.is_tail_page()))
+                && !p.is_standalone_image()
+                && !p.is_tail_page()
                 && !self.page_pinned(i)
         }) {
             let mut reloads = Vec::new();
@@ -72,7 +133,7 @@ impl ImageAtlas {
         if stale {
             let need_area = u64::from(w) * u64::from(h);
             let max_area = u64::from(IMAGE_ATLAS_SIZE) * u64::from(IMAGE_ATLAS_SIZE);
-            let mut evictable: Vec<((u64, usize), bool, u64)> = self.slots.iter()
+            let mut evictable: Vec<(SlotKey, bool, u64)> = self.slots.iter()
                 .filter(|(_, s)| s.page < limit && !s.exposure.is_active() && self.pages[s.page].is_shelf())
                 .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
@@ -141,7 +202,7 @@ impl ImageAtlas {
     pub(super) fn allocate(&mut self, w: u32, h: u32) -> (usize, u32, u32, bool) {
         let full_shelf = self.has_active_shelf_page(None);
         let need_bytes = ImagePage::initial_bytes_for(w, h, full_shelf);
-        let reclaim = self.pages.len() >= IMAGE_ATLAS_MAX_PAGES
+        let reclaim = self.active_non_standalone_pages() >= IMAGE_ATLAS_MAX_PAGES
             || self.total_bytes().saturating_add(need_bytes) > IMAGE_ATLAS_MAX_BYTES;
         if let Some(placed) = self.try_allocate_within(w, h, self.pages.len(), reclaim) {
             return placed;
@@ -164,6 +225,200 @@ impl ImageAtlas {
         self.deferred_this_frame.iter().chain(&self.deferred_prev_frame).any(|&(p, ..)| p == page)
     }
 
-    pub(super) fn total_bytes(&self) -> usize { self.pages.iter().map(ImagePage::pixel_bytes).sum() }
+    pub(super) fn active_non_standalone_pages(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| p.is_active() && !p.is_standalone_image() && !p.is_tail_page())
+            .count()
+    }
+
+    pub(super) fn active_standalone_pages(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| p.is_active() && p.is_standalone_image())
+            .count()
+    }
+
+    fn non_standalone_cutoff(&self, active_only: bool) -> usize {
+        let mut count = 0usize;
+        for (i, p) in self.pages.iter().enumerate() {
+            if (!active_only || p.is_active()) && !p.is_standalone_image() && !p.is_tail_page() {
+                count += 1;
+                if count == IMAGE_ATLAS_MAX_PAGES {
+                    return i + 1;
+                }
+            }
+        }
+        self.pages.len()
+    }
+
+    /// Index immediately after the `IMAGE_ATLAS_MAX_PAGES`-th active non-standalone, non-tail
+    /// page, or `self.pages.len()` when fewer exist.
+    pub(super) fn non_standalone_page_cutoff(&self) -> usize {
+        self.non_standalone_cutoff(true)
+    }
+
+    /// Index immediately after the `IMAGE_ATLAS_MAX_PAGES`-th non-standalone, non-tail page slot
+    /// (including inactive reusable holes), or `self.pages.len()` when fewer exist.
+    pub(super) fn non_standalone_slot_cutoff(&self) -> usize {
+        self.non_standalone_cutoff(false)
+    }
+
+    /// Total GPU texture bytes for standalone `source_id` across its clamped shared mip chain
+    /// (counted once per source using the newest active generation, breaking ties by chain size,
+    /// matching renderer storage keyed by `source_id`).
+    pub(super) fn standalone_source_gpu_bytes(&self, source_id: u64) -> usize {
+        let Some(levels) = self.head_slots_by_source.get(&source_id) else {
+            return 0;
+        };
+        levels
+            .iter()
+            .filter_map(|&lv| self.slots.get(&(source_id, lv)))
+            .filter_map(|s| self.pages.get(s.page))
+            .filter(|p| p.is_active())
+            .map(standalone_page_gpu_rank)
+            .max()
+            .map_or(0, |(_, bytes)| bytes)
+    }
+
+    fn unindexed_standalone_source_gpu_bytes(&self, source_id: u64) -> usize {
+        self.pages
+            .iter()
+            .filter(|p| {
+                p.is_active()
+                    && p.live_slots > 0
+                    && standalone_page_source_id(p) == Some(source_id)
+            })
+            .map(standalone_page_gpu_rank)
+            .max()
+            .map_or(0, |(_, bytes)| bytes)
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for page in &self.pages {
+            if !page.is_standalone_image() {
+                total = total.saturating_add(page.pixel_bytes());
+            }
+        }
+        for &source_id in self.head_slots_by_source.keys() {
+            total = total.saturating_add(self.standalone_source_gpu_bytes(source_id));
+        }
+        let mut unindexed: Option<FxHashMap<u64, (u64, usize)>> = None;
+        for page in &self.pages {
+            if page.is_active()
+                && page.live_slots > 0
+                && let Some(source_id) = standalone_page_source_id(page)
+                && !self.head_slots_by_source.contains_key(&source_id)
+            {
+                let rank = standalone_page_gpu_rank(page);
+                let map = unindexed.get_or_insert_with(FxHashMap::default);
+                map.entry(source_id)
+                    .and_modify(|cur| *cur = (*cur).max(rank))
+                    .or_insert(rank);
+            }
+        }
+        if let Some(map) = unindexed {
+            for (_, bytes) in map.into_values() {
+                total = total.saturating_add(bytes);
+            }
+        }
+        total
+    }
+
+    pub(super) fn enforce_bounds(
+        &mut self,
+        reloads: &mut Vec<Arc<crate::pixels::FrameInner>>,
+        deferred: &[bool],
+    ) {
+        // Emptying a page (or removing a head slot of a standalone source) is the only change here
+        // to tracked bytes and active counts, so update them incrementally per eviction instead of
+        // re-summing every page.
+        let mut bytes = self.total_bytes();
+        let mut active_non_standalone = self.active_non_standalone_pages();
+        let mut active_standalone = self.active_standalone_pages();
+        let over = |slots: usize, bytes: usize, non_standalone: usize, standalone: usize| {
+            slots > IMAGE_ATLAS_MAX_SLOTS
+                || bytes > IMAGE_ATLAS_MAX_BYTES
+                || non_standalone > IMAGE_ATLAS_MAX_PAGES
+                || standalone > IMAGE_ATLAS_MAX_STANDALONE_PAGES
+        };
+        if !over(self.slots.len(), bytes, active_non_standalone, active_standalone) {
+            return;
+        }
+        let mut evictable: Vec<(SlotKey, u64, usize)> = self
+            .slots
+            .iter()
+            .filter(|(_, s)| !s.exposure.is_shown())
+            .map(|(&k, s)| (k, s.last_frame, s.page))
+            .collect();
+        evictable.sort_unstable_by_key(|&(k, last, _)| (last, k));
+        for (key, _, page_idx) in evictable {
+            let slot_count = self.slots.len();
+            if !over(slot_count, bytes, active_non_standalone, active_standalone) {
+                break;
+            }
+            let is_standalone = self.pages[page_idx].is_standalone_image();
+            let is_tail = self.pages[page_idx].is_tail_page();
+            let helps = slot_count > IMAGE_ATLAS_MAX_SLOTS
+                || bytes > IMAGE_ATLAS_MAX_BYTES
+                || (is_standalone && active_standalone > IMAGE_ATLAS_MAX_STANDALONE_PAGES)
+                || (!is_standalone && !is_tail && active_non_standalone > IMAGE_ATLAS_MAX_PAGES);
+            if !helps {
+                continue;
+            }
+            let (was_indexed, standalone_src_bytes) = if is_standalone {
+                if self.head_slots_by_source.contains_key(&key.0) {
+                    (true, self.standalone_source_gpu_bytes(key.0))
+                } else {
+                    (false, self.unindexed_standalone_source_gpu_bytes(key.0))
+                }
+            } else {
+                (false, 0)
+            };
+            if let Some(s) = self.remove_indexed_slot(&key) {
+                Self::collect_gpu_only_reload(&s, reloads);
+                self.pages[s.page].free_rect(s.x, s.y, s.w);
+                if is_standalone {
+                    let after = if was_indexed {
+                        self.standalone_source_gpu_bytes(key.0)
+                    } else {
+                        self.unindexed_standalone_source_gpu_bytes(key.0)
+                    };
+                    bytes = bytes.saturating_sub(standalone_src_bytes).saturating_add(after);
+                }
+                if !deferred.get(s.page).copied().unwrap_or(false) && self.pages[s.page].live_slots == 0 {
+                    let was_active = usize::from(self.pages[s.page].is_active());
+                    if is_standalone {
+                        active_standalone = active_standalone.saturating_sub(was_active);
+                    } else {
+                        bytes = bytes.saturating_sub(self.pages[s.page].pixel_bytes());
+                        if !is_tail {
+                            active_non_standalone = active_non_standalone.saturating_sub(was_active);
+                        }
+                    }
+                    self.empty_page_at(s.page);
+                }
+            }
+        }
+        if self.total_bytes() > IMAGE_ATLAS_MAX_BYTES {
+            for i in 0..self.pages.len() {
+                let prev_h = self.pages[i].height;
+                self.pages[i].shrink_to_fit_rows();
+                if self.pages[i].height != prev_h {
+                    self.mark_page_dirty(i);
+                    if self.pages[i].data().is_empty() {
+                        self.collect_page_gpu_only_reloads(i, true, reloads);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn active_pages(&self) -> usize { self.pages.iter().filter(|p| p.is_active()).count() }
 }
+
+#[cfg(test)]
+#[path = "standalone_bounds_tests.rs"]
+mod standalone_bounds_tests;

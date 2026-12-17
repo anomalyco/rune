@@ -7,7 +7,7 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::window::Window;
 
 use crate::runtime::RuntimeCore;
-use crate::tooling::Chrome;
+use crate::app::Chrome;
 use crate::window::surface::Win;
 
 #[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -268,10 +268,25 @@ fn caption(
         if !can_maximize_window(resizable, w.window.enabled_buttons()) {
             wm.actions.maximize = Some(false);
         }
-        Some(match titlebar {
+        let mut caption = match titlebar {
             Some(t) => linux_caption(t, layout, maximized, full_screen, resizable, wm),
             None => linux_system_caption(layout, maximized, full_screen, resizable, wm),
-        })
+        };
+        let tiled = wm.tiled_edges.unwrap_or_default();
+        let csd_alpha = is_wayland_window(&w.window)
+            && w.config.alpha_mode != rune_gpu::CompositeAlphaMode::Opaque;
+        caption.csd_radius = crate::titlebar::linux::system_csd_corner_radius(
+            csd_alpha,
+            maximized,
+            full_screen,
+            crate::titlebar::linux::Sides {
+                top: tiled.top,
+                right: tiled.right,
+                bottom: tiled.bottom,
+                left: tiled.left,
+            },
+        );
+        Some(caption)
     }
     #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     { let _ = (w, titlebar, borderless, wm); None }
@@ -467,8 +482,8 @@ pub(in crate::window) fn has_window_menu(window: &Window) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 fn is_wayland_window(window: &Window) -> bool {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    matches!(window.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)))
+    use winit::platform::wayland::WindowExtWayland;
+    window.is_wayland()
 }
 
 /// Sizes the window's content to `size` points. Returns the applied physical size when the

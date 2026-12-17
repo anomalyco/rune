@@ -63,7 +63,7 @@ impl ListPlan {
             let pinned_top = self.pinned_tops.as_slice()[ppos];
             !nodes[rs].in_flow()
                 && taffy.style(nodes[rs].taffy).inset().top
-                    == taffy::style::LengthPercentageAuto::length(pinned_top)
+                    == LengthPercentageAuto::length(pinned_top)
         } else {
             nodes[rs].in_flow()
         }
@@ -176,7 +176,7 @@ pub(super) fn move_slice(
             copy.clear_run_layout();
             copy
         } else {
-            let mut n = if slot.has_table_overflow() || slot.glide_layout().is_some() {
+            let mut n = if slot.has_table_overflow() {
                 has_input = true;
                 Node::clone_moved(slot)
             } else {
@@ -483,4 +483,37 @@ impl EmitCtx<'_> {
         }
         any_dirty
     }
+}
+
+/// Verifies every staying uniform `virtual_grid` cell has height `hb`, zero definite vertical
+/// margins, and row-to-row `local.y` track spacing matching `f32::from_bits(hb) + v.gap`.
+pub(super) fn staying_grid_rows_match_uniform(
+    nodes: &[Node],
+    layout: &LayoutEngine,
+    v: &crate::el::virtual_list::VirtualList,
+    plan: &ListPlan,
+    hb: u32,
+) -> bool {
+    let stride = f32::from_bits(hb) + v.gap_val();
+    let cols = v.grid_cols.max(1);
+    let zero_len = |raw: CompactLength| {
+        raw.tag() == CompactLength::LENGTH_TAG && raw.value() == 0.0
+    };
+    let mut prev_row_y: Option<(usize, f32)> = None;
+    for row_i in plan.mounted_indices() {
+        let Some(&(rs, _)) = plan.mounted_rows.get(v.keys[row_i].as_str()) else { continue };
+        let m = layout.style(nodes[rs].taffy).margin();
+        if nodes[rs].local.h.to_bits() != hb || !zero_len(m.top.into_raw()) || !zero_len(m.bottom.into_raw()) {
+            return false;
+        }
+        let (gr, y) = (row_i / cols, nodes[rs].local.y);
+        if let Some((pr, py)) = prev_row_y {
+            if (y - (py + gr.saturating_sub(pr) as f32 * stride)).abs() > 0.5 {
+                return false;
+            }
+        } else {
+            prev_row_y = Some((gr, y));
+        }
+    }
+    true
 }

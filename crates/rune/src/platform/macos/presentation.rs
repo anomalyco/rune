@@ -2,8 +2,8 @@
 //! carries out what it asks of AppKit.
 
 use std::{cell::Cell, rc::Rc, time::Duration};
-use objc2::rc::Retained;
-use objc2_app_kit::{NSAnimatablePropertyContainer, NSAnimationContext, NSPanel};
+use rune_objc::app_kit::{NSAnimationContext, NSPanel};
+use rune_objc::{BOOL, RcBlock, Retained, from_objc_bool, msg_send};
 use crate::machine::{Attempt, Effects};
 use super::{Panel, set_sharing};
 use super::presence::{Effect, Event, Presence};
@@ -33,16 +33,16 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
         match effect {
             Effect::SetSharing(exclude) => set_sharing(panel, exclude),
             Effect::RejoinSpaces => rejoin_spaces(panel),
-            Effect::OrderIn { clear_alpha } => if !panel.isVisible() {
-                if clear_alpha { panel.setAlphaValue(0.0); }
-                panel.orderFrontRegardless();
+            Effect::OrderIn { clear_alpha } => if !panel.is_visible() {
+                if clear_alpha { panel.set_alpha_value(0.0); }
+                panel.order_front_regardless();
             },
-            Effect::OrderOut => panel.orderOut(None),
-            Effect::SetAlpha(alpha) => panel.setAlphaValue(alpha),
-            Effect::IgnoreMouse => panel.setIgnoresMouseEvents(true),
+            Effect::OrderOut => panel.order_out(None),
+            Effect::SetAlpha(alpha) => panel.set_alpha_value(alpha),
+            Effect::IgnoreMouse => panel.set_ignores_mouse_events(true),
             Effect::DrawOccluded(on) => presence.set(presence.get().with_draws_occluded(on)),
             Effect::Fade { alpha, over } => fade(panel, presence, alpha, over),
-            Effect::ResignKey => panel.resignKeyWindow(),
+            Effect::ResignKey => panel.resign_key_window(),
         }
     }
 }
@@ -59,39 +59,46 @@ fn carry_out(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, effects: 
 /// For `MoveToActiveSpace` panels (launchers), a panel still shown on another Space orders
 /// out first so `OrderIn` (`orderFrontRegardless`) moves it onto the active Space; an
 /// already hidden panel needs no mask reset.
+#[allow(unsafe_code)]
 fn rejoin_spaces(panel: &NSPanel) {
     use crate::window::spec::{RejoinAction, rejoin_spaces_action, sanitize_collection_behavior};
-    use objc2_app_kit::NSWindowCollectionBehavior as Behavior;
-    let behavior = panel.collectionBehavior();
-    match rejoin_spaces_action(behavior.0, panel.isVisible(), panel.isOnActiveSpace()) {
+    use rune_objc::app_kit::NSWindowCollectionBehavior as Behavior;
+    let behavior = panel.collection_behavior();
+    // SAFETY: `panel` is a live `NSPanel` on the main thread; `isOnActiveSpace` returns `BOOL`.
+    let on_active: BOOL = unsafe { msg_send![panel, isOnActiveSpace] };
+    let on_active = from_objc_bool(on_active);
+    match rejoin_spaces_action(behavior.0, panel.is_visible(), on_active) {
         RejoinAction::None => {}
-        RejoinAction::OrderOut => panel.orderOut(None),
+        RejoinAction::OrderOut => panel.order_out(None),
         RejoinAction::ResetAllSpaces { order_out } => {
-            if order_out { panel.orderOut(None); }
+            if order_out { panel.order_out(None); }
             let sanitized = Behavior(sanitize_collection_behavior(behavior.0));
-            panel.setCollectionBehavior(Behavior::Default);
-            panel.setCollectionBehavior(sanitized);
+            panel.set_collection_behavior(Behavior::Default);
+            panel.set_collection_behavior(sanitized);
         }
     }
 }
 
 /// Animates the panel's alpha to `alpha`, replacing any fade in flight. Over a length, its
 /// completion reports back under the fence; with none, it lands at once.
+#[allow(unsafe_code)]
 fn fade(panel: &Retained<NSPanel>, presence: &Rc<Cell<Presence>>, alpha: f64, over: Option<(Duration, Attempt)>) {
-    NSAnimationContext::beginGrouping();
-    let current = NSAnimationContext::currentContext();
-    current.setDuration(over.map_or(0.0, |(length, _)| length.as_secs_f64()));
+    NSAnimationContext::begin_grouping();
+    let current = NSAnimationContext::current_context();
+    current.set_duration(over.map_or(0.0, |(length, _)| length.as_secs_f64()));
     if let Some((_, fence)) = over {
         let (panel, presence) = (panel.clone(), presence.clone());
-        let done = block2::RcBlock::new(move || {
+        let done = RcBlock::new(move || {
             let effects = step(&presence, Event::FadeEnded { fence });
             carry_out(&panel, &presence, effects);
         });
-        current.setCompletionHandler(Some(&*done));
+        // SAFETY: AppKit invokes main-thread `NSAnimationContext` completion handlers on the main
+        // thread; `done` owns a `Retained<NSPanel>` and `Rc<Cell<Presence>>` (both `'static`).
+        unsafe { current.set_completion_handler(Some(&*done)) };
     }
-    panel.animator().setAlphaValue(alpha);
-    NSAnimationContext::endGrouping();
-    if over.is_none() { panel.setAlphaValue(alpha); }
+    panel.animator().set_alpha_value(alpha);
+    NSAnimationContext::end_grouping();
+    if over.is_none() { panel.set_alpha_value(alpha); }
 }
 
 impl Panel {

@@ -1,0 +1,1 @@
+- Web: added `Label::TextInput` and `Label::PasswordInput` so `set_labels` localizes the fallback accessible names of the browser bridge's hidden `<textarea>`, `<input>`, and `<input type="password">` proxies (Closes #8019).

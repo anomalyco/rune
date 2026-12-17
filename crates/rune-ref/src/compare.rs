@@ -1,16 +1,14 @@
 //! [`compare`]: the strict per-channel gate between the CPU oracle's frame and a GPU readback.
 
-use serde::Serialize;
-
 use crate::{Frame, Scene};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Difference {
     pub max_channel: u8,
     pub outlier_pixels: usize,
     pub first: Option<PixelBlame>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct PixelBlame {
     pub x: u32,
     pub y: u32,

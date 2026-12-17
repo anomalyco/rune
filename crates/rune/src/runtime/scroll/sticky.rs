@@ -14,8 +14,10 @@ pub(in crate::runtime) const UNBOUNDED: [f32; 8] = [f32::NEG_INFINITY, f32::INFI
 /// Points of shift over which `El::stuck_shadow` fades in.
 pub(in crate::runtime) const SHADOW_RAMP: f32 = 8.0;
 
+mod index;
 mod keeps;
 mod virtual_stack;
+pub(in crate::runtime) use index::StickyIndex;
 pub(in crate::runtime) use keeps::{Hold, Keep, Reveal, keep_y};
 use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 
@@ -120,16 +122,31 @@ pub(in crate::runtime) fn anchored_target_inner(
     if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
         && let Some(anc) = std::iter::successors(Some(j), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
         && let Some(a) = &nodes[anc].above
-        && let Some(k) = super::anchor_index(nodes, anc, a)
     {
-        let at = anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1);
-        let b = crate::runtime::anchor::boundary_index(nodes, anc);
-        let anc_win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { win };
-        let bounds = crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1);
-        let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
-        let (ax, ay, _, _) = super::anchor_position(a, at, (w, h), bounds);
-        dx += ax - nodes[anc].target[0];
-        dy += ay - nodes[anc].target[1];
+        let target = if a.rect.is_some() {
+            a.explicit_target()
+        } else {
+            super::anchor_index(nodes, anc, a).map(|k| {
+                anchored_target_inner(nodes, tables, scrolls, virtuals, k, viewport, win, depth + 1)
+            })
+        };
+        if let Some(at) = target {
+            let b = crate::runtime::anchor::boundary_index(nodes, anc);
+            let anc_win = if a.backdrop { crate::runtime::anchor::clean_viewport_bounds(viewport) } else { win };
+            let bounds = if a.rect.is_some() {
+                crate::runtime::anchor::anchor_bounds_zoomed_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            } else {
+                crate::runtime::anchor::anchor_bounds_depth(nodes, tables, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            };
+            let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
+            if crate::runtime::anchor::rect_all_finite(at) && crate::runtime::anchor::rect_all_finite(bounds) && w.is_finite() && h.is_finite() {
+                let clean_a;
+                let a_base = if a.gap.is_finite() { a } else { clean_a = crate::runtime::anchor::zoomed_gap(a, 1.0); &clean_a };
+                let (ax, ay, _, _) = super::anchor_position(a_base, at, (w, h), bounds);
+                dx += ax - nodes[anc].target[0];
+                dy += ay - nodes[anc].target[1];
+            }
+        }
     }
     t[0] += dx;
     t[2] += dx;
@@ -221,7 +238,7 @@ fn sticky_vertical_axis(
 
 /// Total sticky shift `[dx, dy]` on node `j` and its ancestors from `nodes`'s laid-out rects and
 /// `scrolls`.
-fn target_shift(
+pub(in crate::runtime) fn target_shift(
     nodes: &[Node],
     tables: &types::NodeTables,
     scrolls: &HashMap<NodeId, ScrollState>,
@@ -494,10 +511,21 @@ impl RuntimeCore {
             let d = self.paint.drawn[r];
             if d[1] >= view[1] - 0.5 && d[1] + d[3] <= view[1] + view[3] + 0.5 { return None; }
         }
-        let cover = (0..self.tree.nodes.len())
-            .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
-            .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
-            .fold(0.0f32, f32::max);
+        let mut cover = 0.0f32;
+        self.for_each_painted_stuck_y(|j| {
+            if self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s) {
+                cover = cover.max(self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1]);
+            }
+        });
+        #[cfg(test)]
+        debug_assert_eq!(
+            cover,
+            (0..self.tree.nodes.len())
+                .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
+                .map(|j| self.paint.drawn[j][1] + self.paint.drawn[j][3] - view[1])
+                .fold(0.0f32, f32::max),
+            "stuck_cover_for sticky_nodes index diverged from full-tree scan"
+        );
         Some(f64::from(cover))
     }
 
@@ -524,20 +552,20 @@ impl RuntimeCore {
         let (list_cross_lo, list_cross_hi) = if horizontal { (list_t[1], list_t[3]) } else { (list_t[0], list_t[2]) };
         let check_cross = list_cross_hi > list_cross_lo;
         let (mut leading, mut trailing) = (0.0_f64, 0.0_f64);
-        for a in (s + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(s)) {
+        self.for_each_sticky_candidate(Some(s), |a| {
             if horizontal {
-                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { continue };
-                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
-                let Some(p) = nodes[a].parent() else { continue };
+                let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { return };
+                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = nodes[a].parent() else { return };
                 let Some(vp) = std::iter::successors(Some(p), |&u| nodes[u].parent())
                     .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
-                else { continue };
-                if vp != s { continue; }
+                else { return };
+                if vp != s { return; }
                 if check_cross
                     && nodes[a].target[3] > nodes[a].target[1]
                     && (nodes[a].target[3] <= list_cross_lo || nodes[a].target[1] >= list_cross_hi)
                 {
-                    continue;
+                    return;
                 }
                 let (left, right, band_w, dx) = sticky_horizontal_axis(nodes, tables, scrolls, (a, p, s), (edge, inset));
                 if edge == StickyEdge::Left && dx > 0.0 {
@@ -546,15 +574,15 @@ impl RuntimeCore {
                     trailing = trailing.max(f64::from((band_w - (left + dx)).max(0.0)));
                 }
             } else {
-                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { continue };
-                if nodes[a].hidden() || self.subtree_exiting(a) { continue; }
-                let Some(p) = nodes[a].parent() else { continue };
-                if vertical_viewport(nodes, a) != Some(s) { continue; }
+                let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { return };
+                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = nodes[a].parent() else { return };
+                if vertical_viewport(nodes, a) != Some(s) { return; }
                 if check_cross
                     && nodes[a].target[2] > nodes[a].target[0]
                     && (nodes[a].target[2] <= list_cross_lo || nodes[a].target[0] >= list_cross_hi)
                 {
-                    continue;
+                    return;
                 }
                 let (top, bottom, band_h, dy) = sticky_vertical_axis(nodes, tables, scrolls, virtuals, (a, p, s), (edge, inset, tail), true);
                 if edge == StickyEdge::Top && dy > 0.0 {
@@ -563,7 +591,7 @@ impl RuntimeCore {
                     trailing = trailing.max(f64::from((band_h - (top + dy)).max(0.0)));
                 }
             }
-        }
+        });
         (leading, trailing)
     }
 
@@ -627,7 +655,7 @@ impl RuntimeCore {
         let Some(p) = node.parent() else {
             return Err(());
         };
-        if self.scroll.sticky_bands.iter().any(|b| b.0 == p)
+        if super::edge::sticky_band_for(&self.scroll.sticky_bands, p).is_some()
             || vertical_viewport(nodes, node_idx) != Some(viewport_idx)
         {
             return Err(());

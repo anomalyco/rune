@@ -5,12 +5,13 @@
 
 use std::ptr;
 
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
-use objc2_foundation::{NSRange, NSString};
+use rune_objc::{
+    AnyObject, BOOL, ClassBuilder, NO, NSRange, NSString, Retained, Sel, Weak, YES,
+    from_objc_bool, lookup_class, msg_send, msg_send_super, objc_bool, sel,
+};
 
 use crate::Autofill;
+use crate::platform::ios::host::objc::add_method;
 use crate::platform::ios::view::{handle_text_resigned, mutate_text_session, query_text_session};
 
 use super::positions::{read_range_for, return_range};
@@ -20,19 +21,19 @@ use super::{bridge_ptr, read_ns_string, set_bridge_ptr, with_bridge};
 unsafe extern "C" {
     // SAFETY: immutable, non-null global `UITextContentType` (`NSString * const`) constants
     // exported by UIKit since iOS 10.0–12.0 (Rune targets iOS 15.0+).
-    static UITextContentTypeUsername: &'static NSString;
-    static UITextContentTypeEmailAddress: &'static NSString;
-    static UITextContentTypePassword: &'static NSString;
-    static UITextContentTypeNewPassword: &'static NSString;
-    static UITextContentTypeOneTimeCode: &'static NSString;
-    static UITextContentTypeName: &'static NSString;
-    static UITextContentTypeGivenName: &'static NSString;
-    static UITextContentTypeFamilyName: &'static NSString;
-    static UITextContentTypeOrganizationName: &'static NSString;
-    static UITextContentTypeTelephoneNumber: &'static NSString;
-    static UITextContentTypeURL: &'static NSString;
-    static UITextContentTypeFullStreetAddress: &'static NSString;
-    static UITextContentTypePostalCode: &'static NSString;
+    static UITextContentTypeUsername: *const AnyObject;
+    static UITextContentTypeEmailAddress: *const AnyObject;
+    static UITextContentTypePassword: *const AnyObject;
+    static UITextContentTypeNewPassword: *const AnyObject;
+    static UITextContentTypeOneTimeCode: *const AnyObject;
+    static UITextContentTypeName: *const AnyObject;
+    static UITextContentTypeGivenName: *const AnyObject;
+    static UITextContentTypeFamilyName: *const AnyObject;
+    static UITextContentTypeOrganizationName: *const AnyObject;
+    static UITextContentTypeTelephoneNumber: *const AnyObject;
+    static UITextContentTypeURL: *const AnyObject;
+    static UITextContentTypeFullStreetAddress: *const AnyObject;
+    static UITextContentTypePostalCode: *const AnyObject;
 }
 
 /// Registers responder lifecycle, `UITextInputTraits`, `UIKeyInput`, text/selection/marked-text,
@@ -42,153 +43,66 @@ pub(super) unsafe fn register_methods(builder: &mut ClassBuilder) {
     // `UITextInputTraits`, `UIKeyInput`, and `UITextInput` ABI contracts.
     unsafe {
         // UIResponder / NSObject lifecycle
-        builder.add_method(
-            sel!(canBecomeFirstResponder),
-            ti_can_become_first_responder as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(resignFirstResponder),
-            ti_resign_first_responder as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(dealloc),
-            ti_dealloc as extern "C" fn(*mut AnyObject, Sel),
-        );
+        add_method!(builder, sel!(canBecomeFirstResponder), c"B@:", ti_can_become_first_responder => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(resignFirstResponder), c"B@:", ti_resign_first_responder => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(dealloc), c"v@:", ti_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
 
         // UITextInputTraits
-        builder.add_method(
-            sel!(keyboardType),
-            ti_keyboard_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(returnKeyType),
-            ti_return_key_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(autocorrectionType),
-            ti_autocorrection_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(autocapitalizationType),
-            ti_autocapitalization_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(spellCheckingType),
-            ti_spell_checking_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(smartQuotesType),
-            ti_smart_quotes_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(smartDashesType),
-            ti_smart_dashes_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(smartInsertDeleteType),
-            ti_smart_insert_delete_type as extern "C" fn(*mut AnyObject, Sel) -> isize,
-        );
-        builder.add_method(
-            sel!(isSecureTextEntry),
-            ti_is_secure_text_entry as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(enablesReturnKeyAutomatically),
-            ti_enables_return_key_automatically as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(textContentType),
-            ti_text_content_type as extern "C" fn(*mut AnyObject, Sel) -> *mut NSString,
-        );
+        add_method!(builder, sel!(keyboardType), c"q@:", ti_keyboard_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(returnKeyType), c"q@:", ti_return_key_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(autocorrectionType), c"q@:", ti_autocorrection_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(autocapitalizationType), c"q@:", ti_autocapitalization_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(spellCheckingType), c"q@:", ti_spell_checking_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(smartQuotesType), c"q@:", ti_smart_quotes_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(smartDashesType), c"q@:", ti_smart_dashes_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(smartInsertDeleteType), c"q@:", ti_smart_insert_delete_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize);
+        add_method!(builder, sel!(isSecureTextEntry), c"B@:", ti_is_secure_text_entry => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(enablesReturnKeyAutomatically), c"B@:", ti_enables_return_key_automatically => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(textContentType), c"@@:", ti_text_content_type => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
 
         // UIKeyInput
-        builder.add_method(
-            sel!(hasText),
-            ti_has_text as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-        );
-        builder.add_method(
-            sel!(insertText:),
-            ti_insert_text as extern "C" fn(*mut AnyObject, Sel, *mut NSString),
-        );
-        builder.add_method(
-            sel!(deleteBackward),
-            ti_delete_backward as extern "C" fn(*mut AnyObject, Sel),
-        );
+        add_method!(builder, sel!(hasText), c"B@:", ti_has_text => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+        add_method!(builder, sel!(insertText:), c"v@:@", ti_insert_text => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+        add_method!(builder, sel!(deleteBackward), c"v@:", ti_delete_backward => extern "C-unwind" fn(*mut AnyObject, Sel));
 
         // UITextInput text & ranges
-        builder.add_method(
-            sel!(textInRange:),
-            ti_text_in_range
-                as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut NSString,
-        );
-        builder.add_method(
-            sel!(replaceRange:withText:),
-            ti_replace_range as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut NSString),
-        );
-        builder.add_method(
-            sel!(selectedTextRange),
-            ti_selected_text_range as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(setSelectedTextRange:),
-            ti_set_selected_text_range as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-        builder.add_method(
-            sel!(markedTextRange),
-            ti_marked_text_range as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(markedTextStyle),
-            ti_marked_text_style as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(setMarkedTextStyle:),
-            ti_set_marked_text_style as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-        builder.add_method(
-            sel!(setMarkedText:selectedRange:),
-            ti_set_marked_text as extern "C" fn(*mut AnyObject, Sel, *mut NSString, NSRange),
-        );
-        builder.add_method(
-            sel!(unmarkText),
-            ti_unmark_text as extern "C" fn(*mut AnyObject, Sel),
-        );
+        add_method!(builder, sel!(textInRange:), c"@@:@", ti_text_in_range => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> *mut AnyObject);
+        add_method!(builder, sel!(replaceRange:withText:), c"v@:@@", ti_replace_range => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject));
+        add_method!(builder, sel!(selectedTextRange), c"@@:", ti_selected_text_range => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(setSelectedTextRange:), c"v@:@", ti_set_selected_text_range => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+        add_method!(builder, sel!(markedTextRange), c"@@:", ti_marked_text_range => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(markedTextStyle), c"@@:", ti_marked_text_style => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(setMarkedTextStyle:), c"v@:@", ti_set_marked_text_style => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+        add_method!(builder, sel!(setMarkedText:selectedRange:), c"v@:@{_NSRange=QQ}", ti_set_marked_text => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange));
+        add_method!(builder, sel!(unmarkText), c"v@:", ti_unmark_text => extern "C-unwind" fn(*mut AnyObject, Sel));
 
         // UITextInput delegate & tokenizer
-        builder.add_method(
-            sel!(inputDelegate),
-            ti_input_delegate as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
-        builder.add_method(
-            sel!(setInputDelegate:),
-            ti_set_input_delegate as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-        );
-        builder.add_method(
-            sel!(tokenizer),
-            ti_tokenizer as extern "C" fn(*mut AnyObject, Sel) -> *mut AnyObject,
-        );
+        add_method!(builder, sel!(inputDelegate), c"@@:", ti_input_delegate => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
+        add_method!(builder, sel!(setInputDelegate:), c"v@:@", ti_set_input_delegate => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject));
+        add_method!(builder, sel!(tokenizer), c"@@:", ti_tokenizer => extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject);
     }
 }
 
-extern "C" fn ti_can_become_first_responder(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn ti_can_become_first_responder(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     let allowed = unsafe { with_bridge(this, |b| !b.retired.get() && b.slot.is_alive()) }
         .unwrap_or(false);
-    Bool::new(allowed)
+    objc_bool(allowed)
 }
 
-extern "C" fn ti_resign_first_responder(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn ti_resign_first_responder(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     let info = unsafe { with_bridge(this, |b| (b.retired.get(), b.session_id, b.slot.upgrade())) };
-    let res = unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            msg_send![super(&*this, superclass), resignFirstResponder]
+    // SAFETY: `this` is a live `RuneTextInput` subclassing `UIView`.
+    let res: BOOL = unsafe {
+        if let Some(superclass) = lookup_class(c"UIView") {
+            msg_send_super![this, superclass, resignFirstResponder]
         } else {
-            Bool::YES
+            YES
         }
     };
-    if res.as_bool()
+    if from_objc_bool(res)
         && let Some((false, sid, Some(view))) = info
     {
         unsafe { handle_text_resigned(&view, sid) };
@@ -196,63 +110,65 @@ extern "C" fn ti_resign_first_responder(this: *mut AnyObject, _cmd: Sel) -> Bool
     res
 }
 
-extern "C" fn ti_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn ti_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     unsafe {
         let ptr = bridge_ptr(&*this);
         if !ptr.is_null() {
-            set_bridge_ptr(&mut *this, ptr::null_mut());
+            set_bridge_ptr(&*this, ptr::null_mut());
             let _ = Box::from_raw(ptr);
         }
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), dealloc];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, dealloc];
         }
     }
 }
 
-extern "C" fn ti_keyboard_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_keyboard_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().keyboard_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_return_key_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_return_key_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().return_key_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_autocorrection_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_autocorrection_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().autocorrection_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_autocapitalization_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_autocapitalization_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().autocapitalization_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_spell_checking_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_spell_checking_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().spell_checking_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_smart_quotes_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_smart_quotes_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().smart_quotes_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_smart_dashes_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_smart_dashes_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().smart_dashes_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_smart_insert_delete_type(this: *mut AnyObject, _cmd: Sel) -> isize {
+extern "C-unwind" fn ti_smart_insert_delete_type(this: *mut AnyObject, _cmd: Sel) -> isize {
     unsafe { with_bridge(this, |b| b.traits.get().smart_insert_delete_type) }.unwrap_or(0)
 }
 
-extern "C" fn ti_is_secure_text_entry(this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::new(unsafe { with_bridge(this, |b| b.traits.get().secure_text_entry) }.unwrap_or(false))
+extern "C-unwind" fn ti_is_secure_text_entry(this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    // SAFETY: UIKit calls `isSecureTextEntry` on a live `RuneTextInput`.
+    let secure = unsafe { with_bridge(this, |b| b.traits.get().secure_text_entry) }.unwrap_or(false);
+    objc_bool(secure)
 }
 
-extern "C" fn ti_enables_return_key_automatically(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::NO
+extern "C-unwind" fn ti_enables_return_key_automatically(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    NO
 }
 
-extern "C" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut NSString {
+extern "C-unwind" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     let autofill = unsafe { with_bridge(this, |b| b.traits.get().autofill) }.flatten();
     let Some(hint) = autofill else {
         return ptr::null_mut();
@@ -260,7 +176,7 @@ extern "C" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut NSSt
     // SAFETY: each `UITextContentType*` static is an immortal UIKit framework `NSString * const`
     // available on iOS 12+ (within Rune's iOS 15.0 deployment target). Returning the non-owning
     // pointer matches Objective-C getter ownership conventions for `@property textContentType`.
-    let content_type: Option<&'static NSString> = unsafe {
+    let content_type: Option<*const AnyObject> = unsafe {
         match hint {
             Autofill::Off => None,
             Autofill::Username => Some(UITextContentTypeUsername),
@@ -278,10 +194,10 @@ extern "C" fn ti_text_content_type(this: *mut AnyObject, _cmd: Sel) -> *mut NSSt
             Autofill::PostalCode => Some(UITextContentTypePostalCode),
         }
     };
-    content_type.map_or(ptr::null_mut(), |s| ptr::from_ref(s).cast_mut())
+    content_type.map_or(ptr::null_mut(), <*const AnyObject>::cast_mut)
 }
 
-extern "C" fn ti_has_text(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn ti_has_text(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     let has = unsafe {
         with_bridge(this, |b| {
             let view = b.upgrade_live()?;
@@ -290,10 +206,10 @@ extern "C" fn ti_has_text(this: *mut AnyObject, _cmd: Sel) -> Bool {
         .flatten()
         .unwrap_or(false)
     };
-    Bool::new(has)
+    objc_bool(has)
 }
 
-extern "C" fn ti_insert_text(this: *mut AnyObject, _cmd: Sel, text: *mut NSString) {
+extern "C-unwind" fn ti_insert_text(this: *mut AnyObject, _cmd: Sel, text: *mut AnyObject) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -303,7 +219,7 @@ extern "C" fn ti_insert_text(this: *mut AnyObject, _cmd: Sel, text: *mut NSStrin
     unsafe { mutate_text_session(&view, sid, |doc| doc.insert_text(&s)) };
 }
 
-extern "C" fn ti_delete_backward(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn ti_delete_backward(this: *mut AnyObject, _cmd: Sel) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -312,11 +228,11 @@ extern "C" fn ti_delete_backward(this: *mut AnyObject, _cmd: Sel) {
     unsafe { mutate_text_session(&view, sid, |doc| doc.delete_backward()) };
 }
 
-extern "C" fn ti_text_in_range(
+extern "C-unwind" fn ti_text_in_range(
     this: *mut AnyObject,
     _cmd: Sel,
     range: *mut AnyObject,
-) -> *mut NSString {
+) -> *mut AnyObject {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -329,14 +245,14 @@ extern "C" fn ti_text_in_range(
     else {
         return ptr::null_mut();
     };
-    Retained::autorelease_return(NSString::from_str(&s))
+    NSString::from_str(&s).into_retained().autorelease()
 }
 
-extern "C" fn ti_replace_range(
+extern "C-unwind" fn ti_replace_range(
     this: *mut AnyObject,
     _cmd: Sel,
     range: *mut AnyObject,
-    text: *mut NSString,
+    text: *mut AnyObject,
 ) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
@@ -350,7 +266,7 @@ extern "C" fn ti_replace_range(
     unsafe { mutate_text_session(&view, sid, |doc| doc.replace_range(start, end, &s)) };
 }
 
-extern "C" fn ti_selected_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_selected_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -364,7 +280,7 @@ extern "C" fn ti_selected_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut An
     unsafe { return_range(sid, start, end) }
 }
 
-extern "C" fn ti_set_selected_text_range(this: *mut AnyObject, _cmd: Sel, range: *mut AnyObject) {
+extern "C-unwind" fn ti_set_selected_text_range(this: *mut AnyObject, _cmd: Sel, range: *mut AnyObject) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -376,7 +292,7 @@ extern "C" fn ti_set_selected_text_range(this: *mut AnyObject, _cmd: Sel, range:
     unsafe { mutate_text_session(&view, sid, |doc| doc.set_selected_range(start, end)) };
 }
 
-extern "C" fn ti_marked_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_marked_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -390,37 +306,37 @@ extern "C" fn ti_marked_text_range(this: *mut AnyObject, _cmd: Sel) -> *mut AnyO
     unsafe { return_range(sid, start, end) }
 }
 
-extern "C" fn ti_marked_text_style(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_marked_text_style(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     unsafe {
         with_bridge(this, |b| {
             b.marked_text_style
                 .borrow()
                 .as_ref()
-                .map(|d| Retained::autorelease_return(Retained::clone(d)))
+                .map(|d| Retained::autorelease(Retained::clone(d)))
                 .unwrap_or(ptr::null_mut())
         })
         .unwrap_or(ptr::null_mut())
     }
 }
 
-extern "C" fn ti_set_marked_text_style(this: *mut AnyObject, _cmd: Sel, style: *mut AnyObject) {
+extern "C-unwind" fn ti_set_marked_text_style(this: *mut AnyObject, _cmd: Sel, style: *mut AnyObject) {
     unsafe {
         let _ = with_bridge(this, |b| {
             let copied: Option<Retained<AnyObject>> = if style.is_null() {
                 None
             } else {
                 let raw: *mut AnyObject = msg_send![style, copy];
-                Retained::from_raw(raw)
+                Retained::from_retained(raw)
             };
             *b.marked_text_style.borrow_mut() = copied;
         });
     }
 }
 
-extern "C" fn ti_set_marked_text(
+extern "C-unwind" fn ti_set_marked_text(
     this: *mut AnyObject,
     _cmd: Sel,
-    marked_text: *mut NSString,
+    marked_text: *mut AnyObject,
     selected_range: NSRange,
 ) {
     let Some((view, sid)) =
@@ -434,7 +350,7 @@ extern "C" fn ti_set_marked_text(
     unsafe { mutate_text_session(&view, sid, |doc| doc.set_marked_text(&s, (loc, len))) };
 }
 
-extern "C" fn ti_unmark_text(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn ti_unmark_text(this: *mut AnyObject, _cmd: Sel) {
     let Some((view, sid)) =
         (unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() })
     else {
@@ -443,23 +359,23 @@ extern "C" fn ti_unmark_text(this: *mut AnyObject, _cmd: Sel) {
     unsafe { mutate_text_session(&view, sid, |doc| doc.unmark_text()) };
 }
 
-extern "C" fn ti_input_delegate(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_input_delegate(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     unsafe {
         with_bridge(this, |b| {
             b.delegate()
-                .map_or(ptr::null_mut(), Retained::autorelease_return)
+                .map_or(ptr::null_mut(), Retained::autorelease)
         })
         .unwrap_or(ptr::null_mut())
     }
 }
 
-extern "C" fn ti_set_input_delegate(this: *mut AnyObject, _cmd: Sel, delegate: *mut AnyObject) {
+extern "C-unwind" fn ti_set_input_delegate(this: *mut AnyObject, _cmd: Sel, delegate: *mut AnyObject) {
     unsafe {
         let _ = with_bridge(this, |b| {
             let weak = if delegate.is_null() {
                 None
             } else {
-                Retained::retain(delegate)
+                Retained::retain_raw(delegate)
                     .as_ref()
                     .map(Weak::from_retained)
             };
@@ -468,7 +384,7 @@ extern "C" fn ti_set_input_delegate(this: *mut AnyObject, _cmd: Sel, delegate: *
     }
 }
 
-extern "C" fn ti_tokenizer(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+extern "C-unwind" fn ti_tokenizer(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
     if this.is_null() {
         return ptr::null_mut();
     }
@@ -476,17 +392,17 @@ extern "C" fn ti_tokenizer(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
         with_bridge(this, |b| {
             let existing = b.tokenizer.borrow().as_ref().map(Retained::clone);
             if let Some(existing) = existing {
-                return Retained::autorelease_return(existing);
+                return Retained::autorelease(existing);
             }
-            let Some(cls) = AnyClass::get(c"UITextInputStringTokenizer") else {
+            let Some(cls) = lookup_class(c"UITextInputStringTokenizer") else {
                 return ptr::null_mut();
             };
             let alloc: *mut AnyObject = msg_send![cls, alloc];
             let raw: *mut AnyObject = msg_send![alloc, initWithTextInput: this];
-            let Some(tok) = Retained::from_raw(raw) else {
+            let Some(tok) = Retained::from_retained(raw) else {
                 return ptr::null_mut();
             };
-            let out = Retained::autorelease_return(Retained::clone(&tok));
+            let out = Retained::autorelease(Retained::clone(&tok));
             let previous = b.tokenizer.borrow_mut().replace(tok);
             drop(previous);
             out

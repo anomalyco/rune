@@ -552,7 +552,9 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
         col().size(240.0, 80.0).child(crate::text(LABEL).font(STYLE))
     }
 
-    // Run on a clean thread so no ambient `with_families` override bypasses `lend`.
+    // Run each overlay path on a clean thread so no ambient `with_families` override bypasses
+    // `lend` and the thread-local `MeasureCache` (`MeasureScope::Shared`) does not satisfy the
+    // second setup's `measure(LABEL, ...)` before shaping into `host.app.rt().text`.
     std::thread::spawn(|| {
         let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let cfg = OverlaySpec::new("overlay-setup-measure", app.size, view)
@@ -574,8 +576,13 @@ fn overlay_setup_measures_use_overlay_text_system_and_stay_warm_for_first_frame(
             "overlay's first frame must reuse the layout shaped during setup",
         );
         assert_eq!(overlay.rt.state.setup_width, overlay.rt.state.view_width.get());
+    })
+    .join()
+    .unwrap();
 
+    std::thread::spawn(|| {
         // Live host path (`TypedOverlayApp::run_setup`).
+        let app = AppSpec::new("overlay-setup-measure", (240.0, 80.0), State::default, view);
         let host_cfg = OverlaySpec::new("overlay-host-setup-measure", app.size, view)
             .options(Default::default())
             .setup(|s, _| {

@@ -1,22 +1,14 @@
 use super::super::classify::{COMPACT_MAX_STYLES, GlyphStyleKey, classify_glyph_instance};
 use super::{
     CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, KIND_GLYPH_BITS, KIND_LAYER_BITS,
-    KIND_LAYER_END_BITS, MIN_COMPACT_GLYPH_RUN,
+    KIND_LAYER_END_BITS, MIN_COMPACT_GLYPH_RUN, StyleBlockTable,
 };
 use crate::Instance;
-
-/// Power-of-two open-addressed hash table capacity for deduplicating up to `COMPACT_MAX_STYLES`
-/// (64) styles per uniform block (`<= 50%` load factor, 128 B on the stack).
-const STYLE_HASH_SLOTS: usize = COMPACT_MAX_STYLES * 2;
-const STYLE_HASH_MASK: usize = STYLE_HASH_SLOTS - 1;
-const EMPTY_SLOT: u8 = u8::MAX;
 
 /// Maximum nested pure in-place `Kind::Layer` scopes admitted into `24 B` compact glyph packing.
 pub(super) const MAX_INLINE_LAYER_DEPTH: usize = 32;
 
 const _: () = {
-    assert!(STYLE_HASH_SLOTS.is_power_of_two());
-    assert!(COMPACT_MAX_STYLES < EMPTY_SLOT as usize);
     assert!(MAX_INLINE_LAYER_DEPTH <= u8::MAX as usize);
 };
 
@@ -63,92 +55,6 @@ pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
         && inst.radii[3] == 0.0
 }
 
-#[inline]
-fn hash_style_key(key: &GlyphStyleKey) -> usize {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let pack = |a: u32, b: u32| (u64::from(a) << 32) | u64::from(b);
-    let mut h = pack(key.fill[0], key.fill[1]).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pack(key.fill[2], key.fill[3])).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pack(key.clip[0], key.clip[1])).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pack(key.clip[2], key.clip[3])).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pack(key.fade[0], key.fade[1])).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ pack(key.fade[2], key.fade[3])).wrapping_mul(K);
-    h = (h.rotate_left(5) ^ u64::from(key.gamma)).wrapping_mul(K);
-    ((h ^ (h >> 32)) as usize) & STYLE_HASH_MASK
-}
-
-/// Zero-allocation stack index over one 64-entry `CompactStyleBlock` combining a 1-slot MRU fast
-/// path with a 128-entry open-addressed hash table (eliminating the linear 64-entry scan).
-struct StyleBlockTable {
-    keys: [GlyphStyleKey; COMPACT_MAX_STYLES],
-    hash: [u8; STYLE_HASH_SLOTS],
-    len: usize,
-    mru: u8,
-}
-
-impl StyleBlockTable {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            keys: [GlyphStyleKey::ZERO; COMPACT_MAX_STYLES],
-            hash: [EMPTY_SLOT; STYLE_HASH_SLOTS],
-            len: 0,
-            mru: EMPTY_SLOT,
-        }
-    }
-
-    fn from_styles(styles: &[CompactGlyphStyle]) -> Self {
-        let mut table = Self::new();
-        for style in styles.iter().take(COMPACT_MAX_STYLES) {
-            let key = style.to_key();
-            let _ = table.insert_unchecked(key);
-        }
-        table
-    }
-
-    #[inline]
-    fn reset(&mut self) {
-        self.hash.fill(EMPTY_SLOT);
-        self.len = 0;
-        self.mru = EMPTY_SLOT;
-    }
-
-    #[inline]
-    fn find(&mut self, key: GlyphStyleKey) -> Option<u32> {
-        let mru = self.mru as usize;
-        if mru < self.len && self.keys[mru] == key {
-            return Some(mru as u32);
-        }
-        let mut slot = hash_style_key(&key);
-        loop {
-            let entry = self.hash[slot];
-            if entry == EMPTY_SLOT {
-                return None;
-            }
-            let idx = entry as usize;
-            if self.keys[idx] == key {
-                self.mru = entry;
-                return Some(idx as u32);
-            }
-            slot = (slot + 1) & STYLE_HASH_MASK;
-        }
-    }
-
-    #[inline]
-    fn insert_unchecked(&mut self, key: GlyphStyleKey) -> u32 {
-        let idx = self.len;
-        self.keys[idx] = key;
-        self.len += 1;
-        let idx_u8 = idx as u8;
-        self.mru = idx_u8;
-        let mut slot = hash_style_key(&key);
-        while self.hash[slot] != EMPTY_SLOT {
-            slot = (slot + 1) & STYLE_HASH_MASK;
-        }
-        self.hash[slot] = idx_u8;
-        idx as u32
-    }
-}
 
 /// Explicit LCD-eligibility sync basis recorded when a [`CompactGlyphPlan`] was last evaluated
 /// for the current instance stream.
@@ -311,18 +217,38 @@ impl CompactGlyphPlan {
             self.pack_with_lcd(instances, allow_lcd);
             return 0;
         }
+        let meta_ok = self.runs.len() == self.run_block_lens.len()
+            && self.runs.len() == self.run_inline_depth.len();
         let effective_dirty = first_dirty.min(self.packed_len).min(instances.len());
         // Only runs strictly before `effective_dirty` are immune to boundary merges or style
         // absorption with a changed instance at `effective_dirty`.
-        let keep_runs = if effective_dirty == 0
-            || self.runs.len() != self.run_block_lens.len()
-            || self.runs.len() != self.run_inline_depth.len()
-        {
+        let mut keep_runs = if effective_dirty == 0 || !meta_ok {
             0
         } else {
             self.runs
                 .partition_point(|r| (r.wide_end as usize) < effective_dirty)
         };
+        let can_reclip = meta_ok
+            && self.packed_len == instances.len()
+            && keep_runs < self.runs.len()
+            && self.glyphs.len() == self.uploaded_glyph_count()
+            && !self.styles.is_empty();
+        if can_reclip {
+            let prefix_ok = keep_runs == 0 || {
+                let last = self.runs[keep_runs - 1];
+                let rg = (last.compact_start as usize) + (last.len() as usize);
+                let bl = self.run_block_lens[keep_runs - 1] as usize;
+                let bb = (last.style_block as usize) * COMPACT_MAX_STYLES;
+                rg <= self.glyphs.len()
+                    && bl <= COMPACT_MAX_STYLES
+                    && (self.run_inline_depth[keep_runs - 1] as usize) <= MAX_INLINE_LAYER_DEPTH
+                    && bb + bl <= self.styles.len()
+                    && (last.wide_end as usize) <= instances.len()
+            };
+            if prefix_ok {
+                keep_runs = self.try_reclip_runs(instances, keep_runs, allow_lcd);
+            }
+        }
         if keep_runs == 0 {
             self.pack_with_lcd(instances, allow_lcd);
             return 0;
@@ -374,6 +300,130 @@ impl CompactGlyphPlan {
         self.packed_len = instances.len();
         self.packed_allow_lcd = allow_lcd;
         retained_glyphs
+    }
+
+    /// Attempts to retain subsequent same-length runs whose glyph geometry and atlas origins stay
+    /// bit-identical by updating `self.styles` (and `run.unfaded`) in place under a strict 1-to-1
+    /// bijection per `StyleBlockTable`. Commits only at safe non-merging run boundaries and fails
+    /// closed whenever any glyph diverges, collides, shifts, or changes eligibility.
+    fn try_reclip_runs(&mut self, instances: &[Instance], keep_runs: usize, allow_lcd: bool) -> usize {
+        let mut committed = keep_runs;
+        let (mut cursor, mut cur_block, mut inline_depth, mut running_glyphs, mut cur_table, mut prev_run) =
+            if keep_runs == 0 {
+                (0usize, 0u32, 0usize, 0usize, StyleBlockTable::new(), None)
+            } else {
+                let last = self.runs[keep_runs - 1];
+                let base = (last.style_block as usize) * COMPACT_MAX_STYLES;
+                let blen = self.run_block_lens[keep_runs - 1] as usize;
+                (
+                    last.wide_end as usize,
+                    last.style_block,
+                    self.run_inline_depth[keep_runs - 1] as usize,
+                    (last.compact_start as usize) + (last.len() as usize),
+                    StyleBlockTable::from_styles(&self.styles[base..base + blen]),
+                    Some(last),
+                )
+            };
+        let mut last_safe = true;
+        for ri in keep_runs..self.runs.len() {
+            let r = self.runs[ri];
+            let (ws, we, cs) = (r.wide_start as usize, r.wide_end as usize, r.compact_start as usize);
+            let rlen = we.saturating_sub(ws);
+            let r_blen = self.run_block_lens[ri] as usize;
+            let new_block = ri > 0 && r.style_block == cur_block + 1;
+            let block_base = (r.style_block as usize) * COMPACT_MAX_STYLES;
+            let start_blen = if new_block { 0 } else { cur_table.len };
+            if ws < cursor
+                || rlen < MIN_COMPACT_GLYPH_RUN
+                || we > instances.len()
+                || cs != running_glyphs
+                || cs + rlen > self.glyphs.len()
+                || r_blen < start_blen
+                || r_blen > COMPACT_MAX_STYLES
+                || block_base + r_blen > self.styles.len()
+                || (!new_block && r.style_block != cur_block)
+            {
+                break;
+            }
+            if !last_safe {
+                if !(ws == cursor && new_block && prev_run.is_some_and(|p| p.page == r.page && p.is_lcd == r.is_lcd)) {
+                    break;
+                }
+            } else if !super::scan_reclip_gap(instances, cursor, ws, allow_lcd, r.page, r.is_lcd, &mut inline_depth) {
+                break;
+            }
+            if inline_depth != self.run_inline_depth[ri] as usize {
+                break;
+            }
+            let mut next_table_storage = None;
+            let (mut prev_tbl, active_tbl): (Option<&mut StyleBlockTable>, &mut StyleBlockTable) =
+                if new_block {
+                    (Some(&mut cur_table), next_table_storage.insert(StyleBlockTable::new()))
+                } else {
+                    (None, &mut cur_table)
+                };
+            let (mut run_unfaded, mut run_ok) = (true, true);
+            for rel in 0..rlen {
+                let (inst, g) = (&instances[ws + rel], self.glyphs[cs + rel]);
+                if inst.params[1].to_bits() != KIND_GLYPH_BITS
+                    || inst.rect.map(f32::to_bits) != g.rect.map(f32::to_bits)
+                {
+                    run_ok = false;
+                    break;
+                }
+                let Some((key, is_lcd)) =
+                    classify_glyph_instance(inst, Some(r.page)).eligible_style(allow_lcd)
+                else {
+                    run_ok = false;
+                    break;
+                };
+                if is_lcd != r.is_lcd
+                    || inst.uv[0] as u16 != g.uv_origin[0]
+                    || inst.uv[1] as u16 != g.uv_origin[1]
+                {
+                    run_ok = false;
+                    break;
+                }
+                let s = g.style_index as usize;
+                if let Some(found) = active_tbl.find(key) {
+                    if found as usize != s {
+                        run_ok = false;
+                        break;
+                    }
+                } else if s == active_tbl.len
+                    && s < r_blen
+                    && prev_tbl.as_deref_mut().is_none_or(|pt| pt.find(key).is_none())
+                {
+                    let _ = active_tbl.insert_unchecked(key);
+                    self.styles[block_base + s] = CompactGlyphStyle::from_key(key);
+                } else {
+                    run_ok = false;
+                    break;
+                }
+                run_unfaded &= key.fade == [0; 4];
+            }
+            if !run_ok || active_tbl.len != r_blen {
+                break;
+            }
+            if let Some(nt) = next_table_storage {
+                cur_table = nt;
+                cur_block = r.style_block;
+            }
+            self.runs[ri].unfaded = run_unfaded;
+            cursor = we;
+            running_glyphs = cs + rlen;
+            prev_run = Some(r);
+            last_safe = instances.get(we).is_none_or(|next| {
+                next.params[1].to_bits() != KIND_GLYPH_BITS
+                    || classify_glyph_instance(next, Some(r.page))
+                        .eligible_style(allow_lcd)
+                        .is_none_or(|(_, lcd)| lcd != r.is_lcd)
+            });
+            if last_safe {
+                committed = ri + 1;
+            }
+        }
+        committed
     }
 
     fn pack_tail(

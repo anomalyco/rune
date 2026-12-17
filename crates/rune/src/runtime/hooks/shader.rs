@@ -18,6 +18,7 @@ pub(in crate::runtime) struct ShaderHooks {
         fn(&mut crate::render::Renderer, &crate::render::Gpu, &mut RuntimeCore) -> bool,
     pub(in crate::runtime) watch_shaders:
         fn(&mut crate::render::Renderer, &crate::render::Gpu, &mut RuntimeCore),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) set_sync: fn(&mut crate::render::Renderer, bool),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) set_prewarm_shaders:
@@ -107,7 +108,7 @@ pub(crate) fn register_shader() {
 #[cold]
 #[inline(never)]
 fn register_shader_cold() {
-    crate::gpu::register_metal_wgsl_compiler();
+    crate::gpu::register_wgsl_compiler();
     SHADER_HOOK.register(ShaderHooks {
         emit_layer: paint::content::shader::emit_element_shader_layer,
         flush_statuses: flush_element_shader_statuses_impl,
@@ -123,7 +124,14 @@ fn register_shader_cold() {
 /// in this process.
 #[inline(always)]
 pub(in crate::runtime) fn shader() -> Option<&'static ShaderHooks> {
-    SHADER_HOOK.get()
+    if let Some(h) = SHADER_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_SHADER.load(std::sync::atomic::Ordering::Relaxed) {
+        register_shader_cold();
+        return SHADER_HOOK.get();
+    }
+    None
 }
 
 #[inline]
@@ -166,6 +174,7 @@ pub(crate) fn watch_element_shaders(
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn set_sync_element_shaders(renderer: &mut crate::render::Renderer, sync: bool) {
     if let Some(h) = shader() {

@@ -1,0 +1,1 @@
+- Fix Win32 `uxtheme.dll` ordinal 132 (`ShouldAppsUseDarkMode`) FFI undefined behavior in `rune-window` by reading its raw `u8` return byte instead of Rust `bool` and masking bit 0 (`(raw & 1) != 0`), preventing invalid-`bool` UB and false dark-mode detection when bits 1..=7 are unmasked.

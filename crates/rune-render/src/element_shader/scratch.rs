@@ -5,6 +5,19 @@ use std::mem::size_of;
 use super::abi::{MAX_SHADER_TEXTURES, UniformBlock};
 use super::{Cache, CompileState, ElementShaderDraw};
 
+#[inline]
+pub(super) fn clamp_viewport(size: [f32; 2], max_w: u32, max_h: u32) -> Option<[f32; 2]> {
+    if !size[0].is_finite() || !size[1].is_finite() || size[0] <= 0.0 || size[1] <= 0.0 {
+        return None;
+    }
+    let vw = size[0].min(max_w as f32);
+    let vh = size[1].min(max_h as f32);
+    if !(vw > 0.0 && vh > 0.0) {
+        return None;
+    }
+    Some([vw, vh])
+}
+
 impl Cache {
     fn create_bind_group(
         &self,
@@ -109,9 +122,11 @@ impl Cache {
         else {
             return;
         };
-        if scratch.size[0] <= 0.0 || scratch.size[1] <= 0.0 {
+        let dst_tex = destination.texture();
+        // Layer destination targets are single-mip (`rune_gpu::TextureView` does not expose `base_mip_level`).
+        let Some([vw, vh]) = clamp_viewport(scratch.size, dst_tex.width(), dst_tex.height()) else {
             return;
-        }
+        };
         let bind_group = scratch.tex_bind_group.as_ref().unwrap_or(&scratch.base_bind_group);
         let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
             label: Some("element shader"),
@@ -126,7 +141,7 @@ impl Cache {
             })],
             ..Default::default()
         });
-        pass.set_viewport(0.0, 0.0, scratch.size[0], scratch.size[1], 0.0, 1.0);
+        pass.set_viewport(0.0, 0.0, vw, vh, 0.0, 1.0);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
@@ -240,7 +255,7 @@ impl Scratch {
             std::array::from_fn(|i| {
                 let (page, _) = target_bound[i]?;
                 let (tex, _) = images.get(page)?.as_ref()?;
-                Some(tex.create_view(&Default::default()))
+                Some(crate::pipelines::descriptors::sampled_image_view_mip(tex, 0))
             });
         let tex_views = std::array::from_fn(|i| owned_views[i].as_ref().unwrap_or(&cache.empty_view));
         self.tex_bind_group = Some(cache.create_bind_group(device, &self.view, &self.uniforms, tex_views));

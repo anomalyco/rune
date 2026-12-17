@@ -451,59 +451,61 @@ fn macos_off_main_thread_reads_atomic_cache_without_locking_or_upgrading_window(
 #[test]
 #[allow(unsafe_code)]
 fn macos_miniaturize_observer_tracks_notifications_and_unregisters_on_drop() {
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSNotificationCenter, NSObject, NSString};
+    use rune_objc::foundation::{NSNotificationCenter, NSObject};
+    use rune_objc::{AnyObject, NSString, autoreleasepool};
 
-    let center = NSNotificationCenter::new();
-    let this_win = NSObject::new();
-    let other_win = NSObject::new();
-    let this_obj: &AnyObject = &this_win;
-    let other_obj: &AnyObject = &other_win;
+    autoreleasepool(|| {
+        let center = NSNotificationCenter::new();
+        let this_win = NSObject::new();
+        let other_win = NSObject::new();
+        let this_obj = this_win.as_any_object();
+        let other_obj = other_win.as_any_object();
 
-    let handle = WindowHandle::new("mac-obs");
-    let weak = Arc::downgrade(&handle.native);
-    let observer = crate::platform::macos::MiniaturizeObserver::from_center(
-        center.clone(),
-        this_obj,
-        Arc::new(move |minimized| {
-            if let Some(native) = weak.upgrade() {
-                native
-                    .minimized
-                    .store(encode_minimized(Some(minimized)), Ordering::Release);
-            }
-        }),
-    );
+        let handle = WindowHandle::new("mac-obs");
+        let weak = Arc::downgrade(&handle.native);
+        let observer = crate::platform::macos::MiniaturizeObserver::from_center(
+            center.clone(),
+            this_obj,
+            Arc::new(move |minimized| {
+                if let Some(native) = weak.upgrade() {
+                    native
+                        .minimized
+                        .store(encode_minimized(Some(minimized)), Ordering::Release);
+                }
+            }),
+        );
 
-    let post = |name: &str, object: &AnyObject| {
-        let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a local `NSNotificationCenter` and `object` is live for the call.
-        unsafe { center.postNotificationName_object(&ns_name, Some(object)) };
-    };
+        let post = |name: &str, object: &AnyObject| {
+            let ns_name = NSString::from_str(name);
+            // SAFETY: `center` is a local `NSNotificationCenter` and `object` is live for the call.
+            unsafe { center.post_notification_name(&ns_name, Some(object), None) };
+        };
 
-    // Unrelated window notifications are ignored.
-    post("NSWindowDidMiniaturizeNotification", other_obj);
-    assert_eq!(
-        decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
-        None
-    );
+        // Unrelated window notifications are ignored.
+        post("NSWindowDidMiniaturizeNotification", other_obj);
+        assert_eq!(
+            decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
+            None
+        );
 
-    // Target window miniaturize/deminiaturize updates cache atomically.
-    post("NSWindowDidMiniaturizeNotification", this_obj);
-    assert_eq!(
-        decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
-        Some(true)
-    );
-    post("NSWindowDidDeminiaturizeNotification", this_obj);
-    assert_eq!(
-        decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
-        Some(false)
-    );
+        // Target window miniaturize/deminiaturize updates cache atomically.
+        post("NSWindowDidMiniaturizeNotification", this_obj);
+        assert_eq!(
+            decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
+            Some(true)
+        );
+        post("NSWindowDidDeminiaturizeNotification", this_obj);
+        assert_eq!(
+            decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
+            Some(false)
+        );
 
-    // Dropping the observer unregisters cleanly before NSWindow teardown.
-    drop(observer);
-    post("NSWindowDidMiniaturizeNotification", this_obj);
-    assert_eq!(
-        decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
-        Some(false)
-    );
+        // Dropping the observer unregisters cleanly before NSWindow teardown.
+        drop(observer);
+        post("NSWindowDidMiniaturizeNotification", this_obj);
+        assert_eq!(
+            decode_minimized(handle.native.minimized.load(Ordering::Acquire)),
+            Some(false)
+        );
+    });
 }

@@ -25,10 +25,12 @@ use super::super::{Kind, MediaSource, Meta};
 use rune_core::time::Instant;
 use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
-use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_DECODER, ID3D11Texture2D};
-use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::core::Interface;
+use super::still::ComGuard;
+use crate::win_com::mf::{
+    IMFDXGIBuffer, IMFMediaSource, IMFSample, MF_SOURCE_READER_ANY_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+};
+use rune_gpu::win_com::{ComInterface, D3D11_BIND_DECODER, DxWrapper, ID3D11Texture2D};
 
 /// Pictures decoded ahead of the one on screen.
 const AHEAD: usize = 3;
@@ -86,13 +88,8 @@ pub(super) fn start(job: Job) -> Arc<Pipe> {
     let pipe = Pipe::new(Inbox { looping: job.looping, sound: job.sound, touched: Some(rune_core::time::now()), ..Inbox::default() });
     let thread_pipe = pipe.clone();
     let spawned = std::thread::Builder::new().name("rune-video-decode".into()).spawn(move || {
-        // SAFETY: COM for this thread, matched below.
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let _com = ComGuard::enter();
         run(&thread_pipe, job);
-        if com {
-            // SAFETY: matches the initialisation above; every COM object of this thread is gone.
-            unsafe { CoUninitialize() };
-        }
     });
     if spawned.is_err() {
         pipe.lock().news.push(News::Failed("couldn't start a video decoder thread".into()));
@@ -240,12 +237,22 @@ impl Decoder {
             let (device, t_device) = device.and_then(|d| d.join().ok()).unwrap_or((None, 0));
             (device, source, t_device)
         });
-        let source = source?;
+        struct SourceShutdownGuard(Option<IMFMediaSource>);
+        impl Drop for SourceShutdownGuard {
+            fn drop(&mut self) {
+                if let Some(s) = self.0.take() {
+                    // SAFETY: `s` is owned by this guard and was not transferred to `mf::open`.
+                    unsafe { s.Shutdown() }.ok();
+                }
+            }
+        }
+        let mut source = SourceShutdownGuard(Some(source?));
         let t_source = us(t0);
         rune_core::marks::mark("video.device");
         // Software decoding still uploads its pictures from this thread, not the UI's.
         let manager = device.as_ref().filter(|_| !software).map(|d| d.manager(lib)).transpose()?;
         let decode = manager.as_ref().map_or(Decode::Cpu, Decode::Gpu);
+        let source = source.0.take().expect("source guard remains armed until mf::open");
         let mut opened = mf::open(lib, source, job.kind, decode, true)?;
         let t_reader = us(t0);
         let duration = opened.duration;
@@ -679,7 +686,7 @@ impl Decoder {
             sample.GetBufferByIndex(0).ok().and_then(|b| b.cast::<IMFDXGIBuffer>().ok()).and_then(|b| {
                 let mut raw = std::ptr::null_mut();
                 b.GetResource(&ID3D11Texture2D::IID, &mut raw).ok()?;
-                Some((ID3D11Texture2D::from_raw(raw), b.GetSubresourceIndex().ok()?))
+                Some((ID3D11Texture2D::from_raw_opt(raw)?, b.GetSubresourceIndex().ok()?))
             })
         };
         // Rune replaced its device (a lost one, a driver update): the ring's textures and fences

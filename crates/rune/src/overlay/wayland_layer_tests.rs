@@ -1,7 +1,7 @@
 use super::*;
 use crate::overlay::app::Overlay;
 use crate::overlay::{OverlayOptions, OverlaySpec, Placement};
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::{Align, ContentSizing, Cx, El, OverlayPlacement, ScreenEdge, col, el, text};
 
 #[test]

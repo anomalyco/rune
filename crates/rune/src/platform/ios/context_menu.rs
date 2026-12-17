@@ -225,6 +225,7 @@ fn plan_sections(
                     });
                 }
             }
+            _ => {}
         }
     }
     if !current.is_empty() {

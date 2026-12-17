@@ -9,15 +9,14 @@ use winit::window::Window;
 pub(crate) struct DropPointer {
     /// A connection kept for the drag, so sampling 60 times a second doesn't reconnect.
     #[cfg(x11)]
-    x11: Option<(x11rb::rust_connection::RustConnection, u32)>,
+    x11: Option<(rune_core::linux_x11::XcbConn, u32)>,
 }
 
 impl DropPointer {
     pub(crate) fn new() -> Self {
         #[cfg(x11)]
         return Self {
-            x11: x11rb::connect(None).ok().and_then(|(c, screen)| {
-                use x11rb::connection::Connection as _;
+            x11: rune_core::linux_x11::connect(None).ok().and_then(|(c, screen)| {
                 let root = c.setup().roots.get(screen)?.root;
                 Some((c, root))
             }),
@@ -33,13 +32,17 @@ impl DropPointer {
     }
 
     /// The pointer over `window`'s content, in window points.
+    #[cfg_attr(target_os = "macos", allow(unsafe_code))]
     pub(crate) fn sample_window(&self, window: &Window) -> Option<(f32, f32)> {
         #[cfg(target_os = "macos")]
         {
             let view = crate::platform::macos::content_view(window)?;
             let ns = view.window()?;
-            let p = view.convertPoint_fromView(ns.mouseLocationOutsideOfEventStream(), None);
-            let y = if view.isFlipped() { p.y } else { view.bounds().size.height - p.y };
+            // SAFETY: `ns` is a live `NSWindow` on the main thread.
+            let win_pt: rune_objc::NSPoint =
+                unsafe { rune_objc::msg_send![&*ns, mouseLocationOutsideOfEventStream] };
+            let p = view.convert_point_from_view(win_pt, None);
+            let y = if view.is_flipped() { p.y } else { view.bounds().size.height - p.y };
             return Some((p.x as f32, y as f32));
         }
         #[cfg(target_os = "windows")]
@@ -49,7 +52,6 @@ impl DropPointer {
         }
         #[cfg(x11)]
         {
-            use x11rb::protocol::xproto::ConnectionExt as _;
             let (c, root) = self.x11.as_ref()?;
             let p = c.query_pointer(*root).ok()?.reply().ok()?;
             return p.same_screen.then(|| screen_to_window(window, (i32::from(p.root_x), i32::from(p.root_y)))).flatten();

@@ -16,7 +16,8 @@ pub(crate) mod pattern;
 
 #[cfg(feature = "svg")]
 pub(super) mod exec {
-    use zeno::{Scratch, Transform};
+    use crate::aaa::Scratch;
+use crate::geom::Transform;
 
     use crate::blit::layer::{apply_rect_clip, compute_layer_rect, draw_image};
     use crate::blit::mask::{apply_clip_plan, apply_rendered_mask};
@@ -25,6 +26,7 @@ pub(super) mod exec {
     use crate::blit::pixmap::{BlendMode, Pixmap};
     use crate::compile::shapes::concat_tf;
     use crate::compile::{ClipPlan, CompiledSvg, DrawCmd, FillStyle, FilterPlan, MaskPlan, StrokeStyle};
+    use crate::filter::blur::try_new_pixmap;
     use crate::filter::{FilterExecState, FilterStep};
     use crate::limits::{CompileBudget, SvgError};
     use crate::path_stroke::dash::DashScratch;
@@ -62,6 +64,7 @@ pub(super) mod exec {
         pub(super) prepared: PreparedPattern,
         pub(super) mask: Vec<u8>,
         pub(super) mask_bytes: u64,
+        pub(super) rect: [u32; 4],
         /// If `Some`, the second pass of `DrawPath` (either stroke after fill, or fill after stroke)
         /// still needs to run once the pattern pass completes.
         pub(super) second_pass: Option<SecondPass<'a>>,
@@ -177,7 +180,7 @@ pub(super) mod exec {
                         let sampler = PatternSampler::from_tile(pending.prepared, result_pm);
                         let parent = sessions.last_mut().expect("parent session");
                         let layer = parent.stack.last_mut().expect("active layer");
-                        composite_pattern_mask(&mut layer.pixmap, &pending.mask, &sampler);
+                        composite_pattern_mask(&mut layer.pixmap, &pending.mask, pending.rect, &sampler);
                         drop(sampler);
                         budget.release_bytes(result_charge);
                         drop(pending.mask);
@@ -337,6 +340,7 @@ pub(super) mod exec {
                             rc,
                             concat_tf(frame.layer_tf, rtf),
                             &mut pools.scratch,
+                            &mut pools.mask_buf,
                         );
                     }
                     // Spec order (SVG 1.1 / Filter Effects): Filter -> ClipPath -> Mask -> Composite!
@@ -532,11 +536,25 @@ pub(super) mod exec {
                 Ok(filtered_pm) => {
                     pop.pm = filtered_pm;
                 }
-                Err((paused_fs, FilterStep::NeedSubRender { cmds, width, height, layer_tf, vp })) => {
-                    let charge = budget.charge_pixmap(width, height)?;
-                    let Some(pm) = Pixmap::new(width, height) else {
-                        budget.release_bytes(charge);
-                        return Err(SvgError::new("SVG filter image buffer is empty"));
+                Err((mut paused_fs, FilterStep::NeedSubRender { cmds, width, height, layer_tf, vp })) => {
+                    let charge = match budget.charge_pixmap(width, height) {
+                        Ok(charge) => charge,
+                        Err(e) => {
+                            paused_fs.release_all_extra(budget);
+                            drop(paused_fs);
+                            budget.release_bytes(pop.charged_bytes);
+                            return Err(e);
+                        }
+                    };
+                    let pm = match try_new_pixmap(width, height) {
+                        Ok(pm) => pm,
+                        Err(e) => {
+                            paused_fs.release_all_extra(budget);
+                            drop(paused_fs);
+                            budget.release_bytes(charge);
+                            budget.release_bytes(pop.charged_bytes);
+                            return Err(e);
+                        }
                     };
                     pop.filter_state = Some(paused_fs);
                     return Ok(Some(RenderSession {
@@ -579,10 +597,10 @@ pub(super) mod exec {
             let mw = pop.pm.width();
             let mh = pop.pm.height();
             let mcharge = budget.charge_pixmap(mw, mh)?;
-            let Some(mpm) = Pixmap::new(mw, mh) else {
+            let Ok(mpm) = try_new_pixmap(mw, mh) else {
                 budget.release_bytes(mcharge);
                 budget.release_bytes(pop.charged_bytes);
-                return Err(SvgError::new("SVG mask buffer is empty"));
+                return Err(SvgError::new("SVG mask buffer allocation failed"));
             };
             let mtf = pop.layer_tf;
             let mvp = parent_session.vp;
@@ -625,3 +643,6 @@ pub(super) mod exec {
 
 #[cfg(feature = "svg")]
 pub(crate) use exec::render_compiled;
+
+#[cfg(all(test, feature = "svg"))]
+mod tests;

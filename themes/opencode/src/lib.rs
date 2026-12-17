@@ -26,10 +26,10 @@ pub use provider_icons::register_provider_icons_json;
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
+use rune_json::{Document, Node};
 use rune_kit_core::{
     Elevation, Glyphs, Kit, KitExtensions, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
 };
-use serde_json::Value;
 
 /// Error returned when a runtime icon pack JSON payload is malformed or references an unknown icon.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,14 +67,14 @@ pub const FAMILIES: (&str, &str) = ("Inter", "IBM Plex Mono");
 pub fn theme(dark: bool) -> &'static Theme {
     static DARK: OnceLock<Theme> = OnceLock::new();
     static LIGHT: OnceLock<Theme> = OnceLock::new();
-    let load = || Theme::from_value(document(), dark).unwrap_or_else(|e| panic!("{e}"));
+    let load = || Theme::from_json(THEME, dark).unwrap_or_else(|e| panic!("{e}"));
     if dark { DARK.get_or_init(load) } else { LIGHT.get_or_init(load) }
 }
 
-/// `theme.json`, parsed once for both appearances and the kit's shadows.
-fn document() -> &'static Value {
-    static DOC: OnceLock<Value> = OnceLock::new();
-    DOC.get_or_init(|| serde_json::from_str(THEME).expect("theme.json"))
+/// `theme.json`, parsed once into a zero-copy tape for the kit's shadows.
+fn document() -> &'static Document<'static> {
+    static DOC: OnceLock<Document<'static>> = OnceLock::new();
+    DOC.get_or_init(|| rune_json::parse(THEME).expect("theme.json"))
 }
 
 /// The brand's hot colour for one appearance: ember step 9, for marks like a logo or a
@@ -184,10 +184,10 @@ fn build(dark: bool) -> Kit {
     };
     let blend = v("background-bg-base");
     let solve = |x: Color| rune::theme::for_blend(x, blend);
-    let data = document();
     let mode = if dark { "dark" } else { "light" };
+    let shadows = document().root().get("shadows").and_then(|s| s.get(mode));
     let sh = |n: &str| {
-        let Some(src) = data["shadows"][mode][n].as_str() else { missing_shadow(mode, n) };
+        let Some(src) = shadows.and_then(|s| s.get(n)).and_then(Node::as_str) else { missing_shadow(mode, n) };
         css::box_shadows(src, solve)
     };
     let opaque = |n: &str| t.color(n).alpha(1.0);

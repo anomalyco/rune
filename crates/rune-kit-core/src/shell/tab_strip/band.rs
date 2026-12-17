@@ -49,6 +49,20 @@ fn inferred_rtl_from_layout(list_key: &str, scroll_key: &str) -> Option<bool> {
     (left_err != right_err).then_some(right_err < left_err)
 }
 
+/// Resolves whether a horizontal strip lays out right-to-left, preferring unambiguous unscrolled
+/// Taffy geometry before the viewport's reported `ScrollPos::direction`.
+pub(super) fn resolve_rtl_x(
+    list_key: &str,
+    scroll_key: &str,
+    vertical: bool,
+    auto: &auto_scroll::View,
+) -> bool {
+    !vertical
+        && inferred_rtl_from_layout(list_key, scroll_key)
+            .or_else(|| auto_scroll::reported_rtl(auto))
+            .unwrap_or(false)
+}
+
 /// The stretch of the strip whose tabs are built, in points along it from its first tab: the
 /// intersection of `scroll_key`'s window-space span with `[0.0, win_axis]` relative to
 /// `list_key`'s window-space origin (or physical right edge under horizontal RTL), quantized to
@@ -59,12 +73,12 @@ pub(super) fn band(
     list_key: &str,
     scroll_key: &str,
     vertical: bool,
-    reported_rtl: Option<bool>,
+    auto: &auto_scroll::View,
     step: f32,
     fallback: f32,
 ) -> (f32, f32) {
     let a = usize::from(vertical);
-    let rtl_x = !vertical && inferred_rtl_from_layout(list_key, scroll_key).or(reported_rtl).unwrap_or(false);
+    let rtl_x = resolve_rtl_x(list_key, scroll_key, vertical, auto);
     let win_axis = if vertical { rune::memo::window_height() } else { rune::memo::window_width() }
         .filter(|&v| v > 0.0);
     let scroll_span = rune::memo::window_layout_with(scroll_key, move |w| {
@@ -104,10 +118,29 @@ pub(super) fn landing_slot(
     point: [f32; 2],
     auto: &auto_scroll::View,
     vertical: bool,
+    rtl_x: bool,
 ) -> usize {
-    let a = usize::from(vertical);
-    let along = point[a] - auto_scroll::rect(auto)[a] + auto_scroll::offset(auto, vertical);
+    let along = auto_scroll::along_at_point(auto, point, vertical, rtl_x);
     rune_headless::tab_strip::landing_slot_along(pitches, room, pinned, along)
+}
+
+/// Total vertical extent of a strip's list used as `flex-basis` on the internal vertical
+/// `.scroll(..)` viewport alone (always inside a column wrapper, never on the strip root or scrim
+/// wrapper). Unbounded `MaxContent` ancestors (such as an outer scroll container's content column)
+/// receive the full height instead of collapsing the scroll viewport to 0 pt, while the root keeps
+/// `flex-basis: 0` from `.grow(1.0)` so horizontal parents never interpret content height as width
+/// and bounded columns share space without starving growing siblings.
+pub(super) fn vertical_content_height(
+    pitches: &[f32],
+    room: &[f32],
+    gap: f32,
+    incoming: f32,
+    fade: f32,
+) -> f32 {
+    let tabs: f32 = pitches.iter().copied().sum();
+    let extra: f32 = room.iter().copied().sum();
+    let edge_gap = if pitches.iter().any(|&p| p > 0.0) { gap } else { 0.0 };
+    (tabs + extra + incoming - edge_gap + fade).max(0.0)
 }
 
 /// Attaches edge feathering to a vertical tab strip's scroll viewport. When `base` is opaque
@@ -156,4 +189,56 @@ pub(super) fn wrap_vertical_scrims(scroll: El, scroll_key: &str, fade: f32, base
         .child(scroll)
         .child(top_scrim)
         .child(bottom_scrim)
+}
+
+/// Wraps a vertical tab strip's scroll viewport with edge scrims and an optional scroll bar.
+pub(super) fn wrap_vertical_scroll(
+    scroll: El,
+    scroll_key: &str,
+    fade: f32,
+    base: Color,
+    bar: Option<crate::ScrollBarStyle>,
+) -> El {
+    let uses_scrim_wrapper = fade > 0.0 && base.a >= 1.0;
+    match (uses_scrim_wrapper, bar) {
+        (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
+            wrap_vertical_scrims(vp, scroll_key, fade, base)
+        }),
+        (true, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+        (false, Some(style)) => {
+            crate::ScrollBar::scroll_bar_styled(wrap_vertical_scrims(scroll, scroll_key, fade, base), style)
+        }
+        (false, None) => wrap_vertical_scrims(scroll, scroll_key, fade, base),
+    }
+}
+
+/// Wraps a horizontal tab strip's scroll viewport with optional overflow chevrons and scroll bar.
+pub(super) fn wrap_horizontal_scroll(
+    scroll: El,
+    scroll_key: &str,
+    row_height: f32,
+    base: Color,
+    chevrons: bool,
+    bar: Option<crate::ScrollBarStyle>,
+    k: &crate::Kit,
+) -> El {
+    let bar = bar.map(|s| s.horizontal());
+    match (chevrons, bar) {
+        (true, Some(style)) => crate::scroll_bar::attach_in_wrapper(style, scroll_key, scroll, |vp| {
+            crate::ScrollOverflow::new(scroll_key.to_owned(), vp)
+                .fill(base)
+                .build(k)
+                .h(row_height)
+                .shrink()
+                .min_w(0.0)
+        }),
+        (true, None) => crate::ScrollOverflow::new(scroll_key.to_owned(), scroll)
+            .fill(base)
+            .build(k)
+            .h(row_height)
+            .shrink()
+            .min_w(0.0),
+        (false, Some(style)) => crate::ScrollBar::scroll_bar_styled(scroll, style),
+        (false, None) => scroll,
+    }
 }

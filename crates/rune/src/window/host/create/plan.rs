@@ -11,7 +11,7 @@ pub(in crate::window::host) struct WindowPlan {
     pub(in crate::window::host) launcher: bool,
     pub(in crate::window::host) visible: bool,
     pub(in crate::window::host) effective_theme: Option<winit::window::Theme>,
-    pub(in crate::window::host) chrome: crate::tooling::Chrome,
+    pub(in crate::window::host) chrome: crate::app::Chrome,
     pub(in crate::window::host) focus: bool,
     #[cfg(any(target_os = "windows", target_os = "macos", x11))]
     pub(in crate::window::host) open_as: crate::windows::OpenAs,
@@ -129,7 +129,7 @@ impl Host {
         attrs = apply_create_plan(attrs, plan, cfg!(target_os = "windows") || defer_show || x11_defer_show);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
-            attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::tooling::app_id());
+            attrs = crate::windows::apply_unix_app_id(attrs, self.app_id.as_deref(), crate::app::app_id());
             attrs = crate::platform::app_icon::with_icon(attrs);
             if self.float_on_open { attrs = float_on_open::fixed(attrs, &self.options, size); }
             // `monitor_at(UnderPointer)` selects the monitor under the pointer and falls back to

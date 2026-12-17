@@ -1,39 +1,43 @@
 //! Wayland protocol state, global registry bindings, and core `Dispatch` implementations.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use wayland_client::backend::ObjectId;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
-use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
-use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
-use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
-use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
-use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
-use wayland_protocols::xdg::shell::client::xdg_wm_base::XdgWmBase;
-use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_output::WlOutput;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_shm::WlShm;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use rune_core::linux_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
+use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
+use rune_core::linux_wayland::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1;
+use rune_core::linux_wayland::xdg::shell::client::xdg_wm_base::XdgWmBase;
+use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use rune_core::linux_wayland::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
 
-use crate::event::{DeviceEvents, Ime, WindowEvent};
+use crate::event::{DeviceEvents, WindowEvent};
 use crate::unix::EventSink;
 use crate::unix::poll_loop::{TimerId, TimerQueue};
 use crate::window::{AsyncRequestSerial, WindowId};
 
 use super::cursor::apply_pointer_cursor;
 use super::output::{OutputData, OutputInfo, remove_monitor, same_output, upsert_monitor};
-use super::seat::gestures::{PinchGestureData, cancel_pinch_gesture};
-use super::seat::{SeatData, SeatState};
+use super::seat::gestures::{PinchGestureData, PinchState};
+use super::seat::serial::WaylandSerialTracker;
+use super::seat::{
+    SeatData, SeatState, teardown_seat_keyboard, teardown_seat_pointer, teardown_seat_touch,
+};
 use super::window::WaylandWindowState;
 use super::logical_to_physical_rounded;
 
@@ -59,6 +63,21 @@ pub(crate) fn should_mark_dispatched(
     read_ok && (wake_on_wayland_read || has_events || has_redraws)
 }
 
+/// Returns the maximum clamped integer scale factor (`>= 1`) across a window's currently entered
+/// live outputs, or `None` when no live entered outputs remain.
+pub(crate) fn max_entered_output_scale(scales: impl IntoIterator<Item = i32>) -> Option<f64> {
+    scales.into_iter().map(|s| s.max(1)).max().map(f64::from)
+}
+
+/// Resets an active pinch gesture to [`PinchState::Idle`] when its target window closes, leaving
+/// gestures targeting other windows untouched.
+pub(crate) fn reset_pinch_for_window(data: &PinchGestureData, closed_id: WindowId) {
+    let mut guard = data.state.lock().unwrap();
+    if matches!(*guard, PinchState::Active { window_id, .. } if window_id == closed_id) {
+        *guard = PinchState::Idle;
+    }
+}
+
 /// Central mutable Wayland protocol state dispatched by `EventQueue<WaylandState>`.
 pub(crate) struct WaylandState {
     pub(crate) compositor: Option<WlCompositor>,
@@ -75,8 +94,11 @@ pub(crate) struct WaylandState {
     pub(crate) text_input_manager: Option<ZwpTextInputManagerV3>,
     pub(crate) xdg_activation: Option<XdgActivationV1>,
     pub(crate) toplevel_icon_manager: Option<XdgToplevelIconManagerV1>,
+    pub(crate) xdg_output_manager: Option<(u32, ZxdgOutputManagerV1)>,
 
     pub(crate) monitors: Arc<Mutex<Vec<OutputInfo>>>,
+    pub(crate) outputs_generation: Arc<AtomicU64>,
+    pub(crate) serial_tracker: Arc<Mutex<WaylandSerialTracker>>,
     pub(crate) seats: HashMap<ObjectId, SeatState>,
     pub(crate) windows: HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     pub(crate) closed_flags: HashMap<WindowId, Arc<AtomicBool>>,
@@ -107,7 +129,10 @@ impl WaylandState {
             text_input_manager: None,
             xdg_activation: None,
             toplevel_icon_manager: None,
+            xdg_output_manager: None,
             monitors: Arc::new(Mutex::new(Vec::new())),
+            outputs_generation: Arc::new(AtomicU64::new(1)),
+            serial_tracker: Arc::new(Mutex::new(WaylandSerialTracker::default())),
             seats: HashMap::new(),
             windows: HashMap::new(),
             closed_flags: HashMap::new(),
@@ -156,17 +181,27 @@ impl WaylandState {
                 }
                 if let Some(ptr) = seat.pointer.as_mut() {
                     if ptr.surface == Some(id) {
-                        ptr.surface = None;
+                        ptr.clear_surface_focus();
+                    }
+                }
+                seat.touch_points.retain(|_, tp| tp.window_id != id);
+                if let Some(pinch) = seat.pinch_gesture.as_ref() {
+                    if let Some(pdata) = pinch.data::<PinchGestureData>() {
+                        reset_pinch_for_window(pdata, id);
                     }
                 }
                 if let Some(ti) = seat.text_input.as_mut() {
-                    if ti.focused_window == Some(id) {
-                        ti.focused_window = None;
-                    }
+                    ti.on_window_closed(id);
                 }
             }
             if let Some(win) = self.windows.remove(&id) {
-                win.lock().unwrap().destroy_wayland_objects();
+                let surf_proto_id = {
+                    let mut guard = win.lock().unwrap();
+                    let pid = guard.wl_surface.id().protocol_id();
+                    guard.destroy_wayland_objects();
+                    pid
+                };
+                self.serial_tracker.lock().unwrap().on_surface_destroyed(surf_proto_id);
                 removed.push(win);
             }
         }
@@ -191,6 +226,7 @@ impl WaylandState {
                 visible,
                 scale,
                 ime_config_dirty,
+                ime_reset_pending,
                 ime_cursor_dirty,
                 ime_allowed,
                 ime_purpose,
@@ -199,6 +235,7 @@ impl WaylandState {
                 let mut st = win.lock().unwrap();
                 let cd = std::mem::take(&mut st.cursor_dirty);
                 let icd = std::mem::take(&mut st.ime_config_dirty);
+                let irp = std::mem::take(&mut st.ime_reset_pending);
                 let ird = std::mem::take(&mut st.ime_cursor_dirty);
                 (
                     cd,
@@ -206,6 +243,7 @@ impl WaylandState {
                     st.cursor_visible,
                     st.scale_factor,
                     icd,
+                    irp,
                     ird,
                     st.ime_allowed,
                     st.ime_purpose,
@@ -221,13 +259,14 @@ impl WaylandState {
                                     &ptr.pointer,
                                     ptr.shape_device.as_ref(),
                                     ptr.cursor_surface.as_ref(),
+                                    ptr.cursor_viewport.as_ref(),
                                     &mut ptr.cursor_buffer,
                                     self.shm.as_ref(),
                                     qh,
                                     serial,
                                     &cursor,
                                     visible,
-                                    scale.ceil() as i32,
+                                    scale,
                                 );
                             }
                         }
@@ -237,23 +276,22 @@ impl WaylandState {
             if ime_config_dirty {
                 for seat in self.seats.values_mut() {
                     if let Some(ti) = seat.text_input.as_mut() {
-                        if ti.focused_window == Some(wid) {
-                            let was_enabled = ti.enabled;
-                            ti.sync_for_window(ime_allowed, ime_purpose, ime_area);
-                            if ime_allowed && !was_enabled {
-                                self.events_sink
-                                    .push_window_event(WindowEvent::Ime(Ime::Enabled), wid);
-                            } else if !ime_allowed && was_enabled {
-                                self.events_sink
-                                    .push_window_event(WindowEvent::Ime(Ime::Disabled), wid);
+                        if ti.focused_window() == Some(wid) {
+                            for (target, ime) in ti.sync_for_window(
+                                ime_allowed,
+                                ime_reset_pending,
+                                ime_purpose,
+                                ime_area,
+                            ) {
+                                self.events_sink.push_window_event(WindowEvent::Ime(ime), target);
                             }
                         }
                     }
                 }
             } else if ime_cursor_dirty {
-                for seat in self.seats.values() {
-                    if let Some(ti) = seat.text_input.as_ref() {
-                        if ti.focused_window == Some(wid) {
+                for seat in self.seats.values_mut() {
+                    if let Some(ti) = seat.text_input.as_mut() {
+                        if ti.focused_window() == Some(wid) {
                             ti.update_cursor_rectangle(ime_area);
                         }
                     }
@@ -275,11 +313,61 @@ impl WaylandState {
                 return;
             }
             st.scale_factor = new_scale;
+            st.cursor_dirty = true;
             st.apply_viewport();
             st.size
         };
         let phys = logical_to_physical_rounded(size, new_scale);
         self.events_sink.push_scale_factor_changed(window_id, new_scale, phys);
+    }
+
+    /// Recomputes fallback integer scales from currently entered live outputs for windows that
+    /// have neither a `wp_fractional_scale_v1` scale nor a `wl_surface.preferred_buffer_scale`.
+    pub(crate) fn resync_entered_output_scales(&mut self) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let output_scales: Vec<(WlOutput, i32)> = {
+            let monitors = self.monitors.lock().unwrap();
+            monitors.iter().map(|m| (m.wl_output.clone(), m.committed_scale_factor)).collect()
+        };
+        let updates: Vec<(WindowId, f64)> = self
+            .windows
+            .iter()
+            .filter_map(|(&wid, win)| {
+                let st = win.lock().unwrap();
+                if st.has_fractional_scale
+                    || st.preferred_buffer_scale.is_some()
+                    || st.entered_outputs.is_empty()
+                {
+                    return None;
+                }
+                let scale = max_entered_output_scale(st.entered_outputs.iter().filter_map(|o| {
+                    output_scales.iter().find_map(|(mo, s)| (mo == o).then_some(*s))
+                }))?;
+                Some((wid, scale))
+            })
+            .collect();
+        for (wid, scale) in updates {
+            self.update_window_scale(wid, scale);
+        }
+    }
+
+    /// Removes a destroyed `wl_output` from every window's `entered_outputs` list and resyncs
+    /// fallback output scales when any window referenced it.
+    pub(crate) fn prune_removed_output(&mut self, removed: &WlOutput) {
+        let mut any_pruned = false;
+        for win in self.windows.values() {
+            let mut st = win.lock().unwrap();
+            let before = st.entered_outputs.len();
+            st.entered_outputs.retain(|o| o != removed);
+            if st.entered_outputs.len() != before {
+                any_pruned = true;
+            }
+        }
+        if any_pruned {
+            self.resync_entered_output_scales();
+        }
     }
 }
 
@@ -311,7 +399,17 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                         Some(registry.bind(name, version.min(1), qh, ()));
                 }
                 "wp_viewporter" => {
-                    state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+                    let vp: WpViewporter = registry.bind(name, version.min(1), qh, ());
+                    for seat in state.seats.values_mut() {
+                        if let Some(ptr) = seat.pointer.as_mut() {
+                            if ptr.cursor_viewport.is_none() {
+                                if let Some(surf) = ptr.cursor_surface.as_ref() {
+                                    ptr.cursor_viewport = Some(vp.get_viewport(surf, qh, ()));
+                                }
+                            }
+                        }
+                    }
+                    state.viewporter = Some(vp);
                 }
                 "wp_cursor_shape_manager_v1" => {
                     state.cursor_shape_manager = Some(registry.bind(name, version.min(1), qh, ()));
@@ -342,11 +440,31 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "xdg_toplevel_icon_manager_v1" => {
                     state.toplevel_icon_manager = Some(registry.bind(name, version.min(1), qh, ()));
                 }
+                "zxdg_output_manager_v1" => {
+                    let mgr: ZxdgOutputManagerV1 = registry.bind(name, version.min(3), qh, ());
+                    {
+                        let mut monitors = state.monitors.lock().unwrap();
+                        for info in monitors.iter_mut() {
+                            if info.xdg_output.is_none() {
+                                info.xdg_output = Some(mgr.get_xdg_output(
+                                    &info.wl_output,
+                                    qh,
+                                    OutputData { global_name: info.global_name },
+                                ));
+                                info.snapshot.set_has_xdg_output(true);
+                            }
+                        }
+                    }
+                    state.xdg_output_manager = Some((name, mgr));
+                }
                 "wl_output" => {
                     let output: WlOutput =
                         registry.bind(name, version.min(4), qh, OutputData { global_name: name });
+                    let xdg_output = state.xdg_output_manager.as_ref().map(|(_, mgr)| {
+                        mgr.get_xdg_output(&output, qh, OutputData { global_name: name })
+                    });
                     let mut monitors = state.monitors.lock().unwrap();
-                    upsert_monitor(&mut monitors, OutputInfo::new(name, output), same_output);
+                    upsert_monitor(&mut monitors, OutputInfo::new(name, output, xdg_output), same_output);
                 }
                 "wl_seat" => {
                     let seat: WlSeat =
@@ -354,59 +472,82 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     let seat_id = seat.id();
                     let mut seat_state = SeatState::new(name, seat);
                     seat_state.ensure_text_input(state.text_input_manager.as_ref(), qh);
+                    state.serial_tracker.lock().unwrap().on_seat_added(name);
                     state.seats.insert(seat_id, seat_state);
                 }
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
-                // Remove destroyed output and wake `AboutToWait` even without `wl_surface.leave`.
-                {
-                    let mut monitors = state.monitors.lock().unwrap();
-                    let removed = monitors
-                        .iter()
-                        .find(|m| m.global_name == name)
-                        .cloned();
-                    if let Some(rem) = removed {
-                        if remove_monitor(&mut monitors, &rem, same_output) {
-                            state.dispatched_events = true;
-                        }
-                        if rem.wl_output.version() >= 3 {
-                            rem.wl_output.release();
+                if state.xdg_output_manager.as_ref().is_some_and(|(mname, _)| *mname == name) {
+                    if let Some((_, mgr)) = state.xdg_output_manager.take() {
+                        mgr.destroy();
+                    }
+                    let mut bumped = false;
+                    {
+                        let mut monitors = state.monitors.lock().unwrap();
+                        for info in monitors.iter_mut() {
+                            if let Some(xdg) = info.xdg_output.take() {
+                                xdg.destroy();
+                            }
+                            bumped |= info.snapshot.set_has_xdg_output(false);
                         }
                     }
+                    if bumped {
+                        state.outputs_generation.fetch_add(1, Ordering::Release);
+                        state.dispatched_events = true;
+                    }
                 }
-                // Remove destroyed seat: cancel pinch gesture and destroy `zwp_text_input_v3`.
+                // Remove destroyed output and wake `AboutToWait` even without `wl_surface.leave`.
+                let removed_output = {
+                    let mut monitors = state.monitors.lock().unwrap();
+                    let removed = monitors.iter().find(|m| m.global_name == name).cloned();
+                    if let Some(rem) = removed {
+                        if remove_monitor(&mut monitors, &rem, same_output) {
+                            state.outputs_generation.fetch_add(1, Ordering::Release);
+                            state.dispatched_events = true;
+                        }
+                        Some(rem)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rem) = removed_output {
+                    state.prune_removed_output(&rem.wl_output);
+                    if let Some(xdg) = rem.xdg_output {
+                        xdg.destroy();
+                    }
+                    if rem.wl_output.version() >= 3 {
+                        rem.wl_output.release();
+                    }
+                }
+                // Remove destroyed seat via the shared capability teardown helpers and flush IME.
                 let dead_seat_id = state
                     .seats
                     .iter()
                     .find_map(|(id, s)| (s.global_name == name).then(|| id.clone()));
                 if let Some(seat_id) = dead_seat_id {
+                    state.serial_tracker.lock().unwrap().on_seat_removed(name);
                     if let Some(mut seat) = state.seats.remove(&seat_id) {
-                        if let Some(pinch) = seat.pinch_gesture.take() {
-                            if let Some(pdata) = pinch.data::<PinchGestureData>() {
-                                cancel_pinch_gesture(&mut state.events_sink, &state.windows, pdata);
+                        if let Some(mut ti) = seat.text_input.take() {
+                            for (wid, ime) in ti.on_enter_unknown() {
+                                if state.windows.contains_key(&wid) {
+                                    state.events_sink.push_window_event(WindowEvent::Ime(ime), wid);
+                                }
                             }
-                            pinch.destroy();
-                        }
-                        if let Some(ti) = seat.text_input.take() {
                             ti.proxy.destroy();
                         }
-                        if let Some(mut kb) = seat.keyboard.take() {
-                            kb.stop_repeat(&mut state.timer_queue, &mut state.repeat_timer_seats);
-                            if kb.keyboard.version() >= 3 {
-                                kb.keyboard.release();
-                            }
-                        }
-                        if let Some(ptr) = seat.pointer.take() {
-                            ptr.destroy();
-                        }
+                        teardown_seat_pointer(&mut seat, &state.windows, &mut state.events_sink);
+                        teardown_seat_touch(&mut seat, &state.windows, &mut state.events_sink);
+                        teardown_seat_keyboard(
+                            &mut seat,
+                            &seat_id,
+                            &mut state.timer_queue,
+                            &mut state.repeat_timer_seats,
+                            &state.windows,
+                            &mut state.events_sink,
+                        );
                         if seat.seat.version() >= 5 {
                             seat.seat.release();
-                        }
-                        for (&wid, win) in &state.windows {
-                            if win.lock().unwrap().remove_seat_focus(&seat_id) {
-                                state.events_sink.push_window_event(WindowEvent::Focused(false), wid);
-                            }
                         }
                     }
                 }

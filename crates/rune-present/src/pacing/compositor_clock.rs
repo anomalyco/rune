@@ -590,7 +590,7 @@ impl CompositorPacer {
 
     /// Expected time of the next paced refresh tick after `now`.
     pub fn tick_after(&self, now: Instant) -> Instant {
-        now + self.period
+        now.checked_add(self.period).unwrap_or(now)
     }
 }
 

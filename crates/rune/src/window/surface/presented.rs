@@ -303,6 +303,7 @@ impl Presented {
             || rt.paint.shader_clocks_active()
             || rt.paint.videos_active()
             || rt.paint.animated_icons()
+            || rt.tooltip_fading()
             || super::pacing::timer_wants_frame_core(rt, next_tick))
     }
 
@@ -743,13 +744,14 @@ impl Presented {
     }
 
     #[inline(always)]
-    pub(crate) fn same_surface(
-        &self,
-        rt: &RuntimeCore,
-        config: &rune_gpu::SurfaceConfiguration,
-        surface: PresentedSurface,
-    ) -> bool {
+    pub(crate) fn same_surface(&self, rt: &RuntimeCore, config: &rune_gpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
         self.valid && self.same_shown_surface(rt, config, surface, false)
+    }
+
+    /// Exact shown-surface match independent of `valid` (for active `after_presented` blits).
+    #[inline(always)]
+    pub(crate) fn exact_shown_surface(&self, rt: &RuntimeCore, config: &rune_gpu::SurfaceConfiguration, surface: PresentedSurface) -> bool {
+        self.same_shown_surface(rt, config, surface, false)
     }
 
     fn same_shown_surface(
@@ -806,3 +808,6 @@ mod surface_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "presented_tests.rs"]
 mod tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "presented_tooltip_fade_tests.rs"]
+mod tooltip_fade_tests;

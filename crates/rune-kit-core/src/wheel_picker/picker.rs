@@ -40,9 +40,32 @@ type RowRenderer<'a, T> = Box<dyn Fn(&WheelOption<T>, RowLook) -> El + 'a>;
 ///     .build(&k);
 /// # drop(el);
 /// ```
+enum WheelItems<'a, T> {
+    Borrowed(&'a [WheelOption<T>]),
+    Shared(Rc<[WheelOption<T>]>),
+}
+
+impl<T: Clone> WheelItems<'_, T> {
+    #[inline]
+    fn as_slice(&self) -> &[WheelOption<T>] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Shared(rc) => rc,
+        }
+    }
+
+    #[inline]
+    fn to_shared(&self) -> SharedItems<T> {
+        match self {
+            Self::Borrowed(s) => SharedItems::from_slice(s),
+            Self::Shared(rc) => SharedItems::from_shared(Rc::clone(rc)),
+        }
+    }
+}
+
 pub struct WheelPicker<'a, T: Clone + PartialEq + 'static> {
     state: &'a WheelPickerState,
-    items: &'a [WheelOption<T>],
+    items: WheelItems<'a, T>,
     key: Option<String>,
     value: Option<T>,
     lens: Option<StateLens>,
@@ -64,6 +87,16 @@ pub struct WheelPicker<'a, T: Clone + PartialEq + 'static> {
 impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
     /// Creates a wheel picker backed by `state` showing `items`.
     pub fn new(state: &'a WheelPickerState, items: &'a [WheelOption<T>]) -> Self {
+        Self::from_items(state, WheelItems::Borrowed(items))
+    }
+
+    /// Creates a wheel picker backed by `state` and a reference-counted option slice, avoiding
+    /// per-frame cloning of option values and labels into interaction handlers.
+    pub fn shared(state: &'a WheelPickerState, items: Rc<[WheelOption<T>]>) -> Self {
+        Self::from_items(state, WheelItems::Shared(items))
+    }
+
+    fn from_items(state: &'a WheelPickerState, items: WheelItems<'a, T>) -> Self {
         Self {
             state,
             items,
@@ -211,15 +244,16 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
     }
 
     fn resolve_selection_and_offset(&self) -> (Option<usize>, f64) {
-        let len = self.items.len();
+        let items = self.items.as_slice();
+        let len = items.len();
         if len == 0 {
             return (None, 0.0);
         }
-        let value_idx = self.value.as_ref().and_then(|v| self.items.iter().position(|o| o.value == *v));
+        let value_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
 
         if self.state.phase() != WheelPhase::Idle {
             let offset = self.state.offset();
-            let nearest = snap_nearest_index(offset, len, self.looping, |i| self.items[i].disabled);
+            let nearest = snap_nearest_index(offset, len, self.looping, |i| items[i].disabled);
             return (nearest, offset);
         }
 
@@ -227,7 +261,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             let raw_offset = self.state.offset();
             let is_mid_scroll = (raw_offset - raw_offset.round()).abs() > 1e-4;
             if is_mid_scroll {
-                let nearest = snap_nearest_index(raw_offset, len, self.looping, |i| self.items[i].disabled);
+                let nearest = snap_nearest_index(raw_offset, len, self.looping, |i| items[i].disabled);
                 return (nearest, raw_offset);
             }
             if let Some(v_idx) = value_idx
@@ -240,15 +274,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             let idx = self
                 .state
                 .selected_index()
-                .filter(|&i| i < len && !self.items[i].disabled)
-                .or_else(|| snap_nearest_index(norm, len, self.looping, |i| self.items[i].disabled));
+                .filter(|&i| i < len && !items[i].disabled)
+                .or_else(|| snap_nearest_index(norm, len, self.looping, |i| items[i].disabled));
             return (idx, norm);
         }
 
         if let Some(v_idx) = value_idx {
             return (Some(v_idx), v_idx as f64);
         }
-        let first = edge_enabled_index(false, len, |i| self.items[i].disabled);
+        let first = edge_enabled_index(false, len, |i| items[i].disabled);
         (first, first.unwrap_or(0) as f64)
     }
 
@@ -264,13 +298,14 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         let high_contrast = k.is_increased_contrast();
         let forced_colors = k.forced.is_some();
         let animate_poll = self.chrome.momentum_poll && !self.chrome.reduced_motion;
-        let looping = self.looping && self.items.len() > 1;
+        let (active_idx, offset) = self.resolve_selection_and_offset();
+        let items = self.items.as_slice();
+        let looping = self.looping && items.len() > 1;
         let haptics = self.chrome.haptics;
         let key_prefix = self.key.clone();
 
-        let controlled_idx = self.value.as_ref().and_then(|v| self.items.iter().position(|o| o.value == *v));
-        let (active_idx, offset) = self.resolve_selection_and_offset();
-        let active_label = active_idx.and_then(|i| self.items.get(i)).map(|o| o.label.clone()).unwrap_or_default();
+        let controlled_idx = self.value.as_ref().and_then(|v| items.iter().position(|o| o.value == *v));
+        let active_label = active_idx.and_then(|i| items.get(i)).map(|o| o.label.as_str()).unwrap_or("");
 
         // Center selection indicator band (behind rows so labels remain sharp).
         let band_fill = if forced_colors { k.c.bg_base } else { self.chrome.indicator.fill.unwrap_or(k.c.layer_02) };
@@ -319,14 +354,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         let base_font = if self.tabular_nums { tabular(base_font) } else { base_font };
         let selected_font = if self.tabular_nums { tabular(selected_font) } else { selected_font };
 
-        let shared = Rc::new(SharedItems::from_slice(self.items));
-        let interactive = !disabled && !self.items.is_empty();
+        let shared = self.items.to_shared();
+        let key_prefix_rc: Option<Rc<str>> = key_prefix.as_deref().map(Rc::from);
+        let interactive = !disabled && !items.is_empty();
 
         // Build visible rows + 1-row overscan on each edge for smooth mid-scroll clipping.
         let mut rows: Vec<El> = Vec::with_capacity(visible + 2);
         let mut active_row_key: Option<String> = None;
-        if !self.items.is_empty() {
-            let len_i = self.items.len() as isize;
+        if !items.is_empty() {
+            let len_i = items.len() as isize;
             let base = offset.floor() as isize;
             let overscan = (half as isize) + 1;
 
@@ -340,7 +376,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     }
                     v_idx as usize
                 };
-                let item = &self.items[item_idx];
+                let item = &items[item_idx];
                 let dist = (v_idx as f64 - offset) as f32;
                 let is_center = active_idx == Some(item_idx) && dist.abs() < 0.5;
                 let (look, y_factor) = compute_row_look(
@@ -369,7 +405,10 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                         unselected_ink
                     };
                     let font = if look.selected { selected_font } else { base_font };
-                    text(item.label.clone()).font(font).color(fg).single_line().truncate().unselectable().a11y_hidden()
+                    let t = text(item.label.as_str()).font(font).color(fg).single_line().truncate().unselectable();
+                    // In ListBox mode, `role="option"` is a content-named leaf, so keeping this
+                    // text visible to a11y names the option without cloning `item.label` per frame.
+                    if self.chrome.role == WheelRole::ListBox { t } else { t.a11y_hidden() }
                 };
 
                 let mut row_el = el()
@@ -403,9 +442,11 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     WheelRole::ListBox => {
                         row_el = row_el
                             .role("option")
-                            .label(item.label.clone())
                             .checked(is_center)
                             .aria_disabled(item.disabled);
+                        if self.render_item.is_some() {
+                            row_el = row_el.label(item.label.as_str());
+                        }
                     }
                 }
 
@@ -413,12 +454,12 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     row_el = row_el.cursor(Cursor::Pointer);
                     let lens = self.lens.clone();
                     let on_change = self.on_change.clone();
-                    let val = item.value.clone();
-                    let len = self.items.len();
-                    let focus_key = key_prefix.clone();
+                    let row_items = shared.clone();
+                    let len = items.len();
+                    let focus_key = key_prefix_rc.clone();
                     row_el = row_el.on_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
                         if let Some(fk) = &focus_key {
-                            tx.focus(fk.clone(), false);
+                            tx.focus(&**fk, false);
                         }
                         let changed = active_idx != Some(item_idx);
                         if let Some(l) = &lens
@@ -436,7 +477,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                             tx.haptic(Haptic::Selection);
                         }
                         if changed && let Some(cb) = &on_change {
-                            cb(s, val.clone(), tx);
+                            cb(s, row_items.value(item_idx).clone(), tx);
                         }
                     }));
                 }
@@ -489,7 +530,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             root = root.key(k_str.clone());
         }
 
-        let a11y_label = self.label.unwrap_or_else(|| DEFAULT_WHEEL_LABEL.to_owned());
+        let a11y_label = self.label.as_deref().unwrap_or(DEFAULT_WHEEL_LABEL);
         root = root.label(a11y_label).orientation(Orientation::Vertical).a11y_value(active_label);
         if let Some(desc) = self.description {
             root = root.description(desc);
@@ -498,9 +539,9 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         match self.chrome.role {
             WheelRole::SpinButton => {
                 root = root.role("spinbutton");
-                if !self.items.is_empty() {
+                if !items.is_empty() {
                     let cur = active_idx.unwrap_or(0) as f64;
-                    let max = (self.items.len() - 1) as f64;
+                    let max = (items.len() - 1) as f64;
                     root = root.range_value(cur, 0.0, max).range_step(1.0);
                 }
             }
@@ -525,7 +566,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             return k.disabled_dim(root.disabled(true), true);
         }
 
-        if !self.items.is_empty() {
+        if !items.is_empty() {
             root = root
                 .focusable(true)
                 .cursor(if self.state.is_dragging() { Cursor::Grabbing } else { Cursor::Grab })

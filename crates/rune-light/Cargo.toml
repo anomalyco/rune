@@ -15,8 +15,6 @@ rune-gpu = { workspace = true }
 rune-staging = { workspace = true }
 bytemuck = { workspace = true }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
-rune-gpu = { workspace = true, features = ["metal-ray-query"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

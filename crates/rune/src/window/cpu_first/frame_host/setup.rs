@@ -33,6 +33,7 @@ pub(in crate::window) fn install_cpu_win(
         rt.set_viewport((w, h), init.scale);
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.set_render_tier(init.render_tier);
+        rt.set_gpu_adapter_info(None);
         clear_stale_resident_caches(rt);
         if init.settle_reveal {
             rt.settle_reveal();
@@ -50,7 +51,7 @@ pub(in crate::window) fn install_cpu_win(
     host.native_handle.set_win32_hwnd(&window);
     #[cfg(target_os = "linux")]
     if let Some(app_id) = host.app_id.as_deref() {
-        crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+        crate::window::shell_hooks::taskbar_register_window_app_id(u64::from(window.id()), app_id);
     }
     let nh = &host.native_handle.native;
     nh.number.store(

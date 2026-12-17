@@ -9,12 +9,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_WTSSESSION_CHANGE};
-
-const SUBCLASS: usize = 0x5255_4e4c;
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use winit::platform::windows::{Win32WtsSessionHook, WindowExtWindows};
 /// `WTS_CONSOLE_CONNECT`.
 const CONSOLE_CONNECT: usize = 0x1;
 /// `WTS_CONSOLE_DISCONNECT`.
@@ -153,47 +150,43 @@ pub(crate) fn install(window: &winit::window::Window) -> Installed {
     let Some((register, _)) = exports() else {
         return Installed::NoExports;
     };
-    // SAFETY: the subclass keeps no pointer and goes at WM_NCDESTROY; registering for a live
-    // window this thread owns.
-    unsafe {
-        if SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) == 0 {
-            return Installed::SubclassFailed;
-        }
-        if register(hwnd, THIS_SESSION) != 0 {
-            Installed::Registered
-        } else {
-            Installed::RegisterFailed
-        }
+    let hook = Win32WtsSessionHook {
+        on_session_change,
+        unregister: unregister_session_notification,
+    };
+    if !window.set_win32_wts_session_hook(Some(hook)) {
+        return Installed::SubclassFailed;
+    }
+    // SAFETY: `hwnd` is a live window owned by this thread; `unregister` runs at `WM_NCDESTROY`.
+    if unsafe { register(hwnd, THIS_SESSION) } != 0 {
+        Installed::Registered
+    } else {
+        Installed::RegisterFailed
     }
 }
 
-unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize, _: usize, _: usize) -> isize {
-    if msg == WM_WTSSESSION_CHANGE {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(change) = classify_session_change(w) {
-                if change == SessionChange::Locked {
-                    crate::clipboard::clear_secret_now();
-                }
-                #[cfg(feature = "windows-system-material")]
-                if matches!(change, SessionChange::Attached | SessionChange::Detached) {
-                    crate::system_material::windows::notify_wm_setting_change();
-                }
-                if change.should_revalidate_surface() {
-                    notify_session_revalidate();
-                }
+fn on_session_change(_hwnd: isize, wparam: usize) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(change) = classify_session_change(wparam) {
+            if change == SessionChange::Locked {
+                crate::clipboard::clear_secret_now();
             }
-        }))
-        .ok();
-    }
-    if msg == WM_NCDESTROY {
-        if let Some((_, unregister)) = EXPORTS.get().copied().flatten() {
-            // SAFETY: the window is still alive during WM_NCDESTROY; `EXPORTS` is already cached
-            // with zero loader or filesystem I/O.
-            unsafe { unregister(hwnd); }
+            #[cfg(feature = "windows-system-material")]
+            if matches!(change, SessionChange::Attached | SessionChange::Detached) {
+                crate::system_material::windows::notify_wm_setting_change();
+            }
+            if change.should_revalidate_surface() {
+                notify_session_revalidate();
+            }
         }
-        // SAFETY: removes this subclass from the window it was set on.
-        unsafe { RemoveWindowSubclass(hwnd, Some(procedure), SUBCLASS) };
+    }))
+    .ok();
+}
+
+fn unregister_session_notification(hwnd: isize) {
+    if let Some((_, unregister)) = EXPORTS.get().copied().flatten() {
+        // SAFETY: the window is still alive during `WM_NCDESTROY`; `EXPORTS` is already cached
+        // with zero loader or filesystem I/O.
+        unsafe { unregister(hwnd as HWND); }
     }
-    // SAFETY: passes every message on.
-    unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }

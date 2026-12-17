@@ -477,12 +477,31 @@ fn horizontal_scroll_reserves_close_and_status_slot_at_rest_without_fading_or_ji
         assert_eq!(rect_of(&rt, &tkey)[2], r_before[2], "activating {id} must not resize it");
     }
 
-    // Long tab capped at 140pt truncates/fades while staying strictly left of its status slot.
-    let capped_lbl = child_of(&rt, "t-capped", "label");
-    let capped_slot = child_of(&rt, "t-capped", "status");
-    assert_eq!(rect_of(&rt, "t-capped")[2], 140.0);
-    assert!(capped_lbl.text_cut, "capped long label should truncate/fade");
-    assert!(capped_lbl.rect[0] + capped_lbl.rect[2] <= capped_slot.rect[0] + 0.01);
+    // A capped title uses the empty slot at rest, even on the active tab. On hover it
+    // yields to the close button without changing the tab's width.
+    for active in [None, Some("capped")] {
+        rt.pointer_move(500.0, 70.0);
+        rt.update(move |s, _| s.active = active);
+        rt.frame(1.0 / 60.0);
+        let tab = rect_of(&rt, "t-capped");
+        let rest = child_of(&rt, "t-capped", "label-rest");
+        let slot = child_of(&rt, "t-capped", "status");
+        assert_eq!(tab[2], 140.0);
+        assert!(rest.opacity > 0.99 && rest.text_cut, "the long title fades at the tab's end");
+        assert!(rest.rect[0] + rest.rect[2] > slot.rect[0], "the title runs over the empty slot");
+        assert!(child_of(&rt, "t-capped", "ground-base").opacity < 0.01, "the slot must not cover the title");
+        assert!(child_of(&rt, "t-capped", "hovered").opacity < 0.01);
+
+        rt.pointer_move(tab[0] + 10.0, tab[1] + tab[3] / 2.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rect_of(&rt, "t-capped")[2], tab[2]);
+        assert!(child_of(&rt, "t-capped", "label-rest").opacity < 0.01);
+        assert!(child_of(&rt, "t-capped", "hovered").opacity > 0.99);
+        assert!(child_of(&rt, "t-capped", "close").opacity > 0.99);
+        let hovered = child_of(&rt, "t-capped", "label");
+        assert!(hovered.text_cut, "the long title fades before the close button");
+        assert!(hovered.rect[0] + hovered.rect[2] <= slot.rect[0] + 0.01);
+    }
 
     // Under hover_none(true), a closable tab with a status mark reserves extra room for the mark beside close.
     rt.update(|s, _| s.hover_none = true);

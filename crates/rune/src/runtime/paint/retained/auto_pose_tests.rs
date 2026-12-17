@@ -658,3 +658,332 @@ fn drawn_rects_and_viewport_scroll_sync_match_half_pixel_floor_rounding() {
     assert_eq!(sample.snapped_scroll_offset.y, 20.0);
     assert!((rt.state.row_rect.get()[1] - (base_y - 20.0)).abs() <= 1e-4);
 }
+
+#[test]
+fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_boundary() {
+    use std::borrow::Cow;
+    use crate::present::PoseRejectReason;
+    use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, VirtualFill, col, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(2.0, 0.5)
+                        .virtual_fill(VirtualFill::Lazy)
+                        .virtual_rows(
+                            200,
+                            60.0,
+                            |_: &(), i| Cow::Owned(format!("r-{i}")),
+                            |_: &(), i| {
+                                el().w_full().h(60.0).fill(if i % 2 == 0 {
+                                    Color::srgb_u8(28, 32, 40)
+                                } else {
+                                    Color::srgb_u8(36, 42, 52)
+                                })
+                            },
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Scroll once to mount a partial budgeted window (`OverscanFill::Deferred`) and auto-arm pose.
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 120.0));
+    rt.frame(1.0 / 60.0);
+    let v = &rt.core().commit.virtuals["#0/scroll/rows"];
+    assert!(v.has_deferred_overscan_fill(), "Lazy scroll must leave OverscanFill::Deferred");
+    let mounted_end_y = v.pad_start_f64() + v.prefix(v.mounted_row_range().end);
+
+    let _plan = rt
+        .present_arm_pose_headless([320, 300])
+        .expect("partial-overscan Deferred list must certify VirtualWindowCertificate");
+    let armed_root = {
+        let armed = rt.core().paint.present.as_deref().unwrap().armed_pose_layer().expect("armed");
+        let cert = armed.virtual_window.as_ref().expect("virtual_window certificate");
+        assert_eq!(cert.edge_pt, 0.0, "Deferred partial-overscan certificate must certify up to mounted bounds");
+        armed.root_node
+    };
+
+    // Step inside mounted rows -> PoseOnly admitted.
+    let inside_y = (mounted_end_y - 300.0 - 20.0).max(130.0) as f32;
+    rt.update(|_, tx| tx.scroll_to_y("scroll", inside_y));
+    rt.core_mut().route_programmatic_scroll_to_retained_pose(armed_root, rune_motion::Vec2::new(0.0, inside_y), true, true);
+    assert!(rt.present_step_pose_headless([320, 300]).is_ok());
+
+    // Step past mounted rows -> fail-closed OutsidePaintedCoverage.
+    let outside_y = (mounted_end_y + 120.0) as f32;
+    let bridge = rt.core().paint.present.as_deref().unwrap();
+    let armed_now = bridge.armed_pose_layer().expect("still armed");
+    assert_eq!(
+        rt.core()
+            .verify_armed_virtual_window_live(armed_now, Some((0.0, f64::from(outside_y)))),
+        Err(PoseRejectReason::OutsidePaintedCoverage),
+    );
+}
+
+#[test]
+fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
+    use crate::present::{PoseRejectReason, PresentBridge};
+    use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(1.0, 0.25)
+                        .virtual_rows(
+                            400,
+                            60.0,
+                            |_: &(), i| std::borrow::Cow::Owned(format!("row-{i}")),
+                            |_: &(), _| el().w_full().h(60.0).fill(Color::srgb_u8(40, 44, 52)),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+
+    // Up to MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS large jumps exceeding mounted half-span stay
+    // exempt; further consecutive zero-yield large jumps resume normal lockout accounting.
+    let mut y = 0.0_f32;
+    for step in 0..=PresentBridge::MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS {
+        y += 600.0;
+        rt.update(|_, tx| tx.scroll_to_y("scroll", y));
+        rt.frame(1.0 / 60.0);
+        while rt.frame(1.0 / 60.0) {}
+        let _ = rt.present_arm_pose_headless([320, 300]).expect("re-arm after large jump");
+        let bridge = rt.core_mut().paint.present.as_deref_mut().unwrap();
+        let next_y = y + 600.0;
+        let _ = bridge.invalidate_pose(
+            PoseRejectReason::OutsidePaintedCoverage,
+            Some(rune_motion::Vec2::new(0.0, next_y)),
+            rune_motion::Vec2::ZERO,
+        );
+        if step < PresentBridge::MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS {
+            assert_eq!(
+                bridge.consecutive_zero_pose_arms(),
+                0,
+                "step {step}: bounded large-step exemption must not increment consecutive_zero_pose_arms"
+            );
+        } else {
+            assert_eq!(
+                bridge.consecutive_zero_pose_arms(),
+                1,
+                "step {step}: exhausting MAX_CONSECUTIVE_LARGE_STEP_EXEMPTIONS must resume zero-yield accounting"
+            );
+        }
+    }
+}
+
+#[test]
+fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().h_full().child(
+            col()
+                .key("scroll")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("rows")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(2.0, 0.5)
+                        .virtual_rows(
+                            200,
+                            60.0,
+                            |_: &(), i| std::borrow::Cow::Owned(format!("row-{i}")),
+                            |_: &(), _| el().w_full().h(60.0).fill(Color::srgb_u8(40, 44, 52)),
+                        ),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 60.0) {}
+    // Initiate a scroll step so auto-pose captures and arms the retained virtual scrollport.
+    rt.update(|_, tx| tx.scroll_to_y("scroll", 10.0));
+    rt.frame(1.0 / 60.0);
+    while rt.frame(1.0 / 60.0) {}
+    let _ = rt.present_arm_pose_headless([320, 300]).expect("arm pose");
+
+    // Enqueue only an unchanged after_presented callback (HoldQuiet) with zero scroll delta:
+    // can_pose_only_frame must stay Ok(()) instead of disarming into PaintKeep.
+    rt.update(|_, tx| {
+        tx.live_only();
+        tx.after_presented(|_: &mut (), _, _| {});
+    });
+    assert_eq!(rt.core().can_pose_only_frame(), Ok(()));
+    let plan = rt.present_step_pose_headless([320, 300]).expect("quiet PoseOnly re-present");
+    assert_eq!(plan.projection, [0.0, 0.0, 0.0, 0.0]);
+    assert!(rt.core().paint.present.as_deref().and_then(crate::present::PresentBridge::armed_pose_layer).is_some());
+}
+
+#[test]
+fn cpu_renderer_kind_blocks_auto_pose_activation_and_recovers_on_gpu_handover() {
+    let mut rt = Runtime::new(
+        AutoScrollState::new(300),
+        auto_scroll_view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    settle_initial(&mut rt);
+
+    let vp_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("auto-scroller"))
+        .expect("auto-scroller node");
+    assert!(rt.core().has_continuous_pose_blocker());
+    assert!(!rt.core().is_auto_pose_virtual_viewport(vp_idx));
+
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(!rt.core().paint.has_presenter());
+    assert!(!rt.core().tree.has_retained_layer && !rt.core().has_active_retained_layers());
+    assert!(rt.core().auto_pose_viewport().is_none());
+
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true));
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    let _ = rt.frame(0.2);
+    assert!(!rt.core().has_continuous_pose_blocker());
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(rt.core().tree.has_retained_layer && rt.core().has_active_retained_layers());
+    assert!(rt.core().paint.present.as_deref().is_some_and(|b| b.wants_lazy_pose_arm()));
+
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(!rt.core().tree.has_retained_layer && rt.core().auto_pose_viewport().is_none());
+    assert!(!rt.core().paint.present.as_deref().is_some_and(|b| b.wants_lazy_pose_arm()));
+}
+
+#[test]
+fn stationary_virtual_viewport_skips_auto_pose_during_commits_and_capture_blocks_auto_arm() {
+    fn view(s: &AutoScrollState, cx: &mut Cx<AutoScrollState>) -> El {
+        auto_scroll_view(s, cx).child(
+            el().key("drag-btn")
+                .absolute(225.0, 20.0)
+                .size(30.0, 30.0)
+                .fill(BAND_A)
+                .on_press(|_: &mut AutoScrollState| {}),
+        )
+    }
+
+    let mut rt = Runtime::new(AutoScrollState::new(300), view, (260.0, 220.0), Env::new(true, 1.0));
+    settle_initial(&mut rt);
+
+    for _ in 0..4 {
+        rt.update(|s, _| s.header_rev += 1);
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(!rt.core().paint.has_presenter() && !rt.core().tree.has_retained_layer);
+        assert!(rt.core().auto_pose_viewport().is_none());
+    }
+
+    rt.core_mut().pointer.drags_open = 1;
+    assert!(rt.core().has_continuous_pose_blocker());
+    rt.core_mut().pointer.drags_open = 0;
+
+    rt.pointer_move(240.0, 35.0);
+    rt.pointer_down(240.0, 35.0);
+    assert!(rt.core().pointer.captured() && rt.core().has_continuous_pose_blocker());
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(!rt.core().paint.has_presenter() && !rt.core().tree.has_retained_layer);
+    assert!(rt.core().auto_pose_viewport().is_none() && !rt.core().has_active_retained_layers());
+
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 100.0).phase(GesturePhase::Ended).precise(true));
+    rt.pointer_up(240.0, 35.0);
+    let _ = rt.frame(0.2);
+    assert!(!rt.core().pointer.captured() && !rt.core().has_continuous_pose_blocker());
+    rt.wheel_event(WheelEvent::new(0.0, -8.0).at(100.0, 100.0).phase(GesturePhase::Began).precise(true));
+    let _ = rt.frame(1.0 / 120.0);
+    assert!(rt.core().tree.has_retained_layer && rt.core().has_active_retained_layers());
+    assert!(rt.core().paint.present.as_deref().is_some_and(|b| b.wants_lazy_pose_arm()));
+}
+
+#[test]
+fn try_slide_armed_visible_rows_handles_negative_or_nan_scroll_max_without_panicking() {
+    use crate::present::{PopulatedRange, PresentBridge, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("obs-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                80,
+                60.0,
+                |_: &(), i| format!("r-{i}").into(),
+                |_: &(), i| el().size(180.0, 60.0).fill(if i % 2 == 0 { BAND_A } else { BAND_B }),
+            )
+            .on_visible_rows(|_: &mut (), _| false);
+        let spec = RetainedLayerSpec::new(RetainedLayerId(77))
+            .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
+        el().w_full().h_full().fill(WIN_BG).child(
+            col()
+                .key("obs-scroll")
+                .absolute(10.0, 10.0)
+                .size(200.0, 150.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 190.0), Env::new(true, 1.0));
+    settle_initial(&mut rt);
+    for _ in 0..24 {
+        if rt.core().present_layer_content(RetainedLayerId(77)).is_some_and(|c| {
+            c.virtual_window.as_ref().is_some_and(|w| w.has_visible_rows_observer && w.observed_visible_start == 0)
+        }) { break; }
+        let _ = rt.frame(1.0 / 60.0);
+    }
+    arm_bridge_direct(&mut rt, [240, 190]);
+    let base_armed = rt.core().paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).expect("armed").clone();
+    let vw = base_armed.virtual_window.as_ref().expect("virtual_window");
+    assert!(vw.has_visible_rows_observer && vw.observed_visible_start == 0 && vw.preserves_visible_range_at(vw.list_offset_at(0.0)));
+    let valid_max = vw.scroll_max_y_pt;
+
+    for (bad_max, bad_offset) in [
+        (-5.0, 0.0),
+        (-5.0, 80.0),
+        (f64::NAN, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (f64::INFINITY, f64::NAN),
+        (valid_max, f64::NAN),
+        (valid_max, f64::MAX),
+    ] {
+        let mut armed = base_armed.clone();
+        armed.virtual_window.as_mut().unwrap().scroll_max_y_pt = bad_max;
+        let _ = rt.core_mut().paint.present.as_deref_mut().unwrap().commit_armed_pose(armed);
+        rt.core_mut().scroll.scrolls.get_mut(&base_armed.root_node).unwrap().offset = bad_offset;
+        let res = rt.with_scoped_driver(|core, drv| core.try_slide_armed_visible_rows_for_pose(drv));
+        assert!(matches!(res, Err((_, false))), "bad_max={bad_max}, bad_offset={bad_offset} must reject cleanly");
+    }
+}

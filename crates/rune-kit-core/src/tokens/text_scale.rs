@@ -137,7 +137,7 @@ impl Kit {
             let new_size = ((old_size as f64) + ((new_icon as f64) - (old_icon as f64))) as f32;
             IconButtonMetrics { size: non_neg(new_size), icon: new_icon, ..b }
         }));
-        let f = self.field_metrics();
+        let f = self.raw_field_metrics();
         m.field = Some(FieldMetrics {
             height: scale_by(f.height, from, to),
             large_height: scale_by(f.large_height, from, to),
@@ -157,7 +157,7 @@ impl Kit {
         });
         let d = self.dialog_metrics();
         m.dialog = Some(DialogMetrics { title: d.title.map(|t| scale_style(t, from, to)), ..d });
-        let r = self.popup_row_metrics();
+        let r = self.raw_popup_row_metrics();
         m.popup_row = Some(PopupRowMetrics { height: scale_by(r.height, from, to), ..r });
         let sel = self.select_metrics();
         m.select = Some(SelectMetrics {

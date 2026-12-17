@@ -103,6 +103,7 @@ impl OverlayCore {
             gpu: None,
             gpu_pool: Rc::default(),
             rest: Default::default(),
+            rest_after: crate::window::rest::REST_AFTER,
             retire: Default::default(),
             dark: true,
             dirty: true,
@@ -179,6 +180,8 @@ impl OverlayCore {
             test_layer_can_present: None,
             #[cfg(test)]
             test_window_backing: false,
+            #[cfg(test)]
+            test_window_drag_fail: false,
             #[cfg(test)]
             test_window_drags: 0,
             #[cfg(test)]

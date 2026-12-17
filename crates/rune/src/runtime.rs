@@ -13,15 +13,15 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::Layout;
+use crate::text::BrokenParagraph;
 #[cfg(test)]
-use parley::editing::Cursor;
-use parley::layout::Affinity;
+use crate::text::Cursor;
+use crate::text::Affinity;
 use rune_motion::{
     Anim, Corners, LayoutAnim, Mount, NodeId, NodeSpec, Phase as PresencePhase, Prop, PropClass, Rect as MRect, Scene,
     Spring, Transition, prop, snap::grid,
 };
-use rune_taffy::prelude::*;
+use rune_layout::prelude::*;
 
 use crate::color::{Color, over, srgb_encode};
 use crate::edit::{EditOutcome, Ime, KeyEvent};
@@ -30,9 +30,11 @@ use crate::growth::GrowTrack;
 // Half-open, like overlays, NSPointInRect and PtInRect: a shared edge belongs to one side.
 use crate::overlay::options::contains;
 use crate::flight::{TextFlight, transformed};
-use crate::render::{Instance, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
+#[cfg(any(feature = "retained-paint", test))]
+use crate::render::KIND_EFFECT;
+use crate::render::{Instance, KIND_DASHED, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, NO_CLIP};
 use crate::shape::{LineCap, Op, Shape};
-use crate::text::{Deco, PaintedDeco, GlyphQuad, Ink, TextFlow, TextLayout, TextSystem};
+use crate::text::{Deco, PaintedDeco, GlyphQuad, TextFlow, TextLayout, TextSystem};
 use event_log::log_event;
 
 #[inline(always)]
@@ -93,6 +95,10 @@ pub use input::paste::PasteRequest;
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use input::PointerTarget;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use input::InputWarmupScratch;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) use input::WarmupStage;
 mod interaction;
 mod key_index;
 pub(crate) mod layout_read;
@@ -125,10 +131,13 @@ mod scroll;
 pub(crate) mod selection;
 pub(crate) mod semantic;
 pub(crate) mod shared_state;
-pub(crate) use shared_state::{HeadlessLifecycle, HostRuntime, SharedState, SharedWindowDefaults, shared_runtime_for_spec};
+pub(crate) use shared_state::{HeadlessLifecycle, SharedState, SharedWindowDefaults};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use shared_state::{HostRuntime, shared_runtime_for_spec};
 pub(crate) mod subtree_capture;
 mod system_settings;
 mod text_fill;
+pub(crate) mod tooling_hooks;
 mod turn;
 mod types;
 mod virtual_items;
@@ -224,11 +233,14 @@ use scroll::{
     trackpad as scroll_trackpad, watch as scroll_watch,
     wheel as scroll_wheel, x as scroll_x,
 };
+#[cfg(target_os = "windows")]
+pub(crate) use scroll_x::invalidate_windows_wheel_spi_cache;
 use scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 use scroll::mode::ScrollMode;
 
 #[cfg(test)]
 pub(crate) use selection::links::count_span_box_queries;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use selection::links::origin as text_origin;
 pub(crate) use selection::selectable;
 pub use selection::selectable::{
@@ -280,13 +292,13 @@ pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visi
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use frame::scene_setup::downcast_scene_windows;
 pub(crate) use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError};
+pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node, NodeKey};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
@@ -500,6 +512,7 @@ impl<S: 'static> Runtime<S> {
     /// rt.frame(0.0);
     /// ```
     pub fn new(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env) -> Self {
+        crate::ensure_el_hooks();
         let mut text = TextSystem::default();
         // Standalone runtimes are headless/deterministic like `App::headless_runtime`, so
         // `FontSmoothing::On` does not query macOS `AppleFontSmoothing` (avoiding the
@@ -514,6 +527,8 @@ impl<S: 'static> Runtime<S> {
     /// and [`crate::render::OFFSCREEN_FORMAT`]. Call [`Self::set_srgb_blend`] with `false` to
     /// blend in linear light.
     pub fn with_text(state: S, view: fn(&S, &mut Cx<S>) -> El, viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        crate::ensure_el_hooks();
+        rune_render::layers::register_layer_effects();
         let mut rt = Self::from_core(RuntimeCore::new(viewport, env, text), state, view);
         rt.core_mut().host.foreground_lease.arm();
         rt
@@ -622,3 +637,10 @@ mod prefix_layout_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg_attr(all(not(test), any(target_arch = "wasm32", target_os = "macos")), allow(dead_code))]
+pub(crate) use cx::edr_headroom::from_display_hdr_info as cx_edr_from_display_hdr_info;
+
+#[path = "runtime/selection/rects.rs"]
+#[allow(dead_code, unused_imports)]
+pub(crate) mod selection_rects_host;

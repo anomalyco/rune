@@ -244,6 +244,33 @@ pub(crate) fn scroll_direction_to_action(
 
 /// Per-view iOS accessibility adapter uniting [`AccessibilityLink`], [`IosTreeState`], and the
 /// shared 100 ms scroll-pacing state machine (`a11y::android::throttle`).
+struct IosCommitTarget<'a> {
+    tree: &'a mut IosTreeState,
+    outcome: &'a mut IosUpdateOutcome,
+    zoom: f32,
+}
+
+impl crate::a11y::tree::TreeCommitTarget for IosCommitTarget<'_> {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        _apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        apply_reset(&mut shared.write());
+        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
+        *self.outcome = self.tree.sync_shared(shared.clone(), self.zoom);
+    }
+}
+
 pub(crate) struct IosAdapter {
     link: AccessibilityLink,
     tree: IosTreeState,
@@ -301,10 +328,18 @@ impl IosAdapter {
     pub(crate) fn sync_immediate(&mut self, rt: &mut RuntimeCore, name: &str) -> IosSyncOutcome {
         self.activate();
         let _ = self.link.receive(rt, name);
-        let Some(update) = self.link.update(rt) else {
-            return IosSyncOutcome::default();
+        let mut outcome = IosUpdateOutcome::default();
+        let mut commit = IosCommitTarget {
+            tree: &mut self.tree,
+            outcome: &mut outcome,
+            zoom: rt.zoom(),
         };
-        let outcome = self.tree.apply_update(&update);
+        if !self.link.sync_in_place(rt, &mut commit) {
+            let Some(resynced) = self.tree.resync_zoom(rt.zoom()) else {
+                return IosSyncOutcome::default();
+            };
+            outcome = resynced;
+        }
         IosSyncOutcome {
             changed: outcome.changed,
             notifications: outcome.notifications,
@@ -345,10 +380,18 @@ impl IosAdapter {
         for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
             match effect {
                 Effect::SyncNow => {
-                    if let Some(update) = self.link.update(rt) {
-                        let applied = self.tree.apply_update(&update);
+                    let mut applied = IosUpdateOutcome::default();
+                    let mut commit = IosCommitTarget {
+                        tree: &mut self.tree,
+                        outcome: &mut applied,
+                        zoom: rt.zoom(),
+                    };
+                    if self.link.sync_in_place(rt, &mut commit) {
                         out.changed |= applied.changed;
                         out.notifications.extend(applied.notifications);
+                    } else if let Some(resynced) = self.tree.resync_zoom(rt.zoom()) {
+                        out.changed |= resynced.changed;
+                        out.notifications.extend(resynced.notifications);
                     }
                 }
                 Effect::WakeAfter { attempt, delay } => {

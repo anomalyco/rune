@@ -6,27 +6,16 @@ use crate::place::ImageFilter;
 use crate::{ColorGamut, ImageCache, ImageLimits};
 
 fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    out
+    crate::test_fixtures::encode_png_solid(w, h, rgba)
 }
 
 fn encode_two_frame_gif() -> Vec<u8> {
-    use image::{Delay, Frame, Rgba, RgbaImage};
-    let mut out = Vec::new();
-    let mut encoder = image::codecs::gif::GifEncoder::new(&mut out);
-    encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-    let f0 = RgbaImage::from_pixel(8, 8, Rgba([220, 40, 20, 255]));
-    let f1 = RgbaImage::from_pixel(8, 8, Rgba([20, 40, 220, 255]));
-    encoder
-        .encode_frames([
-            Frame::from_parts(f0, 0, 0, Delay::from_numer_denom_ms(50, 1)),
-            Frame::from_parts(f1, 0, 0, Delay::from_numer_denom_ms(50, 1)),
-        ])
-        .unwrap();
-    drop(encoder);
-    out
+    crate::test_fixtures::encode_gif_solid_frames(
+        8,
+        8,
+        &[([220, 40, 20, 255], 100), ([20, 40, 220, 255], 100)],
+        true,
+    )
 }
 
 fn wait_for_wake(rx: &mpsc::Receiver<()>, label: &str) {

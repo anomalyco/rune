@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune_core::fx::FxHashMap;
-use wayland_client::globals::{GlobalList, registry_queue_init};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, EventQueue, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::{Connection, EventQueue, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
@@ -61,7 +61,7 @@ pub(super) fn notify_focused_selection(seat_id: u32, has_offer: bool) {
 pub(super) enum LinuxClipboardWatch {
     WaylandDataControl(ThreadWatch),
     WaylandFocused(FocusedWatch),
-    #[cfg(x11)]
+    #[cfg(feature = "x11")]
     X11Fixes(ThreadWatch),
 }
 
@@ -79,7 +79,7 @@ impl LinuxClipboardWatch {
                 WaylandAttempt::NotRunning => {}
             }
         }
-        #[cfg(x11)]
+        #[cfg(feature = "x11")]
         if std::env::var_os("DISPLAY").is_some()
             && let Some((w, rev)) = start_x11(emit)
         {
@@ -335,16 +335,16 @@ fn run_wayland_loop(
 // X11 XFixesSelectSelectionInput
 // ---------------------------------------------------------------------------
 
-#[cfg(x11)]
+#[cfg(feature = "x11")]
 #[allow(unsafe_code)]
 fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
     use std::os::fd::AsRawFd;
 
-    use x11rb::connection::Connection as _;
-    use x11rb::protocol::Event as XEvent;
-    use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
-    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
-    use x11rb::rust_connection::RustConnection;
+    use rune_core::linux_x11::{
+        Event as XEvent, XcbConn,
+        xfixes::SelectionEventMask,
+        xproto::{CreateWindowAux, WindowClass},
+    };
 
     let wake = Arc::new(StopSignal::new()?);
     let stop = Arc::new(AtomicBool::new(false));
@@ -356,8 +356,8 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
         .name("rune-x11-clip-watch".into())
         .spawn(move || {
             let _signal = SignalOnDrop(done_signal);
-            let setup = (|| -> Option<(RustConnection, u32, u32, bool)> {
-                let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            let setup = (|| -> Option<(XcbConn, u32, u32, bool)> {
+                let (conn, screen_num) = XcbConn::connect(None).ok()?;
                 let version = conn.xfixes_query_version(5, 0).ok()?.reply().ok()?;
                 if version.major_version < 1 {
                     return None;
@@ -414,7 +414,7 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
             let thread_rev = revision.clone();
             ready_tx.send(Some((revision, initial))).ok();
 
-            let xfd = conn.stream().as_raw_fd();
+            let xfd = conn.as_raw_fd();
             let wfd = wake_bg.poll_fd();
             while !stop_bg.load(Ordering::Acquire) {
                 let mut disconnected = false;

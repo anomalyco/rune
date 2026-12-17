@@ -220,3 +220,86 @@ fn a_header_whose_release_is_lost_lets_go_once_the_pointer_moves_on() {
     settle(&mut rt);
     assert_eq!(rt.state.sorts, 1);
 }
+
+#[test]
+fn table_new_opt_reexport_guards_mid_reorder_drag_and_absent_slot() {
+    struct Slot {
+        slot_id: u64,
+        table: TableState,
+        rows: Vec<String>,
+    }
+    struct OptApp {
+        slot: Option<Slot>,
+        moves: Vec<(usize, usize)>,
+        sorts: usize,
+    }
+
+    fn slot(slot_id: u64) -> Slot {
+        Slot {
+            slot_id,
+            table: TableState::new().key("opt-tbl"),
+            rows: vec!["r0".into(), "r1".into()],
+        }
+    }
+
+    fn view(s: &OptApp, _: &mut Cx<OptApp>) -> El {
+        let k = Kit::neutral(true);
+        let expected = s.slot.as_ref().map_or(99, |st| st.slot_id);
+        let mut t = Table::new_opt(
+            move |s: &OptApp| s.slot.as_ref().filter(|st| st.slot_id == expected).map(|st| &st.table),
+            move |s: &mut OptApp| s.slot.as_mut().filter(|st| st.slot_id == expected).map(|st| &mut st.table),
+            |s: &OptApp| s.slot.as_ref().unwrap().rows.len(),
+            |s: &OptApp, i| Cow::Borrowed(s.slot.as_ref().unwrap().rows[i].as_str()),
+        )
+        .key("opt-tbl");
+        for c in columns() {
+            t = t.column(c);
+        }
+        let built = t
+            .cell(|s: &OptApp, i, c| Cell::text(format!("{}:{c}", s.slot.as_ref().unwrap().rows[i])))
+            .on_sort(|s: &mut OptApp, _, _: SortDir, _| s.sorts += 1)
+            .on_reorder(|s: &mut OptApp, from, to, _| s.moves.push((from, to)))
+            .build(s, &k)
+            .h(H);
+        col().size(W, H).child(built)
+    }
+
+    let mut rt = Runtime::new(
+        OptApp { slot: Some(slot(1)), moves: Vec::new(), sorts: 0 },
+        view,
+        (W, H),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    let name = header(&rt, "name");
+    let y = name.rect[1] + name.rect[3] / 2.0;
+
+    // Begin dragging "name", replace slot generation mid-drag, finish drag.
+    rt.pointer_move(100.0, y);
+    rt.pointer_down(100.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(160.0, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.slot.as_ref().unwrap().table.dragged_column().is_some());
+    rt.update(|s, _| s.slot = Some(slot(2)));
+    rt.pointer_move(300.0, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(300.0, y);
+    settle(&mut rt);
+    assert!(rt.state.moves.is_empty());
+    assert!(rt.state.slot.as_ref().unwrap().table.column_order().is_empty());
+
+    // Subsequent click on generation 2 sorts normally.
+    rt.frame(1.0);
+    rt.pointer_down(100.0, y);
+    rt.pointer_up(100.0, y);
+    settle(&mut rt);
+    assert_eq!(rt.state.sorts, 1);
+
+    // Dropping the slot renders 0 rows without calling len/row_id/cell or emitting live_only warnings.
+    rt.update(|s, _| s.slot = None);
+    settle(&mut rt);
+    rt.frame(0.3);
+    assert!(find(&rt, |e| e.role == "row" && e.key.as_deref() == Some("r0")).is_empty());
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}

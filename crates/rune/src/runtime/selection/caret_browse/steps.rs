@@ -9,10 +9,12 @@ use crate::runtime::selectable::virtual_selection::EndRef;
 use crate::text::TextLayout;
 
 pub(super) fn para_start(s: &str, at: usize) -> usize {
+    let at = s.floor_char_boundary(at.min(s.len()));
     s[..at].rfind('\n').map_or(0, |k| k + 1)
 }
 
 pub(super) fn para_end(s: &str, at: usize) -> usize {
+    let at = s.floor_char_boundary(at.min(s.len()));
     match s[at..].find('\n') {
         Some(k) => {
             let nl = at + k;
@@ -45,7 +47,7 @@ impl RuntimeCore {
         right: bool,
     ) -> StepOut {
         let Some(sel) = self.edit.selectable.phase.selection() else {
-            return StepOut::Mounted(focus_node, focus_byte, parley::Affinity::Downstream);
+            return StepOut::Mounted(focus_node, focus_byte, crate::text::Affinity::Downstream);
         };
         if anchor_end == EndRef::Mounted(focus_node) {
             let content = self.content_of(focus_node);
@@ -63,24 +65,24 @@ impl RuntimeCore {
                 (l, None) => crate::edit::collapse_edge(l, a, b, focus_byte, right),
                 (None, Some(_)) => if right { b } else { a },
             };
-            return StepOut::Mounted(focus_node, to, parley::Affinity::Downstream);
+            return StepOut::Mounted(focus_node, to, crate::text::Affinity::Downstream);
         }
         let anchor_first = self.tree_order(anchor_end) < self.tree_order(EndRef::Mounted(focus_node));
         let forward = right == (self.tree.nodes[host].flow() == crate::el::Flow::Ltr);
         let pick_focus = forward == anchor_first;
         if pick_focus {
-            StepOut::Mounted(focus_node, focus_byte, parley::Affinity::Downstream)
+            StepOut::Mounted(focus_node, focus_byte, crate::text::Affinity::Downstream)
         } else {
             match anchor_end {
                 EndRef::Mounted(ai) => {
                     let content = self.content_of(ai);
-                    StepOut::Mounted(ai, content.floor_char_boundary(sel.anchor.min(content.len())), parley::Affinity::Downstream)
+                    StepOut::Mounted(ai, content.floor_char_boundary(sel.anchor.min(content.len())), crate::text::Affinity::Downstream)
                 }
                 EndRef::Offscreen(vi, ti) => {
                     if let Some(target) = self.virtual_offscreen_collapse_target(host, vi, ti, sel.anchor) {
                         StepOut::Seek(target)
                     } else {
-                        StepOut::Mounted(focus_node, if forward { self.content_of(focus_node).len() } else { 0 }, parley::Affinity::Downstream)
+                        StepOut::Mounted(focus_node, if forward { self.content_of(focus_node).len() } else { 0 }, crate::text::Affinity::Downstream)
                     }
                 }
             }
@@ -95,7 +97,7 @@ impl RuntimeCore {
         texts: &[usize],
         focus_pos: usize,
         focus_byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
         right: bool,
         word: bool,
         shift: bool,
@@ -117,7 +119,7 @@ impl RuntimeCore {
                 (true, true) => CaretArrow::WordRight,
             };
             let drawn = n.elided.map_or(focus_byte, |e| e.range(focus_byte, focus_byte).0);
-            if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, crate::text::affinity_from_parley(affinity), arrow, false) {
+            if let Some((landing, dir)) = crate::edit::visual_in(flow, drawn, affinity, arrow, false) {
                 match landing {
                     CaretLanding::At(mut j, mut side) => {
                         if word && self.kbd.key_platform != crate::KeyPlatform::Mac {
@@ -131,7 +133,7 @@ impl RuntimeCore {
                         let byte = n.elided.map_or(j, |e| e.content(j)).min(content.len());
                         let forward = byte > focus_byte;
                         let byte = snap_out_of_pill(&pills, byte, forward);
-                        return StepOut::Mounted(i, byte, crate::text::affinity_to_parley(side));
+                        return StepOut::Mounted(i, byte, side);
                     }
                     CaretLanding::Edge => {
                         let forward = right == (dir == crate::el::Flow::Ltr);
@@ -166,7 +168,7 @@ impl RuntimeCore {
                     crate::edit::next_char(content, focus_byte)
                 };
                 let next = snap_out_of_pill(pills, next, true);
-                return StepOut::Mounted(i, next, parley::Affinity::Downstream);
+                return StepOut::Mounted(i, next, crate::text::Affinity::Downstream);
             }
             let next_same_row = texts.get(focus_pos + 1).copied().is_some_and(|n| self.same_virtual_row(i, n));
             if !next_same_row {
@@ -185,9 +187,9 @@ impl RuntimeCore {
                 } else {
                     0
                 };
-                return StepOut::Mounted(next_node, next_byte, parley::Affinity::Downstream);
+                return StepOut::Mounted(next_node, next_byte, crate::text::Affinity::Downstream);
             }
-            return StepOut::Mounted(i, content.len(), parley::Affinity::Downstream);
+            return StepOut::Mounted(i, content.len(), crate::text::Affinity::Downstream);
         }
         if focus_byte > 0 {
             let prev = if word {
@@ -196,7 +198,7 @@ impl RuntimeCore {
                 crate::edit::prev_char(content, focus_byte)
             };
             let prev = snap_out_of_pill(pills, prev, false);
-            return StepOut::Mounted(i, prev, parley::Affinity::Downstream);
+            return StepOut::Mounted(i, prev, crate::text::Affinity::Downstream);
         }
         let prev_same_row = focus_pos.checked_sub(1).and_then(|p| texts.get(p).copied()).is_some_and(|p| self.same_virtual_row(i, p));
         if !prev_same_row {
@@ -208,7 +210,7 @@ impl RuntimeCore {
         if focus_pos > 0 {
             let prev_node = texts[focus_pos - 1];
             let Some(prev_spec) = self.tree.nodes[prev_node].text() else {
-                return StepOut::Mounted(prev_node, 0, parley::Affinity::Downstream);
+                return StepOut::Mounted(prev_node, 0, crate::text::Affinity::Downstream);
             };
             let prev_len = prev_spec.content_str().len();
             let prev_byte = if word {
@@ -217,17 +219,18 @@ impl RuntimeCore {
             } else {
                 prev_len
             };
-            return StepOut::Mounted(prev_node, prev_byte, parley::Affinity::Downstream);
+            return StepOut::Mounted(prev_node, prev_byte, crate::text::Affinity::Downstream);
         }
-        StepOut::Mounted(i, 0, parley::Affinity::Downstream)
+        StepOut::Mounted(i, 0, crate::text::Affinity::Downstream)
     }
 
     /// Visual line start or end inside `i`, preserving soft-wrapped end affinity.
-    pub(super) fn step_line_edge(&self, i: usize, byte: usize, affinity: parley::Affinity, end: bool) -> (usize, parley::Affinity) {
+    pub(super) fn step_line_edge(&self, i: usize, byte: usize, affinity: crate::text::Affinity, end: bool) -> (usize, crate::text::Affinity) {
         let n = &self.tree.nodes[i];
         let content = self.content_of(i);
+        let byte = content.floor_char_boundary(byte.min(content.len()));
         if let Some(pt) = n.text_spec().and_then(crate::el::TextSpec::positioned) {
-            return (pt.line_edge(byte, end), parley::Affinity::Downstream);
+            return (pt.line_edge(byte, end), crate::text::Affinity::Downstream);
         }
         if let Some(laid) = n.text_layout() {
             let drawn = n.elided.map_or(byte, |e| e.range(byte, byte).0);
@@ -240,7 +243,7 @@ impl RuntimeCore {
         } else {
             content[..byte].rfind('\n').map_or(0, |k| k + 1)
         };
-        (edge, parley::Affinity::Downstream)
+        (edge, crate::text::Affinity::Downstream)
     }
 
     /// Groups `texts` into vertical bands (so side-by-side table cells share a band) and finds the
@@ -285,7 +288,7 @@ impl RuntimeCore {
         texts: &[usize],
         focus_pos: usize,
         focus_byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
         down: bool,
         shift: bool,
         goal_x: f32,
@@ -297,7 +300,7 @@ impl RuntimeCore {
             let tf = super::super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, n.target, 1.0);
             let gx = (tf.sx > 1e-6).then(|| (goal_x - tf.ox) / tf.sx);
             if let Some((next_byte, _)) = pt.move_line_strict(focus_byte, down, gx) {
-                return StepOut::Mounted(i, next_byte, parley::Affinity::Downstream);
+                return StepOut::Mounted(i, next_byte, crate::text::Affinity::Downstream);
             }
         }
         if let (Some(laid), Some([ox, _])) = (n.text_layout(), self.text_unscrolled_origin(i)) {
@@ -323,7 +326,7 @@ impl RuntimeCore {
             let pills = self.tree.nodes[adj].text_spec().map(pill_ranges).unwrap_or_default();
             return StepOut::Mounted(adj, snap_out_of_pill(&pills, byte, down), aff);
         }
-        StepOut::Mounted(i, if down { content.len() } else { 0 }, parley::Affinity::Downstream)
+        StepOut::Mounted(i, if down { content.len() } else { 0 }, crate::text::Affinity::Downstream)
     }
 
     /// Paragraph jump (`Option+Up/Down` on macOS, `Ctrl+Up/Down` elsewhere) within the focused
@@ -346,11 +349,11 @@ impl RuntimeCore {
         if down {
             let end = para_end(content, focus_byte);
             if macos && focus_byte < end {
-                return StepOut::Mounted(i, snap_out_of_pill(&pills, end, true), parley::Affinity::Downstream);
+                return StepOut::Mounted(i, snap_out_of_pill(&pills, end, true), crate::text::Affinity::Downstream);
             }
             if let Some(next_start) = after_line_break(content, end) {
                 let target = if macos { para_end(content, next_start) } else { next_start };
-                return StepOut::Mounted(i, snap_out_of_pill(&pills, target, true), parley::Affinity::Downstream);
+                return StepOut::Mounted(i, snap_out_of_pill(&pills, target, true), crate::text::Affinity::Downstream);
             }
             let next_same_row = texts.get(focus_pos + 1).copied().is_some_and(|m| self.same_virtual_row(i, m));
             if !next_same_row
@@ -363,19 +366,19 @@ impl RuntimeCore {
                 let next_content = self.content_of(next_node);
                 let next_pills = self.tree.nodes[next_node].text_spec().map(pill_ranges).unwrap_or_default();
                 let next_byte = if macos { para_end(next_content, 0) } else { 0 };
-                return StepOut::Mounted(next_node, snap_out_of_pill(&next_pills, next_byte, true), parley::Affinity::Downstream);
+                return StepOut::Mounted(next_node, snap_out_of_pill(&next_pills, next_byte, true), crate::text::Affinity::Downstream);
             }
-            return StepOut::Mounted(i, content.len(), parley::Affinity::Downstream);
+            return StepOut::Mounted(i, content.len(), crate::text::Affinity::Downstream);
         }
 
         let start = para_start(content, focus_byte);
         if focus_byte > start {
-            return StepOut::Mounted(i, snap_out_of_pill(&pills, start, false), parley::Affinity::Downstream);
+            return StepOut::Mounted(i, snap_out_of_pill(&pills, start, false), crate::text::Affinity::Downstream);
         }
         if start > 0 {
             let prev = if start >= 2 && content.as_bytes()[start - 2] == b'\r' { start - 2 } else { start - 1 };
             let target = para_start(content, prev);
-            return StepOut::Mounted(i, snap_out_of_pill(&pills, target, false), parley::Affinity::Downstream);
+            return StepOut::Mounted(i, snap_out_of_pill(&pills, target, false), crate::text::Affinity::Downstream);
         }
         let prev_same_row = focus_pos
             .checked_sub(1)
@@ -391,9 +394,9 @@ impl RuntimeCore {
             let prev_content = self.content_of(prev_node);
             let prev_pills = self.tree.nodes[prev_node].text_spec().map(pill_ranges).unwrap_or_default();
             let prev_byte = para_start(prev_content, prev_content.len());
-            return StepOut::Mounted(prev_node, snap_out_of_pill(&prev_pills, prev_byte, false), parley::Affinity::Downstream);
+            return StepOut::Mounted(prev_node, snap_out_of_pill(&prev_pills, prev_byte, false), crate::text::Affinity::Downstream);
         }
-        StepOut::Mounted(i, 0, parley::Affinity::Downstream)
+        StepOut::Mounted(i, 0, crate::text::Affinity::Downstream)
     }
 
     /// Viewport-height PageUp or PageDown step with sticky `goal_x` across mounted texts.
@@ -404,7 +407,7 @@ impl RuntimeCore {
         texts: &[usize],
         focus_pos: usize,
         focus_byte: usize,
-        affinity: parley::Affinity,
+        affinity: crate::text::Affinity,
         down: bool,
         shift: bool,
         goal_x: f32,
@@ -416,9 +419,9 @@ impl RuntimeCore {
         let last_text = texts.last().copied().unwrap_or(texts[0]);
         let Some(page_h) = page_h else {
             return if down {
-                StepOut::Mounted(last_text, self.content_of(last_text).len(), parley::Affinity::Downstream)
+                StepOut::Mounted(last_text, self.content_of(last_text).len(), crate::text::Affinity::Downstream)
             } else {
-                StepOut::Mounted(texts[0], 0, parley::Affinity::Downstream)
+                StepOut::Mounted(texts[0], 0, crate::text::Affinity::Downstream)
             };
         };
         let cur_y = self

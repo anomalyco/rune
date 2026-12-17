@@ -114,6 +114,19 @@ pub(crate) fn should_activate_web(
     }
 }
 
+/// Host actions required to reconcile the browser DOM text proxy with [`Mirror`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WebSyncStep { pub cancel_ime: bool, pub sync_mirror: bool }
+
+impl WebSyncStep {
+    /// Combines a `web_edit_context` diff with any pending host IME reset so `cancelIme` runs first.
+    #[inline]
+    pub(crate) const fn finalize_live(changed: bool, mirror_cancel: bool, reset: bool) -> Self {
+        let cancel_ime = mirror_cancel || reset;
+        Self { cancel_ime, sync_mirror: changed || cancel_ime }
+    }
+}
+
 /// The last context sent to the DOM. Secure text never enters this cache.
 #[derive(Default)]
 pub(crate) struct Mirror {
@@ -129,11 +142,19 @@ pub(crate) struct Mirror {
     pub input_mode: crate::InputMode,
     pub enter_key_hint: Option<crate::EnterKeyHint>,
     pub autofill: Option<crate::Autofill>,
+    pub autocapitalize: Option<crate::Autocapitalize>,
+    pub autocorrect: Option<bool>,
     pub peer: Option<CredentialPeer>,
     pub test_id: String,
     /// True after the browser mutates the hidden input outside a Rust sync (a DOM edit or a
     /// deferred composition sync), so the next diff resyncs even if the model matches the cache.
     stale: bool,
+    /// True while the mirrored built-in field has an open composition (`bridge.js` `h.composing`).
+    composing: bool,
+    /// Set by `web_edit_context` when `cancelIme` must precede the fast-path `sync()` call.
+    pending_cancel_ime: bool,
+    /// True when the pending `ime_reset` came solely from an empty no-op browser preedit.
+    empty_preedit_reset: bool,
 }
 
 /// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
@@ -191,53 +212,56 @@ fn whole_lines<'a>(edit: &'a crate::TextEdit, (start, text, anchor, focus): (usi
 impl Mirror {
     pub(crate) fn invalidate(&mut self) { self.stale = true; }
 
+    pub(crate) fn take_cancel_ime(&mut self) -> bool { std::mem::take(&mut self.pending_cancel_ime) }
+
     #[cfg(test)]
     fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
-        self.update_with(key, edit, false, crate::InputMode::Text, None, None, None, "", false)
+        self.update_step(key, edit, false, crate::InputMode::Text, None, None, None, None, None, "", false, false).sync_mirror
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn update_with(
-        &mut self,
-        key: &str,
-        edit: Option<&crate::TextEdit>,
-        single_line: bool,
-        input_mode: crate::InputMode,
-        enter_key_hint: Option<crate::EnterKeyHint>,
-        autofill: Option<crate::Autofill>,
-        peer: Option<CredentialPeer>,
-        test_id: &str,
-        app_ime: bool,
-    ) -> bool {
+    fn update_step(
+        &mut self, key: &str, edit: Option<&crate::TextEdit>, single_line: bool,
+        input_mode: crate::InputMode, enter_key_hint: Option<crate::EnterKeyHint>,
+        autofill: Option<crate::Autofill>, autocapitalize: Option<crate::Autocapitalize>,
+        autocorrect: Option<bool>, peer: Option<CredentialPeer>, test_id: &str,
+        app_ime: bool, reset: bool,
+    ) -> WebSyncStep {
+        self.pending_cancel_ime = false; self.empty_preedit_reset = false;
         let secure = edit.is_some_and(|e| e.is_secure());
+        let now_composing = !key.is_empty() && !secure && edit.is_some_and(|e| e.is_composing());
+        let was_composing = self.composing;
+        let same_target = (!key.is_empty() && self.key == key && !self.app_ime && !app_ime)
+            || (key.is_empty() && self.key.is_empty() && self.app_ime && app_ime);
         let (base, text, anchor, focus) = edit.filter(|_| !secure).map(|e| whole_lines(e, context_window(e))).unwrap_or((0, "", 0, 0));
-        if !self.stale
-            && self.key == key
-            && self.app_ime == app_ime
-            && self.base == base
-            && self.text == text
-            && self.anchor == anchor
-            && self.focus == focus
-            && self.secure == secure
-            && self.single_line == single_line
-            && self.input_mode == input_mode
-            && self.enter_key_hint == enter_key_hint
-            && self.autofill == autofill
-            && self.peer == peer
-            && self.test_id == test_id
-        {
-            return false;
+        let text_same = self.base == base && self.text == text && self.secure == secure
+            && self.single_line == single_line && self.input_mode == input_mode && self.autofill == autofill;
+        let meta_same = self.enter_key_hint == enter_key_hint && self.autocapitalize == autocapitalize
+            && self.autocorrect == autocorrect && self.peer == peer && self.test_id == test_id;
+        // Keep an active same-target composition intact while its backing buffer/element matches.
+        if same_target && now_composing && !reset && text_same {
+            self.composing = true;
+            return WebSyncStep::default();
         }
-        self.stale = false;
+        let target_changed = !same_target && (self.key != key || self.app_ime != app_ime);
+        let cancel_ime = reset || (same_target && was_composing && !now_composing)
+            || (same_target && (was_composing || now_composing) && !text_same)
+            || (target_changed && was_composing);
+        if !cancel_ime && !self.stale && !target_changed && text_same && meta_same && self.anchor == anchor && self.focus == focus {
+            self.composing = false;
+            return WebSyncStep::default();
+        }
+        self.stale = false; self.composing = false;
         self.key.clear(); self.key.push_str(key);
         self.app_ime = app_ime;
         self.text.clear(); self.text.push_str(text);
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode;
         self.enter_key_hint = enter_key_hint; self.autofill = autofill;
+        self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
         self.peer = peer;
         self.test_id.clear(); self.test_id.push_str(test_id);
-        true
+        WebSyncStep { cancel_ime, sync_mirror: true }
     }
 }
 
@@ -260,7 +284,7 @@ impl RuntimeCore {
         matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
             | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
             | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(..) | Action::FinishIme { .. } | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
             | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
     }
 
@@ -295,22 +319,32 @@ impl RuntimeCore {
     /// (a handler that asked for the clipboard, a link, focus or a selection).
     pub(crate) fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
-        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur
-            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
+        if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur || self.keyboard_dismiss_requested()
+            || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
                 || cold.copy.is_some() || cold.paste > 0 || !cold.clipboard_reads.is_empty() || !cold.pick_reads.is_empty() || !cold.gpu_resource_reads.is_empty() || cold.release_damage_copy || cold.cold_trim || !cold.highlight_reads.is_empty()
-                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
+                || !cold.open_urls.is_empty() || !cold.history_urls.is_empty() || !cold.open_paths.is_empty() || !cold.open_with_paths.is_empty() || !cold.url_schemes.is_empty() || !cold.file_dialogs.is_empty() || !cold.shares.is_empty() || !cold.user_presence.is_empty() || !cold.frame_captures.is_empty() || !cold.after_presented.is_empty() || !cold.anim_completions.is_empty() || !cold.popups.is_empty() || cold.field_menu_resolution.is_some() || cold.popup_menu_resolution.is_some() || !cold.drop_finishes.is_empty() || cold.clear_secret || cold.full_screen.is_some()) {
             return None;
         }
         if self.focused_input_read_only() || self.focused_input_disabled() { return None; }
         let input = self.focused_input()?;
         let access = input.access.clone()?;
-        let (single_line, input_mode, enter_key_hint, autofill) =
-            (input.single_line, input.input_mode, input.enter_key_hint, input.autofill);
+        let (single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect) = (
+            input.single_line,
+            input.input_mode,
+            input.enter_key_hint,
+            input.autofill,
+            input.autocapitalize,
+            input.autocorrect,
+        );
         let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
         let test_id = self.focused_input_test_id();
         let key = self.kbd.focus.path()?;
+        let reset = self.edit.ime_reset;
         let edit = access(app.states())?;
-        Some(mirror.update_with(key, Some(edit), single_line, input_mode, enter_key_hint, autofill, peer, test_id, false))
+        let step = mirror.update_step(key, Some(&*edit), single_line, input_mode, enter_key_hint, autofill, autocapitalize, autocorrect, peer, test_id, false, reset);
+        if step.cancel_ime && edit.is_composing() { edit.cancel_composition(); self.commit.dirty = true; }
+        mirror.pending_cancel_ime = step.cancel_ime;
+        Some(step.sync_mirror)
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
@@ -425,32 +459,56 @@ impl RuntimeCore {
         self.web_ime_target() != WebImeTarget::None
     }
 
-    pub(crate) fn web_context(&self, mirror: &mut Mirror) -> bool {
+    /// Whether `sync_input` must defer pushing mirror/IME updates while a finger is still down.
+    #[inline]
+    pub(crate) fn should_defer_web_mirror_sync(&self, focus: bool, dismiss_keyboard: bool) -> bool { !dismiss_keyboard && !focus && self.touching() }
+
+    pub(crate) fn web_context(&self, mirror: &mut Mirror) -> bool { self.web_context_step(mirror, false).sync_mirror }
+
+    /// Computes the mirror update and whether `cancelIme` must precede `sync` on the web bridge.
+    pub(crate) fn web_context_step(&self, mirror: &mut Mirror, reset: bool) -> WebSyncStep {
         match self.focused_input().filter(|i| i.access.is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()) {
             Some(input) => {
                 let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
-                mirror.update_with(
-                    self.kbd.focus.path().unwrap_or_default(),
-                    Some(&input.edit),
-                    input.single_line,
-                    input.input_mode,
-                    input.enter_key_hint,
-                    input.autofill,
-                    peer,
-                    self.focused_input_test_id(),
-                    false,
+                mirror.update_step(
+                    self.kbd.focus.path().unwrap_or_default(), Some(&input.edit),
+                    input.single_line, input.input_mode, input.enter_key_hint, input.autofill,
+                    input.autocapitalize, input.autocorrect, peer, self.focused_input_test_id(),
+                    false, reset,
                 )
             }
-            None => mirror.update_with("", None, false, crate::InputMode::Text, None, None, None, "", self.web_has_app_ime()),
+            None => mirror.update_step("", None, false, crate::InputMode::Text, None, None, None, None, None, "", self.web_has_app_ime(), reset),
         }
+    }
+
+    fn app_ime_composing_queued(&self, app: &dyn AppDriver) -> bool {
+        app.has_on_ime() && self.frame.queue.iter().fold(self.app_ime_composing(app), |c, a| match a {
+            Action::Ime(Ime::Preedit(s, ..)) => !s.is_empty(),
+            Action::Ime(Ime::Commit(_) | Ime::Disabled) | Action::FinishIme { .. } => false,
+            _ => c,
+        })
     }
 
     /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
     /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
-    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value) -> bool {
+    pub(crate) fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) -> bool {
         let Some(ime) = parse_web_ime_event(event) else { return false };
-        if !should_accept_web_ime(&ime, self.web_ime_target(), self.app_ime_composing(app)) {
-            return false;
+        let target = self.web_ime_target();
+        let app_composing = self.app_ime_composing_queued(app);
+        if !should_accept_web_ime(&ime, target, app_composing) { return false; }
+        // Empty preedit on `AppCursor` sets a soft reset so a newer preedit/commit during touch
+        // deferral clears it without losing a hard reset (`FinishIme` or `Disabled`). Keep
+        // `ime_reset` clear on `Commit` (`appImeJustEnded`) and after focus moved away.
+        if target == WebImeTarget::AppCursor {
+            let has_queued_finish = self.frame.queue.iter().any(|a| matches!(a, Action::FinishIme { reset_ime: true }));
+            let soft_reset = !has_queued_finish && self.edit.ime_reset && mirror.empty_preedit_reset;
+            let hard_reset = has_queued_finish || (self.edit.ime_reset && !soft_reset);
+            match &ime {
+                crate::Ime::Preedit(t, ..) if t.is_empty() => if !hard_reset { self.edit.ime_reset = true; mirror.empty_preedit_reset = true; },
+                crate::Ime::Disabled if app_composing => { self.edit.ime_reset = true; mirror.empty_preedit_reset = false; }
+                crate::Ime::Preedit(..) | crate::Ime::Commit(_) if soft_reset => { self.edit.ime_reset = false; mirror.empty_preedit_reset = false; }
+                _ => {}
+            }
         }
         self.ime(ime);
         true
@@ -550,7 +608,7 @@ impl RuntimeCore {
         let text = zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
-        let changed = self.with_focused(app, |edit| {
+        let changed = self.with_focused(app, crate::InputCause::Replace, |edit| {
             let len = edit.text.len();
             edit.set_selection(0, len);
             edit.paste(&text)
@@ -607,7 +665,7 @@ impl RuntimeCore {
         }) else { return };
         let mut tx = self.transaction(app);
         if changed {
-            if let Some(cb) = change { cb(app.states(), &mut tx); }
+            if let Some(cb) = change { tx.with_input_cause(crate::InputCause::Replace, |tx| cb(app.states(), tx)); }
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             self.commit.dirty = true;
         }
@@ -619,31 +677,80 @@ impl RuntimeCore {
     }
 
     pub(crate) fn web_edit(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) {
-        // The browser just mutated its hidden textarea, so the cached mirror no longer matches
-        // the DOM even if the edit is rejected or `on_input_change` reverts or clears the text.
-        if event["kind"] == "edit" { mirror.invalidate(); }
-        let Some(key) = event["key"].as_str() else { return };
-        if self.kbd.focus.path() != Some(key) || self.has_secure_focus() || self.focused_input_read_only() { return; }
-        let number = |key: &str| event[key].as_u64().and_then(|n| usize::try_from(n).ok());
-        let Some(base) = number("base") else { return };
-        let Some(expected) = event["expected"].as_str() else { return };
+        let kind = event["kind"].as_str().unwrap_or_default();
+        let Some(key) = event["key"].as_str() else { if kind == "edit" { mirror.invalidate(); } return; };
+        let matches_focus = self.kbd.focus.path() == Some(key);
+        // Browser mutated its hidden textarea, so invalidate the cached mirror even on rejection
+        // or revert; skip late events naming a field already replaced in both focus and `mirror`.
+        if kind == "edit" && (matches_focus || mirror.key == key || mirror.key.is_empty()) { mirror.invalidate(); }
+        if !matches_focus { return; }
+        let number = |k: &str| event[k].as_u64().and_then(|n| usize::try_from(n).ok());
+        let has_queued_finish = self.frame.queue.iter().any(|a| matches!(a, Action::FinishIme { reset_ime: true }));
+        let editable = !self.has_secure_focus() && !self.focused_input_read_only();
+        let Some((base, expected)) = editable.then(|| number("base").zip(event["expected"].as_str())).flatten() else {
+            if kind == "preedit" {
+                if editable && !has_queued_finish && self.composing(app) {
+                    let mut tx = self.transaction(app);
+                    if self.with_focused(app, crate::InputCause::Other, |e| { e.cancel_composition(); EditOutcome::default() }, &mut tx) {
+                        self.commit.dirty = true;
+                    }
+                    merge(&mut self.frame.pending, tx);
+                }
+                mirror.invalidate(); self.edit.ime_reset = true; mirror.empty_preedit_reset = false;
+            }
+            return;
+        };
+        // A reset latched solely by an empty no-op browser preedit (e.g. while touch deferred
+        // sync) must not discard a newer preedit/commit that arrives before sync flushes.
+        let soft_reset = !has_queued_finish && self.edit.ime_reset && mirror.empty_preedit_reset;
+        let hard_reset = has_queued_finish || (self.edit.ime_reset && !soft_reset);
+        let mirror_was_composing = mirror.composing;
         let mut tx = self.transaction(app);
         let composing_before = self.composing(app);
-        let changed = self.with_focused(app, |edit| {
+        let (mut reset_ime, mut empty_reset, mut invalidate_mirror, mut mirror_composing) = (None, None, false, None);
+        let changed = self.with_focused(app, crate::InputCause::Other, |edit| {
+            // Drop composition events from a session invalidated by a host/runtime reset; keep
+            // `edit`'s preedit intact while a queued `FinishIme` awaits its commit.
+            if hard_reset && (kind == "preedit" || (kind == "edit" && (mirror_was_composing || composing_before))) {
+                if !has_queued_finish { edit.cancel_composition(); }
+                invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
+                return EditOutcome::default();
+            }
             // Browser edits belong to the snapshot from which its context was mirrored.
-            if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) { return EditOutcome::default(); }
-            if event["kind"] == "edit" || event["kind"] == "preedit" {
-                let Some((start, end)) = number("start").zip(number("end")) else { return EditOutcome::default() };
-                let Some((a, b)) = byte_at(expected, start).zip(byte_at(expected, end)) else { return EditOutcome::default() };
-                if a > b { return EditOutcome::default(); }
+            if !edit.text.get(base..).is_some_and(|s| s.starts_with(expected)) {
+                if kind == "preedit" || (kind == "edit" && composing_before) {
+                    edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
+                }
+                return EditOutcome::default();
+            }
+            if kind == "edit" || kind == "preedit" {
+                let Some((a, b)) = number("start").zip(number("end"))
+                    .and_then(|(s, e)| byte_at(expected, s).zip(byte_at(expected, e))).filter(|&(a, b)| a <= b)
+                else {
+                    if kind == "preedit" || composing_before {
+                        edit.cancel_composition(); invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(false);
+                    }
+                    return EditOutcome::default();
+                };
                 edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
                 let raw = (base + a, base + b);
                 edit.anchor = raw.0; edit.focus = raw.1;
                 edit.snap_to_pills();
                 let snapped = (edit.anchor, edit.focus) != raw;
                 let text = event["text"].as_str().unwrap_or_default();
-                if event["kind"] == "preedit" {
-                    edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
+                if kind == "preedit" {
+                    if text.is_empty() && a == b {
+                        // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset.
+                        invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
+                    } else if text.is_empty() {
+                        // Recomposition range deleted to empty: await `compositionend` intact.
+                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
+                        mirror_composing = Some(false);
+                    } else {
+                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
+                        edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
+                        mirror_composing = Some(true);
+                    }
                     return EditOutcome::default();
                 }
                 let from = base + a;
@@ -665,7 +772,13 @@ impl RuntimeCore {
             }
             EditOutcome::default()
         }, &mut tx);
-        if composing_before || event["kind"] == "preedit" { self.kbd.ime_took_key(); }
+        if invalidate_mirror { mirror.invalidate(); }
+        if let Some(r) = reset_ime { self.edit.ime_reset = r; }
+        if let Some(er) = empty_reset { mirror.empty_preedit_reset = er; }
+        if let Some(comp) = mirror_composing && mirror.key == key && !mirror.app_ime {
+            mirror.composing = comp;
+        }
+        if composing_before || kind == "preedit" { self.kbd.ime_took_key(); }
         if changed { self.commit.dirty = true; }
         merge(&mut self.frame.pending, tx);
     }

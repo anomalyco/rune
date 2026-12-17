@@ -79,7 +79,7 @@ fn live_text_conflict(t: &TextSpec, input: Option<&InputSpec>) -> Option<&'stati
 #[inline(never)]
 fn clear_live_text_conflict_cold(t: &mut crate::cold::SharedBox<TextSpec>, reason: &'static str) {
     #[cfg(debug_assertions)]
-    crate::tooling::perf_warn::live_text_ignored(t.cold.live_source, reason);
+    crate::runtime::tooling_hooks::live_text_ignored(t.cold.live_source, reason);
     #[cfg(not(debug_assertions))]
     let _ = reason;
     t.cold.live = None;
@@ -99,6 +99,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
     t.selectable = false;
     if let Some(cold) = t.cold.get_mut_if_some() {
         cold.text_indent = 0.0;
+        cold.lang = None;
         if cold.rare.get().is_some() {
             let (strikes, highlights) = if keep_revealed_deco {
                 let rare = &mut *cold.rare;
@@ -125,6 +126,7 @@ fn scrub_redacted_text_cold(t: &mut TextSpec, input: Option<&InputSpec>) {
                 rare.advance_in = None;
                 rare.live = None;
                 rare.live_reflow = false;
+                rare.copy_edit = None;
             }
         }
     }
@@ -136,8 +138,32 @@ pub(super) fn prepare_text(
     old_text: Option<&TextSpec>,
     scale: f32,
     flow: Option<crate::el::Flow>,
+    lang: Option<crate::text::Language>,
     in_secure: bool,
+    defer_shape: bool,
 ) -> (Option<u64>, bool) {
+    // Fast path for plain text leaves inside previously `DEFERRED_OFFSCREEN` rows: canonicalize
+    // direction in O(1), skip `key_shape_with` byte hashing, and force-dirty Taffy measurement
+    // so entering the visible window always keys & measures cleanly while staying offscreen avoids
+    // hashing tens of thousands of unseen rows.
+    if defer_shape
+        && input.is_none()
+        && !in_secure
+        && lang.is_none()
+        && let Some(t) = text
+        && !t.redacted
+        && t.spans.is_empty()
+        && t.cold.get().is_none()
+        && t.positioned().is_none()
+        && !t.has_display_projection()
+    {
+        let dir = crate::el::step_text_dir(t.dir(), crate::el::TextDirEvent::Flatten(flow));
+        if t.dir() != dir {
+            t.set_dir(dir);
+        }
+        t.defer_shape_at_scale(scale.to_bits());
+        return (Some(0), true);
+    }
     if in_secure && let Some(t) = text && !t.redacted {
         // Inherited `.secure()` container descendants keep their visual text on screen while
         // setting `redacted = true` so layout, elision, shape keys, and raster caches stay
@@ -162,6 +188,13 @@ pub(super) fn prepare_text(
     {
         t.set_dir(dir);
         t.clear_shape();
+    }
+    if let Some(t) = text {
+        let target_lang = if t.redacted { None } else { lang };
+        if t.cold.lang != target_lang {
+            t.cold.lang = target_lang;
+            t.clear_shape();
+        }
     }
     if let Some(t) = text
         && t.cold.live.is_some()
@@ -227,12 +260,14 @@ pub(super) fn prepare_text(
         let scale_bits = scale.to_bits();
         if input.is_none()
             && !t.redacted
+            && lang.is_none()
             && t.spans.is_empty()
             && t.cold.get().is_none()
             && let Some(prev) = old_text
             && !prev.redacted
             && prev.spans.is_empty()
             && prev.cold.get().is_none()
+            && t.cold.lang == prev.cold.lang
             && let Some((prev_scale, prev_key)) = prev.shape()
             && prev_scale == scale_bits
             && TextSpec::style_ptr_eq(t, prev)

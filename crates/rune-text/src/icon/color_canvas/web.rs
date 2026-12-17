@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
-//! Synchronous browser Canvas 2D executor for [`super::ColorIconPlan`].
+//! Synchronous browser Canvas 2D executor for [`rune_svg::CanvasIconPlan`], driven directly by
+//! [`rune_svg::compile_icon_plan`] when `rune-text` is built on browser `wasm32` with
+//! `web-browser` enabled and `svg` disabled.
 
 use std::cell::RefCell;
 
+use rune_svg::aaa::Rule;
+use rune_svg::{CanvasGradientStop, CanvasIconPlan, CanvasPaint, compile_icon_plan};
 use wasm_bindgen::{JsCast, JsValue};
+use rune_svg::{Cap, Join};
 
-use super::{
-    ColorIconPlan, FillRule, GradientStop, LineCap, LineJoin, PaintStyle, compile_color_icon,
-};
 use crate::icon::dynamic::IconData;
 
 enum ScratchCanvas {
@@ -54,23 +56,23 @@ fn create_scratch(px: u32) -> Option<ScratchCanvas> {
     Some(ScratchCanvas::Html(canvas, ctx))
 }
 
-fn cap_str(cap: LineCap) -> &'static str {
+fn cap_str(cap: Cap) -> &'static str {
     match cap {
-        LineCap::Butt => "butt",
-        LineCap::Round => "round",
-        LineCap::Square => "square",
+        Cap::Butt => "butt",
+        Cap::Round => "round",
+        Cap::Square => "square",
     }
 }
 
-fn join_str(join: LineJoin) -> &'static str {
+fn join_str(join: Join) -> &'static str {
     match join {
-        LineJoin::Miter => "miter",
-        LineJoin::Round => "round",
-        LineJoin::Bevel => "bevel",
+        Join::Miter => "miter",
+        Join::Round => "round",
+        Join::Bevel => "bevel",
     }
 }
 
-fn add_stops(grad: &web_sys::CanvasGradient, stops: &[GradientStop]) {
+fn add_stops(grad: &web_sys::CanvasGradient, stops: &[CanvasGradientStop]) {
     for stop in stops {
         grad.add_color_stop(stop.offset, &stop.color).ok();
     }
@@ -99,8 +101,8 @@ macro_rules! render_plan_on {
                         if let Ok(clip_path) = web_sys::Path2d::new_with_path_string(&clip_op.path)
                         {
                             match clip_op.rule {
-                                FillRule::NonZero => ctx.clip_with_path_2d(&clip_path),
-                                FillRule::EvenOdd => ctx.clip_with_path_2d_and_winding(
+                                Rule::NonZero => ctx.clip_with_path_2d(&clip_path),
+                                Rule::EvenOdd => ctx.clip_with_path_2d_and_winding(
                                     &clip_path,
                                     web_sys::CanvasWindingRule::Evenodd,
                                 ),
@@ -120,17 +122,17 @@ macro_rules! render_plan_on {
                 if let Some(fill) = &op.fill {
                     ctx.set_global_alpha(fill.alpha);
                     let applied = match &fill.paint {
-                        PaintStyle::Color(color) => {
+                        CanvasPaint::Color(color) => {
                             ctx.set_fill_style_str(color);
                             true
                         }
-                        PaintStyle::LinearGradient(g) => {
+                        CanvasPaint::LinearGradient(g) => {
                             let grad = ctx.create_linear_gradient(g.x0, g.y0, g.x1, g.y1);
                             add_stops(&grad, &g.stops);
                             ctx.set_fill_style_canvas_gradient(&grad);
                             true
                         }
-                        PaintStyle::RadialGradient(g) => {
+                        CanvasPaint::RadialGradient(g) => {
                             if let Ok(grad) =
                                 ctx.create_radial_gradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
                             {
@@ -144,8 +146,8 @@ macro_rules! render_plan_on {
                     };
                     if applied {
                         match fill.rule {
-                            FillRule::NonZero => ctx.fill_with_path_2d(&path),
-                            FillRule::EvenOdd => ctx.fill_with_path_2d_and_winding(
+                            Rule::NonZero => ctx.fill_with_path_2d(&path),
+                            Rule::EvenOdd => ctx.fill_with_path_2d_and_winding(
                                 &path,
                                 web_sys::CanvasWindingRule::Evenodd,
                             ),
@@ -167,17 +169,17 @@ macro_rules! render_plan_on {
                     if let Some(stroke_path) = stroke_path {
                         ctx.set_global_alpha(stroke.alpha);
                         let applied = match &stroke.paint {
-                            PaintStyle::Color(color) => {
+                            CanvasPaint::Color(color) => {
                                 ctx.set_stroke_style_str(color);
                                 true
                             }
-                            PaintStyle::LinearGradient(g) => {
+                            CanvasPaint::LinearGradient(g) => {
                                 let grad = ctx.create_linear_gradient(g.x0, g.y0, g.x1, g.y1);
                                 add_stops(&grad, &g.stops);
                                 ctx.set_stroke_style_canvas_gradient(&grad);
                                 true
                             }
-                            PaintStyle::RadialGradient(g) => {
+                            CanvasPaint::RadialGradient(g) => {
                                 if let Ok(grad) =
                                     ctx.create_radial_gradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
                                 {
@@ -217,7 +219,7 @@ macro_rules! render_plan_on {
     }};
 }
 
-fn execute_plan(plan: &ColorIconPlan) -> Option<Vec<u8>> {
+fn execute_plan(plan: &CanvasIconPlan) -> Option<Vec<u8>> {
     let px = plan.px;
     SCRATCH
         .try_with(|cell| {
@@ -249,12 +251,14 @@ fn execute_plan(plan: &ColorIconPlan) -> Option<Vec<u8>> {
         .flatten()
 }
 
-pub(super) fn rasterize(
+pub(super) fn rasterize_web(
     icon: IconData<'_>,
     px: u32,
-    current: &str,
+    current_rgba: [u8; 4],
     stroke_scale: f32,
 ) -> Option<Vec<u8>> {
-    let plan = compile_color_icon(icon, px, current, stroke_scale)?;
-    execute_plan(&plan)
+    let vb = icon.view_box()?;
+    let plan = compile_icon_plan(icon.body, vb, px, current_rgba, stroke_scale).ok()?;
+    let canvas_plan = plan.to_canvas_ops()?;
+    execute_plan(&canvas_plan)
 }

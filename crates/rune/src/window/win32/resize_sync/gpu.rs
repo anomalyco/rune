@@ -11,12 +11,10 @@
 use rune_gpu::d3d11_interop::{
     D3d11Device, SharedFence, create_d3d11_device_for_luid, create_shared_fence, d3d12_device_luid,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
+use rune_gpu::win_com::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DxWrapper, IDXGIDevice3,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
-use windows::core::Interface;
 
 mod ring;
 #[cfg(test)]
@@ -117,7 +115,7 @@ impl Drop for DragDevice {
         if !self.fence_event.is_null() {
             // SAFETY: `fence_event` is an owned Win32 event handle created by `CreateEventW`.
             unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.fence_event);
+                rune_win32::Win32::Foundation::CloseHandle(self.fence_event);
             }
             self.fence_event = std::ptr::null_mut();
         }
@@ -135,7 +133,7 @@ impl DragDevice {
         let release = create_shared_fence(&d3d12, &d3d11.device5)?;
         // SAFETY: creates an unnamed, unsignaled auto-reset Win32 event owned by `Self`.
         let fence_event = unsafe {
-            windows_sys::Win32::System::Threading::CreateEventW(
+            rune_win32::Win32::System::Threading::CreateEventW(
                 std::ptr::null(),
                 0,
                 0,
@@ -159,7 +157,7 @@ impl DragDevice {
         // SAFETY: plain status query on the live D3D11 COM device.
         let d3d11_ok = d3d12_ok && unsafe { self.d3d11.device.GetDeviceRemovedReason() }.is_ok();
         // SAFETY: plain status query on the live DXGI factory.
-        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() }.as_bool();
+        let factory_current = d3d11_ok && unsafe { self.d3d11.factory.IsCurrent() };
         drag_device_usable(same_d3d12, d3d12_ok, d3d11_ok, factory_current)
     }
 
@@ -169,13 +167,9 @@ impl DragDevice {
         if release_value == 0 {
             return Ok(());
         }
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU wait on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.release.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Wait(&self.release.d3d12, release_value) }
-            .map_err(|e| d3d_err("D3D12 queue wait on release fence", &e))
+        queue
+            .wait_d3d12_fence(&self.release.d3d12, release_value)
+            .map_err(|e| format!("D3D12 queue wait on release fence: {e}"))
     }
 
     /// Signals the shared `ready` fence on `queue` after D3D12 submitted a drag frame, returning
@@ -183,13 +177,9 @@ impl DragDevice {
     pub(crate) fn signal_after_d3d12(&mut self, queue: &rune_gpu::Queue) -> Result<u64, String> {
         self.next_ready += 1;
         let value = self.next_ready;
-        // SAFETY: accesses only the raw D3D12 command queue to enqueue a GPU signal on our live
-        // shared fence.
-        let hal = unsafe { queue.as_hal::<rune_gpu::hal::api::Dx12>() }
-            .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
-        // SAFETY: `self.ready.d3d12` was created on this queue's device.
-        unsafe { hal.as_raw().Signal(&self.ready.d3d12, value) }
-            .map_err(|e| d3d_err("D3D12 queue signal on ready fence", &e))?;
+        queue
+            .signal_d3d12_fence(&self.ready.d3d12, value)
+            .map_err(|e| format!("D3D12 queue signal on ready fence: {e}"))?;
         Ok(value)
     }
 
@@ -222,8 +212,8 @@ impl DragDevice {
     /// frame's `Present(0, 0)` blt has completed on the GPU.
     pub(super) fn wait_for_release(&self, value: u64) -> Result<(), String> {
         use crate::window::resize_sync::{FenceWaitOutcome, wait_for_fence_value};
-        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
-        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+        use rune_win32::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use rune_win32::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
         const WAIT_TIMEOUT_MS: u32 = 1_000;
         let start = crate::time::now();
@@ -243,7 +233,7 @@ impl DragDevice {
                 unsafe {
                     self.release
                         .d3d11
-                        .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
+                        .SetEventOnCompletion(target, self.fence_event)
                 }
                 .map_err(|e| d3d_err("D3D11 release fence SetEventOnCompletion", &e))
             },

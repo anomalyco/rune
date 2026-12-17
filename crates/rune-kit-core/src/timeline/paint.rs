@@ -8,7 +8,7 @@ use rune::{Color, LineCap, Shape};
 use super::math::{RulerTick, frame_to_x, visible_frame_range};
 use super::types::{
     ClipId, ClipTone, Frame, TimelineClip, TimelineDragPreview, TimelineMarker, TimelineTrack,
-    TrackId,
+    TrackId, sanitize_track_height,
 };
 use crate::Kit;
 
@@ -127,7 +127,7 @@ pub(crate) fn visible_track_bands(
     let mut bands = Vec::with_capacity(tracks.len().min(32));
     let mut cursor_y = -sy;
     for (idx, track) in tracks.iter().enumerate() {
-        let h = track.height.max(16.0);
+        let h = sanitize_track_height(track.height);
         let bottom = cursor_y + h;
         if bottom >= 0.0 && cursor_y <= viewport_height {
             bands.push(TrackBand { track_index: idx, y: cursor_y, height: h });

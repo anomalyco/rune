@@ -3,12 +3,17 @@ import test from 'node:test';
 
 const LOADER_URL = new URL('./web-loader.mjs', import.meta.url);
 import {
+    DEFAULT_WASM_FEATURES,
     FALLBACK_ATTEMPTED_KEY,
     FALLBACK_STORAGE_KEY,
     FORCE_WEBGL_GLOBAL,
+    MVP_WASM_BYTES,
+    WASM_FEATURE_PROBES,
     WEBGPU_READY_GLOBAL,
+    WasmUnsupportedError,
     attachInitFallbackReload,
     bootRune,
+    checkWasmSupport,
     selectGpuVariant,
     variantPaths,
 } from './web-loader.mjs';
@@ -685,4 +690,628 @@ test('fallback sessionStorage markers clear only on ?renderer=webgpu or confirme
     assert.equal(failoverRes.reason, 'webgpu-init-error');
     assert.equal(WEBGPU_READY_GLOBAL in failoverGlobal, false);
     assert.equal(failoverStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+});
+
+test('variantPaths emits manifest and chunkLoader on split builds including cacheBust watch mode (#8005)', () => {
+    const splitVersions = {
+        chunkLoader: 'cl00112233445566',
+        webgpu: { js: 'aa11', wasm: 'bb22', manifest: 'cc33' },
+        webgl: { js: 'dd44', wasm: 'ee55', manifest: 'ff66' },
+    };
+
+    assert.deepEqual(variantPaths('webgpu', { versions: splitVersions }), {
+        variant: 'webgpu',
+        js: './app.js?v=aa11',
+        wasm: './app_bg.wasm?v=bb22',
+        manifest: './split-manifest.json?v=cc33',
+        chunkLoader: './chunk-loader.js?v=cl00112233445566',
+    });
+    assert.deepEqual(variantPaths('webgl', { baseUrl: '/app/', versions: splitVersions }), {
+        variant: 'webgl',
+        js: '/app/app-webgl.js?v=dd44',
+        wasm: '/app/app-webgl_bg.wasm?v=ee55',
+        manifest: '/app/split-manifest-webgl.json?v=ff66',
+        chunkLoader: '/app/chunk-loader.js?v=cl00112233445566',
+    });
+
+    // cacheBust (--watch) MUST still preserve split detection when versions[key].manifest is set.
+    assert.deepEqual(variantPaths('webgpu', { cacheBust: 'watch1', versions: splitVersions }), {
+        variant: 'webgpu',
+        js: './app.js?v=watch1',
+        wasm: './app_bg.wasm?v=watch1',
+        manifest: './split-manifest.json?v=watch1',
+        chunkLoader: './chunk-loader.js?v=watch1',
+    });
+    assert.deepEqual(variantPaths('webgl', { split: true, versions: null }), {
+        variant: 'webgl',
+        js: './app-webgl.js',
+        wasm: './app-webgl_bg.wasm',
+        manifest: './split-manifest-webgl.json',
+        chunkLoader: './chunk-loader.js',
+    });
+});
+
+test('bootRune composes with chunk-loader.js for split WebGPU and WebGL2, exposes frame-0 globals, and cleans up on error (#8005)', async () => {
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v) b |= 0x80;
+            out.push(b);
+        } while (v);
+        return out;
+    };
+    const encodeStr = (s) => {
+        const bytes = [...new TextEncoder().encode(s)];
+        return [...encodeU32(bytes.length), ...bytes];
+    };
+    const encodeSec = (id, payload) => [id, ...encodeU32(payload.length), ...payload];
+    const encodeCustom = (name, text) =>
+        encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const makeMain = (buildId) => new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const makeChunk = (retVal) => new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('answer'), 0x00, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, retVal, 0x0b]),
+    ]);
+
+    const gpuBuildId = '1111222233334444';
+    const glBuildId = '5555666677778888';
+    const gpuMain = makeMain(gpuBuildId);
+    const glMain = makeMain(glBuildId);
+    const gpuChunk = makeChunk(41);
+    const glChunk = makeChunk(42);
+
+    const gpuManifest = {
+        build_id: gpuBuildId,
+        main: { file: 'app_bg.wasm', raw_bytes: gpuMain.length },
+        shared: null,
+        chunks: [{ name: 'settings', file: 'settings.aaaaaaaaaaaa.wasm', raw_bytes: gpuChunk.length, imports: ['main'], split_points: [] }],
+    };
+    const glManifest = {
+        build_id: glBuildId,
+        chunk_tag: 'webgl',
+        main: { file: 'app-webgl_bg.wasm', raw_bytes: glMain.length },
+        shared: null,
+        chunks: [{ name: 'settings', file: 'settings.webgl.bbbbbbbbbbbb.wasm', raw_bytes: glChunk.length, imports: ['main'], split_points: [] }],
+    };
+    const splitVersions = {
+        chunkLoader: 'cl1234',
+        webgpu: { js: 'gjs', wasm: 'gwasm', manifest: 'gman' },
+        webgl: { js: 'ljs', wasm: 'lwasm', manifest: 'lman' },
+    };
+
+    const makeFetch = () => async (url) => {
+        const clean = String(url).split('?')[0];
+        if (clean.endsWith('/split-manifest.json')) return { ok: true, status: 200, json: async () => gpuManifest };
+        if (clean.endsWith('/split-manifest-webgl.json')) return { ok: true, status: 200, json: async () => glManifest };
+        if (clean.endsWith('/app_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => gpuMain.buffer.slice(0) };
+        if (clean.endsWith('/app-webgl_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => glMain.buffer.slice(0) };
+        if (clean.endsWith('/settings.aaaaaaaaaaaa.wasm')) return { ok: true, status: 200, arrayBuffer: async () => gpuChunk.buffer.slice(0) };
+        if (clean.endsWith('/settings.webgl.bbbbbbbbbbbb.wasm')) return { ok: true, status: 200, arrayBuffer: async () => glChunk.buffer.slice(0) };
+        return { ok: false, status: 404 };
+    };
+
+    // 1. WebGPU split boot: frame-0 __runeSplitChunks & __runeBuildId are live INSIDE init(), then chunk loads!
+    const gpuGlobal = {};
+    let frame0Chunks = null;
+    let frame0BuildId = null;
+    const gpuBoot = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: gpuGlobal,
+        versions: splitVersions,
+        fetch: makeFetch(),
+        importModule: async (specifier) => {
+            if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+            return {
+                default: async ({ module_or_path }) => {
+                    frame0Chunks = gpuGlobal.__runeSplitChunks();
+                    frame0BuildId = gpuGlobal.__runeBuildId;
+                    const inst = await WebAssembly.instantiate(module_or_path);
+                    return inst.exports;
+                },
+            };
+        },
+    });
+    assert.equal(gpuBoot.variant, 'webgpu');
+    assert.deepEqual(frame0Chunks, ['settings']);
+    assert.equal(frame0BuildId, gpuBuildId);
+    const gpuLoaded = await gpuBoot.splitLoader.load('settings');
+    assert.equal(gpuLoaded.exports.answer(), 41);
+    gpuBoot.splitLoader.destroy();
+
+    // 2. WebGL2 split boot (?renderer=webgl): loads WebGL2 manifest and tagged chunk.
+    const glGlobal = {};
+    const glBoot = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '?renderer=webgl',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: glGlobal,
+        versions: splitVersions,
+        fetch: makeFetch(),
+        importModule: async (specifier) => {
+            if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+            return {
+                default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports,
+            };
+        },
+    });
+    assert.equal(glBoot.variant, 'webgl');
+    assert.equal(glGlobal.__runeBuildId, glBuildId);
+    const glLoaded = await glBoot.splitLoader.load('settings');
+    assert.equal(glLoaded.exports.answer(), 42);
+    glBoot.splitLoader.destroy();
+
+    // 3. Split WebGPU init failure triggers one-shot reload (never in-page WebGL2) and destroys loader globals.
+    const failGlobal = {};
+    const failStorage = makeMemoryStorage();
+    const failImported = [];
+    let reloads = 0;
+    const failRes = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: failStorage,
+        eventTarget: makeEventTarget(),
+        location: { reload() { reloads += 1; } },
+        global: failGlobal,
+        versions: splitVersions,
+        fetch: makeFetch(),
+        importModule: async (specifier) => {
+            failImported.push(specifier);
+            if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+            return { default: async () => { throw new Error('split webgpu init boom'); } };
+        },
+    });
+    assert.equal(failRes.variant, 'webgl');
+    assert.equal(failRes.reloaded, true);
+    assert.equal(reloads, 1);
+    assert.equal(failStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+    assert.equal(failStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+    assert.equal('__runeSplitLoad' in failGlobal, false, 'failed split boot must destroy loader globals');
+    assert.equal(failImported.some((s) => s.includes('app-webgl.js')), false, 'split fallback must never load app-webgl.js in-page');
+
+    // Second failure when FALLBACK_ATTEMPTED_KEY is already '1' throws instead of reload-looping.
+    await assert.rejects(
+        () => bootRune({
+            navigator: { gpu: { async requestAdapter() { return {}; } } },
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: makeMemoryStorage({ [FALLBACK_ATTEMPTED_KEY]: '1' }),
+            eventTarget: makeEventTarget(),
+            location: { reload() { reloads += 1; } },
+            global: {},
+            versions: splitVersions,
+            fetch: makeFetch(),
+            importModule: async (specifier) => {
+                if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+                return { default: async () => { throw new Error('still broken'); } };
+            },
+        }),
+        /still broken/,
+    );
+    assert.equal(reloads, 1);
+
+    // 4. Split fallback listener stays active after onWebGpuReady and triggers one-shot reload on
+    //    shader, handover_timeout, and post-chunk device_lost.
+    for (const stage of ['init', 'shader', 'handover_timeout', 'device_lost']) {
+        const stStorage = makeMemoryStorage({ [FALLBACK_ATTEMPTED_KEY]: '1' });
+        const stTarget = makeEventTarget();
+        const stGlobal = {};
+        let stReloads = 0;
+        const stBoot = await bootRune({
+            navigator: { gpu: { async requestAdapter() { return {}; } } },
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: stStorage,
+            eventTarget: stTarget,
+            location: { reload() { stReloads += 1; } },
+            global: stGlobal,
+            versions: splitVersions,
+            fetch: makeFetch(),
+            importModule: async (specifier) => {
+                if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+                return {
+                    default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports,
+                };
+            },
+        });
+        // Confirm WebGPU ready (clears markers) and load a chunk BEFORE triggering fallback stage!
+        stGlobal[WEBGPU_READY_GLOBAL]();
+        assert.equal(stStorage.getItem(FALLBACK_ATTEMPTED_KEY), null);
+        await stBoot.splitLoader.load('settings');
+        const evt = stTarget.dispatch('runegpufallback', { stage, reason: `forced ${stage}` });
+        assert.equal(evt.prevented, true, `split mode must handle runegpufallback stage=${stage}`);
+        assert.equal(stReloads, 1);
+        assert.equal(stStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+        assert.equal(stStorage.getItem(FALLBACK_ATTEMPTED_KEY), '1');
+        assert.equal('__runeSplitLoad' in stGlobal, false);
+    }
+});
+
+test('delayed getManifest() resolution after destroy() never republishes stale __runeBuildId', async () => {
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do {
+            let b = v & 0x7f;
+            v >>>= 7;
+            if (v) b |= 0x80;
+            out.push(b);
+        } while (v);
+        return out;
+    };
+    const encodeStr = (s) => {
+        const bytes = [...new TextEncoder().encode(s)];
+        return [...encodeU32(bytes.length), ...bytes];
+    };
+    const encodeSec = (id, payload) => [id, ...encodeU32(payload.length), ...payload];
+    const encodeCustom = (name, text) =>
+        encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = 'abcdef0123456789';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [{ name: 'settings', file: 'settings.aaaaaaaaaaaa.wasm', raw_bytes: 8, imports: ['main'], split_points: [] }],
+    };
+
+    let releaseManifest;
+    const delayedManifest = new Promise((resolve) => {
+        releaseManifest = () => resolve({ ok: true, status: 200, json: async () => manifest });
+    });
+
+    const raceGlobal = {};
+    let reloads = 0;
+    const res = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        location: { reload() { reloads += 1; } },
+        global: raceGlobal,
+        versions: {
+            chunkLoader: 'cl1234',
+            webgpu: { js: 'gjs', wasm: 'gwasm', manifest: 'gman' },
+            webgl: { js: 'ljs', wasm: 'lwasm', manifest: 'lman' },
+        },
+        fetch: async (url) => {
+            const clean = String(url).split('?')[0];
+            if (clean.endsWith('/app_bg.wasm')) {
+                return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            }
+            if (clean.endsWith('/split-manifest.json')) {
+                return await delayedManifest;
+            }
+            return { ok: false, status: 404 };
+        },
+        importModule: async (specifier) => {
+            if (specifier.includes('chunk-loader.js')) return chunkLoaderMod;
+            // Let compileMain resolve first, then fail the parallel app.js import while getManifest is still pending!
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error('app.js import failed before manifest settled');
+        },
+    });
+    assert.equal(res.reloaded, true);
+    assert.equal(reloads, 1);
+    assert.equal('__runeSplitLoad' in raceGlobal, false);
+    assert.equal('__runeBuildId' in raceGlobal, false);
+
+    // Now settle the delayed getManifest() promise after destroy() has already run.
+    releaseManifest();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal('__runeBuildId' in raceGlobal, false, 'delayed getManifest after destroy must never republish __runeBuildId');
+    assert.equal('__runeSplitLoad' in raceGlobal, false);
+});
+
+test('checkWasmSupport validates real MVP and feature probes on the host runtime (#8629)', async () => {
+    assert.equal(MVP_WASM_BYTES.byteLength, 8);
+    assert.deepEqual([...DEFAULT_WASM_FEATURES], [
+        'mutable-globals',
+        'sign-ext',
+        'nontrapping-float-to-int',
+        'multivalue',
+        'bulk-memory',
+        'reference-types',
+    ]);
+    assert.equal(Object.isFrozen(DEFAULT_WASM_FEATURES), true);
+    assert.equal(Object.isFrozen(WASM_FEATURE_PROBES), true);
+    assert.deepEqual(Object.keys(WASM_FEATURE_PROBES).sort(), [
+        'bulk-memory',
+        'exception-handling',
+        'extended-const',
+        'multivalue',
+        'mutable-globals',
+        'nontrapping-float-to-int',
+        'reference-types',
+        'relaxed-simd',
+        'sign-ext',
+        'simd128',
+        'tail-call',
+        'threads',
+        'wide-arithmetic',
+    ]);
+    assert.equal(WebAssembly.validate(MVP_WASM_BYTES), true);
+
+    const nodeMajor = Number(process.versions.node.split('.')[0]);
+    for (const [feature, probe] of Object.entries(WASM_FEATURE_PROBES)) {
+        assert.ok(probe instanceof Uint8Array, `${feature} probe must be a Uint8Array`);
+        assert.deepEqual([...probe.slice(0, 8)], [...MVP_WASM_BYTES], `${feature} probe must start with wasm header`);
+        if (feature === 'exception-handling' && nodeMajor < 25) {
+            // Standardized try_table exception handling shipped in V8 13.7 (Node 25+).
+            assert.equal(typeof WebAssembly.validate(probe), 'boolean');
+            continue;
+        }
+        if (feature === 'wide-arithmetic') {
+            // Wide arithmetic (i64.mul_wide_u) is enabled in JSC/Bun; older Node/V8 builds return false.
+            assert.equal(typeof WebAssembly.validate(probe), 'boolean');
+            continue;
+        }
+        assert.equal(WebAssembly.validate(probe), true, `host WebAssembly.validate failed for ${feature}`);
+    }
+
+    const res = await checkWasmSupport();
+    assert.equal(res.supported, true);
+    assert.equal(res.reason, 'ok');
+    assert.deepEqual([...res.unsupported], []);
+    assert.equal(Object.isFrozen(res.unsupported), true);
+});
+
+test('checkWasmSupport detects missing WebAssembly (undefined and null) without reading options.global (#8629)', async () => {
+    const undefRes = await checkWasmSupport({ webAssembly: undefined });
+    assert.equal(undefRes.supported, false);
+    assert.equal(undefRes.reason, 'no-webassembly');
+    assert.deepEqual([...undefRes.unsupported], ['webassembly']);
+
+    const nullRes = await checkWasmSupport({ webAssembly: null });
+    assert.equal(nullRes.supported, false);
+    assert.equal(nullRes.reason, 'no-webassembly');
+    assert.deepEqual([...nullRes.unsupported], ['webassembly']);
+
+    // Existing callers pass `global: {}` for renderer hints; omitting `webAssembly` still reads globalThis.WebAssembly.
+    const emptyGlobalRes = await checkWasmSupport({ global: {} });
+    assert.equal(emptyGlobalRes.supported, true);
+    assert.equal(emptyGlobalRes.reason, 'ok');
+});
+
+test('checkWasmSupport detects partial WebAssembly objects missing required APIs (#8629)', async () => {
+    const partial = await checkWasmSupport({ webAssembly: { validate: () => true } });
+    assert.equal(partial.supported, false);
+    assert.equal(partial.reason, 'incomplete-webassembly');
+    assert.deepEqual([...partial.unsupported], ['WebAssembly.compile', 'WebAssembly.instantiate']);
+
+    const noValidate = await checkWasmSupport({
+        webAssembly: { compile: async () => ({}), instantiate: async () => ({}) },
+    });
+    assert.equal(noValidate.supported, false);
+    assert.equal(noValidate.reason, 'incomplete-webassembly');
+    assert.deepEqual([...noValidate.unsupported], ['WebAssembly.validate']);
+});
+
+test('checkWasmSupport classifies CSP compilation blocks and invalid MVP validation (#8629)', async () => {
+    const cspError = new WebAssembly.CompileError(
+        "WebAssembly.instantiate(): Refused to compile or instantiate WebAssembly module because 'wasm-unsafe-eval' is not an allowed source of script in the following Content Security Policy directive",
+    );
+    const cspRes = await checkWasmSupport({
+        webAssembly: {
+            validate: () => true,
+            compile: async () => ({}),
+            instantiate: async () => { throw cspError; },
+        },
+    });
+    assert.equal(cspRes.supported, false);
+    assert.equal(cspRes.reason, 'csp-blocked');
+    assert.deepEqual([...cspRes.unsupported], ['wasm-unsafe-eval']);
+    assert.equal(cspRes.error, cspError);
+
+    const invalidRes = await checkWasmSupport({
+        webAssembly: {
+            validate: () => false,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(invalidRes.supported, false);
+    assert.equal(invalidRes.reason, 'invalid-mvp');
+    assert.deepEqual([...invalidRes.unsupported], ['webassembly']);
+    assert.equal('error' in invalidRes, false);
+
+    const validateBoom = new Error('validate exploded');
+    const throwRes = await checkWasmSupport({
+        webAssembly: {
+            validate: () => { throw validateBoom; },
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(throwRes.supported, false);
+    assert.equal(throwRes.reason, 'invalid-mvp');
+    assert.deepEqual([...throwRes.unsupported], ['webassembly']);
+    assert.equal(throwRes.error, validateBoom);
+});
+
+test('checkWasmSupport classifies non-CSP instantiate errors as compile-blocked (#8629)', async () => {
+    const boom = new Error('out of executable memory');
+    const res = await checkWasmSupport({
+        webAssembly: {
+            validate: () => true,
+            compile: async () => ({}),
+            instantiate: async () => { throw boom; },
+        },
+    });
+    assert.equal(res.supported, false);
+    assert.equal(res.reason, 'compile-blocked');
+    assert.deepEqual([...res.unsupported], ['webassembly']);
+    assert.equal(res.error, boom);
+});
+
+test('checkWasmSupport reports selective, throwing, unknown, and inherited feature probe failures (#8629)', async () => {
+    const res = await checkWasmSupport({
+        wasmFeatures: ['mutable-globals', 'simd128', 'tail-call', 'unknown-feature', 'toString'],
+        webAssembly: {
+            validate(bytes) {
+                if (bytes === WASM_FEATURE_PROBES.simd128) return false;
+                if (bytes === WASM_FEATURE_PROBES['tail-call']) throw new Error('boom');
+                return true;
+            },
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(res.supported, false);
+    assert.equal(res.reason, 'missing-features');
+    assert.deepEqual([...res.unsupported], ['simd128', 'tail-call', 'unknown-feature', 'toString']);
+    assert.equal(Object.isFrozen(res.unsupported), true);
+});
+
+test('bootRune aborts before any import, fetch, GPU probe, reload, listener, or storage touch when unsupported (#8629)', async () => {
+    const counts = { imports: 0, fetches: 0, gpu: 0, reloads: 0, storage: 0, listeners: 0 };
+    const globalObj = {};
+    const cspError = new Error('Blocked by Content Security Policy');
+    const baseOpts = () => ({
+        webAssembly: {
+            validate: () => true,
+            compile: async () => ({}),
+            instantiate: async () => { throw cspError; },
+        },
+        navigator: {
+            get gpu() {
+                counts.gpu += 1;
+                return { async requestAdapter() { counts.gpu += 1; return {}; } };
+            },
+        },
+        search: '?renderer=webgpu',
+        storage: {
+            getItem() { counts.storage += 1; return null; },
+            setItem() { counts.storage += 1; },
+            removeItem() { counts.storage += 1; },
+        },
+        eventTarget: {
+            addEventListener() { counts.listeners += 1; },
+            removeEventListener() { counts.listeners += 1; },
+        },
+        location: { reload() { counts.reloads += 1; } },
+        global: globalObj,
+        fetch: async () => { counts.fetches += 1; throw new Error('unexpected fetch'); },
+        importModule: async () => { counts.imports += 1; throw new Error('unexpected import'); },
+    });
+
+    await assert.rejects(
+        () => bootRune(baseOpts()),
+        (err) => {
+            assert.ok(err instanceof WasmUnsupportedError);
+            assert.ok(err instanceof Error);
+            assert.equal(err.name, 'WasmUnsupportedError');
+            assert.equal(err.code, 'WASM_UNSUPPORTED');
+            assert.equal(err.reason, 'csp-blocked');
+            assert.deepEqual([...err.unsupported], ['wasm-unsafe-eval']);
+            assert.equal(err.cause, cspError);
+            return true;
+        },
+    );
+
+    const callbackCalls = [];
+    const handled = await bootRune({
+        ...baseOpts(),
+        async onUnsupported(unsupported, result) {
+            await Promise.resolve();
+            callbackCalls.push({ unsupported: [...unsupported], result });
+        },
+    });
+    assert.equal(callbackCalls.length, 1);
+    assert.deepEqual(callbackCalls[0].unsupported, ['wasm-unsafe-eval']);
+    assert.equal(callbackCalls[0].result, handled);
+    assert.equal(handled.supported, false);
+    assert.equal(handled.variant, null);
+    assert.equal(handled.reason, 'csp-blocked');
+    assert.deepEqual([...handled.unsupported], ['wasm-unsafe-eval']);
+    assert.ok(handled.error instanceof WasmUnsupportedError);
+    assert.equal(handled.paths, null);
+
+    let notifiedBeforeThrow = false;
+    await assert.rejects(
+        () => bootRune({
+            ...baseOpts(),
+            throwOnUnsupported: true,
+            async onUnsupported() {
+                await Promise.resolve();
+                notifiedBeforeThrow = true;
+            },
+        }),
+        WasmUnsupportedError,
+    );
+    assert.equal(notifiedBeforeThrow, true);
+    assert.deepEqual(counts, { imports: 0, fetches: 0, gpu: 0, reloads: 0, storage: 0, listeners: 0 });
+    assert.deepEqual(globalObj, {});
+});
+
+test('checkWasmSupport handles optional wide-arithmetic probe (#8629)', async () => {
+    const probe = WASM_FEATURE_PROBES['wide-arithmetic'];
+    assert.ok(probe instanceof Uint8Array);
+    assert.equal(DEFAULT_WASM_FEATURES.includes('wide-arithmetic'), false);
+    assert.deepEqual([...probe], [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x42, 0x00, 0x42, 0x00, 0xfc, 0x16, 0x1a, 0x1a, 0x0b,
+    ]);
+
+    const hostSupported = WebAssembly.validate(probe);
+    assert.equal(typeof hostSupported, 'boolean');
+    if (process.versions.bun) {
+        assert.equal(hostSupported, true);
+    }
+    const hostRes = await checkWasmSupport({ wasmFeatures: ['wide-arithmetic'] });
+    assert.equal(hostRes.supported, hostSupported);
+    assert.equal(hostRes.reason, hostSupported ? 'ok' : 'missing-features');
+    assert.deepEqual([...hostRes.unsupported], hostSupported ? [] : ['wide-arithmetic']);
+
+    const supportedRes = await checkWasmSupport({
+        wasmFeatures: ['wide-arithmetic'],
+        webAssembly: {
+            validate: (bytes) => bytes === MVP_WASM_BYTES || bytes === probe,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(supportedRes.supported, true);
+    assert.equal(supportedRes.reason, 'ok');
+    assert.deepEqual([...supportedRes.unsupported], []);
+
+    const missingRes = await checkWasmSupport({
+        wasmFeatures: ['mutable-globals', 'wide-arithmetic'],
+        webAssembly: {
+            validate: (bytes) => bytes !== probe,
+            compile: async () => ({}),
+            instantiate: async () => ({}),
+        },
+    });
+    assert.equal(missingRes.supported, false);
+    assert.equal(missingRes.reason, 'missing-features');
+    assert.deepEqual([...missingRes.unsupported], ['wide-arithmetic']);
 });

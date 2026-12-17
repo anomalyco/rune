@@ -160,32 +160,26 @@ pub(crate) struct LinuxBlinkRaw {
 #[cfg(target_os = "windows")]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
     // SAFETY: `GetCaretBlinkTime` takes no arguments and reads the system caret blink rate.
-    let ms = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
+    let ms = unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() };
     windows_caret_blink(ms)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn current() -> Option<CaretBlinkTiming> {
-    use objc2::{msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSString, NSUserDefaults};
-    // SAFETY: `NSUserDefaults::standardUserDefaults()` returns the process-global shared defaults;
-    // `objectForKey:` returns a borrowed pointer (nil if absent) and `doubleForKey:` returns `f64`.
-    unsafe {
-        let defaults = NSUserDefaults::standardUserDefaults();
+    use rune_objc::foundation::NSUserDefaults;
+    use rune_objc::{NSString, autoreleasepool};
+    autoreleasepool(|| {
+        let defaults = NSUserDefaults::standard_user_defaults();
         let read = |name: &str| -> Option<f64> {
             let key = NSString::from_str(name);
-            let obj: *mut AnyObject = msg_send![&*defaults, objectForKey: &*key];
-            if obj.is_null() {
-                return None;
-            }
-            let ms: f64 = msg_send![&*defaults, doubleForKey: &*key];
-            Some(ms)
+            defaults.object_for_key(&key)?;
+            Some(defaults.double_for_key(&key))
         };
         macos_caret_blink(
             read("NSTextInsertionPointBlinkPeriodOn"),
             read("NSTextInsertionPointBlinkPeriodOff"),
         )
-    }
+    })
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -247,14 +241,14 @@ unsafe fn gnome_cursor_blink() -> LinuxBlinkRaw {
     // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
     let enabled = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_boolean\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_boolean").ok()?;
             Some(get(settings, key) != 0)
         })
     };
     // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
     let cycle_ms = unsafe {
         super::preferences::with_gsettings(c"org.gnome.desktop.interface", c"cursor-blink-time", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_int\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_int").ok()?;
             let ms = get(settings, key);
             Some(if ms <= 0 { 0 } else { clamp_linux_cycle_ms(ms as u32) })
         })

@@ -1,8 +1,9 @@
 //! Walks the mirrored tree in reading order and collects UIKit accessibility elements.
 
 use rune_a11y::{Action, Live, Node, NodeId, Role};
+use rune_core::fx::FxHashSet;
 
-use super::{IosTreeState, WalkAcc, WalkCtx};
+use super::{IosWalker, WalkAcc, WalkCtx};
 use crate::a11y::ios::{
     IosCustomAction, IosElement, IosFrame, IosTraits, is_atomic_control, is_internal_text_node,
     is_item_or_text_container, is_node_actionable, is_scroll_container, is_status_or_meter,
@@ -11,18 +12,18 @@ use crate::a11y::ios::{
 };
 use crate::a11y::tree::ANNOUNCER;
 
-impl IosTreeState {
+impl IosWalker<'_> {
     pub(super) fn walk(&self, id: NodeId, ctx: WalkCtx, acc: &mut WalkAcc) {
         if !acc.reachable.insert(id.0) {
             return;
         }
-        let Some(node) = self.nodes.get(&id.0) else {
+        let Some(node) = self.node(id) else {
             return;
         };
         if id == ANNOUNCER {
             return;
         }
-        let is_focused = self.focus == Some(id);
+        let is_focused = self.focus() == id;
         if !ctx.is_root && !is_focused && node.is_hidden() {
             return;
         }
@@ -31,7 +32,8 @@ impl IosTreeState {
             return;
         }
 
-        // Skip root's scale transform (points -> physical px); UIKit works in logical points.
+        // `ctx.transform` starts at `Affine::scale(zoom)` (view points -> UIKit window points);
+        // skip `root.transform()` because it includes `window_scale` (device pixels per point).
         let transform = if ctx.is_root {
             ctx.transform
         } else {
@@ -54,13 +56,9 @@ impl IosTreeState {
         }
         let in_modal = ctx.in_modal || is_modal_dialog;
 
-        let raw_frame = node.bounds().map(|r| transform_rect(ctx.transform, r));
+        let raw_frame = node.bounds().map(|r| transform_rect(transform, r));
         let child_clip = if !ctx.is_root && node.clips_children() {
-            match (ctx.clip, raw_frame.filter(|f| !f.is_empty())) {
-                (Some(parent), Some(mine)) => Some(parent.intersect(mine)),
-                (None, Some(mine)) => Some(mine),
-                (parent, None) => parent,
-            }
+            intersect_clip(ctx.clip, raw_frame)
         } else {
             ctx.clip
         };
@@ -201,17 +199,43 @@ impl IosTreeState {
         if !has_own_prose {
             return false;
         }
-        node.children().iter().all(|&cid| {
-            let Some(child) = self.nodes.get(&cid.0) else {
-                return true;
-            };
-            let child_focused = self.focus == Some(cid);
-            if (!child_focused && child.is_hidden()) || is_internal_text_node(child) {
-                return true;
-            }
-            is_atomic_control(child.role())
-                || matches!(child.role(), Role::Image | Role::Canvas | Role::SvgRoot)
-        })
+        let mut seen = FxHashSet::default();
+        node.children()
+            .iter()
+            .all(|&cid| self.is_non_prose_descendant(cid, &mut seen))
+    }
+
+    fn is_non_prose_descendant(&self, cid: NodeId, seen: &mut FxHashSet<u64>) -> bool {
+        if !seen.insert(cid.0) {
+            return true;
+        }
+        let Some(child) = self.node(cid) else {
+            return true;
+        };
+        let child_focused = self.focus() == cid;
+        if (!child_focused && child.is_hidden()) || is_internal_text_node(child) {
+            return true;
+        }
+        let role = child.role();
+        if is_atomic_control(role)
+            || matches!(role, Role::Image | Role::Canvas | Role::SvgRoot)
+        {
+            return true;
+        }
+        if matches!(role, Role::GenericContainer | Role::Group)
+            && !is_node_actionable(child, child_focused)
+            && self.direct_label(child).is_none()
+            && !child.value().is_some_and(non_blank)
+            && !child.description().is_some_and(non_blank)
+            && !child.role_description().is_some_and(non_blank)
+            && self.text_runs_text(child).is_none()
+        {
+            return child
+                .children()
+                .iter()
+                .all(|&grandchild| self.is_non_prose_descendant(grandchild, seen));
+        }
+        false
     }
 
     fn is_named_inline_image(&self, node: &Node) -> bool {
@@ -313,10 +337,10 @@ impl IosTreeState {
         if acc.reachable.contains(&id.0) {
             return;
         }
-        let Some(node) = self.nodes.get(&id.0) else {
+        let Some(node) = self.node(id) else {
             return;
         };
-        let is_focused = self.focus == Some(id);
+        let is_focused = self.focus() == id;
         if !is_focused && node.is_hidden() {
             return;
         }
@@ -336,16 +360,21 @@ impl IosTreeState {
             Some(local) => mul_affine(ctx.transform, *local),
             None => ctx.transform,
         };
-        let next_ctx = WalkCtx { transform, ..ctx };
+        let clip = if node.clips_children() {
+            intersect_clip(ctx.clip, node.bounds().map(|r| transform_rect(transform, r)))
+        } else {
+            ctx.clip
+        };
+        let next_ctx = WalkCtx { transform, clip, ..ctx };
         for &child in node.children() {
             self.walk_interactive_only(child, next_ctx, include_named_images, acc);
         }
     }
 
-    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut rune_core::fx::FxHashSet<u64>) {
+    fn mark_subtree_reachable(&self, node: &Node, reachable: &mut FxHashSet<u64>) {
         for &cid in node.children() {
             if reachable.insert(cid.0)
-                && let Some(child) = self.nodes.get(&cid.0)
+                && let Some(child) = self.node(cid)
             {
                 self.mark_subtree_reachable(child, reachable);
             }
@@ -375,8 +404,8 @@ impl IosTreeState {
         cache.insert(id, None);
         let (mut found, mut hit_cycle) = (false, false);
         for &cid in node.children() {
-            let Some(child) = self.nodes.get(&cid.0) else { continue };
-            let is_focused = self.focus == Some(cid);
+            let Some(child) = self.node(cid) else { continue };
+            let is_focused = self.focus() == cid;
             if (!is_focused && child.is_hidden()) || is_internal_text_node(child) {
                 continue;
             }
@@ -416,7 +445,13 @@ impl IosTreeState {
         acc: &mut WalkAcc,
     ) {
         let frame = match (raw_frame, clip) {
-            (Some(f), Some(c)) if !f.is_empty() && !c.is_empty() => {
+            (_, Some(c)) if c.is_empty() => {
+                if !is_focused {
+                    return;
+                }
+                c
+            }
+            (Some(f), Some(c)) if !f.is_empty() => {
                 let clipped = f.intersect(c);
                 if clipped.is_empty() {
                     if !is_focused {
@@ -489,8 +524,21 @@ impl IosTreeState {
 }
 
 #[inline]
+fn intersect_clip(parent: Option<IosFrame>, own: Option<IosFrame>) -> Option<IosFrame> {
+    match (parent, own.filter(|f| !f.is_empty())) {
+        (Some(p), Some(m)) => Some(p.intersect(m)),
+        (None, Some(m)) => Some(m),
+        (p, None) => p,
+    }
+}
+
+#[inline]
 fn same_line_band(a: IosFrame, b: IosFrame) -> bool {
     let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
     let min_h = a.height.min(b.height);
     overlap >= 0.5 * min_h
 }
+
+#[cfg(test)]
+#[path = "walk_tests.rs"]
+mod walk_tests;

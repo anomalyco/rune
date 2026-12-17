@@ -275,8 +275,10 @@ fn start_web_runtime_and_shared_island_wire_preserve_host_focus_and_on_focus_exi
         srgb_blend: true,
         test_id_attribute: None,
         web_automation: false,
-        keep_awake: false,
+        keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
+        web_idle_surface_reconfigure: None,
+        prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
         rt,
@@ -301,4 +303,324 @@ fn start_web_runtime_and_shared_island_wire_preserve_host_focus_and_on_focus_exi
         assert_eq!(core.take_tab_exit(), Some(FocusExit::Backward));
     });
     assert_eq!(sibling.state.borrow().sibling_exits, vec![FocusExit::Backward]);
+}
+
+#[test]
+fn touch_scroll_pan_lift_skips_immediate_full_frame_and_suppresses_stale_keyboard_reopen() {
+    use crate::{Drag, Phase, ScrollSpec, TouchPhase, Tx};
+
+    #[derive(Default)]
+    struct State {
+        field: TextEdit,
+        other: TextEdit,
+    }
+
+    let mut rt = test_runtime(State::default(), |s, _| {
+        col().size(400.0, 240.0).children([
+            text_input(&s.field, TextStyle::new(14.0, 400.0))
+                .key("input")
+                .size(200.0, 32.0)
+                .on_edit(|st: &mut State| &mut st.field),
+            text_input(&s.other, TextStyle::new(14.0, 400.0))
+                .key("other")
+                .size(200.0, 32.0)
+                .on_edit(|st: &mut State| &mut st.other),
+            el().key("drag-focus")
+                .size(200.0, 32.0)
+                .on_drag(|_: &mut State, d: &mut Drag, tx: &mut Tx| {
+                    if d.phase == Phase::Up {
+                        tx.focus("other", true);
+                    }
+                }),
+            col().key("list")
+                .size(400.0, 144.0)
+                .scroll(ScrollSpec::default())
+                .children((0..20).map(|i| {
+                    el().key(format!("row-{i}"))
+                        .size(400.0, 40.0)
+                        .on_press(|_: &mut State| {})
+                })),
+        ])
+    });
+
+    // Focus the primary text input first via a deliberate touch tap.
+    let (ix, iy) = rt.find("input").unwrap();
+    rt.touch(1, TouchPhase::Started, ix, iy, 0.00);
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Ended, ix, iy, 0.04);
+    rt.frame(0.0);
+    assert!(rt.core().web_has_text_proxy_focus());
+
+    // 1. A normal `PanOrigin::Pressed` single-finger scroll fling lift skips the synchronous
+    // immediate frame, stays `ScrollOnly` for the next rAF, and suppresses DOM re-activation even
+    // though the text input remains logically focused (so a dismissed iOS keyboard stays closed).
+    let (lx, ly) = (200.0, 210.0);
+    rt.touch(2, TouchPhase::Started, lx, ly, 0.10);
+    rt.frame(0.0);
+    rt.touch(2, TouchPhase::Moved, lx, ly - 30.0, 0.11);
+    rt.frame(0.0);
+    rt.touch(2, TouchPhase::Moved, lx, ly - 80.0, 0.12);
+    rt.frame(0.0);
+    let was_touch_pan = rt.core().touch_pan_active_for(2);
+    let was_select_drag = rt.core().touch_in_select_drag();
+    let suppress = rt.core().touch_suppresses_activation();
+    let was_moved = rt.core().touch_release_is_moved_gesture(2, Some((lx, ly - 80.0)));
+    let gen_before = rt.core().focus_gen();
+    assert!(was_touch_pan && was_moved && !was_select_drag && !suppress);
+
+    rt.touch(2, TouchPhase::Ended, lx, ly - 80.0, 0.125);
+    assert_eq!(
+        plan_web_touch_end(rt.core(), was_touch_pan, true, was_select_drag),
+        WebTouchEndPlan { immediate: false, scroll_only: true },
+        "pure finger scroll-pan lift must defer to the next rAF on the ScrollOnly path"
+    );
+    assert!(
+        !rt.core_mut().prepare_deferred_touch_coast_for_pose(),
+        "without an armed retained layer the deferred lift must not claim PoseOnly or spin"
+    );
+    assert!(!rt.core().touch_coast_animating());
+    assert_eq!(
+        plan_web_touch_end(rt.core(), was_touch_pan, false, was_select_drag),
+        WebTouchEndPlan { immediate: true, scroll_only: false },
+        "non-finger touch lifts must keep committing immediately"
+    );
+    // Deferred lift skips synchronous `frame(0.0)`; even if a caller ran the activation helper
+    // (e.g. non-finger lift), unchanged `focus_gen` keeps DOM activation disabled.
+    assert!(rt.core().web_has_text_proxy_focus());
+    assert_eq!(rt.core().focus_gen(), gen_before);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, suppress, was_moved, gen_before),
+        WebActivate::Never
+    );
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), true, suppress, was_moved, gen_before),
+        WebActivate::Never
+    );
+    // Advance one rAF step instead of a synchronous `frame(0.0)`.
+    let _ = rt.frame(1.0 / 60.0);
+
+    // 2. A deliberate tap directly on the already-focused text input still commits immediately and
+    // returns `WebActivate::Always` so the user can re-open the soft keyboard on demand.
+    rt.touch(3, TouchPhase::Started, ix, iy, 0.30);
+    rt.frame(0.0);
+    let was_touch_pan = rt.core().touch_pan_active_for(3);
+    let was_select_drag = rt.core().touch_in_select_drag();
+    let suppress = rt.core().touch_suppresses_activation();
+    let was_moved = rt.core().touch_release_is_moved_gesture(3, Some((ix, iy)));
+    let gen_before = rt.core().focus_gen();
+    assert!(!was_touch_pan && !was_moved && !suppress);
+
+    rt.touch(3, TouchPhase::Ended, ix, iy, 0.33);
+    assert_eq!(
+        plan_web_touch_end(rt.core(), was_touch_pan, true, was_select_drag),
+        WebTouchEndPlan { immediate: true, scroll_only: false }
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().focus_gen(), gen_before);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, suppress, was_moved, gen_before),
+        WebActivate::Always
+    );
+    assert!(should_activate_web_for_policy(WebActivate::Always, rt.core(), false));
+
+    // 3. When a gesture release handler explicitly moves focus to another editable field,
+    // `focus_gen` advances and activation returns `WebActivate::IfFieldFocused`.
+    let (dx, dy) = rt.find("drag-focus").unwrap();
+    rt.touch(4, TouchPhase::Started, dx, dy, 0.50);
+    rt.frame(0.0);
+    rt.touch(4, TouchPhase::Moved, dx + 24.0, dy, 0.52);
+    rt.frame(0.0);
+    let was_touch_pan = rt.core().touch_pan_active_for(4);
+    let was_select_drag = rt.core().touch_in_select_drag();
+    let suppress = rt.core().touch_suppresses_activation();
+    let was_moved = rt.core().touch_release_is_moved_gesture(4, Some((dx + 24.0, dy)));
+    let gen_before = rt.core().focus_gen();
+    assert!(!was_touch_pan && was_moved && !suppress);
+
+    rt.touch(4, TouchPhase::Ended, dx + 24.0, dy, 0.54);
+    assert_eq!(
+        plan_web_touch_end(rt.core(), was_touch_pan, true, was_select_drag),
+        WebTouchEndPlan { immediate: true, scroll_only: false }
+    );
+    rt.frame(0.0);
+    assert_ne!(rt.core().focus_gen(), gen_before);
+    assert!(rt.core().web_has_text_proxy_focus());
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, suppress, was_moved, gen_before),
+        WebActivate::IfFieldFocused
+    );
+    assert!(should_activate_web_for_policy(WebActivate::IfFieldFocused, rt.core(), false));
+
+    // Explicit suppression, deferred click-through policy, and open pop-up menus.
+    assert!(should_sync_click_through_on_deferred_touch(true, true));
+    assert!(should_sync_click_through_on_deferred_touch(true, false));
+    assert!(!should_sync_click_through_on_deferred_touch(false, true));
+    assert!(should_sync_click_through_on_deferred_touch(false, false));
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, true, was_moved, gen_before),
+        WebActivate::Never
+    );
+    rt.update(|_, tx| {
+        let menu = PopupMenu::new().item(PopupItem::new("a", "Action"));
+        tx.popup_menu(menu, "drag-focus", |_: &mut State, _: Option<&str>, _| {});
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, false, false, rt.core().focus_gen()),
+        WebActivate::Never
+    );
+}
+
+#[test]
+fn touch_drags_at_once_zero_movement_tap_keeps_ime_keyboard_activation() {
+    use crate::{Drag, TouchPhase, Tx};
+
+    let mut rt = test_runtime((), |_, _| {
+        col().size(400.0, 240.0).child(
+            el().key("ime-drag")
+                .size(200.0, 32.0)
+                .focusable(true)
+                .touch_drags_at_once()
+                .on_drag(|_: &mut (), _: &mut Drag, _: &mut Tx| {})
+                .child(
+                    el().key("ime-caret")
+                        .absolute(4.0, 4.0)
+                        .size(2.0, 18.0)
+                        .ime_cursor(),
+                ),
+        )
+    });
+    rt.update(|_, tx| tx.focus("ime-drag", true));
+    rt.frame(0.0);
+    assert!(rt.core().has_focus());
+    assert!(rt.core().web_has_text_proxy_focus());
+
+    let (cx, cy) = rt.find("ime-drag").unwrap();
+
+    // 1. Zero-movement tap enters `Mode::Drag` immediately on touch-down, yet must still keep
+    // keyboard activation because the pointer never crossed `TOUCH_SLOP`.
+    rt.touch(1, TouchPhase::Started, cx, cy, 0.00);
+    rt.frame(0.0);
+    assert!(rt.core().touch_gesture_active());
+    let suppress = rt.core().touch_suppresses_activation();
+    let was_moved = rt.core().touch_release_is_moved_gesture(1, Some((cx, cy)));
+    let gen_before = rt.core().focus_gen();
+    assert!(!suppress && !was_moved);
+    rt.touch(1, TouchPhase::Ended, cx, cy, 0.03);
+    assert_eq!(
+        plan_web_touch_end(rt.core(), false, true, false),
+        WebTouchEndPlan { immediate: true, scroll_only: false }
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, suppress, was_moved, gen_before),
+        WebActivate::Always
+    );
+    assert!(should_activate_web_for_policy(WebActivate::Always, rt.core(), true));
+    assert!(should_activate_web_for_policy(WebActivate::Always, rt.core(), false));
+
+    // 2. Sub-slop jitter tap also keeps keyboard activation.
+    rt.touch(2, TouchPhase::Started, cx, cy, 0.10);
+    rt.frame(0.0);
+    rt.touch(2, TouchPhase::Moved, cx + 3.0, cy + 2.0, 0.11);
+    rt.frame(0.0);
+    let was_moved = rt.core().touch_release_is_moved_gesture(2, Some((cx + 3.0, cy + 2.0)));
+    assert!(!was_moved);
+    let gen_before = rt.core().focus_gen();
+    rt.touch(2, TouchPhase::Ended, cx + 3.0, cy + 2.0, 0.13);
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, false, was_moved, gen_before),
+        WebActivate::Always
+    );
+
+    // 3. Dragging past `TOUCH_SLOP` and returning to origin stays latched as a moved drag.
+    rt.touch(3, TouchPhase::Started, cx, cy, 0.20);
+    rt.frame(0.0);
+    rt.touch(3, TouchPhase::Moved, cx + 24.0, cy, 0.21);
+    rt.frame(0.0);
+    rt.touch(3, TouchPhase::Moved, cx, cy, 0.22);
+    rt.frame(0.0);
+    let was_moved = rt.core().touch_release_is_moved_gesture(3, Some((cx, cy)));
+    assert!(was_moved);
+    let gen_before = rt.core().focus_gen();
+    rt.touch(3, TouchPhase::Ended, cx, cy, 0.24);
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, false, was_moved, gen_before),
+        WebActivate::Never
+    );
+
+    // 4. Direct release past `TOUCH_SLOP` with no intermediate `Moved` also suppresses re-open.
+    rt.touch(4, TouchPhase::Started, cx, cy, 0.30);
+    rt.frame(0.0);
+    let was_moved = rt.core().touch_release_is_moved_gesture(4, Some((cx + 24.0, cy)));
+    assert!(was_moved);
+    let gen_before = rt.core().focus_gen();
+    rt.touch(4, TouchPhase::Ended, cx + 24.0, cy, 0.32);
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, false, was_moved, gen_before),
+        WebActivate::Never
+    );
+
+    // 5. Lifting a secondary finger while the primary holds a stationary `touch_drags_at_once`
+    // contact suppresses activation instead of re-opening the keyboard mid-gesture.
+    rt.touch(5, TouchPhase::Started, cx, cy, 0.40);
+    rt.touch(6, TouchPhase::Started, cx + 10.0, cy, 0.41);
+    assert!(rt.core().touch_release_is_moved_gesture(6, Some((cx + 10.0, cy))));
+    rt.touch(6, TouchPhase::Ended, cx + 10.0, cy, 0.42);
+    rt.touch(5, TouchPhase::Ended, cx, cy, 0.43);
+    assert!(!rt.core().touching());
+}
+
+#[test]
+fn multi_finger_primary_lift_while_draining_is_not_deferred() {
+    use crate::{ScrollSpec, TouchPhase};
+
+    let mut rt = test_runtime((), |_, _| {
+        col().size(400.0, 240.0).child(
+            col().key("list")
+                .size(400.0, 240.0)
+                .scroll(ScrollSpec::default())
+                .children((0..20).map(|i| el().key(format!("r-{i}")).size(400.0, 40.0))),
+        )
+    });
+    rt.touch(1, TouchPhase::Started, 200.0, 200.0, 0.00);
+    rt.frame(0.0);
+    rt.touch(1, TouchPhase::Moved, 200.0, 170.0, 0.01);
+    rt.frame(0.0);
+    rt.touch(2, TouchPhase::Started, 230.0, 160.0, 0.015);
+    assert!(rt.core().touch_pan_active_for(1));
+    let was_moved = rt.core().touch_release_is_moved_gesture(1, Some((200.0, 170.0)));
+    let gen_before = rt.core().focus_gen();
+    assert!(was_moved);
+
+    // Primary lifts while finger 2 stays down (`TouchState::Draining`): must commit immediately.
+    rt.touch(1, TouchPhase::Ended, 200.0, 170.0, 0.02);
+    assert!(rt.core().touching());
+    assert_eq!(
+        plan_web_touch_end(rt.core(), true, true, false),
+        WebTouchEndPlan { immediate: true, scroll_only: false },
+        "primary lift while secondary finger remains must not defer as a pure single-finger release"
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, false, was_moved, gen_before),
+        WebActivate::Never
+    );
+
+    // Secondary lifts while `Draining`: also immediate and suppressed.
+    let suppress_second = rt.core().touch_suppresses_activation();
+    assert!(suppress_second);
+    rt.touch(2, TouchPhase::Ended, 230.0, 160.0, 0.03);
+    assert!(!rt.core().touching());
+    assert_eq!(
+        plan_web_touch_end(rt.core(), false, true, false),
+        WebTouchEndPlan { immediate: true, scroll_only: false }
+    );
+    assert_eq!(
+        resolve_web_touch_end_activate(rt.core(), false, suppress_second, false, gen_before),
+        WebActivate::Never
+    );
 }

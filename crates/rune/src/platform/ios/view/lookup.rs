@@ -2,15 +2,16 @@
 
 #![allow(unsafe_code)]
 
-use block2::Block;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
+use std::ptr;
+
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, CGRect, CGSize, NSString, Retained, YES, autoreleasepool,
+    from_objc_bool, lookup_class, msg_send, sel,
+};
 
 use crate::LookUpRequest;
 use crate::platform::ios::files::presenting_view_controller;
+use crate::platform::ios::host::objc::responds_to;
 
 /// `UIModalPresentationPopover` (`7`): presents as a popover on iPad (making
 /// `popoverPresentationController` non-nil) and adapts to a modal sheet on iPhone.
@@ -27,15 +28,15 @@ pub(super) unsafe fn present(view: &AnyObject, request: LookUpRequest) {
     let Some(presenter) = (unsafe { presenting_view_controller(view) }) else {
         return;
     };
-    let Some(cls) = AnyClass::get(c"UIReferenceLibraryViewController") else {
+    let Some(cls) = lookup_class(c"UIReferenceLibraryViewController") else {
         return;
     };
     // SAFETY: verifying initializer availability on verified `UIReferenceLibraryViewController`.
-    let has_init: bool = unsafe { msg_send![cls, instancesRespondToSelector: sel!(initWithTerm:)] };
-    if !has_init {
+    let has_init: BOOL = unsafe { msg_send![cls, instancesRespondToSelector: sel!(initWithTerm:)] };
+    if !from_objc_bool(has_init) {
         return;
     }
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let ns_term = NSString::from_str(&term);
         // SAFETY: main-thread UIKit presentation. `alloc`/`initWithTerm:` returns a +1 owned
         // `UIReferenceLibraryViewController` or nil. On iPad, `popoverPresentationController` is
@@ -46,20 +47,19 @@ pub(super) unsafe fn present(view: &AnyObject, request: LookUpRequest) {
             if alloc.is_null() {
                 return;
             }
-            let raw: *mut AnyObject = msg_send![alloc, initWithTerm: &*ns_term];
-            let Some(controller) = Retained::from_raw(raw) else {
+            let raw: *mut AnyObject = msg_send![alloc, initWithTerm: ns_term.as_objc_ptr()];
+            let Some(controller) = Retained::from_retained(raw) else {
                 return;
             };
-            let has_style: bool =
-                msg_send![&*controller, respondsToSelector: sel!(setModalPresentationStyle:)];
-            if has_style {
+            if responds_to(controller.as_ptr(), sel!(setModalPresentationStyle:)) {
                 let _: () = msg_send![
                     &*controller,
                     setModalPresentationStyle: UI_MODAL_PRESENTATION_POPOVER
                 ];
             }
-            let popover: Option<Retained<AnyObject>> =
+            let popover_raw: *mut AnyObject =
                 msg_send![&*controller, popoverPresentationController];
+            let popover = Retained::retain_raw(popover_raw);
             if let Some(popover) = popover {
                 let bounds: CGRect = msg_send![view, bounds];
                 let (rect, anchored) = match request.rect() {
@@ -82,7 +82,7 @@ pub(super) unsafe fn present(view: &AnyObject, request: LookUpRequest) {
                         false,
                     ),
                 };
-                let _: () = msg_send![&*popover, setSourceView: view];
+                let _: () = msg_send![&*popover, setSourceView: ptr::from_ref(view)];
                 let _: () = msg_send![&*popover, setSourceRect: rect];
                 if !anchored {
                     let _: () = msg_send![&*popover, setPermittedArrowDirections: 0usize];
@@ -90,9 +90,9 @@ pub(super) unsafe fn present(view: &AnyObject, request: LookUpRequest) {
             }
             let _: () = msg_send![
                 presenter,
-                presentViewController: &*controller,
-                animated: Bool::YES,
-                completion: None::<&Block<dyn Fn()>>
+                presentViewController: controller.as_ptr(),
+                animated: YES,
+                completion: ptr::null::<AnyObject>()
             ];
         }
     });

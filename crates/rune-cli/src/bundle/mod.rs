@@ -3,9 +3,10 @@
 //! Cross-platform desktop application packaging (`rune bundle`).
 //!
 //! Assembles deterministic, installable app bundles, archives, manifests, and SHA-256/BLAKE3
-//! receipts for macOS (`.app`, `.app.zip`, `.dmg`), Windows (portable dir, `.zip`, `.msix`),
-//! and Linux (FHS dir, `.tar.gz`, `.deb`, `.AppImage`) using pure Rust for archives and
-//! metadata plus testable command builders for native signing and notarization tools.
+//! receipts for macOS (`.app`, `.app.zip`, `.dmg`), Windows (portable dir, `.zip`,
+//! self-extracting `win-setup`, `.msix`), and Linux (FHS dir, `.tar.gz`, `.deb`,
+//! `.AppImage`) using pure Rust for archives and metadata plus testable command builders for
+//! native signing and notarization tools.
 
 pub mod archive;
 pub mod cli;
@@ -20,14 +21,17 @@ mod workspace;
 mod archive_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod windows_tests;
 
 use std::fmt;
 use std::path::PathBuf;
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
+use crate::json::json;
 
 pub use cli::{BUNDLE_HELP, BundleArgs};
 pub(crate) use cli::parse_bundle;
@@ -141,6 +145,10 @@ impl BundleArch {
     }
 
     pub const fn msix_arch(self) -> &'static str {
+        self.short_arch()
+    }
+
+    pub const fn short_arch(self) -> &'static str {
         match self {
             Self::X86_64 => "x64",
             Self::Aarch64 => "arm64",
@@ -162,6 +170,7 @@ pub enum BundleFormat {
     Dmg,
     WinDir,
     WinZip,
+    WinSetup,
     Msix,
     LinuxDir,
     TarGz,
@@ -177,13 +186,14 @@ impl BundleFormat {
             "dmg" => Ok(Self::Dmg),
             "win-dir" => Ok(Self::WinDir),
             "win-zip" => Ok(Self::WinZip),
+            "win-setup" => Ok(Self::WinSetup),
             "msix" => Ok(Self::Msix),
             "linux-dir" => Ok(Self::LinuxDir),
             "tar-gz" => Ok(Self::TarGz),
             "deb" => Ok(Self::Deb),
             "appimage" => Ok(Self::AppImage),
             other => Err(usage_fmt(format_args!(
-                "unknown bundle format '{other}'; expected one of: app, app-zip, dmg, win-dir, win-zip, msix, linux-dir, tar-gz, deb, appimage"
+                "unknown bundle format '{other}'; expected one of: app, app-zip, dmg, win-dir, win-zip, win-setup, msix, linux-dir, tar-gz, deb, appimage"
             ))),
         }
     }
@@ -195,6 +205,7 @@ impl BundleFormat {
             Self::Dmg => "dmg",
             Self::WinDir => "win-dir",
             Self::WinZip => "win-zip",
+            Self::WinSetup => "win-setup",
             Self::Msix => "msix",
             Self::LinuxDir => "linux-dir",
             Self::TarGz => "tar-gz",
@@ -206,7 +217,7 @@ impl BundleFormat {
     pub const fn target_os(self) -> BundleTargetOs {
         match self {
             Self::App | Self::AppZip | Self::Dmg => BundleTargetOs::MacOs,
-            Self::WinDir | Self::WinZip | Self::Msix => BundleTargetOs::Windows,
+            Self::WinDir | Self::WinZip | Self::WinSetup | Self::Msix => BundleTargetOs::Windows,
             Self::LinuxDir | Self::TarGz | Self::Deb | Self::AppImage => BundleTargetOs::Linux,
         }
     }
@@ -217,6 +228,26 @@ impl BundleFormat {
             BundleTargetOs::Windows => vec![Self::WinDir, Self::WinZip],
             BundleTargetOs::Linux => vec![Self::LinuxDir, Self::TarGz, Self::Deb],
         }
+    }
+
+    /// Canonical `rune-update` manifest `target_key` emitted in `<stem>.bundle.json`
+    /// (`None` for non-downloadable staging directories), matching
+    /// `crates/rune-update/src/packaging/bundle_receipt.rs`.
+    pub fn target_key(self, arch: BundleArch) -> Option<String> {
+        let canon = arch.as_str();
+        let short = arch.short_arch();
+        let slug = match self {
+            Self::WinDir | Self::App | Self::LinuxDir => return None,
+            Self::WinSetup => format!("windows-{short}-setup"),
+            Self::WinZip => format!("windows-{canon}"),
+            Self::Msix => format!("windows-{canon}-msix"),
+            Self::AppZip => format!("darwin-{canon}"),
+            Self::Dmg => format!("darwin-{canon}-dmg"),
+            Self::AppImage => format!("linux-{short}-appimage"),
+            Self::TarGz => format!("linux-{canon}-tar-gz"),
+            Self::Deb => format!("linux-{canon}-deb"),
+        };
+        Some(slug)
     }
 }
 
@@ -250,6 +281,7 @@ pub struct BundleArtifact {
     pub bytes: u64,
     pub sha256: Option<String>,
     pub blake3: Option<String>,
+    pub target_key: Option<String>,
 }
 
 impl BundleArtifact {
@@ -260,6 +292,7 @@ impl BundleArtifact {
             "bytes": self.bytes,
             "sha256": self.sha256,
             "blake3": self.blake3,
+            "target_key": self.target_key,
         })
     }
 }
@@ -297,7 +330,7 @@ impl BundleReceipt {
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CliError> {
-        serde_json::to_string_pretty(&self.to_json())
+        rune_json::to_string_pretty(&self.to_json())
             .map_err(|err| error_fmt(format_args!("failed to serialize bundle receipt: {err}")))
     }
 }

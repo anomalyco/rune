@@ -742,7 +742,8 @@ impl Measurement<'_> {
             {
                 return Err(RemountBoundaryBlocker::CrossBoundary(subreason));
             }
-            if (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
+            if !a.key.is_empty()
+                && (j.is_none() || j.is_some_and(|j| j >= old_scroll_end))
                 && !deferred_keys.iter().any(|k| k == &a.key)
             {
                 deferred_keys.push(a.key.clone());

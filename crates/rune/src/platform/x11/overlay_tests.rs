@@ -1,4 +1,4 @@
-use x11rb::protocol::xproto::Rectangle;
+use rune_core::linux_x11::xproto::Rectangle;
 
 use super::x11_input_rect;
 

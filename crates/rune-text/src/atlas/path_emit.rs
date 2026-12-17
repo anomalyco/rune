@@ -99,7 +99,7 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn path_glyphs_for_layout(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         k: f32,
         out: &mut Vec<PathGlyph>,
     ) -> f32 {
@@ -113,11 +113,8 @@ impl TextSystem {
 
         let mut clusters: Vec<(u32, f32)> = Vec::new();
         let mut run_clusters: Vec<ClusterEntry> = Vec::new();
-        let mut cx = 0.0f32;
         for run in line.runs() {
-            if let Some(off) = run.visual_clusters().next().and_then(|c| c.visual_offset()) {
-                cx = m.inline_min_coord + off - line_start;
-            }
+            let cx = run.offset() - line_start;
             run_clusters.clear();
             for cl in run.visual_clusters() {
                 run_clusters.push(ClusterEntry {
@@ -127,7 +124,7 @@ impl TextSystem {
                     is_ligature_continuation: cl.is_ligature_continuation(),
                 });
             }
-            cx += group_run_atoms(run.is_rtl(), cx, &run_clusters, &mut clusters);
+            let _ = group_run_atoms(run.is_rtl(), cx, &run_clusters, &mut clusters);
         }
 
         let mut coords = std::mem::take(&mut self.coords_scratch);
@@ -135,7 +132,7 @@ impl TextSystem {
         let mut cursor = 0usize;
         let mut gi = 0usize;
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+            let PositionedItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
             if crate::is_hidden_size(glyph_run.run().font_size()) {
@@ -144,7 +141,7 @@ impl TextSystem {
             }
             let face = Face::of(&glyph_run, &mut coords);
             let shift_x =
-                crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
+                glyph_run.mono_shift_px();
             let mut mark_y = crate::layout::symbol_spacing::RunMarkY::new(&glyph_run);
             let mut rel = glyph_run.offset() - line_start;
             for g in glyph_run.glyphs() {

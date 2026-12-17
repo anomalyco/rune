@@ -133,7 +133,7 @@ pub(super) struct NestedSnapshot {
     tail_omitted: f64,
     pinned_headers: crate::el::virtual_list::PinnedHeaders,
     overscan_fill: crate::el::virtual_list::OverscanFill,
-    anchor: Option<(String, f64)>,
+    anchor: Option<(crate::el::virtual_list::RowKey, f64)>,
     anchor_offset: Option<f64>,
 }
 
@@ -525,6 +525,7 @@ fn ancestor_chain_valid(
                 || osc.sticky != scroll_spec.stick_bottom
                 || osc.axes != scroll_node.scroll_axes
                 || osc.no_anchor != scroll_node.scroll_edges.no_anchor
+                || osc.anchor_off_top != scroll_node.scroll_edges.anchor_off_top()
                 || osc.resize_proportion != scroll_node.scroll_edges.resize_proportion
             {
                 return None;
@@ -730,7 +731,8 @@ pub(super) fn keeps_parked_windows(
     bounds_xy: (f32, f32), group: Option<&str>, parent_flow: crate::el::Flow, in_secure: bool,
 ) -> bool {
     if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
-    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::Memo(built.id)) else { return false; };
+    if crate::memo::is_dead_built_id(built.id) { return false; }
+    let Some(metas) = m.memo_reuse.parked.virtuals_for(crate::runtime::memo_reuse::ParkedKey::Memo(built.id)) else { return false; };
     let env = park_env(m);
     if metas.iter().any(|meta| meta.measured_env != env) { return false; }
     let mut lists = Vec::new();
@@ -771,7 +773,7 @@ pub(super) fn keeps_parked_list_window(
     tx: &super::Tx, force_all: bool, group: Option<&str>, flow: crate::el::Flow, in_secure: bool,
 ) -> bool {
     if !parked_keep_eligible(m, path, tx, in_secure) { return false; }
-    let Some(metas) = crate::memo::parked_virtuals(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
+    let Some(metas) = m.memo_reuse.parked.virtuals_for(crate::runtime::memo_reuse::ParkedKey::List(rows_id.get())) else { return false; };
     let env = park_env(m);
     if metas.len() != 1 || metas[0].path.as_ref() != path || metas[0].measured_env != env { return false; }
     let list_group = if el.flags.has(crate::el::ElFlags::SELECTION_GROUP) { Some(path) } else { group };

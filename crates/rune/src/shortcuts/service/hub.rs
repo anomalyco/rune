@@ -118,10 +118,12 @@ impl HubCore {
         self.control.call(move |engine| Ok(engine.owner(&shortcut))).ok().flatten()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> {
         self.fire_phase(shortcut, ShortcutPhase::Pressed)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> {
         super::register_shortcuts();
         let shortcut = shortcut.clone();
@@ -177,6 +179,9 @@ impl<S: 'static> Hub<S> {
             }
         }))
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn has_pending(&self) -> bool { !self.pending.lock().unwrap().is_empty() }
 
     pub(super) fn register_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());

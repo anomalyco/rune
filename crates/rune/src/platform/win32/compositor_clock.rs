@@ -17,9 +17,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-use windows_sys::Win32::System::Threading::{
+use rune_win32::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
 };
 
@@ -410,19 +410,16 @@ fn global_hub_lazy() -> Option<&'static Arc<HubInner<Win32ClockBackend>>> {
 ///
 /// Dropping this handle immediately unsubscribes; when the last subscriber drops, the backing
 /// thread parks in `WaitForSingleObject(ctrl_event, INFINITE)` with zero idle wakeups.
-pub(crate) enum ClockSubscription {
-    Dcomp {
-        hub: Arc<HubInner<Win32ClockBackend>>,
-        id: u64,
-    },
-    Vblank {
-        _sub: super::vblank_clock::VblankSubscription,
-    },
+pub(crate) struct ClockSubscription(ClockSubscriptionInner);
+
+enum ClockSubscriptionInner {
+    Dcomp { hub: Arc<HubInner<Win32ClockBackend>>, id: u64 },
+    Vblank { _sub: super::vblank_clock::VblankSubscription },
 }
 
 impl Drop for ClockSubscription {
     fn drop(&mut self) {
-        if let Self::Dcomp { hub, id } = self {
+        if let ClockSubscriptionInner::Dcomp { hub, id } = &self.0 {
             hub.unsubscribe(*id);
         }
     }
@@ -439,14 +436,14 @@ pub(crate) fn subscribe_for_kind(
         crate::window::Win32ClockKind::DcompCompositorClock => {
             let hub = global_hub_lazy()?;
             let id = hub.try_subscribe(wake)?;
-            Some(ClockSubscription::Dcomp {
+            Some(ClockSubscription(ClockSubscriptionInner::Dcomp {
                 hub: Arc::clone(hub),
                 id,
-            })
+            }))
         }
         crate::window::Win32ClockKind::DxgiVblankFallback => {
             super::vblank_clock::subscribe(monitor, wake)
-                .map(|_sub| ClockSubscription::Vblank { _sub })
+                .map(|_sub| ClockSubscription(ClockSubscriptionInner::Vblank { _sub }))
         }
         crate::window::Win32ClockKind::None => None,
     }

@@ -270,3 +270,62 @@ fn overlay_rotating_icon_takes_loop_step_and_falls_back_on_input_wake_configure_
     let final_step = overlay.step_runtime_frame(now, false, false, false);
     assert!(final_step.looped.is_some(), "steady overlay resumes loop_step once blockers clear");
 }
+
+#[test]
+fn overlay_idle_after_stays_false_during_tooltip_fade_and_rests_on_landing() {
+    use std::time::Duration;
+    use crate::{Cx, El, Env, HelpLook, Runtime, col, el};
+
+    fn view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.help_look(HelpLook::system(false).delay(0.5).fade(0.1, 0.1, 1.0));
+        col()
+            .key("root")
+            .size(320.0, 160.0)
+            .child(el().key("btn").size(120.0, 32.0).help("Overlay tooltip"))
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(false, 1.0));
+    rt.set_live_visible(true);
+    let wall_start = crate::time::now();
+    let check_120hz = |rt: &mut Runtime<()>| -> (bool, bool) {
+        rt.wall_start = Some(wall_start);
+        let now = wall_start + Duration::from_secs_f64(rt.clock);
+        let next_tick = Some(now + Duration::from_millis(6));
+        let timer_wants = crate::window::timer_wants_frame_core(rt.core(), next_tick);
+        let idle = super::idle_after(rt.core(), false, next_tick);
+        rt.wall_start = None;
+        (timer_wants, idle)
+    };
+
+    rt.frame(0.0);
+    rt.pointer_move(40.0, 16.0);
+    rt.frame(0.01);
+    assert!(!rt.frame(0.50), "tooltip fade must not set RuntimeCore::animating = true");
+    assert!(rt.core().tooltip_fading());
+    assert!(!super::idle_after(rt.core(), false, None), "idle_after must be false mid-fade with next_tick = None");
+    let (timer_wants0, idle_120hz0) = check_120hz(&mut rt);
+    assert!(!timer_wants0, "120 Hz mid-vblank precedes 8.33 ms RESUME_STEP fade wake");
+    assert!(!idle_120hz0, "idle_after must be false mid-fade under 120 Hz next_tick");
+
+    // Intermediate overlay-only fade tick stays non-idle under both None and 120 Hz next_tick.
+    let build_gen0 = rt.tree.build_gen;
+    let paint0 = rt.core().paint_count();
+    assert!(!rt.frame(1.0 / 120.0));
+    assert_eq!(rt.tree.build_gen, build_gen0);
+    assert_eq!(rt.core().paint_count(), paint0 + 1);
+    assert!(rt.core().tooltip_fading());
+    assert!(!super::idle_after(rt.core(), false, None));
+    let (timer_wants1, idle_120hz1) = check_120hz(&mut rt);
+    assert!(!timer_wants1);
+    assert!(!idle_120hz1);
+
+    // Landing frame completes the fade and returns idle_after == true.
+    assert!(!rt.frame(0.12));
+    assert_eq!(rt.tree.build_gen, build_gen0);
+    assert!(!rt.core().tooltip_fading());
+    assert_eq!(rt.core().motion_wake_deadline(), None);
+    assert!(super::idle_after(rt.core(), false, None), "idle_after must return true on landing");
+    let (timer_wants_land, idle_120hz_land) = check_120hz(&mut rt);
+    assert!(!timer_wants_land);
+    assert!(idle_120hz_land, "idle_after must return true on landing under 120 Hz next_tick");
+}

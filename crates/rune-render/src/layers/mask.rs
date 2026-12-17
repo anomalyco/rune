@@ -8,8 +8,6 @@ use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::plan::Planned;
 use super::*;
 
@@ -18,7 +16,7 @@ use super::*;
 pub const LAYER_MASK_PARAM: f32 = 4.0;
 
 /// Maximum `(position, alpha)` stops supported by a linear alpha mask.
-pub const MAX_MASK_STOPS: usize = 16;
+pub use rune_paint::MAX_MASK_STOPS;
 
 
 /// Per-layer linear-gradient alpha mask record emitted beside `Runtime::instances`.
@@ -154,7 +152,7 @@ impl LayerMaskDraw {
 
 /// GPU uniform block matching `MaskUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct MaskUniforms {
     /// `[center_x, center_y, dx / span, dy / span]` in device pixels.
     pub box_center_axis: [f32; 4],
@@ -170,6 +168,9 @@ const _: () = {
     assert!(offset_of!(MaskUniforms, mask_meta) == 16);
     assert!(offset_of!(MaskUniforms, stops) == 32);
 };
+crate::pod::impl_pod_zeroable!(MaskUniforms {
+    box_center_axis: [f32; 4], mask_meta: [u32; 4], stops: [[f32; 4]; MAX_MASK_STOPS / 2],
+});
 
 /// Vertex + fragment shader body appended to `clip.wgsl` (`uber_wgsl::CLIP`).
 ///
@@ -360,7 +361,7 @@ pub(crate) fn compile_wgsl_now(
     });
     let wgsl = source();
     let shaders =
-        crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl);
+        crate::dxbc::Shaders::from_effect_wgsl(device, Some("linear mask layer composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -523,7 +524,7 @@ impl MaskPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("linear mask layer composite"), &wgsl)
         });
         self.shader = Some(shaders);
     }
@@ -572,7 +573,7 @@ impl MaskPipelines {
                 return;
             }
             let wgsl = source();
-            self.shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("linear mask layer composite"),
                 &wgsl,

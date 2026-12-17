@@ -68,22 +68,32 @@ pub fn read_bounded<D: Driver>(
     max_bytes: usize,
     timeout: Duration,
 ) -> Option<ReadOutcome> {
-    let deadline = driver.now() + timeout;
+    if timeout.is_zero() {
+        return if driver.cancelled() { None } else { Some(ReadOutcome::TimedOut) };
+    }
+    let start = driver.now();
+    let deadline = start.checked_add(timeout);
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         if driver.cancelled() {
             return None;
         }
-        let remaining = deadline.saturating_duration_since(driver.now());
-        if remaining.is_zero() {
-            return Some(ReadOutcome::TimedOut);
-        }
-        match driver.poll(timeout_ms(remaining)) {
+        let poll_ms = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(driver.now());
+                if remaining.is_zero() {
+                    return Some(ReadOutcome::TimedOut);
+                }
+                timeout_ms(remaining)
+            }
+            None => i32::MAX,
+        };
+        match driver.poll(poll_ms) {
             Poll::Cancelled => return None,
             Poll::Interrupted => continue,
             Poll::TimedOut => {
-                if driver.now() >= deadline {
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
                     return Some(ReadOutcome::TimedOut);
                 }
                 continue;
@@ -93,11 +103,18 @@ pub fn read_bounded<D: Driver>(
                 if driver.cancelled() {
                     return None;
                 }
-                let cap = (max_bytes - out.len()).saturating_add(1).min(chunk.len());
+                if deadline.is_some_and(|dl| driver.now() >= dl) {
+                    return Some(ReadOutcome::TimedOut);
+                }
+                let budget = max_bytes - out.len();
+                let cap = budget.saturating_add(1).min(chunk.len());
                 match driver.read(&mut chunk[..cap]) {
                     Read::Bytes(0) | Read::Eof => return Some(ReadOutcome::Bytes(out)),
                     Read::Bytes(n) => {
-                        if out.len() + n > max_bytes {
+                        if n > cap {
+                            return Some(ReadOutcome::Error);
+                        }
+                        if n > budget {
                             return Some(ReadOutcome::TooLarge);
                         }
                         out.extend_from_slice(&chunk[..n]);
@@ -505,11 +522,11 @@ pub mod unix {
 /// Dispatches all already-queued events on `queue` without reading the display socket, ignoring
 /// unknown-opcode `BadMessage`s and returning `false` on a backend error.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-pub fn drain_queue<S>(queue: &mut wayland_client::EventQueue<S>, state: &mut S) -> bool {
+pub fn drain_queue<S>(queue: &mut rune_core::linux_wayland::EventQueue<S>, state: &mut S) -> bool {
     loop {
         match queue.dispatch_pending(state) {
             Ok(0) => return true,
-            Ok(_) | Err(wayland_client::DispatchError::BadMessage { .. }) => {}
+            Ok(_) | Err(rune_core::linux_wayland::DispatchError::BadMessage { .. }) => {}
             Err(_) => return false,
         }
     }

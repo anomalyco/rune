@@ -2,7 +2,9 @@ use super::damage::{
     BlitPlan, CLIP_AREA_DEN, CLIP_AREA_NUM, LARGE_SKIP_CLIP_AREA_DEN, LARGE_SKIP_CLIP_AREA_NUM,
     LARGE_SKIP_MIN_PIXELS, MAX_CLIP_RECTS, PixelRect, plan_all, plan_damage,
 };
-use super::{cpu_dib_capacity, exceeds_dib_limit, layered, validated_dib_spec};
+use super::{
+    cpu_dib_capacity, exceeds_dib_limit, for_each_visible_page, layered, validated_dib_spec,
+};
 
 #[test]
 fn dib_dimension_validation_accepts_valid_sizes_and_rejects_above_max_layered_dim() {
@@ -243,7 +245,7 @@ fn gdi_dib_new_rejects_oversized_dimensions_and_agrees_on_valid_buffer() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
 
     let (w, h) = (128u32, 64u32);
     let mut src = super::Dib::new(w, h).expect("src DIB");
@@ -304,7 +306,7 @@ fn gdi_clipped_single_bitblt_copies_only_disjoint_rects_and_restores_dc() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_try_clipped_blit_distinguishes_clip_setup_fallback_from_bitblt_failure() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetClipRgn};
 
     let (w, h) = (64u32, 32u32);
     let src = super::Dib::new(w, h).expect("src DIB");
@@ -695,7 +697,7 @@ fn upload_plan_sync_front_matches_real_cpu_painter_multi_frame_scroll() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_clip_rgn_cache_reuses_persistent_handles_across_frames() {
-    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
+    use rune_win32::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GdiFlush, GetClipRgn};
 
     let (w, h) = (128u32, 64u32);
     let mut src = super::Dib::new(w, h).expect("src DIB");
@@ -762,7 +764,7 @@ fn gdi_clip_rgn_cache_reuses_persistent_handles_across_frames() {
 #[cfg(target_os = "windows")]
 #[test]
 fn gdi_detached_front_dib_lazily_binds_dc_and_copies_pixels() {
-    use windows_sys::Win32::Graphics::Gdi::GdiFlush;
+    use rune_win32::Win32::Graphics::Gdi::GdiFlush;
 
     let (w, h) = (64u32, 32u32);
     let mut front = super::Dib::new_detached(w, h).expect("detached front DIB");
@@ -786,4 +788,152 @@ fn gdi_detached_front_dib_lazily_binds_dc_and_copies_pixels() {
     assert_eq!(dst.bytes_ref(), front.bytes_ref());
     front.detach_dc();
     assert!(front.dc().is_null(), "detach_dc must release the worker-owned memory DC cleanly");
+}
+
+#[test]
+fn visible_pages_match_exact_display_window_matrix() {
+    let cases = [
+        (0usize, 1920 * 4, 680 * 4, 760, 1235, "1920x1080 / 680x760"),
+        (0, 2560 * 4, 680 * 4, 760, 1140, "2560x1440 / 680x760"),
+        (0, 3840 * 4, 1280 * 4, 800, 1600, "3840x2160 / 1280x800"),
+        (0, 3840 * 4, 680 * 4, 760, 1140, "3840x2160 / 680x760"),
+        (0, 3840 * 4, 390 * 4, 844, 1055, "3840x2160 / 390x844"),
+        (0, 5120 * 4, 680 * 4, 760, 760, "5120x2880 / 680x760 aligned"),
+        (2048, 5120 * 4, 680 * 4, 760, 1520, "5120x2880 / 680x760 +2048"),
+        (0, 3840 * 4, 3840 * 4, 2160, 8100, "3840x2160 / 3840x2160 aligned"),
+        (1, 3840 * 4, 3840 * 4, 2160, 8101, "3840x2160 / 3840x2160 unaligned"),
+    ];
+    for (base, stride, width, rows, expected, label) in cases {
+        let mut count = 0usize;
+        let mut prev: Option<usize> = None;
+        for_each_visible_page(base, stride, width, rows, |off| {
+            assert!(prev.is_none_or(|p| off > p), "{label}: offsets not strictly ascending");
+            assert!(off / stride < rows && off % stride < width, "{label}: offset {off} out of rect");
+            prev = Some(off);
+            count += 1;
+        });
+        assert_eq!(count, expected, "{label}");
+    }
+}
+
+#[test]
+fn visible_pages_match_brute_force_oracle_and_guard_overflow() {
+    use std::collections::BTreeSet;
+
+    let collect = |base: usize, stride: usize, row_bytes: usize, rows: usize| {
+        let mut out = Vec::new();
+        for_each_visible_page(base, stride, row_bytes, rows, |off| out.push(off));
+        out
+    };
+
+    assert!(collect(0, 0, 16, 4).is_empty());
+
+    let bases = [0usize, 1, 4, 63, 2048, 4092, 4095];
+    let strides = [1usize, 4, 16, 63, 256, 1024, 2048, 4095, 4096, 4097, 8192];
+    for base in bases {
+        for stride in strides {
+            for row_bytes in [0, 1, 4, stride / 2, stride - 1, stride, stride + 7] {
+                for rows in [0usize, 1, 2, 3, 5] {
+                    let got = collect(base, stride, row_bytes, rows);
+                    let width = row_bytes.min(stride);
+                    let mut want = BTreeSet::new();
+                    if width > 0 {
+                        for y in 0..rows {
+                            let lo = base + y * stride;
+                            let hi = lo + width - 1;
+                            for page in (lo / 4096)..=(hi / 4096) {
+                                want.insert(page);
+                            }
+                        }
+                    }
+                    assert!(got.windows(2).all(|w| w[0] < w[1]));
+                    for &off in &got {
+                        assert!(off / stride < rows && off % stride < width);
+                    }
+                    let got_pages: Vec<usize> = got.iter().map(|&off| (base + off) / 4096).collect();
+                    let want_pages: Vec<usize> = want.into_iter().collect();
+                    assert_eq!(got_pages, want_pages, "base={base} stride={stride} w={row_bytes} r={rows}");
+                }
+            }
+        }
+    }
+
+    // Overflow guards must stop cleanly without wrapping or panicking (including 32-bit `usize`).
+    assert!(collect(0, 4096, 4096, usize::MAX).is_empty());
+    assert!(collect(usize::MAX, 4096, 4096, usize::MAX).is_empty());
+    assert!(collect(2, usize::MAX, usize::MAX, 1).is_empty());
+    assert_eq!(collect(4, usize::MAX, 4, 2), vec![0]);
+    assert_eq!(collect(0, usize::MAX, 4, 2), vec![0]);
+    let over_half = (usize::MAX / 2) + 2;
+    assert_eq!(collect(0, over_half, 4, 3), vec![0, over_half]);
+}
+
+#[cfg(all(target_os = "windows", feature = "cpu-boot"))]
+#[test]
+fn gdi_sparse_prefault_paints_blits_and_grows_in_place() {
+    use crate::pixels::ImageAtlas;
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target};
+    use crate::render::{Instance, KIND_RECT, NO_CLIP};
+    use crate::text::Atlas;
+    use rune_win32::Win32::Graphics::Gdi::GdiFlush;
+
+    let rect_inst = |rect: [f32; 4], fill: [f32; 4]| Instance {
+        rect,
+        radii: [0.0; 4],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    };
+
+    let (cap_w, cap_h) = (2048u32, 64u32);
+    let dib = super::Dib::new(cap_w, cap_h).expect("2048x64 DIB");
+    let mut dib = super::Prefault::start(dib, (160, 32)).take().expect("sparse prefault worker");
+    assert_eq!(dib.size(), (cap_w, cap_h));
+    let stride = dib.stride();
+    let dst = super::Dib::new(cap_w, cap_h).expect("dst DIB");
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let clear = [0.08, 0.12, 0.18, 1.0];
+    let mut painter = CpuPainter::new(1);
+
+    let small = [
+        rect_inst([0.0, 0.0, 160.0, 32.0], [0.16, 0.24, 0.36, 1.0]),
+        rect_inst([12.0, 6.0, 120.0, 18.0], [0.85, 0.35, 0.20, 1.0]),
+    ];
+    let grown = [
+        rect_inst([0.0, 0.0, 1400.0, 56.0], [0.10, 0.28, 0.22, 1.0]),
+        rect_inst([12.0, 6.0, 120.0, 18.0], [0.85, 0.35, 0.20, 1.0]),
+        rect_inst([960.0, 4.0, 420.0, 24.0], [0.25, 0.55, 0.92, 1.0]),
+        rect_inst([40.0, 36.0, 1320.0, 16.0], [0.92, 0.78, 0.22, 1.0]),
+    ];
+    for (w, h, insts) in [(160u32, 32u32, small.as_slice()), (1400, 56, grown.as_slice())] {
+        let scene = Scene::new(insts, &atlas, &images, (w, h), clear).srgb_blend(true);
+        painter
+            .paint(&scene, &mut Target::with_stride(dib.bytes(), w, h, stride))
+            .expect("retained DIB paint");
+        let bounds = PixelRect { x0: 0, y0: 0, x1: w, y1: h };
+        // SAFETY: `dst.dc()` and `dib.dc()` are live memory DCs and `bounds` fits inside `2048x64`.
+        assert_ne!(unsafe { super::blit_rect(dst.dc(), dib.dc(), bounds) }, 0);
+        // SAFETY: flushes GDI before reading `dst`'s mapped DIB pixels.
+        unsafe {
+            GdiFlush();
+        }
+
+        let row_bytes = w as usize * 4;
+        let mut oracle = vec![0u8; row_bytes * h as usize];
+        CpuPainter::new(1)
+            .paint(&scene, &mut Target::new(&mut oracle, w, h))
+            .expect("fresh oracle paint");
+        let dib_bytes = dib.bytes_ref();
+        let dst_bytes = dst.bytes_ref();
+        for y in 0..h as usize {
+            let want = &oracle[y * row_bytes..(y + 1) * row_bytes];
+            let off = y * stride;
+            assert_eq!(&dib_bytes[off..off + row_bytes], want, "DIB mismatch at {w}x{h} row {y}");
+            assert_eq!(&dst_bytes[off..off + row_bytes], want, "BitBlt mismatch at {w}x{h} row {y}");
+        }
+        assert_eq!(oracle[((h - 1) as usize * w as usize + (w - 1) as usize) * 4 + 3], 0xFF);
+    }
 }

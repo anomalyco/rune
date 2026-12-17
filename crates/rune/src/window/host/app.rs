@@ -226,16 +226,19 @@ pub(crate) trait WindowApp {
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn close_shared(&mut self);
     fn has_compositor(&self) -> bool;
+    fn compositor_supports_cpu(&self) -> bool;
     fn compositor_features(&self) -> rune_gpu::Features;
     fn compositor_animating(&self) -> bool;
     fn compositor_draws_own(&self) -> bool;
     /// `Compositor::partial_frames`.
     fn compositor_partial_frames(&self) -> bool;
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool;
+    fn render_cpu_compositor(&mut self, args: crate::frame::compositor::CpuCompositorArgs<'_>) -> crate::frame::compositor::CpuCompositorOutcome;
     fn compositor_offscreen_pending(&self) -> bool;
     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
     fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
+    fn has_frame_drawn_hook(&self) -> bool;
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;
     fn text_idle_turn(&mut self) -> bool;

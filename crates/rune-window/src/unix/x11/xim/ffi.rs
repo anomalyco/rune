@@ -1,4 +1,4 @@
-//! Optional `libloading 0.8` bindings for `libX11.so.6` XIM (zero `x11-dl` dependency).
+//! Optional `rune-unix` bindings for `libX11.so.6` XIM (zero `x11-dl` dependency).
 
 #![allow(
     unsafe_code,
@@ -11,7 +11,7 @@
 
 use std::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
 
-use libloading::Library;
+use rune_unix::Library;
 
 pub(crate) type Display = c_void;
 pub(crate) type Window = c_ulong;
@@ -170,18 +170,18 @@ pub(crate) struct XlibFfi {
     ) -> Bool,
 }
 
-// SAFETY: `libloading::Library` handle and static C function pointers are thread-safe to move/share.
+// SAFETY: `rune_unix::Library` handle and static C function pointers are thread-safe to move/share.
 unsafe impl Send for XlibFfi {}
 // SAFETY: Function pointers are immutable once loaded.
 unsafe impl Sync for XlibFfi {}
 
 impl XlibFfi {
-    /// Attempts to load `libX11.so.6` (or `libX11.so`) at runtime via `libloading`.
+    /// Attempts to load `libX11.so.6` (or `libX11.so`) at runtime via `rune-unix`.
     pub(crate) fn load() -> Option<Self> {
         // SAFETY: Opening the standard system X11 shared library.
         let lib = unsafe {
-            Library::new("libX11.so.6")
-                .or_else(|_| Library::new("libX11.so"))
+            Library::open_cstr(c"libX11.so.6")
+                .or_else(|_| Library::open_cstr(c"libX11.so"))
                 .ok()?
         };
         macro_rules! sym {
@@ -191,31 +191,31 @@ impl XlibFfi {
             }};
         }
         Some(Self {
-            XInitThreads: sym!(b"XInitThreads\0"),
-            XSetErrorHandler: sym!(b"XSetErrorHandler\0"),
-            XOpenDisplay: sym!(b"XOpenDisplay\0"),
-            XCloseDisplay: sym!(b"XCloseDisplay\0"),
-            XConnectionNumber: sym!(b"XConnectionNumber\0"),
-            XPending: sym!(b"XPending\0"),
-            XNextEvent: sym!(b"XNextEvent\0"),
-            XFlush: sym!(b"XFlush\0"),
-            XFree: sym!(b"XFree\0"),
-            XSetLocaleModifiers: sym!(b"XSetLocaleModifiers\0"),
-            XOpenIM: sym!(b"XOpenIM\0"),
-            XCloseIM: sym!(b"XCloseIM\0"),
-            XGetIMValues: sym!(b"XGetIMValues\0"),
-            XSetIMValues: sym!(b"XSetIMValues\0"),
-            XCreateIC: sym!(b"XCreateIC\0"),
-            XDestroyIC: sym!(b"XDestroyIC\0"),
-            XSetICFocus: sym!(b"XSetICFocus\0"),
-            XUnsetICFocus: sym!(b"XUnsetICFocus\0"),
-            XSetICValues: sym!(b"XSetICValues\0"),
-            XVaCreateNestedList: sym!(b"XVaCreateNestedList\0"),
-            XFilterEvent: sym!(b"XFilterEvent\0"),
-            Xutf8LookupString: sym!(b"Xutf8LookupString\0"),
-            Xutf8ResetIC: sym!(b"Xutf8ResetIC\0"),
-            XRegisterIMInstantiateCallback: sym!(b"XRegisterIMInstantiateCallback\0"),
-            XUnregisterIMInstantiateCallback: sym!(b"XUnregisterIMInstantiateCallback\0"),
+            XInitThreads: sym!(c"XInitThreads"),
+            XSetErrorHandler: sym!(c"XSetErrorHandler"),
+            XOpenDisplay: sym!(c"XOpenDisplay"),
+            XCloseDisplay: sym!(c"XCloseDisplay"),
+            XConnectionNumber: sym!(c"XConnectionNumber"),
+            XPending: sym!(c"XPending"),
+            XNextEvent: sym!(c"XNextEvent"),
+            XFlush: sym!(c"XFlush"),
+            XFree: sym!(c"XFree"),
+            XSetLocaleModifiers: sym!(c"XSetLocaleModifiers"),
+            XOpenIM: sym!(c"XOpenIM"),
+            XCloseIM: sym!(c"XCloseIM"),
+            XGetIMValues: sym!(c"XGetIMValues"),
+            XSetIMValues: sym!(c"XSetIMValues"),
+            XCreateIC: sym!(c"XCreateIC"),
+            XDestroyIC: sym!(c"XDestroyIC"),
+            XSetICFocus: sym!(c"XSetICFocus"),
+            XUnsetICFocus: sym!(c"XUnsetICFocus"),
+            XSetICValues: sym!(c"XSetICValues"),
+            XVaCreateNestedList: sym!(c"XVaCreateNestedList"),
+            XFilterEvent: sym!(c"XFilterEvent"),
+            Xutf8LookupString: sym!(c"Xutf8LookupString"),
+            Xutf8ResetIC: sym!(c"Xutf8ResetIC"),
+            XRegisterIMInstantiateCallback: sym!(c"XRegisterIMInstantiateCallback"),
+            XUnregisterIMInstantiateCallback: sym!(c"XUnregisterIMInstantiateCallback"),
             _lib: lib,
         })
     }

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rune_markdown::{Event, Options, Tag, TagEnd};
 
 use super::DisplayBlock;
 
@@ -36,7 +36,7 @@ pub(super) fn mask_display_blocks<'a>(src: &'a str, opts: Options) -> (Cow<'a, s
     let mut no_close = [(0usize, 0usize); 3];
     let (mut masked_ranges, mut blocks, mut open_display_from) = (Vec::new(), Vec::new(), None);
 
-    for (ev, r) in Parser::new_ext(src, opts).into_offset_iter() {
+    for (ev, r) in super::super::parser_ext(src, opts).into_offset_iter() {
         match &ev {
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => {
                 code += 1;

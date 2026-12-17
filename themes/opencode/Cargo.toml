@@ -13,8 +13,8 @@ slim-web-icons = []
 
 [dependencies]
 rune = { workspace = true, features = ["json"] }
+rune-json = { workspace = true }
 rune-kit-core = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

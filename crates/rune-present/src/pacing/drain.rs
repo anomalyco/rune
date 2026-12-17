@@ -120,7 +120,9 @@ const MAX_STATIC_FLOOR_PERIODS: u32 = 4;
 
 #[inline]
 fn late_threshold(hw_period: Duration) -> Duration {
-    hw_period * 3 / 4
+    hw_period
+        .checked_mul(3)
+        .map_or_else(|| hw_period.saturating_sub(hw_period / 4), |d| d / 4)
 }
 
 #[inline]
@@ -130,7 +132,10 @@ fn improve_margin(hw_period: Duration) -> Duration {
 
 #[inline]
 fn natural_gap_threshold(hw_period: Duration) -> Duration {
-    hw_period * 7 / 4
+    hw_period.checked_mul(7).map_or_else(
+        || hw_period.saturating_add(late_threshold(hw_period)),
+        |d| d / 4,
+    )
 }
 
 #[inline]

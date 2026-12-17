@@ -29,3 +29,28 @@ fn axis_labels_stay_inside_and_never_overlap() {
         assert!(w[1].at[0] >= w[0].at[0] + w[0].size[0], "{xs:?}");
     }
 }
+
+pub(super) fn assert_finite_scene(s: &crate::canvas::Scene, ctx: &str) {
+    assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "{ctx}: size={:?}", s.size);
+    assert!(s.full.iter().all(|v| v.is_finite() && *v > 0.0), "{ctx}: full={:?}", s.full);
+    assert!(s.scale.is_finite() && s.scale > 0.0, "{ctx}: scale={}", s.scale);
+    assert!(s.ops_offset.iter().all(|v| v.is_finite()), "{ctx}: ops_offset={:?}", s.ops_offset);
+    assert!(
+        s.labels.iter().all(|l| l.at.iter().chain(&l.size).all(|v| v.is_finite())),
+        "{ctx}: non-finite label",
+    );
+    assert!(
+        s.pieces.iter().all(|p| p.at.iter().chain(&p.size).all(|v| v.is_finite())),
+        "{ctx}: non-finite piece",
+    );
+    for op in &s.ops {
+        match op {
+            crate::canvas::Op::Fill(pts, _) | crate::canvas::Op::Stroke { points: pts, .. } => {
+                assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()), "{ctx}: non-finite op point");
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    crate::wire::encode_scene_result(&Ok(s.clone()), None, true, &mut buf)
+        .unwrap_or_else(|e| panic!("{ctx}: wire encode failed: {e:?}"));
+}

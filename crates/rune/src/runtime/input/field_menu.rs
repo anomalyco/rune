@@ -4,6 +4,9 @@
 //! (`El::on_spellcheck`) and, where there are dictionaries to choose, its Spellcheck Languages
 //! (`El::on_spellcheck_languages`). A field with its own `on_secondary_press` shows that instead.
 //! The items read the app's names for them (`rune::set_labels`) each time the menu opens.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 use crate::labels::label;
 use crate::popup_menu::{PopupAnchor, Request};
@@ -13,22 +16,7 @@ mod edit_action;
 #[cfg(any(target_os = "ios", target_os = "windows", test))]
 pub(crate) use edit_action::EditAction;
 
-/// What a field menu's items act on once one is picked.
-pub(crate) struct FieldMenu {
-    path: Box<str>,
-    /// The misspelled word the menu offers suggestions for: its byte range and text.
-    word: Option<(usize, usize, Box<str>)>,
-    suggestions: Box<[Box<str>]>,
-    toggle: Option<(bool, crate::el::WindowFocusFn)>,
-    /// The dictionaries checking text when the menu opened, and what keeps a new choice.
-    languages: Option<(Box<[Box<str>]>, crate::el::LanguagesFn)>,
-    /// App customization hook (`El::field_menu`) for non-built-in item picks.
-    custom_pick: Option<(crate::el::FieldMenuPickFn, crate::FieldMenuContext)>,
-}
-
-impl FieldMenu {
-    pub(in crate::runtime) fn path(&self) -> &str { &self.path }
-}
+pub(crate) use rune_el::runtime::field_menu::FieldMenu;
 
 /// A pending fallback field menu delivered to `App::on_field_menu`, awaiting
 /// `Tx::resolve_field_menu`.
@@ -75,7 +63,7 @@ impl RuntimeCore {
         let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
         l.range_boxes(da, db, true)
             .into_iter()
-            .any(|(bb, _)| px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32)
+            .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
@@ -308,7 +296,7 @@ impl RuntimeCore {
                         Some((wa, wb)) => e.set_selection(wa, wb),
                         None => {
                             e.set_caret(caret);
-                            e.affinity = crate::text::affinity_from_parley(h.side);
+                            e.affinity = h.side;
                         }
                     }
                 }
@@ -467,6 +455,7 @@ impl RuntimeCore {
                 let ro = self.focused_input_read_only();
                 self.with_focused(
                     app,
+                    crate::InputCause::Other,
                     |e| if ro { e.key_in_read_only_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) } else { e.key_in_on(&ev, layout.as_ref().map(TextLayout::view), key_platform) },
                     one,
                 );
@@ -513,6 +502,7 @@ impl RuntimeCore {
                     let (a, b) = (*a, *b);
                     self.with_focused(
                         app,
+                        crate::InputCause::Replace,
                         |e| {
                             e.set_selection(a, b);
                             e.paste(suggestion)
@@ -541,3 +531,7 @@ mod disable_tests;
 #[cfg(test)]
 #[path = "field_menu_spell_tests.rs"]
 mod spell_tests;
+
+#[cfg(test)]
+#[path = "field_menu_selection_tests.rs"]
+mod selection_tests;

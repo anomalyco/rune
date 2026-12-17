@@ -1,0 +1,320 @@
+//! Host GPU attachment, constructors, and associated helpers on Rune's [`Renderer`] facade.
+//!
+//! All `&self` / `&mut self` rendering, damage, upload, and residency methods delegate directly
+//! through `Deref<Target = rune_render::RendererCore>` / `DerefMut` in `render.rs`.
+
+use super::*;
+
+/// [`Renderer::new`] and [`Renderer::new_classic`]'s shared failure, outlined so the panic
+/// formatting stays off their inlined paths.
+#[cold]
+#[inline(never)]
+fn renderer_init_panic(error: String) -> ! {
+    panic!("{error}")
+}
+
+struct AttachedHostHooks {
+    callbacks: super::gpu_loss::GpuCallbacks,
+    #[cfg(not(target_arch = "wasm32"))]
+    handle: crate::compose::GpuHandle,
+}
+
+impl rune_render::HostDeviceHooks for AttachedHostHooks {
+    #[inline]
+    fn is_lost(&self) -> bool {
+        self.callbacks.is_lost()
+    }
+
+    #[inline]
+    fn error_gen(&self) -> u64 {
+        self.callbacks.error_gen()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_lost_or_terminal_failed(&self) -> bool {
+        self.callbacks.is_lost() || self.callbacks.any_terminal_failed()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_live_device_for_trim(&self, f: &mut dyn FnMut(&rune_gpu::Device)) {
+        self.handle.with(|device, _| f(device));
+    }
+}
+
+impl Renderer {
+    /// Attaches the owning [`Gpu`]'s instance, adapter, and callback state once at renderer setup
+    /// so custom compositors can borrow them through [`crate::compose::Frame`].
+    pub(crate) fn attach_gpu(&mut self, gpu: &Gpu) {
+        let key = gpu.device_key();
+        self.core.set_device_key(key);
+        self.core
+            .set_prefer_backdrop_blit(rune_render::should_prefer_backdrop_blit(Some(&gpu.adapter)));
+        self.core.set_supports_first_instance(true);
+        self.core.set_retained_damage_policy(
+            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+        );
+        self.core
+            .set_host_hooks(Some(std::sync::Arc::new(AttachedHostHooks {
+                callbacks: gpu.callbacks.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                handle: gpu.handle(key),
+            })));
+        self.gpu_host = Some(gpu.host());
+    }
+
+    pub(crate) fn gpu_instance(&self) -> Option<&rune_gpu::Instance> {
+        self.gpu_host.as_ref().map(|host| &host.instance)
+    }
+
+    pub(crate) fn gpu_adapter(&self) -> Option<&rune_gpu::Adapter> {
+        self.gpu_host.as_ref().map(|host| &host.adapter)
+    }
+
+    pub(crate) fn outline_gliding(&self) -> Option<bool> {
+        self.gpu_host.as_ref().map(|host| host.outline_gliding)
+    }
+
+    pub(crate) fn gpu_handle(&self) -> Option<crate::compose::GpuHandle> {
+        let host = self.gpu_host.as_ref()?;
+        Some(crate::compose::GpuHandle::new(
+            host.lease.clone(),
+            host.callbacks.lost_flag(),
+            self.device_key(),
+        ))
+    }
+
+    pub(crate) fn restore_device_callbacks(&self, device: &rune_gpu::Device) {
+        if let Some(host) = &self.gpu_host {
+            host.callbacks.restore(device);
+        }
+    }
+
+    /// Nondestructive cumulative GPU upload prefix-skip and diff counter snapshot tagged with this
+    /// renderer's `(device_key, upload_stats_epoch)` producer identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn fast_path_upload_snapshot(&self) -> crate::UploadFastPathSnapshot {
+        let s = self.core.upload_prefix_stats();
+        let r = s.reject_reasons;
+        let mut snap = crate::UploadFastPathSnapshot::new();
+        snap.write_calls = s.frames_total;
+        snap.patched_calls = s.patched_frames;
+        snap.prefix_hits = s.prefix_hits;
+        snap.prefix_fallbacks = s.prefix_fallbacks;
+        snap.skipped_prefix_instances = s.skipped_prefix_instances;
+        snap.skipped_prefix_bytes = s.skipped_prefix_bytes;
+        snap.scanned_instances = s.scanned_instances;
+        snap.scanned_bytes = s.scanned_bytes;
+        snap.compared_instances = s.compared_instances;
+        snap.proof_compared_instances = s.proof_compared_instances;
+        snap.uploaded_spans = s.uploaded_spans;
+        snap.uploaded_instances = s.uploaded_instances;
+        snap.uploaded_bytes = s.uploaded_bytes;
+        snap.reject_reasons = crate::UploadRejectCounts {
+            no_shadow_baseline: r.no_shadow_baseline,
+            stream_or_paint_mismatch: r.stream_or_paint_mismatch,
+            device_or_buffer_changed: r.device_or_buffer_changed,
+            atlas_epoch_changed: r.atlas_epoch_changed,
+            image_epoch_changed: r.image_epoch_changed,
+            surface_or_env_changed: r.surface_or_env_changed,
+            layer_or_effect_active: r.layer_or_effect_active,
+            guard_mismatch: r.guard_mismatch,
+        };
+        snap.with_producer(
+            self.core.device_key().as_u64(),
+            self.core.upload_stats_epoch(),
+        )
+    }
+
+    pub fn new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
+        Self::try_new(device, format).unwrap_or_else(|error| renderer_init_panic(error))
+    }
+
+    pub fn try_new(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Result<Renderer, String> {
+        Self::try_new_classified(device, format).map_err(Into::into)
+    }
+
+    pub(crate) fn try_new_classified(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> Result<Renderer, ShaderError> {
+        ensure_host_services();
+        Ok(Renderer {
+            core: rune_render::RendererCore::try_new_classified(device, format)?,
+            gpu_host: None,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn try_new_warm(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> Result<warmup::WarmRenderer, ShaderError> {
+        ensure_host_services();
+        rune_render::RendererCore::try_new_warm(device, format)
+    }
+
+    #[doc(hidden)]
+    pub fn new_classic(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Renderer {
+        Self::try_new_classic(device, format).unwrap_or_else(|error| renderer_init_panic(error))
+    }
+
+    #[doc(hidden)]
+    pub fn try_new_classic(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> Result<Renderer, String> {
+        ensure_host_services();
+        Ok(Renderer {
+            core: rune_render::RendererCore::try_new_classic(device, format)?,
+            gpu_host: None,
+        })
+    }
+
+    #[cfg(all(test, target_os = "windows"))]
+    #[inline]
+    pub(crate) fn clear_dx12_shader_cache(device: &rune_gpu::Device) -> usize {
+        rune_render::RendererCore::clear_dx12_shader_cache(device)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn bench_calibrate_cpu_clock() {
+        rune_render::RendererCore::bench_calibrate_cpu_clock();
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn new_warm(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+    ) -> warmup::WarmRenderer {
+        ensure_host_services();
+        rune_render::RendererCore::new_warm(device, format)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_create(
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        classic: bool,
+    ) -> Result<Renderer, ShaderError> {
+        ensure_host_services();
+        Ok(Renderer {
+            core: rune_render::RendererCore::try_create(device, format, classic)?,
+            gpu_host: None,
+        })
+    }
+
+    #[cfg(all(test, any(target_os = "windows", all(target_os = "macos", feature = "wgpu-metal-fallback"))))]
+    pub(crate) fn pipeline(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &rune_render::dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        blend: Blend,
+    ) -> rune_gpu::RenderPipeline {
+        rune_render::RendererCore::pipeline(device, layout, shader, format, vertex_entry, blend)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pipeline_with(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &rune_render::dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: rune_gpu::BlendState,
+    ) -> rune_gpu::RenderPipeline {
+        rune_render::RendererCore::pipeline_with(
+            device,
+            layout,
+            shader,
+            format,
+            vertex_entry,
+            label,
+            blend,
+        )
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn pipeline_with_blend(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &rune_render::dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
+        rune_render::RendererCore::pipeline_with_blend(
+            device,
+            layout,
+            shader,
+            format,
+            vertex_entry,
+            label,
+            blend,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_texture(device: &rune_gpu::Device, width: u32, height: u32) -> rune_gpu::Texture {
+        rune_render::RendererCore::image_texture(device, width, height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_bytes(t: &rune_render::layers::Target) -> u64 {
+        rune_render::RendererCore::target_bytes(t)
+    }
+
+    /// Scoped RAII guard forcing CPU atlas, image, and outline retention (and `Support::MasksOnly`)
+    /// across every `prepare*`, `upload_images`, and `attach_text` call until dropped.
+    #[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+    pub(crate) fn retain_cpu_for_handover_guard(&mut self) -> RetainCpuGuard<'_> {
+        let prev = self.retain_cpu_for_handover();
+        self.set_retain_cpu_for_handover(true);
+        RetainCpuGuard { renderer: self, prev }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_rows(
+        staging: &rune_staging::Staging,
+        texture: &rune_gpu::Texture,
+        data: &[u8],
+        rows: (u32, u32),
+    ) {
+        rune_render::RendererCore::write_rows(staging, texture, data, rows);
+    }
+}
+
+/// Restores `Renderer::retain_cpu_for_handover` on scope exit (including panic unwind).
+#[cfg_attr(not(any(all(test, not(target_arch = "wasm32")), target_os = "windows")), allow(dead_code))]
+pub(crate) struct RetainCpuGuard<'a> {
+    renderer: &'a mut Renderer,
+    prev: bool,
+}
+
+impl Drop for RetainCpuGuard<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_retain_cpu_for_handover(self.prev);
+    }
+}
+
+impl std::ops::Deref for RetainCpuGuard<'_> {
+    type Target = Renderer;
+
+    #[inline]
+    fn deref(&self) -> &Renderer {
+        self.renderer
+    }
+}
+
+impl std::ops::DerefMut for RetainCpuGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Renderer {
+        self.renderer
+    }
+}

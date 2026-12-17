@@ -1,11 +1,10 @@
+#![forbid(unsafe_code)]
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-#[path = "../build/sources.rs"]
-mod sources;
-
-use sources::{LoadedShaders, SHADER_FILES, load_shaders};
+use crate::shader_consts_tests::sources_tests::{LoadedShaders, SHADER_FILES, load_shaders};
 
 struct TempDir(PathBuf);
 
@@ -243,8 +242,15 @@ fn src_and_build_includes_stay_within_crate_root() {
     const DIRECTIVES: [&str; 4] = ["include_str!(", "include_bytes!(", "include!(", "#[path = "];
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![manifest_dir.join("build.rs")];
-    collect_rs_files(&manifest_dir.join("build"), &mut files);
+    assert!(
+        !manifest_dir.join("build.rs").exists(),
+        "rune-paint/build.rs was retired in favor of checked-in src/shader_consts.rs"
+    );
+    assert!(
+        !manifest_dir.join("build").exists(),
+        "rune-paint/build/ was retired in favor of test-only shader_consts_tests"
+    );
+    let mut files = Vec::new();
     collect_rs_files(&manifest_dir.join("src"), &mut files);
 
     for file in files {

@@ -27,12 +27,11 @@
 
 use std::time::Duration;
 
-use windows::Win32::Graphics::Dxgi::{
+use rune_gpu::win_com::{
     DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_ERROR_UNSUPPORTED, DXGI_FRAME_STATISTICS,
-    DXGI_FRAME_STATISTICS_MEDIA, IDXGISwapChain3, IDXGISwapChainMedia,
+    DXGI_FRAME_STATISTICS_MEDIA, DxWrapper, IDXGISwapChain3, IDXGISwapChainMedia,
 };
-use windows_core::Interface;
-use windows_sys::Win32::System::Performance::{
+use rune_win32::Win32::System::Performance::{
     QueryPerformanceCounter, QueryPerformanceFrequency,
 };
 
@@ -130,11 +129,11 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
         };
         match read_std() {
             Ok(sample) => StatsRead::Sample(sample),
-            Err(err) if err.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => match read_std() {
+            Err(err) if err == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => match read_std() {
                 Ok(sample) => StatsRead::Sample(sample),
                 Err(_) => StatsRead::Pending,
             },
-            Err(err) if err.code() == DXGI_ERROR_UNSUPPORTED => {
+            Err(err) if err == DXGI_ERROR_UNSUPPORTED => {
                 // DirectComposition flip swap chains may expose `IDXGISwapChainMedia`.
                 let Ok(media) = self.0.cast::<IDXGISwapChainMedia>() else {
                     return StatsRead::Unsupported;
@@ -148,13 +147,13 @@ impl DxgiStatsSeam for SwapChainSeam<'_> {
                 };
                 match read_media() {
                     Ok(sample) => StatsRead::Sample(sample),
-                    Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
+                    Err(e) if e == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
                         match read_media() {
                             Ok(sample) => StatsRead::Sample(sample),
                             Err(_) => StatsRead::Pending,
                         }
                     }
-                    Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => StatsRead::Unsupported,
+                    Err(e) if e == DXGI_ERROR_UNSUPPORTED => StatsRead::Unsupported,
                     Err(_) => StatsRead::Pending,
                 }
             }
@@ -318,8 +317,7 @@ impl DxgiPresentTracker {
         if matches!(self.state, State::Unsupported) {
             return None;
         }
-        // SAFETY: borrows the live DX12 swap chain only for the duration of `GetLastPresentCount`.
-        let swap_chain = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>()?.swap_chain()? };
+        let swap_chain = surface.swap_chain()?;
         self.record_present_with(&SwapChainSeam(&swap_chain), now, refresh_hz)
     }
 
@@ -381,10 +379,7 @@ impl DxgiPresentTracker {
             reports.drop_pending();
             return true;
         }
-        // SAFETY: borrows the live DX12 swap chain only for the duration of `GetFrameStatistics`.
-        let Some(swap_chain) =
-            (unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>().and_then(|h| h.swap_chain()) })
-        else {
+        let Some(swap_chain) = surface.swap_chain() else {
             return false;
         };
         let mut pending = std::mem::take(&mut self.pending_scratch);

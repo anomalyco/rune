@@ -147,9 +147,10 @@ impl WinRtAnchorSlot {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use windows::Win32::System::Com::CoIncrementMTAUsage;
-    use windows_sys::Win32::Foundation::HMODULE;
-    use windows_sys::Win32::System::LibraryLoader::{
+    use rune_core::com::HResult;
+    use rune_win32::Win32::Foundation::HMODULE;
+    use rune_win32::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoIncrementMTAUsage};
+    use rune_win32::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
     };
 
@@ -162,10 +163,13 @@ mod imp {
     impl WinRtAnchorSeam for RealWinRtAnchorSeam {
         #[allow(unsafe_code)]
         fn increment_mta_usage(&mut self) -> Option<usize> {
+            let mut cookie: CO_MTA_USAGE_COOKIE = std::ptr::null_mut();
             // SAFETY: `CoIncrementMTAUsage` is thread-safe, leaves the calling thread's own COM
             // apartment untouched, and returns an opaque cookie intentionally leaked for the
             // lifetime of the process so COM never tears down the process MTA prematurely.
-            unsafe { CoIncrementMTAUsage() }.ok().map(|cookie| cookie.0 as usize)
+            HResult(unsafe { CoIncrementMTAUsage(&raw mut cookie) })
+                .is_ok()
+                .then_some(cookie as usize)
         }
 
         fn load_system_dll(&mut self, name: &str) -> Option<usize> {
@@ -212,16 +216,16 @@ pub(crate) fn anchor_report() -> AnchorReport {
 /// Anchors WinRT process lifetime via [`ensure_anchored`] and constructs a
 /// `Windows.UI.ViewManagement.UISettings` instance.
 #[cfg(target_os = "windows")]
-pub(crate) fn new_ui_settings() -> windows::core::Result<windows::UI::ViewManagement::UISettings> {
+pub(crate) fn new_ui_settings() -> rune_core::com::ComResult<super::win_com::ui_settings::UISettings> {
     ensure_anchored();
-    windows::UI::ViewManagement::UISettings::new()
+    super::win_com::ui_settings::UISettings::new()
 }
 
 /// Process-wide shared `Windows.UI.ViewManagement.UISettings` proxy kept alive for the lifetime
 /// of the process so accent, scroll-bar, and text-scale subscriptions share one COM proxy.
 /// Populated only on `Ok(settings)` so a transient activation failure can retry later.
 #[cfg(target_os = "windows")]
-static SHARED_UI_SETTINGS: OnceLock<windows::UI::ViewManagement::UISettings> = OnceLock::new();
+static SHARED_UI_SETTINGS: OnceLock<super::win_com::ui_settings::UISettings> = OnceLock::new();
 
 #[cfg(target_os = "windows")]
 static UI_SETTINGS_WATCH_STARTED: std::sync::atomic::AtomicBool =
@@ -230,7 +234,7 @@ static UI_SETTINGS_WATCH_STARTED: std::sync::atomic::AtomicBool =
 /// Returns the shared `Windows.UI.ViewManagement.UISettings` proxy, anchoring WinRT and
 /// activating it once on first successful call (retrying cleanly after transient failures).
 #[cfg(target_os = "windows")]
-pub(crate) fn shared_ui_settings() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+pub(crate) fn shared_ui_settings() -> Option<&'static super::win_com::ui_settings::UISettings> {
     if let Some(settings) = SHARED_UI_SETTINGS.get() {
         return Some(settings);
     }
@@ -242,7 +246,7 @@ pub(crate) fn shared_ui_settings() -> Option<&'static windows::UI::ViewManagemen
 /// Returns the shared `UISettings` proxy only if already initialized, avoiding synchronous WinRT
 /// activation on the UI thread during cold launch.
 #[cfg(target_os = "windows")]
-pub(crate) fn shared_ui_settings_if_ready() -> Option<&'static windows::UI::ViewManagement::UISettings> {
+pub(crate) fn shared_ui_settings_if_ready() -> Option<&'static super::win_com::ui_settings::UISettings> {
     SHARED_UI_SETTINGS.get()
 }
 

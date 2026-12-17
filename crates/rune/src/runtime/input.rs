@@ -34,6 +34,10 @@ pub(super) mod physical;
 pub(super) mod pointer;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use pointer::PointerTarget;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) use pointer::InputWarmupScratch;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+pub(crate) use pointer::WarmupStage;
 pub(super) mod pointer_lock;
 pub(super) mod popup;
 pub(super) mod popup_fallback;
@@ -49,6 +53,10 @@ pub(super) mod touch;
 pub(super) mod touch_machine;
 pub(super) mod user_presence;
 
+#[cfg(test)]
+mod aria_disabled_pressable_tests;
+#[cfg(test)]
+mod input_cause_tests;
 #[cfg(test)]
 mod substitutions_tests;
 

@@ -148,51 +148,6 @@ impl PaintKeep {
     }
 }
 
-#[cold]
-#[inline(never)]
-fn classify_unfit_node(n: &Node) -> PaintKeepMissReason {
-    if n.vis.has_surface()
-        || n.vis.pixels.is_some()
-        || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
-    {
-        return PaintKeepMissReason::ImageOrMedia;
-    }
-    if n.vis_flags.cache()
-        || n.vis_flags.raise()
-        || n.scroll_edges.fade_style.has_blur()
-        || n.vis.cold.get().is_some_and(|vc| {
-            vc.backdrop_blur > 0.0
-                || vc.effect.is_some()
-                || vc.shader.is_some()
-                || vc.mask.is_some()
-                || vc.motion_blur.is_some()
-                || vc.alpha_cast != 0
-        })
-        || n.cold.get().is_some_and(|c| {
-            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
-        })
-    {
-        return PaintKeepMissReason::EffectOrLayer;
-    }
-    if n.vis.cold.get().is_some_and(|vc| vc.clip_in_scroll || vc.clip_fade_while_moving) {
-        return PaintKeepMissReason::ClipChanged;
-    }
-    if n.static_scale != 1.0 || n.scale_track() {
-        return PaintKeepMissReason::OpacityOrTransform;
-    }
-    if n.input.is_some() || n.ime_cursor() || n.text().is_some() {
-        return PaintKeepMissReason::TextOrSelection;
-    }
-    if n.growth.is_some()
-        || n.cold.get().is_some_and(|c| c.looping.is_some())
-    {
-        return PaintKeepMissReason::MotionActive;
-    }
-    if n.cold.get().is_some_and(|c| c.scroll.is_some() || c.scroll_axes.x() || c.sticky.is_some()) {
-        return PaintKeepMissReason::ScrollShiftBlocked;
-    }
-    PaintKeepMissReason::Other
-}
 
 impl RuntimeCore {
     /// Zero-allocation O(1) cold-path classifier for a node whose `SCAN_CLEAN` bit is clear.
@@ -220,7 +175,7 @@ impl RuntimeCore {
             return PaintKeepMissReason::TextOrSelection;
         }
         if (flags & SCAN_KEEP) == 0 {
-            return classify_unfit_node(node);
+            return scan::classify_unfit_node(node);
         }
         let Some(r) = k.prev.get(o as usize) else {
             return PaintKeepMissReason::FirstPaint;
@@ -300,19 +255,36 @@ impl RuntimeCore {
         PaintKeepMissReason::ScrollShiftBlocked
     }
 
+    #[cold]
+    #[inline(never)]
+    fn record_unfit_miss_cold(&mut self, i: usize) {
+        let reason = if self.paint.keep.in_lifted { PaintKeepMissReason::EffectOrLayer } else { scan::classify_unfit_node(&self.tree.nodes[i]) };
+        self.paint.keep.bump_pass_miss_reason(reason);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_unclean_miss_cold(&mut self, i: usize) {
+        let reason = if !self.paint.keep.on { self.paint.keep.global_miss_reason.unwrap_or(PaintKeepMissReason::Other) } else { self.classify_unclean_node(i) };
+        self.paint.keep.bump_pass_miss_reason(reason);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_keep_layout_shifted_cold(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize) -> Option<Option<usize>> {
+        self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+    }
+
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep() {
             if self.paint.keep.track_reasons && self.paint.keep.recording {
-                let reason = if self.paint.keep.in_lifted {
-                    PaintKeepMissReason::EffectOrLayer
-                } else {
-                    classify_unfit_node(&self.tree.nodes[i])
-                };
-                self.paint.keep.bump_pass_miss_reason(reason);
+                self.record_unfit_miss_cold(i);
             }
             return None;
         }
@@ -333,21 +305,22 @@ impl RuntimeCore {
         let k = &self.paint.keep;
         if !k.on || !k.scan_flag(i, SCAN_CLEAN) {
             if k.on && k.scan_flag(i, SCAN_LAYOUT_CAND)
-                && let Some(res) = self.try_keep_layout_shifted(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
+                && let Some(res) = self.try_keep_layout_shifted_cold(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count)
             {
                 return res;
             }
-            let k = &self.paint.keep;
-            if k.track_reasons {
-                let reason = if !k.on {
-                    k.global_miss_reason.unwrap_or(PaintKeepMissReason::Other)
-                } else {
-                    self.classify_unclean_node(i)
-                };
-                self.paint.keep.bump_pass_miss_reason(reason);
+            if self.paint.keep.track_reasons {
+                self.record_unclean_miss_cold(i);
             }
             return None;
         }
+        self.keep_replay_clean(i, pinh, pinh_clips, pcold_buf, inh, inh_base, glyph_count, tree_order)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
+        let k = &self.paint.keep;
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
@@ -483,8 +456,7 @@ impl RuntimeCore {
                 }
             }
             Some(plan) => {
-                shift::copy_shifted(self, i, o, end, plan, glyph_count);
-                end
+                shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pcold_buf, glyph_count, tree_order)
             }
         };
         self.paint.keep.hi = self.paint.keep.hi.max(copied_end);
@@ -506,6 +478,7 @@ impl RuntimeCore {
             let closed = k.recs[i];
             if !closed.keep() { k.recs[p].set_keep(false); }
             if !closed.layout_vis() { k.recs[p].set_layout_vis(false); }
+            if closed.has_marker() { k.recs[p].set_has_marker(true); }
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, i, p);
         }
         k.kept += len;
@@ -530,7 +503,7 @@ impl RuntimeCore {
         parent_inh.cold == 0 || self.paint.inh_cold_of(&parent_inh).first_fade >= 1.0
     }
 
-    fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
+    pub(in crate::runtime::paint::keep) fn remap_kept_inh_range(&mut self, i: usize, o: usize, len: usize) {
         let paint = &mut self.paint;
         let (has_cold, has_clips, has_mods) = (!paint.keep.inh_cold.is_empty(), !paint.keep.inh_clips.is_empty(), !paint.keep.inh_mods.is_empty());
         if !has_cold && !has_clips && !has_mods {
@@ -611,10 +584,11 @@ impl RuntimeCore {
 
     /// Greedily extends an unshifted base-stream `same_topo` copy across immediately following
     /// contiguous clean siblings under the same parent to emit one bulk slice copy per run.
+    #[inline(never)]
     fn keep_copy_siblings(&mut self, i: usize, first_end: usize, inh: u64, glyph_count: &mut usize) -> usize {
         let n = self.tree.nodes.len();
         let parent = self.tree.nodes[i].parent().expect("checked by can_coalesce_keep_siblings");
-        let (inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count) = {
+        let (inst_lo, mut inst_hi, mut total_glyphs, mut merged_ranges, mut end, mut sib_count, mut has_marker) = {
             let k = &self.paint.keep;
             let r0 = k.prev[i];
             let mut ranges = [[0u32; 2]; 7];
@@ -625,7 +599,7 @@ impl RuntimeCore {
                 rem &= rem - 1;
             }
             let r0_inst = r0.inst(&k.prev_rec_extras);
-            (r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize, ranges, first_end, 1usize)
+            (r0_inst[0], r0_inst[1], r0.glyphs(&k.prev_rec_extras) as usize, ranges, first_end, 1usize, r0.has_marker())
         };
         while end < n {
             let (next, node_next, k) = (end, &self.tree.nodes[end], &self.paint.keep);
@@ -656,6 +630,7 @@ impl RuntimeCore {
             merged_ranges = cand;
             inst_hi = r_next_inst[1];
             total_glyphs += r_next.glyphs(&k.prev_rec_extras) as usize;
+            has_marker |= r_next.has_marker();
             end = next_end;
             sib_count += 1;
         }
@@ -690,7 +665,7 @@ impl RuntimeCore {
             let [olo, ohi] = merged_ranges[2];
             if ohi > olo { self.hit.overlay_hits.extend_from_slice(&k.overlay[olo as usize..ohi as usize]); }
         }
-        if found_marker { self.paint.has_compositor_markers = true; }
+        if found_marker || has_marker { self.paint.has_compositor_markers = true; }
         let [plo, phi] = merged_ranges[5];
         if phi > plo {
             let pages = plo as usize..phi as usize;
@@ -730,6 +705,9 @@ impl RuntimeCore {
             if !closed.layout_vis() {
                 k.recs[parent].set_layout_vis(false);
             }
+            if closed.has_marker() {
+                k.recs[parent].set_has_marker(true);
+            }
             shift::fold_into_parent(&self.tree.nodes, &mut k.shift, closed, sib, parent);
             sib = k.end[sib] as usize;
         }
@@ -741,6 +719,7 @@ impl RuntimeCore {
         end
     }
 
+    #[inline(never)]
     fn keep_copy(&mut self, i: usize, o: usize, end: usize, glyph_count: &mut usize) {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);

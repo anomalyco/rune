@@ -154,12 +154,36 @@ pub(crate) struct FrameInner {
     /// identify reloadable GPU-only slots without taking the frame lock.
     pub(crate) has_on_reload: AtomicBool,
     /// Dedicated wake sources belonging to derived `Pixels::with_animation_control` handles.
-    derived: crate::animated::control::DerivedSources,
+    pub(crate) derived: crate::animated::control::DerivedSources,
     /// Off-UI-thread GPU residency slot shared with `Image`'s `State` (unset for raw `Pixels`).
     gpu: std::sync::OnceLock<Arc<crate::gpu_upload::GpuResidentSlot>>,
     /// Weak back-reference to the owning `Image` `State` so `ImageAtlas::place` can enqueue
     /// off-UI-thread GPU uploads without creating a reference cycle.
     image_state: std::sync::OnceLock<std::sync::Weak<crate::State>>,
+}
+
+thread_local! {
+    static SUPPRESS_GPU_ONLY_NOTIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn gpu_only_notify_suppressed() -> bool {
+    SUPPRESS_GPU_ONLY_NOTIFY.with(std::cell::Cell::get)
+}
+
+/// Runs `f` while suppressing synchronous `Pixels::set_gpu_only` live-wake notifications on the
+/// current thread (used by idle-rest atlas compaction so background threads' live updates are
+/// never consumed or dropped while avoiding a redundant idle-rest GPU redraw).
+pub(crate) fn with_suppressed_gpu_only_notify<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SUPPRESS_GPU_ONLY_NOTIFY.with(|c| c.replace(true));
+    let _guard = Reset(prev);
+    f()
 }
 
 impl FrameInner {
@@ -230,13 +254,14 @@ impl FrameInner {
 
 impl Drop for FrameInner {
     fn drop(&mut self) {
-        if crate::residency::gpu_budget_active() {
+        if rune_core::render_used::image_used() && crate::residency::gpu_budget_active() {
             crate::residency::on_source_dropped(self.source_id);
         }
     }
 }
 
 fn next_pixels_id() -> u64 {
+    rune_core::render_used::mark_image();
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -627,6 +652,9 @@ impl Pixels {
     /// assert_eq!(pixels.to_rgba(), Some((2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])));
     /// ```
     pub fn to_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if !rune_core::render_used::image_used() {
+            return None;
+        }
         let (width, height, data) = {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             (frame.width, frame.height, frame.data.clone())

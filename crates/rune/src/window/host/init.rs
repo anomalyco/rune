@@ -13,7 +13,7 @@ use crate::frame::clock::FrameClock;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::Gpu;
 use crate::runtime::{Env, Waker};
-use crate::tooling::{Args, Chrome, runtime_for_configured};
+use crate::app::{Args, Chrome, runtime_for_configured};
 use crate::window::DriverBridge;
 use crate::window::file_drop::FileDrop;
 use crate::window::handle::WindowHandle;
@@ -87,12 +87,14 @@ pub(super) struct HostInit {
     pub(super) linux_window: crate::LinuxWindowOptions,
     pub(super) exclude_from_capture: Option<bool>,
     pub(super) keep_awake: bool,
+    pub(super) inhibit_shortcuts: bool,
     pub(super) system_chrome: crate::SystemChrome,
     pub(super) color_scheme: crate::ColorScheme,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) resize_anchor: crate::ResizeAnchor,
     pub(super) aspect_ratio: Option<(f32, f32)>,
     pub(super) frame_latency: Option<u32>,
+    pub(super) rest_after: std::time::Duration,
     pub(super) wide_color: bool,
     pub(super) wide_color_blend: crate::WideColorBlend,
     pub(super) wide_color_depth: crate::WideColorDepth,
@@ -114,6 +116,7 @@ pub(super) struct HostInit {
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_socket: bool,
     pub(super) release_gpu: bool,
+    pub(super) release_gpu_minimized: Option<std::time::Duration>,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) cpu_first: crate::CpuFirst,
     pub(super) keyboard_dispatch: crate::KeyboardDispatch,
@@ -152,13 +155,15 @@ impl Host {
         incoming: crate::open_url::incoming::Listeners,
     ) -> Self {
         let WindowSpec { mut app, mut options, key, on_created } = window_spec;
-        options.apply_pending_extra(
+        if let Some(after) = options.apply_pending_extra(
             &mut app.macos_window,
             &mut app.windows_window,
             &mut app.linux_window,
             &mut app.resize_edges,
             &mut app.transient,
-        );
+        ) {
+            app.rest_after = after;
+        }
         let mut args = app.resolve_args(args);
         if let Some(hook) = app.on_display_close.take() {
             cx.on_display_close.push(hook);
@@ -201,12 +206,14 @@ impl Host {
         let linux_window = std::mem::take(&mut app.linux_window);
         let exclude_from_capture = app.exclude_from_capture;
         let keep_awake = app.keep_awake;
+        let inhibit_shortcuts = app.inhibit_shortcuts;
         let system_chrome = app.system_chrome;
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
         let aspect_ratio = app.aspect_ratio;
         let frame_latency = app.frame_latency;
+        let rest_after = app.rest_after;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
         let wide_color_depth = app.wide_color_depth;
@@ -220,8 +227,8 @@ impl Host {
         let pointer_dispatch = app.pointer_dispatch;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         let resize_sync = app.resize_sync;
-        let (open, keep_running, release_gpu, prewarm_effects, fit_height, float_on_open) = (
-            app.open, app.keep_running, app.release_gpu, app.prewarm_effects, app.fit_content_height, app.float_on_open,
+        let (open, keep_running, release_gpu, release_gpu_minimized, prewarm_effects, fit_height, float_on_open) = (
+            app.open, app.keep_running, app.release_gpu, app.release_gpu_minimized, app.prewarm_effects, app.fit_content_height, app.float_on_open,
         );
         let app_id = app.app_id.take();
         let flash_wait = app.flash_wait;
@@ -311,7 +318,7 @@ impl Host {
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         if let Some(attach) = attach_playground {
             attach(&mut rt, playground, &spec, args.playground.clone(), args.variant.clone(), true)
-                .unwrap_or_else(|e| crate::tooling::die(&e));
+                .unwrap_or_else(|e| crate::app::die(&e));
         }
         if args.playground.is_some() && let Some(stage) = args.stage.take() && let Some(window) = crate::playground::window_size_for_stage(&rt, stage) {
             args.size = Some(window);
@@ -357,12 +364,14 @@ impl Host {
             linux_window,
             exclude_from_capture,
             keep_awake,
+            inhibit_shortcuts,
             system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -384,6 +393,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
+            release_gpu_minimized,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -434,12 +444,14 @@ impl Host {
             linux_window,
             exclude_from_capture,
             keep_awake,
+            inhibit_shortcuts,
             system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
             aspect_ratio,
             frame_latency,
+            rest_after,
             wide_color,
             wide_color_blend,
             wide_color_depth,
@@ -461,6 +473,7 @@ impl Host {
             #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
             inspect_socket,
             release_gpu,
+            release_gpu_minimized,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -511,6 +524,8 @@ impl Host {
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
+        app.rt_mut().host.inhibit_shortcuts = inhibit_shortcuts;
+        native_handle.seed_inhibit_shortcuts(inhibit_shortcuts);
         app.rt_mut().seed_system_chrome(system_chrome);
         native_handle.seed_system_chrome(system_chrome);
         if fit_height {
@@ -541,10 +556,11 @@ impl Host {
                 Some(key) => native_handle.key() == key,
                 None => window_script::claim_first(),
             };
-            let script = replays.then(|| crate::tooling::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
+            let script = replays.then(|| super::tooling_hooks::read_window_script(&args).map(|events| window_script::WindowScript::new(events, crate::time::now()))).flatten();
             if replays { println!("rune-script-window {}", native_handle.key()); }
             script
         };
+        let shortcuts_proxy = live_proxy.clone();
         {
             let rt = app.rt_mut();
             crate::input::host_events::refresh_accessibility_preferences(rt);
@@ -587,9 +603,9 @@ impl Host {
         let inspect_active = false;
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
         let inspect_background_lock =
-            inspect_active && args.inspect_background && crate::tooling::dev_tooling_enabled();
+            inspect_active && args.inspect_background && super::tooling_hooks::dev_tooling_enabled();
         let virtual_file_dialogs = crate::file_dialog::Presenter::virtual_dialogs_for(
-            crate::tooling::dev_tooling_enabled(),
+            super::tooling_hooks::dev_tooling_enabled(),
             inspect_active,
         );
         let file_dialog = crate::file_dialog::Presenter::new(waker.clone())
@@ -667,6 +683,9 @@ impl Host {
             a11y_turn: super::events::A11yTurnState::default(),
             _incoming: incoming,
             release_gpu,
+            release_gpu_minimized,
+            minimized_gpu: super::minimized_gpu::MinimizedGpu::default(),
+            minimized_gpu_seq: crate::machine::Seq::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             cpu_first,
             keyboard_dispatch,
@@ -697,6 +716,8 @@ impl Host {
             gpu: None,
             #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
             parked_gpu: None,
+            #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+            parked_gpu_policy_epoch: 0,
             initial_gpu, gpu_pool,
             shown: false,
             startup_error: None,
@@ -708,6 +729,7 @@ impl Host {
             in_sync_resize_draw: false,
             frame_hold: Default::default(),
             rest: Rest::default(),
+            rest_after,
             retire: Default::default(),
             gpu_dropped: false,
             mods: ModifiersState::empty(),
@@ -716,6 +738,8 @@ impl Host {
             clipboard,
             frame_capture,
             after_presented: Default::default(),
+            #[cfg(target_os = "macos")]
+            metal_pose_lease: None,
             wake: waker,
             subtree_readbacks: Default::default(),
             secure_input: Default::default(),
@@ -742,6 +766,7 @@ impl Host {
             },
             meter,
             idle_inhibit: crate::platform::idle_inhibit::IdleInhibit::new(keep_awake, geometry.title),
+            shortcuts_inhibit: crate::platform::shortcuts_inhibit::ShortcutsInhibit::new(inhibit_shortcuts, Arc::new(move || { shortcuts_proxy.send_event(WakeEvent::App(slot)).ok(); })),
             #[cfg(target_os = "macos")]
             present_log,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

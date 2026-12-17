@@ -111,6 +111,7 @@ fn headings_lists_quotes_and_tables_find_math() {
     assert_eq!(maths("- one $a$\n- two $b$\n"), ["$a$", "$b$"]);
     assert_eq!(maths("> quoted $q$\n"), ["$q$"]);
     assert_eq!(maths("| a | b |\n|---|---|\n| $x$ | $y$ |\n"), ["$x$", "$y$"]);
+    assert_eq!(maths("| a | b |\n|---|---|\n|$x$|$y$|\n"), ["$x$", "$y$"]);
 }
 
 fn display(src: &str) -> Vec<(String, Option<String>)> {

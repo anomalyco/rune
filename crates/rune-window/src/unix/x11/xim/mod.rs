@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use x11rb::protocol::xproto::KeyPressEvent;
+use rune_core::linux_x11::xproto::KeyPressEvent;
 
 use self::context::ImeContext;
 use self::ffi::{

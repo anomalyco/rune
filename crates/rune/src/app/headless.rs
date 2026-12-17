@@ -87,7 +87,7 @@ impl<S: 'static> App<S> {
             .into_iter()
             .filter_map(|w| w.into_shared_spec::<S>().ok())
             .collect();
-        crate::credentials::note_headless_runtime();
+        super::headless_run::note_headless_runtime();
         let (spec, state, shared, mut runtime) = self.into_parts(None);
         runtime.respect_user_font_smoothing = false;
         let woken = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -102,7 +102,7 @@ impl<S: 'static> App<S> {
             std::sync::Arc::new(move || core.wake_app())
         };
         lifecycle.cleanup_wake = Some(std::sync::Arc::clone(&setup_waker));
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
+        let mut rt = super::runtime_for_configured(&spec, state, size, env, setup_waker, Some(runtime));
         rt.core_mut().host.foreground_lease.arm();
         // Keep Live updates on their own `live_pending()` lane (matching desktop hosts) so they do
         // not trip `AppHandle::wake`'s `woken` flag.

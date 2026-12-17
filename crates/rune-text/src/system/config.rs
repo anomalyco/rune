@@ -5,10 +5,9 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use parley::fontique::{Collection as ParleyCollection, CollectionOptions, Language, SourceCache};
-
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::FontCollection as Collection;
+use crate::fonts::locale::Language;
 
 use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::default_fonts;
@@ -246,10 +245,9 @@ impl TextSystem {
     /// font collection and zero mutation of process-wide or thread-local font/measurement state.
     pub fn with_config(config: FontConfig) -> Self {
         let _warm = crate::profile::TextStageScope::enter(crate::profile::TextStage::Warm);
-        #[cfg(all(any(target_os = "windows", target_vendor = "apple", target_os = "linux"), not(feature = "segmenter-dictionaries")))]
-        crate::segmenter::install();
 
-        let mut collection = Collection::new_for_parley_sync();
+
+        let mut collection = Collection::new();
         let mut family_aliases = FamilyAliases::default();
         let mut registered = Vec::new();
         let include_bundled = config.bundled_fonts.unwrap_or(config.fonts.is_empty());
@@ -274,16 +272,13 @@ impl TextSystem {
         }
 
         #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-        crate::fonts::platform_face::register(&mut collection);
+        if include_bundled || config.system_fonts != Some(false) {
+            crate::fonts::platform_face::register(&mut collection);
+        }
 
-        let mut parley_collection =
-            ParleyCollection::new(CollectionOptions { shared: false, system_fonts: false });
-        super::fonts::apply_ops_to_parley(&mut parley_collection, collection.take_pending_ops());
         let is_default_fonts = config.fonts.is_empty() && include_bundled && config.sans == "Inter" && config.mono == "ui-monospace";
         let mut text = Self::finish_new_configured(
             collection,
-            parley_collection,
-            SourceCache::default(),
             registered,
             family_aliases,
             LoadedFiles::new(),

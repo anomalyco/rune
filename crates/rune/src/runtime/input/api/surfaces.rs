@@ -66,7 +66,7 @@ impl<S: 'static> Runtime<S> {
         /// before returning from that press event.
         ///
         /// ```no_run
-        /// # fn handle(rt: &mut rune::Runtime<()>, window: &winit::window::Window) {
+        /// # fn handle(rt: &mut rune::Runtime<()>, window: &rune_window::window::Window) {
         /// if let Some(edge) = rt.take_resize_action() {
         ///     let _ = window.drag_resize_window(edge.into());
         /// }
@@ -157,7 +157,7 @@ impl<S: 'static> Runtime<S> {
         core_mut pub(crate) fn set_server_resize_edges(&mut self, edges: Option<crate::titlebar::linux::Sides>);
         #[cfg(test)]
         core_mut pub(crate) fn set_window_menu_trigger(&mut self, trigger: WindowMenuTrigger);
-        core_mut pub(crate) fn headless_chrome(&mut self, chrome: crate::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool) -> crate::Chrome;
+        core_mut pub(crate) fn headless_chrome(&mut self, chrome: crate::app::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool) -> crate::app::Chrome;
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
         core_mut pub(crate) fn take_toggle_maximized(&mut self) -> bool;
         #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

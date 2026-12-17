@@ -7,7 +7,7 @@
 //! the dialog active on empty-area presses — without prescribing any visual chrome or design
 //! tokens.
 
-use rune::{El, Tx, TxHandler, col, el};
+use rune::{El, KeyEvent, KeyHandler, Tx, TxHandler, col, el};
 
 use crate::{nonblank, scrim_key};
 
@@ -76,6 +76,7 @@ macro_rules! alert_dialog_forwarders {
 /// scrim, `Escape` / outside-click dismissal, and optional focus return.
 pub struct Dialog {
     key: String,
+    content_key: Option<String>,
     open: bool,
     modal: bool,
     click_outside: bool,
@@ -86,10 +87,12 @@ pub struct Dialog {
     labelled_by: Option<String>,
     described_by: Option<String>,
     focus_return: Option<String>,
+    modal_scope: Option<String>,
     content: Option<El>,
     scrim: Option<El>,
     layer_box: Option<El>,
     close: Option<TxHandler>,
+    on_key: Option<KeyHandler>,
 }
 
 impl Dialog {
@@ -103,6 +106,7 @@ impl Dialog {
     fn new_inner(key: String) -> Self {
         Self {
             key,
+            content_key: None,
             open: false,
             modal: true,
             click_outside: true,
@@ -113,10 +117,12 @@ impl Dialog {
             labelled_by: None,
             described_by: None,
             focus_return: None,
+            modal_scope: None,
             content: None,
             scrim: None,
             layer_box: None,
             close: None,
+            on_key: None,
         }
     }
 
@@ -159,9 +165,15 @@ impl Dialog {
         [nonblank] labelled_by(key: impl Into<String>);
         /// Key of the element whose text describes the dialog (`aria-describedby`).
         [nonblank] described_by(key: impl Into<String>);
+        /// Overrides the dialog panel element's key (defaults to `"{key}-dialog"`; blank restores
+        /// the default). The scrim and outer layer remain keyed `"{key}-scrim"` and `"{key}-layer"`.
+        [nonblank] content_key(key: impl Into<String>);
         /// Key of the element that should receive keyboard focus when this dialog closes
         /// ([`El::focus_return`]).
         [nonblank] focus_return(trigger_key: impl Into<String>);
+        /// Scopes a modal dialog's isolation to the container keyed `host` ([`El::modal_scope`]);
+        /// blank restores whole-window isolation. Ignored when [`Self::modal`] is `false`.
+        [nonblank] modal_scope(host: impl Into<String>);
         /// Supplies the custom dialog panel element mounted into `layer` while open.
         [some] content(content: El) => content;
         /// Supplies a custom backdrop element for modal dialogs (for example tinted with a theme
@@ -173,6 +185,10 @@ impl Dialog {
         [some] layer_box(container: El) => layer_box;
         /// Installs a pre-erased [`TxHandler`] for dialog dismissal.
         [some] on_close_handler(handler: TxHandler) => close;
+        /// Installs a pre-erased [`KeyHandler`] chained onto the dialog panel via
+        /// [`El::chain_on_key_handler`], composing with any handler already on [`Self::content`]
+        /// and with `Escape` dismissal when it returns `false`.
+        [some] on_key_handler(handler: KeyHandler) => on_key;
     }
 
     /// ARIA role applied to the dialog surface (`"dialog"` by default; blank values are ignored).
@@ -210,16 +226,27 @@ impl Dialog {
         self.on_close_handler(TxHandler::new(f))
     }
 
+    /// Chains a keyboard handler onto the dialog panel via [`El::chain_on_key_handler`],
+    /// composing with any handler already on [`Self::content`] and allowing `Escape` dismissal
+    /// to run whenever this handler returns `false`.
+    pub fn on_key<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_key_handler(KeyHandler::new(f))
+    }
+
     /// When `open` is true, pushes the modal scrim (if modal) and the keyed layer containing the
     /// configured dialog panel into `layer`. Does nothing when closed.
     pub fn build(self, layer: &mut Vec<El>) {
         if !self.open {
             return;
         }
+        let panel_key = self.content_key.unwrap_or_else(|| dialog_key(&self.key));
         let mut panel = self
             .content
             .unwrap_or_else(col)
-            .key(dialog_key(&self.key))
+            .key(panel_key)
             .role(self.role);
         if let Some(label) = self.label {
             panel = panel.label(label);
@@ -236,11 +263,17 @@ impl Dialog {
         if let Some(trigger) = self.focus_return {
             panel = panel.focus_return(trigger);
         }
+        if let Some(on_key) = self.on_key {
+            panel = panel.chain_on_key_handler(on_key);
+        }
         if self.modal {
             panel = match (self.close, self.close_disabled) {
                 (Some(close), false) => panel.modal_handler(self.click_outside, close),
                 _ => panel.modal_trap(),
             };
+            if let Some(scope) = self.modal_scope {
+                panel = panel.modal_scope(scope);
+            }
             let backdrop = self
                 .scrim
                 .unwrap_or_else(el)
@@ -293,8 +326,13 @@ impl AlertDialog {
         [fwd] labelled_by(key: impl Into<String>);
         /// Key of the element whose text describes the alert dialog (`aria-describedby`).
         [fwd] described_by(key: impl Into<String>);
+        /// Overrides the alert dialog panel element's key (defaults to `"{key}-dialog"`; blank
+        /// restores the default).
+        [fwd] content_key(key: impl Into<String>);
         /// Key of the element that should receive keyboard focus when this alert dialog closes.
         [fwd] focus_return(trigger_key: impl Into<String>);
+        /// Scopes the alert dialog's modal isolation to the container keyed `host`.
+        [fwd] modal_scope(host: impl Into<String>);
         /// Supplies the custom alert dialog panel element.
         [fwd] content(content: El);
         /// Supplies the custom alert dialog panel lazily when `open` is true.
@@ -309,6 +347,10 @@ impl AlertDialog {
         [s S] on_close_tx(f: impl Fn(&mut S, &mut Tx) + 'static);
         /// Installs a pre-erased [`TxHandler`] for alert dialog dismissal.
         [fwd] on_close_handler(handler: TxHandler);
+        /// Chains a keyboard handler onto the alert dialog panel via [`El::chain_on_key_handler`].
+        [s S] on_key(f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static);
+        /// Installs a pre-erased [`KeyHandler`] chained onto the alert dialog panel.
+        [fwd] on_key_handler(handler: KeyHandler);
     }
 
     /// Unwraps the underlying [`Dialog`] builder.

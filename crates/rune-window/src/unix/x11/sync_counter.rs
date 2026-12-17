@@ -1,10 +1,6 @@
 //! EWMH §6.2 `_NET_WM_SYNC_REQUEST_COUNTER` state machine (`XSync >= 3.0`).
 
-use x11rb::connection::Connection;
-use x11rb::protocol::sync::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, PropMode};
-use x11rb::wrapper::ConnectionExt as _;
-use x11rb::xcb_ffi::XCBConnection;
+use rune_core::linux_x11::{XcbConn, sync, xproto::{self, PropMode}};
 
 use super::atoms::Atoms;
 
@@ -98,7 +94,7 @@ pub(crate) struct SyncCounter {
 
 impl SyncCounter {
     /// Creates an XSync counter and sets `_NET_WM_SYNC_REQUEST_COUNTER` on `xwindow`.
-    pub(crate) fn create(xcb: &XCBConnection, atoms: &Atoms, xwindow: xproto::Window) -> Option<Self> {
+    pub(crate) fn create(xcb: &XcbConn, atoms: &Atoms, xwindow: xproto::Window) -> Option<Self> {
         let counter = xcb.generate_id().ok()?;
         let cookie = xcb.sync_create_counter(counter, sync::Int64 { hi: 0, lo: 0 }).ok()?;
         cookie.ignore_error();
@@ -114,7 +110,7 @@ impl SyncCounter {
                 Some(Self { counter, state: SyncRequestState::Idle })
             }
             Err(err) => {
-                log::warn!("failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
+                crate::diag_log!(warn, "failed to set _NET_WM_SYNC_REQUEST_COUNTER: {err}");
                 if let Ok(c) = xcb.sync_destroy_counter(counter) {
                     c.ignore_error();
                 }
@@ -123,14 +119,14 @@ impl SyncCounter {
         }
     }
 
-    pub(crate) fn send_ack(xcb: &XCBConnection, counter: sync::Counter, value: sync::Int64) {
+    pub(crate) fn send_ack(xcb: &XcbConn, counter: sync::Counter, value: sync::Int64) {
         if let Ok(cookie) = xcb.sync_set_counter(counter, value) {
             cookie.ignore_error();
             xcb.flush().ok();
         }
     }
 
-    pub(crate) fn destroy(&self, xcb: &XCBConnection) {
+    pub(crate) fn destroy(&self, xcb: &XcbConn) {
         if let Ok(cookie) = xcb.sync_destroy_counter(self.counter) {
             cookie.ignore_error();
         }

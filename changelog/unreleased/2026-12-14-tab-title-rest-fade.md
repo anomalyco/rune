@@ -1,0 +1,1 @@
+- `TabStrip`: a horizontal tab whose status slot is empty at rest, the active tab included, no longer fades its title 24 points early for a close button that isn't showing. The clamped title runs to the tab's end and makes room for the close button only under the pointer. The empty slot no longer paints the active tab's colour over the title's end.

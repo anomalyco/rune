@@ -4,9 +4,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use rune::{Drag, KeyEvent, Phase, Tx};
-use rune_headless::table::{self as htable, ColumnResizeDrag, SortDir};
+use rune::{KeyEvent, Tx};
+use rune_headless::table::{self as htable, SortDir};
 
+#[cfg(test)]
+pub(super) use super::resize::clamp_pair_resize;
+use super::resize::ResizeDrag;
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
@@ -17,127 +20,25 @@ type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
 pub(super) enum KeyOutcome {
     Ignored,
     Handled,
-    Moved,
-    Open(usize),
+    Moved(String),
+    Open(String),
 }
 
-/// Active header-divider resize drag payload held inside a [`Grip`].
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct ResizeDrag {
-    left: ColumnResizeDrag,
-    right: Option<ColumnResizeDrag>,
-    moved: bool,
+pub(super) struct ClickPlan {
+    id: String,
+    anchor_idx: Option<usize>,
+    range: Option<(usize, Vec<String>)>,
 }
 
-fn pair_resize_delta(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> f32 {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let min_delta = (left_min - left_from).max(right_from - r_max);
-    let max_delta = (l_max - left_from).min(right_from - right_min);
-    let dx = if dx.is_finite() { dx } else { 0.0 };
-    if min_delta <= max_delta { dx.clamp(min_delta, max_delta) } else { 0.0 }
-}
-
-/// Computes the paired `(left, right)` widths for a divider dragged `dx` points horizontally,
-/// clamping the shared delta simultaneously to both columns' `[min, max]` bounds so their combined
-/// width stays invariant whenever feasible.
-pub(super) fn clamp_pair_resize(
-    left_from: f32,
-    left_min: f32,
-    left_max: f32,
-    right_from: f32,
-    right_min: f32,
-    right_max: f32,
-    dx: f32,
-) -> (f32, f32) {
-    let left_from = if left_from.is_finite() { left_from } else { left_min };
-    let right_from = if right_from.is_finite() { right_from } else { right_min };
-    let l_max = left_max.max(left_min);
-    let r_max = right_max.max(right_min);
-    let delta = pair_resize_delta(left_from, left_min, left_max, right_from, right_min, right_max, dx);
-    (
-        htable::clamp_column_width(left_from + delta, left_min, l_max),
-        htable::clamp_column_width(right_from - delta, right_min, r_max),
-    )
-}
-
-fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
-    if let Some(slot) = widths.get_mut(id) {
-        *slot = w;
-    } else {
-        widths.insert(id.to_owned(), w);
-    }
-}
-
-fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: Option<f32>) {
-    match restore {
-        Some(w) => set_width_in_place(widths, id, w),
-        None => {
-            widths.remove(id);
-        }
-    }
-}
-
-fn apply_resize_step(
-    widths: &mut HashMap<String, f32>,
-    drag: &ResizeDrag,
-    left: &TableColumn,
-    right: Option<&TableColumn>,
-    dx: f32,
-) {
-    match (&drag.right, right) {
-        (Some(r_drag), Some(r_col)) => {
-            let delta = pair_resize_delta(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                dx,
-            );
-            if delta == 0.0 {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            let (lw, rw) = clamp_pair_resize(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                delta,
-            );
-            if lw == drag.left.from && rw == r_drag.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
-                return;
-            }
-            set_width_in_place(widths, &drag.left.id, lw);
-            set_width_in_place(widths, &r_drag.id, rw);
-        }
-        _ => {
-            let dx = if dx.is_finite() { dx } else { 0.0 };
-            let lw = htable::clamp_column_width(drag.left.from + dx, left.min, left.max);
-            if lw == drag.left.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-            } else {
-                set_width_in_place(widths, &drag.left.id, lw);
-            }
-        }
-    }
+pub(super) enum KeyPlan {
+    Ignored,
+    Handled,
+    Open(String),
+    SelectAll(HashSet<String>),
+    ResetSelection,
+    CollapseTo { row: usize, id: String },
+    Select { target: usize, target_id: String, moved: bool },
+    Extend { target: usize, target_id: String, set_anchor: bool, selected: HashSet<String>, moved: bool },
 }
 
 /// Computes a uniform scale factor for un-overridden `Width::Flex` columns when one or more
@@ -388,6 +289,10 @@ pub struct TableState {
     pub(super) order: Vec<String>,
     /// A header pressed or dragged sideways to move its column.
     pub(super) reorder: Grip<order::ColumnLift>,
+    /// Declared column ids (in declared order) captured while `reorder` is held; empty when idle.
+    pub(super) drag_declared: Vec<String>,
+    /// Non-zero identity of the `Layout::declared` snapshot matching `drag_declared`, or `0`.
+    pub(super) drag_declared_id: u64,
     /// Each column's laid-out width, for starting a drag.
     pub(super) laid_out: HashMap<String, f32>,
     /// The header row's last laid-out width, used to preserve fractional-flex free-space ratios
@@ -401,6 +306,13 @@ pub struct TableState {
     pub(super) anchor: Option<String>,
     /// Where the anchor's row was last seen, to extend selections without a scan.
     pub(super) anchor_hint: std::cell::Cell<usize>,
+    /// Monotonic counter bumped per [`Table::build`](super::Table::build) so `built_window` resets
+    /// cleanly on each committed view build without requiring `&mut TableState`.
+    built_gen: std::cell::Cell<u64>,
+    /// `(build_gen, first_row, last_row)` built by `virtual_rows` for the active build generation
+    /// (full `min..=max` range, untruncated), used for midpoint sampling and bounded radial anchor
+    /// lookup without attaching per-frame scroll listeners.
+    built_window: std::cell::Cell<(u64, usize, usize)>,
     pub(super) viewport: f32,
     pub(super) row_height: f32,
     pub(super) columns: window::ColumnWindow,
@@ -422,6 +334,8 @@ impl TableState {
             hidden: HashSet::new(),
             order: Vec::new(),
             reorder: Grip::Idle,
+            drag_declared: Vec::new(),
+            drag_declared_id: 0,
             laid_out: HashMap::new(),
             header_width: 0.0,
             resize: Grip::Idle,
@@ -430,6 +344,8 @@ impl TableState {
             cursor_hint: std::cell::Cell::new(0),
             anchor: None,
             anchor_hint: std::cell::Cell::new(0),
+            built_gen: std::cell::Cell::new(0),
+            built_window: std::cell::Cell::new((0, usize::MAX, 0)),
             viewport: 0.0,
             row_height: 28.0,
             columns: window::ColumnWindow::default(),
@@ -462,7 +378,12 @@ impl TableState {
     /// The width the user gave `column` by dragging, if any.
     pub fn column_width(&self, column: &str) -> Option<f32> { self.widths.get(column).copied() }
     /// Sets `column`'s width as a drag does (the table clamps it to the column's bounds).
-    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) { self.widths.insert(column.into(), w); }
+    /// Non-finite values are ignored; negative values clamp to `0.0`.
+    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) {
+        if w.is_finite() {
+            self.widths.insert(column.into(), w.max(0.0));
+        }
+    }
     /// Puts `column` back to its declared width.
     pub fn reset_column_width(&mut self, column: &str) { self.widths.remove(column); }
 
@@ -478,7 +399,15 @@ impl TableState {
     /// assert!(state.is_column_hidden("size"));
     /// assert_eq!(state.column_width("size"), Some(140.0));
     /// ```
-    pub fn hide_column(&mut self, column: impl Into<String>) { self.hidden.insert(column.into()); }
+    pub fn hide_column(&mut self, column: impl Into<String>) {
+        let col_id = column.into();
+        if self.held_column_id() == Some(col_id.as_str()) {
+            self.release_reorder();
+        }
+        if self.hidden.insert(col_id) {
+            self.sync_drag_column();
+        }
+    }
     /// Shows a previously hidden `column`, restoring any resized width it had before hiding.
     ///
     /// ```
@@ -489,7 +418,11 @@ impl TableState {
     /// state.show_column("size");
     /// assert!(!state.is_column_hidden("size"));
     /// ```
-    pub fn show_column(&mut self, column: &str) { self.hidden.remove(column); }
+    pub fn show_column(&mut self, column: &str) {
+        if self.hidden.remove(column) {
+            self.sync_drag_column();
+        }
+    }
     /// Sets whether `column` is hidden (`true`) or visible (`false`), preserving any resized
     /// width in [`Self::column_width`].
     ///
@@ -504,9 +437,10 @@ impl TableState {
     /// ```
     pub fn set_column_hidden(&mut self, column: impl Into<String>, hidden: bool) {
         if hidden {
-            self.hidden.insert(column.into());
+            self.hide_column(column);
         } else {
-            self.hidden.remove(&column.into());
+            let col_id = column.into();
+            self.show_column(&col_id);
         }
     }
     /// Whether `column` is currently hidden.
@@ -526,7 +460,9 @@ impl TableState {
     pub fn is_selected(&self, id: &str) -> bool { self.selected.contains(id) }
     /// The keyboard cursor's row.
     pub fn cursor(&self) -> Option<&str> { self.cursor.as_deref() }
-    /// Selects `id` alone and puts the cursor on it.
+    /// The multi-select range anchor row, used when extending selection with `Shift`.
+    pub fn anchor(&self) -> Option<&str> { self.anchor.as_deref() }
+    /// Selects `id` alone and puts the cursor and range anchor on it.
     pub fn select(&mut self, id: impl Into<String>) {
         let id = id.into();
         self.selected.clear();
@@ -534,7 +470,39 @@ impl TableState {
         self.cursor = Some(id.clone());
         self.anchor = Some(id);
     }
+    /// Clears the selected rows while retaining [`Self::cursor`] and [`Self::anchor`].
+    ///
+    /// Use [`Self::reset_selection`] to also clear the cursor and range anchor without losing
+    /// column widths, order, visibility, sort, or scroll state, or [`Self::clear_cursor`] /
+    /// [`Self::clear_anchor`] to clear them individually.
     pub fn clear_selection(&mut self) { self.selected.clear(); }
+    /// Clears the keyboard cursor (and its row-index hint) without changing selected rows,
+    /// [`Self::anchor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_cursor(&mut self) {
+        self.cursor = None;
+        self.cursor_hint.set(0);
+    }
+    /// Clears the multi-select range anchor (and its row-index hint) so the next `Shift`-extended
+    /// click or key move anchors on its target row, without changing selected rows,
+    /// [`Self::cursor`], or column and scroll state.
+    ///
+    /// See [`Self::reset_selection`] to clear selection, cursor, and range anchor together.
+    pub fn clear_anchor(&mut self) {
+        self.anchor = None;
+        self.anchor_hint.set(0);
+    }
+    /// Clears all selected rows, [`Self::cursor`], and [`Self::anchor`] (including their row-index
+    /// hints) while preserving column widths, order, visibility, sort, and scroll/layout state.
+    ///
+    /// Unlike [`Self::clear_selection`], this also removes the keyboard cursor outline, clears
+    /// `aria-activedescendant`, and drops any stale `Shift`-range anchor.
+    pub fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.clear_cursor();
+        self.clear_anchor();
+    }
     /// Selects `id` and scrolls its row into view.
     pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
         let id = id.into();
@@ -543,11 +511,11 @@ impl TableState {
     }
 
     /// Moves the cursor and single selection to row `target` (`id`) and scrolls it into view.
-    pub(super) fn move_cursor_to(&mut self, target: usize, id: String, tx: &mut Tx) {
+    pub(super) fn move_cursor_to(&mut self, target: usize, id: String, table_key: &str, tx: &mut Tx) {
         self.cursor_hint.set(target);
         self.anchor_hint.set(target);
         self.select(id.clone());
-        tx.scroll_into_view_in(self.key.clone(), id);
+        tx.scroll_into_view_in(table_key.to_owned(), id);
     }
 
     fn find_at(id: &str, hint: &std::cell::Cell<usize>, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
@@ -569,95 +537,139 @@ impl TableState {
         Self::find_at(self.anchor.as_deref()?, &self.anchor_hint, len, id_at)
     }
 
-    /// A click on row `i` with `mods`, as [`super::Table`] handles it.
-    pub(super) fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
-        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+    /// Pre-reads row ids for a click on row `i` under a shared borrow so the caller can commit
+    /// the selection with a single mutable borrow and no `mem::take` window.
+    pub(super) fn plan_click(&self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) -> ClickPlan {
+        let id = id_at(i).into_owned();
+        if self.multi && mods.shift {
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(i);
+            let (lo, hi) = (a_idx.min(i), a_idx.max(i));
+            let range = (lo..=hi).map(|j| id_at(j).into_owned()).collect();
+            ClickPlan { id, anchor_idx, range: Some((lo, range)) }
+        } else {
+            ClickPlan { id, anchor_idx: None, range: None }
+        }
+    }
+
+    /// Commits a planned click on row `i` and returns the clicked row's id.
+    pub(super) fn apply_click(&mut self, i: usize, mods: rune::Mods, plan: ClickPlan) -> String {
         let (cur_idx, anc_idx) = htable::apply_row_click(
             &mut self.selected,
             &mut self.cursor,
             &mut self.anchor,
-            anchor_idx,
+            plan.anchor_idx,
             i,
             self.multi,
             mods,
-            |j| id_at(j).into_owned(),
+            |j| {
+                if let Some((lo, ids)) = &plan.range
+                    && let Some(id) = j.checked_sub(*lo).and_then(|k| ids.get(k))
+                {
+                    id.clone()
+                } else {
+                    plan.id.clone()
+                }
+            },
         );
         self.cursor_hint.set(cur_idx);
         self.anchor_hint.set(anc_idx);
+        plan.id
     }
 
-    /// Selects from the anchor to row `i`.
-    fn extend(&mut self, i: usize, len: usize, id_at: &IdAt<'_>) {
-        let anchor = self.anchor_row(len, id_at).unwrap_or_else(|| {
-            self.anchor = Some(id_at(i).into_owned());
-            self.anchor_hint.set(i);
-            i
-        });
-        let (a, b) = (anchor.min(i), anchor.max(i));
-        self.selected.clear();
-        self.selected.reserve(b - a + 1);
-        for j in a..=b {
-            self.selected.insert(id_at(j).into_owned());
-        }
-        self.cursor = Some(id_at(i).into_owned());
-        self.cursor_hint.set(i);
-    }
-
-    /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
-    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
-        if len == 0 {
-            return KeyOutcome::Ignored;
-        }
-        let at = self.cursor_row(len, id_at);
+    /// Pre-reads row ids for a keyboard action under a shared borrow so the caller can apply the
+    /// mutation with a single mutable borrow and queue any reveal strictly afterward.
+    pub(super) fn plan_key(&self, ev: &KeyEvent, len: usize, key_repeat: bool, id_at: &IdAt<'_>) -> KeyPlan {
         let page = page_size(self.viewport, self.row_height);
         let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
-            return KeyOutcome::Ignored;
+            return KeyPlan::Ignored;
         };
+        let at = self.cursor_row(len, id_at);
         let (target, extend) = match action {
+            NavAction::SelectAll if len == 0 => return KeyPlan::Ignored,
             NavAction::SelectAll => {
-                self.selected.clear();
-                self.selected.reserve(len);
-                for i in 0..len {
-                    self.selected.insert(id_at(i).into_owned());
-                }
-                return KeyOutcome::Handled;
+                return KeyPlan::SelectAll((0..len).map(|i| id_at(i).into_owned()).collect());
             }
             NavAction::Activate => {
                 return match at {
-                    Some(_) if tx.key_repeat() => KeyOutcome::Handled,
-                    Some(r) => KeyOutcome::Open(r),
-                    None => KeyOutcome::Ignored,
+                    Some(_) if key_repeat => KeyPlan::Handled,
+                    Some(r) => KeyPlan::Open(id_at(r).into_owned()),
+                    None => KeyPlan::Ignored,
                 };
             }
-            NavAction::Escape if self.multi && self.selected.len() > 1 => {
-                if let Some(r) = at {
-                    self.cursor_hint.set(r);
-                    self.anchor_hint.set(r);
-                    self.select(id_at(r).into_owned());
-                } else {
-                    self.clear_selection();
+            NavAction::Escape => {
+                if at.is_none()
+                    && (self.cursor.is_some()
+                        || (self.anchor.is_some() && self.anchor_row(len, id_at).is_none()))
+                {
+                    return KeyPlan::ResetSelection;
                 }
-                return KeyOutcome::Handled;
+                if self.multi && self.selected.len() > 1 {
+                    return match at {
+                        Some(r) => KeyPlan::CollapseTo { row: r, id: id_at(r).into_owned() },
+                        None => KeyPlan::ResetSelection,
+                    };
+                }
+                return KeyPlan::Ignored;
             }
-            NavAction::Escape => return KeyOutcome::Ignored,
             NavAction::Move { step, extend } => match step.target(at, len, false) {
                 Some(target) => (target, extend),
-                None => return KeyOutcome::Ignored,
+                None => return KeyPlan::Ignored,
             },
         };
-        let target_id = id_at(target);
-        let moved = self.cursor.as_deref() != Some(target_id.as_ref());
+        let target_id = id_at(target).into_owned();
+        let moved = self.cursor.as_deref() != Some(target_id.as_str())
+            || !self.selected.contains(target_id.as_str());
         if extend && self.multi {
-            self.extend(target, len, id_at);
-            tx.scroll_into_view_in(self.key.clone(), target_id.into_owned());
+            let anchor_idx = self.anchor_row(len, id_at);
+            let a_idx = anchor_idx.unwrap_or(target);
+            let (a, b) = (a_idx.min(target), a_idx.max(target));
+            let selected = (a..=b).map(|j| id_at(j).into_owned()).collect();
+            KeyPlan::Extend { target, target_id, set_anchor: anchor_idx.is_none(), selected, moved }
         } else {
-            self.cursor_hint.set(target);
-            self.anchor_hint.set(target);
-            let id = target_id.into_owned();
-            tx.scroll_into_view_in(self.key.clone(), id.clone());
-            self.select(id);
+            KeyPlan::Select { target, target_id, moved }
         }
-        if moved { KeyOutcome::Moved } else { KeyOutcome::Handled }
+    }
+
+    /// Commits a planned keyboard action and returns the outcome plus any row id to scroll into view.
+    pub(super) fn apply_key(&mut self, plan: KeyPlan) -> (KeyOutcome, Option<String>) {
+        match plan {
+            KeyPlan::Ignored => (KeyOutcome::Ignored, None),
+            KeyPlan::Handled => (KeyOutcome::Handled, None),
+            KeyPlan::Open(id) => (KeyOutcome::Open(id), None),
+            KeyPlan::SelectAll(selected) => {
+                self.selected = selected;
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::ResetSelection => {
+                self.reset_selection();
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::CollapseTo { row, id } => {
+                self.cursor_hint.set(row);
+                self.anchor_hint.set(row);
+                self.select(id);
+                (KeyOutcome::Handled, None)
+            }
+            KeyPlan::Select { target, target_id, moved } => {
+                self.cursor_hint.set(target);
+                self.anchor_hint.set(target);
+                self.select(target_id.clone());
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+            KeyPlan::Extend { target, target_id, set_anchor, selected, moved } => {
+                if set_anchor {
+                    self.anchor = Some(target_id.clone());
+                    self.anchor_hint.set(target);
+                }
+                self.selected = selected;
+                self.cursor = Some(target_id.clone());
+                self.cursor_hint.set(target);
+                let out = if moved { KeyOutcome::Moved(target_id.clone()) } else { KeyOutcome::Handled };
+                (out, Some(target_id))
+            }
+        }
     }
 
     pub(super) fn report_header_width(&mut self, width: f32, tx: &mut Tx) {
@@ -710,66 +722,31 @@ impl TableState {
         self.columns.set_focused_column(id, within, in_base_window, tx);
     }
 
-    pub(super) fn resizing_columns(&self) -> [Option<&str>; 2] {
-        match self.resize.get() {
-            Some(d) => [Some(d.left.id.as_str()), d.right.as_ref().map(|r| r.id.as_str())],
-            None => [None, None],
+    pub(super) fn next_built_gen(&self) -> u64 {
+        let next = self.built_gen.get().wrapping_add(1);
+        self.built_gen.set(next);
+        next
+    }
+
+    pub(super) fn note_built_row(&self, build_gen: u64, i: usize) {
+        let (cur_gen, first, last) = self.built_window.get();
+        let next = if cur_gen != build_gen || first == usize::MAX {
+            (build_gen, i, i)
+        } else {
+            (build_gen, first.min(i), last.max(i))
+        };
+        self.built_window.set(next);
+    }
+
+    pub(super) fn built_row_window(&self, count: usize) -> Option<(usize, usize)> {
+        if count == 0 {
+            return None;
         }
-    }
-
-    fn resize_start_width(&self, c: &TableColumn) -> f32 {
-        self.column_width(&c.id)
-            .map(|w| c.clamp(w))
-            .or_else(|| self.laid_out.get(&c.id).copied())
-            .or_else(|| c.fixed_width().map(|w| c.clamp(w)))
-            .unwrap_or(c.min)
-    }
-
-    fn restore_column_width(&mut self, id: &str, restore: Option<f32>) {
-        restore_width_in_place(&mut self.widths, id, restore);
-    }
-
-    pub(super) fn reset_divider_widths(&mut self, left: &str, right: Option<&str>) {
-        self.reset_column_width(left);
-        if let Some(right) = right {
-            self.reset_column_width(right);
+        let (_, first, last) = self.built_window.get();
+        if first == usize::MAX || first >= count {
+            return None;
         }
-    }
-
-    pub(super) fn resize_drag(&mut self, left: &TableColumn, right: Option<&TableColumn>, d: &Drag) {
-        match d.phase {
-            Phase::Down => {
-                let left_drag = ColumnResizeDrag {
-                    id: left.id.clone(),
-                    restore: self.column_width(&left.id),
-                    from: self.resize_start_width(left),
-                };
-                let right_drag = right.map(|r| ColumnResizeDrag {
-                    id: r.id.clone(),
-                    restore: self.column_width(&r.id),
-                    from: self.resize_start_width(r),
-                });
-                self.resize.press(
-                    ResizeDrag { left: left_drag, right: right_drag, moved: false },
-                    Some(d.window_point()),
-                );
-            }
-            Phase::Move => {
-                let Some(drag) = self.resize.moved(d.window_point()) else { return };
-                drag.moved = true;
-                apply_resize_step(&mut self.widths, drag, left, right, d.dx);
-            }
-            Phase::Up => {
-                let Some(drag) = self.resize.release() else { return };
-                if d.cancelled() {
-                    self.restore_column_width(&drag.left.id, drag.left.restore);
-                    if let Some(r) = &drag.right {
-                        self.restore_column_width(&r.id, r.restore);
-                    }
-                } else if drag.moved || (d.dx.is_finite() && d.dx != 0.0) {
-                    apply_resize_step(&mut self.widths, &drag, left, right, d.dx);
-                }
-            }
-        }
+        let last = last.min(count - 1);
+        (first <= last).then_some((first, last))
     }
 }

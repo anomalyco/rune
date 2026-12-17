@@ -4,81 +4,49 @@
 
 use std::ops::Range;
 
-use icu_properties::CodePointMapData;
-use icu_properties::props::{EastAsianWidth, GeneralCategory, Script};
-use parley::Layout;
+use rune_unicode::{EastAsianWidth, GeneralCategory, Script, lookup};
 use rune_core::tok::{Family, TextStyle};
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider, Tag};
 
 use crate::raster::synthetic_bold;
-use crate::{Ink, Span, SpanFamily, SpanStyle, TextSystem};
+use crate::{BrokenParagraph, Span, SpanFamily, SpanStyle, TextSystem};
 
 use super::shape::is_zero_width_format_control;
 use super::shape_styles::SpanLetterSpacings;
 use super::span_map::SpanMap;
 
-/// Bits 0..=20 of `Ink(u32)` hold the 1-based layout-affecting span ordinal (up to 2,097,151).
+/// Maximum 1-based layout-affecting span ordinal (up to 2,097,151).
 pub(crate) const INK_SPAN_MASK: u32 = 0x001F_FFFF;
 
-/// Bits 21..=30 of `Ink(u32)` hold the signed horizontal centering shift for quantized monospace
-/// runs, encoded in sign-magnitude 1/512 em units (`0` = no shift).
+/// Legacy sign-magnitude 1/512 em centering-shift bit-field layout kept for `center_shift_px`.
 const SHIFT_BIT_POS: u32 = 21;
 const SHIFT_MAG_MASK: u32 = 0x01FF;
 const SHIFT_NEG_BIT: u32 = 0x0200;
-pub(crate) const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
+const MONO_SHIFT_MASK: u32 = 0x7FE0_0000;
 const SHIFT_SCALE: f32 = 512.0;
 
-const _: () = assert!(INK_SPAN_MASK & MONO_SHIFT_MASK == 0);
-const _: () = assert!((INK_SPAN_MASK | MONO_SHIFT_MASK) & synthetic_bold::SYNTHETIC_BOLD == 0);
-const _: () = assert!(INK_SPAN_MASK | MONO_SHIFT_MASK | synthetic_bold::SYNTHETIC_BOLD == u32::MAX);
-
-/// Per-range letter-spacing and centering-brush overrides produced by monospace cell quantization.
+/// Per-range letter-spacing and centering overrides produced by monospace cell quantization.
 #[derive(Default)]
 pub(crate) struct MonoQuant {
     pub(crate) spacings: Vec<(Range<usize>, f32)>,
-    pub(crate) brushes: Vec<(Range<usize>, u32)>,
+    pub(crate) shifts: Vec<(Range<usize>, f32)>,
 }
 
 impl MonoQuant {
-    pub(crate) const EMPTY: Self = Self { spacings: Vec::new(), brushes: Vec::new() };
+    pub(crate) const EMPTY: Self = Self { spacings: Vec::new(), shifts: Vec::new() };
 
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.spacings.is_empty() && self.brushes.is_empty()
+        self.spacings.is_empty() && self.shifts.is_empty()
     }
-}
-
-/// Extracts the 1-based layout-span ordinal from an `Ink` brush value, stripping flag and shift
-/// bits.
-#[inline]
-pub(crate) const fn ink_span_index(brush: u32) -> u32 {
-    brush & INK_SPAN_MASK
-}
-
-/// Encodes a horizontal centering shift `shift_px` (device px) relative to `font_size_px` into
-/// bits 21..=30 of `Ink(u32)`. Zero, tiny, or non-finite values encode as `0`.
-#[inline]
-pub(crate) fn encode_center_shift(shift_px: f32, font_size_px: f32) -> u32 {
-    if !shift_px.is_finite() || !font_size_px.is_finite() || font_size_px <= 0.0 {
-        return 0;
-    }
-    let units = ((shift_px / font_size_px) * SHIFT_SCALE).round();
-    if units == 0.0 {
-        return 0;
-    }
-    let mag = (units.abs().min(SHIFT_MAG_MASK as f32)) as u32;
-    if mag == 0 {
-        return 0;
-    }
-    let field = if units < 0.0 { SHIFT_NEG_BIT | mag } else { mag };
-    field << SHIFT_BIT_POS
 }
 
 /// Decodes the horizontal centering shift in device pixels for a glyph run with `brush` and
 /// `font_size_px`. Non-quantized runs fast-path to `0.0` in a single mask test.
+#[doc(hidden)]
 #[inline]
-pub(crate) fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
+pub fn center_shift_px(brush: u32, font_size_px: f32) -> f32 {
     let field = (brush & MONO_SHIFT_MASK) >> SHIFT_BIT_POS;
     if field == 0 {
         return 0.0;
@@ -126,7 +94,8 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
             && !is_zero_width_format_control(c)
             && !matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
     })?;
-    let gc = CodePointMapData::<GeneralCategory>::new().get(first);
+    let props = lookup(first);
+    let gc = props.general_category();
     if matches!(
         gc,
         GeneralCategory::Control
@@ -147,14 +116,10 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
     }
     let has_vs16 = cluster.contains('\u{FE0F}');
     let has_vs15 = cluster.contains('\u{FE0E}');
-    let eaw = CodePointMapData::<EastAsianWidth>::new().get(first);
-    match eaw {
+    match props.east_asian_width() {
         EastAsianWidth::Wide | EastAsianWidth::Fullwidth => {
-            if has_vs15 {
-                let script = CodePointMapData::<Script>::new().get(first);
-                if !is_cjk_or_hangul_script(script) {
-                    return Some(1);
-                }
+            if has_vs15 && !is_cjk_or_hangul_script(props.script()) {
+                return Some(1);
             }
             Some(2)
         }
@@ -167,14 +132,12 @@ pub(crate) fn cluster_cell_count(cluster: &str) -> Option<u8> {
             if matches!(first, '\u{2500}'..='\u{259F}' | '\u{2800}'..='\u{28FF}') {
                 return Some(1);
             }
-            let script = CodePointMapData::<Script>::new().get(first);
-            if is_cell_quantizable_script(script) {
+            if is_cell_quantizable_script(props.script()) {
                 Some(1)
             } else {
                 None
             }
         }
-        _ => None,
     }
 }
 
@@ -210,10 +173,10 @@ fn push_spacing(out: &mut Vec<(Range<usize>, f32)>, range: Range<usize>, ls: f32
     }
 }
 
-fn push_brush(out: &mut Vec<(Range<usize>, u32)>, range: Range<usize>, brush: u32) {
+fn push_shift(out: &mut Vec<(Range<usize>, f32)>, range: Range<usize>, shift_px: f32) {
     match out.last_mut() {
-        Some((last, v)) if last.end == range.start && *v == brush => last.end = range.end,
-        _ => out.push((range, brush)),
+        Some((last, v)) if last.end == range.start && (*v - shift_px).abs() <= 1e-4 => last.end = range.end,
+        _ => out.push((range, shift_px)),
     }
 }
 
@@ -250,7 +213,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn mono_cell_quantization(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         text: &str,
         spans: &[Span],
         flat_styles: &[SpanStyle],
@@ -262,7 +225,7 @@ impl TextSystem {
         given_map: &SpanMap<(f32, f32)>,
         span_ls: &SpanLetterSpacings,
         exact: &[(Range<usize>, f32)],
-        bold: &[(Range<usize>, u32)],
+        bold: &[Range<usize>],
     ) -> MonoQuant {
         if !(scale.is_finite() && scale > 0.0) {
             return MonoQuant::default();
@@ -312,7 +275,7 @@ impl TextSystem {
         let bold_map = if bold.is_empty() {
             SpanMap::empty()
         } else {
-            SpanMap::new(bold.iter().map(|(r, _)| (r.clone(), ())))
+            SpanMap::new(bold.iter().map(|r| (r.clone(), ())))
         };
         let has_span_weight = spans.iter().any(|s| s.start < s.end && s.weight.is_some());
         let has_span_italic = !style.italic && spans.iter().any(|s| s.start < s.end && s.italic);
@@ -412,10 +375,8 @@ impl TextSystem {
                     // widening when active) so the glyph centers cleanly inside `target_px`.
                     let visual_px = actual_px - non_bold_ls * scale;
                     let shift_px = (target_px - visual_px) * 0.5;
-                    let shift_bits = encode_center_shift(shift_px, font_px);
-                    if shift_bits != 0 {
-                        let base_brush = cl.style().brush.0 & !MONO_SHIFT_MASK;
-                        push_brush(&mut out.brushes, range, base_brush | shift_bits);
+                    if shift_px.is_finite() && shift_px.abs() > 1e-4 {
+                        push_shift(&mut out.shifts, range, shift_px);
                     }
                 }
             }

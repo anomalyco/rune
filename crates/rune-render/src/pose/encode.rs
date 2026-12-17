@@ -37,7 +37,25 @@ impl Renderer {
 
     /// Executes one GPU pose-only window frame and returns separate 16-byte content projection vs
     /// bounded 128-byte chrome write statistics ([`PoseSubmit`]).
+    #[inline]
     pub fn draw_pose_only_with_stats(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        clear: [f32; 4],
+        plan: PosePlan,
+    ) -> Option<PoseSubmit> {
+        if !rune_core::render_used::retained_layer_used() {
+            return None;
+        }
+        self.draw_pose_only_with_stats_cold(device, queue, encoder, view, clear, plan)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn draw_pose_only_with_stats_cold(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -73,6 +91,7 @@ impl Renderer {
         let target_size = self.target_frame(None).1;
         let load = rune_gpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
+        let mut read_tiled = false;
         {
             let ts = self.claim_active_gpu_timestamp_writes();
             if ts.is_some() {
@@ -107,7 +126,8 @@ impl Renderer {
                 if !prefix.is_empty() {
                     if has_layers {
                         let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport);
+                            .with_unscaled_viewport(unscaled_viewport)
+                            .with_tracked_encoder(true);
                         self.draw_layer_range(
                             &mut active,
                             self.format,
@@ -115,6 +135,7 @@ impl Renderer {
                             None,
                             &mut |_, _| {},
                         );
+                        read_tiled |= active.read_tiled();
                     } else {
                         self.draw_pose_span(
                             &mut pass,
@@ -159,7 +180,8 @@ impl Renderer {
                     let suffix = plan.retained_end..plan.total_instances;
                     if has_layers {
                         let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport);
+                            .with_unscaled_viewport(unscaled_viewport)
+                            .with_tracked_encoder(true);
                         self.draw_layer_range(
                             &mut active,
                             self.format,
@@ -167,6 +189,7 @@ impl Renderer {
                             None,
                             &mut |_, _| {},
                         );
+                        read_tiled |= active.read_tiled();
                     } else {
                         self.draw_pose_span(
                             &mut pass,
@@ -178,6 +201,9 @@ impl Renderer {
                     }
                 }
             }
+        }
+        if read_tiled {
+            self.record_tiled_layer_reads(encoder);
         }
         let submit = PoseSubmit::with_chrome_quads(true, chrome_quads_written);
         if let Some(pose) = self.pose.as_deref_mut() {
@@ -238,7 +264,51 @@ impl Renderer {
     /// Returns `Some(ArmedPoseDraw)` with the post-upload `(atlas_epoch, binding_epoch)` only when
     /// both arming and drawing succeed; otherwise disarms any partial GPU pose state and returns
     /// `None` for full-frame fallback.
+    ///
+    /// Standalone producer entrypoint: latches `RETAINED_LAYER` so direct `rune-render` callers
+    /// can arm and draw a pose layer without going through `El::retained_layer`. Internal
+    /// frame-loop callers in `rune` use [`Self::arm_and_draw_pose_if_latched`] so unused pose code
+    /// stays dead-strippable.
+    #[inline]
     pub fn arm_and_draw_pose(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        clear: [f32; 4],
+        input: PoseArmInput<'_>,
+    ) -> Option<ArmedPoseDraw> {
+        rune_core::render_used::mark_retained_layer();
+        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input)
+    }
+
+    /// Non-latching counterpart to [`Self::arm_and_draw_pose`] for internal `rune` frame-loop
+    /// callers already running under an active `RETAINED_LAYER` latch.
+    #[doc(hidden)]
+    #[inline]
+    pub fn arm_and_draw_pose_if_latched(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        clear: [f32; 4],
+        input: PoseArmInput<'_>,
+    ) -> Option<ArmedPoseDraw> {
+        if !rune_core::render_used::retained_layer_used() {
+            debug_assert!(
+                false,
+                "Renderer::arm_and_draw_pose_if_latched called without mark_retained_layer()"
+            );
+            return None;
+        }
+        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn arm_and_draw_pose_cold(
         &mut self,
         device: &rune_gpu::Device,
         queue: &rune_gpu::Queue,
@@ -262,7 +332,7 @@ impl Renderer {
         self.set_layer_scroll_fade_blurs(&[]);
         self.set_backdrop_filters(&[]);
         self.set_effect_backdrops(&[]);
-        if self.arm_pose_ui(
+        if self.arm_pose_ui_inner(
             device,
             queue,
             input.atlas,

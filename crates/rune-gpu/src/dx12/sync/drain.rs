@@ -4,16 +4,16 @@
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
-use windows::core::Interface;
+use rune_win32::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use rune_win32::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
+
+use crate::win_com::d3d12::*;
+use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, DxWrapper, HResult};
 
 use crate::dx12::Dx12Error;
 
@@ -31,8 +31,12 @@ unsafe impl Sync for WinEvent {}
 impl WinEvent {
     fn new() -> Result<Self, Dx12Error> {
         // SAFETY: creates an unnamed auto-reset unsignaled event.
-        let handle = unsafe { CreateEventA(None, false, false, None) }
-            .map_err(|e| Dx12Error::from_win("CreateEventA", &e))?;
+        let handle = unsafe { CreateEventA(ptr::null(), 0, 0, ptr::null()) };
+        if handle.is_null() {
+            // SAFETY: reads the calling thread's Win32 error code immediately after `CreateEventA`.
+            let err = HResult::from_win32(unsafe { GetLastError() });
+            return Err(Dx12Error::from_win("CreateEventA", &err));
+        }
         Ok(Self(handle))
     }
 }
@@ -40,7 +44,7 @@ impl WinEvent {
 impl Drop for WinEvent {
     fn drop(&mut self) {
         // SAFETY: `self.0` is an owned Win32 event handle created by `CreateEventA`.
-        unsafe { CloseHandle(self.0).ok(); }
+        unsafe { CloseHandle(self.0); }
     }
 }
 
@@ -78,7 +82,6 @@ impl RemovalFence {
 /// Primary queue completion fence with removed-device `u64::MAX` protection and 100 ms sliced waits.
 pub struct Dx12Fence {
     pub raw: ID3D12Fence,
-    event: WinEvent,
     last_submitted: AtomicU64,
     last_completed: AtomicU64,
     removed: Arc<AtomicBool>,
@@ -89,10 +92,8 @@ impl Dx12Fence {
         // SAFETY: creating a plain queue completion fence initialized to `0`.
         let raw: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
             .map_err(|e| Dx12Error::from_win("CreateFence(Dx12Fence)", &e))?;
-        let event = WinEvent::new()?;
         Ok(Self {
             raw,
-            event,
             last_submitted: AtomicU64::new(0),
             last_completed: AtomicU64::new(0),
             removed,
@@ -130,8 +131,10 @@ impl Dx12Fence {
             return Ok(true);
         }
         let deadline = timeout.map(|d| rune_core::time::now() + d);
-        // SAFETY: associates `self.event` with fence reaching `target`.
-        if let Err(err) = unsafe { self.raw.SetEventOnCompletion(target, self.event.0) } {
+        let event = WinEvent::new()?;
+        // SAFETY: associates a call-local `event` with fence reaching `target` so concurrent
+        // waiters never race on a shared auto-reset handle.
+        if let Err(err) = unsafe { self.raw.SetEventOnCompletion(target, event.0) } {
             let e = Dx12Error::from_win("ID3D12Fence::SetEventOnCompletion", &err);
             if e.is_device_lost() {
                 self.removed.store(true, Ordering::Release);
@@ -149,8 +152,8 @@ impl Dx12Fence {
                 }
                 None => FENCE_WAIT_SLICE_MS,
             };
-            // SAFETY: `self.event.0` is a live kernel event handle.
-            let wait_res = unsafe { WaitForSingleObject(self.event.0, slice_ms) };
+            // SAFETY: `event.0` is a live kernel event handle owned for this wait.
+            let wait_res = unsafe { WaitForSingleObject(event.0, slice_ms) };
             let Some(cur) = self.reached(device) else {
                 return Err(Dx12Error::DeviceLost("device removed while waiting on fence".into()));
             };
@@ -160,7 +163,7 @@ impl Dx12Fence {
             if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
                 return Err(Dx12Error::HResult {
                     context: "WaitForSingleObject(Dx12Fence)",
-                    message: format!("unexpected wait status {:#x}", wait_res.0),
+                    message: format!("unexpected wait status {:#x}", wait_res),
                 });
             }
         }
@@ -169,6 +172,11 @@ impl Dx12Fence {
     #[inline]
     pub fn last_submitted(&self) -> u64 {
         self.last_submitted.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn completed(&self) -> u64 {
+        self.last_completed.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -298,6 +306,14 @@ impl DrainTracker {
 
     pub fn mark_removed(&self) {
         self.removed.store(true, Ordering::Release);
+    }
+
+    /// Leaks the GPU-written marker buffer without unmapping or releasing it when teardown cannot
+    /// prove all submitted `WriteBufferImmediate` commands have finished on the GPU.
+    pub(crate) fn leak_marker(&mut self) {
+        if let Some(marker) = self.marker.take() {
+            std::mem::forget(marker);
+        }
     }
 
     pub fn record(&self, list: &ID3D12GraphicsCommandList) -> Option<(u32, u32)> {

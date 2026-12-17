@@ -100,7 +100,6 @@ pub(in crate::runtime) fn try_reuse_sibling_range(
             || old.is_secure()
             || old.input.is_some()
             || old.has_table_overflow()
-            || old.glide_layout().is_some()
             || !taffy.can_reuse(old.id.0, old.taffy)
         {
             return SiblingReuse::Miss;

@@ -318,6 +318,11 @@ pub(super) fn run_headless_pool(
                 Kind::Reopen => {}
                 Kind::Power(event) => for w in &mut pool.windows { if !w.finished() { w.app.run_power(*event); } },
                 Kind::ClipboardChange => for w in &mut pool.windows { if !w.finished() { w.app.run_clipboard_change(); } },
+                Kind::Clipboard(content) => crate::tooling::seed_script_clipboard(
+                    pool.windows[target_idx].app.rt_mut(),
+                    Some(&pool.clipboard),
+                    content,
+                ),
                 Kind::CloseRequest if !pool.quitting() => { pool.close_requested_at(target_idx, real_t); }
                 Kind::CloseRequest => {}
                 Kind::QuitRequest(reason) => {
@@ -618,6 +623,10 @@ fn init_headless_renderers(
         .transpose().map_err(StartError::Headless)?;
     let initial_gpu = pool.take_initial_gpu();
     let has_any_comp = pool.windows.iter().any(|w| w.app.has_compositor());
+    let has_gpu_only_comp = pool
+        .windows
+        .iter()
+        .any(|w| w.app.has_compositor() && !w.app.compositor_supports_cpu());
     let cap_win = pool.capture.map(|i| &pool.windows[i]);
     let transparent = cap_win.is_some_and(|w| w.transparent);
     let rt_srgb_blend = cap_win.is_none_or(|w| w.app.rt().srgb_blend());
@@ -630,7 +639,7 @@ fn init_headless_renderers(
     });
     let cpu_eligible = cfg!(feature = "cpu-boot")
         && frame::headless_cpu_eligible(
-            has_any_comp,
+            has_gpu_only_comp,
             gpu_sink.is_some(),
             initial_gpu.is_some(),
             args.cpu_boot.is_some(),

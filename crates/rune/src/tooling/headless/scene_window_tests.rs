@@ -509,7 +509,7 @@ fn scene_window_end_to_end_headless_snap_tree_size_and_isolation() {
         .try_run()
         .unwrap();
 
-    let img = ::image::open(&snap).unwrap().into_rgba8();
+    let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (90, 60));
     let px = img.get_pixel(45, 30).0;
     assert!(px[2] > 245 && px[0] < 10 && px[1] < 10, "expected blue popout fill, got {px:?}");
@@ -541,7 +541,7 @@ fn scene_window_end_to_end_headless_snap_tree_size_and_isolation() {
         .try_run()
         .unwrap();
     assert!(wrong_dropped.load(Ordering::Acquire));
-    let sized_img = ::image::open(&sized_snap).unwrap().into_rgba8();
+    let sized_img = crate::tooling::test_png::open(&sized_snap).unwrap();
     assert_eq!(sized_img.dimensions(), (110, 50));
 
     // 3. --list-windows --scene popout succeeds with scene_window hosted.

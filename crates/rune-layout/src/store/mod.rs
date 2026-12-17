@@ -1,0 +1,542 @@
+//! Phase-aligned SoA retained layout store ([`LayoutStore`]).
+//!
+//! Splits hot per-node storage into parallel arrays indexed by [`SlotId`]:
+//! - `meta` (`8 B`/slot): child span + dirty/context flags (8 nodes per 64 B cache line).
+//! - `styles` (`48 B`/slot): inline [`LayoutStyle`] with shared `Rc` cold tier.
+//! - `caches` (`56 B`/slot): 16-bucket direct-mapped [`CompactCache`].
+//! - `boxes` (`32 B`/slot): resolved unrounded [`BoxLayout`] (`x, y, w, h, inset`; 2 per cache line).
+//!
+//! Reverse `slot_keys` + `zero_key_slot` enable `O(unmounted)` teardown in [`LayoutStore::finish_flatten`].
+//! Sparse `grid_infos` and `uniform_grids` side tables allocate zero bytes on Flex-only trees.
+
+mod commit;
+#[cfg(test)]
+mod commit_tests;
+mod query;
+mod slot;
+mod splice;
+mod tables;
+mod trim;
+pub(crate) mod uniform;
+
+pub use slot::{BoxLayout, SlotChildIter, SlotId};
+#[cfg(test)]
+pub(crate) use slot::SlotMeta as TestSlotMeta;
+pub(crate) use slot::SlotMeta;
+pub(crate) use uniform::{
+    UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
+};
+
+use core::cell::RefCell;
+
+use crate::cache::{CacheOverflowPool, CompactCache, NO_OVERFLOW, ParkedColdFinal};
+use crate::flex::cull::ScrollCullTarget;
+use crate::geom::{AvailableSpace, Size};
+use crate::scratch::SolverScratch;
+use crate::solver::MeasureFn;
+use crate::style::LayoutStyle;
+use crate::types::{DetailedLayoutInfo, LayoutInput, LayoutOutput};
+
+use slot::reserve_quarter_octave;
+use tables::{KeyMap, PtrSet};
+
+/// Self-contained detached layout snapshot for one node in a parked subtree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParkedSlotLayout {
+    pub cache: CompactCache,
+    pub(crate) cold_final: Option<ParkedColdFinal>,
+    pub box_rect: [f32; 4],
+    pub inset: [f32; 4],
+}
+
+/// Memory breakdown for a [`LayoutStore`] instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub live_nodes: usize,
+    pub slot_capacity: usize,
+    pub sparse_capacity: usize,
+    pub bytes_per_slot: usize,
+    pub inline_buffer_bytes: usize,
+    pub child_heap_bytes: usize,
+    pub cold_style_bytes: usize,
+    pub cold_cache_bytes: usize,
+    pub cold_aux_bytes: usize,
+    pub total_retained_bytes: usize,
+}
+
+pub(crate) const UNMOUNTED: u32 = u32::MAX;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum CommitPhase {
+    #[default]
+    BetweenCommits,
+    Flattening,
+}
+
+/// Phase-aligned SoA retained layout store.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutStore {
+    // --- Hot SoA parallel arrays indexed by SlotId(u32) ---
+    pub(crate) meta: Vec<SlotMeta>,
+    pub(crate) styles: Vec<LayoutStyle>,
+    pub(crate) caches: Vec<CompactCache>,
+    pub(crate) boxes: Vec<BoxLayout>,
+    pub(crate) leaf_hashes: Vec<u64>,
+    pub(crate) cache_overflow: Vec<u32>,
+    pub(crate) born_commit: Vec<u32>,
+    pub(crate) node_idx: Vec<u32>,
+    pub(crate) slot_keys: Vec<u64>,
+    pub(super) parents: Vec<u32>,
+
+    // --- Key indexing & double-buffered flat child arenas ---
+    pub(crate) zero_key_slot: Option<u32>,
+    pub(super) dense_by_key: Vec<u32>,
+    pub(super) dense_live: usize,
+    pub(super) sparse_by_key: KeyMap<u32>,
+    pub(super) free: Vec<u32>,
+    /// Prefix of `free` already empty at the last `drain_mutated_slots`; entries at or past this
+    /// index were freed in the current uncommitted cycle (e.g. an aborted multi-pass retry).
+    pub(super) committed_free_len: usize,
+    /// Lowest slot index freed since the last `drain_mutated_slots` and subsequently dropped from
+    /// `free` by truncation or compaction before draining, so re-pushing it stays flagged mutated.
+    pub(super) reclaim_floor: Option<u32>,
+    pub(super) prev_children: Vec<u32>,
+    pub(crate) curr_children: Vec<u32>,
+    pub(super) child_scratch: Vec<u32>,
+    pub(super) commit_dirty_slots: Vec<u32>,
+    pub(super) dirty_child_positions: Vec<u32>,
+    pub(super) mutated_slots: Vec<u32>,
+    pub(super) curr_live_slots: Vec<u32>,
+    pub(super) prev_live_slots: Vec<u32>,
+    pub(crate) box_written_slots: Vec<u64>,
+    pub(crate) boxes_clean_since_apply: bool,
+
+    // --- Sparse side tables (0 B on standard Flex trees) ---
+    pub(crate) cache_overflows: CacheOverflowPool,
+    pub(crate) grid_infos: KeyMap<DetailedLayoutInfo>,
+    pub(crate) uniform_grids: KeyMap<UniformGridCache>,
+    pub(crate) retain_grid_info: bool,
+    pub(super) seen_styles_scratch: RefCell<PtrSet>,
+    pub(crate) scroll_cull_targets: Vec<ScrollCullTarget>,
+    pub(crate) scratch: SolverScratch,
+
+    // --- Commit generation & evaluation counters ---
+    pub(super) phase: CommitPhase,
+    pub(super) commit_gen: u32,
+    pub(super) prev_live: usize,
+    pub(super) visited_existing: usize,
+    last_computed: usize,
+    total_computed: usize,
+}
+
+impl LayoutStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_capacity(32)
+    }
+
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            meta: Vec::with_capacity(capacity),
+            styles: Vec::with_capacity(capacity),
+            caches: Vec::with_capacity(capacity),
+            boxes: Vec::with_capacity(capacity),
+            leaf_hashes: Vec::with_capacity(capacity),
+            cache_overflow: Vec::with_capacity(capacity),
+            born_commit: Vec::with_capacity(capacity),
+            node_idx: Vec::with_capacity(capacity),
+            slot_keys: Vec::with_capacity(capacity),
+            parents: Vec::with_capacity(capacity),
+            zero_key_slot: None,
+            dense_by_key: Vec::new(),
+            dense_live: 0,
+            sparse_by_key: KeyMap::default(),
+            free: Vec::new(),
+            committed_free_len: 0,
+            reclaim_floor: None,
+            prev_children: Vec::with_capacity(capacity),
+            curr_children: Vec::with_capacity(capacity),
+            child_scratch: Vec::with_capacity(if capacity == 0 { 0 } else { 64 }),
+            commit_dirty_slots: Vec::new(),
+            dirty_child_positions: Vec::new(),
+            mutated_slots: Vec::new(),
+            curr_live_slots: Vec::with_capacity(capacity),
+            prev_live_slots: Vec::with_capacity(capacity),
+            box_written_slots: Vec::new(),
+            boxes_clean_since_apply: false,
+            cache_overflows: CacheOverflowPool::new(),
+            grid_infos: KeyMap::default(),
+            uniform_grids: KeyMap::default(),
+            retain_grid_info: false,
+            seen_styles_scratch: RefCell::new(PtrSet::default()),
+            scroll_cull_targets: Vec::new(),
+            scratch: SolverScratch::new(),
+            phase: CommitPhase::BetweenCommits,
+            commit_gen: 0,
+            prev_live: 0,
+            visited_existing: 0,
+            last_computed: 0,
+            total_computed: 0,
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn debug_assert_soa_len(&self) {
+        let n = self.meta.len();
+        debug_assert_eq!(self.styles.len(), n);
+        debug_assert_eq!(self.caches.len(), n);
+        debug_assert_eq!(self.boxes.len(), n);
+        debug_assert_eq!(self.leaf_hashes.len(), n);
+        debug_assert_eq!(self.cache_overflow.len(), n);
+        debug_assert_eq!(self.born_commit.len(), n);
+        debug_assert_eq!(self.node_idx.len(), n);
+        debug_assert_eq!(self.slot_keys.len(), n);
+        debug_assert_eq!(self.parents.len(), n);
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn dense_key_cap(&self) -> usize {
+        self.meta.capacity().saturating_mul(2).max(256)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn key_get(&self, key: u64) -> Option<u32> {
+        if let Ok(k) = usize::try_from(key)
+            && let Some(&s) = self.dense_by_key.get(k)
+            && s != UNMOUNTED
+        {
+            return Some(s);
+        }
+        if self.sparse_by_key.is_empty() {
+            return None;
+        }
+        self.sparse_by_key.get(&key).copied()
+    }
+
+    #[inline]
+    pub(super) fn key_insert(&mut self, key: u64, slot: u32) {
+        let dense_cap = self.dense_key_cap();
+        if let Ok(k) = usize::try_from(key) && k < dense_cap {
+            if !self.sparse_by_key.is_empty() {
+                self.sparse_by_key.remove(&key);
+            }
+            if k >= self.dense_by_key.len() {
+                let extra = (k + 1) - self.dense_by_key.len();
+                reserve_quarter_octave(&mut self.dense_by_key, extra);
+                self.dense_by_key.resize(k + 1, UNMOUNTED);
+            }
+            let prev = core::mem::replace(&mut self.dense_by_key[k], slot);
+            if prev == UNMOUNTED {
+                self.dense_live += 1;
+            }
+        } else {
+            if let Ok(k) = usize::try_from(key)
+                && let Some(entry) = self.dense_by_key.get_mut(k)
+                && *entry != UNMOUNTED
+            {
+                *entry = UNMOUNTED;
+                self.dense_live -= 1;
+            }
+            self.sparse_by_key.insert(key, slot);
+        }
+    }
+
+    #[inline]
+    pub(super) fn key_remove(&mut self, key: u64) -> Option<u32> {
+        if let Ok(k) = usize::try_from(key)
+            && let Some(entry) = self.dense_by_key.get_mut(k)
+            && *entry != UNMOUNTED
+        {
+            let prev = core::mem::replace(entry, UNMOUNTED);
+            self.dense_live -= 1;
+            return Some(prev);
+        }
+        if self.sparse_by_key.is_empty() {
+            return None;
+        }
+        self.sparse_by_key.remove(&key)
+    }
+
+    #[inline]
+    pub(super) fn clear_slot(&mut self, slot_id: u32) {
+        let idx = slot_id as usize;
+        if self.cache_overflow[idx] != NO_OVERFLOW {
+            self.cache_overflows.release(&mut self.cache_overflow[idx]);
+        }
+        if !self.grid_infos.is_empty() {
+            self.grid_infos.remove(&(slot_id as u64));
+        }
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&(slot_id as u64));
+        }
+        let m = self.meta[idx];
+        let arena = if self.node_idx[idx] == UNMOUNTED {
+            self.prev_children.as_slice()
+        } else {
+            self.curr_children.as_slice()
+        };
+        detach_children(
+            &mut self.parents,
+            arena,
+            slot_id,
+            m.child_start as usize,
+            m.child_len() as usize,
+        );
+        self.meta[idx] = SlotMeta::EMPTY;
+        self.styles[idx] = LayoutStyle::default();
+        self.caches[idx] = CompactCache::new();
+        self.boxes[idx] = BoxLayout::ZERO;
+        self.leaf_hashes[idx] = 0;
+        self.born_commit[idx] = 0;
+        self.parents[idx] = UNMOUNTED;
+    }
+
+    #[inline]
+    pub(super) fn overflow_uniform_grids(&mut self, except: Option<u64>) {
+        if self.uniform_grids.is_empty() {
+            return;
+        }
+        for (&k, ug) in self.uniform_grids.iter_mut() {
+            if Some(k) != except {
+                ug.dirty.step(UniformDirtyEvent::Overflow);
+            }
+        }
+    }
+
+    /// Marks `Overflow` only on cached uniform grids intersecting `subroot`'s subtree (proper
+    /// descendants and strict ancestors), keeping `subroot` itself and unrelated sibling grids
+    /// on their incremental fast paths.
+    ///
+    /// Runs in `O(|subtree| + depth)` without inspecting unrelated sibling grids, and uses
+    /// bounds-checked child and parent lookups so partial flattening (where `curr_children` has
+    /// been cleared and unvisited slots retain stale offsets) cannot panic out of bounds.
+    fn overflow_uniform_grids_for_subtree(&mut self, subroot: SlotId) {
+        if self.uniform_grids.is_empty() {
+            return;
+        }
+        let sub = subroot.0;
+        let Self {
+            meta,
+            node_idx,
+            parents,
+            prev_children,
+            curr_children,
+            uniform_grids,
+            scratch,
+            phase,
+            ..
+        } = self;
+        let is_flattening = *phase == CommitPhase::Flattening;
+        let stack = &mut scratch.hidden_stack;
+        stack.clear();
+        if meta.get(sub as usize).is_some_and(|m| m.child_len() != 0) {
+            let mut cur = sub;
+            let mut remaining = meta.len();
+            while remaining > 0 {
+                remaining -= 1;
+                let Some(m) = meta.get(cur as usize).copied() else {
+                    break;
+                };
+                let start = m.child_start as usize;
+                let len = m.child_len() as usize;
+                let arena = if is_flattening
+                    && node_idx.get(cur as usize).copied() == Some(UNMOUNTED)
+                {
+                    prev_children.as_slice()
+                } else {
+                    curr_children.as_slice()
+                };
+                if let Some(end) = start.checked_add(len)
+                    && let Some(kids) = arena.get(start..end)
+                {
+                    for &child in kids {
+                        if child != sub
+                            && let Some(ug) = uniform_grids.get_mut(&(child as u64))
+                        {
+                            ug.dirty.step(UniformDirtyEvent::Overflow);
+                        }
+                        if child != sub
+                            && meta.get(child as usize).is_some_and(|cm| cm.child_len() != 0)
+                        {
+                            stack.push(child);
+                        }
+                    }
+                }
+                let Some(next) = stack.pop() else {
+                    break;
+                };
+                cur = next;
+            }
+            stack.clear();
+        }
+        let mut cur = sub;
+        for _ in 0..parents.len() {
+            let Some(&parent) = parents.get(cur as usize) else {
+                break;
+            };
+            if parent == UNMOUNTED || parent == sub {
+                break;
+            }
+            if let Some(ug) = uniform_grids.get_mut(&(parent as u64)) {
+                ug.dirty.step(UniformDirtyEvent::Overflow);
+            }
+            cur = parent;
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn last_computed_nodes(&self) -> usize {
+        self.last_computed
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn reset_computed_nodes(&mut self) {
+        self.total_computed = 0;
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn total_computed_nodes(&self) -> usize {
+        self.total_computed
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub const fn supports_subtree_layout(&self) -> bool {
+        true
+    }
+
+    fn compute_layout_dyn(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure: MeasureFn<'_>,
+        leaf_parent_independent: bool,
+    ) {
+        let computed = crate::solver::solve_root(
+            self,
+            root,
+            available_space,
+            measure,
+            leaf_parent_independent,
+        );
+        self.scratch.sync_gauge();
+        self.last_computed = computed;
+        self.total_computed = self.total_computed.saturating_add(computed);
+    }
+
+    fn compute_subtree_layout_dyn(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure: MeasureFn<'_>,
+        leaf_parent_independent: bool,
+    ) {
+        self.overflow_uniform_grids_for_subtree(subroot);
+        let orig = self.boxes[subroot.0 as usize];
+        let computed = crate::solver::solve_root(
+            self,
+            subroot,
+            available_space,
+            measure,
+            leaf_parent_independent,
+        );
+        self.scratch.sync_gauge();
+        self.boxes[subroot.0 as usize].x = orig.x;
+        self.boxes[subroot.0 as usize].y = orig.y;
+        self.last_computed = computed;
+        self.total_computed = self.total_computed.saturating_add(computed);
+    }
+
+    #[inline]
+    pub fn compute_layout<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        mut measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput,
+    {
+        self.compute_layout_dyn(root, available_space, &mut measure_leaf, false);
+    }
+
+    #[inline]
+    pub fn compute_layout_with_measure(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        measure_leaf: MeasureFn<'_>,
+    ) {
+        self.compute_layout_dyn(root, available_space, measure_leaf, false);
+    }
+
+    #[inline]
+    pub fn compute_layout_with_parent_independent_measure<F>(
+        &mut self,
+        root: SlotId,
+        available_space: Size<AvailableSpace>,
+        mut measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput,
+    {
+        self.compute_layout_dyn(root, available_space, &mut measure_leaf, true);
+    }
+
+    #[inline]
+    pub fn compute_subtree_layout<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        mut measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput,
+    {
+        self.compute_subtree_layout_dyn(subroot, available_space, &mut measure_leaf, false);
+    }
+
+    #[inline]
+    pub fn compute_subtree_layout_with_parent_independent_measure<F>(
+        &mut self,
+        subroot: SlotId,
+        available_space: Size<AvailableSpace>,
+        mut measure_leaf: F,
+    ) where
+        F: FnMut(LayoutInput, Option<usize>, &LayoutStyle) -> LayoutOutput,
+    {
+        self.compute_subtree_layout_dyn(subroot, available_space, &mut measure_leaf, true);
+    }
+}
+
+#[inline]
+pub(super) fn detach_children(
+    parents: &mut [u32],
+    arena: &[u32],
+    parent: u32,
+    start: usize,
+    len: usize,
+) {
+    if len == 0 {
+        return;
+    }
+    if let Some(end) = start.checked_add(len)
+        && let Some(kids) = arena.get(start..end)
+    {
+        for &c in kids {
+            if let Some(p) = parents.get_mut(c as usize)
+                && *p == parent
+            {
+                *p = UNMOUNTED;
+            }
+        }
+    }
+}
+
+#[inline]
+pub(super) fn attach_children(parents: &mut [u32], parent: u32, kids: &[u32]) {
+    for &c in kids {
+        if let Some(p) = parents.get_mut(c as usize)
+            && *p != parent
+        {
+            *p = parent;
+        }
+    }
+}

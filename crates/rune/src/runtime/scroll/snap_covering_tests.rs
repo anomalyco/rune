@@ -434,3 +434,411 @@ fn fling_distance_matches_programmatic_and_touch_stop_thresholds() {
     assert!((fling_distance_to(700.0, TOUCH_END_COAST_VEL) - expected_touch).abs() < 1e-6);
     assert!((fling_distance_to(-700.0, TOUCH_END_COAST_VEL) + expected_touch).abs() < 1e-6);
 }
+
+#[test]
+fn snap_fling_and_reveal_hit_handle_negative_epsilon_and_nan_bounds_without_panicking() {
+    assert_eq!(clamp_max(-1e-6), 0.0);
+    assert_eq!(clamp_max(f64::NAN), 0.0);
+    assert_eq!(clamp_max(f64::INFINITY), 0.0);
+    assert_eq!(clamp_max(f64::NEG_INFINITY), 0.0);
+    assert_eq!(clamp_max(42.0), 42.0);
+
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::y_mandatory(),
+        items: vec![
+            ItemCfg::new("s0", 300.0, 100.0, ScrollSnapAlign::Start),
+            ItemCfg::new("s1", 300.0, 100.0, ScrollSnapAlign::Start),
+        ],
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let id = vp_id(&rt);
+    let idx = rt.tree.node_index[&id];
+
+    for bad_max in [-1e-6_f64, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for start in [0.0, -0.5e-4] {
+            let st = rt.scroll.scrolls.get_mut(&id).unwrap();
+            st.max = bad_max;
+            st.offset = start;
+            let _ = rt.core_mut().start_snap_fling_with_stop(
+                id,
+                false,
+                120.0,
+                scroll_touch::TOUCH_END_COAST_VEL,
+                false,
+            );
+            assert!(off_y(&rt).is_finite(), "non-finite offset for max={bad_max}, start={start}");
+        }
+        let _ = rt.core_mut().start_snap_fling_with_stop(
+            id,
+            false,
+            0.0,
+            scroll_touch::DEFAULT_END_COAST_VEL,
+            false,
+        );
+        for vis in [(0.0, 50.0), (f64::NAN, 50.0), (0.0, f64::INFINITY), (f64::NEG_INFINITY, 10.0)] {
+            let (off, _) = rt.core().resolve_snap_reveal_hit(idx, false, 0.0, vis, bad_max);
+            assert!(off.is_finite(), "non-finite reveal hit for max={bad_max}, vis={vis:?}");
+        }
+    }
+
+    for bad_cur in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let st = rt.scroll.scrolls.get_mut(&id).unwrap();
+        st.max = 200.0;
+        st.offset = bad_cur;
+        assert!(!rt.core_mut().start_snap_fling_with_stop(
+            id,
+            false,
+            200.0,
+            scroll_touch::TOUCH_END_COAST_VEL,
+            false,
+        ));
+    }
+
+    // Elastic-coasting viewports are excluded from scroll anchoring even when instantaneous coast is 0.
+    {
+        let st = rt.scroll.scrolls.get_mut(&id).unwrap();
+        st.max = 200.0;
+        st.offset = 50.0;
+        st.coast_elastic[1] = true;
+    }
+    let core = rt.core();
+    assert!(!core.scroll.anchor_holds(&core.tree.nodes, idx));
+    assert_eq!(core.anchor_offset("s1", f64::NAN, ScrollKeyAnchor::Top), None);
+    assert_eq!(core.anchor_offset("s1", f64::INFINITY, ScrollKeyAnchor::Top), None);
+    rt.core_mut().env.scale = f32::INFINITY;
+    let (_, _, centered) = rt.core().anchor_offset("s1", 0.0, ScrollKeyAnchor::CenterSnapped).unwrap();
+    assert!(centered.is_finite());
+
+    // step_x_state and step_elastic_coast_with_stop sanitize non-finite bounds, offsets, and stop_vel.
+    rt.scroll.scrolls.get_mut(&id).unwrap().x.offset = f64::NAN;
+    let _ = rt.scroll.step_x_state(id, f64::NAN, 1.0 / 60.0, false, 1.0, false, 0.0, false, false, false, false, None);
+    assert!(off_x(&rt).is_finite());
+    assert_eq!(rt.scroll.scrolls[&id].x.max, 0.0);
+
+    for (bad_off, bad_max, bad_stop) in [
+        (f64::NAN, 100.0, 1.0_f32),
+        (f64::INFINITY, 100.0, 1.0),
+        (f64::NEG_INFINITY, 100.0, 1.0),
+        (10.0, f64::NAN, f32::NAN),
+        (10.0, -1e-6, f32::INFINITY),
+        (10.0, f64::INFINITY, -5.0),
+    ] {
+        let mut off = bad_off;
+        let (nv, _, _, _) = scroll_fling::step_elastic_coast_with_stop(
+            &mut off,
+            200.0,
+            bad_max,
+            1.0 / 60.0,
+            true,
+            false,
+            scroll_fling::CoastBrake::Touch,
+            bad_stop,
+        );
+        assert!(off.is_finite() && nv.is_finite(), "non-finite elastic step: off={off}, nv={nv}");
+    }
+}
+
+#[test]
+fn same_commit_expand_and_tx_fling_uses_fresh_max_on_snap_and_overscroll_none() {
+    use crate::el::{col, el};
+    use crate::{Cx, El, OverscrollBehavior, ScrollSpec};
+
+    // 1. Mandatory scroll-snap viewport expanding from max = 0 to max = 600 in the same commit as Tx::fling.
+    let snap_state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::y_mandatory(),
+        items: vec![ItemCfg::new("s0", 300.0, 200.0, ScrollSnapAlign::Start)],
+        ..State::default()
+    };
+    let mut rt_snap = Runtime::new(snap_state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_snap.frame(0.0);
+    rt_snap.frame(1.0 / 60.0);
+    assert_eq!(rt_snap.scroll.scrolls[&vp_id(&rt_snap)].max, 0.0);
+
+    rt_snap.update(|s, tx| {
+        for k in 1..4 {
+            s.items.push(ItemCfg::new(&format!("s{k}"), 300.0, 200.0, ScrollSnapAlign::Start));
+        }
+        tx.fling("vp", [0.0, -3000.0]);
+    });
+    run_frames(&mut rt_snap, 120);
+    assert!(
+        off_y(&rt_snap) >= 199.0,
+        "same-commit expand + Tx::fling must snap past s0, got {}",
+        off_y(&rt_snap)
+    );
+
+    // 2. OverscrollBehavior::None viewport expanding from max = 0 to max = 600 in the same commit as Tx::fling.
+    struct ExpandState {
+        rows: usize,
+    }
+    fn expand_view(s: &ExpandState, _: &mut Cx<ExpandState>) -> El {
+        let rows = (0..s.rows).fold(col().w_full(), |c, k| {
+            c.child(el().key(format!("r{k}")).w_full().h(200.0))
+        });
+        col().size(200.0, 200.0).child(
+            col()
+                .key("vp")
+                .size(200.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .overscroll_behavior(OverscrollBehavior::None)
+                .child(rows),
+        )
+    }
+    let mut rt_none = Runtime::new(ExpandState { rows: 1 }, expand_view, (200.0, 200.0), Env::new(true, 1.0));
+    rt_none.frame(0.0);
+    rt_none.frame(1.0 / 60.0);
+    let none_id = rt_none.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    assert_eq!(rt_none.scroll.scrolls[&none_id].max, 0.0);
+
+    rt_none.update(|s, tx| {
+        s.rows = 4;
+        tx.fling("vp", [0.0, -3000.0]);
+    });
+    rt_none.frame(0.0);
+    assert_eq!(
+        rt_none.scroll.scrolls[&none_id].coast_elastic,
+        [false, true],
+        "same-commit expand must not clamp Tx::fling against stale max = 0"
+    );
+    for _ in 0..60 {
+        rt_none.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt_none.scroll.scrolls[&none_id].offset > 100.0,
+        "expected flung OverscrollBehavior::None viewport to scroll past 100, got {}",
+        rt_none.scroll.scrolls[&none_id].offset
+    );
+}
+
+#[test]
+fn animated_reveal_and_scroll_key_to_interrupt_touch_coast_and_degenerate_springs_settle() {
+    use crate::Spring;
+
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::None,
+        items: (0..40)
+            .map(|k| ItemCfg::new(&format!("r{k}"), 300.0, 40.0, ScrollSnapAlign::None))
+            .collect(),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    let id = vp_id(&rt);
+
+    let start_coast = |rt: &mut Runtime<State>, at: f32| {
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, at));
+        run_frames(rt, 2);
+        let tid = rt.touch_scroll_start(100.0, 100.0).expect("vp");
+        let _ = rt.touch_scroll_pan(100.0, 100.0, false, Some(tid));
+        rt.touch_scroll_move(tid, -20.0);
+        rt.touch_scroll_end(Some(tid), -1200.0);
+        rt.frame(1.0 / 60.0);
+        assert!(matches!(rt.pointer.touch_scroll(), Some(TouchScroll::Coasting { .. })));
+    };
+
+    // Already-visible `unless_visible` reveal keeps active touch coast running.
+    start_coast(&mut rt, 200.0);
+    rt.update(|_, tx| tx.scroll_center_unless_visible_in("vp", "r8"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        matches!(rt.pointer.touch_scroll(), Some(TouchScroll::Coasting { .. })),
+        "already-visible unless_visible reveal must not interrupt touch coast"
+    );
+
+    // Off-screen animated reveal interrupts touch coast and glides to center r30 (1220 - 100 = 1120).
+    rt.update(|_, tx| {
+        tx.scroll_center("r30");
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer.touch_scroll().is_none(), "animated reveal must interrupt touch coast");
+    run_frames(&mut rt, 120);
+    assert!((off_y(&rt) - 1120.0).abs() < 2.0, "expected r30 centered near 1120, got {}", off_y(&rt));
+
+    // Vertical `scroll_key_to` interrupts touch coast and holds its target at 80.
+    start_coast(&mut rt, 200.0);
+    rt.update(|_, tx| tx.scroll_key_to("r2", 0.0));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.pointer.touch_scroll().is_none(), "scroll_key_to must interrupt touch coast");
+    run_frames(&mut rt, 10);
+    assert!((off_y(&rt) - 80.0).abs() < 1.0, "expected r2 anchored near 80, got {}", off_y(&rt));
+
+    // Degenerate springs sanitize to GLIDE and settle cleanly; non-finite offsets are handled safely.
+    for bad in [
+        Spring { duration: 0.0, bounce: 0.0 },
+        Spring { duration: -0.5, bounce: 0.0 },
+        Spring { duration: f32::NAN, bounce: 0.0 },
+        Spring { duration: f32::INFINITY, bounce: 0.0 },
+        Spring { duration: 1e4, bounce: 0.0 },
+        Spring { duration: 0.3, bounce: 1.0 },
+        Spring { duration: 0.3, bounce: -1.0 },
+        Spring { duration: 0.3, bounce: f32::NAN },
+    ] {
+        assert!(scroll_offset::retarget_v(bad, 0.0, 100.0, 500.0).is_finite());
+        let mut off = 0.0;
+        let mut g = Some(0.0_f32);
+        let mut settled = false;
+        for _ in 0..240 {
+            if !scroll_offset::glide_axis(bad, &mut off, &mut g, 500.0, 1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+            assert!(off.is_finite());
+        }
+        assert!(settled && (off - 500.0).abs() < 0.5, "bad spring {bad:?} failed to settle: off={off}");
+    }
+    let mut nan_off = f64::NAN;
+    let mut nan_g = Some(10.0_f32);
+    assert!(!scroll_offset::glide_axis(crate::tok::motion::GLIDE, &mut nan_off, &mut nan_g, 100.0, 1.0 / 60.0));
+    assert!(nan_off.is_finite() && nan_g.is_none());
+
+    rt.scroll.scrolls.get_mut(&id).unwrap().spring = Some(Spring { duration: -1.0, bounce: 2.0 });
+    assert_eq!(rt.scroll.scrolls[&id].glide_spring(), crate::tok::motion::GLIDE);
+
+    rt.update(|_, tx| {
+        tx.scroll_to_with("vp", 0.0, 400.0, Spring { duration: 0.0, bounce: 0.0 });
+        tx.animated();
+    });
+    run_frames(&mut rt, 180);
+    assert!((off_y(&rt) - 400.0).abs() < 1.0 && rt.scroll.scrolls[&id].glide().is_none());
+
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, f32::NAN));
+    run_frames(&mut rt, 2);
+    assert!((off_y(&rt) - 400.0).abs() < 1.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, f32::INFINITY));
+    run_frames(&mut rt, 2);
+    assert!((off_y(&rt) - 1400.0).abs() < 1.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, f32::NEG_INFINITY));
+    run_frames(&mut rt, 2);
+    assert!((off_y(&rt)).abs() < 1.0);
+
+    // Non-zero horizontal reveal interrupts active horizontal touch coast.
+    let h_state = State {
+        kind: LayoutKind::Horizontal,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::None,
+        items: (0..20)
+            .map(|k| ItemCfg::new(&format!("c{k}"), 100.0, 200.0, ScrollSnapAlign::None))
+            .collect(),
+        ..State::default()
+    };
+    let mut rt_h = Runtime::new(h_state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt_h.frame(0.0);
+    rt_h.frame(1.0 / 60.0);
+    rt_h.update(|_, tx| tx.scroll_to_instant("vp", 100.0, 0.0));
+    run_frames(&mut rt_h, 2);
+    let _ = rt_h.core_mut().touch_scroll_start(150.0, 100.0);
+    let (Some(hid), true) = rt_h.touch_scroll_pan(150.0, 100.0, true, None) else {
+        panic!("expected horizontal touch pan");
+    };
+    rt_h.touch_scroll_move(hid, -20.0);
+    rt_h.touch_scroll_end(Some(hid), -1200.0);
+    rt_h.frame(1.0 / 60.0);
+    assert!(matches!(rt_h.pointer.touch_scroll(), Some(TouchScroll::Coasting { horizontal: true, .. })));
+    rt_h.update(|_, tx| tx.scroll_into_view("c15"));
+    rt_h.frame(1.0 / 60.0);
+    assert!(rt_h.pointer.touch_scroll().is_none(), "horizontal reveal must interrupt touch coast");
+    assert!(off_x(&rt_h) >= 1299.0, "expected c15 revealed near 1300, got {}", off_x(&rt_h));
+}
+
+#[test]
+fn keep_on_screen_shifts_active_touch_pan_origin_without_backward_snap() {
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::None,
+        items: (0..15)
+            .map(|k| ItemCfg::new(&format!("r{k}"), 300.0, 60.0, ScrollSnapAlign::None))
+            .collect(),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    run_frames(&mut rt, 2);
+
+    let id = rt.touch_scroll_start(100.0, 100.0).expect("vp");
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, false, Some(id)), (Some(id), false));
+    rt.touch_scroll_move(id, -40.0);
+    rt.frame(1.0 / 60.0);
+    assert!((off_y(&rt) - 160.0).abs() < 0.5, "initial drag offset: {}", off_y(&rt));
+
+    rt.update(|s, tx| {
+        s.items[0].h = 220.0;
+        tx.keep_on_screen("r4");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!((off_y(&rt) - 320.0).abs() < 1.0, "keep_on_screen offset: {}", off_y(&rt));
+    match rt.pointer.touch_scroll() {
+        Some(TouchScroll::Dragging { id: tid, origin, horizontal: false, .. }) => {
+            assert_eq!(tid, id);
+            assert!((origin - 280.0).abs() < 1.0, "expected shifted origin ~280, got {origin}");
+        }
+        other => panic!("expected active vertical touch drag, got {other:?}"),
+    }
+
+    rt.touch_scroll_move(id, -45.0);
+    assert!((off_y(&rt) - 325.0).abs() < 1.0, "next drag move snapped backward: {}", off_y(&rt));
+}
+
+#[test]
+fn keep_on_screen_shifts_overscrolled_touch_pan_origin_in_raw_space() {
+    use crate::runtime::scroll::touch::rubber_band;
+    let state = State {
+        kind: LayoutKind::Vertical,
+        vp_w: 300.0,
+        vp_h: 200.0,
+        snap_type: ScrollSnapType::None,
+        items: (0..15)
+            .map(|k| ItemCfg::new(&format!("r{k}"), 300.0, 60.0, ScrollSnapAlign::None))
+            .collect(),
+        ..State::default()
+    };
+    let mut rt = Runtime::new(state, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let id = rt.touch_scroll_start(100.0, 100.0).expect("vp");
+    assert_eq!(rt.touch_scroll_pan(100.0, 100.0, false, Some(id)), (Some(id), false));
+    rt.touch_scroll_move(id, 100.0);
+    rt.frame(1.0 / 60.0);
+    let expected_pulled = rubber_band(-100.0, 700.0);
+    assert!((off_y(&rt) - expected_pulled).abs() < 0.5, "initial overscroll offset: {}", off_y(&rt));
+
+    rt.update(|s, tx| {
+        s.items[0].h = 160.0;
+        tx.keep_on_screen("r1");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let expected_after = expected_pulled + 100.0;
+    assert!((off_y(&rt) - expected_after).abs() < 1.0, "keep_on_screen offset: {}", off_y(&rt));
+    match rt.pointer.touch_scroll() {
+        Some(TouchScroll::Dragging { id: tid, origin, horizontal: false, .. }) => {
+            assert_eq!(tid, id);
+            let expected_origin = expected_after + 100.0;
+            assert!((origin - expected_origin).abs() < 1.0, "expected raw-rebased origin ~{expected_origin}, got {origin}");
+        }
+        other => panic!("expected active vertical touch drag, got {other:?}"),
+    }
+
+    rt.touch_scroll_move(id, 100.0);
+    assert!((off_y(&rt) - expected_after).abs() < 1.0, "unchanged drag move snapped back: {}", off_y(&rt));
+}

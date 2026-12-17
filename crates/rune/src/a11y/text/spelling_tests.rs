@@ -750,19 +750,17 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
 #[test]
 fn vendored_adapters_map_is_spelling_error_and_preserve_size_budgets() {
     const MACOS_NODE_TEXT: &str = include_str!("../../../../rune-a11y/src/macos/node/text.rs");
-    const WIN_TEXT: &str = include_str!("../../../../../vendor/accesskit_windows/src/text.rs");
-    const WIN_UTIL: &str = include_str!("../../../../../vendor/accesskit_windows/src/util.rs");
-    const WIN_PATCH: &str = include_str!("../../../../../vendor/accesskit_windows.patch");
+    const WIN_TEXT: &str = include_str!("../../../../rune-a11y/src/windows/text.rs");
+    const WIN_UTIL: &str = include_str!("../../../../rune-a11y/src/windows/util.rs");
     const LINUX_NODE_TEXT: &str =
         include_str!("../../../../rune-a11y/src/linux/node_text.rs");
 
-    for (src, patch, needle) in [
-        (WIN_TEXT, WIN_PATCH, "UIA_AnnotationTypesAttributeId"),
-        (WIN_TEXT, WIN_PATCH, "AnnotationType_SpellingError"),
-        (WIN_UTIL, WIN_PATCH, "pub(crate) struct AnnotationTypes"),
+    for (src, needle) in [
+        (WIN_TEXT, "UIA_AnnotationTypesAttributeId"),
+        (WIN_TEXT, "AnnotationType_SpellingError"),
+        (WIN_UTIL, "pub(crate) struct AnnotationTypes"),
     ] {
-        assert!(src.contains(needle), "vendored adapter missing `{needle}`");
-        assert!(patch.contains(needle), "vendored patch missing `{needle}`");
+        assert!(src.contains(needle), "crates/rune-a11y/src/windows missing `{needle}`");
     }
 
     for needle in [

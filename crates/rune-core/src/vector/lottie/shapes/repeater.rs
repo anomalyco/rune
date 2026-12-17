@@ -72,7 +72,9 @@ fn add_subtree_cost(nodes: &[VectorNode], depth: usize, cost: &mut SubtreeCost) 
                             .saturating_add(center.key_count())
                             .saturating_add(radius.key_count());
                     }
-                    VectorGeometry::Area(_) => {}
+                    VectorGeometry::Area(a) => {
+                        cost.vertices = cost.vertices.saturating_add(a.vertex_count());
+                    }
                 }
                 if let Some(fill) = &s.fill {
                     cost.keyframes = cost.keyframes.saturating_add(fill_copy_cost(fill));

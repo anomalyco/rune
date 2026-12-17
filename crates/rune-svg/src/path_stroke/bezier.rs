@@ -7,7 +7,7 @@
 //! Quadratic and cubic Bezier subdivision, root-finding, curvature, inflection, and cusp math
 //! matching Skia's `SkGeometry.cpp`.
 
-use zeno::Point;
+use crate::geom::Point;
 
 use super::geom::{
     FLOAT_PI, NormalizedF32, NormalizedF32Exclusive, bound, interp_pt, is_nearly_zero,
@@ -280,13 +280,16 @@ fn sort_array3(array: &mut [NormalizedF32; 3]) {
     }
 }
 
-fn collapse_duplicates3(array: &[NormalizedF32; 3]) -> usize {
+fn collapse_duplicates3(array: &mut [NormalizedF32; 3]) -> usize {
     let mut len = 3;
     if array[1] == array[2] {
         len = 2;
     }
     if array[0] == array[1] {
-        len = 1;
+        if len == 3 {
+            array[1] = array[2];
+        }
+        len -= 1;
     }
     len
 }

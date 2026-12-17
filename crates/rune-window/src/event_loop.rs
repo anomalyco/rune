@@ -3,14 +3,14 @@
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle};
 use rune_core::time::Instant;
 
 use crate::backend::{
-    PlatformActiveLoop, PlatformDisplayHandle, PlatformEventLoop, PlatformEventLoopProxy,
+    ActiveLoopBackend, ActiveLoopInner, DisplayBackend, DisplayHandleInner, EventLoopBackend,
+    EventLoopInner, ProxyBackend, ProxyInner,
 };
 use crate::cursor::{CustomCursor, CustomCursorSource};
 use crate::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
@@ -200,20 +200,15 @@ impl<T: fmt::Debug> Error for EventLoopClosed<T> {}
 /// Reference-counted display handle that keeps the OS display connection alive.
 #[derive(Clone)]
 pub struct OwnedDisplayHandle {
-    inner: Arc<dyn PlatformDisplayHandle>,
+    pub(crate) inner: DisplayHandleInner,
 }
 
 impl OwnedDisplayHandle {
-    /// Wraps a backend [`PlatformDisplayHandle`] implementation.
+    /// Wraps the concrete platform display handle.
+    #[allow(dead_code)]
     #[inline]
-    pub fn new(inner: Arc<dyn PlatformDisplayHandle>) -> Self {
+    pub(crate) fn from_inner(inner: DisplayHandleInner) -> Self {
         Self { inner }
-    }
-
-    /// Returns the underlying platform display handle trait object.
-    #[inline]
-    pub fn platform(&self) -> &dyn PlatformDisplayHandle {
-        self.inner.as_ref()
     }
 }
 
@@ -225,19 +220,20 @@ impl fmt::Debug for OwnedDisplayHandle {
 
 impl HasDisplayHandle for OwnedDisplayHandle {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        self.inner.display_handle()
+        DisplayBackend::display_handle(&self.inner)
     }
 }
 
 /// Thread-safe handle for waking the event loop with custom user events `T`.
 pub struct EventLoopProxy<T: Send + 'static = ()> {
-    inner: Arc<dyn PlatformEventLoopProxy<T>>,
+    pub(crate) inner: ProxyInner<T>,
 }
 
 impl<T: Send + 'static> EventLoopProxy<T> {
-    /// Wraps a backend [`PlatformEventLoopProxy`] implementation.
+    /// Wraps the concrete platform wake proxy.
+    #[allow(dead_code)]
     #[inline]
-    pub fn new(inner: Arc<dyn PlatformEventLoopProxy<T>>) -> Self {
+    pub(crate) fn from_inner(inner: ProxyInner<T>) -> Self {
         Self { inner }
     }
 
@@ -250,7 +246,7 @@ impl<T: Send + 'static> EventLoopProxy<T> {
 
 impl<T: Send + 'static> Clone for EventLoopProxy<T> {
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self { inner: self.inner.clone() }
     }
 }
 
@@ -262,7 +258,7 @@ impl<T: Send + 'static> fmt::Debug for EventLoopProxy<T> {
 
 /// Top-level OS event loop owning the display connection and driving an [`ApplicationHandler`].
 pub struct EventLoop<T: Send + 'static = ()> {
-    inner: Box<dyn PlatformEventLoop<T>>,
+    pub(crate) inner: EventLoopInner<T>,
 }
 
 impl EventLoop<()> {
@@ -286,16 +282,11 @@ impl<T: Send + 'static> EventLoop<T> {
         EventLoopBuilder::new()
     }
 
-    /// Wraps a backend [`PlatformEventLoop`] implementation.
+    /// Wraps the concrete platform event loop.
+    #[allow(dead_code)]
     #[inline]
-    pub fn from_platform(inner: Box<dyn PlatformEventLoop<T>>) -> Self {
+    pub(crate) fn from_inner(inner: EventLoopInner<T>) -> Self {
         Self { inner }
-    }
-
-    /// Borrows the underlying backend trait object.
-    #[inline]
-    pub fn platform(&self) -> &dyn PlatformEventLoop<T> {
-        self.inner.as_ref()
     }
 
     /// Creates a thread-safe proxy for sending `T` events into this event loop.
@@ -325,13 +316,21 @@ impl<T: Send + 'static> EventLoop<T> {
     /// Runs the event loop until exit, dispatching callbacks to `app`.
     #[inline]
     pub fn run_app<A: ApplicationHandler<T>>(self, app: &mut A) -> Result<(), EventLoopError> {
-        self.inner.run_app_dyn(app)
+        self.inner.run_app(app)
     }
 
-    /// Delegates non-blocking Web spawning to the underlying platform backend.
+    /// Spawns a non-blocking browser event loop on `wasm32` (no-op warning on native).
     #[inline]
     pub(crate) fn spawn_app_boxed(self, app: Box<dyn ApplicationHandler<T>>) {
-        self.inner.spawn_app_dyn(app);
+        #[cfg(all(target_arch = "wasm32", feature = "web"))]
+        {
+            self.inner.spawn_app(app);
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web")))]
+        {
+            let _ = app;
+            crate::diag_log!(warn, "EventLoopExtWebSys::spawn_app is only supported on the Web backend");
+        }
     }
 }
 
@@ -349,30 +348,25 @@ impl<T: Send + 'static> fmt::Debug for EventLoop<T> {
 
 /// Active event-loop context passed into [`ApplicationHandler`] callbacks.
 pub struct ActiveEventLoop {
-    inner: Box<dyn PlatformActiveLoop>,
+    pub(crate) inner: ActiveLoopInner,
 }
 
 impl ActiveEventLoop {
-    /// Wraps a backend [`PlatformActiveLoop`] implementation.
+    /// Wraps the concrete platform active event loop.
+    #[allow(dead_code)]
     #[inline]
-    pub fn new(inner: Box<dyn PlatformActiveLoop>) -> Self {
+    pub(crate) fn from_inner(inner: ActiveLoopInner) -> Self {
         Self { inner }
-    }
-
-    /// Returns the underlying backend trait object.
-    #[inline]
-    pub fn platform(&self) -> &dyn PlatformActiveLoop {
-        self.inner.as_ref()
     }
 
     #[inline]
     pub fn create_window(&self, attrs: WindowAttributes) -> Result<Window, OsError> {
-        self.inner.create_window(attrs).map(Window::from_platform)
+        self.inner.create_window(attrs).map(Window::from_inner)
     }
 
     #[inline]
     pub fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
-        self.inner.create_custom_cursor(source)
+        CustomCursor::from_source(source)
     }
 
     #[inline]
@@ -423,7 +417,7 @@ impl ActiveEventLoop {
 
 impl HasDisplayHandle for ActiveEventLoop {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        self.inner.display_handle()
+        ActiveLoopBackend::display_handle(&self.inner)
     }
 }
 
@@ -564,8 +558,7 @@ impl<T: Send + 'static> EventLoopBuilder<T> {
         }
         #[cfg(all(target_arch = "wasm32", feature = "web"))]
         {
-            return crate::web::WebEventLoop::new(self.web.clone())
-                .map(|el| EventLoop::from_platform(Box::new(el)));
+            return crate::web::WebEventLoop::new(self.web.clone()).map(EventLoop::from_inner);
         }
         #[cfg(all(
             unix,

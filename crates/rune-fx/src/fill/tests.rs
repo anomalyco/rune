@@ -12,12 +12,12 @@ fn every_preset() -> impl Iterator<Item = (&'static StyleInfo, &'static Preset)>
 fn packed(l: &FxLayer) -> Option<(InstRaw, Vec<[f32; 4]>)> {
     let (_, mut i, _) = l.pack()?;
     let mut data = Vec::new();
-    l.fill(&mut i, &mut data);
+    l.fill(&mut i, &mut data, &mut None);
     Some((i, data))
 }
 
 fn bits(i: &InstRaw) -> Vec<u32> {
-    bytemuck::bytes_of(i).chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    i.to_words().to_vec()
 }
 
 #[test]

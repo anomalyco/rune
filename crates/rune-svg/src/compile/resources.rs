@@ -1,7 +1,7 @@
 //! Strictly iterative resource resolution helpers for Pass 2: `ResourceGuard`, sub-SVG parsing,
 //! `<clipPath>`, `<pattern>`, `<mask>` setup, and shape/paint preparation (zero call-stack recursion).
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::css::Stylesheet;
 use crate::css::color::{PaintValue, parse_url_ref};
@@ -41,14 +41,13 @@ impl ResourceGuard {
         }
     }
 
-    pub(crate) fn enter(
-        &mut self,
+    pub(crate) fn can_enter(
+        &self,
         doc_idx: usize,
         node: NodeId,
         budget: &CompileBudget,
     ) -> Result<bool, SvgError> {
-        let key = (doc_idx, node);
-        if self.active.contains(&key) {
+        if self.active.contains(&(doc_idx, node)) {
             return Ok(false);
         }
         if self.depth >= budget.max_resource_depth {
@@ -57,7 +56,19 @@ impl ResourceGuard {
                 budget.max_resource_depth
             )));
         }
-        self.active.push(key);
+        Ok(true)
+    }
+
+    pub(crate) fn enter(
+        &mut self,
+        doc_idx: usize,
+        node: NodeId,
+        budget: &CompileBudget,
+    ) -> Result<bool, SvgError> {
+        if !self.can_enter(doc_idx, node, budget)? {
+            return Ok(false);
+        }
+        self.active.push((doc_idx, node));
         self.depth += 1;
         Ok(true)
     }
@@ -140,13 +151,13 @@ pub(crate) fn parse_sub_svg_doc(
 pub(crate) fn resolve_paint_nonrecursive(
     pv: &PaintValue,
     doc_idx: usize,
-    owned: &OwnedDoc,
+    owned: &mut OwnedDoc,
     bbox: [f32; 4],
     current_color: [u8; 4],
     vp: [f32; 2],
     font_size: f32,
     budget: &mut CompileBudget,
-    guard: &mut ResourceGuard,
+    guard: &ResourceGuard,
 ) -> Result<(Option<Paint>, Option<PendingPattern>), SvgError> {
     match pv {
         PaintValue::None => Ok((None, None)),
@@ -175,26 +186,18 @@ pub(crate) fn resolve_paint_nonrecursive(
                 }
                 "pattern" => {
                     budget.charge_resource_ref(1)?;
-                    if !guard.enter(doc_idx, target, budget)? {
+                    if !guard.can_enter(doc_idx, target, budget)? {
                         return Ok((fallback.map(Paint::Solid), None));
                     }
-                    let meta = match owned.defs.resolve_pattern_meta(&owned.doc, target, budget) {
-                        Ok(Some(m)) => m,
-                        Ok(None) => {
-                            guard.exit();
-                            return Ok((fallback.map(Paint::Solid), None));
-                        }
-                        Err(e) => {
-                            guard.exit();
-                            return Err(e);
-                        }
+                    let Some(meta) = owned.defs.resolve_pattern_meta(&owned.doc, target, budget)?
+                    else {
+                        return Ok((fallback.map(Paint::Solid), None));
                     };
                     let bw = bbox[2] - bbox[0];
                     let bh = bbox[3] - bbox[1];
                     let (rx, ry, rw, rh) = match meta.units {
                         Units::ObjectBoundingBox => {
                             if bw <= 0.0 || bh <= 0.0 {
-                                guard.exit();
                                 return Ok((fallback.map(Paint::Solid), None));
                             }
                             (
@@ -212,7 +215,6 @@ pub(crate) fn resolve_paint_nonrecursive(
                         ),
                     };
                     if !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
-                        guard.exit();
                         return Ok((fallback.map(Paint::Solid), None));
                     }
                     let content_tf = if let Some(vb) = meta.view_box {
@@ -242,7 +244,8 @@ pub(crate) fn resolve_paint_nonrecursive(
     }
 }
 
-/// Strictly iterative `<clipPath>` builder (follows chained `clip-path` attributes in a `while` loop).
+/// Strictly iterative `<clipPath>` builder preserving both chained `<clipPath clip-path="...">`
+/// intersections (`parent_clip`) and per-child `clip-path="url(#...)"` intersections (`child_clip`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_clip_plan(
     doc_idx: usize,
@@ -255,52 +258,129 @@ pub(crate) fn build_clip_plan(
     budget: &mut CompileBudget,
     guard: &mut ResourceGuard,
 ) -> Result<Option<ClipPlan>, SvgError> {
-    let mut chain: Vec<ClipPlan> = Vec::new();
-    let mut entered = 0usize;
-    let mut cur_id: Option<Box<str>> = Some(clip_id.into());
+    enum ClipAttach {
+        Root,
+        ParentClip,
+        ShapeChildClip { shape_idx: usize },
+    }
+    enum ClipTask {
+        Node {
+            nid: NodeId,
+            cur_tf: Transform,
+            depth: usize,
+        },
+        PopUse,
+    }
+    struct ClipBuildFrame {
+        owner_ctm: Transform,
+        owner_bbox: Option<[f32; 4]>,
+        units: Units,
+        clip_tf: Transform,
+        content_base_ctm: Transform,
+        shapes: Vec<ClipShape>,
+        pending_nodes: Vec<ClipTask>,
+        use_cycle: Vec<NodeId>,
+        parent_clip_id: Option<Box<str>>,
+        parent_clip: Option<Box<ClipPlan>>,
+        parent_done: bool,
+        attach: ClipAttach,
+    }
 
-    while let Some(id) = cur_id.take() {
-        let Some(cnode) = owned.defs.get(&id) else {
-            break;
+    let make_frame = |id: &str,
+                      o_ctm: Transform,
+                      o_bbox: Option<[f32; 4]>,
+                      attach: ClipAttach,
+                      budget: &mut CompileBudget,
+                      guard: &mut ResourceGuard|
+     -> Result<Option<ClipBuildFrame>, SvgError> {
+        let Some(cnode) = owned.defs.get(id) else {
+            return Ok(None);
         };
         if !matches!(owned.doc.element_tag(cnode), Some((NsKind::Svg, "clipPath"))) {
-            break;
+            return Ok(None);
         }
         budget.charge_resource_ref(1)?;
-        match guard.enter(doc_idx, cnode, budget) {
-            Ok(true) => entered += 1,
-            Ok(false) => break,
-            Err(e) => {
-                for _ in 0..entered {
-                    guard.exit();
-                }
-                return Err(e);
-            }
+        if !guard.enter(doc_idx, cnode, budget)? {
+            return Ok(None);
         }
-
         let units = Units::parse(owned.doc.attr(cnode, "clipPathUnits"), Units::UserSpaceOnUse);
         let clip_tf = owned
             .doc
             .attr(cnode, "transform")
             .map(parse_transform)
             .unwrap_or(Transform::IDENTITY);
-
-        let mut shapes = Vec::new();
-        let mut stack: Vec<(NodeId, Transform, usize)> = Vec::new();
+        let unit_tf = match (units, o_bbox) {
+            (Units::ObjectBoundingBox, Some(b)) => super::defs::bbox_to_user_tf(b, Transform::IDENTITY),
+            _ => Transform::IDENTITY,
+        };
+        let content_base_ctm = concat_tf(o_ctm, concat_tf(clip_tf, unit_tf));
         let children: Vec<NodeId> = owned.doc.children(cnode).collect();
+        let mut pending_nodes = Vec::with_capacity(children.len());
         for cid in children.into_iter().rev() {
-            stack.push((cid, Transform::IDENTITY, 0));
+            pending_nodes.push(ClipTask::Node {
+                nid: cid,
+                cur_tf: Transform::IDENTITY,
+                depth: 0,
+            });
         }
-        while let Some((nid, cur_tf, depth)) = stack.pop() {
-            if depth > budget.max_xml_depth {
-                for _ in 0..entered {
-                    guard.exit();
+        let parent_clip_id = owned
+            .doc
+            .attr(cnode, "clip-path")
+            .and_then(parse_url_ref)
+            .map(Into::into);
+        Ok(Some(ClipBuildFrame {
+            owner_ctm: o_ctm,
+            owner_bbox: o_bbox,
+            units,
+            clip_tf,
+            content_base_ctm,
+            shapes: Vec::new(),
+            pending_nodes,
+            use_cycle: Vec::new(),
+            parent_clip_id,
+            parent_clip: None,
+            parent_done: false,
+            attach,
+        }))
+    };
+
+    let Some(root_frame) = make_frame(clip_id, owner_ctm, owner_bbox, ClipAttach::Root, budget, guard)? else {
+        return Ok(None);
+    };
+    let mut frames: Vec<ClipBuildFrame> = vec![root_frame];
+
+    let unwind_err = |frames: &Vec<ClipBuildFrame>, guard: &mut ResourceGuard, err: SvgError| -> Result<Option<ClipPlan>, SvgError> {
+        for _ in 0..frames.len() {
+            guard.exit();
+        }
+        Err(err)
+    };
+
+    while let Some(top) = frames.last_mut() {
+        if let Some(task) = top.pending_nodes.pop() {
+            let (nid, cur_tf, depth) = match task {
+                ClipTask::PopUse => {
+                    top.use_cycle.pop();
+                    continue;
                 }
-                return Err(SvgError::new("SVG clipPath nesting is too deep"));
+                ClipTask::Node { nid, cur_tf, depth } => (nid, cur_tf, depth),
+            };
+            if let Err(e) = budget.charge_nodes(1) {
+                return unwind_err(&frames, guard, e);
+            }
+            if depth > budget.max_xml_depth {
+                return unwind_err(&frames, guard, SvgError::new("SVG clipPath nesting is too deep"));
             }
             let Some((NsKind::Svg, tag)) = owned.doc.element_tag(nid) else {
                 continue;
             };
+            if owned
+                .doc
+                .attr(nid, "display")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+            {
+                continue;
+            }
             let mut ntf = cur_tf;
             if let Some(ts) = owned.doc.attr(nid, "transform") {
                 ntf = concat_tf(ntf, parse_transform(ts));
@@ -309,6 +389,7 @@ pub(crate) fn build_clip_plan(
                 if let Some(href) = owned.doc.href(nid)
                     && let Some(tid) = href.trim().strip_prefix('#')
                     && let Some(target) = owned.defs.get(tid)
+                    && !top.use_cycle.contains(&target)
                 {
                     let ux = owned
                         .doc
@@ -320,11 +401,13 @@ pub(crate) fn build_clip_plan(
                         .attr(nid, "y")
                         .and_then(Length::parse)
                         .map_or(0.0, |l| l.resolve(vp[1], font_size));
-                    stack.push((
-                        target,
-                        concat_tf(ntf, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy)),
-                        depth + 1,
-                    ));
+                    top.use_cycle.push(target);
+                    top.pending_nodes.push(ClipTask::PopUse);
+                    top.pending_nodes.push(ClipTask::Node {
+                        nid: target,
+                        cur_tf: concat_tf(ntf, Transform::new(1.0, 0.0, 0.0, 1.0, ux, uy)),
+                        depth: depth + 1,
+                    });
                 }
                 continue;
             }
@@ -333,40 +416,74 @@ pub(crate) fn build_clip_plan(
                     Some("evenodd") => crate::aaa::Rule::EvenOdd,
                     _ => crate::aaa::Rule::NonZero,
                 };
-                shapes.push(ClipShape {
+                let pb = p.bounds();
+                let shape_bbox = [pb.left(), pb.top(), pb.right(), pb.bottom()];
+                let shape_idx = top.shapes.len();
+                let content_base = top.content_base_ctm;
+                top.shapes.push(ClipShape {
                     path: p,
                     ctm: ntf,
                     rule,
+                    child_clip: None,
                 });
+                if let Some(child_clip_id) = owned.doc.attr(nid, "clip-path").and_then(parse_url_ref) {
+                    let child_owner_ctm = concat_tf(content_base, ntf);
+                    match make_frame(
+                        child_clip_id,
+                        child_owner_ctm,
+                        Some(shape_bbox),
+                        ClipAttach::ShapeChildClip { shape_idx },
+                        budget,
+                        guard,
+                    ) {
+                        Ok(Some(child_frame)) => frames.push(child_frame),
+                        Ok(None) => {}
+                        Err(e) => return unwind_err(&frames, guard, e),
+                    }
+                }
             }
+            continue;
         }
 
-        cur_id = owned
-            .doc
-            .attr(cnode, "clip-path")
-            .and_then(parse_url_ref)
-            .map(Into::into);
+        if !top.parent_done {
+            top.parent_done = true;
+            if let Some(pid) = top.parent_clip_id.take() {
+                let o_ctm = top.owner_ctm;
+                let o_bbox = top.owner_bbox;
+                match make_frame(&pid, o_ctm, o_bbox, ClipAttach::ParentClip, budget, guard) {
+                    Ok(Some(parent_frame)) => frames.push(parent_frame),
+                    Ok(None) => {}
+                    Err(e) => return unwind_err(&frames, guard, e),
+                }
+            }
+            continue;
+        }
 
-        chain.push(ClipPlan {
-            shapes,
-            units,
-            clip_tf,
-            owner_ctm,
-            owner_bbox,
-            parent_clip: None,
-        });
-    }
-
-    for _ in 0..entered {
+        let done = frames.pop().expect("clip frame");
         guard.exit();
+        let plan = ClipPlan {
+            shapes: done.shapes,
+            units: done.units,
+            clip_tf: done.clip_tf,
+            owner_ctm: done.owner_ctm,
+            owner_bbox: done.owner_bbox,
+            parent_clip: done.parent_clip,
+        };
+        match done.attach {
+            ClipAttach::Root => return Ok(Some(plan)),
+            ClipAttach::ParentClip => {
+                if let Some(parent) = frames.last_mut() {
+                    parent.parent_clip = Some(Box::new(plan));
+                }
+            }
+            ClipAttach::ShapeChildClip { shape_idx } => {
+                if let Some(parent) = frames.last_mut() {
+                    parent.shapes[shape_idx].child_clip = Some(Box::new(plan));
+                }
+            }
+        }
     }
-
-    let mut acc: Option<ClipPlan> = None;
-    while let Some(mut plan) = chain.pop() {
-        plan.parent_clip = acc.map(Box::new);
-        acc = Some(plan);
-    }
-    Ok(acc)
+    Ok(None)
 }
 
 /// Resolves `<mask>` metadata for one level (entering `guard` on success; caller pops `guard` when
@@ -459,13 +576,14 @@ pub(crate) fn charge_text_subtree_budgets(
     doc: &XmlDoc,
     defs: &DefsTable,
     root: NodeId,
+    sub_depth: usize,
     budget: &mut CompileBudget,
 ) -> Result<(), SvgError> {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         match &doc.node(id).kind {
             crate::xml::NodeKind::Text(t) => {
-                budget.charge_text_bytes(t.len())?;
+                budget.charge_text_bytes_at_depth(t.len(), sub_depth)?;
             }
             crate::xml::NodeKind::Element { ns, tag, .. } => {
                 if *ns == NsKind::Svg && tag.as_ref() == "tref" {
@@ -478,6 +596,9 @@ pub(crate) fn charge_text_subtree_budgets(
                         0
                     };
                     budget.charge_tref(bytes)?;
+                    if sub_depth > 0 {
+                        budget.charge_text_bytes_at_depth(bytes, sub_depth)?;
+                    }
                 }
                 for child in doc.children(id) {
                     stack.push(child);

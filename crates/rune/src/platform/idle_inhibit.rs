@@ -178,7 +178,7 @@ fn acquire_platform(
         }
         #[cfg(all(target_os = "linux", feature = "dbus", x11))]
         {
-            let app = crate::tooling::app_id().unwrap_or("rune");
+            let app = crate::app::app_id().unwrap_or("rune");
             return x11::X11Guard::acquire(app, reason)
                 .map(PlatformGuard::X11)
                 .map_err(str::to_owned);

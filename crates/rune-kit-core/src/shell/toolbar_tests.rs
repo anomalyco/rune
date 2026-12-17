@@ -1,4 +1,4 @@
-use rune::accesskit::Action;
+use rune::a11y::Action;
 use rune::render::{Kind, unpack_fade};
 use rune::{Color, Cx, Direction, ElementInfo, Env, Runtime, TitlebarAction, col, el, row, text};
 

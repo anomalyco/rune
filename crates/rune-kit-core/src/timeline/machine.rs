@@ -189,8 +189,8 @@ pub fn step_timeline_phase(phase: &mut TimelinePhase, event: TimelineEvent) -> E
 
         (_, TimelineEvent::BgDown { scroll_frame, scroll_y }) => {
             *phase = TimelinePhase::Panning {
-                initial_scroll_frame: scroll_frame,
-                initial_scroll_y: scroll_y,
+                initial_scroll_frame: if scroll_frame.is_finite() { scroll_frame.max(0.0) } else { 0.0 },
+                initial_scroll_y: if scroll_y.is_finite() { scroll_y.max(0.0) } else { 0.0 },
                 travel: [0.0, 0.0],
                 moved: false,
             };
@@ -200,7 +200,11 @@ pub fn step_timeline_phase(phase: &mut TimelinePhase, event: TimelineEvent) -> E
             TimelinePhase::Panning { initial_scroll_frame, initial_scroll_y, travel, moved },
             TimelineEvent::BgMove { travel: next },
         ) => {
-            if next == travel || (!moved && next[0].hypot(next[1]) < DRAG_THRESHOLD) {
+            if !next[0].is_finite()
+                || !next[1].is_finite()
+                || next == travel
+                || (!moved && next[0].hypot(next[1]) < DRAG_THRESHOLD)
+            {
                 *phase = TimelinePhase::Panning {
                     initial_scroll_frame,
                     initial_scroll_y,
@@ -264,6 +268,18 @@ pub fn step_timeline_phase(phase: &mut TimelinePhase, event: TimelineEvent) -> E
             },
             TimelineEvent::ClipMove { travel_px, raw_delta_f64, target_track_id, alt_bypass },
         ) => {
+            if !travel_px[0].is_finite() || !travel_px[1].is_finite() || !raw_delta_f64.is_finite() {
+                *phase = TimelinePhase::DraggingClip {
+                    tx_id,
+                    kind,
+                    anchor_frame,
+                    anchor_px,
+                    snapshot,
+                    preview,
+                    moved,
+                };
+                return Effects::none();
+            }
             let now_moved = moved || travel_px[0].hypot(travel_px[1]) >= DRAG_THRESHOLD;
             if let (TimelineDragKind::Move { target_track_id: dst, .. }, Some(next_track)) =
                 (&mut kind, target_track_id.as_ref())

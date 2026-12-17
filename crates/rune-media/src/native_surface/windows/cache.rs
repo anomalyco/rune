@@ -8,16 +8,15 @@ use super::copy::{self, CachedSourceTextures};
 use super::format;
 use super::shared::{SharedSource, SharedTexture};
 use crate::native_surface::Format;
-use ::windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
-use ::windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Fence, ID3D12Resource,
+use rune_gpu::win_com::{
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, DxWrapper, ID3D12Device, ID3D12Fence, ID3D12Resource,
+    wide_nul,
 };
-use ::windows::core::{HSTRING, Interface};
+use rune_win32::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use rune_gpu::hal::api::Dx12;
 
 /// How many opened textures and fences an importer keeps across active surfaces (matches 5-slot
 /// producer rings plus 1 spare slot without pinning 16 full-resolution WDDM shared commits).
@@ -294,34 +293,35 @@ impl Importer {
         Ok(fence)
     }
 
-    fn open<T: Interface>(&self, name: &str) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for the calls below.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
+    fn open<T: DxWrapper>(&self, name: &str) -> Result<T, String> {
+        let device: &ID3D12Device = self
+            .device
+            .try_raw_d3d12_device()
+            .ok_or("shared textures need Rune's D3D12 backend")?;
+        let wide = wide_nul(name);
         // SAFETY: opens a named shared object; the handle is closed once the object holds its
         // own reference.
         let handle: HANDLE =
-            unsafe { device.OpenSharedHandleByName(&HSTRING::from(name), GENERIC_ALL.0) }
+            unsafe { device.OpenSharedHandleByName(wide.as_ptr(), GENERIC_ALL) }
                 .map_err(|e| open_shared_err(name, &e))?;
         let mut object: Option<T> = None;
         // SAFETY: `handle` is the live handle opened above; `object` receives a new reference.
         let opened = unsafe { device.OpenSharedHandle(handle, &mut object) };
         // SAFETY: `handle` is ours and closed once; the opened object keeps the resource alive.
-        unsafe { CloseHandle(handle) }.ok();
+        unsafe { CloseHandle(handle) };
         opened.map_err(|e| open_shared_err(name, &e))?;
         object.ok_or_else(|| open_shared_err(name, &"no object"))
     }
 
-    fn open_handle<T: Interface>(&self, handle: &OwnedHandle) -> Result<T, String> {
-        // SAFETY: only the raw device is borrowed, for `OpenSharedHandle`.
-        let hal = unsafe { self.device.as_hal::<Dx12>() }
-            .ok_or("shared textures need wgpu's D3D12 backend")?;
-        let device: &ID3D12Device = hal.raw_device();
+    fn open_handle<T: DxWrapper>(&self, handle: &OwnedHandle) -> Result<T, String> {
+        let device: &ID3D12Device = self
+            .device
+            .try_raw_d3d12_device()
+            .ok_or("shared textures need Rune's D3D12 backend")?;
         let mut object: Option<T> = None;
         // SAFETY: `handle` is a live kernel handle owned by `OwnedHandle`; `OpenSharedHandle`
         // takes its own internal reference on success and does not close `handle`.
-        unsafe { device.OpenSharedHandle(HANDLE(handle.as_raw_handle()), &mut object) }
+        unsafe { device.OpenSharedHandle(handle.as_raw_handle(), &mut object) }
             .map_err(|e| format!("open shared NT handle: {e}"))?;
         object.ok_or_else(|| "open shared NT handle: no object".into())
     }

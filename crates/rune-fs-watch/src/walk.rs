@@ -1,0 +1,532 @@
+//! Iterative, stack-based directory walker with optional deterministic sorting, depth bounds,
+//! entry pruning, and symlink cycle detection.
+
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::iter::FusedIterator;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// Default maximum directory descent depth when `follow_links(true)` is enabled on non-Unix
+/// platforms (which do not expose `(dev, ino)` in `std::fs::Metadata`).
+pub const DEFAULT_MAX_FOLLOW_DEPTH: usize = 64;
+
+/// Builder configuring a recursive, iterative directory traversal.
+#[derive(Debug, Clone)]
+pub struct WalkDir {
+    root: PathBuf,
+    min_depth: usize,
+    max_depth: Option<usize>,
+    follow_links: bool,
+    sort: bool,
+    max_follow_depth: usize,
+}
+
+impl WalkDir {
+    /// Creates a walker starting at `root` (depth `0`).
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self::new_inner(root.as_ref().to_path_buf())
+    }
+
+    fn new_inner(root: PathBuf) -> Self {
+        Self {
+            root,
+            min_depth: 0,
+            max_depth: None,
+            follow_links: false,
+            sort: false,
+            max_follow_depth: DEFAULT_MAX_FOLLOW_DEPTH,
+        }
+    }
+
+    /// Sets the minimum depth (inclusive) of yielded entries. Depth `0` is `root`.
+    pub fn min_depth(mut self, depth: usize) -> Self {
+        self.min_depth = depth;
+        self
+    }
+
+    /// Sets the maximum depth (inclusive) of yielded entries and directory descent.
+    pub fn max_depth(mut self, depth: usize) -> Self {
+        self.max_depth = Some(depth);
+        self
+    }
+
+    /// Controls whether symbolic links are followed during traversal (default `false`).
+    ///
+    /// On Unix, cycles are detected by tracking active ancestor `(dev, ino)` pairs. On other
+    /// platforms (including Windows), descent is bounded by [`Self::max_follow_depth`].
+    pub fn follow_links(mut self, yes: bool) -> Self {
+        self.follow_links = yes;
+        self
+    }
+
+    /// Controls whether each directory's entries are sorted deterministically by file name
+    /// (default `false`).
+    pub fn sorted(mut self, yes: bool) -> Self {
+        self.sort = yes;
+        self
+    }
+
+    /// Enables deterministic file-name sorting (equivalent to `self.sorted(true)`).
+    pub fn sort_by_file_name(self) -> Self {
+        self.sorted(true)
+    }
+
+    /// Sets the fallback depth cap used when [`Self::follow_links`] is `true` on non-Unix targets.
+    pub fn max_follow_depth(mut self, depth: usize) -> Self {
+        self.max_follow_depth = depth;
+        self
+    }
+
+    /// Returns a filtering iterator that skips descending into directories rejected by `predicate`.
+    pub fn filter_entry<P>(self, predicate: P) -> FilterEntry<P>
+    where
+        P: FnMut(&DirEntry) -> bool,
+    {
+        self.into_iter().filter_entry(predicate)
+    }
+}
+
+impl IntoIterator for WalkDir {
+    type Item = io::Result<DirEntry>;
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        IntoIter {
+            root: Some(self.root),
+            deferred_dir: None,
+            stack: Vec::new(),
+            last_error_path: None,
+            #[cfg(unix)]
+            ancestors: Vec::new(),
+            min_depth: self.min_depth,
+            max_depth: self.max_depth,
+            follow_links: self.follow_links,
+            sort: self.sort,
+            #[cfg_attr(unix, allow(dead_code))]
+            max_follow_depth: self.max_follow_depth,
+        }
+    }
+}
+
+/// A single entry yielded by [`WalkDir`].
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    path: PathBuf,
+    file_type: fs::FileType,
+    depth: usize,
+    is_symlink: bool,
+    follow_links: bool,
+}
+
+impl DirEntry {
+    /// Returns the full path of this entry.
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Consumes this entry and returns its owned [`PathBuf`].
+    #[inline]
+    pub fn into_path(self) -> PathBuf {
+        self.path
+    }
+
+    /// Returns the final component of this entry's path, or the full path for filesystem roots.
+    #[inline]
+    pub fn file_name(&self) -> &OsStr {
+        self.path
+            .file_name()
+            .unwrap_or_else(|| self.path.as_os_str())
+    }
+
+    /// Returns the cached [`fs::FileType`] for this entry.
+    ///
+    /// When `follow_links(true)` is enabled and this entry is a symlink, this reflects the target.
+    #[inline]
+    pub fn file_type(&self) -> fs::FileType {
+        self.file_type
+    }
+
+    /// Returns the depth of this entry relative to the traversal root (`0` for the root itself).
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Returns `true` when the directory entry itself is a symbolic link, even if followed.
+    #[inline]
+    pub fn path_is_symlink(&self) -> bool {
+        self.is_symlink
+    }
+
+    /// Queries metadata for this entry (following symlinks only if `follow_links(true)` was set).
+    pub fn metadata(&self) -> io::Result<fs::Metadata> {
+        if self.follow_links {
+            fs::metadata(&self.path)
+        } else {
+            fs::symlink_metadata(&self.path)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingDir {
+    path: PathBuf,
+    depth: usize,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+enum FrameEntries {
+    Stream(fs::ReadDir),
+    Sorted(std::vec::IntoIter<io::Result<fs::DirEntry>>),
+}
+
+impl fmt::Debug for FrameEntries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stream(_) => f.write_str("Stream(..)"),
+            Self::Sorted(iter) => f
+                .debug_tuple("Sorted")
+                .field(&iter.as_slice().len())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Frame {
+    dir_path: PathBuf,
+    depth: usize,
+    entries: FrameEntries,
+    #[cfg(unix)]
+    has_ancestor: bool,
+}
+
+/// Iterative depth-first iterator produced by [`WalkDir::into_iter`].
+#[derive(Debug)]
+pub struct IntoIter {
+    root: Option<PathBuf>,
+    deferred_dir: Option<PendingDir>,
+    stack: Vec<Frame>,
+    last_error_path: Option<PathBuf>,
+    #[cfg(unix)]
+    ancestors: Vec<(u64, u64)>,
+    min_depth: usize,
+    max_depth: Option<usize>,
+    follow_links: bool,
+    sort: bool,
+    #[cfg_attr(unix, allow(dead_code))]
+    max_follow_depth: usize,
+}
+
+impl IntoIter {
+    /// Skips descending into the directory that was most recently yielded, or skips remaining
+    /// siblings in the current directory if the most recently yielded entry was not a directory
+    /// scheduled for descent.
+    pub fn skip_current_dir(&mut self) {
+        if self.deferred_dir.take().is_some() {
+            return;
+        }
+        if let Some(frame) = self.stack.pop() {
+            self.pop_ancestor(frame);
+        }
+    }
+
+    /// Returns the path associated with the most recent `Err` yielded by `next()`.
+    #[inline]
+    pub(crate) fn last_error_path(&self) -> Option<&Path> {
+        self.last_error_path.as_deref()
+    }
+
+    /// Wraps this iterator so directories rejected by `predicate` are neither yielded nor opened.
+    pub fn filter_entry<P>(self, predicate: P) -> FilterEntry<P>
+    where
+        P: FnMut(&DirEntry) -> bool,
+    {
+        FilterEntry {
+            iter: self,
+            predicate,
+        }
+    }
+
+    #[inline]
+    fn should_descend(&self, depth: usize, file_type: fs::FileType, is_symlink: bool) -> bool {
+        let is_traversable = file_type.is_dir() && (self.follow_links || !is_symlink);
+        is_traversable && self.max_depth.is_none_or(|limit| depth < limit)
+    }
+
+    #[cfg(unix)]
+    fn pop_ancestor(&mut self, frame: Frame) {
+        if frame.has_ancestor {
+            self.ancestors.pop();
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn pop_ancestor(&mut self, _frame: Frame) {}
+
+    fn open_pending(&mut self, pending: PendingDir) -> io::Result<Frame> {
+        #[cfg(unix)]
+        let ancestor_id = if self.follow_links {
+            let id = match pending.dev_ino {
+                Some(id) => id,
+                None => {
+                    let meta = fs::metadata(&pending.path)?;
+                    (meta.dev(), meta.ino())
+                }
+            };
+            if self.ancestors.contains(&id) {
+                return Err(io::Error::other(format!(
+                    "symlink loop detected at {}",
+                    pending.path.display()
+                )));
+            }
+            Some(id)
+        } else {
+            None
+        };
+
+        #[cfg(not(unix))]
+        if self.follow_links && pending.depth > self.max_follow_depth {
+            return Err(io::Error::other(format!(
+                "symlink depth limit ({}) exceeded at {}",
+                self.max_follow_depth,
+                pending.path.display()
+            )));
+        }
+
+        let rd = fs::read_dir(&pending.path)?;
+        let entries = if self.sort {
+            let mut items: Vec<io::Result<fs::DirEntry>> = rd.collect();
+            items.sort_by(cmp_read_dir_result);
+            FrameEntries::Sorted(items.into_iter())
+        } else {
+            FrameEntries::Stream(rd)
+        };
+
+        #[cfg(unix)]
+        let has_ancestor = if let Some(id) = ancestor_id {
+            self.ancestors.push(id);
+            true
+        } else {
+            false
+        };
+
+        Ok(Frame {
+            dir_path: pending.path,
+            depth: pending.depth,
+            entries,
+            #[cfg(unix)]
+            has_ancestor,
+        })
+    }
+
+    fn resolve_root(&mut self, root_path: PathBuf) -> io::Result<Option<DirEntry>> {
+        let sym_meta = fs::symlink_metadata(&root_path)?;
+        let is_symlink = sym_meta.file_type().is_symlink();
+        let (file_type, meta) = if self.follow_links && is_symlink {
+            let target = fs::metadata(&root_path)?;
+            (target.file_type(), target)
+        } else {
+            (sym_meta.file_type(), sym_meta)
+        };
+
+        #[cfg(unix)]
+        let dev_ino = Some((meta.dev(), meta.ino()));
+        #[cfg(not(unix))]
+        let _ = meta;
+
+        if self.should_descend(0, file_type, is_symlink) {
+            self.deferred_dir = Some(PendingDir {
+                path: root_path.clone(),
+                depth: 1,
+                #[cfg(unix)]
+                dev_ino,
+            });
+        }
+
+        if self.min_depth == 0 {
+            Ok(Some(DirEntry {
+                path: root_path,
+                file_type,
+                depth: 0,
+                is_symlink,
+                follow_links: self.follow_links,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn resolve_child(
+        &mut self,
+        raw: &fs::DirEntry,
+        path: PathBuf,
+        depth: usize,
+    ) -> io::Result<Option<DirEntry>> {
+        let raw_type = raw.file_type()?;
+        let is_symlink = raw_type.is_symlink();
+
+        #[cfg(unix)]
+        let (file_type, dev_ino) = if self.follow_links && is_symlink {
+            let target = fs::metadata(&path)?;
+            (target.file_type(), Some((target.dev(), target.ino())))
+        } else {
+            (raw_type, None)
+        };
+
+        #[cfg(not(unix))]
+        let file_type = if self.follow_links && is_symlink {
+            fs::metadata(&path)?.file_type()
+        } else {
+            raw_type
+        };
+
+        if self.should_descend(depth, file_type, is_symlink) {
+            self.deferred_dir = Some(PendingDir {
+                path: path.clone(),
+                depth: depth.saturating_add(1),
+                #[cfg(unix)]
+                dev_ino,
+            });
+        }
+
+        if depth >= self.min_depth {
+            Ok(Some(DirEntry {
+                path,
+                file_type,
+                depth,
+                is_symlink,
+                follow_links: self.follow_links,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl Iterator for IntoIter {
+    type Item = io::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.last_error_path = None;
+        loop {
+            if let Some(pending) = self.deferred_dir.take() {
+                let err_path = pending.path.clone();
+                match self.open_pending(pending) {
+                    Ok(frame) => self.stack.push(frame),
+                    Err(err) => {
+                        self.last_error_path = Some(err_path);
+                        return Some(Err(err));
+                    }
+                }
+            }
+
+            if let Some(root_path) = self.root.take() {
+                let err_path = root_path.clone();
+                match self.resolve_root(root_path) {
+                    Ok(Some(entry)) => return Some(Ok(entry)),
+                    Ok(None) => continue,
+                    Err(err) => {
+                        self.last_error_path = Some(err_path);
+                        return Some(Err(err));
+                    }
+                }
+            }
+
+            let (depth, next_item) = {
+                let frame = self.stack.last_mut()?;
+                let item = match &mut frame.entries {
+                    FrameEntries::Stream(rd) => rd.next(),
+                    FrameEntries::Sorted(iter) => iter.next(),
+                };
+                (frame.depth, item)
+            };
+
+            let Some(raw_result) = next_item else {
+                if let Some(popped) = self.stack.pop() {
+                    self.pop_ancestor(popped);
+                }
+                continue;
+            };
+
+            let raw = match raw_result {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.last_error_path = self.stack.last().map(|f| f.dir_path.clone());
+                    return Some(Err(err));
+                }
+            };
+            let path = raw.path();
+            let err_path = path.clone();
+            match self.resolve_child(&raw, path, depth) {
+                Ok(Some(entry)) => return Some(Ok(entry)),
+                Ok(None) => continue,
+                Err(err) => {
+                    self.last_error_path = Some(err_path);
+                    return Some(Err(err));
+                }
+            }
+        }
+    }
+}
+
+impl FusedIterator for IntoIter {}
+
+/// Iterator adapter created by [`WalkDir::filter_entry`] or [`IntoIter::filter_entry`].
+///
+/// Directories for which the predicate returns `false` are never opened or traversed.
+pub struct FilterEntry<P> {
+    iter: IntoIter,
+    predicate: P,
+}
+
+impl<P> fmt::Debug for FilterEntry<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilterEntry")
+            .field("iter", &self.iter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P> Iterator for FilterEntry<P>
+where
+    P: FnMut(&DirEntry) -> bool,
+{
+    type Item = io::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.iter.next()? {
+                Ok(entry) => {
+                    if (self.predicate)(&entry) {
+                        return Some(Ok(entry));
+                    }
+                    // Drop only the deferred descent for this rejected entry; never pop its
+                    // parent frame (e.g. when a rejected directory sits at `max_depth`).
+                    self.iter.deferred_dir = None;
+                }
+                Err(err) => return Some(Err(err)),
+            }
+        }
+    }
+}
+
+impl<P> FusedIterator for FilterEntry<P> where P: FnMut(&DirEntry) -> bool {}
+
+fn cmp_read_dir_result(a: &io::Result<fs::DirEntry>, b: &io::Result<fs::DirEntry>) -> Ordering {
+    match (a, b) {
+        (Ok(left), Ok(right)) => left.file_name().cmp(&right.file_name()),
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => Ordering::Equal,
+    }
+}

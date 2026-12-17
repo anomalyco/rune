@@ -3,7 +3,16 @@
 //! `createImageBitmap` otherwise) off the main thread, and the straight RGBA lands through the
 //! same mip path as `ImageCache::rgba`. On native a URL without a scheme is a path and a `file:`
 //! URL names one; both load like `ImageCache::file`.
-use super::{Image, ImageCache, ImageError, Input, icon_pixels};
+pub(crate) mod bitmap;
+mod path;
+
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(unused_imports))]
+pub(crate) use path::file_path;
+pub(crate) use path::is_unc_or_device_path;
+
+use super::{Image, ImageCache, Input, icon_pixels};
+#[cfg(any(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+use super::ImageError;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
 use super::Decoded;
 #[cfg(any(test, all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser")))]
@@ -42,10 +51,13 @@ extern "C" {
     /// Aborts an in-flight `fetchBytes` request registered under `cancel_id`, if still active.
     #[wasm_bindgen(js_name = cancelFetch)]
     pub(crate) fn cancel_fetch(cancel_id: u32);
-    /// Resolves to `[width, height, Uint8Array]`, straight sRGB RGBA the browser decoded from
-    /// encoded image bytes (PNG, JPEG, GIF's first frame, WebP, BMP, ICO, AVIF, JPEG XL).
-    #[wasm_bindgen(js_name = decodeImage)]
-    fn decode_image(
+    /// Resolves to `[width, height, bitmapId, Uint8Array | null]`. When `allow_bitmap` is true
+    /// (provably opaque still) and either side is over 512 px, the image stays registered as a
+    /// live `ImageBitmap` (`bitmapId != 0`, fourth slot `null`) for zero-readback
+    /// `copyExternalImageToTexture` uploads; otherwise returns straight sRGB RGBA (`bitmapId == 0`,
+    /// fourth slot `Uint8Array`).
+    #[wasm_bindgen(js_name = decodeStillImage)]
+    fn decode_still_image(
         bytes: &[u8],
         mime: &str,
         max_side: u32,
@@ -53,7 +65,32 @@ extern "C" {
         max_raster_px: u32,
         resize_width: u32,
         resize_height: u32,
+        allow_bitmap: bool,
     ) -> js_sys::Promise;
+    /// Closes and removes a registered `ImageBitmap` returned by `decodeStillImage`.
+    #[wasm_bindgen(js_name = closeBitmap)]
+    fn close_bitmap(id: u32);
+    /// Reads straight-alpha sRGB RGBA8 bytes from live `ImageBitmap` `id` at `(out_w, out_h)`.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
+    #[wasm_bindgen(catch, js_name = readBitmapRgba)]
+    fn read_bitmap_rgba(
+        id: u32,
+        out_w: u32,
+        out_h: u32,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    /// Returns live `ImageBitmap` `id` directly when `(target_w, target_h)` matches its size, or a
+    /// temporary GPU-accelerated 2D canvas blitted to `(target_w, target_h)` when clamped.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
+    #[wasm_bindgen(catch, js_name = acquireBitmapGpuSource)]
+    fn acquire_bitmap_gpu_source(
+        id: u32,
+        target_w: u32,
+        target_h: u32,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    /// Releases any temporary clamped canvas allocated by `acquireBitmapGpuSource`.
+    #[cfg_attr(target_feature = "atomics", allow(dead_code))]
+    #[wasm_bindgen(js_name = releaseBitmapGpuSource)]
+    fn release_bitmap_gpu_source();
     /// Resolves to `[session, frameCount, repetitionCount]` via WebCodecs `ImageDecoder`, or
     /// `null` when unavailable, unsupported, or single-frame.
     #[wasm_bindgen(js_name = openAnimatedDecoder)]
@@ -464,24 +501,79 @@ pub(super) async fn decode_and_land_in_browser(
     if !keep_going() {
         return None;
     }
+    // Restrict the zero-readback `ImageBitmap` fast path to provably opaque stills on
+    // single-realm (`not(target_feature = "atomics")`) wasm32:
+    // - Rune's `Mip` contract uses linear-light premultiplication (`srgb_encode(C_linear * A)`),
+    //   whereas browser `copyExternalImageToTexture` premultiplies in encoded sRGB (identical only
+    //   when `A == 1.0` everywhere).
+    // - Under `+atomics`, each Web Worker owns an independent JS `liveBitmaps` module realm, so
+    //   disabling `allowBitmap` avoids leaking bitmaps dropped on another worker.
+    #[cfg(not(target_feature = "atomics"))]
+    let proven_opaque = bitmap::header_proven_opaque(bytes);
+    #[cfg(target_feature = "atomics")]
+    let proven_opaque = false;
     let max_source_side = if max_raster_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (rw, rh) = resize_target.unwrap_or((0, 0));
-    let fetched = match browser_reply(
+    let still = match browser_still_reply(
         label,
-        decode_image(bytes, mime, limits.max_side(), max_source_side, max_raster_px.unwrap_or(0), rw, rh),
+        decode_still_image(
+            bytes,
+            mime,
+            limits.max_side(),
+            max_source_side,
+            max_raster_px.unwrap_or(0),
+            rw,
+            rh,
+            proven_opaque,
+        ),
     )
     .await
     {
-        Ok(fetched) => fetched,
+        Ok(still) => still,
         Err(e) => return Some(Err(e)),
     };
-    if !keep_going() {
-        return None;
+    match still {
+        StillReply::Bitmap(w, h, id) => {
+            #[cfg(target_feature = "atomics")]
+            {
+                let _ = (w, h);
+                close_bitmap(id.get());
+                return Some(Err(ImageError(format!("{label}: bitmap fast path is disabled with wasm atomics"))));
+            }
+            #[cfg(not(target_feature = "atomics"))]
+            {
+                if !proven_opaque {
+                    close_bitmap(id.get());
+                    return Some(Err(ImageError(format!("{label}: bitmap fast path requires proven-opaque image"))));
+                }
+                // Wrap immediately so dropping on cancellation or budget failure closes the bitmap.
+                let web_bitmap = bitmap::WebBitmap::new(w, h, id, !limits.mips());
+                if !keep_going() {
+                    return None;
+                }
+                if w == 0 || h == 0 || !limits.fits(w, h, 4) {
+                    return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
+                }
+                Some(Ok(Decoded {
+                    mips: crate::MipChain::from_web_bitmap(web_bitmap),
+                    blocks: None,
+                    motion: None,
+                    intrinsic: None,
+                    gamut: crate::ColorGamut::Srgb,
+                    opaque: true,
+                }))
+            }
+        }
+        StillReply::Rgba(w, h, rgba) => {
+            if !keep_going() {
+                return None;
+            }
+            if !limits.fits(w, h, 4) {
+                return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
+            }
+            land_in_slices(label, Fetched::Rgba(w, h, rgba), 0, max_raster_px, limits, keep_going).await
+        }
     }
-    if let Fetched::Rgba(w, h, _) = &fetched && !limits.fits(*w, *h, 4) {
-        return Some(Err(ImageError(format!("{label}: exceeds pixel budget"))));
-    }
-    land_in_slices(label, fetched, 0, max_raster_px, limits, keep_going).await
 }
 
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
@@ -636,13 +728,25 @@ pub(crate) async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm
     })
 }
 
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-async fn browser_reply(url: &str, promise: js_sys::Promise) -> Result<Fetched, ImageError> {
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+enum StillReply {
+    Bitmap(u32, u32, std::num::NonZeroU32),
+    Rgba(u32, u32, Vec<u8>),
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+async fn browser_still_reply(url: &str, promise: js_sys::Promise) -> Result<StillReply, ImageError> {
     use wasm_bindgen::JsCast;
     let reply: js_sys::Array = js_await(url, promise).await?.unchecked_into();
     let side = |i| reply.get(i).as_f64().unwrap_or(0.0) as u32;
-    let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
-    Ok(Fetched::Rgba(side(0), side(1), bytes))
+    let w = side(0);
+    let h = side(1);
+    let raw_id = reply.get(2).as_f64().unwrap_or(0.0) as u32;
+    if let Some(id) = std::num::NonZeroU32::new(raw_id) {
+        return Ok(StillReply::Bitmap(w, h, id));
+    }
+    let bytes = reply.get(3).unchecked_into::<js_sys::Uint8Array>().to_vec();
+    Ok(StillReply::Rgba(w, h, bytes))
 }
 
 /// Fetches raw bytes from `url` in the browser under `max_bytes` and `FETCH_TIMEOUT_MS`,
@@ -666,100 +770,12 @@ pub(crate) async fn fetch_raw_bytes(
     Ok(reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec())
 }
 
-/// Returns `true` for Windows UNC network paths (`\\host\share`, `//host/share`, mixed
-/// `/\`, `\/`), Win32/NT device paths (`\\.\...`, `\\?\...`, `\??\...`), or reserved DOS
-/// device segments (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`).
-pub(crate) fn is_unc_or_device_path(path: &str) -> bool {
-    let b = path.as_bytes();
-    if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
-        return true;
-    }
-    if b.len() >= 4
-        && matches!(b[0], b'/' | b'\\')
-        && b[1] == b'?'
-        && b[2] == b'?'
-        && matches!(b[3], b'/' | b'\\')
-    {
-        return true;
-    }
-    for seg in path.split(['/', '\\']) {
-        let stem = seg.split('.').next().unwrap_or(seg);
-        if stem.eq_ignore_ascii_case("con")
-            || stem.eq_ignore_ascii_case("prn")
-            || stem.eq_ignore_ascii_case("aux")
-            || stem.eq_ignore_ascii_case("nul")
-            || is_dos_port_device(stem)
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[inline]
-fn is_dos_port_device(stem: &str) -> bool {
-    let b = stem.as_bytes();
-    b.len() == 4
-        && matches!(b[3], b'1'..=b'9')
-        && (b[..3].eq_ignore_ascii_case(b"com") || b[..3].eq_ignore_ascii_case(b"lpt"))
-}
-
-/// The file a native `url` names: a path with no scheme, or a `file:` URL.
-///
-/// Rejects Windows UNC network shares and device paths both bare and in `file:` URLs.
-#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
-pub(crate) fn file_path(url: &str) -> Result<std::path::PathBuf, ImageError> {
-    let scheme = url.split_once(':').map(|(s, _)| s)
-        // A one-letter "scheme" is a Windows drive.
-        .filter(|s| s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic())
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')));
-    let Some(scheme) = scheme else {
-        if is_unc_or_device_path(url) {
-            return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
-        }
-        return Ok(url.into());
-    };
-    let unsupported = || ImageError(format!("{url}: only web fetches URLs; on native fetch the bytes and call ImageCache::load"));
-    if !scheme.eq_ignore_ascii_case("file") { return Err(unsupported()); }
-    let rest = &url[scheme.len() + 1..];
-    let path = match rest.strip_prefix("//") {
-        Some(rest) if rest.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("localhost"))
-            && rest.as_bytes().get(9) == Some(&b'/') => &rest[9..],
-        Some(rest) => rest,
-        None => rest,
-    };
-    if !path.starts_with('/') { return Err(unsupported()); }
-    let path = percent_decode(path).ok_or_else(|| ImageError(format!("{url}: not a valid file URL")))?;
-    if is_unc_or_device_path(&path) {
-        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
-    }
-    // `file:///C:/x` names `C:/x` on Windows.
-    #[cfg(windows)]
-    let path = match path.as_bytes() { [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_owned(), _ => path };
-    #[cfg(windows)]
-    if is_unc_or_device_path(&path) {
-        return Err(ImageError(format!("{url}: UNC and device paths are disallowed")));
-    }
-    Ok(path.into())
-}
-
 /// The bytes of the font file a native `url` names (`App::font_url`).
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn font_file(url: &str) -> Result<Vec<u8>, ImageError> {
     let path = file_path(url)?;
     super::read_regular_file(&path)
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut bytes = s.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' { out.push(b); continue; }
-        let digit = |b: Option<u8>| (b? as char).to_digit(16);
-        out.push((digit(bytes.next())? * 16 + digit(bytes.next())?) as u8);
-    }
-    String::from_utf8(out).ok()
 }
 
 #[cfg(all(test, feature = "png", feature = "icc"))]

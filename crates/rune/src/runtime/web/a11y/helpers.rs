@@ -40,12 +40,17 @@ pub(crate) fn text_transform_name(case: Option<crate::TextCase>) -> Option<&'sta
     }
 }
 
+/// Whether `key` is a valid HTML5 anchor element id: non-empty ASCII letters, digits, `-` and `_`.
+#[inline]
+pub(crate) fn is_anchor_id(key: &str) -> bool {
+    !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize])
+}
+
 /// An element id from a key, for anchors: non-empty ASCII letters, digits, `-` and `_`.
 /// Leading digits are valid HTML5 ids (fragment links match verbatim; CSS selectors escape them).
 pub(crate) fn anchor_id(key: Option<&str>) -> Option<String> {
     let key = key?;
-    let ok = !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize]);
-    ok.then(|| key.to_owned())
+    is_anchor_id(key).then(|| key.to_owned())
 }
 
 /// Strips control characters and CSS/HTML syntax characters from a font family name so it
@@ -148,15 +153,22 @@ impl RuntimeCore {
     /// `El::selectable` text a descendant's `true` reopens selects). Empty outside a page. A
     /// parent always comes before its children.
     pub(crate) fn page_text_selects(&self) -> Vec<bool> {
+        let mut out = Vec::new();
+        self.fill_page_text_selects(&mut out);
+        out
+    }
+
+    /// Reuses `out` to compute [`Self::page_text_selects`] without reallocating across syncs.
+    pub(super) fn fill_page_text_selects(&self, out: &mut Vec<bool>) {
+        out.clear();
         if self.host.page.is_none() {
-            return Vec::new();
+            return;
         }
-        let mut out = vec![false; self.tree.nodes.len()];
+        out.resize(self.tree.nodes.len(), false);
         for (i, n) in self.tree.nodes.iter().enumerate() {
             let inherited = n.parent().is_none_or(|p| out[p]);
             out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
         }
-        out
     }
 
     pub(crate) fn descendant_label(&self, root: usize, end: usize) -> String {

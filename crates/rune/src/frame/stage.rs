@@ -16,6 +16,7 @@ pub use rune_present::timing::fast_paths::FrameFastPaths;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rune_present::timing::fast_paths::PacingFastPathSnapshot;
 pub use rune_present::timing::fast_paths::PaintKeepFastPathSnapshot;
+#[cfg(any(feature = "retained-paint", test))]
 pub use rune_present::timing::fast_paths::PaintKeepMissReason;
 pub use rune_present::timing::fast_paths::PoseFastPathSnapshot;
 pub use rune_present::timing::fast_paths::RemountBlockerCounts;

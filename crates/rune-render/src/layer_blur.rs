@@ -1,6 +1,6 @@
 //! Separable premultiplied Gaussian. Wider kernels use continuously scaled intermediate
 //! resolution; the final reconstruction returns to the layer so composite bindings stay stable.
-use bytemuck::{Pod, Zeroable};
+use bytemuck::Zeroable;
 
 use super::instance::shader_consts;
 
@@ -10,7 +10,7 @@ pub fn sigma(value: f32) -> f32 { rune_paint::layer_blur_sigma(value) }
 const TAPS: usize = shader_consts::LAYER_BLUR_TAPS; // centre + ceil(3 * MAX_SIGMA / 2) pairs; padded for Pod arrays
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 pub struct Uniforms {
     pub meta: [f32; 4], // used width, height, axis (0 horizontal), tap count
     pub mapping: [f32; 4], // output->input scale xy
@@ -23,6 +23,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, mapping) == 16);
     assert!(std::mem::offset_of!(Uniforms, taps) == 32);
 };
+crate::pod::impl_pod_zeroable!(Uniforms { meta: [f32; 4], mapping: [f32; 4], taps: [[f32; 4]; TAPS] });
 
 #[derive(Clone)]
 pub struct Pipeline {
@@ -323,8 +324,8 @@ impl Pipeline {
         Self::new_uncached_inner(device, format)
     }
 
-    /// Internal non-registering builder wired behind `LAYER_EFFECTS_HOOK` so `breaker.rs` never
-    /// statically references `register_layer_effects()` in binaries without layer effects.
+    /// Internal non-registering builder wired behind `LAYER_SHADER_EFFECTS_HOOK` so `breaker.rs`
+    /// never statically references `register_layer_effects()` in binaries without layer blur.
     pub(crate) fn new_uncached_inner(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("gaussian inputs"), entries: &[
@@ -358,10 +359,8 @@ impl Pipeline {
         let precompiled = None;
         #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
         let pipelines = precompiled.unwrap_or_else(|| {
-            crate::dxbc::release_vulkan_ir_after(|| {
-                let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: rune_gpu::ShaderSource::Wgsl(WGSL.into()) });
-                make(&shader, &[&shader; 5], true)
-            })
+            let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: Some("layer gaussian"), source: rune_gpu::ShaderSource::Wgsl(WGSL.into()) });
+            make(&shader, &[&shader; 5], true)
         });
         let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("gaussian linear taps"), mag_filter: rune_gpu::FilterMode::Linear, min_filter: rune_gpu::FilterMode::Linear,

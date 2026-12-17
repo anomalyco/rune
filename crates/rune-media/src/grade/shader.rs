@@ -4,7 +4,6 @@
 use super::lut::{FNV1A_OFFSET_BASIS, fnv1a_update};
 use super::params::CustomPass;
 use super::config::GradeError;
-use bytemuck::{Pod, Zeroable};
 // `PipelineKey` is an internal hash triple: Fx hashing on a trusted key.
 use rune_core::HashMap;
 use std::num::NonZeroU64;
@@ -19,7 +18,7 @@ pub const DEFAULT_MAX_PIPELINES: usize = 128;
 
 /// Shared 80-byte std140/WGSL uniform block used by every built-in and custom grading pass.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PassUniforms {
     pub(crate) v0: [f32; 4],
     pub(crate) v1: [f32; 4],
@@ -36,6 +35,19 @@ const _: () = {
     assert!(std::mem::offset_of!(PassUniforms, v3) == 48);
     assert!(std::mem::offset_of!(PassUniforms, u0) == 64);
 };
+
+impl PassUniforms {
+    #[inline]
+    pub(crate) const fn to_words(&self) -> [u32; 20] {
+        [
+            self.v0[0].to_bits(), self.v0[1].to_bits(), self.v0[2].to_bits(), self.v0[3].to_bits(),
+            self.v1[0].to_bits(), self.v1[1].to_bits(), self.v1[2].to_bits(), self.v1[3].to_bits(),
+            self.v2[0].to_bits(), self.v2[1].to_bits(), self.v2[2].to_bits(), self.v2[3].to_bits(),
+            self.v3[0].to_bits(), self.v3[1].to_bits(), self.v3[2].to_bits(), self.v3[3].to_bits(),
+            self.u0[0], self.u0[1], self.u0[2], self.u0[3],
+        ]
+    }
+}
 
 pub(crate) const UNIFORM_SIZE_BYTES: u64 = std::mem::size_of::<PassUniforms>() as u64;
 
@@ -527,7 +539,8 @@ struct VsOut {
 }
 
 fn compile_module(device: &rune_gpu::Device, label: &str, wgsl: &str) -> rune_gpu::ShaderModule {
-    rune_gpu::register_metal_wgsl_compiler();
+    crate::native_surface::register_builtin_libraries();
+    rune_gpu::register_wgsl_compiler();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
         source: rune_gpu::ShaderSource::Wgsl(wgsl.into()),

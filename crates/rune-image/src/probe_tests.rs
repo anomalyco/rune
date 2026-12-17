@@ -629,7 +629,6 @@ fn bounded_scans_return_unknown_upright_size_on_hostile_metadata() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn probe_matches_decoded_upright_size_and_never_mutates_image_cache() {
-    use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -671,29 +670,24 @@ fn probe_matches_decoded_upright_size_and_never_mutates_image_cache() {
         out
     }
 
-    let rgba = image::RgbaImage::from_pixel(24, 12, image::Rgba([20, 80, 140, 255]));
-    let rgb = image::RgbImage::from_pixel(24, 12, image::Rgb([20, 80, 140]));
+    let rgba = [20u8, 80, 140, 255].repeat(24 * 12);
+    let rgb = [20u8, 80, 140].repeat(24 * 12);
 
     let mut samples: Vec<(&str, Vec<u8>, [u32; 2], [u32; 2], RasterFormat)> = Vec::new();
-    for (name, fmt, raster_fmt) in [
-        ("PNG", image::ImageFormat::Png, RasterFormat::Png),
-        ("GIF", image::ImageFormat::Gif, RasterFormat::Gif),
-        ("WebP", image::ImageFormat::WebP, RasterFormat::Webp),
-        ("BMP", image::ImageFormat::Bmp, RasterFormat::Bmp),
-        ("ICO", image::ImageFormat::Ico, RasterFormat::Ico),
+    for (name, bytes, raster_fmt) in [
+        ("PNG", crate::test_fixtures::encode_png_rgba(24, 12, &rgba, None), RasterFormat::Png),
+        ("GIF", crate::test_fixtures::encode_gif_frames(24, 12, &[(&rgba, 100)], false), RasterFormat::Gif),
+        ("WebP", crate::test_fixtures::encode_webp_rgba(24, 12, &rgba, None), RasterFormat::Webp),
+        ("BMP", crate::test_fixtures::encode_bmp_rgba(24, 12, &rgba), RasterFormat::Bmp),
+        ("ICO", crate::test_fixtures::encode_ico_rgba(24, 12, &rgba), RasterFormat::Ico),
     ] {
-        let mut buf = Cursor::new(Vec::new());
-        rgba.write_to(&mut buf, fmt).unwrap();
-        let bytes = buf.into_inner();
         if name == "PNG" {
             samples.push(("PNG rot90", inject_png_exif(&bytes, 6), [24, 12], [12, 24], RasterFormat::Png));
             samples.push(("PNG rot270", inject_png_exif(&bytes, 8), [24, 12], [12, 24], RasterFormat::Png));
         }
         samples.push((name, bytes, [24, 12], [24, 12], raster_fmt));
     }
-    let mut jpg = Cursor::new(Vec::new());
-    rgb.write_to(&mut jpg, image::ImageFormat::Jpeg).unwrap();
-    let jpg = jpg.into_inner();
+    let jpg = crate::test_fixtures::encode_jpeg_rgb(24, 12, &rgb, 90, None);
     samples.push(("JPEG", jpg.clone(), [24, 12], [24, 12], RasterFormat::Jpeg));
     samples.push(("JPEG rot180", inject_jpeg_exif(&jpg, 3), [24, 12], [24, 12], RasterFormat::Jpeg));
     samples.push(("JPEG rot90", inject_jpeg_exif(&jpg, 6), [24, 12], [12, 24], RasterFormat::Jpeg));

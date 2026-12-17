@@ -6,6 +6,9 @@
 //! bounds checks, PTS sync/clamping, and lifecycle state transitions without an Android emulator.
 
 pub mod bridge;
+mod hls;
+#[cfg(test)]
+mod hls_tests;
 pub(crate) mod state;
 #[cfg(test)]
 mod tests;

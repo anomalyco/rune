@@ -9,14 +9,12 @@ mod interactive;
 mod io;
 mod pipeline;
 
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-
-use serde_json::json;
 
 use crate::CliError;
 use crate::args::usage_fmt;
 use crate::git_rev;
+use crate::json::{json, write_pretty_stdout};
 
 pub use cli_args::PreviewArgs;
 pub(crate) use cli_args::{PREVIEW_HELP, parse_preview};
@@ -50,24 +48,6 @@ const DEFAULT_SCALE: f32 = 2.0;
 const DEFAULT_FONT_PACK: &str = "builtin-inter";
 const DEFAULT_VIRTUAL_CLOCK: &str = "1970-01-01T00:00:00Z";
 
-/// Formats a `{err_prefix}: {err}` failure off the hot path.
-#[cold]
-#[inline(never)]
-fn prefixed_err(err_prefix: &str, err: &dyn std::fmt::Display) -> CliError {
-    CliError::new(format!("{err_prefix}: {err}"))
-}
-
-fn write_json_pretty_stdout(value: &serde_json::Value, err_prefix: &str) -> Result<(), CliError> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, value)
-        .map_err(|e| prefixed_err(err_prefix, &e))?;
-    writer
-        .write_all(b"\n")
-        .and_then(|()| writer.flush())
-        .map_err(|e| prefixed_err(err_prefix, &e))
-}
-
 fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {
     let manifest = load_manifest(bundle_dir).map_err(CliError::new)?;
     verify_bundle_assets(bundle_dir, &manifest).map_err(CliError::new)?;
@@ -84,7 +64,7 @@ fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {
             "interactive_available": manifest.capabilities.interactive_available,
             "requires_jspi": manifest.capabilities.requires_jspi,
         });
-        write_json_pretty_stdout(&payload, "failed to encode JSON output")?;
+        write_pretty_stdout(&payload, "failed to encode JSON output")?;
     } else {
         println!(
             "rune preview: verified {} (story {:?}, {} viewport(s), {} hashed asset(s))",
@@ -342,7 +322,7 @@ fn print_build_summary(
             "oversized_interactive_warning": manifest.interactive.as_ref().is_some_and(|s| s.oversized_warning),
             "asset_count": manifest.assets.len(),
         });
-        write_json_pretty_stdout(&payload, "failed to encode JSON summary")?;
+        write_pretty_stdout(&payload, "failed to encode JSON summary")?;
         return Ok(());
     }
 

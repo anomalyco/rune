@@ -33,6 +33,8 @@ pub(crate) struct IslandControl {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     closed: AtomicBool,
     redraw_requested: AtomicBool,
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    release_surface_buffers: AtomicBool,
     wake: Mutex<Option<crate::Waker>>,
     error: Mutex<Option<String>>,
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -49,6 +51,7 @@ impl IslandControl {
             unmount_requested: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             redraw_requested: AtomicBool::new(false),
+            release_surface_buffers: AtomicBool::new(false),
             wake: Mutex::new(None),
             error: Mutex::new(None),
             on_purge: Mutex::new(None),
@@ -121,6 +124,7 @@ impl IslandControl {
             *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             self.mounted.store(false, Ordering::Release);
             self.closed.store(true, Ordering::Release);
+            self.release_surface_buffers.store(false, Ordering::Release);
             self.run_purge();
         }
     }
@@ -131,6 +135,7 @@ impl IslandControl {
         *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.mounted.store(false, Ordering::Release);
         self.closed.store(true, Ordering::Release);
+        self.release_surface_buffers.store(false, Ordering::Release);
         self.run_purge();
     }
 
@@ -150,6 +155,11 @@ impl IslandControl {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn take_redraw_requested(&self) -> bool {
         self.redraw_requested.swap(false, Ordering::AcqRel)
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn take_release_surface_buffers(&self) -> bool {
+        self.release_surface_buffers.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn notify(&self) {
@@ -236,12 +246,37 @@ impl IslandHandle {
         }
     }
 
+    /// Requests an immediate WebGPU swap-buffer release on this web island's canvas.
+    ///
+    /// When the island is visible and currently holds multiple swap-chain buffers on a WebGPU
+    /// surface, Rune schedules a single uncapped `requestAnimationFrame` that synchronously
+    /// unconfigures, reconfigures, and repaints the canvas to drop spare swap buffers. When the
+    /// island is already hidden, occluded, or zero-sized, its WebGPU surface is unconfigured
+    /// directly without scheduling `requestAnimationFrame`. Safe no-op on native targets, before
+    /// mount, after [`Self::unmount`], on WebGL2 or CPU 2D canvases, on single-buffer surfaces, or
+    /// when `globalThis.RUNE_IDLE_SURFACE_RECONFIGURE` disables release.
+    pub fn release_surface_buffers(&self) {
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            if !self.is_mounted() || self.inner.is_closed() {
+                return;
+            }
+            self.inner.release_surface_buffers.store(true, Ordering::Release);
+            if self.inner.is_closed() {
+                self.inner.release_surface_buffers.store(false, Ordering::Release);
+                return;
+            }
+            self.inner.notify();
+        }
+    }
+
     /// Unmounts this island from its `<canvas>`, releasing its listeners, `ResizeObserver`,
     /// frame wakes, surface, and `[data-rune-a11y]` mirror while leaving sibling islands alive.
     /// Safe to call multiple times or before the island finishes mounting.
     pub fn unmount(&self) {
         self.inner.mounted.store(false, Ordering::Release);
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.release_surface_buffers.store(false, Ordering::Release);
         let first = !self.inner.unmount_requested.swap(true, Ordering::AcqRel);
         self.inner.run_purge();
         if first {
@@ -264,6 +299,7 @@ pub struct WebIsland<S: 'static> {
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
     pub(crate) cpu_first: Option<crate::CpuFirst>,
+    pub(crate) web_idle_surface_reconfigure: Option<Option<std::time::Duration>>,
     pub(crate) click_through_empty: bool,
     pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -281,6 +317,7 @@ impl<S: 'static> WebIsland<S> {
     /// Creates an inline web island that renders `view` into `<canvas id="canvas_id">` while
     /// sharing state `S` with its owning [`crate::App<S>`].
     pub fn new(canvas_id: impl Into<String>, view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        crate::ensure_el_hooks();
         Self {
             canvas_id: canvas_id.into(),
             view,
@@ -288,6 +325,7 @@ impl<S: 'static> WebIsland<S> {
             fit_content_height: false,
             transparent: false,
             cpu_first: None,
+            web_idle_surface_reconfigure: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
@@ -335,6 +373,20 @@ impl<S: 'static> WebIsland<S> {
     /// `<canvas>` element.
     pub fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
         self.cpu_first = Some(mode);
+        self
+    }
+
+    /// Overrides the owning [`crate::App`]'s [`crate::App::web_idle_surface_reconfigure`] idle
+    /// WebGPU swap-buffer reclaim delay for this island.
+    ///
+    /// When unset (the default), inherits the owning app's setting. Automatic idle reconfiguration
+    /// runs only while the window is focused and visible (never on `window.blur`), while hiding or
+    /// occluding the tab unconfigures immediately. Pass `Some(duration)` to set a custom idle
+    /// delay, or `None` (or `Some(Duration::ZERO)`) to opt this island out of automatic idle
+    /// reconfiguration while keeping [`IslandHandle::release_surface_buffers`] available. Ignored
+    /// on WebGL2, CPU 2D canvases, and native targets.
+    pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
+        self.web_idle_surface_reconfigure = Some(after.filter(|d| !d.is_zero()));
         self
     }
 

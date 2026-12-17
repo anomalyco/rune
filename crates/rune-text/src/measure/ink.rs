@@ -7,11 +7,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
-use zeno::{Command, Format, Mask, Origin, Placement, Scratch, Vector};
+use rune_svg::aaa::{Mask, Scratch};
+use rune_svg::{Command, Format, Origin, Placement, Vector};
 
 use super::super::Face;
 use super::with_text;
@@ -191,14 +192,14 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
         let mut mask = Vec::new();
         for line in layout.lines() {
             for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                let PositionedItem::GlyphRun(run) = item else { continue };
                 let face = Face::of(&run, &mut coords);
-                let shift_x = crate::layout::mono_cells::center_shift_px(run.style().brush.0, face.size);
+                let shift_x = run.mono_shift_px();
                 let Ok(font) = FontRef::from_index(face.font.data.as_ref(), face.font.index) else { continue };
                 let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
                 let outlines = font.outline_glyphs();
-                let mut x = run.offset();
-                for g in run.glyphs() {
+                let mut glyphs = run.positioned_glyphs();
+                while let Some((x, g)) = glyphs.next_with_pen() {
                     let (pen_x, pen_y) = (x + (g.x + shift_x), face.baseline + g.y);
                     let color = crate::raster::colr::rasterize_rgba(&font, g.id, face.size, &coords)
                         .or_else(|| crate::raster::bitmap::rasterize_color_rgba(&font, g.id, face.size));
@@ -209,18 +210,14 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
                         let mut pen = InkPen(&mut path);
                         if outline.draw(DrawSettings::unhinted(Size::new(face.size), LocationRef::new(&location)), &mut pen).is_ok() && !path.is_empty() {
                             let offset = Vector::new(pen_x.fract(), 0.0);
-                            mask.clear();
                             let at = Mask::with_scratch(&path[..], &mut scratch)
                                 .format(Format::Alpha)
                                 .origin(Origin::BottomLeft)
                                 .offset(offset)
-                                .render_offset(offset)
-                                .inspect(|fmt, w, h| mask.resize(fmt.buffer_size(w, h), 0))
-                                .render_into(&mut mask[..], None);
+                                .render_into_vec(&mut mask);
                             accumulate(&mut acc, pen_x, pen_y, at, &mask, 1);
                         }
                     }
-                    x += g.advance;
                 }
             }
         }

@@ -1,7 +1,7 @@
 //! Pure per-instance `24 B` compact glyph eligibility classifier matching `shader.wgsl` /
 //! `outline.wgsl`'s gray and LCD atlas mask predicates and omitted-field defaults.
 
-use rune_text::ATLAS_SIZE;
+use rune_paint::atlas::ATLAS_SIZE;
 
 use crate::{Instance, Kind, shader_consts};
 

@@ -14,8 +14,8 @@ mod mac {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use objc2::{class, msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSPoint, NSRect};
+    use rune_objc::runtime::{class_getName, object_getClass};
+    use rune_objc::{AnyObject, BOOL, NO, NSPoint, NSRect, YES, class, from_objc_bool, msg_send};
     use rune::*;
 
     static HOVERED: AtomicBool = AtomicBool::new(false);
@@ -80,7 +80,7 @@ mod mac {
                     modifierFlags: 0usize, timestamp: now, windowNumber: number, context: std::ptr::null::<AnyObject>(),
                     eventNumber: 0isize, clickCount: 1isize, pressure: if kind == 1 { 1.0f32 } else { 0.0f32 }];
                 assert!(!event.is_null());
-                let _: () = msg_send![app, postEvent: event, atStart: false];
+                let _: () = msg_send![app, postEvent: event, atStart: NO];
             }
         });
     }
@@ -95,9 +95,9 @@ mod mac {
                 let count: usize = msg_send![windows, count];
                 for i in 0..count {
                     let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-                    let name = (*w).class().name().to_string_lossy();
-                    let visible: bool = msg_send![w, isVisible];
-                    if visible && name.contains("ToolTip") {
+                    let name = std::ffi::CStr::from_ptr(class_getName(object_getClass(w))).to_string_lossy();
+                    let visible: BOOL = msg_send![w, isVisible];
+                    if from_objc_bool(visible) && name.contains("ToolTip") {
                         let f: NSRect = msg_send![w, frame];
                         return Some([f.origin.x, f.origin.y, f.size.width, f.size.height]);
                     }
@@ -131,7 +131,7 @@ mod mac {
                     // SAFETY: runs on the AppKit main thread (`on_main`) to activate and position the test window.
                     unsafe {
                         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+                        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
                         // Lower left, clear of anything centred on screen.
                         let windows: *mut AnyObject = msg_send![app, windows];
                         let window: *mut AnyObject = msg_send![windows, firstObject];

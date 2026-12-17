@@ -170,18 +170,10 @@ fn virtual_frame_begins_impl(
     }
 }
 
-/// Registers the virtual-list/items subsystem hooks on first virtualized element construction.
-#[inline]
-pub(crate) fn register_virtual() {
-    if VIRTUAL_HOOK.get().is_some() {
-        return;
-    }
-    register_virtual_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_virtual_cold() {
+    rune_render::layers::register_layer_effects();
     VIRTUAL_HOOK.register(VirtualHooks {
         window_tree: window_tree_fn,
         window_tree_inner: window_tree_inner_fn,
@@ -200,7 +192,14 @@ fn register_virtual_cold() {
 /// constructed in this process.
 #[inline(always)]
 pub(in crate::runtime) fn virtuals() -> Option<&'static VirtualHooks> {
-    VIRTUAL_HOOK.get()
+    if let Some(h) = VIRTUAL_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VIRTUAL.load(std::sync::atomic::Ordering::Relaxed) {
+        register_virtual_cold();
+        return VIRTUAL_HOOK.get();
+    }
+    None
 }
 
 #[inline]

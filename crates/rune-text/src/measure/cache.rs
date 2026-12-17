@@ -1,0 +1,505 @@
+//! Bounded thread-local scalar measurement cache for plain [`super::measure`],
+//! [`super::content_widths`], and [`super::advance`] queries.
+//!
+//! Entries are keyed by a collision-verified hash of `(kind, text, style, max_width, options)`
+//! and scoped to either a shared non-isolated `TextSystem`'s collection + mutation epoch +
+//! shaping configuration (so sibling runtimes sharing default fonts reuse warm scalar results)
+//! or an isolated / custom-measurer / fallback `TextSystem`'s `(instance_id, text_epoch)`.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use rune_core::fx::{FxHashMap, FxHasher};
+use rune_core::tok::{Family, OpticalSize, TextStyle};
+
+use crate::layout::cache::{CacheLease, hashbrown_map_bytes};
+use crate::{RichLayoutOptions, TextSystem};
+
+const MAX_ENTRIES: usize = 1024;
+const MAX_BYTES: usize = 128 << 10;
+const MAX_MAP_BYTES: usize = (MAX_BYTES * 5) / 8;
+const SLOT_BYTES: usize = size_of::<(u64, MeasureEntry)>();
+
+/// Largest logical `hashbrown` capacity whose bucket and control-byte overhead fits within
+/// `MAX_MAP_BYTES`, leaving the remaining budget for `Box<str>` text payloads and `order`.
+#[inline]
+fn max_map_cap() -> usize {
+    let mut cap = 0usize;
+    let mut buckets = 16usize;
+    while buckets <= MAX_ENTRIES.saturating_mul(2) {
+        let usable = (buckets / 8) * 7;
+        if hashbrown_map_bytes(usable, SLOT_BYTES) > MAX_MAP_BYTES {
+            break;
+        }
+        cap = usable;
+        buckets = buckets.saturating_mul(2);
+    }
+    cap
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum MeasureKind {
+    Measure,
+    ContentWidths,
+    Advance,
+}
+
+#[inline]
+fn canon_f32_bits(x: f32) -> u32 {
+    if x == 0.0 { 0 } else if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum OpticalSizeKey {
+    Auto,
+    FontDefault,
+    Fixed(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StyleKey {
+    size_bits: u32,
+    weight_bits: u32,
+    family: Family,
+    line_height_bits: u32,
+    tracking_bits: u32,
+    variations: &'static str,
+    features: &'static str,
+    optical_size: OpticalSizeKey,
+    italic: bool,
+}
+
+impl From<TextStyle> for StyleKey {
+    #[inline]
+    fn from(style: TextStyle) -> Self {
+        let TextStyle {
+            size,
+            weight,
+            family,
+            line_height,
+            tracking,
+            variations,
+            features,
+            optical_size,
+            italic,
+        } = style;
+        Self {
+            size_bits: canon_f32_bits(size),
+            weight_bits: canon_f32_bits(weight),
+            family,
+            line_height_bits: canon_f32_bits(line_height),
+            tracking_bits: canon_f32_bits(tracking),
+            variations,
+            features,
+            optical_size: match optical_size {
+                OpticalSize::Auto => OpticalSizeKey::Auto,
+                OpticalSize::FontDefault => OpticalSizeKey::FontDefault,
+                OpticalSize::Fixed(pt) => OpticalSizeKey::Fixed(canon_f32_bits(pt)),
+            },
+            italic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MeasureKey {
+    kind: MeasureKind,
+    max_width_bits: Option<u32>,
+    options_bits: u32,
+    language: Option<crate::Language>,
+    style: StyleKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeasureScope {
+    Shared {
+        shared_ptr: usize,
+        mutation_epoch: u64,
+        config_hash: u64,
+        pretty_wrap: bool,
+    },
+    Local {
+        instance_id: u64,
+        text_epoch: u64,
+        pretty_wrap: bool,
+    },
+}
+
+impl TextSystem {
+    /// Fingerprint of per-instance shaping configuration fields that can differ between sibling
+    /// `TextSystem`s sharing the same `SharedCollectionState` (families, emoji family, script
+    /// fallbacks, family features, language, runtime face count, embedded Inter state, system-font
+    /// policy, and deferred PUA / on-demand epochs).
+    #[inline]
+    pub(crate) fn measure_config_hash(&self) -> u64 {
+        let mut h = FxHasher::default();
+        self.families.0.hash(&mut h);
+        self.families.1.hash(&mut h);
+        self.preferred_emoji.hash(&mut h);
+        self.script_fallbacks.hash(&mut h);
+        self.family_features_hash.hash(&mut h);
+        self.language.hash(&mut h);
+        self.faces_taken.hash(&mut h);
+        self.has_embedded_inter.hash(&mut h);
+        self.allows_system_fonts().hash(&mut h);
+        self.lazy_pua_reg_epoch.hash(&mut h);
+        self.on_demand_reg_epoch.hash(&mut h);
+        self.on_demand_fallback_epoch.hash(&mut h);
+        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+        self.platform_font_gen.hash(&mut h);
+        h.finish()
+    }
+}
+
+#[inline]
+fn scope_of(t: &TextSystem) -> MeasureScope {
+    let pretty_wrap = crate::pretty_wrap();
+    if !t.is_isolated()
+        && !t.has_measurer()
+        && !t.has_unresolved_fallback
+        && let Some(shared) = t.shared_fonts.as_ref()
+    {
+        return MeasureScope::Shared {
+            shared_ptr: Arc::as_ptr(shared).addr(),
+            mutation_epoch: shared.mutation_epoch(),
+            config_hash: t.measure_config_hash(),
+            pretty_wrap,
+        };
+    }
+    MeasureScope::Local {
+        instance_id: t.instance_id,
+        text_epoch: t.text_epoch(),
+        pretty_wrap,
+    }
+}
+
+#[inline]
+fn encode_options(options: RichLayoutOptions) -> u32 {
+    let align_bits: u32 = match options.alignment() {
+        crate::Alignment::Start => 0,
+        crate::Alignment::End => 1,
+        crate::Alignment::Left => 2,
+        crate::Alignment::Center => 3,
+        crate::Alignment::Right => 4,
+        crate::Alignment::Justify => 5,
+    };
+    let dir_bits: u32 = match options.text_dir_value() {
+        crate::TextDir::Auto => 0,
+        crate::TextDir::Fixed(crate::Flow::Ltr) => 1,
+        crate::TextDir::Fixed(crate::Flow::Rtl) => 2,
+        crate::TextDir::Plaintext(None) => 3,
+        crate::TextDir::Plaintext(Some(crate::Flow::Ltr)) => 4,
+        crate::TextDir::Plaintext(Some(crate::Flow::Rtl)) => 5,
+        crate::TextDir::ByteOrder => 6,
+    };
+    let wrap_bit = u32::from(options.is_wrap_anywhere());
+    let tab_bits = u32::from(options.mono_tab_columns_value().get());
+    let lh_bits = u32::from(options.line_height_mode_value() as u8);
+    align_bits | (wrap_bit << 3) | (dir_bits << 4) | (tab_bits << 8) | (lh_bits << 16)
+}
+
+#[inline]
+fn normalize_max_width(max_width: Option<f32>) -> Option<u32> {
+    max_width.map(canon_f32_bits)
+}
+
+struct MeasureEntry {
+    text: Box<str>,
+    meta: MeasureKey,
+    out: (f32, f32),
+}
+
+struct LastMeasure {
+    hash: u64,
+    text: String,
+    meta: MeasureKey,
+    out: (f32, f32),
+}
+
+#[derive(Default)]
+struct MeasureCache {
+    scope: Option<MeasureScope>,
+    last: Option<LastMeasure>,
+    entries: FxHashMap<u64, MeasureEntry>,
+    order: VecDeque<u64>,
+    /// Heap bytes of `Box<str>` payloads stored in `entries` (inline `MeasureEntry` storage is
+    /// already accounted in `entries.capacity() * SLOT_BYTES`).
+    text_bytes: usize,
+    lease: CacheLease,
+}
+
+impl MeasureCache {
+    #[inline]
+    fn hash_key(text: &str, meta: MeasureKey) -> u64 {
+        let mut h = FxHasher::default();
+        (meta.kind, text, meta.style, meta.max_width_bits, meta.options_bits, meta.language).hash(&mut h);
+        h.finish()
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        let front = self.last.as_ref().map_or(0, |l| l.text.capacity());
+        let map_bytes = hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES);
+        let order_bytes = self.order.capacity().saturating_mul(size_of::<u64>());
+        self.text_bytes
+            .saturating_add(front)
+            .saturating_add(map_bytes)
+            .saturating_add(order_bytes)
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        self.lease.set(self.heap_bytes());
+    }
+
+    fn reset(&mut self, scope: Option<MeasureScope>) {
+        self.scope = scope;
+        self.last = None;
+        self.entries = FxHashMap::default();
+        self.order = VecDeque::new();
+        self.text_bytes = 0;
+        self.lease.set(0);
+    }
+
+    fn evict_oldest(&mut self, keep_hash: u64) -> Option<bool> {
+        while let Some(oldest) = self.order.pop_front() {
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.text_bytes -= old.text.len();
+                if oldest == keep_hash {
+                    return Some(true);
+                }
+                if self.last.as_ref().is_some_and(|l| l.hash == oldest) {
+                    self.last = None;
+                }
+                return Some(false);
+            }
+        }
+        None
+    }
+
+    fn set_last(&mut self, hash: u64, text: &str, meta: MeasureKey, out: (f32, f32)) {
+        match &mut self.last {
+            Some(last) => {
+                last.hash = hash;
+                last.text.clear();
+                last.text.push_str(text);
+                if last.text.capacity() > 256 && last.text.len() < 64 {
+                    last.text.shrink_to(256);
+                }
+                last.meta = meta;
+                last.out = out;
+            }
+            None => {
+                self.last = Some(LastMeasure { hash, text: text.to_owned(), meta, out });
+            }
+        }
+    }
+
+    fn rehash_entries(&mut self, target_cap: usize) {
+        if target_cap == 0 || self.entries.is_empty() {
+            self.entries = FxHashMap::default();
+            return;
+        }
+        let mut fresh = FxHashMap::with_capacity_and_hasher(target_cap, *self.entries.hasher());
+        fresh.extend(self.entries.drain());
+        self.entries = fresh;
+    }
+
+    /// Evicts oldest entries down to `3/4` of `max_cap` and rebuilds the table at `max_cap` to
+    /// clear `hashbrown` tombstones and leave headroom before the next compaction.
+    fn compact_to_map_budget(&mut self, keep_hash: u64, max_cap: usize) -> bool {
+        let mut evicted_self = false;
+        let retain = (max_cap * 3) / 4;
+        while self.entries.len() > retain {
+            let Some(was_self) = self.evict_oldest(keep_hash) else {
+                break;
+            };
+            evicted_self |= was_self;
+        }
+        self.rehash_entries(max_cap);
+        evicted_self
+    }
+
+    fn enforce_budget(&mut self, keep_hash: u64) -> bool {
+        let mut evicted_self = false;
+        let max_cap = max_map_cap();
+        // Prior removals leave `hashbrown` tombstones that can exhaust `growth_left` and double
+        // the table even while `len < capacity`. Compact back inside `MAX_MAP_BYTES` before
+        // checking `heap_bytes() > MAX_BYTES` so bucket overhead cannot drain `entries` to zero.
+        if hashbrown_map_bytes(self.entries.capacity(), SLOT_BYTES) > MAX_MAP_BYTES {
+            evicted_self |= self.compact_to_map_budget(keep_hash, max_cap);
+        }
+        let mut compacted_final = false;
+        while self.entries.len() > MAX_ENTRIES || self.heap_bytes() > MAX_BYTES {
+            let over_bytes = self.heap_bytes() > MAX_BYTES;
+            if over_bytes && self.entries.len() < self.entries.capacity() / 2 {
+                let prev_cap = self.entries.capacity();
+                let target = self.entries.len();
+                if prev_cap > crate::hash_usable_cap(target) {
+                    self.entries.shrink_to(target);
+                    if self.entries.capacity() < prev_cap {
+                        continue;
+                    }
+                }
+            }
+            if over_bytes && self.order.capacity() > self.order.len().saturating_mul(2).max(16) {
+                let prev_cap = self.order.capacity();
+                self.order.shrink_to(self.order.len().max(16));
+                if self.order.capacity() < prev_cap {
+                    continue;
+                }
+            }
+            // Before evicting the sole surviving entry, release any remaining slack in `entries`,
+            // `order`, and (only if still over budget) the duplicate `last` buffer so an
+            // admissible large entry after a burst of short keys is not drained away.
+            if over_bytes && self.entries.len() == 1 && !compacted_final {
+                compacted_final = true;
+                let before = self.heap_bytes();
+                self.entries.shrink_to_fit();
+                self.order.shrink_to_fit();
+                if self.heap_bytes() > MAX_BYTES {
+                    self.last = None;
+                }
+                if self.heap_bytes() < before {
+                    continue;
+                }
+            }
+            let Some(was_self) = self.evict_oldest(keep_hash) else {
+                break;
+            };
+            evicted_self |= was_self;
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = FxHashMap::default();
+        }
+        if self.order.is_empty() && self.order.capacity() > 0 {
+            self.order = VecDeque::new();
+        }
+        if self.heap_bytes() > MAX_BYTES {
+            self.last = None;
+        }
+        if evicted_self && self.last.as_ref().is_some_and(|l| l.hash == keep_hash) {
+            self.last = None;
+        }
+        evicted_self
+    }
+
+    fn get(&mut self, hash: u64, text: &str, meta: MeasureKey) -> Option<(f32, f32)> {
+        if let Some(last) = &self.last
+            && last.hash == hash
+            && last.meta == meta
+            && last.text == text
+        {
+            return Some(last.out);
+        }
+        let out = self.entries.get(&hash).filter(|e| e.meta == meta && &*e.text == text)?.out;
+        self.set_last(hash, text, meta, out);
+        self.enforce_budget(hash);
+        self.sync_gauge();
+        Some(out)
+    }
+
+    fn insert(&mut self, hash: u64, text: &str, meta: MeasureKey, out: (f32, f32)) {
+        if text.len().saturating_add(SLOT_BYTES).saturating_add(size_of::<u64>()) > MAX_BYTES / 2 {
+            return;
+        }
+        // Keep `entries` bucket + control-byte overhead bounded inside `5/8 * MAX_BYTES`. Evicting
+        // one entry leaves a `hashbrown` tombstone without restoring `growth_left`, so once the
+        // table reaches `max_cap` compact back to `3/4` instead of letting `insert` double it.
+        let max_cap = max_map_cap();
+        if !self.entries.contains_key(&hash)
+            && max_cap > 0
+            && self.entries.capacity() >= max_cap
+            && self.entries.len() >= max_cap
+        {
+            self.compact_to_map_budget(hash, max_cap);
+        }
+        let entry = MeasureEntry { text: text.into(), meta, out };
+        self.text_bytes += entry.text.len();
+        match self.entries.insert(hash, entry) {
+            Some(old) => self.text_bytes -= old.text.len(),
+            None => self.order.push_back(hash),
+        }
+        self.set_last(hash, text, meta, out);
+        self.enforce_budget(hash);
+        self.sync_gauge();
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<MeasureCache> = RefCell::new(MeasureCache::default());
+}
+
+/// Drops this thread's cached scalar measurement entries on idle rest.
+pub(crate) fn clear_cache() {
+    CACHE
+        .try_with(|cell| {
+            if let Ok(mut c) = cell.try_borrow_mut() {
+                c.reset(None);
+            }
+        })
+        .ok();
+}
+
+#[cfg(test)]
+pub(crate) fn cache_len_for_test() -> usize {
+    CACHE.with_borrow(|c| c.entries.len() + usize::from(c.last.is_some()))
+}
+
+#[cfg(test)]
+pub(crate) fn cache_gauge_bytes_for_test() -> usize {
+    CACHE.with_borrow(|c| c.lease.bytes())
+}
+
+pub(super) fn get_or_measure(
+    t: &mut TextSystem,
+    kind: MeasureKind,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    compute: impl FnOnce(&mut TextSystem) -> (f32, f32),
+) -> (f32, f32) {
+    t.follow_full_faces();
+    t.follow_global_epochs();
+    let max_width_bits = normalize_max_width(max_width);
+    let meta = MeasureKey {
+        kind,
+        max_width_bits,
+        options_bits: encode_options(options),
+        language: options.language_value(),
+        style: StyleKey::from(style),
+    };
+    let hash = MeasureCache::hash_key(text, meta);
+    let scope_before = scope_of(t);
+    let hit = CACHE.with_borrow_mut(|c| {
+        if c.scope != Some(scope_before) {
+            c.reset(Some(scope_before));
+            return None;
+        }
+        c.get(hash, text, meta)
+    });
+    if let Some(out) = hit {
+        return out;
+    }
+    let unresolved_before = t.has_unresolved_fallback;
+    let out = compute(t);
+    let scope_after = scope_of(t);
+    if t.has_unresolved_fallback != unresolved_before || scope_after != scope_before {
+        CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
+        return out;
+    }
+    CACHE.with_borrow_mut(|c| {
+        if c.scope != Some(scope_after) {
+            c.reset(Some(scope_after));
+        }
+        c.insert(hash, text, meta, out);
+    });
+    out
+}
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

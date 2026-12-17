@@ -109,9 +109,13 @@ pub(super) const fn button_mask(button: PointerButton) -> u8 {
         PointerButton::Middle => 1 << 2,
         PointerButton::Back => 1 << 3,
         PointerButton::Forward => 1 << 4,
-        PointerButton::Other(_) => 1 << 5,
+        PointerButton::Other(_) | _ => 1 << 5,
     }
 }
+
+/// Bitmask bit reserved for active native touch contacts (distinct from mouse buttons so a
+/// synthetic `Up(Primary)` cannot drop native ownership while a finger is still down).
+const TOUCH_MASK: u8 = 1 << 6;
 
 /// Explicit interleaving ownership state between native OS pointer input and app-injected
 /// `OverlayHandle::send_pointer` input. In `Idle` or `Hovering`, the latest source takes
@@ -134,6 +138,10 @@ pub(super) enum OwnershipEvent {
     Wheel(InputSource),
     Leave(InputSource),
     Cancel(InputSource),
+    /// A native touch contact became active.
+    TouchStart,
+    /// The last native touch contact ended or cancelled.
+    TouchEnd,
     /// Overlay hid, started fading out, or released its window.
     Reset,
 }
@@ -196,6 +204,27 @@ impl PointerOwnership {
                 Effects::one(OwnershipEffect::CancelCapture)
             }
             (Self::Hovering(_) | Self::Captured { .. }, OwnershipEvent::Cancel(_)) => Effects::none(),
+            (Self::Idle | Self::Hovering(InputSource::Native), OwnershipEvent::TouchStart) => {
+                *self = Self::Captured { owner: InputSource::Native, buttons: TOUCH_MASK };
+                Effects::one(OwnershipEffect::Dispatch)
+            }
+            (Self::Captured { owner: InputSource::Native, buttons }, OwnershipEvent::TouchStart) => {
+                *self = Self::Captured { owner: InputSource::Native, buttons: buttons | TOUCH_MASK };
+                Effects::one(OwnershipEffect::Dispatch)
+            }
+            (Self::Hovering(InputSource::Injected) | Self::Captured { .. }, OwnershipEvent::TouchStart) => {
+                Effects::none()
+            }
+            (Self::Captured { owner: InputSource::Native, buttons }, OwnershipEvent::TouchEnd) => {
+                let remaining = buttons & !TOUCH_MASK;
+                *self = if remaining == 0 {
+                    Self::Idle
+                } else {
+                    Self::Captured { owner: InputSource::Native, buttons: remaining }
+                };
+                Effects::none()
+            }
+            (_, OwnershipEvent::TouchEnd) => Effects::none(),
         }
     }
 
@@ -278,6 +307,19 @@ impl OverlayCore {
         }
     }
 
+    /// Resets host-side pointer ownership, control-click state, and macOS panel capture after
+    /// runtime pointer capture ends outside a normal button-up, flushing deferred input and cursor.
+    pub(super) fn on_pointer_capture_cancelled(&mut self, rt: &RuntimeCore) {
+        self.control_click = false;
+        let _ = self.pointer_owner.step(OwnershipEvent::Reset);
+        #[cfg(target_os = "macos")]
+        if let Some(panel) = &self.panel && panel.pointer_captured() {
+            panel.pointer_released();
+        }
+        self.apply_input(rt);
+        self.apply_cursor(rt);
+    }
+
     /// Shared host-to-runtime pointer dispatch seam used by both native overlay input and
     /// app-injected `OverlayHandle::send_pointer` events. Coordinates in `event` are
     /// overlay-local logical points (divided by `rt.zoom()` here).
@@ -289,13 +331,17 @@ impl OverlayCore {
             PointerInput::Up { button, .. } => OwnershipEvent::Up { source, button },
             PointerInput::Wheel { .. } => OwnershipEvent::Wheel(source),
             PointerInput::Leave => OwnershipEvent::Leave(source),
-            PointerInput::Cancel => OwnershipEvent::Cancel(source),
+            PointerInput::Cancel | _ => OwnershipEvent::Cancel(source),
         };
         let effects = self.pointer_owner.step(ow_event);
         if effects.is_empty() { return; }
         for effect in effects {
             match effect {
                 OwnershipEffect::CancelCapture => {
+                    self.control_click = false;
+                    if source == InputSource::Native {
+                        self.step_position_owner(input::PositionEvent::LeftReleased);
+                    }
                     app.rt_mut().cancel_pointer();
                     self.dirty = true;
                     let handled = if source == InputSource::Injected {
@@ -304,6 +350,16 @@ impl OverlayCore {
                         self.dispatch_immediate_pointer(app)
                     };
                     if !handled { self.release_frame_hold(); }
+                    #[cfg(target_os = "macos")]
+                    if source == InputSource::Native
+                        && let Some(panel) = &self.panel
+                        && panel.pointer_captured()
+                    {
+                        panel.pointer_released();
+                    }
+                    let rt = app.rt();
+                    self.apply_input(rt);
+                    self.apply_cursor(rt);
                 }
                 OwnershipEffect::Dispatch => self.dispatch_pointer_inner(app, source, event),
             }
@@ -364,6 +420,7 @@ impl OverlayCore {
                     WheelDelta::Points { dx, dy } => winit::event::MouseScrollDelta::PixelDelta(
                         winit::dpi::PhysicalPosition::new(f64::from(dx), f64::from(dy)),
                     ),
+                    _ => winit::event::MouseScrollDelta::LineDelta(0.0, 0.0),
                 };
                 if host_events::wheel_from_delta(app.rt_mut(), winit_delta, phase, 1.0, mods)
                     != host_events::WheelOutcome::Ignored
@@ -387,6 +444,7 @@ impl OverlayCore {
                 };
                 if !handled { self.release_frame_hold(); }
             }
+            _ => {}
         }
     }
 
@@ -465,6 +523,7 @@ impl OverlayCore {
     pub(super) fn native_pointer_leave(&mut self, app: &mut dyn OverlayApp) {
         if self.pointer_owner.step(OwnershipEvent::Leave(InputSource::Native)).is_empty() { return; }
         app.rt_mut().pointer_leave();
+        self.apply_cursor(app.rt());
         self.dirty = true;
         self.release_frame_hold();
     }

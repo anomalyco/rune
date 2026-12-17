@@ -1,4 +1,6 @@
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use rune::{
     AnyPressHandler, BoolHandler, El, Key, KeyHandler, Picked, PointerEvent, PointerHandler,
@@ -9,6 +11,65 @@ use super::{MenubarShared, OpenChangeFn, focus_slot_menu};
 use crate::headless;
 use crate::overlays::menu::access_key::{EnabledSlot, handle_menubar_activation_key};
 use crate::overlays::menu::{plain, submenu_arrows};
+
+/// Minimum tracked-entry count before sweeping dead menubars on insertion.
+pub(super) const MAX_TRACKED_MENUBARS: usize = 64;
+
+pub(super) struct MenubarStore {
+    pub(super) bars: HashMap<String, Weak<MenubarShared>>,
+    prune_at: usize,
+}
+
+impl Default for MenubarStore {
+    fn default() -> Self {
+        Self { bars: HashMap::new(), prune_at: MAX_TRACKED_MENUBARS }
+    }
+}
+
+impl MenubarStore {
+    fn sweep_dead(&mut self) {
+        self.bars.retain(|_, shared| shared.strong_count() > 0);
+        self.prune_at = self.bars.len().saturating_mul(2).max(MAX_TRACKED_MENUBARS);
+    }
+}
+
+pub(super) fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
+    store.sweep_dead();
+    if store.bars.is_empty() {
+        store.bars.shrink_to_fit();
+    } else {
+        let cap = store.bars.len().saturating_mul(2).max(8);
+        if store.bars.capacity() > crate::budget::hash_usable_cap(cap) {
+            store.bars.shrink_to(cap);
+        }
+    }
+}
+
+pub(super) fn menubar_store() -> Rc<RefCell<MenubarStore>> {
+    rune::runtime_slot(MenubarStore::default, Some(rest_menubar_store))
+}
+
+pub(super) fn menubar_shared(key: &str) -> Rc<MenubarShared> {
+    let store = menubar_store();
+    let mut store = store.borrow_mut();
+    if let Some(existing) = store.bars.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if store.bars.len() >= store.prune_at {
+        store.sweep_dead();
+    }
+    let created = Rc::new(MenubarShared::default());
+    store.bars.insert(key.to_owned(), Rc::downgrade(&created));
+    created
+}
+
+pub(super) fn clear_menubar_shared(key: &str, commit: u64) {
+    let store = menubar_store();
+    let store = store.borrow();
+    if let Some(shared) = store.bars.get(key).and_then(Weak::upgrade) {
+        shared.clear_overlay(commit);
+    }
+}
 
 /// Wraps around `count` enabled slots when stepping forward or backward; returns `None` when
 /// there is no distinct sibling to move to.
@@ -28,6 +89,7 @@ fn dismiss_scrim(
     explicit_focus_return: bool,
 ) {
     shared.live_open.set(None);
+    shared.last_hover_opened.set(None);
     shared.close_submenus(s.reborrow(), tx);
     set(s, None, tx);
     tx.set_keyboard_cues(false);
@@ -48,6 +110,7 @@ fn dismiss_escape(
     // focus to its configured focus-return target (or menubar trigger) with a keyboard ring.
     if !shared.close_innermost_submenu(s.reborrow(), tx) {
         shared.live_open.set(None);
+        shared.last_hover_opened.set(None);
         set(s, None, tx);
         tx.return_focus(return_to.to_owned(), true);
     }
@@ -65,7 +128,6 @@ pub(super) fn wire_trigger(
     shared: &Rc<MenubarShared>,
     set: &OpenChangeFn,
 ) -> El {
-    let is_open = shared.live_open.get() == Some(idx);
     let press_info = info.clone();
     let press_shared = shared.clone();
     let press_set = set.clone();
@@ -78,38 +140,42 @@ pub(super) fn wire_trigger(
                 tx.set_keyboard_cues(false);
                 tx.clear_menu_return_focus();
             }
-            if is_open {
-                if press_shared.live_open.replace(None).is_some() {
-                    press_shared.close_submenus(s.reborrow(), tx);
-                    press_set(s, None, tx);
-                    let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
-                    tx.return_focus(target, ring);
-                } else {
-                    tx.live_only();
-                }
-            } else if press_shared.live_open.replace(Some(idx)) != Some(idx) {
+            let hover_opened = press_shared.last_hover_opened.take();
+            if !ring && hover_opened == Some((idx, rune::runtime_commit_generation())) {
+                tx.live_only();
+            } else if press_shared.live_open.get() == Some(idx) {
+                press_shared.live_open.set(None);
+                press_shared.close_submenus(s.reborrow(), tx);
+                press_set(s, None, tx);
+                let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
+                tx.return_focus(target, ring);
+            } else {
+                press_shared.live_open.set(Some(idx));
                 press_shared.close_submenus(s.reborrow(), tx);
                 press_set(s, Some(&press_info.key), tx);
                 focus_slot_menu(tx, &press_info, ring, false);
-            } else {
-                tx.live_only();
             }
         }));
 
     // Always attach `on_hover_change` so a trigger the pointer already rests on when another menu
     // opens programmatically does not fire a spurious enter transition and hijack focus.
     // Checking `live_open` prevents a duplicate `on_open_change` when press and hover-enter drain
-    // in the same frame before `Menubar::build` runs again.
+    // in the same frame before `Menubar::build` runs again, and recording `last_hover_opened` stops
+    // a same-frame pointer press from immediately toggling a just-hover-opened menu closed.
     let hover_info = info.clone();
     let hover_shared = shared.clone();
     let hover_set = set.clone();
     trigger = trigger.on_hover_change_handler(BoolHandler::from_erased(move |mut s, inside, tx| {
         if inside && hover_shared.live_open.get().is_some() && hover_shared.live_open.get() != Some(idx) {
             hover_shared.live_open.set(Some(idx));
+            hover_shared.last_hover_opened.set(Some((idx, rune::runtime_commit_generation())));
             hover_shared.close_submenus(s.reborrow(), tx);
             hover_set(s, Some(&hover_info.key), tx);
             focus_slot_menu(tx, &hover_info, false, false);
         } else {
+            if !inside && hover_shared.last_hover_opened.get().is_some_and(|(i, _)| i == idx) {
+                hover_shared.last_hover_opened.set(None);
+            }
             tx.live_only();
         }
     }));
@@ -128,6 +194,7 @@ pub(super) fn wire_trigger(
             _ => return false,
         };
         key_shared.live_open.set(Some(idx));
+        key_shared.last_hover_opened.set(None);
         key_shared.close_submenus(s.reborrow(), tx);
         key_set(s, Some(&key_info.key), tx);
         focus_slot_menu(tx, &key_info, true, open_last);
@@ -154,6 +221,7 @@ pub(super) fn wire_compact_trigger(
                 tx.set_keyboard_cues(false);
                 tx.clear_menu_return_focus();
             }
+            press_shared.last_hover_opened.set(None);
             if press_shared.live_open.replace(None).is_some() {
                 press_shared.close_submenus(s.reborrow(), tx);
                 press_set(s, None, tx);
@@ -181,6 +249,7 @@ pub(super) fn wire_compact_trigger(
             _ => return false,
         };
         key_shared.live_open.set(Some(key_info.slot_idx));
+        key_shared.last_hover_opened.set(None);
         key_shared.close_submenus(s.reborrow(), tx);
         key_set(s, Some(&key_info.key), tx);
         focus_slot_menu(tx, &key_info, true, open_last);
@@ -236,12 +305,14 @@ pub(super) fn build_scrim(
                 match hit {
                     Some(slot) if slot.anchor_key == active => {
                         shared.live_open.set(None);
+                        shared.last_hover_opened.set(None);
                         shared.close_submenus(s.reborrow(), tx);
                         set(s, None, tx);
                         tx.return_focus(ret.clone(), false);
                     }
                     Some(slot) => {
                         shared.live_open.set(Some(slot.slot_idx));
+                        shared.last_hover_opened.set(None);
                         shared.close_submenus(s.reborrow(), tx);
                         set(s, Some(&slot.key), tx);
                         focus_slot_menu(tx, slot, false, false);
@@ -318,6 +389,7 @@ pub(super) fn wire_popup_layer(
             if let Some(next) = step_enabled(key_slots.len(), enabled_pos, ev.key == forward) {
                 let target = &key_slots[next];
                 key_shared.live_open.set(Some(target.slot_idx));
+                key_shared.last_hover_opened.set(None);
                 key_shared.close_submenus(s.reborrow(), tx);
                 key_set(s, Some(&target.key), tx);
                 focus_slot_menu(tx, target, true, false);
@@ -337,6 +409,7 @@ pub(super) fn wire_popup_layer(
         let any_set = set.clone();
         popup_group = popup_group.on_any_press_handler(AnyPressHandler::any(
             move |_, p: PointerEvent, tx: &mut Tx| {
+                tx.live_only();
                 let layer_id = layer_key.clone();
                 let anchors = anchors.clone();
                 let shared = shared.clone();
@@ -351,10 +424,13 @@ pub(super) fn wire_popup_layer(
                     });
                     if !hit_popup && !hit_trigger {
                         shared.live_open.set(None);
+                        shared.last_hover_opened.set(None);
                         shared.close_submenus(s.reborrow(), tx);
                         set(s, None, tx);
                         tx.set_keyboard_cues(false);
                         tx.clear_menu_return_focus();
+                    } else {
+                        tx.live_only();
                     }
                 });
             },

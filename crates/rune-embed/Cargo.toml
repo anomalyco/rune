@@ -9,15 +9,14 @@ autotests = false
 [features]
 default = ["json"]
 # JSON wire encoding/decoding for trees, incremental patches, events, and NDJSON commands.
-json = ["dep:serde", "dep:serde_json"]
+json = ["dep:rune-json"]
 # Browser `wasm-bindgen` bindings (`JsEmbedHost`) on `wasm32-unknown-unknown`.
 wasm = ["json", "dep:js-sys", "dep:wasm-bindgen"]
 
 [dependencies]
-rune = { workspace = true }
+rune = { workspace = true, features = ["text-edit"] }
 rune-core = { workspace = true }
-serde = { workspace = true, features = ["derive"], optional = true }
-serde_json = { workspace = true, optional = true }
+rune-json = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }

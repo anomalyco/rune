@@ -1,0 +1,556 @@
+//! Iterative, linear-time CommonMark and GFM inline parser.
+
+mod delim;
+mod emit;
+mod links;
+mod scan;
+pub(crate) mod segmap;
+
+use alloc::borrow::Cow;
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use crate::blocks::SpanLine;
+use crate::blocks::table::TableCellSlice;
+use crate::entities::decode_entity;
+use crate::event::{Event, LinkType, ReferenceDefinitions, Tag, TagEnd};
+use crate::options::Options;
+use crate::util::{is_space_or_tab, normalize_label};
+
+use delim::{DelimStack, DelimTag, flanking_flags};
+use emit::emit_tokens;
+use links::{extract_footnote_label, is_valid_raw_label, parse_inline_link, parse_link_label};
+use scan::{BacktickIndex, FailCache, scan_autolink, scan_inline_html, scan_math};
+use segmap::SegMap;
+
+/// Document context shared across every inline parse call.
+pub(crate) struct InlineCtx<'a, 'b> {
+    pub(crate) options: Options,
+    pub(crate) refdefs: &'b ReferenceDefinitions<'a>,
+    pub(crate) footnotes: &'b BTreeSet<String>,
+    /// Remaining byte budget for cloning owned (escaped/multi-line) reference-link
+    /// destinations and titles; zero-copy `Cow::Borrowed` entries consume zero budget.
+    pub(crate) ref_budget: usize,
+}
+
+impl<'a> InlineCtx<'a, '_> {
+    fn resolve_ref(&mut self, key: &str) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
+        let def = self.refdefs.get_normalized(key)?;
+        let owned_dest = match &def.dest {
+            Cow::Borrowed(_) => 0,
+            Cow::Owned(s) => s.len(),
+        };
+        let owned_title = match &def.title {
+            Some(Cow::Owned(s)) => s.len(),
+            _ => 0,
+        };
+        let cost = owned_dest.saturating_add(owned_title);
+        if cost > self.ref_budget {
+            return None;
+        }
+        self.ref_budget -= cost;
+        Some((
+            def.dest.clone(),
+            def.title.clone().unwrap_or(Cow::Borrowed("")),
+        ))
+    }
+}
+
+enum Tok<'a> {
+    Text(Range<usize>),
+    /// Unmodified slice emitted verbatim without bare-URL or smart-punctuation rewriting
+    /// (used for backslash-escaped ASCII punctuation and angle-bracket autolinks).
+    RawText(Range<usize>),
+    TextOwned(Cow<'a, str>, Range<usize>),
+    Code(Cow<'a, str>, Range<usize>),
+    InlineMath(Cow<'a, str>, Range<usize>),
+    DisplayMath(Cow<'a, str>, Range<usize>),
+    InlineHtml(Cow<'a, str>, Range<usize>),
+    FootnoteRef(Cow<'a, str>, Range<usize>),
+    SoftBreak(Range<usize>),
+    HardBreak(Range<usize>),
+    Delim {
+        rem_start: usize,
+        rem_end: usize,
+        after_open: Vec<DelimTag>,
+        before_close: Vec<DelimTag>,
+    },
+    Bracket {
+        buf_start: usize,
+        buf_end: usize,
+    },
+    Start(Tag<'a>, Range<usize>, Range<usize>),
+    End(TagEnd, Range<usize>, Range<usize>),
+}
+
+#[derive(Clone, Copy)]
+struct BracketEntry {
+    id: usize,
+    tok_idx: usize,
+    delim_bottom: Option<usize>,
+    buf_start: usize,
+    buf_end: usize,
+    is_image: bool,
+}
+
+/// Parses inline content across one or more stripped source lines.
+pub(crate) fn parse_lines<'a>(
+    src: &'a str,
+    lines: &[SpanLine],
+    ctx: &mut InlineCtx<'a, '_>,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    if lines.is_empty() {
+        return;
+    }
+    let segs = SegMap::from_lines(src, lines);
+    parse_segmap(&segs, ctx, out);
+}
+
+/// Parses inline content of a single GFM table cell (unescaping `\|` per GFM §4.10).
+pub(crate) fn parse_table_cell<'a>(
+    src: &'a str,
+    cell: TableCellSlice,
+    ctx: &mut InlineCtx<'a, '_>,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    if cell.start >= cell.end {
+        return;
+    }
+    let segs = SegMap::from_table_cell(src, cell.start, cell.end, cell.has_escaped_pipe);
+    parse_segmap(&segs, ctx, out);
+}
+
+fn parse_segmap<'a>(
+    segs: &SegMap<'a>,
+    ctx: &mut InlineCtx<'a, '_>,
+    out: &mut Vec<(Event<'a>, Range<usize>)>,
+) {
+    let buf = segs.as_str();
+    let bytes = buf.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && is_space_or_tab(bytes[end - 1]) {
+        end -= 1;
+    }
+    if end == 0 {
+        return;
+    }
+
+    let enable_strike = ctx.options.contains(Options::ENABLE_STRIKETHROUGH);
+    let enable_math = ctx.options.contains(Options::ENABLE_MATH);
+    let enable_smart = ctx.options.contains(Options::ENABLE_SMART_PUNCTUATION);
+
+    let mut toks: Vec<Tok<'a>> = Vec::new();
+    let mut delims = DelimStack::default();
+    let mut brackets: Vec<BracketEntry> = Vec::new();
+    let mut next_bracket_id = 1usize;
+    let mut min_valid_link_id = 0usize;
+    let mut backticks = BacktickIndex::default();
+    let mut cache = FailCache::default();
+
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+    while i < end {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 < end && bytes[i + 1] == b'\n' {
+                    flush_text(&mut toks, text_start, i);
+                    toks.push(Tok::HardBreak(segs.span(i, i + 2)));
+                    i += 2;
+                    while i < end && is_space_or_tab(bytes[i]) {
+                        i += 1;
+                    }
+                    text_start = i;
+                } else if i + 1 < end && bytes[i + 1].is_ascii_punctuation() {
+                    flush_text(&mut toks, text_start, i);
+                    // Emit just the escaped character verbatim with its own source range.
+                    toks.push(Tok::RawText(i + 1..i + 2));
+                    i += 2;
+                    text_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                flush_text(&mut toks, text_start, i);
+                let trailing = trim_trailing_spaces(&mut toks, bytes);
+                if trailing >= 2 {
+                    toks.push(Tok::HardBreak(segs.span(i - trailing, i + 1)));
+                } else {
+                    toks.push(Tok::SoftBreak(segs.span(i, i + 1)));
+                }
+                i += 1;
+                while i < end && is_space_or_tab(bytes[i]) {
+                    i += 1;
+                }
+                text_start = i;
+            }
+            b'`' => {
+                flush_text(&mut toks, text_start, i);
+                let open_start = i;
+                while i < end && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run_len = i - open_start;
+                if let Some((close_start, close_end)) =
+                    backticks.find_close(&bytes[..end], i, run_len)
+                {
+                    let code = normalize_code_span(segs, i, close_start);
+                    toks.push(Tok::Code(code, segs.span(open_start, close_end)));
+                    i = close_end;
+                } else {
+                    toks.push(Tok::Text(open_start..i));
+                }
+                text_start = i;
+            }
+            ch @ (b'*' | b'_' | b'~') => {
+                if ch == b'~' && !enable_strike {
+                    i += 1;
+                    continue;
+                }
+                let run_start = i;
+                while i < end && bytes[i] == ch {
+                    i += 1;
+                }
+                let run_len = i - run_start;
+                if ch == b'~' && run_len > 2 {
+                    continue;
+                }
+                let (can_open, can_close) = flanking_flags(&buf[..end], ch, run_start, i);
+                if !can_open && !can_close {
+                    continue;
+                }
+                flush_text(&mut toks, text_start, run_start);
+                let tok_idx = toks.len();
+                toks.push(Tok::Delim {
+                    rem_start: run_start,
+                    rem_end: i,
+                    after_open: Vec::new(),
+                    before_close: Vec::new(),
+                });
+                delims.push(tok_idx, ch, run_len, can_open, can_close);
+                text_start = i;
+            }
+            b'!' if i + 1 < end && bytes[i + 1] == b'[' => {
+                flush_text(&mut toks, text_start, i);
+                let tok_idx = toks.len();
+                toks.push(Tok::Bracket {
+                    buf_start: i,
+                    buf_end: i + 2,
+                });
+                let id = next_bracket_id;
+                next_bracket_id += 1;
+                brackets.push(BracketEntry {
+                    id,
+                    tok_idx,
+                    delim_bottom: delims.tail(),
+                    buf_start: i,
+                    buf_end: i + 2,
+                    is_image: true,
+                });
+                i += 2;
+                text_start = i;
+            }
+            b'[' => {
+                flush_text(&mut toks, text_start, i);
+                let tok_idx = toks.len();
+                toks.push(Tok::Bracket {
+                    buf_start: i,
+                    buf_end: i + 1,
+                });
+                let id = next_bracket_id;
+                next_bracket_id += 1;
+                brackets.push(BracketEntry {
+                    id,
+                    tok_idx,
+                    delim_bottom: delims.tail(),
+                    buf_start: i,
+                    buf_end: i + 1,
+                    is_image: false,
+                });
+                i += 1;
+                text_start = i;
+            }
+            b']' => {
+                flush_text(&mut toks, text_start, i);
+                i = handle_close_bracket(
+                    segs,
+                    end,
+                    i,
+                    ctx,
+                    &mut toks,
+                    &mut delims,
+                    &mut brackets,
+                    next_bracket_id,
+                    &mut min_valid_link_id,
+                    &mut cache,
+                );
+                text_start = i;
+            }
+            b'<' => {
+                if let Some((link_type, in_s, in_e, total_e)) =
+                    scan_autolink(&buf[..end], i, &mut cache)
+                {
+                    flush_text(&mut toks, text_start, i);
+                    let dest = segs.to_cow(in_s, in_e);
+                    let full = segs.span(i, total_e);
+                    let tag = Tag::Link {
+                        link_type,
+                        dest_url: dest,
+                        title: Cow::Borrowed(""),
+                        id: Cow::Borrowed(""),
+                    };
+                    toks.push(Tok::Start(tag, full.clone(), i..in_s));
+                    toks.push(Tok::RawText(in_s..in_e));
+                    toks.push(Tok::End(TagEnd::Link, full, in_e..total_e));
+                    i = total_e;
+                    text_start = i;
+                } else if let Some(total_e) = scan_inline_html(&buf[..end], i, &mut cache) {
+                    flush_text(&mut toks, text_start, i);
+                    toks.push(Tok::InlineHtml(
+                        segs.to_raw_cow(i, total_e),
+                        segs.span(i, total_e),
+                    ));
+                    i = total_e;
+                    text_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b'&' => {
+                if let Some((decoded, len)) = decode_entity(&buf[i..end]) {
+                    flush_text(&mut toks, text_start, i);
+                    toks.push(Tok::TextOwned(decoded.into_cow(), segs.span(i, i + len)));
+                    i += len;
+                    text_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if enable_math => {
+                if let Some((display, in_s, in_e, total_e)) = scan_math(buf, i, end, &mut cache) {
+                    flush_text(&mut toks, text_start, i);
+                    let content = segs.to_cow(in_s, in_e);
+                    let range = segs.span(i, total_e);
+                    if display {
+                        toks.push(Tok::DisplayMath(content, range));
+                    } else {
+                        toks.push(Tok::InlineMath(content, range));
+                    }
+                    i = total_e;
+                    text_start = i;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    flush_text(&mut toks, text_start, end);
+    delims.process(&mut toks, None);
+    emit_tokens(toks, segs, ctx.options.bare_autolinks(), enable_smart, out);
+}
+
+#[inline]
+fn flush_text(toks: &mut Vec<Tok<'_>>, start: usize, end: usize) {
+    if start < end {
+        toks.push(Tok::Text(start..end));
+    }
+}
+
+fn trim_trailing_spaces(toks: &mut Vec<Tok<'_>>, bytes: &[u8]) -> usize {
+    let Some(Tok::Text(range)) = toks.last_mut() else {
+        return 0;
+    };
+    let mut spaces = 0usize;
+    while range.end > range.start && bytes[range.end - 1] == b' ' {
+        range.end -= 1;
+        spaces += 1;
+    }
+    if range.start == range.end {
+        toks.pop();
+    }
+    spaces
+}
+
+fn normalize_code_span<'a>(segs: &SegMap<'a>, mut start: usize, mut end: usize) -> Cow<'a, str> {
+    let raw = &segs.as_str()[start..end];
+    let has_nl = raw.as_bytes().contains(&b'\n');
+    let has_nul = raw.as_bytes().contains(&0);
+    if !has_nl && !has_nul {
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == b' '
+            && bytes[bytes.len() - 1] == b' '
+            && !bytes.iter().all(|&b| b == b' ')
+        {
+            start += 1;
+            end -= 1;
+        }
+        return segs.to_cow(start, end);
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\n' => out.push(' '),
+            '\0' => out.push('\u{FFFD}'),
+            _ => out.push(ch),
+        }
+    }
+    let bytes = out.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|&b| b == b' ')
+    {
+        out.pop();
+        out.remove(0);
+    }
+    Cow::Owned(out)
+}
+
+fn handle_close_bracket<'a>(
+    segs: &SegMap<'a>,
+    end: usize,
+    close_pos: usize,
+    ctx: &mut InlineCtx<'a, '_>,
+    toks: &mut Vec<Tok<'a>>,
+    delims: &mut DelimStack,
+    brackets: &mut Vec<BracketEntry>,
+    next_bracket_id: usize,
+    min_valid_link_id: &mut usize,
+    cache: &mut FailCache,
+) -> usize {
+    let Some(bracket) = brackets.pop() else {
+        toks.push(Tok::Text(close_pos..close_pos + 1));
+        return close_pos + 1;
+    };
+    if !bracket.is_image && bracket.id < *min_valid_link_id {
+        toks.push(Tok::Text(close_pos..close_pos + 1));
+        return close_pos + 1;
+    }
+
+    let buf = segs.as_str();
+    let bytes = buf.as_bytes();
+    let after = close_pos + 1;
+
+    // Footnote reference `[^label]` (when enabled, defined, and not followed by `(`).
+    if !bracket.is_image
+        && ctx.options.contains(Options::ENABLE_FOOTNOTES)
+        && bytes.get(after) != Some(&b'(')
+    {
+        let raw = &buf[bracket.buf_end..close_pos];
+        if let Some(label) = extract_footnote_label(raw) {
+            if let Some(norm) = normalize_label(label) {
+                if ctx.footnotes.contains(&norm) {
+                    let cow = segs.to_cow(bracket.buf_end + 1, close_pos);
+                    let range = segs.span(bracket.buf_start, after);
+                    toks[bracket.tok_idx] = Tok::FootnoteRef(cow, range);
+                    toks.truncate(bracket.tok_idx + 1);
+                    delims.remove_above(bracket.delim_bottom);
+                    return after;
+                }
+            }
+        }
+    }
+
+    let mut matched: Option<(LinkType, Cow<'a, str>, Cow<'a, str>, Cow<'a, str>, usize)> = None;
+    if after < end && bytes[after] == b'(' {
+        if let Some(pl) = parse_inline_link(buf, after, end, cache) {
+            let dest = segs.unescape_to_cow(pl.dest_start, pl.dest_end);
+            let title = if pl.has_title {
+                segs.unescape_to_cow(pl.title_start, pl.title_end)
+            } else {
+                Cow::Borrowed("")
+            };
+            matched = Some((LinkType::Inline, dest, title, Cow::Borrowed(""), pl.end));
+        }
+    }
+
+    if matched.is_none() {
+        let mut try_shortcut = true;
+        if after < end && bytes[after] == b'[' {
+            if let Some((ls, le, label_end)) = parse_link_label(buf, after, end, cache) {
+                try_shortcut = false;
+                if ls == le {
+                    let raw = &buf[bracket.buf_end..close_pos];
+                    if is_valid_raw_label(raw) {
+                        if let Some(key) = normalize_label(raw) {
+                            if let Some((dest, title)) = ctx.resolve_ref(&key) {
+                                matched = Some((
+                                    LinkType::Collapsed,
+                                    dest,
+                                    title,
+                                    segs.to_cow(bracket.buf_end, close_pos),
+                                    label_end,
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let raw = &buf[ls..le];
+                    if let Some(key) = normalize_label(raw) {
+                        if let Some((dest, title)) = ctx.resolve_ref(&key) {
+                            matched = Some((
+                                LinkType::Reference,
+                                dest,
+                                title,
+                                segs.to_cow(ls, le),
+                                label_end,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if matched.is_none() && try_shortcut {
+            let raw = &buf[bracket.buf_end..close_pos];
+            if is_valid_raw_label(raw) {
+                if let Some(key) = normalize_label(raw) {
+                    if let Some((dest, title)) = ctx.resolve_ref(&key) {
+                        matched = Some((
+                            LinkType::Shortcut,
+                            dest,
+                            title,
+                            segs.to_cow(bracket.buf_end, close_pos),
+                            after,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((link_type, dest_url, title, id, end_pos)) = matched else {
+        toks.push(Tok::Text(close_pos..after));
+        return after;
+    };
+
+    delims.process(toks, bracket.delim_bottom);
+    delims.remove_above(bracket.delim_bottom);
+    let full = segs.span(bracket.buf_start, end_pos);
+    let tag = if bracket.is_image {
+        Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }
+    } else {
+        Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }
+    };
+    let tag_end = tag.to_end();
+    toks[bracket.tok_idx] = Tok::Start(tag, full.clone(), bracket.buf_start..bracket.buf_end);
+    toks.push(Tok::End(tag_end, full, close_pos..end_pos));
+    if !bracket.is_image {
+        *min_valid_link_id = next_bracket_id;
+    }
+    end_pos
+}

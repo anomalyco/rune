@@ -33,6 +33,7 @@ pub(crate) use edit::{ime_install, ime_take_layout_changed, prewarm_win32_ime};
 pub(crate) use edit::spell_refresh_user_replacements;
 #[cfg(test)]
 pub(crate) use edit::edit;
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use edit::{
     a11y_edit_replace, a11y_edit_select, a11y_edit_set_value, a11y_field_display_misspelled,
     a11y_field_display_misspelled_in_bands, a11y_field_display_selection, a11y_field_select_bytes,
@@ -54,15 +55,19 @@ pub(in crate::runtime) use edit::{
 };
 #[cfg(test)]
 pub(crate) use grid::grid;
-pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node, register_grid};
+#[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
+pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node};
 pub(in crate::runtime) use grid::paint_grid;
 pub(crate) use icon::register_icon;
 #[cfg(test)]
 pub(in crate::runtime) use icon::icon;
 pub(in crate::runtime) use icon::{
-    draw_tip_icon, icon_kind, icon_kind_source, icon_slots_ready, node_has_live_animated_icon,
-    paint_inline_icon, paint_leaf_icon, predict_icon_slots, sample_icon_slots,
+    draw_tip_icon, node_has_live_animated_icon, paint_inline_icon, paint_leaf_icon,
 };
+#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", test))]
+pub(in crate::runtime) use icon::{icon_kind, icon_kind_source};
+#[cfg(any(feature = "retained-paint", test))]
+pub(in crate::runtime) use icon::{icon_slots_ready, predict_icon_slots, sample_icon_slots};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use overlay::overlay;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -99,8 +104,7 @@ pub(crate) use shell::{
 };
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use shell::user_presence_registered;
-pub(crate) use shell::{register_share, register_user_presence, share_registered};
-pub(crate) use virtuals::register_virtual;
+pub(crate) use shell::share_registered;
 #[cfg(test)]
 pub(in crate::runtime) use virtuals::virtuals;
 pub(in crate::runtime) use virtuals::virtual_frame_begins;
@@ -149,6 +153,18 @@ pub(in crate::runtime) struct VectorHooks {
         [f32; 4],
         Option<&mut crate::text::outline::OutlineStore>,
     ) -> paint::shape::ShapeEmitFlags,
+    pub(in crate::runtime) push_rotated_box: fn(
+        &mut Vec<Instance>,
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        [f32; 4],
+        f32,
+        f32,
+        (f32, [f32; 2]),
+        [f32; 4],
+        [f32; 4],
+    ),
     pub(in crate::runtime) emit_shape_instances: fn(
         &mut Vec<Instance>,
         &crate::Shape,
@@ -176,20 +192,12 @@ pub(in crate::runtime) struct VectorHooks {
 
 static VECTOR_HOOK: HookSlot<VectorHooks> = HookSlot::new();
 
-/// Registers the vector/shape/Lottie subsystem hooks on first element construction.
-#[inline]
-pub(crate) fn register_vector() {
-    if VECTOR_HOOK.get().is_some() {
-        return;
-    }
-    register_vector_cold();
-}
-
 #[cold]
 #[inline(never)]
 fn register_vector_cold() {
     VECTOR_HOOK.register(VectorHooks {
         push_shape: paint::shape::push_shape,
+        push_rotated_box: paint::shape::push_rotated_box,
         emit_shape_instances: paint::content::shape_patch::emit_shape_instances,
         begin_stroke_frame: paint::shape::begin_stroke_frame,
         end_stroke_frame: paint::shape::end_stroke_frame,
@@ -209,7 +217,14 @@ fn register_vector_cold() {
 /// constructed in this process.
 #[inline(always)]
 pub(in crate::runtime) fn vector() -> Option<&'static VectorHooks> {
-    VECTOR_HOOK.get()
+    if let Some(h) = VECTOR_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VECTOR.load(std::sync::atomic::Ordering::Relaxed) {
+        register_vector_cold();
+        return VECTOR_HOOK.get();
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,6 +263,29 @@ pub(in crate::runtime) fn push_shape(
         fade,
         outlines,
     )
+}
+
+/// Emits directly rotated plain-box geometry through [`VectorHooks`] once the vector subsystem is
+/// active.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(in crate::runtime) fn push_rotated_box(
+    out: &mut Vec<Instance>,
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    bw: f32,
+    opacity: f32,
+    direct_turn: (f32, [f32; 2]),
+    clip: [f32; 4],
+    fade: [f32; 4],
+) {
+    let Some(h) = vector() else {
+        debug_assert!(false, "push_rotated_box dispatched without vector hook registered");
+        return;
+    };
+    (h.push_rotated_box)(out, rect, radii, fill, border, bw, opacity, direct_turn, clip, fade);
 }
 
 #[inline]
@@ -400,7 +438,7 @@ impl RuntimeCore {
 pub(crate) struct VideoHooks {
     pub(in crate::runtime) paint_surface: fn(
         paint::content::video::SurfacePaintCtx<'_>,
-        &crate::NativeSurface,
+        &rune_core::hosted_surface::HostedSurface,
         paint::content::video::SurfaceLeafArgs,
         crate::video::Clock,
         &mut u64,
@@ -413,7 +451,7 @@ pub(crate) struct VideoHooks {
         crate::video::Clock,
         &mut u64,
     ),
-    pub(in crate::runtime) fold_unpulled: fn(u64, &crate::NativeSurface) -> u64,
+    pub(in crate::runtime) fold_unpulled: fn(u64, &rune_core::hosted_surface::HostedSurface) -> u64,
     pub(in crate::runtime) has_pull_video: fn(&[crate::native_surface::SurfaceDraw]) -> bool,
     pub(in crate::runtime) inspect_videos:
         fn(&[types::Node]) -> HashMap<String, crate::video::Snapshot>,
@@ -490,7 +528,14 @@ fn register_video_cold() {
 #[cfg(feature = "media")]
 #[inline(always)]
 pub(crate) fn video() -> Option<&'static VideoHooks> {
-    VIDEO_HOOK.get()
+    if let Some(h) = VIDEO_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_VIDEO.load(std::sync::atomic::Ordering::Relaxed) {
+        register_video_cold();
+        return VIDEO_HOOK.get();
+    }
+    None
 }
 
 /// Enables live `crate::video` playback for a windowed shell (`window/host/init.rs` or
@@ -511,7 +556,7 @@ pub(crate) fn enable_video_playback() {
 #[inline]
 pub(in crate::runtime) fn paint_surface_leaf(
     ctx: paint::content::video::SurfacePaintCtx<'_>,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
     args: paint::content::video::SurfaceLeafArgs,
     video_clock: crate::video::Clock,
     video_signature: &mut u64,
@@ -550,7 +595,7 @@ pub(in crate::runtime) fn snapshot_surface_leaf(
 #[inline]
 pub(in crate::runtime) fn fold_unpulled_video(
     signature: u64,
-    surface: &crate::NativeSurface,
+    surface: &rune_core::hosted_surface::HostedSurface,
 ) -> u64 {
     let Some(h) = video() else {
         debug_assert!(

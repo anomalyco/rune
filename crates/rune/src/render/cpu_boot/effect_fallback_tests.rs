@@ -730,9 +730,14 @@ fn gpu_renderer_ignores_fallback_and_renders_compositor_shader_cleanly() {
             .into(),
         ),
     });
+    let layout = gpu.device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+        label: Some("test_effect_green_pipe"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
     let pipeline = gpu.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
         label: Some("test_effect_green_pipe"),
-        layout: None,
+        layout: Some(&layout),
         vertex: rune_gpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
         fragment: Some(rune_gpu::FragmentState {
             module: &shader,

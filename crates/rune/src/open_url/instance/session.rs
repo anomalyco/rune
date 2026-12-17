@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
+use rune_win32::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
 use crate::machine::{Attempt, Effects, Seq};
 

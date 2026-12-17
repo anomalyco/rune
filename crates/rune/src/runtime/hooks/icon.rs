@@ -3,8 +3,8 @@
 //! `HelpKey::icon` / modifier icons, `HelpLook::keycap_icon`).
 //!
 //! When an application never constructs an icon, Thin LTO folds `ICON_HOOK.get()` to `None` and
-//! dead-strips `TextSystem` icon rasterization (`tiny-skia-path` icon stroking, animated SVG icon
-//! sampling, and `color_icon*` -> `rune_image::svg_rgba` / `resvg` / `usvg` / `tiny-skia` /
+//! dead-strips `TextSystem` icon rasterization (`rune-svg` icon stroking, animated SVG icon
+//! sampling, and `color_icon*` -> `rune-svg` /
 //! `roxmltree`) automatically with zero feature-flag friction.
 
 use super::HookSlot;
@@ -98,7 +98,14 @@ fn register_icon_cold() {
 /// process.
 #[inline(always)]
 pub(in crate::runtime) fn icon() -> Option<&'static IconHooks> {
-    ICON_HOOK.get()
+    if let Some(h) = ICON_HOOK.get() {
+        return Some(h);
+    }
+    if crate::el::used::USED_ICON.load(std::sync::atomic::Ordering::Relaxed) {
+        register_icon_cold();
+        return ICON_HOOK.get();
+    }
+    None
 }
 
 #[inline]

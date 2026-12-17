@@ -2,7 +2,7 @@
 //! tall, cuts between graphemes, refits on resize, and copying and tools keep the whole string.
 use super::*;
 use crate::{Color, Cx, El, Env, Key, KeyEvent, Link, Mods, Span, TextStyle, col, rich};
-use unicode_segmentation::UnicodeSegmentation;
+use rune_text::segmenter::grapheme_indices;
 
 const TITLE: &str = "Move the sidebar's search into the toolbar, keep its results in the list, and let the \
     filter chips wrap onto a second row when the window is narrow enough that they would overflow";
@@ -88,7 +88,7 @@ fn a_line_break_before_the_cut_is_dropped() {
 #[test]
 fn cuts_fall_between_graphemes() {
     const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} שלום עולם 🇯🇵 नमस्ते e\u{301}e\u{301}e\u{301} 👩‍👩‍👧‍👦 done and some more words to wrap 👩‍👩‍👧‍👦";
-    let bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let bounds: Vec<usize> = grapheme_indices(MIXED).map(|(i, _)| i).chain([MIXED.len()]).collect();
     let mut rt = clamp(MIXED, 2, None, 60.0);
     let mut cuts = 0;
     for w in (60..400).step_by(7) {
@@ -399,8 +399,8 @@ fn max_lines_elide_middle_and_head_unicode_graphemes_and_rtl() {
     use crate::text;
     const MIXED: &str = "👩‍👩‍👧‍👦 cafe\u{301} שלום עולם 🇯🇵 नमस्ते e\u{301}e\u{301} 👩‍👩‍👧‍👦 end_file_name.xlsx";
     const RTL: &str = "שלום עולם בדיקה ארוכה של טקסט בעברית לשתי שורות עם סיומת קובץ ארוכה.txt";
-    let mixed_bounds: Vec<usize> = MIXED.grapheme_indices(true).map(|(i, _)| i).chain([MIXED.len()]).collect();
-    let rtl_bounds: Vec<usize> = RTL.grapheme_indices(true).map(|(i, _)| i).chain([RTL.len()]).collect();
+    let mixed_bounds: Vec<usize> = grapheme_indices(MIXED).map(|(i, _)| i).chain([MIXED.len()]).collect();
+    let rtl_bounds: Vec<usize> = grapheme_indices(RTL).map(|(i, _)| i).chain([RTL.len()]).collect();
 
     fn view(w: &f32, _: &mut Cx<f32>) -> El {
         col().w_full().child(
@@ -740,7 +740,7 @@ fn bounded_clamp_handles_combining_marks_zwj_emoji_cjk_and_rtl() {
         // Verify cut lands on a true extended grapheme boundary by inspecting the local prefix.
         let check_end = (e.head + 64).min(content.len());
         let check_end = content.ceil_char_boundary(check_end);
-        let local_bounds: Vec<usize> = content[..check_end].grapheme_indices(true).map(|(i, _)| i).chain([check_end]).collect();
+        let local_bounds: Vec<usize> = grapheme_indices(&content[..check_end]).map(|(i, _)| i).chain([check_end]).collect();
         assert!(local_bounds.contains(&e.head), "{label}: cut {} split a grapheme cluster", e.head);
         assert!(
             max_lay < max_bytes_cap && max_cut < max_bytes_cap,
@@ -769,12 +769,12 @@ fn bounded_mixed_bidi_auto_matches_full_layout() {
     let mut full_rt = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (320.0, 400.0), Env::new(true, 2.0));
     let (scale, max_w) = (2.0, 280.0 * 2.0);
     let wrap = Some(max_w + commit::text_layout::FIT_SLACK);
-    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, parley::Alignment::Start);
+    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, crate::text::Alignment::Start);
     let (f_lay, f_e) = commit::text_layout::clamped(&mut full_rt.text, spec, &content, scale, max_w, &uncut).unwrap();
-    let visual = |l: &Layout<Ink>| {
+    let visual = |l: &BrokenParagraph| {
         l.lines().map(|line| {
             let runs: Vec<_> = line.items().filter_map(|it| match it {
-                parley::PositionedLayoutItem::GlyphRun(gr) => Some((
+                crate::text::PositionedItem::GlyphRun(gr) => Some((
                     gr.run().is_rtl(), gr.offset().to_bits(), gr.advance().to_bits(), gr.baseline().to_bits(),
                     gr.glyphs().map(|g| (g.id, g.x.to_bits(), g.y.to_bits())).collect::<Vec<_>>(),
                 )),

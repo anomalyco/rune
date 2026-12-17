@@ -19,8 +19,14 @@ mod x11_ops;
 pub(crate) use wire::{WindowGuard, begin_drag, pump, shutdown};
 
 #[cfg(test)]
+#[path = "drag_source/protocol_tests.rs"]
+mod protocol_tests;
+#[cfg(test)]
 #[path = "drag_source/setup_tests.rs"]
 mod setup_tests;
 #[cfg(test)]
 #[path = "drag_source/tests.rs"]
 mod tests;
+#[cfg(all(test, x11))]
+#[path = "drag_source/wire_tests.rs"]
+mod wire_tests;

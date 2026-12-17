@@ -184,17 +184,32 @@ impl NodeCache {
 }
 
 impl RuntimeCore {
+    #[inline]
     pub(in crate::runtime) fn prepare_cache_layers(
         &mut self,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
         self.paint.cache_live_scratch.clear();
         self.paint.cache_check_scratch.clear();
         self.paint.cache_paint_scratch.clear();
         self.paint.cache_inside_scratch.clear();
+        if !self.tree.has_cache {
+            return 0;
+        }
+        self.prepare_cache_layers_cold(sel_ranges, mark_ranges, default_ring)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_cache_layers_cold(
+        &mut self,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        default_ring: Option<usize>,
+    ) -> u64 {
+        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();
@@ -241,6 +256,7 @@ impl RuntimeCore {
                     last_seg: path.rsplit('/').next(),
                 }
             });
+            let menu_held = self.menu_held_input();
             let store = self.scene.store();
             for i in (0..n_nodes).rev() {
                 if !self.paint.cache_inside_scratch[i] { continue; }
@@ -289,7 +305,7 @@ impl RuntimeCore {
                     || (n.material.is_some() && self.paint.tracks_native_materials())
                     // Never retain a raster of a secret, even when the field is unfocused.
                     || n.text().is_some_and(|t| t.redacted)
-                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
+                    || n.input.as_ref().is_some_and(|inp| inp.edit.focused || menu_held == Some(i) || inp.edit.is_secure() || self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion) < 1.0)
                     || self.edit.text_drag.drop_caret_for(&n.path).is_some()
                     || self.edit.caret_blink.is_target_node(n.id)
                     || n.text().is_some_and(|t| t.cold.advance_in.is_some());
@@ -305,9 +321,9 @@ impl RuntimeCore {
                 } else {
                     None
                 };
-                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.handlers.get().is_some_and(|h| h.press_scale.is_some() || h.press_offset.is_some()) || links || shape_rev.is_some() {
+                if n.vis.tracks_hover_paint() || n.vis.tracks_hover_scale() || n.vis_flags.hover_group() || n.vis.tracks_press() || n.vis.cold.get().is_some_and(|c| c.group_motion.is_some()) || n.vis.brightness != 1.0 || self.scene.store().has(n.id, P_BRIGHTNESS) || n.vis.rotate_y != 0.0 || self.scene.store().has(n.id, P_ROTATE_Y) || n.vis.rotate_x != 0.0 || self.scene.store().has(n.id, P_ROTATE_X) || self.scene.store().has(n.id, P_CONIC_ANGLE) || self.scene.store().has(n.id, P_DASH_PHASE) || n.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some()) || links || shape_rev.is_some() {
                     let raw = tagged_hash(CACHE_TAG_NODE, n.id.0, |ph| {
-                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
+                        for prop in [P_HOVER, P_GROUP_LIT, P_HOVER_SCALE, P_GROUP_SCALE, P_PRESS, P_PRESS_SCALE, P_PRESS_SCALE_Y, P_PRESS_OX, P_PRESS_OY, P_BRIGHTNESS, P_ROTATE_Y, P_ROTATE_X, P_CONIC_ANGLE, P_DASH_PHASE] {
                             ph.write_u32(self.scene.get(n.id, prop).unwrap_or(0.0).to_bits());
                         }
                         if links { self.link_states(i).hash(ph); }
@@ -367,7 +383,7 @@ impl RuntimeCore {
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();
             let raw = tagged_hash(CACHE_TAG_BROWSE, self.tree.nodes[fi].id.0, |sh| {
-                (byte, matches!(aff, parley::Affinity::Upstream), blink_armed).hash(sh);
+                (byte, matches!(aff, crate::text::Affinity::Upstream), blink_armed).hash(sh);
                 sh.write_u32(self.edit.caret_blink.alpha().to_bits());
             });
             fold_cache_hash(&mut self.paint.cache_paint_scratch, fi, raw);

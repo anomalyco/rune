@@ -9,7 +9,8 @@ use super::linux::{
 };
 use super::xdg::{
     AppIdentity, XdgPaths, extract_exec_exe, format_scheme_desktop_entry, is_valid_desktop_id,
-    parse_desktop_file, remove_mimeapps_default, set_mimeapps_default, upsert_desktop_mime_type,
+    parse_desktop_file, remove_mimeapps_default, set_mimeapps_default, set_mimeapps_defaults,
+    unblock_removed_associations, upsert_desktop_mime_type,
 };
 use super::macos::{bundle_name_from_path, macos_handler_matches_current};
 use super::token::{
@@ -146,12 +147,7 @@ fn headless_status_claim_restore_and_not_current_default_guard() {
     let handle = AppHandle { shared: shared.clone() };
     let mut rt = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::default());
 
-    let other = UrlSchemeHandler {
-        name: Some("Other App".to_owned()),
-        path: Some(PathBuf::from("/Applications/Other.app")),
-        id: Some("com.example.other".to_owned()),
-        is_current_app: false,
-    };
+    let other = UrlSchemeHandler::from_parts(Some("Other App".to_owned()), Some(PathBuf::from("/Applications/Other.app")), Some("com.example.other".to_owned()), false);
     rt.host.set_headless_url_scheme_handler("myapp".to_owned(), Some(other.clone()));
 
     let st = handle.url_scheme_status("MyApp");
@@ -694,6 +690,11 @@ fn linux_pure_helpers_and_xdg_env_validation() {
     let cleared = remove_mimeapps_default(&edited, "x-scheme-handler/x");
     assert!(!cleared.contains("x-scheme-handler/x=a.desktop"));
     assert!(cleared.contains("x-scheme-handler/x=b.desktop;"));
+    let multi = set_mimeapps_defaults("[Removed Associations]\nx-scheme-handler/x=a.desktop;b.desktop;c.desktop;\n", "x-scheme-handler/x", &["a.desktop", "b.desktop"]);
+    assert!(multi.contains("[Default Applications]\nx-scheme-handler/x=a.desktop;b.desktop;\n"));
+    assert!(multi.contains("[Removed Associations]\nx-scheme-handler/x=c.desktop;\n"));
+    assert!(unblock_removed_associations(&multi, "x-scheme-handler/x", &["a.desktop"]).is_none());
+    assert_eq!(unblock_removed_associations(&multi, "x-scheme-handler/x", &["c.desktop"]).as_deref(), Some("[Removed Associations]\n\n[Default Applications]\nx-scheme-handler/x=a.desktop;b.desktop;\n"));
 
     assert!(XdgPaths::from_env(|_| None).is_none());
     let tmp = TempDir::new("xdg-env");
@@ -770,4 +771,131 @@ fn windows_and_macos_pure_helpers() {
     ));
     assert!(macos_handler_matches_current(None, Some("com.example.foo"), None, Some("com.example.foo")));
     assert_eq!(bundle_name_from_path(Path::new("/Applications/My App.app")).as_deref(), Some("My App"));
+}
+
+#[test]
+fn linux_dangling_and_multi_fallback_defaults_claim_and_restore() {
+    let tmp = TempDir::new("linux-fallbacks");
+    let xdg = make_xdg(tmp.path());
+    std::fs::create_dir_all(&xdg.config_home).unwrap();
+    std::fs::create_dir_all(xdg.user_applications_dir()).unwrap();
+    let write_desktop = |id: &str, name: &str, exe: &str, mimes: &str| {
+        std::fs::write(
+            xdg.user_applications_dir().join(id),
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exe} %u\nMimeType={mimes}\n"),
+        )
+        .unwrap();
+    };
+    write_desktop("first.desktop", "First", "/usr/bin/first", "x-scheme-handler/myapp;x-scheme-handler/multi;");
+    write_desktop("second.desktop", "Second", "/usr/bin/second", "x-scheme-handler/multi;");
+    std::fs::write(
+        xdg.config_home.join("mimeapps.list"),
+        "[Default Applications]\nx-scheme-handler/myapp=gone.desktop;first.desktop;\nx-scheme-handler/multi=gone.desktop;first.desktop;second.desktop;\nx-scheme-handler/ghost=gone.desktop;\n",
+    )
+    .unwrap();
+    let identity = AppIdentity::from_parts(Some("dev.rune.fb"), Some(PathBuf::from("/usr/bin/fb"))).unwrap();
+
+    // 1. Dangling primary + single installed fallback restores the installed fallback.
+    let tok_one = claim_in_xdg(&xdg, &identity, "myapp", SetDefaultStrategy::MimeappsOnly).unwrap();
+    assert!(status_in_xdg(Some(&xdg), Some(&identity), "myapp", false).handler.is_some_and(|h| h.is_current_app));
+    // Prepend a dangling ID ahead of current app to verify ownership checks first installed entry.
+    let cur_mime = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    std::fs::write(
+        xdg.config_home.join("mimeapps.list"),
+        cur_mime.replace("x-scheme-handler/myapp=dev.rune.fb.desktop", "x-scheme-handler/myapp=gone.desktop;dev.rune.fb.desktop;"),
+    )
+    .unwrap();
+    assert_eq!(restore_in_xdg(&xdg, &identity, "myapp", Some(&tok_one), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
+    assert_eq!(status_in_xdg(Some(&xdg), Some(&identity), "myapp", false).handler.as_ref().and_then(|h| h.id.as_deref()), Some("first.desktop"));
+
+    // 2. Multi-fallback installed list round-trips through v1 restore token and survives primary removal.
+    let tok_multi = claim_in_xdg(&xdg, &identity, "multi", SetDefaultStrategy::MimeappsOnly).unwrap();
+    let reparsed = UrlSchemeRestoreToken::from_str(tok_multi.as_str()).unwrap();
+    assert_eq!(restore_in_xdg(&xdg, &identity, "multi", Some(&reparsed), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
+    let mimeapps = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    assert!(mimeapps.contains("x-scheme-handler/multi=first.desktop;second.desktop;\n"), "{mimeapps}");
+    std::fs::remove_file(xdg.user_applications_dir().join("first.desktop")).unwrap();
+    assert_eq!(status_in_xdg(Some(&xdg), Some(&identity), "multi", false).handler.as_ref().and_then(|h| h.id.as_deref()), Some("second.desktop"));
+
+    // 3. Deleted/hidden saved fallback before restore filters it out or removes default cleanly.
+    let tok_del = claim_in_xdg(&xdg, &identity, "multi", SetDefaultStrategy::MimeappsOnly).unwrap();
+    std::fs::remove_file(xdg.user_applications_dir().join("second.desktop")).unwrap();
+    assert_eq!(restore_in_xdg(&xdg, &identity, "multi", Some(&tok_del), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
+    let mime_after_del = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    assert!(!mime_after_del.contains("x-scheme-handler/multi="), "deleted saved fallback must not leave a dangling default: {mime_after_del}");
+    assert!(status_in_xdg(Some(&xdg), Some(&identity), "multi", false).handler.is_none());
+
+    // 4. Dangling-only entry captures None and unregisters cleanly instead of restoring a dead ID.
+    let tok_ghost = claim_in_xdg(&xdg, &identity, "ghost", SetDefaultStrategy::MimeappsOnly).unwrap();
+    assert_eq!(restore_in_xdg(&xdg, &identity, "ghost", Some(&tok_ghost), SetDefaultStrategy::MimeappsOnly), Ok(UrlSchemeRestore::Restored));
+    assert!(status_in_xdg(Some(&xdg), Some(&identity), "ghost", false).handler.is_none());
+
+    // 4. Malformed multi-segment desktop IDs in restore tokens are rejected as Invalid.
+    claim_in_xdg(&xdg, &identity, "ghost", SetDefaultStrategy::MimeappsOnly).unwrap();
+    for bad_prev in ["first.desktop;../evil.desktop", "first.desktop;"] {
+        let bad_tok = UrlSchemeRestoreToken::encode(
+            "ghost",
+            &RestorePayload::Linux { mimeapps_file: "mimeapps.list".to_owned(), previous_desktop_id: Some(bad_prev.to_owned()) },
+        )
+        .unwrap();
+        assert_eq!(restore_in_xdg(&xdg, &identity, "ghost", Some(&bad_tok), SetDefaultStrategy::MimeappsOnly), Err(UrlSchemeError::Invalid));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_xdg_mime_locked_concurrent_claims_and_removed_associations_cleanup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("linux-xdg-mime-stub");
+    let stub_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&stub_bin).unwrap();
+    let stub_path = stub_bin.join("xdg-mime");
+    let stub_script = concat!(
+        "#!/bin/sh\nset -eu\n[ \"$1\" = \"default\" ] || exit 1\n",
+        "id=\"$2\"; mime=\"$3\"; mkdir -p \"$XDG_CONFIG_HOME\"\n",
+        "f=\"$XDG_CONFIG_HOME/mimeapps.list\"; tmp=\"$f.stub.$$\"\n",
+        "if [ -f \"$f\" ]; then\n",
+        "  in_def=0; rep=0\n",
+        "  while IFS= read -r line || [ -n \"$line\" ]; do\n",
+        "    case \"$line\" in\n",
+        "      \"[Default Applications]\") in_def=1; printf '%s\\n' \"$line\" ;;\n",
+        "      \\[*\\]) if [ \"$in_def\" -eq 1 ] && [ \"$rep\" -eq 0 ]; then printf '%s=%s\\n' \"$mime\" \"$id\"; rep=1; fi; in_def=0; printf '%s\\n' \"$line\" ;;\n",
+        "      *) if [ \"$in_def\" -eq 1 ]; then case \"$line\" in \"$mime=\"*) if [ \"$rep\" -eq 0 ]; then printf '%s=%s\\n' \"$mime\" \"$id\"; rep=1; fi; continue ;; esac; fi; printf '%s\\n' \"$line\" ;;\n",
+        "    esac\n",
+        "  done < \"$f\" > \"$tmp\"\n",
+        "  if [ \"$rep\" -eq 0 ]; then if [ \"$in_def\" -eq 0 ]; then printf '\\n[Default Applications]\\n' >> \"$tmp\"; fi; printf '%s=%s\\n' \"$mime\" \"$id\" >> \"$tmp\"; fi\n",
+        "else\n  printf '[Default Applications]\\n%s=%s\\n' \"$mime\" \"$id\" > \"$tmp\"\nfi\n",
+        "mv \"$tmp\" \"$f\"\n",
+    );
+    std::fs::write(&stub_path, stub_script).unwrap();
+    std::fs::set_permissions(&stub_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut path_entries = vec![stub_bin];
+    if let Some(sys_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&sys_path));
+    }
+    let mut xdg = make_xdg(tmp.path());
+    xdg.path_env = Some(std::env::join_paths(path_entries).unwrap());
+    std::fs::create_dir_all(&xdg.config_home).unwrap();
+    std::fs::write(
+        xdg.config_home.join("mimeapps.list"),
+        "[Removed Associations]\nx-scheme-handler/alpha=dev.rune.stub.desktop;keep.desktop;\n",
+    )
+    .unwrap();
+    let identity = AppIdentity::from_parts(Some("dev.rune.stub"), Some(PathBuf::from("/usr/bin/stub"))).unwrap();
+
+    std::thread::scope(|scope| {
+        for scheme in ["alpha", "beta", "gamma", "delta"] {
+            let (xdg, identity) = (xdg.clone(), identity.clone());
+            scope.spawn(move || {
+                claim_in_xdg(&xdg, &identity, scheme, SetDefaultStrategy::XdgMimeWithFallback).unwrap();
+            });
+        }
+    });
+    let mimeapps = std::fs::read_to_string(xdg.config_home.join("mimeapps.list")).unwrap();
+    for scheme in ["alpha", "beta", "gamma", "delta"] {
+        assert!(mimeapps.contains(&format!("x-scheme-handler/{scheme}=dev.rune.stub.desktop")), "missing {scheme} in {mimeapps}");
+    }
+    assert!(mimeapps.contains("[Removed Associations]\nx-scheme-handler/alpha=keep.desktop;\n"), "must unblock claimed desktop_id from [Removed Associations]: {mimeapps}");
 }

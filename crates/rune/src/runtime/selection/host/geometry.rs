@@ -35,11 +35,11 @@ impl ResolvedEndpoint {
 }
 
 fn find_line_for_cursor<'a>(
-    layout: &'a parley::Layout<rune_text::Ink>,
+    layout: &'a crate::text::BrokenParagraph,
     at: usize,
-    affinity: parley::Affinity,
-) -> Option<parley::Line<'a, rune_text::Ink>> {
-    let mut last: Option<parley::Line<'a, rune_text::Ink>> = None;
+    affinity: crate::text::Affinity,
+) -> Option<crate::text::LineView<'a>> {
+    let mut last: Option<crate::text::LineView<'a>> = None;
     for (li, line) in layout.lines().enumerate() {
         let range = line.text_range();
         if range.start > range.end {
@@ -48,9 +48,9 @@ fn find_line_for_cursor<'a>(
         if at < range.end {
             if at == range.start
                 && li > 0
-                && affinity == parley::Affinity::Upstream
+                && affinity == crate::text::Affinity::Upstream
                 && let Some(prev) = layout.get(li - 1)
-                && prev.break_reason() != parley::BreakReason::Explicit
+                && prev.break_reason() != crate::text::BreakReason::Explicit
             {
                 return Some(prev);
             }
@@ -62,28 +62,28 @@ fn find_line_for_cursor<'a>(
 }
 
 fn cluster_rtl(
-    layout: &parley::Layout<rune_text::Ink>,
+    layout: &crate::text::BrokenParagraph,
     at: usize,
-    affinity: parley::Affinity,
+    affinity: crate::text::Affinity,
     fallback_rtl: bool,
 ) -> bool {
-    let probe = if affinity == parley::Affinity::Upstream {
+    let probe = if affinity == crate::text::Affinity::Upstream {
         at.checked_sub(1).unwrap_or(at)
     } else {
         at
     };
-    if let Some(cl) = parley::Cluster::from_byte_index(layout, probe) {
+    if let Some(cl) = layout.cluster_at_byte(probe) {
         return cl.is_rtl();
     }
     if let Some(prev) = at.checked_sub(1)
-        && let Some(cl) = parley::Cluster::from_byte_index(layout, prev)
+        && let Some(cl) = layout.cluster_at_byte(prev)
     {
         return cl.is_rtl();
     }
     fallback_rtl
 }
 
-fn direction_at_byte(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) -> Direction {
+fn direction_at_byte(flow: TextFlow<'_>, byte: usize, affinity: crate::text::Affinity) -> Direction {
     let rtl = match flow {
         TextFlow::Custom(_) => false,
         TextFlow::Columns(cl) => cluster_rtl(&cl.layout, byte, affinity, cl.layout.is_rtl()),
@@ -100,7 +100,7 @@ fn direction_at_byte(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity
     if rtl { Direction::Rtl } else { Direction::Ltr }
 }
 
-fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) -> Option<(f32, f32)> {
+fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: crate::text::Affinity) -> Option<(f32, f32)> {
     match flow {
         TextFlow::Custom(c) => c.line_x_bounds(byte, affinity),
         TextFlow::Columns(cl) => {
@@ -234,7 +234,7 @@ impl RuntimeCore {
                 let mapped = n.elided.map_or(hit.index, |e| e.content(hit.index));
                 let clamped = spec.content.floor_char_boundary(mapped.min(spec.content.len()));
                 let dir = direction_at_byte(flow, hit.index.min(spec.content.len()), hit.side);
-                (clamped, VirtualSelectionAffinity::from_parley(hit.side), dir)
+                (clamped, VirtualSelectionAffinity::from_affinity(hit.side), dir)
             };
             let Some(ve) = self.virtual_end_of(EndRef::Mounted(j), raw_byte) else {
                 continue;
@@ -364,22 +364,22 @@ impl RuntimeCore {
         let s = self.env.scale;
         let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         let drawn_byte = n.elided.map_or(clamped_byte, |e| e.range(clamped_byte, clamped_byte).0);
-        let parley_aff = affinity.to_parley();
-        let bb = flow.caret(drawn_byte, parley_aff, 0.0);
-        let cx = ox + (bb.x0 as f32 / s) * z;
-        let (ly0_px, ly1_px) = flow.line_bounds(drawn_byte, parley_aff);
-        let cy0 = oy + (if bb.y1 > bb.y0 { bb.y0 as f32 } else { ly0_px } / s) * z;
+        let aff = affinity.to_affinity();
+        let bb = flow.caret(drawn_byte, aff, 0.0);
+        let cx = ox + (bb.x0 / s) * z;
+        let (ly0_px, ly1_px) = flow.line_bounds(drawn_byte, aff);
+        let cy0 = oy + (if bb.y1 > bb.y0 { bb.y0 } else { ly0_px } / s) * z;
         let cy1 = if bb.y1 > bb.y0 {
-            oy + (bb.y1 as f32 / s) * z
+            oy + (bb.y1 / s) * z
         } else if ly1_px > ly0_px {
             oy + (ly1_px / s) * z
         } else {
             cy0 + spec.style.line_px() * z
         };
-        let (lx0, lx1) = line_x_bounds(flow, drawn_byte, parley_aff)
+        let (lx0, lx1) = line_x_bounds(flow, drawn_byte, aff)
             .map(|(a, b)| (ox + (a / s) * z, ox + (b / s) * z))
             .unwrap_or((rect[0], rect[2]));
-        let direction = direction_at_byte(flow, drawn_byte, parley_aff);
+        let direction = direction_at_byte(flow, drawn_byte, aff);
         let (caret_rect, line_rect, visible) =
             finish_endpoint_rects(cx, cy0, cy1, lx0, lx1, clip, zoom, z, zero_drawn);
 
@@ -525,10 +525,10 @@ impl RuntimeCore {
             let dir = node_direction(flow, da);
             for (k, (bb, _)) in raw.into_iter().enumerate() {
                 let unclipped = [
-                    ox + (bb.x0 as f32 / s) * z,
-                    oy + (bb.y0 as f32 / s) * z,
-                    ox + (bb.x1 as f32 / s) * z,
-                    oy + (bb.y1 as f32 / s) * z,
+                    ox + (bb.x0 / s) * z,
+                    oy + (bb.y0 / s) * z,
+                    ox + (bb.x1 / s) * z,
+                    oy + (bb.y1 / s) * z,
                 ];
                 if let Some(clipped) = clip_xywh(unclipped, clip, zoom) {
                     rects.push(VirtualSelectionRect {

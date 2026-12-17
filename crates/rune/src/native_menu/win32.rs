@@ -17,7 +17,7 @@ use super::{Description, EntryKind};
 use crate::Shortcut;
 
 /// Win32 `MF_*` flag values, kept in plain `u32` so planning tests run on every OS and
-/// cross-checked at compile time against `windows_sys` on Windows.
+/// cross-checked at compile time against `rune_win32` on Windows.
 pub(super) const FLAG_STRING: u32 = 0x0000_0000;
 pub(super) const FLAG_GRAYED: u32 = 0x0000_0001;
 pub(super) const FLAG_CHECKED: u32 = 0x0000_0008;
@@ -27,7 +27,7 @@ pub(super) const FLAG_SEPARATOR: u32 = 0x0000_0800;
 
 #[cfg(target_os = "windows")]
 const _: () = {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING};
     assert!(FLAG_STRING == MF_STRING);
     assert!(FLAG_GRAYED == MF_GRAYED);
     assert!(FLAG_CHECKED == MF_CHECKED);
@@ -166,6 +166,7 @@ pub(super) const fn top_menu_flags() -> u32 {
 /// Extracts our menu command id from `WM_COMMAND`'s `wparam` and `lparam`, returning `None` for
 /// child-control notifications (`lparam != 0`), non-menu notify codes (`HIWORD(wparam) != 0`), or
 /// ids outside `COMMAND_BASE..=COMMAND_MAX`.
+#[cfg(test)]
 pub(super) const fn menu_command_id(wparam: usize, lparam: isize) -> Option<u16> {
     if lparam != 0 {
         return None;

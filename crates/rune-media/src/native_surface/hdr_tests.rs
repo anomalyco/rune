@@ -1,9 +1,9 @@
 use super::*;
 use super::gpu_tests::{Gpu, draw, pixel};
 use super::hdr::{
-    HLG_PEAK_SCALE, bt2390_eetf_edr, hdr_uniform, hlg_inv_oetf, parse_content_light_level_info,
-    parse_mastering_display_max_nits, resolve_content_peak_nits, sanitize_headroom,
-    sanitize_peak_nits,
+    HLG_PEAK_SCALE, bt2390_eetf_edr, decode_rgb_linear, hdr_uniform, hlg_inv_oetf,
+    parse_content_light_level_info, parse_mastering_display_max_nits, resolve_content_peak_nits,
+    sanitize_headroom, sanitize_peak_nits,
 };
 use super::transfer_tests::{pixel_f16, render_into, render_into_on};
 
@@ -472,4 +472,73 @@ fn pq_and_hlg_p010_thumbnails_tone_map_monotonically_to_sdr() {
         prev_hlg = rgba[0];
     }
     assert_eq!(prev_hlg, 255);
+}
+
+#[test]
+fn tone_map_bt2390_and_rgba16f_handle_inf_and_nan_without_black_inversion() {
+    let white_inf = tone_map_bt2390([f32::INFINITY; 3], 1000.0, 1.0);
+    for ch in white_inf {
+        assert!(ch.is_finite() && (ch - 1.0).abs() < 1e-4, "white_inf={white_inf:?}");
+    }
+
+    let white_max = tone_map_bt2390([f32::MAX; 3], 4000.0, 2.0);
+    for ch in white_max {
+        assert!(ch.is_finite() && (ch - 2.0).abs() < 1e-3, "white_max={white_max:?}");
+    }
+
+    let mixed = tone_map_bt2390([f32::INFINITY, 1.0, f32::NAN], 1000.0, 1.0);
+    assert!(mixed.iter().all(|c| c.is_finite()), "mixed={mixed:?}");
+    assert!((mixed[0] - 1.0).abs() < 1e-4, "mixed={mixed:?}");
+    assert!((0.0..1e-4).contains(&mixed[1]), "mixed={mixed:?}");
+    assert_eq!(mixed[2], 0.0, "mixed={mixed:?}");
+
+    assert_eq!(tone_map_bt2390([f32::NAN, f32::NEG_INFINITY, -2.0], 1000.0, 1.0), [0.0; 3]);
+
+    for transfer in [
+        Transfer::Linear,
+        Transfer::Srgb,
+        Transfer::Bt709,
+        Transfer::Pq,
+        Transfer::Hlg,
+    ] {
+        let decoded = decode_rgb_linear(
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            transfer,
+            ColorGamut::Bt2020,
+        );
+        assert!(decoded.iter().all(|c| c.is_finite()), "transfer={transfer:?} decoded={decoded:?}");
+        assert_eq!(decoded[0], 0.0, "transfer={transfer:?}");
+        assert!(decoded[1] > 0.9, "transfer={transfer:?} decoded={decoded:?}");
+        assert_eq!(decoded[2], 0.0, "transfer={transfer:?}");
+    }
+    assert_eq!(
+        decode_rgb_linear([f32::NAN, 4.5, -0.5], Transfer::Linear, ColorGamut::Bt2020),
+        [0.0, 4.5, -0.5]
+    );
+    assert_eq!(
+        decode_rgb_linear(
+            [f32::INFINITY, f32::NEG_INFINITY, 100_000.0],
+            Transfer::Linear,
+            ColorGamut::Bt2020,
+        ),
+        [f32::MAX, 0.0, 100_000.0]
+    );
+
+    let pos_inf = 0x7c00_u16;
+    let one = 0x3c00_u16;
+    let payload: Vec<u8> = [pos_inf, pos_inf, pos_inf, one]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    for gamut in [ColorGamut::DisplayP3, ColorGamut::Bt2020] {
+        let frame = ByteFrame {
+            width: 1,
+            height: 1,
+            format: Format::Rgba16Float,
+            color: ColorInfo { matrix: Matrix::Bt2020, transfer: Transfer::Linear, gamut },
+            planes: [payload.clone(), Vec::new()],
+        };
+        let (_, _, rgba) = crate::video::nv12::byte_frame_to_rgba(&frame, Orient::UP).unwrap();
+        assert_eq!(rgba, [255, 255, 255, 255], "gamut={gamut:?}");
+    }
 }

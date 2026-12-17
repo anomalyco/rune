@@ -24,9 +24,9 @@ pub(crate) use pixel::{
     decode_readback_to_rgba64le, expand_2_to_16, expand_8_to_16, expand_10_to_16, hdr_png_cicp,
     u16_to_u8, unpack_rgb10a2_to_rgba64le,
 };
-pub(crate) use video::{
-    Container, ProResProfile, VideoCodec, VideoConfig, ffmpeg_args, ffmpeg_args_with,
-};
+pub(crate) use video::{Container, VideoConfig, ffmpeg_args, ffmpeg_args_with};
+#[cfg(test)]
+pub(crate) use video::{ProResProfile, VideoCodec};
 #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) use video::{parse_bitrate, parse_crf, parse_prores_profile, parse_video_codec};
 

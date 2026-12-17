@@ -485,8 +485,8 @@ fn continuous_corner_stationary_header_over_horizontal_slide_never_smears() {
 
     // Symmetric check on a vertical stationary continuous-corner rail for `rows_alike`.
     let rail = Instance { rect: [0.0, 18.0, 80.0, 412.0], ..header };
-    assert!(!rows_alike(&rail, [0.0, 64.0, 64.0, 112.0]));
-    assert!(rows_alike(&rail, [0.0, 128.0, 64.0, 192.0]));
+    assert!(!rows_alike(&rail, [0.0, 64.0, 64.0, 112.0], false));
+    assert!(rows_alike(&rail, [0.0, 128.0, 64.0, 192.0], false));
 
     let build = |shift_x: f32| -> Vec<Instance> {
         let mut out = horizontal_pane_scene(size, clip, shift_x);
@@ -576,12 +576,14 @@ fn glyph_atlas_reset_invalidates_scroll_blit_and_repaints_new_glyph_masks() {
     // Direct `scroll::plan` check: a shifted `Kind::Glyph` tile MUST NOT be marked clean when
     // `prev.atlas_resets != scene.atlas_resets`.
     let old_insts = build(-200.0);
-    let old_bins = Bins::of(&glyph_scene(&old_insts, &atlas, &images, &page_gen0, size, 0));
+    let old_scene = glyph_scene(&old_insts, &atlas, &images, &page_gen0, size, 0);
+    let (old_bins, old_flags) = (Bins::of(&old_scene), old_scene.flags());
     let prev = Prev {
         bins: old_bins,
         instances: old_insts,
         image_hashes: Vec::new(),
         atlas_resets: 0,
+        flags: old_flags,
     };
     let next_insts = build(-184.0);
     let reset_scene = glyph_scene(&next_insts, &atlas, &images, &page_gen1, size, 1);

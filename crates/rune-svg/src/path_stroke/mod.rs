@@ -8,7 +8,7 @@
 // Full license text: `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
 //! Purpose-built Skia-matched Bezier path container, builder, curve math, and stroker operating
-//! directly on `zeno::{Point, Transform, Cap, Join}` with reusable scratch buffers.
+//! directly on `crate::geom::{Point, Transform, Cap, Join}` with reusable scratch buffers.
 
 pub mod bezier;
 pub mod conic;
@@ -18,12 +18,20 @@ pub mod stroker;
 #[cfg(test)]
 mod tests;
 
-use zeno::{Point, Transform};
+use crate::geom::{Point, Transform};
 
 pub use geom::compute_resolution_scale;
 pub use stroker::{PathStroker, Stroke};
 
-use geom::{AutoConicToQuads, SCALAR_ROOT_2_OVER_2, transform_is_identity, transform_map_points};
+use geom::{
+    AutoConicToQuads, SCALAR_ROOT_2_OVER_2, pt_is_finite, transform_is_identity,
+    transform_map_points,
+};
+
+/// Lower clamp on finite positive resolution scales to avoid extreme stroke/dash tolerances.
+pub(super) const MIN_RES_SCALE: f32 = 1e-4;
+/// Upper clamp on finite positive resolution scales to prevent flatness subdivision explosion.
+pub(super) const MAX_RES_SCALE: f32 = 1e4;
 
 /// Finite axis-aligned bounding box (`left <= right`, `top <= bottom`, finite spans).
 #[derive(Copy, Clone, Default, PartialEq, Debug)]
@@ -151,6 +159,15 @@ impl PathBuf {
         self.bounds = Rect::default();
     }
 
+    /// Total heap bytes currently retained by this path buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.verbs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Verb>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.weights.capacity().saturating_mul(std::mem::size_of::<f32>()))
+    }
+
     /// Shrinks oversized scratch allocations back to a steady-state cap.
     pub fn shrink_scratch(&mut self, max_cap: usize) {
         if self.verbs.capacity() > max_cap {
@@ -211,6 +228,7 @@ impl PathBuf {
             points_index: 0,
             weight_index: 0,
             is_auto_close: false,
+            auto_closed: false,
             last_move_to: Point::ZERO,
             last_point: Point::ZERO,
         }
@@ -237,6 +255,7 @@ pub struct SegmentsIter<'a> {
     points_index: usize,
     weight_index: usize,
     is_auto_close: bool,
+    auto_closed: bool,
     last_move_to: Point,
     last_point: Point,
 }
@@ -247,37 +266,47 @@ impl<'a> SegmentsIter<'a> {
     }
 
     fn auto_close(&mut self) -> Segment {
-        if self.is_auto_close && self.last_point != self.last_move_to {
+        if self.is_auto_close
+            && !self.auto_closed
+            && pt_is_finite(self.last_point)
+            && pt_is_finite(self.last_move_to)
+            && self.last_point != self.last_move_to
+        {
+            self.auto_closed = true;
             self.verb_index -= 1;
             Segment::LineTo(self.last_move_to)
         } else {
+            self.auto_closed = false;
             Segment::Close
         }
     }
 
     pub fn has_valid_tangent(&self) -> bool {
         let mut iter = self.clone();
-        while let Some(seg) = iter.next() {
+        loop {
+            let prev = iter.last_point;
+            let Some(seg) = iter.next() else {
+                return false;
+            };
             match seg {
                 Segment::MoveTo(_) | Segment::Close => return false,
                 Segment::LineTo(p) => {
-                    if iter.last_point != p {
+                    if prev != p {
                         return true;
                     }
                 }
                 Segment::QuadTo(p1, p2) | Segment::ConicTo(p1, p2, _) => {
-                    if iter.last_point != p1 || iter.last_point != p2 {
+                    if prev != p1 || prev != p2 {
                         return true;
                     }
                 }
                 Segment::CubicTo(p1, p2, p3) => {
-                    if iter.last_point != p1 || iter.last_point != p2 || iter.last_point != p3 {
+                    if prev != p1 || prev != p2 || prev != p3 {
                         return true;
                     }
                 }
             }
         }
-        false
     }
 
     #[inline]
@@ -292,6 +321,9 @@ impl Iterator for SegmentsIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let &verb = self.path.verbs.get(self.verb_index)?;
         self.verb_index += 1;
+        if verb != Verb::Close {
+            self.auto_closed = false;
+        }
         match verb {
             Verb::Move => {
                 self.points_index += 1;
@@ -395,6 +427,15 @@ impl PathBuilder {
         self.weights.clear();
         self.last_move_to_index = 0;
         self.move_to_required = true;
+    }
+
+    /// Total heap bytes currently retained by this path builder.
+    pub fn heap_bytes(&self) -> usize {
+        self.verbs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Verb>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.weights.capacity().saturating_mul(std::mem::size_of::<f32>()))
     }
 
     pub fn shrink_scratch(&mut self, max_cap: usize) {

@@ -30,10 +30,10 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(in crate::window::host) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
     pub(in crate::window::host) keep_visible_during_quit_cleanup: bool,
     pub(in crate::window::host) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
-    pub(in crate::window::host) on_power: Option<crate::power::OnPower<S>>,
+    pub(in crate::window::host) on_power: Option<crate::app::OnPower<S>>,
     pub(in crate::window::host) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(in crate::window::host) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
-    pub(in crate::window::host) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(in crate::window::host) on_spotlight_open: Option<crate::app::OnSpotlightOpen<S>>,
     pub(in crate::window::host) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(in crate::window::host) on_services: crate::app::service::ServiceHandlers<S>,
     pub(in crate::window::host) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
@@ -177,7 +177,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let shared_defaults = SharedWindowDefaults::from_app(&app);
         let shared_state = app.shared_state.take();
         let (spec, state, shared, runtime) = app.into_parts(None);
-        let mut rt = crate::tooling::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
+        let mut rt = crate::app::runtime_for_configured(&spec, state, spec.size, crate::runtime::Env::default(), waker.clone(), Some(runtime));
         rt.core_mut().set_window_key(Some(&window_key));
         shared.menus.sync_app_menu_title(rt.core_mut());
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
@@ -575,6 +575,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn has_compositor(&self) -> bool { self.comp.is_some() }
 
+    fn compositor_supports_cpu(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.supports_cpu())
+    }
+
     fn compositor_features(&self) -> rune_gpu::Features {
         self.comp.as_ref().map_or(rune_gpu::Features::empty(), |c| c.features())
     }
@@ -597,6 +601,25 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             return false;
         };
         (hooks.render)(comp, &mut self.rt, args)
+    }
+
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let Some(comp) = self.comp.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        let Some(hooks) = comp.__rune_compositor_hooks().downcast_ref::<crate::compose::CompositorHooks<S>>() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        (hooks.render_cpu)(comp, &mut self.rt, args)
     }
 
     fn compositor_offscreen_pending(&self) -> bool {
@@ -622,6 +645,8 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             c.release_gpu();
         }
     }
+
+    fn has_frame_drawn_hook(&self) -> bool { self.on_frame_drawn.is_some() }
 
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {

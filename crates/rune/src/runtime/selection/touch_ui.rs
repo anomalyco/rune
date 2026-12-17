@@ -7,75 +7,18 @@
 //! shared `edge_scroll` machine.
 #![cfg_attr(not(any(target_os = "android", target_os = "ios", test)), allow(dead_code))]
 
+mod cx_tx;
 mod drag;
 
 use super::*;
 use super::selectable::virtual_selection::EndRef;
+use crate::runtime::turn::Turn;
+pub(crate) use cx_tx::{TOUCH_SELECTION, TouchHandleOp, touch_selection_moved};
 pub(in crate::runtime) use drag::HandleDrag;
 
-/// Which handle of a touch selection is being manipulated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchSelectionHandle {
-    /// Leading end of a non-empty selection (smaller offset / earlier in tree order).
-    Start,
-    /// Trailing end of a non-empty selection (larger offset / later in tree order).
-    End,
-    /// Collapsed caret of an editable focused text field.
-    Caret,
-}
+pub use rune_el::runtime::touch_ui::{TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot};
+pub(crate) use rune_el::runtime::touch_ui::{Handle, HandleAnchor};
 
-pub(crate) use self::TouchSelectionHandle as Handle;
-
-/// Where a caret stands at one end of a selection, in window points (after zoom), along with
-/// whether it lies inside its enclosing clip rect and viewport.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct TouchHandleAnchor {
-    pub x: f32,
-    pub top: f32,
-    pub bottom: f32,
-    pub visible: bool,
-}
-
-pub(crate) use self::TouchHandleAnchor as HandleAnchor;
-
-impl TouchHandleAnchor {
-    pub(crate) const fn hidden() -> Self {
-        Self { x: 0.0, top: 0.0, bottom: 0.0, visible: false }
-    }
-}
-
-/// Active touch selection mode exposed to a native host (e.g. Android/iOS handles + toolbar).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TouchSelectionKind {
-    /// Editable focused text field with a collapsed caret.
-    FieldCaret,
-    /// Focused text field (editable or read-only) with a non-empty range selection.
-    FieldRange,
-    /// `El::selectable` text (or `El::selection_group`) with a non-empty range selection.
-    SelectableRange,
-}
-
-/// Snapshot of the active selection's clipped handle geometry and toolbar avoidance rect in
-/// window points (after zoom).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TouchSelectionSnapshot {
-    pub kind: TouchSelectionKind,
-    /// Start handle for a range, or the caret anchor for `FieldCaret`.
-    pub start: HandleAnchor,
-    /// End handle for a range, or `None` for `FieldCaret`.
-    pub end: Option<HandleAnchor>,
-    /// Visible bounding box `[left, top, right, bottom]` of the selection in window points
-    /// (`[0.0; 4]` when clipped completely out of sight).
-    pub content_rect: [f32; 4],
-    /// Whether the target allows edits (Cut and Paste).
-    pub editable: bool,
-    /// Whether a non-empty, non-secure selection exists (Copy; and Cut when `editable`).
-    pub can_copy: bool,
-    /// Whether Select All can select text in the active target.
-    pub can_select_all: bool,
-    /// Monotonic revision bumped on touch taps / field-menu opens / caret handle releases.
-    pub revision: u64,
-}
 
 fn union_rect(acc: Option<[f32; 4]>, r: [f32; 4]) -> Option<[f32; 4]> {
     if r[2] <= r[0] || r[3] <= r[1] {
@@ -91,6 +34,34 @@ fn scale_rect(r: [f32; 4], k: f32) -> [f32; 4] {
     [r[0] * k, r[1] * k, r[2] * k, r[3] * k]
 }
 
+/// Maps an unturned view-point caret segment `(x, top, h)` through `turn` into `[x, top, bottom]`,
+/// preserving the exact transformed midpoint so `input_geometry_point` inverts it losslessly
+/// (mirroring `field_lines::transform_caret_rect`).
+fn turn_caret_segment(x: f32, top: f32, h: f32, turn: Option<Turn>, s: f32) -> Option<[f32; 3]> {
+    let Some(t) = turn else { return Some([x, top, top + h]) };
+    if t.is_singular() || !(s.is_finite() && s > 0.0) {
+        return None;
+    }
+    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = t.hom;
+    let map = |ux: f32, uy: f32| -> Option<[f32; 2]> {
+        let (px, py) = (ux * s, uy * s);
+        let w = h20 * px + h21 * py + h22;
+        if !(w.is_finite() && w > 1e-6) {
+            return None;
+        }
+        let (wx, wy) = (
+            (h00 * px + h01 * py + h02) / (w * s),
+            (h10 * px + h11 * py + h12) / (w * s),
+        );
+        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+    };
+    let [wx, wy] = map(x, top + h * 0.5)?;
+    let [_, wy0] = map(x, top)?;
+    let [_, wy1] = map(x, top + h)?;
+    let out_h = (wy1 - wy0).abs().max(1.0);
+    Some([wx, wy - out_h * 0.5, wy + out_h * 0.5])
+}
+
 impl RuntimeCore {
     /// Clipped handle anchors and toolbar content rect for the active field or selectable text,
     /// in window points (after zoom). Returns `None` when nothing has a touch-selectable caret or
@@ -104,16 +75,16 @@ impl RuntimeCore {
 
     fn field_touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
         let i = self.focused_index()?;
-        if self.subtree_exiting(i) || self.node_disabled(i) {
+        if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) {
             return None;
         }
         let n = &self.tree.nodes[i];
-        let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
         }
         let read_only = self.is_node_read_only(i);
-        let secure = inp.edit.is_secure();
+        let secure = inp.edit.is_secure() || n.is_secure() || self.tree.node_is_secure(i);
         let (a, b) = inp.edit.range();
         if a == b && read_only {
             return None;
@@ -121,20 +92,34 @@ impl RuntimeCore {
         let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
         let rect = if valid { self.drawn_box(i) } else { n.target };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let clip = self.node_visible_clip(i, Some(rect));
+        let zoom = self.host.zoom.k;
+        if let Some(g) = inp.geometry.as_deref() {
+            let (base_rect, turn) = if valid
+                && let Some(t) = self.turn_of(i)
+                && let Some(&(ub, _)) = self.paint.unturned_drawn.get(i)
+            {
+                (ub, Some(t))
+            } else {
+                (rect, None)
+            };
+            return self.geometry_field_touch_snapshot(
+                g, inp, spec, (a, b), base_rect, z, turn, clip, zoom, read_only, secure,
+            );
+        }
+        let laid = n.text_layout()?;
         let s = self.env.scale;
         let flow = laid.view();
         let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
-        let clip = self.node_visible_clip(i, Some(rect));
-        let zoom = self.host.zoom.k;
-        let anchor_at = |byte: usize, affinity: parley::Affinity| -> HandleAnchor {
+        let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
-            let x = ox + (bb.x0 as f32 / s) * z;
-            let top = oy + (bb.y0 as f32 / s) * z;
+            let x = ox + (bb.x0 / s) * z;
+            let top = oy + (bb.y0 / s) * z;
             let bottom = if bb.y1 > bb.y0 {
-                oy + (bb.y1 as f32 / s) * z
+                oy + (bb.y1 / s) * z
             } else {
                 top + spec.style.line_px() * z
             };
@@ -144,7 +129,7 @@ impl RuntimeCore {
         let can_select_all = !inp.edit.text.is_empty();
         if a == b {
             let byte = caret_index(&inp.edit, spec.display_str(Some(inp)));
-            let start = anchor_at(byte, crate::text::affinity_to_parley(inp.edit.affinity));
+            let start = anchor_at(byte, inp.edit.affinity);
             let content_rect = if start.visible {
                 [start.x, start.top, start.x, start.bottom]
             } else {
@@ -162,19 +147,137 @@ impl RuntimeCore {
             });
         }
         let (da, db) = inp.edit.display_selection_range(a, b);
-        let start = anchor_at(da, parley::Affinity::Downstream);
-        let end = anchor_at(db, parley::Affinity::Upstream);
+        let start = anchor_at(da, crate::text::Affinity::Downstream);
+        let end = anchor_at(db, crate::text::Affinity::Upstream);
         let mut content: Option<[f32; 4]> = None;
         for (bb, _) in flow.range_boxes(da, db, true) {
             let r = [
-                ox + (bb.x0 as f32 / s) * z,
-                oy + (bb.y0 as f32 / s) * z,
-                ox + (bb.x1 as f32 / s) * z,
-                oy + (bb.y1 as f32 / s) * z,
+                ox + (bb.x0 / s) * z,
+                oy + (bb.y0 / s) * z,
+                ox + (bb.x1 / s) * z,
+                oy + (bb.y1 / s) * z,
             ];
             content = union_rect(content, intersect(r, clip));
         }
         let content_rect = content
+            .map(|r| scale_rect(r, zoom))
+            .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)));
+        Some(TouchSelectionSnapshot {
+            kind: TouchSelectionKind::FieldRange,
+            start,
+            end: Some(end),
+            content_rect,
+            editable: !read_only,
+            can_copy: !secure,
+            can_select_all,
+            revision: self.edit.touch_selection_rev,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn geometry_field_touch_snapshot(
+        &self,
+        g: &[crate::el::TextGeometryLine],
+        inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec,
+        (a, b): (usize, usize),
+        rect: [f32; 4],
+        z: f32,
+        turn: Option<Turn>,
+        clip: [f32; 4],
+        zoom: f32,
+        read_only: bool,
+        secure: bool,
+    ) -> Option<TouchSelectionSnapshot> {
+        use crate::el::TextGeometryLine;
+        use crate::text::Affinity;
+
+        let s = self.env.scale;
+        if turn.is_some_and(|t| t.is_singular() || !(s.is_finite() && s > 0.0)) {
+            return None;
+        }
+        let content = spec.display_str(Some(inp));
+        let len = content.len();
+        let line_h = spec.style.line_px();
+        let to_anchor = |[gx, gy, gh]: [f32; 3]| -> HandleAnchor {
+            let h = if gh > 0.0 { gh } else { line_h } * z;
+            let Some([x, top, bottom]) =
+                turn_caret_segment(rect[0] + gx * z, rect[1] + gy * z, h, turn, s)
+            else {
+                return HandleAnchor::hidden();
+            };
+            let visible = Self::anchor_visible(x, top, bottom, clip);
+            HandleAnchor { x: x * zoom, top: top * zoom, bottom: bottom * zoom, visible }
+        };
+        let can_select_all = !inp.edit.text.is_empty();
+        if a == b {
+            let byte = caret_index(&inp.edit, content).min(len);
+            let c = TextGeometryLine::caret_with_affinity(g, content, byte, inp.edit.affinity)
+                .map(|(_, c)| c)
+                .or_else(|| TextGeometryLine::caret(g, content, byte))?;
+            let start = to_anchor(c);
+            let content_rect = if start.visible {
+                [start.x, start.top, start.x, start.bottom]
+            } else {
+                [0.0; 4]
+            };
+            return Some(TouchSelectionSnapshot {
+                kind: TouchSelectionKind::FieldCaret,
+                start,
+                end: None,
+                content_rect,
+                editable: true,
+                can_copy: false,
+                can_select_all,
+                revision: self.edit.touch_selection_rev,
+            });
+        }
+        let (raw_a, raw_b) = inp.edit.display_selection_range(a, b);
+        let (da, db) = (raw_a.min(raw_b).min(len), raw_a.max(raw_b).min(len));
+        let start_c = TextGeometryLine::caret_with_affinity(g, content, da, Affinity::Downstream)
+            .map(|(_, c)| c)
+            .or_else(|| TextGeometryLine::caret(g, content, da))?;
+        let end_c = if db > da {
+            TextGeometryLine::caret_with_affinity(g, content, db, Affinity::Upstream)
+                .map(|(_, c)| c)
+                .or_else(|| TextGeometryLine::caret_end(g, content, db))?
+        } else {
+            start_c
+        };
+        let start = to_anchor(start_c);
+        let end = to_anchor(end_c);
+        let mut content_box: Option<[f32; 4]> = None;
+        if da < db {
+            for l in g {
+                let lo = da.max(l.range.start);
+                let hi = db.min(l.range.end);
+                if lo >= hi || l.range.start > l.range.end || l.range.end > len {
+                    continue;
+                }
+                let one = std::slice::from_ref(l);
+                let (Some(a_c), Some(b_c)) = (
+                    TextGeometryLine::caret(one, content, lo),
+                    TextGeometryLine::caret_end(one, content, hi),
+                ) else {
+                    continue;
+                };
+                let x0 = rect[0] + a_c[0].min(b_c[0]) * z;
+                let x1 = rect[0] + a_c[0].max(b_c[0]) * z;
+                let top = rect[1] + a_c[1] * z;
+                let bot = top + if a_c[2] > 0.0 { a_c[2] } else { line_h } * z;
+                if x1 <= x0 || bot <= top {
+                    continue;
+                }
+                let r = match turn {
+                    Some(t) => t.bbox([x0, top, x1, bot].map(|v| v * s)).map(|v| v / s),
+                    None => [x0, top, x1, bot],
+                };
+                if r.iter().all(|v| v.is_finite()) {
+                    content_box = union_rect(content_box, intersect(r, clip));
+                }
+            }
+        }
+        let content_rect = content_box
             .map(|r| scale_rect(r, zoom))
             .unwrap_or_else(|| Self::handles_fallback_rect(start, Some(end)));
         Some(TouchSelectionSnapshot {
@@ -205,8 +308,8 @@ impl RuntimeCore {
         } else {
             ((f, sel.focus), (h, sel.anchor))
         };
-        let start = self.selectable_end_anchor(start_end, start_byte, parley::Affinity::Downstream);
-        let end = self.selectable_end_anchor(end_end, end_byte, parley::Affinity::Upstream);
+        let start = self.selectable_end_anchor(start_end, start_byte, crate::text::Affinity::Downstream);
+        let end = self.selectable_end_anchor(end_end, end_byte, crate::text::Affinity::Upstream);
         let zoom = self.host.zoom.k;
         let mut content: Option<[f32; 4]> = None;
         for (i, a, b) in self.selection_ranges() {
@@ -230,7 +333,7 @@ impl RuntimeCore {
         })
     }
 
-    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: parley::Affinity) -> HandleAnchor {
+    fn selectable_end_anchor(&self, end: EndRef, byte: usize, affinity: crate::text::Affinity) -> HandleAnchor {
         let EndRef::Mounted(i) = end else {
             return HandleAnchor::hidden();
         };
@@ -269,10 +372,10 @@ impl RuntimeCore {
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
-        let x = ox + (bb.x0 as f32 / s) * z;
-        let top = oy + (bb.y0 as f32 / s) * z;
+        let x = ox + (bb.x0 / s) * z;
+        let top = oy + (bb.y0 / s) * z;
         let bottom = if bb.y1 > bb.y0 {
-            oy + (bb.y1 as f32 / s) * z
+            oy + (bb.y1 / s) * z
         } else {
             top + spec.style.line_px() * z
         };
@@ -307,10 +410,10 @@ impl RuntimeCore {
         let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
-                ox + (bb.x0 as f32 / s) * z,
-                oy + (bb.y0 as f32 / s) * z,
-                ox + (bb.x1 as f32 / s) * z,
-                oy + (bb.y1 as f32 / s) * z,
+                ox + (bb.x0 / s) * z,
+                oy + (bb.y0 / s) * z,
+                ox + (bb.x1 / s) * z,
+                oy + (bb.y1 / s) * z,
             ]);
         }
     }
@@ -419,6 +522,11 @@ impl RuntimeCore {
     }
 }
 
+#[cfg(test)]
+mod cx_tx_tests;
+#[cfg(test)]
+#[path = "touch_ui/drag_tests.rs"]
+mod drag_tests;
 #[cfg(test)]
 #[path = "touch_ui_tests.rs"]
 mod tests;

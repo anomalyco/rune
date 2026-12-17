@@ -1,7 +1,6 @@
 //! UIKit input callbacks for selection gestures, the floating cursor, and edit actions.
 
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use rune_objc::{AnyObject, Retained};
 
 use crate::TouchPhase;
 use crate::platform::ios::edit_actions::EditAction;

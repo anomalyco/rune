@@ -206,7 +206,7 @@ impl DisplayHdrInfo {
         if let Some(h) = self
             .headroom
             .and_then(|h| h.current)
-            .filter(|h| h.is_finite())
+            .filter(|&h| h.is_finite() && h > 0.0)
         {
             return Some(h);
         }
@@ -216,9 +216,12 @@ impl DisplayHdrInfo {
         if let Some((max, sdr)) = self
             .luminance
             .and_then(|l| l.max_nits.zip(l.sdr_white_nits))
-            .filter(|&(max, sdr)| sdr > 0.0 && max.is_finite() && sdr.is_finite())
+            .filter(|&(max, sdr)| max > 0.0 && sdr > 0.0 && max.is_finite() && sdr.is_finite())
         {
-            return Some(max / sdr);
+            let ratio = max / sdr;
+            if ratio.is_finite() && ratio > 0.0 {
+                return Some(ratio);
+            }
         }
         None
     }
@@ -234,9 +237,9 @@ impl<T: WindowHandle + HasDisplayHandle> DisplayAndWindowHandle for T {}
 pub enum SurfaceTarget<'window> {
     DisplayAndWindow(Box<dyn DisplayAndWindowHandle + 'window>),
     Window(Box<dyn WindowHandle + 'window>),
-    #[cfg(direct_webgpu)]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     Canvas(web_sys::HtmlCanvasElement),
-    #[cfg(direct_webgpu)]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     OffscreenCanvas(web_sys::OffscreenCanvas),
 }
 
@@ -262,6 +265,8 @@ pub enum SurfaceTargetUnsafe {
         raw_display_handle: Option<RawDisplayHandle>,
         raw_window_handle: RawWindowHandle,
     },
+    #[cfg(target_os = "windows")]
+    CompositionVisual(*mut core::ffi::c_void),
     #[cfg(target_vendor = "apple")]
     CoreAnimationLayer(*mut core::ffi::c_void),
 }

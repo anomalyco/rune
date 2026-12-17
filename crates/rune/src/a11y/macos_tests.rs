@@ -7,9 +7,11 @@ use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, row, text};
 
 const MACOS_ROLES_RS: &str = include_str!("../../../rune-a11y/src/macos/roles.rs");
 const MACOS_NODE_RS: &str = include_str!("../../../rune-a11y/src/macos/node.rs");
+const MACOS_NODE_CLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/class.rs");
 const MACOS_NODE_ACTIONS_RS: &str = include_str!("../../../rune-a11y/src/macos/node/actions.rs");
 const MACOS_TABLE_RS: &str = include_str!("../../../rune-a11y/src/macos/table.rs");
-const MACOS_SUBCLASS_RS: &str = include_str!("../../../rune-a11y/src/macos/subclass.rs");
+const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/macos/a11y.rs");
+const RUNE_WINDOW_MACOS_VIEW_RS: &str = include_str!("../../../rune-window/src/macos/view.rs");
 const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
 
 #[path = "macos/roles_tests.rs"]
@@ -125,23 +127,38 @@ fn rune_a11y_macos_exposes_ax_aria_current() {
 
 #[test]
 fn rune_a11y_macos_exposes_native_child_views() {
+    for snippet in [
+        "sel!(isAccessibilityElement)",
+        "sel!(accessibilityChildren)",
+        "sel!(accessibilityFocusedUIElement)",
+        "sel!(accessibilityHitTest:)",
+    ] {
+        assert!(
+            RUNE_WINDOW_MACOS_VIEW_RS.contains(snippet),
+            "crates/rune-window/src/macos/view.rs must natively declare {snippet} on RuneView"
+        );
+    }
     assert!(
-        MACOS_SUBCLASS_RS.contains("arrayByAddingObjectsFromArray: native_children")
-            && MACOS_SUBCLASS_RS.contains("msg_send![super(this, prev), accessibilityChildren]"),
-        "crates/rune-a11y/src/macos/subclass.rs must append native subview accessibilityChildren"
+        RUNE_WINDOW_MACOS_A11Y_RS.contains("arrayByAddingObjectsFromArray: native_children")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send_super![self, class!(NSView), accessibilityChildren]"),
+        "crates/rune-window/src/macos/a11y.rs must append native subview accessibilityChildren"
     );
     assert!(
-        MACOS_SUBCLASS_RS.contains("fn is_self_or_ancestor(")
-            && MACOS_SUBCLASS_RS.contains("msg_send![super(this, prev), accessibilityHitTest: point]")
-            && MACOS_SUBCLASS_RS.contains("is_self_or_ancestor(this, native_hit.cast::<AnyObject>())"),
-        "crates/rune-a11y/src/macos/subclass.rs must delegate accessibilityHitTest: to native subviews while filtering self/ancestors"
+        RUNE_WINDOW_MACOS_A11Y_RS.contains("fn is_self_or_ancestor(")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send_super![self, class!(NSView), accessibilityHitTest: point]")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("is_self_or_ancestor(self, native_hit.cast::<AnyObject>())"),
+        "crates/rune-window/src/macos/a11y.rs must delegate accessibilityHitTest: to native subviews while filtering self/ancestors"
     );
     assert!(
-        MACOS_SUBCLASS_RS.contains("fn focused_native_subview(")
-            && MACOS_SUBCLASS_RS.contains("window.firstResponder()")
-            && MACOS_SUBCLASS_RS.contains("responder_view.isDescendantOf(view)")
-            && MACOS_SUBCLASS_RS.contains("IN_NATIVE_FOCUS"),
-        "crates/rune-a11y/src/macos/subclass.rs must forward accessibilityFocusedUIElement to focused descendant NSViews"
+        RUNE_WINDOW_MACOS_A11Y_RS.contains("fn focused_native_subview(")
+            && RUNE_WINDOW_MACOS_A11Y_RS.contains("window.first_responder()")
+            && RUNE_WINDOW_MACOS_A11Y_RS
+                .contains("msg_send![responder_view, isDescendantOf: view.as_ptr()]")
+            && RUNE_WINDOW_MACOS_A11Y_RS.contains("IN_NATIVE_FOCUS"),
+        "crates/rune-window/src/macos/a11y.rs must forward accessibilityFocusedUIElement to focused descendant NSViews"
     );
 }
 
@@ -235,16 +252,16 @@ fn outline_treegrid_and_disclosure_emit_accesskit_state_for_macos_ax_attributes(
 #[test]
 fn rune_a11y_macos_exposes_outline_row_ax_attributes() {
     for snippet in [
-        "#[unsafe(method(accessibilityIndex))]",
-        "#[unsafe(method(accessibilityDisclosureLevel))]",
-        "#[unsafe(method(isAccessibilityDisclosed))]",
-        "#[unsafe(method(setAccessibilityDisclosed:))]",
-        "#[unsafe(method(isAccessibilityExpanded))]",
-        "#[unsafe(method_id(accessibilityVisibleRows))]",
+        "sel!(accessibilityIndex)",
+        "sel!(accessibilityDisclosureLevel)",
+        "sel!(isAccessibilityDisclosed)",
+        "sel!(setAccessibilityDisclosed:)",
+        "sel!(isAccessibilityExpanded)",
+        "sel!(accessibilityVisibleRows)",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+            MACOS_NODE_CLASS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/class.rs must include {snippet}"
         );
     }
     for snippet in [
@@ -278,21 +295,12 @@ fn rune_a11y_macos_exposes_host_activation_and_deactivation() {
     for snippet in [
         "pub fn activate_placeholder(&mut self) -> bool",
         "pub(crate) fn take_active_state(&mut self) -> Option<Rc<Context>>",
+        "pub fn take_active_context(&mut self) -> Option<DeactivatedContext>",
         "pub fn deactivate(&mut self) -> bool",
     ] {
         assert!(
             MACOS_ADAPTER_RS.contains(snippet),
             "crates/rune-a11y/src/macos/adapter.rs must include {snippet}"
-        );
-    }
-    for snippet in [
-        "pub fn activate_placeholder(&mut self) -> bool",
-        "pub fn deactivate(&mut self) -> bool",
-        "state.adapter.take_active_state()",
-    ] {
-        assert!(
-            MACOS_SUBCLASS_RS.contains(snippet),
-            "crates/rune-a11y/src/macos/subclass.rs must include {snippet}"
         );
     }
 }
@@ -585,13 +593,13 @@ fn table_and_grid_headers_emit_accesskit_roles_indices_and_spans_for_macos() {
 #[test]
 fn rune_a11y_macos_exposes_table_header_ax_attributes() {
     for snippet in [
-        "#[unsafe(method_id(accessibilityColumnHeaderUIElements))]",
-        "#[unsafe(method_id(accessibilityRowHeaderUIElements))]",
-        "#[unsafe(method_id(accessibilityHeader))]",
+        "sel!(accessibilityColumnHeaderUIElements)",
+        "sel!(accessibilityRowHeaderUIElements)",
+        "sel!(accessibilityHeader)",
     ] {
         assert!(
-            MACOS_NODE_RS.contains(snippet),
-            "crates/rune-a11y/src/macos/node.rs must include {snippet}"
+            MACOS_NODE_CLASS_RS.contains(snippet),
+            "crates/rune-a11y/src/macos/node/class.rs must include {snippet}"
         );
     }
     for snippet in [

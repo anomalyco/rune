@@ -194,13 +194,16 @@ fn atlas_enforces_page_byte_and_slot_bounds_and_reuploads_evicted_images() {
     assert!(atlas.pages.len() <= IMAGE_ATLAS_MAX_PAGES, "pages {} > {IMAGE_ATLAS_MAX_PAGES}", atlas.pages.len());
     assert!(bytes_f2 <= IMAGE_ATLAS_MAX_BYTES, "bytes {bytes_f2} > {IMAGE_ATLAS_MAX_BYTES}");
 
-    // An evicted large image returning on frame 3 uploads again with exact pixels.
-    assert!(!atlas.has_slot(&bigs[0], 0));
-    let returned = atlas.place(&bigs[0], [900.0; 2]).unwrap();
+    // Drained overflow pages >= IMAGE_ATLAS_MAX_PAGES are emptied before enforce_bounds, so
+    // in-bound pages stay resident within UNSHOWN_GRACE_FRAMES while overflow bigs are evicted.
+    // An evicted overflow large image returning on frame 3 uploads again with exact pixels.
+    let evicted = count - 1;
+    assert!(!atlas.has_slot(&bigs[evicted], 0));
+    let returned = atlas.place(&bigs[evicted], [900.0; 2]).unwrap();
     assert!(atlas.pages[returned.page].dirty.is_some());
     let [rx, ry, ..] = returned.rect;
     let roff = ((ry * atlas.pages[returned.page].width + rx) * 4) as usize;
-    assert_eq!(&atlas.pages[returned.page].data()[roff..roff + 4], &[0, 200, 10, 255]);
+    assert_eq!(&atlas.pages[returned.page].data()[roff..roff + 4], &[evicted as u8, 200, 10, 255]);
 
     // 2. Live-handle streaming across IMAGE_ATLAS_MAX_PAGES (12) pinned shared pages stays within pages & bytes bounds.
     let mut bounded = ImageAtlas::default();

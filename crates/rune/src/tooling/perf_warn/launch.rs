@@ -24,8 +24,9 @@ struct Launch {
 static LAUNCH: Mutex<Launch> = Mutex::new(Launch { run: None, init: None, view: None, done: false });
 
 /// `App::run` starts a window.
+#[cfg(debug_assertions)]
 #[inline(always)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn run_starts() {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     {
@@ -36,6 +37,7 @@ pub(crate) fn run_starts() {
 }
 
 /// Runs the app's `init`.
+#[cfg(debug_assertions)]
 #[inline(always)]
 pub(crate) fn init<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
@@ -49,35 +51,17 @@ pub(crate) fn init<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Times a commit while it lives; the first after `run` starts is the first view build.
-pub(crate) struct FirstView {
-    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-    start: Option<Instant>,
-}
-
-impl FirstView {
-    #[inline(always)]
-    #[cfg_attr(not(all(debug_assertions, not(target_arch = "wasm32"))), allow(unused_variables))]
-    pub(crate) fn start(first: bool) -> Self {
-        FirstView {
-            #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-            start: first.then(crate::time::now),
-        }
-    }
-}
-
+/// Records the first window commit duration `elapsed` after [`run_starts`].
 #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
-impl Drop for FirstView {
-    fn drop(&mut self) {
-        let Some(start) = self.start else { return };
-        let mut launch = LAUNCH.lock().unwrap();
-        if launch.run.is_some() && launch.view.is_none() { launch.view = Some(start.elapsed()); }
-    }
+pub(crate) fn record_first_view(elapsed: Duration) {
+    let mut launch = LAUNCH.lock().unwrap();
+    if launch.run.is_some() && launch.view.is_none() { launch.view = Some(elapsed); }
 }
 
 /// The first window's first frame is ready.
+#[cfg(debug_assertions)]
 #[inline(always)]
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) fn first_frame() {
     #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
     {
@@ -431,7 +415,7 @@ fn system_process_age() -> Option<std::time::Duration> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+        use rune_win32::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
         let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let (mut exited, mut kernel, mut user) = (created, created, created);
         // SAFETY: the current-process pseudo-handle is valid and all four outputs are live,

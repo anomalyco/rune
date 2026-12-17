@@ -14,8 +14,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
-use windows::core::{GUID, HRESULT, Interface};
+use rune_gpu::win_com::{
+    ComInterface, ComUnknown, DxWrapper, Guid, HResult, IDCompositionDevice, IDCompositionTarget,
+    IDCompositionVisual,
+};
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -58,12 +60,12 @@ impl Handover {
         // SAFETY: COM calls on objects made here, for a window of this process.
         unsafe {
             let target = device
-                .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
+                .CreateTargetForHwnd(hwnd as rune_win32::Win32::Foundation::HWND, topmost)
                 .map_err(|e| target_err(topmost, e))?;
             let root = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
             let visual = device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
             root.AddVisual(&visual, true, None).map_err(|e| com_err("AddVisual", e))?;
-            target.SetRoot(&root).map_err(|e| com_err("SetRoot", e))?;
+            target.SetRoot(Some(&root)).map_err(|e| com_err("SetRoot", e))?;
             Ok(Handover {
                 device,
                 target,
@@ -92,14 +94,14 @@ impl Handover {
         unsafe {
             let next_target = self
                 .device
-                .CreateTargetForHwnd(windows::Win32::Foundation::HWND(hwnd as *mut _), topmost)
+                .CreateTargetForHwnd(hwnd as rune_win32::Win32::Foundation::HWND, topmost)
                 .map_err(|e| target_err(topmost, e))?;
             self.target
                 .SetRoot(None)
                 .map_err(|e| com_err("SetRoot(None)", e))?;
-            if let Err(err) = next_target.SetRoot(&self.root) {
+            if let Err(err) = next_target.SetRoot(Some(&self.root)) {
                 // Best-effort restore of the previous target root before returning the error.
-                drop(self.target.SetRoot(&self.root));
+                drop(self.target.SetRoot(Some(&self.root)));
                 return Err(com_err("SetRoot(root)", err));
             }
             self.device
@@ -142,7 +144,7 @@ impl Handover {
             return false;
         }
         // SAFETY: COM call on our live `IDCompositionDevice`.
-        let valid = unsafe { self.device.CheckDeviceState() }.is_ok_and(|state| state.as_bool());
+        let valid = unsafe { self.device.CheckDeviceState() }.is_ok_and(|state| state);
         if !valid {
             self.invalidated.store(true, Ordering::Release);
         }
@@ -165,10 +167,10 @@ impl Handover {
         // SAFETY: COM calls on our device and visuals; the handle is a live composition surface
         // handle its owner keeps open while the visual shows it.
         unsafe {
-            let surface = self.device.CreateSurfaceFromHandle(windows::Win32::Foundation::HANDLE(handle as *mut _)).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
+            let surface = self.device.CreateSurfaceFromHandle(handle as rune_win32::Win32::Foundation::HANDLE).map_err(|e| com_err("CreateSurfaceFromHandle", e))?;
             let visual = self.device.CreateVisual().map_err(|e| com_err("CreateVisual", e))?;
             visual.SetContent(&surface).map_err(|e| com_err("SetContent", e))?;
-            self.root.AddVisual(&visual, false, &self.visual).map_err(|e| com_err("AddVisual", e))?;
+            self.root.AddVisual(&visual, false, Some(&self.visual)).map_err(|e| com_err("AddVisual", e))?;
             Ok(visual)
         }
     }
@@ -182,7 +184,7 @@ impl Handover {
     ) -> Result<(), String> {
         let reference = reference_above.unwrap_or(&self.visual);
         // SAFETY: COM call on our live root and reference visuals from this device.
-        unsafe { self.root.AddVisual(visual, false, reference) }
+        unsafe { self.root.AddVisual(visual, false, Some(reference)) }
             .map_err(|e| com_err("AddVisual", e))
     }
 
@@ -216,7 +218,7 @@ impl Handover {
     /// take the commit, restoring normal flip-model DirectComposition presentation.
     pub(crate) fn attach_root(&self) -> Result<(), String> {
         // SAFETY: `self.root` is a live visual created on `self.device`.
-        unsafe { self.target.SetRoot(&self.root) }.map_err(|e| com_err("SetRoot(root)", e))?;
+        unsafe { self.target.SetRoot(Some(&self.root)) }.map_err(|e| com_err("SetRoot(root)", e))?;
         self.commit_and_wait()
     }
 }
@@ -224,13 +226,13 @@ impl Handover {
 /// `what` failed with `e`, as one message; outlined off the COM call paths.
 #[cold]
 #[inline(never)]
-fn com_err(what: &str, e: windows::core::Error) -> String {
+fn com_err(what: &str, e: HResult) -> String {
     format!("{what}: {e}")
 }
 
 #[cold]
 #[inline(never)]
-fn target_err(topmost: bool, e: windows::core::Error) -> String {
+fn target_err(topmost: bool, e: HResult) -> String {
     format!("CreateTargetForHwnd(topmost={topmost}): {e}")
 }
 
@@ -255,7 +257,7 @@ impl Drop for Handover {
         // SAFETY: COM calls on live DirectComposition objects owned by this `Handover`.
         unsafe {
             teardown_with(
-                || self.visual.SetContent(None),
+                || self.visual.SetContent(None::<&ComUnknown>),
                 || self.root.RemoveAllVisuals(),
                 || self.target.SetRoot(None),
                 || self.device.Commit(),
@@ -264,12 +266,12 @@ impl Drop for Handover {
     }
 }
 
-fn load_dll(name: &str) -> windows_sys::Win32::Foundation::HMODULE {
+fn load_dll(name: &str) -> rune_win32::Win32::Foundation::HMODULE {
     super::load_system_dll(name)
 }
 
 type CreateDeviceFn =
-    unsafe extern "system" fn(*mut std::ffi::c_void, *const GUID, *mut *mut std::ffi::c_void) -> HRESULT;
+    unsafe extern "system" fn(*mut std::ffi::c_void, *const Guid, *mut *mut std::ffi::c_void) -> HResult;
 
 fn create_device_fn() -> Result<CreateDeviceFn, &'static str> {
     static CREATE_DEVICE: OnceLock<Result<CreateDeviceFn, &'static str>> = OnceLock::new();
@@ -281,7 +283,7 @@ fn create_device_fn() -> Result<CreateDeviceFn, &'static str> {
             if lib.is_null() {
                 return Err("dcomp.dll did not load");
             }
-            let Some(create) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(create) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"DCompositionCreateDevice2".as_ptr().cast(),
             ) else {

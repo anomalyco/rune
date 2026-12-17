@@ -6,16 +6,16 @@ use super::*;
 impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_action(&mut self, request: &rune_a11y::ActionRequest) -> bool { self.core_mut().a11y_action(request) }
+    pub(crate) fn a11y_action(&mut self, request: &crate::a11y::ActionRequest) -> bool { self.core_mut().a11y_action(request) }
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_action_fenced(&mut self, request: &rune_a11y::ActionRequest, fence: crate::a11y::SemanticActionFence) -> Result<(), crate::a11y::SemanticActionRejection> {
+    pub(crate) fn a11y_action_fenced(&mut self, request: &crate::a11y::ActionRequest, fence: crate::a11y::SemanticActionFence) -> Result<(), crate::a11y::SemanticActionRejection> {
         self.core_mut().a11y_action_fenced(request, fence)
     }
 
     #[inline(always)]
-    pub fn accessibility_action(&mut self, key: &str, action: rune_a11y::Action, data: Option<rune_a11y::ActionData>) -> bool {
+    pub fn accessibility_action(&mut self, key: &str, action: crate::a11y::Action, data: Option<crate::a11y::ActionData>) -> bool {
         self.core_mut().accessibility_action(key, action, data)
     }
 
@@ -24,8 +24,8 @@ impl<S: 'static> Runtime<S> {
         &mut self,
         role: &str,
         name: &str,
-        action: rune_a11y::Action,
-        data: Option<rune_a11y::ActionData>,
+        action: crate::a11y::Action,
+        data: Option<crate::a11y::ActionData>,
     ) -> Result<bool, RoleQueryError> {
         self.core_mut().accessibility_action_by_role(role, name, action, data)
     }
@@ -36,8 +36,8 @@ impl<S: 'static> Runtime<S> {
         within: &str,
         role: &str,
         name: &str,
-        action: rune_a11y::Action,
-        data: Option<rune_a11y::ActionData>,
+        action: crate::a11y::Action,
+        data: Option<crate::a11y::ActionData>,
     ) -> Result<bool, RoleQueryError> {
         self.core_mut().accessibility_action_by_role_in(within, role, name, action, data)
     }
@@ -62,7 +62,7 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn a11y_update(&mut self) -> Option<rune_a11y::TreeUpdate> { self.core_mut().a11y_update() }
+    pub(crate) fn a11y_update(&mut self) -> Option<crate::a11y::TreeUpdate> { self.core_mut().a11y_update() }
 
     #[cfg(test)]
     #[inline(always)]
@@ -92,7 +92,19 @@ impl<S: 'static> Runtime<S> {
     }
 
     #[inline(always)]
-    pub fn accessibility_tree(&self) -> rune_a11y::TreeUpdate { self.core().accessibility_tree() }
+    pub fn accessibility_tree(&self) -> crate::a11y::TreeUpdate { self.core().accessibility_tree() }
+
+    /// Audits the current frame's accessibility tree using the default WCAG 2.2 AA structural rules.
+    #[inline(always)]
+    pub fn a11y_audit(&self) -> Vec<crate::A11yIssue> {
+        self.core().a11y_audit()
+    }
+
+    /// Audits the current frame's accessibility tree with explicit [`A11yAuditOptions`](crate::A11yAuditOptions).
+    #[inline(always)]
+    pub fn a11y_audit_with(&self, options: &crate::A11yAuditOptions) -> Vec<crate::A11yIssue> {
+        self.core().a11y_audit_with(options)
+    }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
     #[inline(always)]
@@ -203,8 +215,8 @@ impl<S: 'static> Runtime<S> {
 
     #[cfg(any(test, target_arch = "wasm32"))]
     #[inline(always)]
-    pub(crate) fn web_ime(&mut self, event: &serde_json::Value) -> bool {
-        self.with_scoped_driver(|core, app| core.web_ime(app, event))
+    pub(crate) fn web_ime(&mut self, event: &serde_json::Value, mirror: &mut web_runtime::Mirror) -> bool {
+        self.with_scoped_driver(|core, app| core.web_ime(app, event, mirror))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]

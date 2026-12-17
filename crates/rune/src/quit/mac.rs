@@ -23,38 +23,26 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use block2::{Block, RcBlock};
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_app_kit::NSApplication;
+use rune_objc::app_kit::{NSApplication, NSWindow};
+use rune_objc::cf::{CFRunLoopGetMain, CFRunLoopRef, CFRunLoopWakeUp, kCFRunLoopCommonModes};
+use rune_objc::foundation::NSThread;
+use rune_objc::quartz_core::CATransaction;
+use rune_objc::{AnyObject, RcBlock, autoreleasepool, class, lookup_class, msg_send};
 
 use super::request::{self, ConsentEffect, ConsentEvent, ReplyDecision};
 use super::{QuitReason, mac_ae};
 
-thread_local! {
-    /// The delegate class Rune added the method to.
-    static HOOKED: Cell<*const AnyClass> = const { Cell::new(std::ptr::null()) };
-}
-
-/// True when an existing non-winit delegate already implements `applicationShouldTerminate:`.
+/// True when an existing non-Rune delegate already implements `applicationShouldTerminate:`.
 static FOREIGN_DELEGATE: AtomicBool = AtomicBool::new(false);
 /// Ensures the foreign-delegate warning logs at most once per process.
 static WARNED_FOREIGN: AtomicBool = AtomicBool::new(false);
 
-unsafe extern "C" {
-    fn class_addMethod(class: *const AnyClass, selector: Sel, implementation: *const c_void, types: *const c_char) -> Bool;
-}
-
 #[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    static kCFRunLoopCommonModes: *const c_void;
-    fn CFRunLoopGetMain() -> *mut c_void;
-    fn CFRunLoopPerformBlock(run_loop: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
-    fn CFRunLoopWakeUp(run_loop: *mut c_void);
+unsafe extern "C-unwind" {
+    fn CFRunLoopPerformBlock(run_loop: CFRunLoopRef, mode: *const c_void, block: *const c_void);
 }
 
 /// `NSTerminateNow`.
@@ -70,7 +58,7 @@ pub(super) fn classify_apple_event(event: Option<&AnyObject>) -> QuitReason {
     };
     // SAFETY: `event` is an `NSAppleEventDescriptor`; every selector below is a standard
     // Foundation method returning an `OSType` (`u32`) or an autoreleased descriptor / nil.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let class_code: u32 = msg_send![event, eventClass];
         let id_code: u32 = msg_send![event, eventID];
         if class_code != mac_ae::CORE_EVENT_CLASS || id_code != mac_ae::QUIT_APPLICATION {
@@ -97,7 +85,7 @@ pub(super) fn classify_apple_event(event: Option<&AnyObject>) -> QuitReason {
 fn current_quit_reason() -> QuitReason {
     // SAFETY: called on the main thread inside `applicationShouldTerminate:`;
     // `sharedAppleEventManager` and `currentAppleEvent` are standard Foundation selectors.
-    autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let manager: *mut AnyObject = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
         let Some(manager) = manager.as_ref() else {
             return QuitReason::User;
@@ -107,9 +95,9 @@ fn current_quit_reason() -> QuitReason {
     })
 }
 
-/// `-applicationShouldTerminate:`. A panic answers `NSTerminateNow`, as an app without the hook
-/// would, instead of unwinding into AppKit.
-extern "C" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+/// Invoked by `RuneApplicationDelegate::applicationShouldTerminate:`. A panic answers
+/// `NSTerminateNow`, as an app without the hook would, instead of unwinding into AppKit.
+fn should_terminate() -> usize {
     std::panic::catch_unwind(terminate_reply).unwrap_or_else(|_| {
         eprintln!("rune: quit request panicked");
         TERMINATE_NOW
@@ -209,13 +197,15 @@ pub(super) fn schedule_reply() {
     // valid for the process lifetime, and `CFRunLoopPerformBlock` copies `block`.
     unsafe {
         let run_loop = CFRunLoopGetMain();
-        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes, &block);
+        CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes.cast(), block.as_raw());
         CFRunLoopWakeUp(run_loop);
     }
 }
 
 fn flush_reply() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
+    if !NSThread::is_main_thread() {
+        return;
+    }
     for effect in request::send(ConsentEvent::FlushReply { loop_state: super::loop_state() }) {
         if let ConsentEffect::SendMacReply { decision } = effect {
             let allow = match decision {
@@ -229,12 +219,10 @@ fn flush_reply() {
                 }
                 ReplyDecision::Defer => false,
             };
-            // SAFETY: on the main thread, outside any winit handler (`Loop::Idle`), replying once
-            // to a prior `NSTerminateLater` return from `applicationShouldTerminate:`.
-            unsafe {
-                let app = NSApplication::sharedApplication(mtm);
-                let _: () = msg_send![&app, replyToApplicationShouldTerminate: Bool::new(allow)];
-            }
+            // SAFETY: Verified above that we are on the main thread, outside any winit handler
+            // (`Loop::Idle`), replying once to a prior `NSTerminateLater` return.
+            let app = unsafe { NSApplication::shared_application() };
+            app.reply_to_application_should_terminate(allow);
         }
     }
 }
@@ -246,60 +234,39 @@ fn flush_reply() {
 /// No-ops off the main thread or when `NSApp` has not been initialized yet so headless CLI and
 /// unit-test exits never initialize `NSApplication`.
 pub(super) fn order_out_own_windows() {
-    let Some(mtm) = MainThreadMarker::new() else {
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    let Some(app) = crate::platform::macos::appearance::existing_shared_app() else {
         return;
     };
-    let Some(app) = crate::platform::macos::appearance::existing_shared_app(mtm) else {
-        return;
-    };
-    autoreleasepool(|_| {
+    autoreleasepool(|| {
         let windows = app.windows();
-        if windows.is_empty() {
+        let count = windows.count();
+        if count == 0 {
             return;
         }
-        for window in windows.iter() {
-            window.orderOut(None);
-        }
-        if let Some(transaction) = AnyClass::get(c"CATransaction") {
-            // SAFETY: main thread (`mtm`); `+[CATransaction flush]` commits the pending
-            // window removals to WindowServer before `quit.last` runs.
-            unsafe {
-                let _: () = msg_send![transaction, flush];
+        for i in 0..count {
+            if let Some(window) = windows.object_at_index(i) {
+                // SAFETY: `NSApplication.windows` contains `NSWindow` instances.
+                let window = unsafe { window.cast::<NSWindow>() };
+                window.order_out(None);
             }
+        }
+        if lookup_class(c"CATransaction").is_some() {
+            CATransaction::flush();
         }
     });
 }
 
 pub(super) fn install() {
-    let Some(mtm) = MainThreadMarker::new() else { return };
-    let app = NSApplication::sharedApplication(mtm);
-    let selector = sel!(applicationShouldTerminate:);
-    // SAFETY: AppKit calls and runtime changes on the main thread. The added function has the
-    // selector's ABI (`NSApplicationTerminateReply` is an `NSUInteger`, `Q` on 64-bit), and
-    // adding a method the class lacks leaves its other methods and instances alone.
-    unsafe {
-        let delegate: *mut AnyObject = msg_send![&app, delegate];
-        let Some(delegate) = delegate.as_ref() else { return };
-        let class = delegate.class();
-        if HOOKED.with(|hooked| std::ptr::eq(hooked.get(), class)) {
-            return;
+    if !NSThread::is_main_thread() {
+        return;
+    }
+    if !winit::platform::macos::set_should_terminate_handler(Some(should_terminate)) {
+        FOREIGN_DELEGATE.store(true, Ordering::Relaxed);
+        if request::has_mac_terminate_hooks() {
+            warn_if_foreign_delegate();
         }
-        // A later winit, or an app's own delegate, decides itself.
-        let answers: bool = msg_send![delegate, respondsToSelector: selector];
-        if answers {
-            FOREIGN_DELEGATE.store(true, Ordering::Relaxed);
-            if request::has_mac_terminate_hooks() {
-                warn_if_foreign_delegate();
-            }
-            return;
-        }
-        let imp = should_terminate as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize;
-        if !class_addMethod(class, selector, imp as *const c_void, c"Q@:@".as_ptr()).as_bool() {
-            eprintln!("rune: could not add the terminate method to the app delegate");
-            return;
-        }
-        HOOKED.with(|hooked| hooked.set(class));
-        // AppKit caches which optional methods its delegate answers when it is set.
-        let _: () = msg_send![&app, setDelegate: delegate];
     }
 }

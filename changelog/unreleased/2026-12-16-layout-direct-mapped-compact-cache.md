@@ -1,0 +1,1 @@
+- **Direct-mapped 9-bucket layout cache (`rune-layout`):** replace the 9-slot second-chance clock `CompactCache` with an O(1) direct-mapped 9-bucket layout cache backed by a dynamic inline `m0` slot, canonical `±0.0` key encoding, and exact `OofCandidates` vector-capacity accounting in `CacheOverflowPool::heap_bytes`.

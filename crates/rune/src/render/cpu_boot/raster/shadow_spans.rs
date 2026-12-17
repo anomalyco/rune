@@ -4,6 +4,8 @@
 //! Every skip and flat span is gated by an exact pixel-centre proof so output bytes match
 //! per-pixel `shade::boxes` evaluation bit for bit.
 
+use rune_paint::dither::{can_skip_dithered_alpha_8bit, dither_alpha};
+
 use super::Painter;
 use super::segments::{centres, row_segments};
 use super::super::bin::{Solid, TILE_W, intersect};
@@ -14,7 +16,7 @@ use crate::render::{Instance, corner_extent};
 /// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
 /// AA ring into a skipped or fast-filled interior span.
 #[inline]
-pub(super) fn ulp_pad(edges: [f32; 4]) -> f32 {
+pub(in super::super) fn ulp_pad(edges: [f32; 4]) -> f32 {
     let max_c = edges[0].abs().max(edges[1].abs()).max(edges[2].abs()).max(edges[3].abs());
     (max_c * 1e-5).max(1e-3)
 }
@@ -24,7 +26,7 @@ pub(super) fn ulp_pad(edges: [f32; 4]) -> f32 {
 /// corners. Taking the larger corner reach on each side keeps the `Solid` span strictly inside
 /// the true interior on every row.
 #[inline]
-pub(super) fn safe_solid_radii(radii: [f32; 4], edges: [f32; 4]) -> [f32; 4] {
+pub(in super::super) fn safe_solid_radii(radii: [f32; 4], edges: [f32; 4]) -> [f32; 4] {
     if radii.iter().any(|&r| r < 0.0) && (radii[0] != radii[3] || radii[1] != radii[2]) {
         let m = ((edges[2] - edges[0]) * 0.5).min((edges[3] - edges[1]) * 0.5);
         let reach = |r: f32| if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) };
@@ -69,8 +71,14 @@ fn flat_bounds(
 /// Whether a constant premultiplied colour leaves the current target unchanged (exact zero at any
 /// depth, or at most half an 8-bit step at target depth 0, matching `Painter::put`).
 #[inline]
-fn can_skip_flat(depth: usize, c: [f32; 4]) -> bool {
-    c == [0.0; 4] || (depth == 0 && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5)
+fn can_skip_flat(depth: usize, dither: bool, c: [f32; 4]) -> bool {
+    c == [0.0; 4]
+        || (depth == 0
+            && if dither {
+                can_skip_dithered_alpha_8bit(c)
+            } else {
+                c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5
+            })
 }
 
 /// Cutout hole geometry for `KIND_SHADOW` (`i.uv[2] > 0.0`): pixels strictly inside `interior`
@@ -118,11 +126,34 @@ impl ShadowHole {
 }
 
 impl Painter<'_, '_> {
+    fn put_dithered_alpha_span(
+        &mut self,
+        x0: u32,
+        x1: u32,
+        y: u32,
+        origin_x: f32,
+        local_y: f32,
+        raw: [f32; 4],
+        row_alpha: f32,
+    ) {
+        if x1 <= x0 {
+            return;
+        }
+        self.stats.span_px += u64::from(x1 - x0);
+        for x in x0..x1 {
+            let c = dither_alpha(raw, [x as f32 + 0.5 - origin_x, local_y]);
+            if c != [0.0; 4] {
+                self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
+            }
+        }
+    }
+
     /// A `KIND_SHADOW`, its y samples taken once a row and each column's sum once for every row
     /// that samples the same (all but the rows near its corners), so a pixel costs a blend.
     /// When a cutout hole (`uv[2] > 0`) is present, hole interiors strictly beyond the AA ring
     /// are skipped and flat spans still run on hole-exterior rows and segments.
     pub(super) fn shadow(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let dither_shadow = self.dither_on() && i.params[2] > 0.5;
         let has_hole = i.uv[2] > 0.0;
         let hole = if has_hole { ShadowHole::of(i) } else { None };
         let mut key = None;
@@ -165,13 +196,14 @@ impl Painter<'_, '_> {
                 None if has_hole => (r[2], r[2], r[0], r[2]),
                 None => (r[2], r[2], r[2], r[2]),
             };
-            let (fa, fb, flat) = match row.flat() {
+            let local_y = py - i.rect[1];
+            let (fa, fb, raw, flat) = match row.flat() {
                 Some((reach, cov)) => {
                     let (fa, fb) = flat_bounds(reach, cx, 0.0, whole, r[0], r[2]);
-                    let c = i.fill.map(|v| v * cov);
-                    (fa, fb, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) })
+                    let raw = i.fill.map(|v| v * cov);
+                    (fa, fb, raw, if row_alpha == 1.0 { raw } else { raw.map(|v| v * row_alpha) })
                 }
-                None => (r[2], r[2], [0.0; 4]),
+                None => (r[2], r[2], [0.0; 4], [0.0; 4]),
             };
             // Split the flat span around `oa..ob` so only provably hole-free runs fast-fill.
             let (f1a, f1b, f2a, f2b) = if fb > fa {
@@ -183,13 +215,21 @@ impl Painter<'_, '_> {
             } else {
                 (r[2], r[2], r[2], r[2])
             };
-            if !can_skip_flat(self.depth, flat) {
+            if !can_skip_flat(self.depth, dither_shadow, if dither_shadow { raw } else { flat }) {
                 for (va, vb) in vis.iter() {
                     if f1b > f1a {
-                        self.put_span(f1a.max(va), f1b.min(vb), y, flat);
+                        if dither_shadow {
+                            self.put_dithered_alpha_span(f1a.max(va), f1b.min(vb), y, i.rect[0], local_y, raw, row_alpha);
+                        } else {
+                            self.put_span(f1a.max(va), f1b.min(vb), y, flat);
+                        }
                     }
                     if f2b > f2a {
-                        self.put_span(f2a.max(va), f2b.min(vb), y, flat);
+                        if dither_shadow {
+                            self.put_dithered_alpha_span(f2a.max(va), f2b.min(vb), y, i.rect[0], local_y, raw, row_alpha);
+                        } else {
+                            self.put_span(f2a.max(va), f2b.min(vb), y, flat);
+                        }
                     }
                 }
             }
@@ -212,9 +252,10 @@ impl Painter<'_, '_> {
                         *s
                     };
                     let c = if (oa..ob).contains(&x) {
-                        shade::shadow_cov(i, &row, px, cov)
+                        shade::shadow_cov_dithered(i, &row, px, cov, dither_shadow)
                     } else {
-                        i.fill.map(|v| v * cov)
+                        let raw_px = i.fill.map(|v| v * cov);
+                        if dither_shadow { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px }
                     };
                     if c == [0.0; 4] {
                         continue;
@@ -236,6 +277,7 @@ impl Painter<'_, '_> {
     /// outer box and clip are whole or row-constant, and caches per-column erf sums across
     /// straight-side rows. Sharp insets (`params[2] < INSET_SHARP_SIGMA`) never enter this method.
     pub(super) fn inset_blurred(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let dither_inset = self.dither_on() && i.params[2] >= shader_consts::INSET_SHARP_SIGMA;
         let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
         let center = [i.rect[0] + half[0], i.rect[1] + half[1]];
         let outer_solid = {
@@ -262,6 +304,7 @@ impl Painter<'_, '_> {
             if row_alpha <= 0.0 {
                 continue;
             }
+            let local_y = py - i.rect[1];
             let qy = py - center[1];
             let (whole, (ia, ib), vis) = (seg.whole, seg.solid, &seg.vis);
             let row = shade::inset_shadow_row(i, py);
@@ -270,12 +313,16 @@ impl Painter<'_, '_> {
                 // pixels inside `ia..ib` (`outer box_cov == 1` and row-constant clip) have constant
                 // colour `row_fill`; only outer/clip edge pixels need `box_cov`.
                 let row_fill = if row_alpha == 1.0 { i.fill } else { i.fill.map(|v| v * row_alpha) };
-                let skip_fill = can_skip_flat(self.depth, row_fill);
+                let skip_fill = can_skip_flat(self.depth, dither_inset, if dither_inset { i.fill } else { row_fill });
                 for (va, vb) in vis.iter() {
                     let mid_a = ia.max(va);
                     let mid_b = ib.min(vb);
                     if !skip_fill && mid_b > mid_a {
-                        self.put_span(mid_a, mid_b, y, row_fill);
+                        if dither_inset {
+                            self.put_dithered_alpha_span(mid_a, mid_b, y, i.rect[0], local_y, i.fill, row_alpha);
+                        } else {
+                            self.put_span(mid_a, mid_b, y, row_fill);
+                        }
                     }
                     for x in (va..ia.clamp(va, vb)).chain(ib.clamp(va, vb)..vb) {
                         let px = x as f32 + 0.5;
@@ -283,7 +330,8 @@ impl Painter<'_, '_> {
                         if outer == 0.0 {
                             continue;
                         }
-                        let c = i.fill.map(|v| v * outer);
+                        let raw_px = i.fill.map(|v| v * outer);
+                        let c = if dither_inset { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px };
                         if c == [0.0; 4] {
                             continue;
                         }
@@ -301,18 +349,22 @@ impl Painter<'_, '_> {
                 sums = [f32::NAN; TILE_W as usize];
             }
             // Constant-`lit` span inside `ia..ib` (where `outer box_cov == 1` and clip is row-constant).
-            let (sa, sb, flat) = match row.flat() {
+            let (sa, sb, raw, flat) = match row.flat() {
                 Some((reach, lit_cov)) if ib > ia => {
                     let (fa, fb) = flat_bounds(reach, center[0], i.uv[0], whole, ia, ib);
                     let inv = 1.0 - lit_cov.clamp(0.0, 1.0);
-                    let c = i.fill.map(|v| v * inv);
-                    (fa, fb, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) })
+                    let raw = i.fill.map(|v| v * inv);
+                    (fa, fb, raw, if row_alpha == 1.0 { raw } else { raw.map(|v| v * row_alpha) })
                 }
-                _ => (r[2], r[2], [0.0; 4]),
+                _ => (r[2], r[2], [0.0; 4], [0.0; 4]),
             };
-            if sb > sa && !can_skip_flat(self.depth, flat) {
+            if sb > sa && !can_skip_flat(self.depth, dither_inset, if dither_inset { raw } else { flat }) {
                 for (va, vb) in vis.iter() {
-                    self.put_span(sa.max(va), sb.min(vb), y, flat);
+                    if dither_inset {
+                        self.put_dithered_alpha_span(sa.max(va), sb.min(vb), y, i.rect[0], local_y, raw, row_alpha);
+                    } else {
+                        self.put_span(sa.max(va), sb.min(vb), y, flat);
+                    }
                 }
             }
             for (va, vb) in vis.iter() {
@@ -343,7 +395,8 @@ impl Painter<'_, '_> {
                         }
                         *s
                     };
-                    let c = i.fill.map(|v| v * (outer * (1.0 - lit.clamp(0.0, 1.0))));
+                    let raw_px = i.fill.map(|v| v * (outer * (1.0 - lit.clamp(0.0, 1.0))));
+                    let c = if dither_inset { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px };
                     if c == [0.0; 4] {
                         continue;
                     }

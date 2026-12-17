@@ -10,26 +10,26 @@ use std::ffi::CString;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ash::{ext, khr, vk};
+use super::vk_ffi as vk;
 
 use super::VulkanError;
 use super::device::VulkanDevice;
 use super::sync::VulkanQueue;
 use super::surface::VulkanSurface;
 use crate::types::{
-    Backend, DeviceDescriptor, Label, DeviceType, Features, InstanceFlags, Limits, PowerPreference,
+    AdapterInfo, Backend, DeviceDescriptor, DeviceType, Features, InstanceFlags, Label, Limits,
+    PowerPreference, PresentationTimestamp, TextureFormat, TextureFormatFeatures,
 };
 
 #[cfg(target_os = "linux")]
 mod direct_drivers {
     use core::cell::RefCell;
-    use core::ffi::c_char;
+
     use core::ptr;
     use std::path::PathBuf;
 
-    use ash::vk;
-
     use crate::vulkan::VulkanError;
+    use crate::vulkan::vk_ffi as vk;
 
     const MAX_DRIVER_EXTENSIONS: u32 = 4096;
 
@@ -59,8 +59,8 @@ mod direct_drivers {
     }
 
     pub(super) struct LoadedDirectDrivers {
-        pub(super) libraries: Vec<libloading::Library>,
-        pub(super) infos: Vec<vk::DirectDriverLoadingInfoLUNARG<'static>>,
+        pub(super) libraries: Vec<vk::DynLib>,
+        pub(super) infos: Vec<vk::DirectDriverLoadingInfoLUNARG>,
         pub(super) extensions: Vec<vk::ExtensionProperties>,
     }
 
@@ -76,48 +76,28 @@ mod direct_drivers {
             // SAFETY: `RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE` matches Vulkan-Loader while
             // preventing `dlclose` from unmapping driver code or running `.fini_array` while
             // another thread or the loader could still call into it.
-            let lib = match unsafe {
-                libloading::os::unix::Library::open(
-                    Some(path),
-                    libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
-                )
-            } {
-                Ok(lib) => libloading::Library::from(lib),
-                Err(_) => continue,
+            let Some(lib) = (unsafe {
+                vk::DynLib::open_path(path, libc::RTLD_LAZY | libc::RTLD_LOCAL | libc::RTLD_NODELETE)
+            }) else {
+                continue;
             };
 
             // SAFETY: resolves standard Vulkan ICD symbol `vk_icdGetInstanceProcAddr`.
-            let get_proc: unsafe extern "system" fn(
-                vk::Instance,
-                *const c_char,
-            ) -> vk::PFN_vkVoidFunction = match unsafe {
-                lib.get::<unsafe extern "system" fn(
-                    vk::Instance,
-                    *const c_char,
-                ) -> vk::PFN_vkVoidFunction>(b"vk_icdGetInstanceProcAddr\0")
-            } {
-                Ok(sym) => *sym,
-                Err(_) => continue,
+            let Some(raw_sym) = (unsafe { lib.sym(c"vk_icdGetInstanceProcAddr") }) else {
+                continue;
             };
+            // SAFETY: `vk_icdGetInstanceProcAddr` matches `PFN_vkGetInstanceProcAddr`.
+            let get_proc: vk::PFN_vkGetInstanceProcAddr = unsafe { core::mem::transmute(raw_sym) };
 
+            let null = vk::InstanceHandle::null();
             // SAFETY: querying null-instance ICD v7 bootstrap entry points per Vulkan ICD spec.
-            let has_negotiate = unsafe {
-                get_proc(
-                    vk::Instance::null(),
-                    c"vk_icdNegotiateLoaderICDInterfaceVersion".as_ptr(),
-                )
-            }
-            .is_some();
+            let has_negotiate =
+                unsafe { get_proc(null, c"vk_icdNegotiateLoaderICDInterfaceVersion".as_ptr()) }.is_some();
             // SAFETY: querying null-instance `vkCreateInstance` symbol.
-            let has_create =
-                unsafe { get_proc(vk::Instance::null(), c"vkCreateInstance".as_ptr()) }.is_some();
+            let has_create = unsafe { get_proc(null, c"vkCreateInstance".as_ptr()) }.is_some();
             // SAFETY: querying null-instance `vkEnumerateInstanceExtensionProperties` symbol.
-            let enum_ext_raw = unsafe {
-                get_proc(
-                    vk::Instance::null(),
-                    c"vkEnumerateInstanceExtensionProperties".as_ptr(),
-                )
-            };
+            let enum_ext_raw =
+                unsafe { get_proc(null, c"vkEnumerateInstanceExtensionProperties".as_ptr()) };
             let (true, true, Some(enum_ext_fn)) = (has_negotiate, has_create, enum_ext_raw) else {
                 continue;
             };
@@ -146,10 +126,10 @@ mod direct_drivers {
             };
 
             extensions.append(&mut driver_exts);
-            infos.push(
-                vk::DirectDriverLoadingInfoLUNARG::default()
-                    .pfn_get_instance_proc_addr(Some(get_proc)),
-            );
+            infos.push(vk::DirectDriverLoadingInfoLUNARG {
+                pfn_get_instance_proc_addr: Some(get_proc),
+                ..Default::default()
+            });
             libraries.push(lib);
         }
 
@@ -184,23 +164,20 @@ pub fn with_direct_drivers<R>(_paths: Vec<PathBuf>, f: impl FnOnce() -> R) -> R 
 /// Field drop order is significant: `Drop::drop` calls `vkDestroyInstance` first, then
 /// `_direct_drivers` drops before `entry` (`libvulkan.so`).
 pub struct VulkanInstanceShared {
-    pub raw: ash::Instance,
+    pub raw: vk::Instance,
     pub api_version: u32,
     pub flags: InstanceFlags,
     pub enabled_extensions: Vec<&'static CStr>,
-    pub surface_loader: Option<khr::surface::Instance>,
-    pub get_props2_loader: Option<khr::get_physical_device_properties2::Instance>,
-    pub debug_utils_loader: Option<ext::debug_utils::Instance>,
     #[cfg(target_os = "linux")]
-    _direct_drivers: Vec<libloading::Library>,
-    pub entry: ash::Entry,
+    _direct_drivers: Vec<vk::DynLib>,
+    pub entry: vk::Entry,
 }
 
 impl Drop for VulkanInstanceShared {
     fn drop(&mut self) {
         // SAFETY: all child `VkSurfaceKHR` and `VkDevice` handles hold `Arc<VulkanInstanceShared>`,
         // so by the time this drops no child objects remain live.
-        unsafe { self.raw.destroy_instance(None) };
+        unsafe { self.raw.destroy_instance() };
     }
 }
 
@@ -214,7 +191,7 @@ impl VulkanInstance {
     /// Loads `libvulkan` and creates a Vulkan instance.
     pub fn new(flags: InstanceFlags) -> Result<Self, VulkanError> {
         // SAFETY: loads the platform Vulkan loader (`libvulkan.so.1` / `libvulkan.so`).
-        let entry = unsafe { ash::Entry::load() }
+        let entry = unsafe { vk::Entry::load() }
             .map_err(|e| VulkanError::Loader(format!("failed to load Vulkan loader: {e}")))?;
 
         // SAFETY: queries loader-supported instance API version (defaults to 1.0 if absent).
@@ -254,41 +231,41 @@ impl VulkanInstance {
         };
 
         let ext_ptrs: Vec<*const c_char> = extensions.iter().map(|c| c.as_ptr()).collect();
-        let app_info = vk::ApplicationInfo::default()
-            .application_name(c"Rune")
-            .engine_name(c"rune-gpu")
-            .api_version(api_version);
+        let app_info = vk::ApplicationInfo {
+            p_application_name: c"Rune".as_ptr(),
+            p_engine_name: c"rune-gpu".as_ptr(),
+            api_version,
+            ..Default::default()
+        };
 
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut create_info = vk::InstanceCreateInfo::default()
-            .application_info(&app_info)
-            .enabled_extension_names(&ext_ptrs);
+        let mut create_info = vk::InstanceCreateInfo {
+            p_application_info: &app_info,
+            enabled_extension_count: ext_ptrs.len() as u32,
+            pp_enabled_extension_names: ext_ptrs.as_ptr(),
+            ..Default::default()
+        };
 
         #[cfg(target_os = "linux")]
         let mut direct_driver_list = direct_drivers.as_ref().map(|loaded| {
-            vk::DirectDriverLoadingListLUNARG::default()
-                .mode(vk::DirectDriverLoadingModeLUNARG::EXCLUSIVE)
-                .drivers(&loaded.infos)
+            vk::DirectDriverLoadingListLUNARG {
+                mode: vk::DirectDriverLoadingModeLUNARG::EXCLUSIVE,
+                driver_count: loaded.infos.len() as u32,
+                p_drivers: loaded.infos.as_ptr(),
+                ..Default::default()
+            }
         });
         #[cfg(target_os = "linux")]
         if let Some(list) = direct_driver_list.as_mut() {
-            create_info = create_info.push_next(list);
+            // SAFETY: both structs have Vulkan `s_type`/`p_next` headers and stay live across `vkCreateInstance`.
+            unsafe { vk::push_next(&mut create_info, list) };
         }
 
+        let inst_exts = vk::InstanceExtensions::from_enabled(&extensions);
         // SAFETY: `create_info` and any chained `DirectDriverLoadingListLUNARG` remain live across
-        // `vkCreateInstance`, and all extension pointers are static C strings.
-        let raw = unsafe { entry.create_instance(&create_info, None) }
+        // `vkCreateInstance`, and all extension pointers are static C strings matching `inst_exts`.
+        let raw = unsafe { entry.create_instance(&create_info, api_version, inst_exts) }
             .map_err(|e| VulkanError::from_vk("vkCreateInstance", e))?;
-
-        let surface_loader = extensions
-            .contains(&khr::surface::NAME)
-            .then(|| khr::surface::Instance::new(&entry, &raw));
-        let get_props2_loader = (api_version < vk::API_VERSION_1_1
-            && extensions.contains(&khr::get_physical_device_properties2::NAME))
-        .then(|| khr::get_physical_device_properties2::Instance::new(&entry, &raw));
-        let debug_utils_loader = extensions
-            .contains(&ext::debug_utils::NAME)
-            .then(|| ext::debug_utils::Instance::new(&entry, &raw));
 
         #[cfg(target_os = "linux")]
         let direct_driver_libs = direct_drivers
@@ -301,9 +278,6 @@ impl VulkanInstance {
                 api_version,
                 flags,
                 enabled_extensions: extensions,
-                surface_loader,
-                get_props2_loader,
-                debug_utils_loader,
                 #[cfg(target_os = "linux")]
                 _direct_drivers: direct_driver_libs,
                 entry,
@@ -317,13 +291,21 @@ impl VulkanInstance {
     }
 
     #[must_use]
-    pub fn raw(&self) -> &ash::Instance {
+    pub fn raw(&self) -> &vk::Instance {
         &self.shared.raw
     }
 
     #[must_use]
     pub fn supports_extension(&self, name: &CStr) -> bool {
         self.shared.enabled_extensions.contains(&name)
+    }
+
+    /// Whether this instance was created via `VK_LUNARG_direct_driver_loading` exclusive mode.
+    #[must_use]
+    pub fn is_direct_driver_instance(&self) -> bool {
+        self.shared
+            .enabled_extensions
+            .contains(&vk::LUNARG_DIRECT_DRIVER_LOADING_NAME)
     }
 
     /// Enumerates all Vulkan physical devices exposing a graphics-capable queue family.
@@ -351,8 +333,9 @@ impl VulkanInstance {
         if let Some(surface) = compatible_surface {
             candidates.retain(|a| surface.is_adapter_supported(a));
         }
-        candidates.sort_by_key(|a| adapter_rank(a.info.device_type, power));
-        Ok(candidates.into_iter().next())
+        // `min_by_key` returns the first minimum, preserving driver enumeration order on ties
+        // without instantiating a full sort over `VulkanAdapter`.
+        Ok(candidates.into_iter().min_by_key(|a| adapter_rank(a.info.device_type, power)))
     }
 }
 
@@ -376,7 +359,7 @@ fn adapter_rank(ty: DeviceType, power: PowerPreference) -> u8 {
 }
 
 fn enumerate_instance_extensions(
-    entry: &ash::Entry,
+    entry: &vk::Entry,
 ) -> Result<Vec<vk::ExtensionProperties>, VulkanError> {
     // SAFETY: queries global Vulkan loader instance extension properties.
     unsafe { entry.enumerate_instance_extension_properties(None) }
@@ -386,7 +369,7 @@ fn enumerate_instance_extensions(
 /// Pure extension filter used both by the normal loader path and direct-driver loading.
 pub(crate) fn filter_desired_instance_extensions(
     available: &[vk::ExtensionProperties],
-    api_version: u32,
+    _api_version: u32,
     flags: InstanceFlags,
 ) -> Vec<&'static CStr> {
     let has = |target: &CStr| {
@@ -397,22 +380,23 @@ pub(crate) fn filter_desired_instance_extensions(
         })
     };
 
-    let mut desired: Vec<&'static CStr> = vec![khr::surface::NAME, ext::swapchain_colorspace::NAME];
+    let mut desired: Vec<&'static CStr> = vec![
+        vk::KHR_SURFACE_NAME,
+        vk::EXT_SWAPCHAIN_COLORSPACE_NAME,
+        vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME,
+    ];
     #[cfg(target_os = "linux")]
     {
-        desired.push(khr::wayland_surface::NAME);
-        desired.push(khr::xcb_surface::NAME);
-        desired.push(khr::xlib_surface::NAME);
+        desired.push(vk::KHR_WAYLAND_SURFACE_NAME);
+        desired.push(vk::KHR_XCB_SURFACE_NAME);
+        desired.push(vk::KHR_XLIB_SURFACE_NAME);
     }
     #[cfg(target_os = "android")]
     {
-        desired.push(khr::android_surface::NAME);
-    }
-    if api_version < vk::API_VERSION_1_1 {
-        desired.push(khr::get_physical_device_properties2::NAME);
+        desired.push(vk::KHR_ANDROID_SURFACE_NAME);
     }
     if flags.intersects(InstanceFlags::DEBUG | InstanceFlags::VALIDATION) {
-        desired.push(ext::debug_utils::NAME);
+        desired.push(vk::EXT_DEBUG_UTILS_NAME);
     }
     desired.into_iter().filter(|ext| has(ext)).collect()
 }
@@ -440,6 +424,47 @@ pub struct VulkanAdapterInfo {
     pub device: u32,
     pub device_type: DeviceType,
     pub backend: Backend,
+    pub device_pci_bus_id: String,
+}
+
+/// Formats `VK_EXT_pci_bus_info` as lowercase `dddd:bb:dd.f`, returning empty only when both
+/// bus and device are zero (preserving Intel iGPUs at `0000:00:02.0`).
+#[must_use]
+pub(crate) fn format_pci_bus_id(pci: &vk::PhysicalDevicePCIBusInfoPropertiesEXT) -> String {
+    if pci.pci_bus == 0 && pci.pci_device == 0 {
+        return String::new();
+    }
+    format!("{:04x}:{:02x}:{:02x}.{:x}", pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function)
+}
+
+#[inline]
+pub(crate) fn props2_query<F: FnOnce(&mut vk::PhysicalDeviceProperties2)>(f: F) -> F { f }
+
+/// Queries `VK_EXT_pci_bus_info` via core 1.1 iff `device_api_version >= 1.1`, else `query_khr`.
+#[must_use]
+pub(crate) fn query_pci_bus_id_with<F11, FKhr>(
+    has_pci_bus_info: bool,
+    device_api_version: u32,
+    query_core11: F11,
+    query_khr: Option<FKhr>,
+) -> String
+where
+    F11: FnOnce(&mut vk::PhysicalDeviceProperties2),
+    FKhr: FnOnce(&mut vk::PhysicalDeviceProperties2),
+{
+    if !has_pci_bus_info { return String::new(); }
+    let mut pci_info = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+    let mut props2 = vk::PhysicalDeviceProperties2::default();
+    // SAFETY: `props2` and `pci_info` have Vulkan `s_type`/`p_next` headers and live on stack.
+    unsafe { vk::push_next(&mut props2, &mut pci_info) };
+    if device_api_version >= vk::API_VERSION_1_1 {
+        query_core11(&mut props2);
+    } else if let Some(query_khr) = query_khr {
+        query_khr(&mut props2);
+    } else {
+        return String::new();
+    }
+    format_pci_bus_id(&pci_info)
 }
 
 /// Concrete Vulkan physical device adapter.
@@ -455,6 +480,12 @@ pub struct VulkanAdapter {
     pub(crate) features: Features,
     pub(crate) supported_extensions: Vec<CString>,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
+}
+
+/// Whether a Vulkan graphics queue family advertises usable GPU timestamp queries.
+#[inline]
+pub(crate) const fn vulkan_supports_timestamp_query(timestamp_valid_bits: u32, timestamp_period: f32) -> bool {
+    timestamp_valid_bits > 0 && timestamp_period.is_finite() && timestamp_period > 0.0
 }
 
 impl VulkanAdapter {
@@ -508,6 +539,31 @@ impl VulkanAdapter {
             _ => DeviceType::Other,
         };
         let device_api_version = props.api_version.min(instance.api_version);
+        if device_api_version < vk::API_VERSION_1_1
+            && !supported_extensions
+                .iter()
+                .any(|e| e.as_c_str() == vk::KHR_MAINTENANCE1_NAME)
+        {
+            return Ok(None);
+        }
+
+        let has_pci_bus_info = supported_extensions.iter().any(|e| e.as_c_str() == vk::EXT_PCI_BUS_INFO_NAME);
+        let has_khr_props2 = instance.enabled_extensions.contains(&vk::KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME)
+            && instance.raw.has_props2_khr();
+        let device_pci_bus_id = query_pci_bus_id_with(
+            has_pci_bus_info,
+            device_api_version,
+            |props2| {
+                // SAFETY: `device_api_version >= 1.1` guarantees core 1.1 `vkGetPhysicalDeviceProperties2`.
+                unsafe { instance.raw.get_physical_device_properties2(physical_device, props2) };
+            },
+            has_khr_props2.then(|| {
+                props2_query(|props2| {
+                    // SAFETY: `VK_KHR_get_physical_device_properties2` entry point is loaded on `instance.raw`.
+                    unsafe { instance.raw.get_physical_device_properties2_khr(physical_device, props2) };
+                })
+            }),
+        );
 
         let physical_properties = VulkanPhysicalProperties {
             api_version: props.api_version,
@@ -540,6 +596,7 @@ impl VulkanAdapter {
         limits.max_compute_workgroup_size_z = props.limits.max_compute_work_group_size[2];
         limits.max_compute_invocations_per_workgroup =
             props.limits.max_compute_work_group_invocations;
+        limits.max_immediate_size = props.limits.max_push_constants_size;
 
         // SAFETY: `physical_device` is valid on `instance.raw`.
         let vk_features = unsafe { instance.raw.get_physical_device_features(physical_device) };
@@ -556,6 +613,17 @@ impl VulkanAdapter {
         if vk_features.texture_compression_astc_ldr == vk::TRUE {
             features |= Features::TEXTURE_COMPRESSION_ASTC;
         }
+        if supported_extensions.iter().any(|e| e.as_c_str() == vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
+            && supported_extensions.iter().any(|e| e.as_c_str() == vk::KHR_EXTERNAL_MEMORY_FD_NAME)
+        {
+            features |= Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+        if qfamilies
+            .get(graphics_queue_family as usize)
+            .is_some_and(|q| vulkan_supports_timestamp_query(q.timestamp_valid_bits, props.limits.timestamp_period))
+        {
+            features |= Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        }
         features |= Features::PIPELINE_CACHE;
 
         Ok(Some(Self {
@@ -569,6 +637,7 @@ impl VulkanAdapter {
                 device: props.device_id,
                 device_type,
                 backend: Backend::Vulkan,
+                device_pci_bus_id,
             },
             physical_properties,
             limits,
@@ -581,6 +650,43 @@ impl VulkanAdapter {
     #[must_use]
     pub fn info(&self) -> &VulkanAdapterInfo {
         &self.info
+    }
+
+    /// Full `types::AdapterInfo` matching the unified backend facade.
+    #[must_use]
+    pub fn get_info(&self) -> AdapterInfo {
+        let mut info = AdapterInfo::new(self.info.device_type, Backend::Vulkan);
+        info.name = self.info.name.clone();
+        info.vendor = self.info.vendor;
+        info.device = self.info.device;
+        info.device_pci_bus_id = self.info.device_pci_bus_id.clone();
+        info.driver = "Vulkan".to_owned();
+        info
+    }
+
+    /// Returns `(vendor_id, device_id, pipeline_cache_uuid)` for disk pipeline-cache keying.
+    #[must_use]
+    pub const fn pipeline_cache_props(&self) -> (u32, u32, [u8; 16]) {
+        (
+            self.physical_properties.vendor_id,
+            self.physical_properties.device_id,
+            self.physical_properties.pipeline_cache_uuid,
+        )
+    }
+
+    #[must_use]
+    pub fn is_surface_supported(&self, surface: &VulkanSurface) -> bool {
+        surface.is_adapter_supported(self)
+    }
+
+    #[must_use]
+    pub fn get_texture_format_features(&self, format: TextureFormat) -> TextureFormatFeatures {
+        format.guaranteed_format_features(self.features)
+    }
+
+    #[must_use]
+    pub fn get_presentation_timestamp(&self) -> PresentationTimestamp {
+        PresentationTimestamp::INVALID_TIMESTAMP
     }
 
     #[must_use]
@@ -624,29 +730,9 @@ impl VulkanAdapter {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod direct_driver_tests {
-    use super::*;
-
-    #[test]
-    fn direct_drivers_scope_restores_on_return_and_unwind() {
-        assert_eq!(direct_drivers::active_paths(), None);
-        let outer = vec![PathBuf::from("/usr/lib64/libvulkan_intel.so")];
-        let inner = vec![PathBuf::from("/usr/lib64/libvulkan_radeon.so")];
-        with_direct_drivers(outer.clone(), || {
-            assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
-            let panicked = std::panic::catch_unwind(|| {
-                with_direct_drivers(inner.clone(), || {
-                    assert_eq!(direct_drivers::active_paths(), Some(inner.clone()));
-                    panic!("unwind check");
-                });
-            });
-            assert!(panicked.is_err());
-            assert_eq!(direct_drivers::active_paths(), Some(outer.clone()));
-        });
-        assert_eq!(direct_drivers::active_paths(), None);
-    }
-}
+#[cfg(test)]
+#[path = "instance_tests.rs"]
+mod tests;
 /// Collects optional device extensions while enforcing Vulkan extension dependency chains (P1-9).
 pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static CStr> {
     let mut exts = Vec::new();
@@ -657,43 +743,43 @@ pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static
     };
     let dev_ver = adapter.device_api_version;
     let has_format_list = dev_ver >= vk::API_VERSION_1_2
-        || adapter.supports_extension(khr::image_format_list::NAME);
+        || adapter.supports_extension(vk::KHR_IMAGE_FORMAT_LIST_NAME);
 
-    push_if(khr::swapchain::NAME);
-    if has_format_list && adapter.supports_extension(khr::swapchain_mutable_format::NAME) {
-        if dev_ver < vk::API_VERSION_1_2 { push_if(khr::image_format_list::NAME); }
-        push_if(khr::swapchain_mutable_format::NAME);
+    push_if(vk::KHR_SWAPCHAIN_NAME);
+    if has_format_list && adapter.supports_extension(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME) {
+        if dev_ver < vk::API_VERSION_1_2 { push_if(vk::KHR_IMAGE_FORMAT_LIST_NAME); }
+        push_if(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
     }
-    push_if(khr::incremental_present::NAME);
-    push_if(ext::memory_budget::NAME);
+    push_if(vk::KHR_INCREMENTAL_PRESENT_NAME);
+    push_if(vk::EXT_MEMORY_BUDGET_NAME);
 
     if dev_ver < vk::API_VERSION_1_1 {
-        push_if(khr::maintenance1::NAME);
-        push_if(khr::get_memory_requirements2::NAME);
-        push_if(khr::dedicated_allocation::NAME);
-        push_if(khr::sampler_ycbcr_conversion::NAME);
+        push_if(vk::KHR_MAINTENANCE1_NAME);
+        push_if(vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME);
+        push_if(vk::KHR_DEDICATED_ALLOCATION_NAME);
+        push_if(vk::KHR_SAMPLER_YCBCR_CONVERSION_NAME);
     }
     if dev_ver < vk::API_VERSION_1_2 {
-        push_if(khr::timeline_semaphore::NAME);
-        push_if(ext::descriptor_indexing::NAME);
+        push_if(vk::KHR_TIMELINE_SEMAPHORE_NAME);
+        push_if(vk::EXT_DESCRIPTOR_INDEXING_NAME);
     }
     if dev_ver >= vk::API_VERSION_1_1 {
-        push_if(ext::queue_family_foreign::NAME);
-        push_if(khr::external_semaphore_fd::NAME);
+        push_if(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME);
+        push_if(vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME);
         // P1-9: `VK_EXT_external_memory_dma_buf` requires `VK_KHR_external_memory_fd`.
-        if adapter.supports_extension(khr::external_memory_fd::NAME)
-            && adapter.supports_extension(ext::external_memory_dma_buf::NAME)
+        if adapter.supports_extension(vk::KHR_EXTERNAL_MEMORY_FD_NAME)
+            && adapter.supports_extension(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME)
         {
-            push_if(khr::external_memory_fd::NAME);
-            push_if(ext::external_memory_dma_buf::NAME);
+            push_if(vk::KHR_EXTERNAL_MEMORY_FD_NAME);
+            push_if(vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME);
         }
         // P1-9: `VK_EXT_image_drm_format_modifier` requires `VK_KHR_image_format_list` pre-1.2.
-        if has_format_list && adapter.supports_extension(ext::image_drm_format_modifier::NAME) {
-            if dev_ver < vk::API_VERSION_1_2 { push_if(khr::image_format_list::NAME); }
-            push_if(ext::image_drm_format_modifier::NAME);
+        if has_format_list && adapter.supports_extension(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME) {
+            if dev_ver < vk::API_VERSION_1_2 { push_if(vk::KHR_IMAGE_FORMAT_LIST_NAME); }
+            push_if(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME);
         }
-        if adapter.supports_extension(ext::queue_family_foreign::NAME) {
-            push_if(ash::android::external_memory_android_hardware_buffer::NAME);
+        if adapter.supports_extension(vk::EXT_QUEUE_FAMILY_FOREIGN_NAME) {
+            push_if(vk::ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME);
         }
     }
     exts

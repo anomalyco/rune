@@ -22,14 +22,16 @@ use crate::types::{
 
 use super::bindings::{
     GpuBindGroup, GpuBindGroupLayout, GpuCompilationInfo, GpuCompilationMessage,
-    GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline, GpuShaderModule, js_error_message,
-    js_obj, set_bool, set_f64, set_i32, set_label, set_prop, set_str, set_u32,
+    GpuComputePipeline, GpuPipelineLayout, GpuRenderPipeline, GpuShaderModule, hot,
+    js_error_message, js_obj, set_atom, set_bool, set_cached_str, set_dynamic_f64, set_f64,
+    set_fresh_str, set_i32, set_label, set_prop, set_u32,
 };
+use super::cache::{Atom, index_format_atom, with_cached_str};
 use super::device::{WebGpuDevice, classify_gpu_error};
 use super::resources::{WebGpuBuffer, WebGpuExternalTexture, WebGpuSampler, WebGpuTextureView};
 use super::{
     blend_factor_to_webgpu, blend_operation_to_webgpu, buffer_binding_type_to_webgpu,
-    compare_function_to_webgpu, cull_mode_to_webgpu, front_face_to_webgpu, index_format_to_webgpu,
+    compare_function_to_webgpu, cull_mode_to_webgpu, front_face_to_webgpu,
     map_compilation_location, primitive_topology_to_webgpu, sampler_binding_type_to_webgpu,
     stencil_operation_to_webgpu, storage_texture_access_to_webgpu, texture_format_to_webgpu,
     texture_sample_type_to_webgpu, texture_view_dimension_to_webgpu, vertex_format_to_webgpu,
@@ -51,6 +53,13 @@ pub struct WebGpuShaderModule {
     raw: Rc<GpuShaderModule>,
     source: Rc<str>,
 }
+
+impl PartialEq for WebGpuShaderModule {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.raw, &other.raw)
+    }
+}
+impl Eq for WebGpuShaderModule {}
 
 impl WebGpuShaderModule {
     #[inline]
@@ -112,6 +121,8 @@ impl WebGpuShaderModule {
 pub struct WebGpuBindGroupLayout {
     pub(crate) raw: Rc<GpuBindGroupLayout>,
 }
+impl PartialEq for WebGpuBindGroupLayout { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuBindGroupLayout {}
 impl WebGpuBindGroupLayout {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuBindGroupLayout { &self.raw }
@@ -123,6 +134,8 @@ pub struct WebGpuBindGroup {
     pub(crate) raw: Rc<GpuBindGroup>,
     pub(crate) buffers: Rc<[WebGpuBuffer]>,
 }
+impl PartialEq for WebGpuBindGroup { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuBindGroup {}
 impl WebGpuBindGroup {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuBindGroup { &self.raw }
@@ -135,6 +148,8 @@ impl WebGpuBindGroup {
 pub struct WebGpuPipelineLayout {
     pub(crate) raw: Rc<GpuPipelineLayout>,
 }
+impl PartialEq for WebGpuPipelineLayout { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuPipelineLayout {}
 impl WebGpuPipelineLayout {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuPipelineLayout { &self.raw }
@@ -145,6 +160,11 @@ impl WebGpuPipelineLayout {
 pub struct WebGpuRenderPipeline {
     pub(crate) raw: Rc<GpuRenderPipeline>,
 }
+impl PartialEq for WebGpuRenderPipeline {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.raw, &other.raw) }
+}
+impl Eq for WebGpuRenderPipeline {}
+
 impl WebGpuRenderPipeline {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuRenderPipeline { &self.raw }
@@ -159,6 +179,8 @@ impl WebGpuRenderPipeline {
 pub struct WebGpuComputePipeline {
     pub(crate) raw: Rc<GpuComputePipeline>,
 }
+impl PartialEq for WebGpuComputePipeline { fn eq(&self, o: &Self) -> bool { Rc::ptr_eq(&self.raw, &o.raw) } }
+impl Eq for WebGpuComputePipeline {}
 impl WebGpuComputePipeline {
     #[inline]
     pub(crate) fn raw(&self) -> &GpuComputePipeline { &self.raw }
@@ -214,7 +236,7 @@ pub struct VertexState<'a> {
     pub module: &'a WebGpuShaderModule,
     pub entry_point: Option<&'a str>,
     pub compilation_options: PipelineCompilationOptions<'a>,
-    pub buffers: &'a [VertexBufferLayout<'a>],
+    pub buffers: &'a [Option<VertexBufferLayout<'a>>],
 }
 
 #[derive(Clone, Debug)]
@@ -257,7 +279,7 @@ impl WebGpuDevice {
         };
         let obj = js_obj();
         set_label(&obj, desc.label);
-        set_str(&obj, "code", code);
+        set_fresh_str(&obj, Atom::Code, code);
         WebGpuShaderModule {
             raw: Rc::new(self.raw().create_shader_module(&obj)),
             source: Rc::from(code),
@@ -275,42 +297,47 @@ impl WebGpuDevice {
         for (i, entry) in desc.entries.iter().enumerate() {
             entries.set(i as u32, build_bgl_entry(entry).into());
         }
-        set_prop(&obj, "entries", entries.as_ref());
+        set_prop(&obj, Atom::Entries, entries.as_ref());
         WebGpuBindGroupLayout { raw: Rc::new(self.raw().create_bind_group_layout(&obj)) }
     }
 
     #[must_use]
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> WebGpuBindGroup {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        set_prop(&obj, "layout", desc.layout.raw().as_ref());
         let entries = Array::new_with_length(desc.entries.len() as u32);
         let mut buffers = Vec::new();
         for (i, entry) in desc.entries.iter().enumerate() {
-            let e = js_obj();
-            set_u32(&e, "binding", entry.binding);
-            match &entry.resource {
+            let e = match &entry.resource {
                 BindingResource::Buffer(buf) => {
                     if !buffers.iter().any(|b| b == buf.buffer) {
                         buffers.push(buf.buffer.clone());
                     }
-                    let b = js_obj();
-                    set_prop(&b, "buffer", buf.buffer.raw().as_ref());
-                    set_f64(&b, "offset", buf.offset as f64);
-                    if let Some(size) = buf.size {
-                        set_f64(&b, "size", size.get() as f64);
-                    }
-                    set_prop(&e, "resource", b.as_ref());
+                    hot::bind_entry_buffer(
+                        entry.binding,
+                        buf.buffer.raw(),
+                        buf.offset as f64,
+                        buf.size.is_some(),
+                        buf.size.map_or(0.0, |s| s.get() as f64),
+                    )
                 }
-                BindingResource::Sampler(s) => set_prop(&e, "resource", s.raw().as_ref()),
-                BindingResource::TextureView(v) => set_prop(&e, "resource", v.raw().as_ref()),
-                BindingResource::ExternalTexture(t) => set_prop(&e, "resource", t.raw().as_ref()),
-            }
-            entries.set(i as u32, e.into());
+                BindingResource::Sampler(s) => hot::bind_entry_resource(entry.binding, s.raw().as_ref()),
+                BindingResource::TextureView(v) => hot::bind_entry_resource(entry.binding, v.raw().as_ref()),
+                BindingResource::ExternalTexture(t) => hot::bind_entry_resource(entry.binding, t.raw().as_ref()),
+            };
+            entries.set(i as u32, e);
         }
-        set_prop(&obj, "entries", entries.as_ref());
+        let raw = match desc.label {
+            Some(label) => with_cached_str(label, |l| {
+                hot::create_bind_group(self.raw(), l, desc.layout.raw(), &entries)
+            }),
+            None => hot::create_bind_group(
+                self.raw(),
+                &JsValue::UNDEFINED,
+                desc.layout.raw(),
+                &entries,
+            ),
+        };
         WebGpuBindGroup {
-            raw: Rc::new(self.raw().create_bind_group(&obj)),
+            raw: Rc::new(raw),
             buffers: Rc::from(buffers),
         }
     }
@@ -329,7 +356,7 @@ impl WebGpuDevice {
                 None => layouts.set(i as u32, JsValue::NULL),
             }
         }
-        set_prop(&obj, "bindGroupLayouts", layouts.as_ref());
+        set_prop(&obj, Atom::BindGroupLayouts, layouts.as_ref());
         WebGpuPipelineLayout { raw: Rc::new(self.raw().create_pipeline_layout(&obj)) }
     }
 
@@ -395,41 +422,40 @@ impl WebGpuDevice {
 
 fn build_bgl_entry(entry: &BindGroupLayoutEntry) -> Object {
     let obj = js_obj();
-    set_u32(&obj, "binding", entry.binding);
-    set_u32(&obj, "visibility", entry.visibility.bits());
+    set_u32(&obj, Atom::Binding, entry.binding);
+    set_u32(&obj, Atom::Visibility, entry.visibility.bits());
     match entry.ty {
         BindingType::Buffer { ty, has_dynamic_offset, min_binding_size } => {
             let b = js_obj();
-            set_str(&b, "type", buffer_binding_type_to_webgpu(ty));
-            set_bool(&b, "hasDynamicOffset", has_dynamic_offset);
+            set_cached_str(&b, Atom::Type, buffer_binding_type_to_webgpu(ty));
+            set_bool(&b, Atom::HasDynamicOffset, has_dynamic_offset);
             if let Some(size) = min_binding_size {
-                set_f64(&b, "minBindingSize", size.get() as f64);
+                set_f64(&b, Atom::MinBindingSize, size.get() as f64);
             }
-            set_prop(&obj, "buffer", b.as_ref());
+            set_prop(&obj, Atom::Buffer, b.as_ref());
         }
         BindingType::Sampler(ty) => {
             let s = js_obj();
-            set_str(&s, "type", sampler_binding_type_to_webgpu(ty));
-            set_prop(&obj, "sampler", s.as_ref());
+            set_cached_str(&s, Atom::Type, sampler_binding_type_to_webgpu(ty));
+            set_prop(&obj, Atom::Sampler, s.as_ref());
         }
         BindingType::Texture { sample_type, view_dimension, multisampled } => {
             let t = js_obj();
-            set_str(&t, "sampleType", texture_sample_type_to_webgpu(sample_type));
-            set_str(&t, "viewDimension", texture_view_dimension_to_webgpu(view_dimension));
-            set_bool(&t, "multisampled", multisampled);
-            set_prop(&obj, "texture", t.as_ref());
+            set_cached_str(&t, Atom::SampleType, texture_sample_type_to_webgpu(sample_type));
+            set_cached_str(&t, Atom::ViewDimension, texture_view_dimension_to_webgpu(view_dimension));
+            set_bool(&t, Atom::Multisampled, multisampled);
+            set_prop(&obj, Atom::Texture, t.as_ref());
         }
         BindingType::StorageTexture { access, format, view_dimension } => {
             let st = js_obj();
-            set_str(&st, "access", storage_texture_access_to_webgpu(access));
+            set_cached_str(&st, Atom::Access, storage_texture_access_to_webgpu(access));
             if let Some(fmt) = texture_format_to_webgpu(format) {
-                set_str(&st, "format", fmt);
+                set_cached_str(&st, Atom::Format, fmt);
             }
-            set_str(&st, "viewDimension", texture_view_dimension_to_webgpu(view_dimension));
-            set_prop(&obj, "storageTexture", st.as_ref());
+            set_cached_str(&st, Atom::ViewDimension, texture_view_dimension_to_webgpu(view_dimension));
+            set_prop(&obj, Atom::StorageTexture, st.as_ref());
         }
-        BindingType::ExternalTexture => set_prop(&obj, "externalTexture", js_obj().as_ref()),
-        BindingType::AccelerationStructure { .. } => {}
+        BindingType::ExternalTexture => set_prop(&obj, Atom::ExternalTexture, js_obj().as_ref()),
     }
     obj
 }
@@ -437,100 +463,106 @@ fn build_bgl_entry(entry: &BindGroupLayoutEntry) -> Object {
 fn build_constants(opts: &PipelineCompilationOptions<'_>) -> Option<Object> {
     if opts.constants.is_empty() { return None; }
     let obj = js_obj();
-    for &(name, value) in opts.constants { set_f64(&obj, name, value); }
+    for &(name, value) in opts.constants { set_dynamic_f64(&obj, name, value); }
     Some(obj)
 }
 
-fn build_layout_value(layout: Option<&WebGpuPipelineLayout>) -> JsValue {
+fn set_pipeline_layout(obj: &Object, layout: Option<&WebGpuPipelineLayout>) {
     match layout {
-        Some(l) => JsValue::from(l.raw().clone()),
-        None => JsValue::from_str("auto"),
+        Some(l) => set_prop(obj, Atom::Layout, l.raw().as_ref()),
+        None => set_atom(obj, Atom::Layout, Atom::Auto),
     }
 }
 
 fn build_compute_pipeline_descriptor(desc: &ComputePipelineDescriptor<'_>) -> Object {
     let obj = js_obj();
     set_label(&obj, desc.label);
-    set_prop(&obj, "layout", &build_layout_value(desc.layout));
+    set_pipeline_layout(&obj, desc.layout);
     let stage = js_obj();
-    set_prop(&stage, "module", desc.module.raw().as_ref());
-    if let Some(ep) = desc.entry_point { set_str(&stage, "entryPoint", ep); }
+    set_prop(&stage, Atom::Module, desc.module.raw().as_ref());
+    if let Some(ep) = desc.entry_point { set_cached_str(&stage, Atom::EntryPoint, ep); }
     if let Some(consts) = build_constants(&desc.compilation_options) {
-        set_prop(&stage, "constants", consts.as_ref());
+        set_prop(&stage, Atom::Constants, consts.as_ref());
     }
-    set_prop(&obj, "compute", stage.as_ref());
+    set_prop(&obj, Atom::Compute, stage.as_ref());
     obj
 }
 
 fn build_render_pipeline_descriptor(desc: &RenderPipelineDescriptor<'_>) -> Object {
     let obj = js_obj();
     set_label(&obj, desc.label);
-    set_prop(&obj, "layout", &build_layout_value(desc.layout));
-    set_prop(&obj, "vertex", build_vertex_state(&desc.vertex).as_ref());
+    set_pipeline_layout(&obj, desc.layout);
+    set_prop(&obj, Atom::Vertex, build_vertex_state(&desc.vertex).as_ref());
 
     let prim = js_obj();
-    set_str(&prim, "topology", primitive_topology_to_webgpu(desc.primitive.topology));
+    set_cached_str(&prim, Atom::Topology, primitive_topology_to_webgpu(desc.primitive.topology));
     if let Some(idx_fmt) = desc.primitive.strip_index_format {
-        set_str(&prim, "stripIndexFormat", index_format_to_webgpu(idx_fmt));
+        set_atom(&prim, Atom::StripIndexFormat, index_format_atom(idx_fmt));
     }
-    set_str(&prim, "frontFace", front_face_to_webgpu(desc.primitive.front_face));
-    set_str(&prim, "cullMode", cull_mode_to_webgpu(desc.primitive.cull_mode));
-    if desc.primitive.unclipped_depth { set_bool(&prim, "unclippedDepth", true); }
-    set_prop(&obj, "primitive", prim.as_ref());
+    set_cached_str(&prim, Atom::FrontFace, front_face_to_webgpu(desc.primitive.front_face));
+    set_cached_str(&prim, Atom::CullMode, cull_mode_to_webgpu(desc.primitive.cull_mode));
+    if desc.primitive.unclipped_depth { set_bool(&prim, Atom::UnclippedDepth, true); }
+    set_prop(&obj, Atom::Primitive, prim.as_ref());
 
     if let Some(ds) = &desc.depth_stencil {
-        set_prop(&obj, "depthStencil", build_depth_stencil(ds).as_ref());
+        set_prop(&obj, Atom::DepthStencil, build_depth_stencil(ds).as_ref());
     }
 
     let ms = js_obj();
-    set_u32(&ms, "count", desc.multisample.count);
-    set_u32(&ms, "mask", desc.multisample.mask as u32);
-    set_bool(&ms, "alphaToCoverageEnabled", desc.multisample.alpha_to_coverage_enabled);
-    set_prop(&obj, "multisample", ms.as_ref());
+    set_u32(&ms, Atom::Count, desc.multisample.count);
+    set_u32(&ms, Atom::Mask, desc.multisample.mask as u32);
+    set_bool(&ms, Atom::AlphaToCoverageEnabled, desc.multisample.alpha_to_coverage_enabled);
+    set_prop(&obj, Atom::Multisample, ms.as_ref());
 
     if let Some(frag) = &desc.fragment {
-        set_prop(&obj, "fragment", build_fragment_state(frag).as_ref());
+        set_prop(&obj, Atom::Fragment, build_fragment_state(frag).as_ref());
     }
     obj
 }
 
 fn build_vertex_state(v: &VertexState<'_>) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "module", v.module.raw().as_ref());
-    if let Some(ep) = v.entry_point { set_str(&obj, "entryPoint", ep); }
+    set_prop(&obj, Atom::Module, v.module.raw().as_ref());
+    if let Some(ep) = v.entry_point { set_cached_str(&obj, Atom::EntryPoint, ep); }
     if let Some(consts) = build_constants(&v.compilation_options) {
-        set_prop(&obj, "constants", consts.as_ref());
+        set_prop(&obj, Atom::Constants, consts.as_ref());
     }
     let buffers = Array::new_with_length(v.buffers.len() as u32);
     for (i, layout) in v.buffers.iter().enumerate() {
-        buffers.set(i as u32, build_vertex_buffer_layout(layout).into());
+        let val: JsValue = match layout {
+            Some(vb) => build_vertex_buffer_layout(vb).into(),
+            None => JsValue::NULL,
+        };
+        buffers.set(i as u32, val);
     }
-    set_prop(&obj, "buffers", buffers.as_ref());
+    set_prop(&obj, Atom::Buffers, buffers.as_ref());
     obj
 }
 
 fn build_vertex_buffer_layout(layout: &VertexBufferLayout<'_>) -> Object {
     let obj = js_obj();
-    set_f64(&obj, "arrayStride", layout.array_stride as f64);
-    set_str(&obj, "stepMode", vertex_step_mode_to_webgpu(layout.step_mode));
+    set_f64(&obj, Atom::ArrayStride, layout.array_stride as f64);
+    set_cached_str(&obj, Atom::StepMode, vertex_step_mode_to_webgpu(layout.step_mode));
     let attrs = Array::new_with_length(layout.attributes.len() as u32);
     for (i, attr) in layout.attributes.iter().enumerate() {
         let a = js_obj();
-        if let Some(fmt) = vertex_format_to_webgpu(attr.format) { set_str(&a, "format", fmt); }
-        set_f64(&a, "offset", attr.offset as f64);
-        set_u32(&a, "shaderLocation", attr.shader_location);
+        if let Some(fmt) = vertex_format_to_webgpu(attr.format) {
+            set_cached_str(&a, Atom::Format, fmt);
+        }
+        set_f64(&a, Atom::Offset, attr.offset as f64);
+        set_u32(&a, Atom::ShaderLocation, attr.shader_location);
         attrs.set(i as u32, a.into());
     }
-    set_prop(&obj, "attributes", attrs.as_ref());
+    set_prop(&obj, Atom::Attributes, attrs.as_ref());
     obj
 }
 
 fn build_fragment_state(f: &FragmentState<'_>) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "module", f.module.raw().as_ref());
-    if let Some(ep) = f.entry_point { set_str(&obj, "entryPoint", ep); }
+    set_prop(&obj, Atom::Module, f.module.raw().as_ref());
+    if let Some(ep) = f.entry_point { set_cached_str(&obj, Atom::EntryPoint, ep); }
     if let Some(consts) = build_constants(&f.compilation_options) {
-        set_prop(&obj, "constants", consts.as_ref());
+        set_prop(&obj, Atom::Constants, consts.as_ref());
     }
     let targets = Array::new_with_length(f.targets.len() as u32);
     for (i, target) in f.targets.iter().enumerate() {
@@ -539,53 +571,59 @@ fn build_fragment_state(f: &FragmentState<'_>) -> Object {
             None => targets.set(i as u32, JsValue::NULL),
         }
     }
-    set_prop(&obj, "targets", targets.as_ref());
+    set_prop(&obj, Atom::Targets, targets.as_ref());
     obj
 }
 
 fn build_color_target(t: &ColorTargetState) -> Object {
     let obj = js_obj();
-    if let Some(fmt) = texture_format_to_webgpu(t.format) { set_str(&obj, "format", fmt); }
-    if let Some(blend) = &t.blend { set_prop(&obj, "blend", build_blend_state(blend).as_ref()); }
-    set_u32(&obj, "writeMask", t.write_mask.bits());
+    if let Some(fmt) = texture_format_to_webgpu(t.format) {
+        set_cached_str(&obj, Atom::Format, fmt);
+    }
+    if let Some(blend) = &t.blend { set_prop(&obj, Atom::Blend, build_blend_state(blend).as_ref()); }
+    set_u32(&obj, Atom::WriteMask, t.write_mask.bits());
     obj
 }
 
 fn build_blend_state(blend: &BlendState) -> Object {
     let obj = js_obj();
-    set_prop(&obj, "color", build_blend_component(&blend.color).as_ref());
-    set_prop(&obj, "alpha", build_blend_component(&blend.alpha).as_ref());
+    set_prop(&obj, Atom::Color, build_blend_component(&blend.color).as_ref());
+    set_prop(&obj, Atom::Alpha, build_blend_component(&blend.alpha).as_ref());
     obj
 }
 
 fn build_blend_component(c: &BlendComponent) -> Object {
     let obj = js_obj();
-    set_str(&obj, "operation", blend_operation_to_webgpu(c.operation));
-    set_str(&obj, "srcFactor", blend_factor_to_webgpu(c.src_factor));
-    set_str(&obj, "dstFactor", blend_factor_to_webgpu(c.dst_factor));
+    set_cached_str(&obj, Atom::Operation, blend_operation_to_webgpu(c.operation));
+    set_cached_str(&obj, Atom::SrcFactor, blend_factor_to_webgpu(c.src_factor));
+    set_cached_str(&obj, Atom::DstFactor, blend_factor_to_webgpu(c.dst_factor));
     obj
 }
 
 fn build_depth_stencil(ds: &DepthStencilState) -> Object {
     let obj = js_obj();
-    if let Some(fmt) = texture_format_to_webgpu(ds.format) { set_str(&obj, "format", fmt); }
-    if let Some(write) = ds.depth_write_enabled { set_bool(&obj, "depthWriteEnabled", write); }
-    if let Some(cmp) = ds.depth_compare { set_str(&obj, "depthCompare", compare_function_to_webgpu(cmp)); }
-    set_prop(&obj, "stencilFront", build_stencil_face(&ds.stencil.front).as_ref());
-    set_prop(&obj, "stencilBack", build_stencil_face(&ds.stencil.back).as_ref());
-    set_u32(&obj, "stencilReadMask", ds.stencil.read_mask);
-    set_u32(&obj, "stencilWriteMask", ds.stencil.write_mask);
-    set_i32(&obj, "depthBias", ds.bias.constant);
-    set_f64(&obj, "depthBiasSlopeScale", f64::from(ds.bias.slope_scale));
-    set_f64(&obj, "depthBiasClamp", f64::from(ds.bias.clamp));
+    if let Some(fmt) = texture_format_to_webgpu(ds.format) {
+        set_cached_str(&obj, Atom::Format, fmt);
+    }
+    if let Some(write) = ds.depth_write_enabled { set_bool(&obj, Atom::DepthWriteEnabled, write); }
+    if let Some(cmp) = ds.depth_compare {
+        set_cached_str(&obj, Atom::DepthCompare, compare_function_to_webgpu(cmp));
+    }
+    set_prop(&obj, Atom::StencilFront, build_stencil_face(&ds.stencil.front).as_ref());
+    set_prop(&obj, Atom::StencilBack, build_stencil_face(&ds.stencil.back).as_ref());
+    set_u32(&obj, Atom::StencilReadMask, ds.stencil.read_mask);
+    set_u32(&obj, Atom::StencilWriteMask, ds.stencil.write_mask);
+    set_i32(&obj, Atom::DepthBias, ds.bias.constant);
+    set_f64(&obj, Atom::DepthBiasSlopeScale, f64::from(ds.bias.slope_scale));
+    set_f64(&obj, Atom::DepthBiasClamp, f64::from(ds.bias.clamp));
     obj
 }
 
 fn build_stencil_face(face: &StencilFaceState) -> Object {
     let obj = js_obj();
-    set_str(&obj, "compare", compare_function_to_webgpu(face.compare));
-    set_str(&obj, "failOp", stencil_operation_to_webgpu(face.fail_op));
-    set_str(&obj, "depthFailOp", stencil_operation_to_webgpu(face.depth_fail_op));
-    set_str(&obj, "passOp", stencil_operation_to_webgpu(face.pass_op));
+    set_cached_str(&obj, Atom::Compare, compare_function_to_webgpu(face.compare));
+    set_cached_str(&obj, Atom::FailOp, stencil_operation_to_webgpu(face.fail_op));
+    set_cached_str(&obj, Atom::DepthFailOp, stencil_operation_to_webgpu(face.depth_fail_op));
+    set_cached_str(&obj, Atom::PassOp, stencil_operation_to_webgpu(face.pass_op));
     obj
 }

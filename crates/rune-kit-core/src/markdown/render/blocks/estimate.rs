@@ -289,7 +289,7 @@ fn estimate_block_content_height(
                     total += lines * style.body.line_px();
                 }
                 (Block::Heading(level, inl), _) => {
-                    let font = style.headings[(*level as usize).clamp(1, 4) - 1];
+                    let font = style.headings[(*level as usize).clamp(1, 6) - 1];
                     let lines = estimate_wrapped_lines(
                         &inl.text,
                         font.size,
@@ -417,7 +417,7 @@ fn estimate_block_content_height(
 
 /// Zero-shaping outer height estimate (in points, including top-level collapsed margin padding)
 /// for one top-level block in a windowed Markdown document.
-pub(super) fn estimate_top_block_height(
+pub(in crate::markdown) fn estimate_top_block_height(
     block: &Block,
     map: &BlockMap,
     top_margin: f32,
@@ -437,7 +437,7 @@ pub(super) fn estimate_top_block_height(
 /// Style- and layout-only digest covering every width, font, margin, and wrapping setting that
 /// [`estimate_top_block_height`] depends on (independent of `est_epoch`/`prefix_epoch` so
 /// persistent per-block estimate caches stay valid across pure streaming appends and partial edits).
-pub(super) fn style_estimates_digest(cfg: &Markdown, style: &MarkdownStyle) -> (u64, u64) {
+pub(in crate::markdown) fn style_estimates_digest(cfg: &Markdown, style: &MarkdownStyle) -> (u64, u64) {
     let mut h = PairHasher::new();
     (
         cfg.wrap_anywhere,

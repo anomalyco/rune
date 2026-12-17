@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use rune_json::Value;
 
 use crate::args::{CaptureCommand, Command, InspectCommand, parse};
 use crate::capture::{
@@ -9,6 +9,7 @@ use crate::capture::{
     pack_for_test, pack_raw_for_test, parse_header,
 };
 use crate::inspect_mcp::{handle_mcp_request, map_mcp_tool_to_method, normalize_windows_pipe_name};
+use crate::json::json;
 use crate::replay::{PlanCheckOutcome, evaluate_plan};
 
 fn svec(items: &[&str]) -> Vec<String> {
@@ -114,8 +115,8 @@ fn cli_runecap_header_bounds_flag_crosscheck_summary_and_diff() {
 
     // Observed index includes droppedOldestFrames (8 + 1 = 9); 1800 ms gap is ignored as idle.
     let bad = find_first_bad_frame(&decoded.payload).expect("jump");
-    assert_eq!(bad["frameIndex"], 9);
-    assert_eq!(bad["kind"], "geometry_jump");
+    assert_eq!(bad.get("frameIndex").and_then(Value::as_u64), Some(9));
+    assert_eq!(bad.get("kind").and_then(Value::as_str), Some("geometry_jump"));
 
     // Header flag mismatch (clearing truncated bit while payload.truncation.truncated == true).
     let wrong_trunc = pack_for_test(&payload, 0x1);
@@ -172,9 +173,9 @@ fn cli_replay_rejects_missing_effects_missing_actuals_and_pinpoints_divergence()
     );
 
     // Complete effects without actual revisions returns NoActualRevisions (never false-green).
-    let s1 = sample_payload(1, 100, 0)["semantic"].clone();
-    let s2 = sample_payload(2, 200, 0)["semantic"].clone();
-    let s2_bad = sample_payload(2, 999, 0)["semantic"].clone();
+    let s1 = sample_payload(1, 100, 0).get("semantic").unwrap().clone();
+    let s2 = sample_payload(2, 200, 0).get("semantic").unwrap().clone();
+    let s2_bad = sample_payload(2, 999, 0).get("semantic").unwrap().clone();
     let no_actual = json!({
         "schemaVersion": 1,
         "fixtureId": "demo",
@@ -232,7 +233,10 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
 
     // Non-object JSON request -> -32600.
     let non_obj = handle_mcp_request(&json!([1, 2, 3]), |_| unreachable!()).unwrap();
-    assert_eq!(non_obj["error"]["code"], -32600);
+    assert_eq!(
+        non_obj.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64),
+        Some(-32600)
+    );
 
     // Unknown tool -> -32602.
     let unknown_tool = handle_mcp_request(
@@ -240,7 +244,10 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
         |_| unreachable!(),
     )
     .unwrap();
-    assert_eq!(unknown_tool["error"]["code"], -32602);
+    assert_eq!(
+        unknown_tool.get("error").and_then(|e| e.get("code")).and_then(Value::as_i64),
+        Some(-32602)
+    );
 
     // `"arguments": null` is coerced to `{}`.
     let coerced = handle_mcp_request(
@@ -251,19 +258,28 @@ fn cli_mcp_adapter_pipe_validation_and_args_parsing() {
             "params": { "name": "rune_windows", "arguments": null }
         }),
         |rpc| {
-            assert_eq!(rpc["params"], json!({}));
+            assert_eq!(rpc.get("params"), Some(&json!({})));
             Ok(json!({ "jsonrpc": "2.0", "id": 1, "result": { "windows": [] } }))
         },
     )
     .unwrap();
-    assert_eq!(coerced["result"]["isError"], false);
+    assert_eq!(
+        coerced.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool),
+        Some(false)
+    );
 
     let init = handle_mcp_request(
         &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
         |_| unreachable!(),
     )
     .unwrap();
-    assert_eq!(init["result"]["serverInfo"]["name"], "rune-inspect-mcp");
+    assert_eq!(
+        init.get("result")
+            .and_then(|r| r.get("serverInfo"))
+            .and_then(|s| s.get("name"))
+            .and_then(Value::as_str),
+        Some("rune-inspect-mcp")
+    );
 
     assert!(
         handle_mcp_request(
@@ -398,8 +414,12 @@ fn capture_view_parses_flags_validates_untrusted_files_and_resolves_plan() {
 
     // Valid 0-frame `.runecap` passes validation cleanly without panicking.
     let mut zero_payload = sample_payload(3, 4800, 0);
-    zero_payload["timelineFrames"] = json!([]);
-    zero_payload["coverage"]["retainedFrames"] = json!(0);
+    *zero_payload.get_mut("timelineFrames").unwrap() = json!([]);
+    *zero_payload
+        .get_mut("coverage")
+        .unwrap()
+        .get_mut("retainedFrames")
+        .unwrap() = json!(0);
     let zero_path = dir.join("zero-frames.runecap");
     std::fs::write(&zero_path, pack_for_test(&zero_payload, 3)).unwrap();
     let zero_opts = crate::args::CaptureViewArgs {
@@ -500,7 +520,7 @@ fn capture_view_cargo_plan_pins_trusted_manifest_dir_and_absolutizes_capture() {
 #[test]
 fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
     let base = sample_payload(4, 2500, 1);
-    let base_raw = serde_json::to_string(&base).unwrap();
+    let base_raw = rune_json::to_string(&base).unwrap();
 
     // 1. Unknown key with a large array of numbers is skipped in streaming mode without DOM bloat.
     let mut extra_json = String::with_capacity(base_raw.len() + 400_000);
@@ -537,7 +557,7 @@ fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
 
     // 3. Delta referencing an element ID outside timelineElements is rejected (canonical order).
     let mut bad_delta = sample_payload(4, 2500, 1);
-    bad_delta["timelineFrames"] = json!([
+    *bad_delta.get_mut("timelineFrames").unwrap() = json!([
         [-16.6, [[999, 2, 0, [100]]]],
         [0.0, [[1, 2, 1, [2500]]]]
     ]);
@@ -549,9 +569,9 @@ fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
     );
 
     // 4. Delta outside timelineElements is also rejected when timelineFrames appears first.
-    let mut rev_obj = base.as_object().unwrap().clone();
-    rev_obj.remove("timelineFrames");
-    let rest_raw = serde_json::to_string(&Value::Object(rev_obj)).unwrap();
+    let mut rev_obj = base.as_object().unwrap().to_vec();
+    rev_obj.retain(|(k, _)| k != "timelineFrames");
+    let rest_raw = rune_json::to_string(&Value::Object(rev_obj)).unwrap();
     let reversed_json = format!(
         "{{\"timelineFrames\":[[-16.6,[[999,2,0,[100]]]],[0.0,[[1,2,1,[2500]]]]],{}",
         &rest_raw[1..]
@@ -566,7 +586,7 @@ fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
     // 5. Oversized frameIntervals (> 1024) is rejected during streaming parse.
     let mut too_many_iv = sample_payload(4, 2500, 0);
     let ivs: Vec<Value> = (0..1_025).map(|i| json!([i, 16.6])).collect();
-    too_many_iv["frameIntervals"] = Value::Array(ivs);
+    *too_many_iv.get_mut("frameIntervals").unwrap() = Value::Array(ivs);
     assert!(decode_bytes(&pack_for_test(&too_many_iv, 0x3), MAX_DECODE_BYTES).is_err());
 
     // 6. Non-finite float (overflowing f64 and overflowing f32) is rejected.
@@ -590,16 +610,18 @@ fn cli_runecap_rejects_crafted_payloads_and_escapes_terminal_controls() {
 
     // 8. `format_inspect_summary` escapes ASCII and C1 control characters from untrusted strings.
     let mut esc_payload = sample_payload(4, 2500, 0);
-    esc_payload["captureKind"] = json!("obs\x1b[31mRED\x1b[0m");
-    esc_payload["identity"]["runeVersion"] = json!("0.1\r\nFAKE_LINE");
-    esc_payload["identity"]["targetOs"] = json!("linux\x07bell");
-    esc_payload["identity"]["targetArch"] = json!("x86_64\x7fdel");
-    esc_payload["identity"]["buildId"] = json!("id\u{9b}2J");
-    esc_payload["privacy"]["mode"] = json!("custom\x1b]0;pwn\x07");
-    esc_payload["perfObservations"] = json!([
+    *esc_payload.get_mut("captureKind").unwrap() = json!("obs\x1b[31mRED\x1b[0m");
+    let ident = esc_payload.get_mut("identity").unwrap();
+    *ident.get_mut("runeVersion").unwrap() = json!("0.1\r\nFAKE_LINE");
+    *ident.get_mut("targetOs").unwrap() = json!("linux\x07bell");
+    *ident.get_mut("targetArch").unwrap() = json!("x86_64\x7fdel");
+    *ident.get_mut("buildId").unwrap() = json!("id\u{9b}2J");
+    *esc_payload.get_mut("privacy").unwrap().get_mut("mode").unwrap() =
+        json!("custom\x1b]0;pwn\x07");
+    *esc_payload.get_mut("perfObservations").unwrap() = json!([
         { "f": 8, "k": "slow\x1b[2J", "ms": 33.0, "d": "code\u{9b}0m" }
     ]);
-    esc_payload["unsupportedFeatures"] = json!([
+    *esc_payload.get_mut("unsupportedFeatures").unwrap() = json!([
         { "feature": "blur\x1b[33m\u{9b}1m", "count": 1, "sampleId": 1 }
     ]);
     // Privacy mode is no longer strict_allowlist, so clear header strict bit (flags = 0x2 truncated only).

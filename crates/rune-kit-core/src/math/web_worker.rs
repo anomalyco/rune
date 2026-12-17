@@ -11,7 +11,7 @@
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
 //!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
 //!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
-//!   wire validation + `skrifa`/Canvas 2D rasterisation with `<= 4096 × 4096` WebGL2 texture
+//!   wire validation + `rune-font`/Canvas 2D rasterisation with `<= 4096 × 4096` WebGL2 texture
 //!   caps.
 //! - The lifecycles are [`super::web_assets`] and [`super::worker_machine`]; this file carries
 //!   their effects out.
@@ -613,10 +613,9 @@ fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> SpawnResult {
     let Some(deflated) = cell.borrow().assets.wasm_bytes() else {
         return SpawnResult::Failed;
     };
-    let mut wasm = Vec::new();
-    if rune_core::deflate::inflate_raw_stream(&deflated, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).is_err() {
+    let Some(wasm) = raster::inflate_raw_asset(&deflated, MAX_WASM_INFLATE_BYTES) else {
         return SpawnResult::CorruptWasm;
-    }
+    };
     if !wasm.starts_with(b"\0asm") {
         return SpawnResult::CorruptWasm;
     }
@@ -672,7 +671,8 @@ fn post(st: &WebSandbox, id: Attempt, attempt: Attempt, job: &Job) -> bool {
     let msg = Object::new();
     Reflect::set(&msg, &JsValue::from_str("kind"), &JsValue::from_str("eval")).ok();
     Reflect::set(&msg, &JsValue::from_str("id"), &JsValue::from_f64(f64::from(attempt.0))).ok();
-    let tex_buf = Uint8Array::from(job.key.src.as_bytes()).buffer();
+    let tex = job.key.ratex_tex();
+    let tex_buf = Uint8Array::from(tex.as_bytes()).buffer();
     Reflect::set(&msg, &JsValue::from_str("tex"), &tex_buf).ok();
     let transfer = Array::new();
     transfer.push(&tex_buf);
@@ -727,7 +727,8 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     SANDBOX.with(|cell| {
         let (had_prior_state, aborted_fetches) = {
             let mut st = cell.borrow_mut();
-            if st.assets.base_url() == normalized.as_str() {
+            if !st.assets.base_url_changes_effective_urls(normalized.as_str()) {
+                let _ = st.assets.step(AssetEvent::SetBaseUrl(normalized));
                 return SetBaseUrlOutcome { changed: false, had_prior_state: false };
             }
             let had_prior_state = !st.assets.is_unloaded();
@@ -767,6 +768,10 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 true
             }
             BundleStatus::Pending => {
+                if cell.borrow().assets.can_apply_stamped_urls() {
+                    let (w, f) = super::read_stamped_math_urls();
+                    cell.borrow_mut().assets.apply_stamped_urls(w.as_deref(), f.as_deref());
+                }
                 cell.borrow_mut().awaiting_assets.push_back(job);
                 drive_assets(cell, AssetEvent::EnsureLoaded);
                 true

@@ -23,7 +23,7 @@ impl Measurement<'_> {
             assert!(el.cold.growth.is_some(), "`.virtualize(..)` at {path:?} needs `.growth(GrowthSpec)` on the same element");
         }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
-        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, enclosing_growth, .. } = scroll_ctx;
+        let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, anchor_off_top: scroll_anchor_off_top, enclosing_growth, .. } = scroll_ctx;
         let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);
         let pinned = if horizontal {
@@ -60,14 +60,11 @@ impl Measurement<'_> {
             }
             _ => first,
         };
-        let padding_req = |p: LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => x,
-            _ => panic!("virtual stack padding must be in points"),
+        let padding_req = |p: LengthPercentage| {
+            p.resolve_to_option(None)
+                .expect("virtual stack padding must be in points")
         };
-        let padding_opt = |p: LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => x,
-            _ => 0.0,
-        };
+        let padding_opt = |p: LengthPercentage| p.resolve_to_option(None).unwrap_or(0.0);
         let list = self.committed_node(path);
         let park_env = keeps::park_env(self);
         let restored = keeps::ensure_virtual(self, path, horizontal, park_env);
@@ -87,9 +84,9 @@ impl Measurement<'_> {
             && el.cold.growth.is_some()
             && el.cold.above.is_none()
             && el.cold.scroll.is_none()
-            && el.style.display() == taffy::style::Display::Flex
-            && el.style.flex_direction() == taffy::style::FlexDirection::Column
-            && el.style.flex_wrap() == taffy::style::FlexWrap::NoWrap;
+            && el.style.display() == Display::Flex
+            && el.style.flex_direction() == FlexDirection::Column
+            && el.style.flex_wrap() == FlexWrap::NoWrap;
         let whole_rows = !horizontal
             && grid_spec.is_none()
             && (el.style.whole_rows_column() || inherited_whole_rows);
@@ -175,6 +172,7 @@ impl Measurement<'_> {
         let sole_changed = v.sole_scroll_child != next_sole;
         v.sole_scroll_child = next_sole;
         v.no_anchor = el.cold.scroll_edges.no_anchor || scroll_no_anchor;
+        v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
         let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
@@ -213,7 +211,7 @@ impl Measurement<'_> {
             || scroll_ctx.rtl
             || matches!(
                 el.style.flex_direction(),
-                taffy::style::FlexDirection::RowReverse | taffy::style::FlexDirection::ColumnReverse
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
             );
         let has_pending_scroll_request = self.scroll_requests.owns(scroll_path)
             || self.scroll_requests.reveals().any(|r| r.viewport == scroll_path)
@@ -435,7 +433,7 @@ impl Measurement<'_> {
             None
         };
         let anchor = if same {
-            if held || pinned || v.passed() || v.no_anchor || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
+            if held || pinned || v.passed() || !v.anchors_at(offset) || !can_anchor || (restored && !has_old_scroll) { None } else { v.first_visible(offset, |_| true) }
         } else if let Some(anchor) = prefix_extended {
             anchor
         } else if let Some(anchor) = appended {
@@ -619,6 +617,9 @@ impl Measurement<'_> {
         let budgets_fresh_retry = (matches!(self.pass, Pass::Retry { n: ..=4 }) || self_covered_retry) && !eager_fill;
         let fresh_window = (shown.is_empty() || restored || v.replaced_view())
             && (!pinned || v.fill_mode() == crate::el::VirtualFill::Lazy || tx.commit.lands() || self.commits > 0);
+        let settle_resized_retry = matches!(self.pass, Pass::Retry { .. })
+            && !fresh_window
+            && !v.has_deferred_overscan_fill();
         let budget = if held
             && self.commits == 0
             && !tx.commit.lands()
@@ -628,7 +629,7 @@ impl Measurement<'_> {
         {
             crate::el::virtual_list::SelectBudget::None
         } else {
-            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
+            crate::el::virtual_list::SelectBudget::for_window(v.indexed, spreads, budgets_fresh_retry, rescaled, tx.relayout || settle_resized_retry, pinned, v.no_anchor || held, tx.commit.lands(), self.committing, force_all, fresh_window, v.has_deferred_overscan_fill(), v.fill_mode(), &shown)
         };
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
@@ -677,11 +678,7 @@ impl Measurement<'_> {
                 });
                 v.after_f64 += tail_extent;
                 v.after = v.after_f64 as f32;
-                (v.layout_origin, v.tail_omitted) = if v.should_rebase() {
-                    (v.before_f64, v.after_f64)
-                } else {
-                    (0.0, 0.0)
-                };
+                (v.layout_origin, v.tail_omitted) = v.rebase_omissions();
                 if self.committing {
                     v.set_overscan_fill(crate::el::virtual_list::OverscanFill::Deferred {
                         pinned: false,

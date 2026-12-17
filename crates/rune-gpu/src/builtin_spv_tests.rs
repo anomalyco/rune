@@ -1,46 +1,84 @@
 use super::{
-    AlignedSpv, BuiltinSpvEntry, SPIRV_MAGIC, SPIRV_VERSION_1_3, core_archive,
+    AlignedSpv, BuiltinSpvEntry, SPIRV_MAGIC, SPIRV_VERSION_1_3, flat_archive,
     lookup_builtin_spv, lookup_builtin_spv_by_hash, lookup_builtin_spv_key,
     lookup_builtin_spv_with_constants, parse_prebuilt_blake3, register_builtin_spv_library,
-    register_effects_spv_library, registered_occurrences, source_hash, spv_table, variant_key,
+    register_effects_spv_library, register_uber_spv_library, registered_occurrences, source_hash,
+    spv_table, variant_key,
 };
 
 #[test]
-fn core_and_effects_archives_are_word_aligned_sorted_and_valid_spirv() {
-    let core = core_archive();
+fn flat_uber_and_effects_archives_are_word_aligned_sorted_and_valid_spirv() {
+    let flat = flat_archive();
     assert_eq!(
-        (core.as_bytes().as_ptr() as usize) % 4,
+        (flat.as_bytes().as_ptr() as usize) % 4,
         0,
-        "core SPIR-V archive must be 4-byte aligned"
+        "flat SPIR-V archive must be 4-byte aligned"
     );
-    assert_eq!(core.as_bytes().len() % 4, 0);
+    assert_eq!(flat.as_bytes().len() % 4, 0);
+    assert!(
+        flat.as_bytes().len() <= 24 * 1024,
+        "builtin_flat_vulkan.spv must stay lean (actual: {} bytes)",
+        flat.as_bytes().len()
+    );
     assert_eq!(
-        rune_core::blake3::hash(core.as_bytes()).to_hex().as_str(),
-        spv_table::CORE_ARCHIVE_BLAKE3,
-        "builtin_vulkan.spv payload hash must match CORE_ARCHIVE_BLAKE3"
+        rune_core::blake3::hash(flat.as_bytes()).to_hex().as_str(),
+        spv_table::FLAT_ARCHIVE_BLAKE3,
+        "builtin_flat_vulkan.spv payload hash must match FLAT_ARCHIVE_BLAKE3"
     );
-    assert!(!spv_table::CORE_ENTRIES.is_empty());
+    assert_eq!(spv_table::FLAT_ENTRIES.len(), 2, "expected rect_fast + glyph_compact_unfaded");
 
-    for pair in spv_table::CORE_ENTRIES.windows(2) {
+    for pair in spv_table::FLAT_ENTRIES.windows(2) {
         assert!(
             pair[0].key < pair[1].key,
-            "CORE_ENTRIES must be strictly sorted: {:?} >= {:?}",
+            "FLAT_ENTRIES must be strictly sorted: {:?} >= {:?}",
             pair[0].key,
             pair[1].key
         );
     }
-    for entry in spv_table::CORE_ENTRIES {
-        let words = core
+    for entry in spv_table::FLAT_ENTRIES {
+        let words = flat
             .slice_entry(*entry)
-            .unwrap_or_else(|| panic!("invalid core SPV entry {:?}", entry.key));
+            .unwrap_or_else(|| panic!("invalid flat SPV entry {:?}", entry.key));
         assert_eq!(words[0], SPIRV_MAGIC);
         assert_eq!(words[1], SPIRV_VERSION_1_3);
         assert_eq!(
             lookup_builtin_spv_key(entry.key),
             Some(words),
-            "core entry {:?} must resolve via lookup_builtin_spv_key",
+            "flat entry {:?} must resolve via lookup_builtin_spv_key without registering uber",
             entry.key
         );
+    }
+
+    assert_eq!(
+        rune_core::blake3::hash(include_bytes!("shaders/uber_vulkan.spv"))
+            .to_hex()
+            .as_str(),
+        spv_table::UBER_ARCHIVE_BLAKE3,
+        "uber_vulkan.spv payload hash must match UBER_ARCHIVE_BLAKE3"
+    );
+    assert!(!spv_table::UBER_ENTRIES.is_empty());
+    for pair in spv_table::UBER_ENTRIES.windows(2) {
+        assert!(
+            pair[0].key < pair[1].key,
+            "UBER_ENTRIES must be strictly sorted: {:?} >= {:?}",
+            pair[0].key,
+            pair[1].key
+        );
+    }
+    for entry in spv_table::UBER_ENTRIES {
+        assert!(
+            spv_table::FLAT_ENTRIES.binary_search_by(|e| e.key.cmp(entry.key)).is_err(),
+            "uber entry {:?} must not duplicate FLAT_ENTRIES",
+            entry.key
+        );
+    }
+    register_uber_spv_library();
+    register_uber_spv_library();
+    for entry in spv_table::UBER_ENTRIES {
+        let words = lookup_builtin_spv_key(entry.key)
+            .unwrap_or_else(|| panic!("uber entry {:?} must resolve after registration", entry.key));
+        assert_eq!(words[0], SPIRV_MAGIC);
+        assert_eq!(words[1], SPIRV_VERSION_1_3);
     }
 
     assert_eq!(
@@ -130,4 +168,44 @@ fn register_builtin_spv_library_is_idempotent_and_validates_inputs() {
         .expect("registered dummy SPV entry must resolve");
     assert_eq!(words, &[SPIRV_MAGIC, SPIRV_VERSION_1_3, 0, 1, 0]);
     assert!(lookup_builtin_spv("/* nonexistent shader */").is_none());
+}
+
+#[test]
+fn aligned_spv_odd_lengths_bare_cr_hashes_and_duplicate_override_keys_are_safe() {
+    let empty: &AlignedSpv<[u8]> = &AlignedSpv([]);
+    let one: &AlignedSpv<[u8]> = &AlignedSpv([0x01]);
+    let two: &AlignedSpv<[u8]> = &AlignedSpv([0x01, 0x02]);
+    let three: &AlignedSpv<[u8]> = &AlignedSpv([0x01, 0x02, 0x03]);
+    let five: &AlignedSpv<[u8]> = &AlignedSpv([0x03, 0x02, 0x23, 0x07, 0xff]);
+    assert!(empty.as_words().is_empty());
+    assert!(one.as_words().is_empty());
+    assert!(two.as_words().is_empty());
+    assert!(three.as_words().is_empty());
+    assert!(five.as_words().is_empty());
+
+    let one_word: &AlignedSpv<[u8]> = &AlignedSpv([0x03, 0x02, 0x23, 0x07]);
+    #[cfg(target_endian = "little")]
+    assert_eq!(one_word.as_words(), &[SPIRV_MAGIC]);
+    #[cfg(target_endian = "big")]
+    assert!(one_word.as_words().is_empty());
+
+    // Bare CR, CRLF, and mixed line endings must all hash identically to LF.
+    let lf = source_hash("fn a() {}\nfn b() {}\n");
+    assert_eq!(source_hash("fn a() {}\r\nfn b() {}\r\n"), lf);
+    assert_eq!(source_hash("fn a() {}\rfn b() {}\r"), lf);
+    assert_eq!(source_hash("fn a() {}\r\nfn b() {}\r"), lf);
+    assert_eq!(source_hash("\r\r\n\n\r"), source_hash("\n\n\n\n"));
+    assert_eq!(source_hash("\ra\rb"), source_hash("\na\nb"));
+    assert_eq!(source_hash("a\n\rb"), source_hash("a\n\nb"));
+
+    // Duplicate override keys keep the last value (highest index) and normalize -0.0 to 0.0.
+    let dup = variant_key(
+        &lf,
+        &[("MODE", 1.0), ("ADDITIVE", 1.0), ("MODE", 3.0), ("ADDITIVE", -0.0), ("MODE", 2.0)],
+    );
+    let canon = variant_key(&lf, &[("ADDITIVE", 0.0), ("MODE", 2.0)]);
+    assert_eq!(dup, canon);
+    assert!(dup.ends_with("|ADDITIVE=0,MODE=2"), "unexpected duplicate-key variant: {dup}");
+    let neg_zero_last = variant_key(&lf, &[("K", 5.0), ("K", -0.0)]);
+    assert!(neg_zero_last.ends_with("|K=0"), "unexpected -0.0 last variant: {neg_zero_last}");
 }

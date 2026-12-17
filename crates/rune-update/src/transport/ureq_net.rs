@@ -1,240 +1,39 @@
-//! Built-in `ureq` + `rustls` HTTP transport (`feature = "net"` on desktop).
+//! Built-in `rune-http` + OS-native TLS HTTP transport (`feature = "net"` on desktop).
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-use std::io::{Read, Write};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ureq::unversioned::transport::Buffers as _;
-
-use super::{HttpRequest, HttpResponse, Transport, TransportError};
-use crate::feed::{allowed_update_url, is_loopback_http, requires_https, resolve_asset_url};
-
-const MAX_HTTPS_REDIRECTS: usize = 5;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const INPUT_BUFFER_SIZE: usize = 64 * 1024 + 1;
-const OUTPUT_BUFFER_SIZE: usize = 32 * 1024;
-const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
-
-static SHARED_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-static FALLBACK_WEBPKI_RUSTLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-
-fn finish_client_config(store: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
-    #[allow(deprecated)]
-    let provider = rustls::crypto::CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    Arc::new(
-        rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("default TLS protocol versions")
-            .with_root_certificates(store)
-            .with_no_client_auth(),
-    )
-}
-
-fn shared_rustls_config() -> Arc<rustls::ClientConfig> {
-    SHARED_RUSTLS
-        .get_or_init(|| {
-            let mut store = rustls::RootCertStore::empty();
-            let system = rustls_native_certs::load_native_certs().certs;
-            let cap = webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() + system.len();
-            let mut seen: HashSet<&[u8]> = HashSet::with_capacity(cap);
-            let mut unique: Vec<rustls::pki_types::CertificateDer<'_>> = Vec::with_capacity(cap);
-            for cert in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
-                let der: &[u8] = cert.as_ref();
-                if seen.insert(der) {
-                    unique.push(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
-            for cert in &system {
-                let der: &[u8] = cert.as_ref();
-                if seen.insert(der) {
-                    unique.push(rustls::pki_types::CertificateDer::from(der));
-                }
-            }
-            store.add_parsable_certificates(unique);
-            store.roots.shrink_to_fit();
-            finish_client_config(store)
-        })
-        .clone()
-}
-
-fn fallback_webpki_rustls_config() -> Arc<rustls::ClientConfig> {
-    FALLBACK_WEBPKI_RUSTLS
-        .get_or_init(|| {
-            let mut store = rustls::RootCertStore::empty();
-            store.add_parsable_certificates(
-                webpki_root_certs::TLS_SERVER_ROOT_CERTS
-                    .iter()
-                    .map(|c| rustls::pki_types::CertificateDer::from(c.as_ref())),
-            );
-            store.roots.shrink_to_fit();
-            finish_client_config(store)
-        })
-        .clone()
-}
-
-fn is_certificate_refusal(err: &ureq::Error) -> bool {
-    match err {
-        ureq::Error::Rustls(_) => true,
-        ureq::Error::Io(io) => io.get_ref().is_some_and(|e| e.is::<rustls::Error>()),
-        _ => false,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TlsKind {
-    SystemAndWebPki,
-    WebPkiOnly,
-}
-
-#[derive(Debug)]
-struct SharedRustlsConnector(TlsKind);
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for SharedRustlsConnector
-{
-    type Out = ureq::unversioned::transport::Either<In, SharedRustlsTransport>;
-
-    fn connect(
-        &self,
-        details: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        use ureq::unversioned::transport::{Either, LazyBuffers, TransportAdapter};
-
-        let Some(transport) = chained else {
-            return Err(ureq::Error::Tls(
-                "SharedRustlsConnector requires a chained transport",
-            ));
-        };
-        if !details.needs_tls() || transport.is_tls() {
-            return Ok(Some(Either::A(transport)));
-        }
-        let authority = details
-            .uri
-            .authority()
-            .ok_or(ureq::Error::Tls("Missing URI authority for TLS"))?;
-        let host = authority.host();
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        let name = rustls::pki_types::ServerName::try_from(bare)
-            .map_err(|_| ureq::Error::Tls("invalid DNS name for TLS"))?
-            .to_owned();
-        let config = match self.0 {
-            TlsKind::SystemAndWebPki => shared_rustls_config(),
-            TlsKind::WebPkiOnly => fallback_webpki_rustls_config(),
-        };
-        let mut conn = rustls::ClientConnection::new(config, name)?;
-        let mut sock = TransportAdapter::new(
-            Box::new(transport) as Box<dyn ureq::unversioned::transport::Transport>,
-            details.current_time.clone(),
-        );
-        sock.set_timeout(details.timeout);
-        conn.complete_io(&mut sock)?;
-        let stream = rustls::StreamOwned { conn, sock };
-        let buffers = LazyBuffers::new(
-            details.config.input_buffer_size(),
-            details.config.output_buffer_size(),
-        );
-        Ok(Some(Either::B(SharedRustlsTransport { buffers, stream })))
-    }
-}
-
-struct SharedRustlsTransport {
-    buffers: ureq::unversioned::transport::LazyBuffers,
-    stream: rustls::StreamOwned<
-        rustls::ClientConnection,
-        ureq::unversioned::transport::TransportAdapter,
-    >,
-}
-
-impl std::fmt::Debug for SharedRustlsTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SharedRustlsTransport").finish()
-    }
-}
-
-impl ureq::unversioned::transport::Transport for SharedRustlsTransport {
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        &mut self.buffers
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<(), ureq::Error> {
-        self.stream.get_mut().set_timeout(timeout);
-        self.stream.write_all(&self.buffers.output()[..amount])?;
-        Ok(())
-    }
-
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<bool, ureq::Error> {
-        self.stream.get_mut().set_timeout(timeout);
-        let input = self.buffers.input_append_buf();
-        let amount = self.stream.read(input)?;
-        self.buffers.input_appended(amount);
-        Ok(amount > 0)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.stream.get_mut().get_mut().is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        true
-    }
-}
-
-fn build_https_agent(kind: TlsKind) -> ureq::Agent {
-    use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
-
-    let config = ureq::Agent::config_builder()
-        .input_buffer_size(INPUT_BUFFER_SIZE)
-        .output_buffer_size(OUTPUT_BUFFER_SIZE)
-        .max_response_header_size(MAX_RESPONSE_HEADER_SIZE)
-        .max_idle_connections(1)
-        .max_idle_connections_per_host(1)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
-        .build();
-    let chain =
-        ().chain(ConnectProxyConnector::default())
-            .chain(TcpConnector::default())
-            .chain(SharedRustlsConnector(kind));
-    ureq::Agent::with_parts(
-        config,
-        chain,
-        ureq::unversioned::resolver::DefaultResolver::default(),
-    )
-}
+use rune_http::{Client, ClientConfig, ProxyConfig, Request, Response};
 
 #[cfg(debug_assertions)]
-fn build_loopback_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .input_buffer_size(INPUT_BUFFER_SIZE)
-        .output_buffer_size(OUTPUT_BUFFER_SIZE)
-        .max_response_header_size(MAX_RESPONSE_HEADER_SIZE)
-        .max_idle_connections(1)
-        .max_idle_connections_per_host(1)
-        .max_redirects(0)
-        .proxy(None)
-        .http_status_as_error(false)
-        .timeout_connect(Some(DEFAULT_CONNECT_TIMEOUT))
-        .build()
-        .into()
+use super::loopback;
+use super::tls::{NativeTlsConnector, is_tls_error};
+use super::{HttpRequest, HttpResponse, Transport, TransportError};
+#[cfg(debug_assertions)]
+use crate::feed::is_loopback_http;
+use crate::feed::{allowed_update_url, requires_https, resolve_asset_url};
+
+const MAX_HTTPS_REDIRECTS: usize = 5;
+pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const MAX_RESPONSE_HEADER_SIZE: usize = 64 * 1024;
+
+#[allow(clippy::disallowed_methods)] // `net` does not depend on `rune-core`
+pub(super) fn monotonic_now() -> Instant {
+    Instant::now()
+}
+
+fn build_https_client() -> Client {
+    let config = ClientConfig::new()
+        .max_header_bytes(MAX_RESPONSE_HEADER_SIZE)
+        .connect_timeout(Some(DEFAULT_CONNECT_TIMEOUT))
+        .header_timeout(Some(DEFAULT_HEADER_TIMEOUT))
+        .timeout(Some(DEFAULT_TIMEOUT))
+        .proxy(ProxyConfig::FromEnv);
+    Client::with_config(config).with_tls(Arc::new(NativeTlsConnector))
 }
 
 /// Resolves an HTTPS redirect `Location` (full `https://`, origin-relative `/...`, or
@@ -266,19 +65,19 @@ pub(crate) fn resolve_https_redirect(
     Ok(resolved)
 }
 
-/// Built-in `ureq` + `rustls` HTTP transport (`feature = "net"`).
+/// Built-in `rune-http` + OS-native TLS HTTP transport (`feature = "net"`).
 ///
-/// Lazily shares one process-wide `Arc<rustls::ClientConfig>` uniting `rustls-native-certs`
-/// and `webpki-root-certs` (`max_idle_connections(1)`, `max_idle_connections_per_host(1)`),
-/// falls back lazily to WebPKI-only roots on certificate refusal, honors per-request
+/// Uses each platform's native TLS stack and system certificate store (Schannel on Windows,
+/// `Security.framework` on macOS, runtime-`dlopen` OpenSSL on Linux/BSD) with TLS 1.2+ enforced,
+/// environment HTTP/HTTPS proxy and `CONNECT` tunneling, `Range` / `206` support, per-request
 /// [`HttpRequest::timeout`] (separating connect/header timeouts from long streaming body reads),
-/// and uses a dedicated debug-only loopback agent with `.max_redirects(0)` and `.proxy(None)`.
+/// manual HTTPS-only redirect validation (up to 5 hops), and a dedicated debug-only loopback
+/// transport with single-connection HTTP/1.1 keep-alive reuse, zero redirects, and no proxy.
 pub struct UreqTransport {
     timeout: Duration,
-    https_agent: OnceLock<ureq::Agent>,
-    fallback_agent: OnceLock<ureq::Agent>,
+    https_client: OnceLock<Client>,
     #[cfg(debug_assertions)]
-    loopback_agent: OnceLock<ureq::Agent>,
+    loopback_pool: OnceLock<loopback::LoopbackPool>,
 }
 
 impl Default for UreqTransport {
@@ -291,10 +90,9 @@ impl UreqTransport {
     pub fn new() -> Self {
         Self {
             timeout: DEFAULT_TIMEOUT,
-            https_agent: OnceLock::new(),
-            fallback_agent: OnceLock::new(),
+            https_client: OnceLock::new(),
             #[cfg(debug_assertions)]
-            loopback_agent: OnceLock::new(),
+            loopback_pool: OnceLock::new(),
         }
     }
 
@@ -303,77 +101,46 @@ impl UreqTransport {
         self
     }
 
-    fn send_once(
-        agent: &ureq::Agent,
-        url: &str,
-        headers: &[(String, String)],
-        total_timeout: Duration,
-    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
-        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
-        let mut builder = agent
-            .get(url)
-            .config()
-            .timeout_connect(Some(connect_timeout))
-            .timeout_recv_response(Some(header_timeout))
-            .timeout_global(Some(total_timeout))
-            .build();
-        for (k, v) in headers {
-            builder = builder.header(k.as_str(), v.as_str());
-        }
-        builder.call()
-    }
-
     fn execute_https(
         &self,
         url: &str,
         headers: &[(String, String)],
         total_timeout: Duration,
-    ) -> Result<ureq::http::Response<ureq::Body>, TransportError> {
-        let primary = self
-            .https_agent
-            .get_or_init(|| build_https_agent(TlsKind::SystemAndWebPki));
-        match Self::send_once(primary, url, headers, total_timeout) {
-            Ok(resp) => Ok(resp),
-            Err(err) if is_certificate_refusal(&err) => {
-                let fallback = self
-                    .fallback_agent
-                    .get_or_init(|| build_https_agent(TlsKind::WebPkiOnly));
-                Self::send_once(fallback, url, headers, total_timeout).map_err(map_ureq_err)
-            }
-            Err(err) => Err(map_ureq_err(err)),
-        }
+    ) -> Result<Response, TransportError> {
+        let client = self.https_client.get_or_init(build_https_client);
+        let connect_timeout = total_timeout.min(DEFAULT_CONNECT_TIMEOUT);
+        let header_timeout = total_timeout.min(DEFAULT_HEADER_TIMEOUT);
+        let mut request = Request::get(url)
+            .connect_timeout(connect_timeout)
+            .header_timeout(header_timeout)
+            .timeout(total_timeout);
+        request.headers = headers.to_vec();
+        client.send(&request).map_err(map_http_err)
     }
 
-    fn into_http_response(resp: ureq::http::Response<ureq::Body>) -> HttpResponse {
-        let status = resp.status().as_u16();
-        let headers = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
-            })
-            .collect();
-        let body: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
+    fn into_http_response(resp: Response) -> HttpResponse {
+        let (status, headers, body) = resp.into_parts();
+        let mut headers = headers.into_vec();
+        for (k, _) in &mut headers {
+            k.make_ascii_lowercase();
+        }
         HttpResponse {
             status,
             headers,
-            body,
+            body: Box::new(body),
         }
     }
 }
 
-fn map_ureq_err(err: ureq::Error) -> TransportError {
-    if is_certificate_refusal(&err) {
+pub(super) fn map_http_err(err: rune_http::Error) -> TransportError {
+    if is_tls_error(&err) {
         TransportError::Tls(err.to_string())
     } else {
         TransportError::Network(err.to_string())
     }
 }
 
-fn is_redirect_status(status: u16) -> bool {
+pub(super) fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
@@ -390,18 +157,11 @@ impl Transport for UreqTransport {
 
         #[cfg(debug_assertions)]
         if is_loopback_http(&req.url) {
-            let agent = self.loopback_agent.get_or_init(build_loopback_agent);
-            let resp = Self::send_once(agent, &req.url, &req.headers, total_timeout)
-                .map_err(map_ureq_err)?;
-            let status = resp.status().as_u16();
-            if is_redirect_status(status) {
-                return Err(TransportError::RedirectRefused(format!(
-                    "refusing redirect ({status}) on loopback transport"
-                )));
-            }
-            return Ok(Self::into_http_response(resp));
+            let pool = self.loopback_pool.get_or_init(loopback::LoopbackPool::new);
+            return loopback::send(pool, &req.url, &req.headers, total_timeout);
         }
 
+        let deadline = monotonic_now().checked_add(total_timeout);
         let mut current_url = req.url.clone();
         for _ in 0..=MAX_HTTPS_REDIRECTS {
             if requires_https(&current_url) && !current_url.starts_with("https://") {
@@ -409,12 +169,24 @@ impl Transport for UreqTransport {
                     "refusing HTTPS downgrade to {current_url}"
                 )));
             }
-            let resp = self.execute_https(&current_url, &req.headers, total_timeout)?;
-            let status = resp.status().as_u16();
+            let remaining = match deadline {
+                Some(limit) => {
+                    let rem = limit.saturating_duration_since(monotonic_now());
+                    if rem.is_zero() {
+                        return Err(TransportError::Network(
+                            "HTTP timeout: request timeout".to_owned(),
+                        ));
+                    }
+                    rem
+                }
+                None => total_timeout,
+            };
+            let resp = self.execute_https(&current_url, &req.headers, remaining)?;
+            let status = resp.status();
             if !is_redirect_status(status) {
                 return Ok(Self::into_http_response(resp));
             }
-            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = resp.header("location") else {
                 return Err(TransportError::RedirectRefused(format!(
                     "redirect {status} missing Location header"
                 )));

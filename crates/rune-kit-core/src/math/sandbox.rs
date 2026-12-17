@@ -68,8 +68,7 @@ pub(super) struct Sandbox {
 
 impl Sandbox {
     pub(super) fn new() -> Option<Self> {
-        let mut wasm = Vec::new();
-        rune_core::deflate::inflate_raw_stream(RATEX_WASM_DEFLATE, 0, &mut wasm, MAX_WASM_INFLATE_BYTES).ok()?;
+        let wasm = raster::inflate_raw_asset(RATEX_WASM_DEFLATE, MAX_WASM_INFLATE_BYTES)?;
         let module_bytes = wasm.len();
         let mut cfg = Config::default();
         cfg.consume_fuel(true);
@@ -452,7 +451,7 @@ fn run_job(
     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sandbox
             .as_mut()
-            .and_then(|sb| sb.render_one(&key.src, em_pt, ink, scale))
+            .and_then(|sb| sb.render_one(&key.ratex_tex(), em_pt, ink, scale))
     })) {
         Ok(r) => r,
         Err(_) => {

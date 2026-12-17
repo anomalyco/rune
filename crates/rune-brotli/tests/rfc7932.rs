@@ -1,0 +1,490 @@
+//! RFC 7932 Brotli conformance and adversarial decompression tests.
+
+use rune_brotli::{BrotliError, decompress, decompress_into, decompress_limit};
+
+const HELLO_WORLD: &[u8] = &[
+    0x0b, 0x06, 0x80, 0x48, 0x65, 0x6c, 0x6c, 0x6f, 0x2c, 0x20, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x21,
+    0x03,
+];
+
+const REPETITIVE_LZ77: &[u8] = &[
+    0x1b, 0x07, 0x02, 0xf8, 0x8d, 0x94, 0xae, 0xc6, 0x52, 0x19, 0x06, 0x22, 0xd7, 0x21, 0x62, 0x63,
+    0x64, 0x82, 0xc0, 0x68, 0xe0, 0x5a, 0x2e, 0x73, 0x04,
+];
+
+const STATIC_DICT_TEXT: &[u8] = &[
+    0x1b, 0x60, 0x00, 0x80, 0x8d, 0x94, 0x6e, 0xde, 0x42, 0x4d, 0x55, 0x86, 0x96, 0x26, 0x41, 0x5a,
+    0x5c, 0x1c, 0xe3, 0x80, 0x7d, 0xbc, 0x6b, 0xd4, 0xb7, 0x45, 0xf7, 0x18, 0x7b, 0x87, 0x30, 0x94,
+    0xe9, 0x49, 0x33, 0x42, 0x14, 0x50, 0x9d, 0xa0, 0x55, 0xde, 0xef, 0x01, 0x02, 0x4e, 0x11, 0x98,
+    0x76, 0x0e,
+];
+
+const UTF8_CONTEXT_TEXT: &[u8] = &[
+    0x1b, 0x98, 0x00, 0x80, 0x8d, 0xd4, 0x46, 0x35, 0x59, 0x6e, 0xcb, 0x54, 0xaa, 0x57, 0x28, 0xb7,
+    0xa5, 0x7a, 0xf4, 0xb1, 0xd8, 0x87, 0x6c, 0x68, 0x50, 0x41, 0xd1, 0x10, 0xca, 0xbb, 0xc1, 0x01,
+    0x7b, 0x98, 0x84, 0x11, 0xae, 0x3d, 0xd0, 0xa0, 0x9b, 0xee, 0x36, 0xf6, 0x3d, 0x57, 0x11, 0x1a,
+    0x41, 0x9e, 0xea, 0xd6, 0x93, 0x31, 0x42, 0x34, 0xa0, 0xf6, 0x04, 0xad, 0x24, 0x6c, 0x46, 0x01,
+    0x21, 0x27, 0x8e, 0x9e, 0x79, 0x68, 0x51, 0x62, 0x1c, 0xb9, 0x6f, 0xa2, 0xae, 0xd0, 0x3f, 0x6d,
+    0x29, 0x8f, 0x39, 0x70, 0xf6, 0xae, 0x28, 0x0c, 0xe6, 0xe8,
+];
+
+/// Compressed 960-byte payload (three 320-byte pseudo-random segments over distinct 4-symbol
+/// alphabets) encoded with genuine literal block switching (`NBLTYPESL = 3`, 2 block switches).
+const MULTI_BLOCK_LIT_TYPES: &[u8] = &[
+    0x1b, 0xbf, 0x03, 0x23, 0x92, 0xab, 0xc1, 0x63, 0x00, 0x75, 0x2c, 0xd8, 0x38, 0xa8, 0x3e, 0x77,
+    0xfe, 0x13, 0x75, 0x98, 0xd8, 0x18, 0x99, 0x86, 0x89, 0x91, 0x99, 0xd1, 0x57, 0x58, 0x59, 0x5a,
+    0xac, 0xff, 0x4b, 0xf5, 0xd6, 0x3e, 0xde, 0x3b, 0xea, 0x29, 0x96, 0x00, 0xe8, 0x6c, 0xea, 0x2c,
+    0x5d, 0x2b, 0x94, 0xd2, 0xc1, 0x31, 0x18, 0x70, 0x8c, 0x8d, 0xc3, 0xb6, 0xa1, 0xb4, 0x8f, 0xc5,
+    0x94, 0xf3, 0x2b, 0xe5, 0xdf, 0xe4, 0xe0, 0x6e, 0xf5, 0xb7, 0x81, 0xf5, 0x29, 0xe0, 0xe7, 0x25,
+    0x5c, 0xad, 0x7f, 0x8d, 0x56, 0x51, 0x68, 0x27, 0xbc, 0x88, 0xb2, 0x8d, 0xdd, 0xa6, 0xcf, 0xaa,
+    0x11, 0x52, 0xa9, 0xff, 0xbe, 0x28, 0x2f, 0xc6, 0x05, 0xea, 0xff, 0xfe, 0x15, 0xd5, 0xb7, 0x2e,
+    0x28, 0x5f, 0xf8, 0xc0, 0x97, 0x5b, 0x74, 0x93, 0xcb, 0x19, 0xad, 0x83, 0x9e, 0x0c, 0xe6, 0xa5,
+    0x03, 0xdb, 0x07, 0x9e, 0x9a, 0xb5, 0x1a, 0xb7, 0x64, 0xbd, 0x6c, 0x30, 0x77, 0xf2, 0x0b, 0xb5,
+    0xcf, 0x36, 0xc0, 0x91, 0xe7, 0xed, 0x1a, 0xa9, 0xc2, 0x8b, 0x9e, 0xbe, 0x1e, 0xce, 0xde, 0xab,
+    0x21, 0xc3, 0xc2, 0xf4, 0xfc, 0x42, 0x62, 0x61, 0xab, 0x42, 0x34, 0xe3, 0xd9, 0x1f, 0x2d, 0x8c,
+    0x5d, 0x52, 0x4f, 0xfd, 0x9d, 0x47, 0xdd, 0x53, 0xdc, 0x04, 0x23, 0x78, 0x08, 0x48, 0xe8, 0x03,
+    0xc4, 0x92, 0xa4, 0x70, 0x38, 0x66, 0xbb, 0x26, 0xae, 0x60, 0x69, 0xc2, 0x2e, 0x4f, 0x0c, 0x8a,
+    0xb9, 0xbc, 0x36, 0x01, 0x3e, 0x44, 0x65, 0xd7, 0xa3, 0x9f, 0x4b, 0xbd, 0xa6, 0x73, 0x26, 0xd2,
+    0xd0, 0x09, 0xab, 0x5f, 0x3e, 0xfa, 0xc7, 0xa2, 0x6c, 0x0c, 0x37, 0x2b, 0x39, 0xb1, 0xc8, 0x6a,
+    0xc1, 0xd1, 0x13, 0x6b, 0x7e, 0x6e, 0xc0, 0x68, 0x39, 0x0b, 0xe9, 0xd6, 0x66, 0xb6, 0xc7, 0x89,
+    0xc4, 0x02, 0xc3, 0x98, 0x8d, 0x1b, 0xa1, 0x78, 0x54, 0x4f, 0x3c, 0x26, 0x4d, 0x3e, 0x9c, 0xf6,
+    0xe7, 0xb0, 0xf7, 0x4e, 0x5c, 0xfa, 0xcf, 0x04, 0xb7, 0x58, 0xa2, 0xb1, 0x2f, 0x6c, 0x06, 0xfb,
+    0x47, 0x05, 0x88, 0xc6, 0xa6, 0x47, 0x41, 0xc2, 0xcc, 0xb0, 0x2e, 0x29, 0x2b, 0x7c, 0xa8, 0x20,
+    0xac, 0x86, 0x64, 0x6d, 0x6e, 0x12, 0x34, 0x62, 0x41, 0x45, 0xc6, 0x04, 0x2a, 0x97, 0x36, 0x65,
+    0x32, 0xa1, 0x55, 0x74, 0x5a, 0xfd, 0x47, 0xc9, 0xcb, 0x29, 0x83, 0x4b, 0x01,
+];
+
+/// Stream exercising explicit `NPOSTFIX = 2` and `NDIRECT = 16` distance parameterization.
+const NPOSTFIX_NDIRECT_TEXT: &[u8] = &[
+    0x1b, 0xf2, 0x07, 0x48, 0x8c, 0x94, 0xa8, 0xe3, 0x5b, 0x96, 0x1e, 0x92, 0x1e, 0x50, 0x33, 0xb6,
+    0x56, 0x2a, 0x7c, 0x49, 0x97, 0x3c, 0xf5, 0xa1, 0xf1, 0x06, 0x0e, 0x39, 0x70, 0xf8, 0x96, 0x06,
+    0x59, 0x26, 0x1e, 0x80, 0xe5, 0x31, 0x76, 0x26, 0xcb, 0x79, 0x06, 0x4f, 0x21, 0x9c, 0xbc, 0xd3,
+    0xbe, 0x94, 0x18, 0x14, 0x21, 0xe8, 0x01, 0xb2, 0xce, 0x87, 0x98, 0x72, 0xa9, 0x0d, 0xa2, 0x77,
+    0xff, 0x85, 0xa5, 0x74, 0xff, 0xaa, 0xe8, 0xd7, 0xfc, 0xf4, 0x8f, 0x3b, 0xf2, 0x31, 0x8f, 0x81,
+    0x00,
+];
+
+const WBITS_10: &[u8] = &[
+    0xa1, 0xb8, 0x12, 0x00, 0x20, 0x6e, 0x63, 0xeb, 0xea, 0x9e, 0x42, 0xbd, 0xa8, 0x20, 0x4f, 0x59,
+    0x48, 0x08, 0x04, 0xa6, 0x95, 0xae, 0xb2, 0x11, 0x7e, 0xfc, 0x82, 0xb3, 0x97, 0xfe, 0x8c, 0xd5,
+    0xd7, 0x28, 0x08, 0x01,
+];
+
+const WBITS_17: &[u8] = &[
+    0x81, 0x78, 0x16, 0x00, 0x20, 0xa0, 0x1b, 0x4b, 0x75, 0xe6, 0x78, 0xd0, 0x26, 0x28, 0xf8, 0x62,
+    0x43, 0x50, 0xc8, 0x22, 0x0d, 0x6a, 0x8b, 0x4b, 0x57, 0x66, 0x23, 0xfc, 0xf1, 0x0b, 0xed, 0xb8,
+    0xce, 0x0c, 0xae, 0x33, 0xab, 0xef, 0x51, 0x06, 0x1c,
+];
+
+const WBITS_24: &[u8] = &[
+    0x1f, 0xf7, 0x02, 0x00, 0x44, 0x6f, 0x78, 0xbd, 0xd3, 0xef, 0x3d, 0x14, 0x9f, 0x50, 0x56, 0x92,
+    0x85, 0xe8, 0xd2, 0x60, 0x5b, 0x5a, 0xba, 0x92, 0x8d, 0xf0, 0xe3, 0x17, 0xf0, 0xa2, 0xf8, 0x2a,
+    0x7b, 0x8c, 0xc0, 0x58, 0x62, 0xec, 0xb3, 0xcd, 0x05, 0x24,
+];
+
+const SIMPLE_4_SYMS: &[u8] = &[
+    0x1b, 0x0b, 0x00, 0xf8, 0xa5, 0x83, 0x84, 0x86, 0x88, 0x86, 0x2e, 0xe1, 0x00, 0x99, 0x1c,
+];
+
+/// Hand-crafted stream referencing static dictionary word `"time"` (len 4, idx 0) with Appendix B
+/// transform 4 (`FermentFirst` + trailing space) -> `"Time "`.
+const DICT_TIME_UPPER: &[u8] = &[
+    0x82, 0x00, 0x00, 0x00, 0x44, 0x50, 0x08, 0x12, 0x24, 0x01, 0x00,
+];
+
+/// Metadata meta-block carrying 3 skipped bytes followed by an empty last meta-block.
+const METADATA_THEN_EMPTY: &[u8] = &[
+    0x2c, 0x01, 0x78, 0x79, 0x7a, 0x03,
+];
+
+/// 14-byte Brotli stream expanding to 2 MiB of zero bytes.
+const BROTLI_2MIB_BOMB: &[u8] = &[155, 255, 255, 31, 248, 39, 0, 226, 177, 64, 32, 247, 254, 3];
+
+/// Static-dictionary reference with invalid transform index `121`.
+const BAD_TRANSFORM: &[u8] = &[
+    0x82, 0x00, 0x00, 0x00, 0x44, 0x50, 0x08, 0x12, 0x2d, 0x01, 0x19,
+];
+
+/// Simple 2-symbol prefix code with duplicate symbol `65`.
+const BAD_DUPLICATE_SIMPLE_HUFFMAN: &[u8] = &[
+    0x02, 0x00, 0x00, 0x00, 0x54, 0x50, 0x10,
+];
+
+/// Meta-block header with `MNIBBLES = 5` and a redundant zero high nibble.
+const BAD_EXUBERANT_NIBBLE: &[u8] = &[
+    0x2a, 0x00, 0x00, 0x00,
+];
+
+/// Encodes `data` (`<= 65_536` bytes) as a valid RFC 7932 uncompressed meta-block stream.
+fn encode_uncompressed(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= 65_536);
+    let mut out = Vec::with_capacity(data.len() + 8);
+    let mut bit_buf = 0u64;
+    let mut bit_cnt = 0u32;
+    let push = |out: &mut Vec<u8>, buf: &mut u64, cnt: &mut u32, val: u64, n: u32| {
+        *buf |= val << *cnt;
+        *cnt += n;
+        while *cnt >= 8 {
+            out.push((*buf & 0xFF) as u8);
+            *buf >>= 8;
+            *cnt -= 8;
+        }
+    };
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 1); // WBITS = 16
+    if !data.is_empty() {
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 1); // ISLAST = 0
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 2); // MNIBBLES = 4
+        push(
+            &mut out,
+            &mut bit_buf,
+            &mut bit_cnt,
+            (data.len() - 1) as u64,
+            16,
+        );
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISUNCOMPRESSED = 1
+        if bit_cnt > 0 {
+            out.push((bit_buf & 0xFF) as u8);
+            bit_buf = 0;
+            bit_cnt = 0;
+        }
+        out.extend_from_slice(data);
+    }
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISLAST = 1
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISLASTEMPTY = 1
+    if bit_cnt > 0 {
+        out.push((bit_buf & 0xFF) as u8);
+    }
+    out
+}
+
+#[test]
+fn empty_streams() {
+    assert_eq!(decompress(&[0x06]).unwrap(), b"");
+    assert_eq!(decompress(&[0x3B]).unwrap(), b"");
+    assert_eq!(decompress(METADATA_THEN_EMPTY).unwrap(), b"");
+}
+
+#[test]
+fn hello_world_and_simple_huffman() {
+    assert_eq!(decompress(HELLO_WORLD).unwrap(), b"Hello, world!");
+    assert_eq!(decompress(SIMPLE_4_SYMS).unwrap(), b"ABACABADABAC");
+}
+
+#[test]
+fn uncompressed_metablock() {
+    let payload: Vec<u8> = (0..1_024).map(|i| (i * 31 + 17) as u8).collect();
+    let encoded = encode_uncompressed(&payload);
+    assert_eq!(decompress(&encoded).unwrap(), payload);
+    assert_eq!(decompress(&encode_uncompressed(b"")).unwrap(), b"");
+}
+
+#[test]
+fn repetitive_lz77_and_window_sizes() {
+    assert_eq!(
+        decompress(REPETITIVE_LZ77).unwrap(),
+        b"abracadabra! ".repeat(40)
+    );
+    assert_eq!(
+        decompress(WBITS_10).unwrap(),
+        b"Window size ten test payload! ".repeat(20)
+    );
+    assert_eq!(
+        decompress(WBITS_17).unwrap(),
+        b"Window size seventeen test payload! ".repeat(20)
+    );
+    assert_eq!(
+        decompress(WBITS_24).unwrap(),
+        b"Window size twenty-four test payload! ".repeat(20)
+    );
+}
+
+#[test]
+fn static_dictionary_transforms_and_contexts() {
+    assert_eq!(decompress(DICT_TIME_UPPER).unwrap(), b"Time ");
+    assert_eq!(
+        decompress(STATIC_DICT_TEXT).unwrap(),
+        "The documentation of the system is available. This information is from the open-source reference.".as_bytes()
+    );
+    assert_eq!(
+        decompress(UTF8_CONTEXT_TEXT).unwrap(),
+        "The documentation of the system is available. This information is from the open reference: café, résumé, naïve, 日本語, and more of the same text.".as_bytes()
+    );
+    assert_eq!(
+        decompress(NPOSTFIX_NDIRECT_TEXT).unwrap(),
+        "Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma Alpha Beta Gamma 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog. ".as_bytes()
+    );
+}
+
+/// Parses `NBLTYPESL` from the first compressed meta-block header of a Brotli stream.
+fn parse_first_nbltypes_l(stream: &[u8]) -> usize {
+    let mut acc = 0u64;
+    let mut len = 0u32;
+    let mut pos = 0usize;
+    let mut read_bits = |n: u32| -> u32 {
+        while len < n {
+            acc |= u64::from(stream[pos]) << len;
+            pos += 1;
+            len += 8;
+        }
+        let val = (acc & ((1u64 << n) - 1)) as u32;
+        acc >>= n;
+        len -= n;
+        val
+    };
+    if read_bits(1) != 0 && read_bits(3) == 0 {
+        let _lo = read_bits(3);
+    }
+    let is_last = read_bits(1) != 0;
+    if is_last {
+        assert_eq!(read_bits(1), 0, "expected non-empty last meta-block");
+    }
+    let mnibbles = read_bits(2) + 4;
+    assert!(mnibbles <= 6);
+    let _mlen = read_bits(mnibbles * 4);
+    if !is_last {
+        assert_eq!(read_bits(1), 0, "expected compressed meta-block");
+    }
+    if read_bits(1) == 0 {
+        return 1;
+    }
+    let nbits = read_bits(3);
+    if nbits == 0 {
+        return 2;
+    }
+    1 + ((1u32 << nbits) + read_bits(nbits)) as usize
+}
+
+#[test]
+fn multi_block_type_literal_switching() {
+    assert_eq!(parse_first_nbltypes_l(MULTI_BLOCK_LIT_TYPES), 3);
+    let mut expected = Vec::with_capacity(960);
+    let mut state = 1u32;
+    for alphabet in [b"abcd", b"0123", b"WXYZ"] {
+        for _ in 0..320 {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let idx = ((state >> 16) & 0x7FFF) as usize % alphabet.len();
+            expected.push(alphabet[idx]);
+        }
+    }
+    assert_eq!(decompress(MULTI_BLOCK_LIT_TYPES).unwrap(), expected);
+}
+
+#[test]
+fn decompress_into_preserves_prefix_and_reports_consumed() {
+    let mut out = b"prefix:".to_vec();
+    let consumed = decompress_into(HELLO_WORLD, &mut out, 64).unwrap();
+    assert_eq!(consumed, HELLO_WORLD.len());
+    assert_eq!(out, b"prefix:Hello, world!");
+}
+
+#[test]
+fn rejects_truncation_and_empty_input() {
+    assert_eq!(decompress(&[]), Err(BrotliError::UnexpectedEof));
+    for stream in [HELLO_WORLD, STATIC_DICT_TEXT, DICT_TIME_UPPER, METADATA_THEN_EMPTY] {
+        for cut in 0..stream.len() {
+            assert_eq!(
+                decompress(&stream[..cut]),
+                Err(BrotliError::UnexpectedEof),
+                "expected UnexpectedEof when truncating at byte {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_bad_window_bits_padding_and_headers() {
+    assert_eq!(decompress(&[0x11]), Err(BrotliError::InvalidWindowBits));
+    assert_eq!(
+        decompress(&[0x91, 0x00, 0x00]),
+        Err(BrotliError::InvalidWindowBits)
+    );
+    // Non-zero padding bit after ISLASTEMPTY (0x06 | 0x08 = 0x0E).
+    assert_eq!(decompress(&[0x0E]), Err(BrotliError::InvalidPadding));
+    // Non-zero padding bit before metadata payload.
+    let mut bad_meta = METADATA_THEN_EMPTY.to_vec();
+    bad_meta[1] |= 0x80;
+    assert_eq!(decompress(&bad_meta), Err(BrotliError::InvalidPadding));
+    assert_eq!(decompress(BAD_EXUBERANT_NIBBLE), Err(BrotliError::InvalidHeader));
+    assert_eq!(
+        decompress(BAD_DUPLICATE_SIMPLE_HUFFMAN),
+        Err(BrotliError::InvalidHuffmanTree)
+    );
+    assert_eq!(decompress(BAD_TRANSFORM), Err(BrotliError::InvalidTransform));
+}
+
+#[test]
+fn rejects_bomb_exceeding_limit() {
+    assert_eq!(
+        decompress_limit(BROTLI_2MIB_BOMB, 64 * 1024),
+        Err(BrotliError::OutputLimitExceeded {
+            needed: Some(2 * 1024 * 1024)
+        })
+    );
+    assert_eq!(decompress_limit(BROTLI_2MIB_BOMB, 2 * 1024 * 1024).unwrap().len(), 2 * 1024 * 1024);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decompressor_read_adapter_handles_small_chunks_and_limits() {
+    use std::io::{self, Read};
+
+    let mut dec = rune_brotli::Decompressor::new(HELLO_WORLD, 4);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 3];
+    loop {
+        let n = dec.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(out, b"Hello, world!");
+
+    let mut limited = rune_brotli::Decompressor::with_limit(BROTLI_2MIB_BOMB, 4_096, 1_024);
+    let mut sink = [0u8; 16];
+    let err = limited.read(&mut sink).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    // Retrying after a fatal decode error keeps returning an error rather than EOF.
+    assert_eq!(limited.read(&mut sink).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decompressor_handles_interrupted_would_block_and_input_limits() {
+    use std::io::{self, Read};
+
+    struct FlakyReader<'a> {
+        data: &'a [u8],
+        step: usize,
+        offset: usize,
+    }
+
+    impl Read for FlakyReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let cur = self.step;
+            self.step += 1;
+            match cur {
+                0 => Err(io::Error::new(io::ErrorKind::Interrupted, "retry 1")),
+                1 => {
+                    let n = 3.min(buf.len()).min(self.data.len() - self.offset);
+                    buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+                    self.offset += n;
+                    Ok(n)
+                }
+                2 => Err(io::Error::new(io::ErrorKind::WouldBlock, "wait 1")),
+                3 => Err(io::Error::new(io::ErrorKind::Interrupted, "retry 2")),
+                4 => {
+                    let n = buf.len().min(self.data.len() - self.offset);
+                    buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+                    self.offset += n;
+                    Ok(n)
+                }
+                5 => Err(io::Error::new(io::ErrorKind::WouldBlock, "wait eof probe")),
+                6 => Err(io::Error::new(io::ErrorKind::Interrupted, "retry eof probe")),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    // Exact compressed-length cap exercises WouldBlock/Interrupted both mid-stream and on EOF probe.
+    let flaky = FlakyReader {
+        data: HELLO_WORLD,
+        step: 0,
+        offset: 0,
+    };
+    let mut dec = rune_brotli::Decompressor::with_limits(flaky, 64, 64, HELLO_WORLD.len());
+    let mut out = [0u8; 32];
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let n = dec.read(&mut out).unwrap();
+    assert_eq!(&out[..n], b"Hello, world!");
+    assert_eq!(dec.read(&mut out).unwrap(), 0);
+
+    // Compressed input one byte over the limit fails cleanly and stays failed on retry.
+    let mut too_big =
+        rune_brotli::Decompressor::with_limits(HELLO_WORLD, 4, 64, HELLO_WORLD.len() - 1);
+    assert_eq!(too_big.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(too_big.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    // Unbounded input source stops at the compressed cap instead of looping forever.
+    let mut endless = rune_brotli::Decompressor::with_limit(io::repeat(0), 4_096, 1_024);
+    assert_eq!(endless.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn rejects_trailing_bytes_while_decompress_into_reports_prefix_len() {
+    for (stream, expected) in [
+        (b"\x06".as_slice(), b"".as_slice()),
+        (HELLO_WORLD, b"Hello, world!".as_slice()),
+        (METADATA_THEN_EMPTY, b"".as_slice()),
+    ] {
+        for suffix in [b"\x00".as_slice(), b"\xDE\xAD".as_slice()] {
+            let mut input = Vec::with_capacity(stream.len() + suffix.len());
+            input.extend_from_slice(stream);
+            input.extend_from_slice(suffix);
+            assert_eq!(decompress(&input), Err(BrotliError::InvalidPadding));
+            assert_eq!(decompress_limit(&input, 64), Err(BrotliError::InvalidPadding));
+            let mut out = b"pre:".to_vec();
+            assert_eq!(decompress_into(&input, &mut out, 64), Ok(stream.len()));
+            let mut want = b"pre:".to_vec();
+            want.extend_from_slice(expected);
+            assert_eq!(out, want);
+        }
+    }
+}
+
+#[test]
+fn zero_length_static_dict_transform_advances_without_block_count_underflow() {
+    // WBITS = 16, ISLAST = 1, MLEN = 1, NBLTYPES{L,I,D} = 1 (all single-block streams),
+    // NPOSTFIX = 0, NDIRECT = 0, 1-symbol literal tree [b'Z'], 2-symbol command tree [130, 138]
+    // (130: insert 0 / copy 4 with explicit distance; 138: insert 1 / copy 4), 1-symbol distance
+    // tree [42] (14 extra bits, offset 32_764). Two zero-length static-dictionary commands
+    // (cmd 130, extra 2_052 -> dist 34_817 -> word_id 34_816 = (34 << 10) | 0, Appendix B
+    // transform 34 = OmitFirst4 on 4-byte word "time") followed by cmd 138 emitting b'Z'.
+    const ZERO_LEN_DICT_SINGLE_BLOCK: &[u8] = &[
+        0x02, 0x00, 0x00, 0x00, 0x84, 0x56, 0x09, 0xa2, 0x48, 0xa8, 0x08, 0x10, 0x04, 0x48,
+    ];
+    assert_eq!(parse_first_nbltypes_l(ZERO_LEN_DICT_SINGLE_BLOCK), 1);
+    assert_eq!(decompress(ZERO_LEN_DICT_SINGLE_BLOCK).unwrap(), b"Z");
+    let mut out = Vec::new();
+    assert_eq!(
+        decompress_into(ZERO_LEN_DICT_SINGLE_BLOCK, &mut out, 8),
+        Ok(ZERO_LEN_DICT_SINGLE_BLOCK.len())
+    );
+    assert_eq!(out, b"Z");
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn decompressor_rejects_trailing_bytes_and_overreporting_reader() {
+    use std::io::{self, Read};
+
+    let mut trailing = HELLO_WORLD.to_vec();
+    trailing.push(0x00);
+    let mut dec = rune_brotli::Decompressor::new(trailing.as_slice(), 4);
+    let mut out = [0u8; 32];
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    struct OverreportingReader {
+        report: usize,
+        calls: usize,
+    }
+
+    impl Read for OverreportingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.calls += 1;
+            Ok(self.report)
+        }
+    }
+
+    for (buf_size, max_compressed, report) in [(4, 16, 5), (8, 4, 100_000), (4, 0, 2)] {
+        let reader = OverreportingReader { report, calls: 0 };
+        let mut dec = rune_brotli::Decompressor::with_limits(reader, buf_size, 64, max_compressed);
+        assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dec.get_ref().calls, 1);
+        // InvalidData over-read errors latch without re-invoking the inner reader.
+        assert_eq!(dec.read(&mut out).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dec.get_ref().calls, 1);
+    }
+}

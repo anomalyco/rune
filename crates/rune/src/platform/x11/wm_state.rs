@@ -69,6 +69,7 @@ pub(crate) struct ActionAtoms {
 /// Complete set of EWMH/GTK atoms queried by X11 `wm_state` lookups, cached per X11 connection
 /// so interactive resize and move events avoid repeating 16 `InternAtom` round trips.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct WmStateAtoms {
     pub(crate) supported: u32,
     pub(crate) frame_extents: u32,
@@ -80,6 +81,7 @@ pub(crate) struct WmStateAtoms {
     pub(crate) action_atoms: ActionAtoms,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl WmStateAtoms {
     /// Whether this atom snapshot may be cached for the lifetime of the X11 connection.
     ///
@@ -121,8 +123,8 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
         || raw.wm_state.is_some_and(|list| {
             super::window_menu::advertised(list, raw.action_atoms.state_fullscreen)
         });
-    WindowManagerState {
-        decoration_mode: decode_frame_extents(
+    WindowManagerState::from_parts(
+        decode_frame_extents(
             raw.frame_extents,
             raw.requested_decorations,
             wm_managed,
@@ -130,220 +132,27 @@ pub(crate) fn decode_wm_state(raw: RawX11WmState<'_>) -> WindowManagerState {
             is_fullscreen,
             raw.previous_decoration_mode,
         ),
-        tiled_edges: decode_tiled_edges(raw, edges_advertised),
-        actions: decode_allowed_actions(raw.allowed_actions, raw.net_supported, raw.action_atoms),
-    }
+        decode_tiled_edges(raw, edges_advertised),
+        decode_allowed_actions(raw.allowed_actions, raw.net_supported, raw.action_atoms),
+    )
 }
 
 #[cfg(x11)]
 mod native {
-    use super::{ActionAtoms, PixelRect, RawX11WmState, WmStateAtoms, decode_wm_state, resolve_work_area};
-    use crate::platform::x11::window_ids;
-    use crate::window::wm_state::{DecorationMode, WindowManagerState};
-    use x11rb::cookie::Cookie;
-    use x11rb::errors::ReplyError;
-    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, GetPropertyReply};
-    use x11rb::rust_connection::RustConnection;
+    use winit::platform::x11::{WindowExtX11, x11_work_area_raw};
 
-    fn property_u32s(reply: &GetPropertyReply, expected_type: AtomEnum, reject_truncated: bool) -> Option<Vec<u32>> {
-        if reply.type_ != u32::from(expected_type) || reply.format != 32 {
-            return None;
-        }
-        if reject_truncated && reply.bytes_after != 0 {
-            return None;
-        }
-        Some(reply.value32()?.collect())
-    }
+    use super::{
+        ActionAtoms, DecorationMode, PixelRect, RawX11WmState, WindowManagerState, decode_wm_state,
+        resolve_work_area,
+    };
 
-    /// Decodes one `GetProperty` cookie into the u32 list it carries. A request that was never made
-    /// (an atom the root does not advertise) reads as `None`, as does a reply of another type.
-    fn reply_u32s(
-        cookie: Option<Cookie<'_, RustConnection, GetPropertyReply>>,
-        expected_type: AtomEnum,
-        reject_truncated: bool,
-    ) -> Result<Option<Vec<u32>>, ReplyError> {
-        match cookie {
-            Some(cookie) => Ok(property_u32s(&cookie.reply()?, expected_type, reject_truncated)),
-            None => Ok(None),
-        }
-    }
-
-    /// The root `_NET_WORKAREA` / `_NET_CURRENT_DESKTOP` property requests, submitted together so
-    /// a state query reads them in the same round trip as its other properties.
-    struct WorkareaQuery<'a> {
-        workarea: Option<Cookie<'a, RustConnection, GetPropertyReply>>,
-        desktop: Option<Cookie<'a, RustConnection, GetPropertyReply>>,
-    }
-
-    impl WorkareaQuery<'_> {
-        /// The work area `monitor` sees, intersected with the current desktop's entry.
-        fn resolve(self, monitor: Option<PixelRect>) -> Result<Option<PixelRect>, ReplyError> {
-            let net_workarea = reply_u32s(self.workarea, AtomEnum::CARDINAL, false)?;
-            let current_desktop = reply_u32s(self.desktop, AtomEnum::CARDINAL, true)?
-                .and_then(|v| (v.len() == 1).then_some(v[0]));
-            Ok(resolve_work_area(net_workarea.as_deref(), current_desktop, monitor))
-        }
-    }
-
-    /// Submits the root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` reads without awaiting either,
-    /// so a caller pipelines them with the rest of its requests. `workarea_atom == 0` means the
-    /// root does not advertise `_NET_WORKAREA`, so nothing is requested.
-    fn read_net_workarea<'a>(
-        conn: &'a RustConnection,
-        root: u32,
-        workarea_atom: u32,
-        desktop_atom: u32,
-    ) -> Result<WorkareaQuery<'a>, ReplyError> {
-        let workarea = (workarea_atom != 0)
-            .then(|| conn.get_property(false, root, workarea_atom, AtomEnum::CARDINAL, 0, 256))
-            .transpose()?;
-        let desktop = (desktop_atom != 0)
-            .then(|| conn.get_property(false, root, desktop_atom, AtomEnum::CARDINAL, 0, 4))
-            .transpose()?;
-        Ok(WorkareaQuery { workarea, desktop })
-    }
-
-    fn intern_atoms(conn: &RustConnection) -> Result<WmStateAtoms, ReplyError> {
-        // Pipeline all atom lookups in one round trip; `only_if_exists = true` avoids interning
-        // unused atoms on servers without EWMH/GTK support.
-        let c_supported = conn.intern_atom(true, b"_NET_SUPPORTED")?;
-        let c_extents = conn.intern_atom(true, b"_NET_FRAME_EXTENTS")?;
-        let c_edges = conn.intern_atom(true, b"_GTK_EDGE_CONSTRAINTS")?;
-        let c_menu = conn.intern_atom(true, b"_GTK_SHOW_WINDOW_MENU")?;
-        let c_allowed = conn.intern_atom(true, b"_NET_WM_ALLOWED_ACTIONS")?;
-        let c_minimize = conn.intern_atom(true, b"_NET_WM_ACTION_MINIMIZE")?;
-        let c_max_h = conn.intern_atom(true, b"_NET_WM_ACTION_MAXIMIZE_HORZ")?;
-        let c_max_v = conn.intern_atom(true, b"_NET_WM_ACTION_MAXIMIZE_VERT")?;
-        let c_fullscreen = conn.intern_atom(true, b"_NET_WM_ACTION_FULLSCREEN")?;
-        let c_close = conn.intern_atom(true, b"_NET_WM_ACTION_CLOSE")?;
-        let c_wm_state = conn.intern_atom(true, b"_NET_WM_STATE")?;
-        let c_state_max_h = conn.intern_atom(true, b"_NET_WM_STATE_MAXIMIZED_HORZ")?;
-        let c_state_max_v = conn.intern_atom(true, b"_NET_WM_STATE_MAXIMIZED_VERT")?;
-        let c_state_fullscreen = conn.intern_atom(true, b"_NET_WM_STATE_FULLSCREEN")?;
-        let c_workarea = conn.intern_atom(true, b"_NET_WORKAREA")?;
-        let c_desktop = conn.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
-
-        Ok(WmStateAtoms {
-            supported: c_supported.reply()?.atom,
-            frame_extents: c_extents.reply()?.atom,
-            gtk_edge_constraints: c_edges.reply()?.atom,
-            allowed_actions: c_allowed.reply()?.atom,
-            wm_state: c_wm_state.reply()?.atom,
-            workarea: c_workarea.reply()?.atom,
-            current_desktop: c_desktop.reply()?.atom,
-            action_atoms: ActionAtoms {
-                gtk_show_window_menu: c_menu.reply()?.atom,
-                minimize: c_minimize.reply()?.atom,
-                maximize_horz: c_max_h.reply()?.atom,
-                maximize_vert: c_max_v.reply()?.atom,
-                fullscreen: c_fullscreen.reply()?.atom,
-                close: c_close.reply()?.atom,
-                state_maximized_horz: c_state_max_h.reply()?.atom,
-                state_maximized_vert: c_state_max_v.reply()?.atom,
-                state_fullscreen: c_state_fullscreen.reply()?.atom,
-            },
-        })
-    }
-
-    fn resolve_atoms(q: &super::super::query::X11Connection) -> Result<WmStateAtoms, ReplyError> {
-        if let Some(&cached) = q.wm_state_atoms.get() {
-            return Ok(cached);
-        }
-        let atoms = intern_atoms(&q.connection)?;
-        if atoms.should_cache() {
-            return Ok(*q.wm_state_atoms.get_or_init(|| atoms));
-        }
-        Ok(atoms)
-    }
-
-    fn query_state(
-        q: &super::super::query::X11Connection,
-        root: u32,
-        xwindow: u32,
-        requested_decorations: bool,
-        is_fullscreen: bool,
+    /// Reads X11 window-manager state for `window` directly on `rune-window`'s primary X11
+    /// connection. Returns `WindowManagerState::default()` off X11 or if unavailable.
+    pub(crate) fn read(
+        window: &winit::window::Window,
         previous_decoration_mode: DecorationMode,
-        monitor: Option<PixelRect>,
-    ) -> Result<Option<WindowManagerState>, ReplyError> {
-        let conn = &q.connection;
-        let atoms = resolve_atoms(q)?;
-        let a_edges = atoms.gtk_edge_constraints;
-        let action_atoms = atoms.action_atoms;
-
-        // Pipeline all property reads, parent tree query, and geometry lookup in one round trip.
-        let p_supported = (atoms.supported != 0)
-            .then(|| conn.get_property(false, root, atoms.supported, AtomEnum::ATOM, 0, 4096))
-            .transpose()?;
-        let p_extents = (atoms.frame_extents != 0)
-            .then(|| conn.get_property(false, xwindow, atoms.frame_extents, AtomEnum::CARDINAL, 0, 8))
-            .transpose()?;
-        let p_edges = (a_edges != 0)
-            .then(|| conn.get_property(false, xwindow, a_edges, AtomEnum::CARDINAL, 0, 4))
-            .transpose()?;
-        let p_allowed = (atoms.allowed_actions != 0)
-            .then(|| conn.get_property(false, xwindow, atoms.allowed_actions, AtomEnum::ATOM, 0, 256))
-            .transpose()?;
-        let p_wm_state = (atoms.wm_state != 0)
-            .then(|| conn.get_property(false, xwindow, atoms.wm_state, AtomEnum::ATOM, 0, 64))
-            .transpose()?;
-        let workarea = read_net_workarea(conn, root, atoms.workarea, atoms.current_desktop)?;
-        let q_tree = conn.query_tree(xwindow)?;
-        let q_geom = conn.get_geometry(xwindow)?;
-        let q_pos = conn.translate_coordinates(xwindow, root, 0, 0)?;
-
-        let net_supported = reply_u32s(p_supported, AtomEnum::ATOM, false)?;
-        let frame_extents = reply_u32s(p_extents, AtomEnum::CARDINAL, true)?;
-        let client_edge_constraints = reply_u32s(p_edges, AtomEnum::CARDINAL, true)?;
-        let allowed_actions = reply_u32s(p_allowed, AtomEnum::ATOM, false)?;
-        let wm_state = reply_u32s(p_wm_state, AtomEnum::ATOM, false)?;
-        let work_area = workarea.resolve(monitor)?;
-        let parent = q_tree.reply()?.parent;
-        let has_wm_frame = parent != 0 && parent != root;
-        let geom = q_geom.reply()?;
-        let pos = q_pos.reply()?;
-
-        // Mutter writes `_GTK_EDGE_CONSTRAINTS` exclusively on `priv->frame->xwindow` once
-        // reparented, so always read the parent frame's property when `has_wm_frame` is true
-        // rather than letting a stale pre-frame property on `xwindow` shadow it.
-        let frame_edge_constraints = if has_wm_frame && a_edges != 0 {
-            let reply = conn.get_property(false, parent, a_edges, AtomEnum::CARDINAL, 0, 4)?.reply()?;
-            property_u32s(&reply, AtomEnum::CARDINAL, true)
-        } else {
-            None
-        };
-
-        let (el, er, et, eb) = match frame_extents.as_deref() {
-            Some([l, r, t, b]) => (*l, *r, *t, *b),
-            _ => (0, 0, 0, 0),
-        };
-        let outer_rect = Some(PixelRect::new(
-            i32::from(pos.dst_x).saturating_sub(i32::try_from(el).unwrap_or(0)),
-            i32::from(pos.dst_y).saturating_sub(i32::try_from(et).unwrap_or(0)),
-            u32::from(geom.width).saturating_add(el).saturating_add(er),
-            u32::from(geom.height).saturating_add(et).saturating_add(eb),
-        ));
-        Ok(Some(decode_wm_state(RawX11WmState {
-            frame_extents: frame_extents.as_deref(),
-            client_edge_constraints: client_edge_constraints.as_deref(),
-            frame_edge_constraints: frame_edge_constraints.as_deref(),
-            wm_state: wm_state.as_deref(),
-            allowed_actions: allowed_actions.as_deref(),
-            net_supported: net_supported.as_deref(),
-            gtk_edge_constraints_atom: a_edges,
-            action_atoms,
-            requested_decorations,
-            has_wm_frame,
-            is_fullscreen,
-            previous_decoration_mode,
-            outer_rect,
-            work_area,
-        })))
-    }
-
-    /// Reads X11 window-manager state for `window` on the shared X11 connection.
-    /// Returns `WindowManagerState::default()` off X11 or when the X server cannot be queried.
-    pub(crate) fn read(window: &winit::window::Window, previous_decoration_mode: DecorationMode) -> WindowManagerState {
-        let Some((xwindow, screen)) = window_ids(window) else {
+    ) -> WindowManagerState {
+        let Some(props) = window.read_x11_wm_properties() else {
             return WindowManagerState::default();
         };
         let requested_decorations = window.is_decorated();
@@ -353,66 +162,56 @@ mod native {
             let s = m.size();
             PixelRect::new(p.x, p.y, s.width, s.height)
         });
-        super::super::query::with_connection(|q| {
-            let Some(root) = q.screen_info(screen).map(|s| s.root) else {
-                return super::super::query::QueryOutcome::NoAnswer;
-            };
-            super::super::query::classify_reply(query_state(
-                q,
-                root,
-                xwindow,
-                requested_decorations,
-                is_fullscreen,
-                previous_decoration_mode,
-                monitor,
-            ))
+        let work_area =
+            resolve_work_area(props.net_workarea.as_deref(), props.current_desktop, monitor);
+        let (el, er, et, eb) = match props.frame_extents.as_deref() {
+            Some([l, r, t, b]) => (*l, *r, *t, *b),
+            _ => (0, 0, 0, 0),
+        };
+        let outer_rect = Some(PixelRect::new(
+            props.root_x.saturating_sub(i32::try_from(el).unwrap_or(0)),
+            props.root_y.saturating_sub(i32::try_from(et).unwrap_or(0)),
+            props.width.saturating_add(el).saturating_add(er),
+            props.height.saturating_add(et).saturating_add(eb),
+        ));
+        decode_wm_state(RawX11WmState {
+            frame_extents: props.frame_extents.as_deref(),
+            client_edge_constraints: props.client_edge_constraints.as_deref(),
+            frame_edge_constraints: props.frame_edge_constraints.as_deref(),
+            wm_state: props.wm_state.as_deref(),
+            allowed_actions: props.allowed_actions.as_deref(),
+            net_supported: props.net_supported.as_deref(),
+            gtk_edge_constraints_atom: props.atom_gtk_edge_constraints,
+            action_atoms: ActionAtoms {
+                gtk_show_window_menu: props.atom_gtk_show_window_menu,
+                minimize: props.atom_action_minimize,
+                maximize_horz: props.atom_action_maximize_horz,
+                maximize_vert: props.atom_action_maximize_vert,
+                fullscreen: props.atom_action_fullscreen,
+                close: props.atom_action_close,
+                state_maximized_horz: props.atom_state_maximized_horz,
+                state_maximized_vert: props.atom_state_maximized_vert,
+                state_fullscreen: props.atom_state_fullscreen,
+            },
+            requested_decorations,
+            has_wm_frame: props.has_wm_frame,
+            is_fullscreen,
+            previous_decoration_mode,
+            outer_rect,
+            work_area,
         })
-        .unwrap_or_default()
     }
 
-    /// Queries root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` on the shared X11 connection and
-    /// intersects with `(position, size)` so multi-monitor setups return that display's usable area.
+    /// Queries root `_NET_WORKAREA` and `_NET_CURRENT_DESKTOP` on `rune-window`'s primary X11
+    /// connection and intersects with `(position, size)`.
     pub(crate) fn work_area(
         position: (i32, i32),
         size: (u32, u32),
     ) -> Option<((i32, i32), (u32, u32))> {
         let monitor = PixelRect::new(position.0, position.1, size.0, size.1);
-        super::super::query::with_connection(|q| {
-            let res = (|| -> Result<Option<PixelRect>, ReplyError> {
-                let (a_workarea, a_desktop) = match q.wm_state_atoms.get() {
-                    Some(cached) => (cached.workarea, cached.current_desktop),
-                    None => {
-                        let c_workarea = q.connection.intern_atom(true, b"_NET_WORKAREA")?;
-                        let c_desktop = q.connection.intern_atom(true, b"_NET_CURRENT_DESKTOP")?;
-                        (c_workarea.reply()?.atom, c_desktop.reply()?.atom)
-                    }
-                };
-                if a_workarea == 0 {
-                    return Ok(None);
-                }
-                read_net_workarea(&q.connection, q.root, a_workarea, a_desktop)?
-                    .resolve(Some(monitor))
-            })();
-            super::super::query::classify_reply(res)
-        })
-        .map(|r| ((r.x, r.y), (r.width, r.height)))
-    }
-
-    #[cfg(test)]
-    mod helper_tests {
-        use super::*;
-
-        #[test]
-        fn reply_u32s_of_an_unrequested_property_is_none() {
-            assert_eq!(reply_u32s(None, AtomEnum::CARDINAL, false).unwrap(), None);
-        }
-
-        #[test]
-        fn a_missing_workarea_reads_as_the_monitor() {
-            let monitor = PixelRect::new(0, 0, 1920, 1080);
-            let query = WorkareaQuery { workarea: None, desktop: None };
-            assert_eq!(query.resolve(Some(monitor)).unwrap(), Some(monitor));
-        }
+        let (net_workarea, current_desktop) = x11_work_area_raw()?;
+        resolve_work_area(Some(&net_workarea), current_desktop, Some(monitor))
+            .map(|r| ((r.x, r.y), (r.width, r.height)))
     }
 }
 

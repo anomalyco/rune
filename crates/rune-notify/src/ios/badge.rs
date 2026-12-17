@@ -4,9 +4,9 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use block2::Block;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::{class, msg_send, sel};
+use rune_objc::{
+    AnyObject, BOOL, Block, autoreleasepool, class, from_objc_bool, lookup_class, msg_send, sel,
+};
 
 use crate::ios_format::{self, BadgeStrategy};
 
@@ -36,7 +36,7 @@ pub(crate) fn set_badge(count: u32) -> bool {
     }
     // SAFETY: gated on `bundled()`, so `center()` returns the app's singleton
     // `UNUserNotificationCenter` without throwing.
-    objc2::rc::autoreleasepool(|_| unsafe { set_badge_on(center(), count) })
+    autoreleasepool(|| unsafe { set_badge_on(center(), count) })
 }
 
 unsafe fn set_badge_on(center: *mut AnyObject, count: u32) -> bool {
@@ -47,10 +47,10 @@ unsafe fn set_badge_on(center: *mut AnyObject, count: u32) -> bool {
     // SAFETY: `center` is a live `UNUserNotificationCenter`, and `NSThread.isMainThread` is
     // thread-safe.
     let (supports_un, is_main): (bool, bool) = unsafe {
-        let supports: bool =
+        let supports: BOOL =
             msg_send![center, respondsToSelector: sel!(setBadgeCount:withCompletionHandler:)];
-        let main: bool = msg_send![class!(NSThread), isMainThread];
-        (supports, main)
+        let main: BOOL = msg_send![class!(NSThread), isMainThread];
+        (from_objc_bool(supports), from_objc_bool(main))
     };
     match ios_format::select_badge_strategy(supports_un, is_main) {
         BadgeStrategy::UserNotificationCenter => {
@@ -96,7 +96,7 @@ extern "C" fn apply_ui_application_badge(ctx: *mut c_void) {
 }
 
 unsafe fn set_ui_application_badge(ns_count: isize) -> bool {
-    let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+    let Some(app_cls) = lookup_class(c"UIApplication") else {
         return false;
     };
     // SAFETY: caller guarantees execution on UIKit's main thread; `sharedApplication` returns the
@@ -118,11 +118,11 @@ pub(crate) fn app_focused() -> bool {
     // SAFETY: `NSThread.isMainThread` is thread-safe; `UIApplication.sharedApplication` and
     // `applicationState` are only queried on UIKit's main thread.
     unsafe {
-        let is_main: bool = msg_send![class!(NSThread), isMainThread];
-        if !is_main {
+        let is_main: BOOL = msg_send![class!(NSThread), isMainThread];
+        if !from_objc_bool(is_main) {
             return false;
         }
-        let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+        let Some(app_cls) = lookup_class(c"UIApplication") else {
             return false;
         };
         let app: *mut AnyObject = msg_send![app_cls, sharedApplication];

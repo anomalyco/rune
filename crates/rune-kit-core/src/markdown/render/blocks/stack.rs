@@ -1,5 +1,6 @@
 //! Explicit stack for rendering nested blocks, block quotes and lists.
 
+use super::window::default_block_key_cow;
 use super::{cap_prose_width, is_prose_block, list_container, list_item_gap, list_real_count};
 use crate::markdown::render::chunks::{BlockCursor, note_memo_lookup};
 use crate::markdown::render::{Flow, Lead, Renderer, collapsed};
@@ -36,7 +37,7 @@ fn finish_block_el(
     dir: Option<rune::Direction>,
     prose_width: Option<f32>,
     prose_center: bool,
-    key: String,
+    key: Cow<'static, str>,
     top: f32,
 ) -> El {
     let drawn = if child_el.key_ref().is_some() {
@@ -66,7 +67,7 @@ pub(super) enum RenderFrame<'a> {
         after_heading: bool,
         last_dir: Option<rune::Direction>,
         col: El,
-        pending: Option<(String, f32, bool, bool, Option<rune::Direction>)>,
+        pending: Option<(Cow<'static, str>, f32, bool, bool, Option<rune::Direction>)>,
     },
     Quote {
         quote_block: &'a Block,
@@ -266,9 +267,13 @@ impl Renderer<'_> {
                         if *top_level {
                             self.current_top_block.set(abs_i);
                         }
-                        let key = if names.is_empty() { format!("b{abs_i}") } else { std::mem::take(&mut names[i]) };
+                        let key = if names.is_empty() {
+                            default_block_key_cow(abs_i)
+                        } else {
+                            Cow::Owned(std::mem::take(&mut names[i]))
+                        };
                         if *top_level && self.on_task.is_some() && !self.tasks_read_only {
-                            self.current_block_key.replace(key.clone().into());
+                            self.current_block_key.replace(Rc::from(&*key));
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -408,7 +413,7 @@ impl Renderer<'_> {
                         let (k, gap_mt, task, is_deep_tail) = pending_item.take().unwrap();
                         let item_dir = (*pre_items)
                             .and_then(|ps| ps.get(k))
-                            .map_or_else(|| dirs.of_slice(&items[k]), |p| p.dir);
+                            .map_or_else(|| dirs.of_slice(&items[k]), memo::PreItem::dir);
                         if is_deep_tail {
                             *list_col = std::mem::replace(list_col, el()).child(bidi::directed(
                                 row().key(item_key(k)).w_full().mt(gap_mt).pl(*indent).child(item_body.shrink()),
@@ -472,7 +477,7 @@ impl Renderer<'_> {
                                 let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize));
                                 let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize));
                                 if let Some(body_digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
-                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), |p| p.dir);
+                                    let item_dir = ipre.map_or_else(|| dirs.of_slice(item), memo::PreItem::dir);
                                     let row_digest = rune::memo::digest(&(
                                         4u8,
                                         body_digest,

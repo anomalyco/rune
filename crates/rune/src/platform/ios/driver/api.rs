@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
 use crate::file_dialog::DialogOutcome;
-use crate::platform::embed::EmbedFrame;
+use crate::platform::embed_frame::FrameSummary;
 use crate::popup_menu::Show as PopupShow;
 #[cfg(feature = "accessibility")]
 use crate::runtime::RuntimeCore;
@@ -25,6 +25,7 @@ use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::keys::MappedKey;
 use crate::platform::ios::picker::IosModalPick;
 use crate::platform::ios::text::session::SessionSnapshot;
+use crate::platform::ios::trackpad::TrackpadOutput;
 
 /// Type-erased interface held by `RuneView` so Objective-C callbacks drive any `App<S>` without
 /// knowing `S`.
@@ -92,6 +93,7 @@ pub(in crate::platform::ios) trait IosApp {
         telemetry: crate::el::PointerTelemetry,
     ) -> bool;
     fn pointer_leave(&mut self) -> bool;
+    fn trackpad(&mut self, output: TrackpadOutput, mods: Mods);
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget>;
@@ -138,7 +140,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn sample_text_session(&mut self) -> Option<SessionSnapshot>;
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
-    fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame>;
+    fn frame_at(&mut self, at: Instant) -> Option<FrameSummary>;
     /// Runs a non-drawing background `poll` turn (zero Metal / layout work) and returns
     /// `(dirty, wake_after_secs)` from `poll_wake_deadline`.
     fn background_tick(&mut self) -> (bool, Option<f64>);

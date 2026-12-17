@@ -95,9 +95,11 @@ fn non_virtual_79_7_logical_threshold_o1_far_cut_same_gesture_rearm_and_wheel_ro
         (240.0, 190.0),
         Env::new(true, 1.0),
     );
-    // Frame 0 queues initial `Action::NearTop(true)`: `has_pending_input()` / `stale()` is true!
+    // Frame 0 dispatches initial `Action::NearTop(true)` synchronously via
+    // `sync_scroll_observers_before_build` (`commits0 == 0`), leaving the queue drained.
     let _ = rt.frame(0.0);
-    assert!(rt.core().has_pending_input() && rt.core().stale());
+    assert!(!rt.core().has_pending_input() && !rt.core().stale());
+    assert_eq!(rt.state.near_events, vec![true]);
     let _ = rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.near_events, vec![true]);
 

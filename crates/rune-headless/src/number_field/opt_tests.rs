@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{
     Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, el, row, text_input,
 };

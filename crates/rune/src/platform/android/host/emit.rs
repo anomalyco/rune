@@ -6,10 +6,10 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
+    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_int,
     call_void_long, jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
 };
 use crate::platform::android::document;
@@ -83,10 +83,10 @@ pub(super) fn apply_view_schedule(env: *mut JNIEnv, bridge: &Mutex<Option<ViewBr
     }
 }
 
-struct PendingWindowGuard(*mut ndk_sys::ANativeWindow);
+struct PendingWindowGuard(*mut rune_core::android_ffi::ANativeWindow);
 
 impl PendingWindowGuard {
-    fn take(&mut self) -> *mut ndk_sys::ANativeWindow {
+    fn take(&mut self) -> *mut rune_core::android_ffi::ANativeWindow {
         std::mem::replace(&mut self.0, ptr::null_mut())
     }
 }
@@ -95,7 +95,7 @@ impl Drop for PendingWindowGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: `self.0` was acquired via `ANativeWindow_fromSurface` and was not adopted by `Host`.
-            unsafe { ndk_sys::ANativeWindow_release(self.0) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(self.0) };
         }
     }
 }
@@ -156,7 +156,7 @@ pub(super) fn dispatch(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
 ) -> bool {
     dispatch_with_target(env, view_obj, event, pending_window, None)
 }
@@ -165,7 +165,7 @@ pub(super) fn dispatch_with_target(
     env: *mut JNIEnv,
     view_obj: jobject,
     event: Event,
-    pending_window: *mut ndk_sys::ANativeWindow,
+    pending_window: *mut rune_core::android_ffi::ANativeWindow,
     frame_target: Option<crate::time::Instant>,
 ) -> bool {
     let mut consumed_back = false;
@@ -178,6 +178,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
     let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
+    let mut pending_first_frame: Option<(LocalRef, jmethodID)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
@@ -484,6 +485,9 @@ pub(super) fn dispatch_with_target(
                         None
                     };
                     if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
+                        if pending_first_frame.is_none() {
+                            pending_first_frame = host.take_first_frame_notify(env, outcome.drew);
+                        }
                         if !pending_haptics.is_empty() {
                             let play_haptics = outcome.drew
                                 || host.surface.as_ref().is_some_and(AndroidSurface::last_frame_skipped_unchanged);
@@ -658,20 +662,14 @@ pub(super) fn dispatch_with_target(
         unsafe { apply_exclude_from_capture(env, sync) };
     }
 
-    if let Some((obj, method, translucent)) = pending_translucent {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed (needed because `SurfaceHolder.setFormat` can synchronously re-enter).
-        unsafe { call_void_bool(env, obj.obj(), method, translucent) };
-    }
-    if let Some((obj, method, icon_type)) = pending_pointer_icon {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed.
-        unsafe { call_void_int(env, obj.obj(), method, icon_type) };
-    }
-    if let Some((obj, method, enabled)) = pending_back_intercept {
-        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
-        // not borrowed (toggling `OnBackInvokedDispatcher` interacts with the Activity window).
-        unsafe { call_void_bool(env, obj.obj(), method, enabled) };
+    // SAFETY: `env` is the UI thread's `JNIEnv*`, each local ref is owned, and `HOST` is not borrowed.
+    unsafe {
+        super::first_frame::invoke_first_frame_presented(env, pending_first_frame);
+        super::apply_bool_sync(env, pending_translucent);
+        if let Some((obj, method, icon_type)) = pending_pointer_icon {
+            call_void_int(env, obj.obj(), method, icon_type);
+        }
+        super::apply_bool_sync(env, pending_back_intercept);
     }
 
     #[cfg(feature = "accessibility")]

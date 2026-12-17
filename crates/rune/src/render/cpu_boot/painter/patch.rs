@@ -7,9 +7,10 @@ use crate::time::Instant;
 
 use super::super::bin::{self, Layer, TILE_H, TILE_W};
 use super::super::{Report, Scene, Target, damage, raster};
+use super::super::effect::CpuEffectHook;
 use super::{
-    CpuPainter, MIN_SCROLL_TILES, Painted, Threads, next_generation, propagate_blur_damage,
-    raster_extra_threads,
+    CpuPainter, MIN_SCROLL_TILES, Painted, Threads, effect_backdrops_hash, next_generation,
+    propagate_backdrop_damage, raster_extra_threads,
 };
 
 /// Pure recolour-only instances allowed without a dirty-tile cap so fullscreen background and
@@ -134,6 +135,7 @@ impl CpuPainter {
         scene: &Scene<'_>,
         target: &mut Target<'_>,
         start: Instant,
+        effect_hook: Option<&mut CpuEffectHook<'_>>,
     ) -> Option<Painted> {
         let prev = self.prev.as_mut()?;
         let prev_glyph_pages = self.glyph_pages?;
@@ -149,7 +151,23 @@ impl CpuPainter {
             || (prev_glyph_pages & !cur_glyph_pages) != 0
             || (self.has_outlines && scene.outlines.is_none())
             || self.clear != clear_bits
+            || self.effect_backdrops_hash != effect_backdrops_hash(scene)
+            || (scene.cpu_effects && !scene.effects_unchanged && prev.bins.has_effects)
         {
+            return None;
+        }
+        let backdrop_filters_unchanged = prev.bins.blurs.iter().all(|&(at, _)| {
+            let idx = at as usize;
+            let Some(inst) = scene.instances.get(idx) else { return false };
+            let b = prev.bins.bounds[idx];
+            !(b[2] > b[0]
+                && b[3] > b[1]
+                && inst.kind() == Some(Kind::BackdropBlur)
+                && inst.params[2] == crate::render::BACKDROP_FILTER_PARAM)
+                || damage::instance(scene, &prev.bins, idx, &mut self.image_stamps)
+                    == self.each[idx]
+        });
+        if !backdrop_filters_unchanged {
             return None;
         }
         // The whole list at memcmp's speed first: most idle frames changed nothing.
@@ -394,10 +412,10 @@ impl CpuPainter {
             }
         }
 
-        // A blur touching a dirty tile repaints its whole region, propagated to a fixed point
-        // across overlapping blurs in both paint orders.
-        if !bins.blurs.is_empty() && dirty_count > 0 {
-            propagate_blur_damage(bins, &mut self.marked);
+        // A blur or CPU effect slot touching a dirty tile repaints its whole region, propagated
+        // to a fixed point across overlapping barriers in both paint orders.
+        if (!bins.blurs.is_empty() || !bins.effect_members.is_empty()) && dirty_count > 0 {
+            propagate_backdrop_damage(bins, &mut self.marked);
             self.dirty.clear();
             self.dirty
                 .extend((0..tiles as u32).filter(|&t| self.marked[t as usize]));
@@ -483,6 +501,8 @@ impl CpuPainter {
         let ctx = raster::RunScratch {
             cached: Some(&self.layer_cache),
             blur: Some(&mut self.blur_scratch),
+            effect_scratch: Some(&mut self.effect_scratch),
+            effect_hook,
         };
         let mut report = if self.dirty.is_empty() {
             Report::default()
@@ -593,6 +613,7 @@ fn in_turned_or_cached_layer(layers: &[Layer], cursor: &mut usize, n: u32) -> bo
     while *cursor < layers.len()
         && ((layers[*cursor].turn.is_none()
             && layers[*cursor].cache_ref.is_none()
+            && !layers[*cursor].cpu_effect
             && !matches!(layers[*cursor].show, super::super::bin::Show::InlineCutout(_)))
             || layers[*cursor].end <= n)
     {

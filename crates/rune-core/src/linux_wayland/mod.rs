@@ -1,0 +1,304 @@
+//! Minimal first-party Wayland client runtime and offline-generated 30-protocol bindings backed
+//! directly by `dlopen("libwayland-client.so.0")`.
+//!
+//! Replaces `wayland-client`, `wayland-backend`, `wayland-scanner`, `wayland-protocols*`,
+//! `wayland-sys`, `quick-xml`, `scoped-tls`, and `downcast-rs` while preserving genuine
+//! `libwayland-client` `wl_display*` and `wl_surface*` C pointers for Vulkan WSI.
+
+#![allow(dead_code)]
+
+pub mod backend;
+pub(crate) mod dispatch;
+pub(crate) mod ffi;
+pub mod globals;
+#[macro_use]
+mod macros;
+pub(crate) mod marshal;
+pub(crate) mod proto;
+pub mod queue;
+pub(crate) mod types;
+
+pub use crate::{delegate_noop, event_created_child};
+pub use queue::{Connection, EventQueue, QueueHandle};
+pub use types::{
+    ConnectError, Dispatch, DispatchError, InvalidId, ObjectId, ObjectInfo, ProtocolError, Proxy,
+    WEnum, WaylandError,
+};
+
+/// Re-exports matching `wayland_client::backend` / `wayland_backend::client`.
+/// Core Wayland protocol (`wayland.xml`, excluding legacy `wl_shell*`).
+pub mod protocol {
+    pub use super::proto::all::{
+        wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+        wl_data_offer, wl_data_source, wl_display, wl_fixes, wl_keyboard, wl_output, wl_pointer,
+        wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface,
+        wl_surface, wl_touch,
+    };
+}
+
+/// XDG protocol family (`xdg-shell`, `xdg-activation`, `xdg-dialog`, `xdg-toplevel-icon`,
+/// `xdg-decoration`, `xdg-foreign`, `xdg-output`).
+pub mod xdg {
+    pub mod shell {
+        pub mod client {
+            pub use crate::linux_wayland::proto::all::{
+                xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+            };
+        }
+    }
+    pub mod activation {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    xdg_activation_token_v1, xdg_activation_v1,
+                };
+            }
+        }
+    }
+    pub mod dialog {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{xdg_dialog_v1, xdg_wm_dialog_v1};
+            }
+        }
+    }
+    pub mod toplevel_icon {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
+                };
+            }
+        }
+    }
+    pub mod decoration {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+                };
+            }
+        }
+    }
+    pub mod foreign {
+        pub mod zv2 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zxdg_exported_v2, zxdg_exporter_v2, zxdg_imported_v2, zxdg_importer_v2,
+                };
+            }
+        }
+    }
+    pub mod xdg_output {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{zxdg_output_manager_v1, zxdg_output_v1};
+            }
+        }
+    }
+}
+
+/// `wp` / `zwp` protocol family (14 protocols).
+pub mod wp {
+    pub mod viewporter {
+        pub mod client {
+            pub use crate::linux_wayland::proto::all::{wp_viewport, wp_viewporter};
+        }
+    }
+    pub mod presentation_time {
+        pub mod client {
+            pub use crate::linux_wayland::proto::all::{wp_presentation, wp_presentation_feedback};
+        }
+    }
+    pub mod linux_dmabuf {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
+                };
+            }
+        }
+    }
+    pub mod cursor_shape {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+                };
+            }
+        }
+    }
+    pub mod fractional_scale {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+                };
+            }
+        }
+    }
+    pub mod pointer_warp {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::wp_pointer_warp_v1;
+            }
+        }
+    }
+    pub mod single_pixel_buffer {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::wp_single_pixel_buffer_manager_v1;
+            }
+        }
+    }
+    pub mod idle_inhibit {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1,
+                };
+            }
+        }
+    }
+    pub mod keyboard_shortcuts_inhibit {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+                };
+            }
+        }
+    }
+    pub mod pointer_constraints {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+                };
+            }
+        }
+    }
+    pub mod pointer_gestures {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1,
+                    zwp_pointer_gesture_swipe_v1, zwp_pointer_gestures_v1,
+                };
+            }
+        }
+    }
+    pub mod primary_selection {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_primary_selection_device_manager_v1, zwp_primary_selection_device_v1,
+                    zwp_primary_selection_offer_v1, zwp_primary_selection_source_v1,
+                };
+            }
+        }
+    }
+    pub mod relative_pointer {
+        pub mod zv1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+                };
+            }
+        }
+    }
+    pub mod text_input {
+        pub mod zv3 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwp_text_input_manager_v3, zwp_text_input_v3,
+                };
+            }
+        }
+    }
+}
+
+/// `ext` staging protocol family (3 protocols).
+pub mod ext {
+    pub mod background_effect {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+                };
+            }
+        }
+    }
+    pub mod data_control {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    ext_data_control_device_v1, ext_data_control_manager_v1,
+                    ext_data_control_offer_v1, ext_data_control_source_v1,
+                };
+            }
+        }
+    }
+    pub mod session_lock {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+                };
+            }
+        }
+    }
+}
+
+/// `wlr` unstable protocol family (3 protocols).
+pub mod wlr {
+    pub mod layer_shell {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwlr_layer_shell_v1, zwlr_layer_surface_v1,
+                };
+            }
+        }
+    }
+    pub mod data_control {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwlr_data_control_device_v1, zwlr_data_control_manager_v1,
+                    zwlr_data_control_offer_v1, zwlr_data_control_source_v1,
+                };
+            }
+        }
+    }
+    pub mod virtual_pointer {
+        pub mod v1 {
+            pub mod client {
+                pub use crate::linux_wayland::proto::all::{
+                    zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+                };
+            }
+        }
+    }
+}
+
+/// KDE Plasma protocol family (2 protocols).
+pub mod plasma {
+    pub mod appmenu {
+        pub mod client {
+            pub use crate::linux_wayland::proto::all::{
+                org_kde_kwin_appmenu, org_kde_kwin_appmenu_manager,
+            };
+        }
+    }
+    pub mod blur {
+        pub mod client {
+            pub use crate::linux_wayland::proto::all::{
+                org_kde_kwin_blur, org_kde_kwin_blur_manager,
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

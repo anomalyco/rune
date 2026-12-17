@@ -157,6 +157,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn paint_keep_mismatches(&self) -> usize { self.core().paint.keep_check_mismatches() }
 
+    /// Per-frame memo and paint-keep hit/miss counts from the latest frame step.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn frame_cache_counts(&self) -> crate::FrameCacheCounts { self.core().cache_counts() }
+
     #[cfg(test)]
     pub(in crate::runtime) fn paint_keep_last_kept(&self) -> usize {
         self.core().paint.keep_last_kept()
@@ -367,6 +372,25 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
+
+    /// Takes the open-with requests queued by [`Tx::open_paths_with`] that this runtime didn't
+    /// execute natively (all of them in headless runs and tests, none in a live desktop window).
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{Env, OpenWithRequest, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
+    /// rt.update(|_, tx| { tx.open_paths_with("/usr/bin/code", ["/tmp/notes.txt"]).unwrap(); });
+    /// assert_eq!(
+    ///     rt.take_open_with_requests(),
+    ///     [OpenWithRequest { application: PathBuf::from("/usr/bin/code"), paths: vec![PathBuf::from("/tmp/notes.txt")] }],
+    /// );
+    /// ```
+    #[inline(always)]
+    pub fn take_open_with_requests(&mut self) -> Vec<crate::OpenWithRequest> {
+        self.core_mut().host.take_open_with_requests()
+    }
 
     /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)
     /// (recorded in headless runs and tests, presented natively on macOS and iOS).

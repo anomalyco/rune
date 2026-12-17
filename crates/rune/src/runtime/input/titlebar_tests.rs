@@ -4,7 +4,8 @@ mod windows {
 
     use crate::el::el;
     use crate::runtime::Runtime;
-    use crate::{Chrome, ChromeInsets, Cx, El, Env, Titlebar};
+    use crate::app::Chrome;
+    use crate::{ChromeInsets, Cx, El, Env, Titlebar};
 
     #[derive(Default)]
     struct State {
@@ -91,7 +92,8 @@ mod macos {
 
     use crate::el::el;
     use crate::runtime::Runtime;
-    use crate::{Chrome, ChromeInsets, Cx, El, Env, Titlebar};
+    use crate::app::Chrome;
+    use crate::{ChromeInsets, Cx, El, Env, Titlebar};
 
     #[derive(Default)]
     struct State {
@@ -162,7 +164,8 @@ fn headless_chrome_clears_traffic_lights_for_borderless_windows() {
 
     use crate::el::el;
     use crate::runtime::Runtime;
-    use crate::{Chrome, ChromeInsets, Cx, El, Env, Titlebar};
+    use crate::app::Chrome;
+    use crate::{ChromeInsets, Cx, El, Env, Titlebar};
 
     #[derive(Default)]
     struct State {
@@ -203,7 +206,8 @@ fn headless_chrome_clears_traffic_lights_for_borderless_windows() {
 fn headless_chrome_current_tracks_dynamic_titlebar_and_ignores_borderless_or_native() {
     use crate::el::el;
     use crate::runtime::Runtime;
-    use crate::{Chrome, Cx, El, Env, Titlebar};
+    use crate::app::Chrome;
+    use crate::{Cx, El, Env, Titlebar};
 
     struct State { phase: usize }
 
@@ -246,7 +250,8 @@ fn headless_chrome_controls_false_hides_system_controls_and_zeroes_edge_insets()
 
     use crate::el::el;
     use crate::runtime::Runtime;
-    use crate::{Chrome, ChromeInsets, Cx, El, Env, Titlebar};
+    use crate::app::Chrome;
+    use crate::{ChromeInsets, Cx, El, Env, Titlebar};
 
     struct State {
         phase: usize,

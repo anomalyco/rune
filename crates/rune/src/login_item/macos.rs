@@ -246,10 +246,11 @@ pub(super) fn dispatch_open_settings<B: SmBackend>(backend: &B) -> Result<(), Lo
 pub(super) mod live {
     use std::path::PathBuf;
 
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::{msg_send, sel};
-    use objc2_foundation::{NSError, NSString};
+    use rune_objc::foundation::NSError;
+    use rune_objc::{
+        AnyObject, BOOL, NSString, Retained, autoreleasepool, from_objc_bool, lookup_class,
+        msg_send, sel,
+    };
 
     use super::{
         MacosServiceTarget, SmBackend, SmError, app_bundle_path, dispatch_disable,
@@ -266,7 +267,7 @@ pub(super) mod live {
         type Service = Retained<AnyObject>;
 
         fn supports_target(&self, target: MacosServiceTarget<'_>) -> bool {
-            let Some(cls) = AnyClass::get(c"SMAppService") else {
+            let Some(cls) = lookup_class(c"SMAppService") else {
                 return false;
             };
             let selector = match target {
@@ -276,54 +277,61 @@ pub(super) mod live {
             // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
             // `respondsToSelector:` is a standard `NSObject` class method invoked inside the
             // caller's `autoreleasepool`.
-            let responds: Bool = unsafe { msg_send![cls, respondsToSelector: selector] };
-            responds.as_bool()
+            let responds: BOOL = unsafe { msg_send![cls, respondsToSelector: selector] };
+            from_objc_bool(responds)
         }
 
         fn supports_open_settings(&self) -> bool {
-            let Some(cls) = AnyClass::get(c"SMAppService") else {
+            let Some(cls) = lookup_class(c"SMAppService") else {
                 return false;
             };
             let selector = sel!(openSystemSettingsLoginItems);
             // SAFETY: `cls` is the `SMAppService` class object from `ServiceManagement.framework`;
             // `respondsToSelector:` is a standard `NSObject` class method invoked inside the
             // caller's `autoreleasepool`.
-            let responds: Bool = unsafe { msg_send![cls, respondsToSelector: selector] };
-            responds.as_bool()
+            let responds: BOOL = unsafe { msg_send![cls, respondsToSelector: selector] };
+            from_objc_bool(responds)
         }
 
         fn main_bundle_path(&self) -> Option<PathBuf> {
             // SAFETY: `NSBundle.mainBundle`, `bundleIdentifier`, and `bundlePath` are thread-safe
-            // Foundation getters; callers invoke this inside an `autoreleasepool`.
+            // Foundation getters returning `+0` or nil; callers invoke this inside an `autoreleasepool`.
             unsafe {
-                let ns_bundle = AnyClass::get(c"NSBundle")?;
+                let ns_bundle = lookup_class(c"NSBundle")?;
                 let bundle: *mut AnyObject = msg_send![ns_bundle, mainBundle];
                 if bundle.is_null() {
                     return None;
                 }
-                let id: Option<Retained<NSString>> = msg_send![bundle, bundleIdentifier];
-                let path: Option<Retained<NSString>> = msg_send![bundle, bundlePath];
-                let id_str = id.map(|s| s.to_string());
-                let path_str = path.map(|s| s.to_string());
+                let id_raw: *const AnyObject = msg_send![bundle, bundleIdentifier];
+                let path_raw: *const AnyObject = msg_send![bundle, bundlePath];
+                let id_str = NSString::retain_ptr(id_raw).map(|s| s.to_string_utf8());
+                let path_str = NSString::retain_ptr(path_raw).map(|s| s.to_string_utf8());
                 app_bundle_path(id_str.as_deref(), path_str.as_deref())
             }
         }
 
         fn open_service(&self, target: MacosServiceTarget<'_>) -> Option<Self::Service> {
-            let cls = AnyClass::get(c"SMAppService")?;
+            let cls = lookup_class(c"SMAppService")?;
             match target {
                 MacosServiceTarget::MainApp => {
                     // SAFETY: `supports_target` already checked `+[SMAppService mainAppService]`;
-                    // callers run inside an `autoreleasepool` and `objc2` retains a non-nil result.
-                    unsafe { msg_send![cls, mainAppService] }
+                    // callers run inside an `autoreleasepool` and we retain a non-nil `+0` result.
+                    unsafe {
+                        let raw: *mut AnyObject = msg_send![cls, mainAppService];
+                        Retained::retain_raw(raw)
+                    }
                 }
                 MacosServiceTarget::AgentPlist(plist_name) => {
                     let ns_name = NSString::from_str(plist_name);
                     // SAFETY: `supports_target` already checked
-                    // `+[SMAppService agentServiceWithPlistName:]`; `&*ns_name` is a valid
-                    // `NSString` for the call inside the caller's `autoreleasepool`, and `objc2`
-                    // retains a non-nil `SMAppService` result.
-                    unsafe { msg_send![cls, agentServiceWithPlistName: &*ns_name] }
+                    // `+[SMAppService agentServiceWithPlistName:]`; `ns_name` is a valid
+                    // `NSString` for the call inside the caller's `autoreleasepool`, and we
+                    // retain a non-nil `+0` `SMAppService` result.
+                    unsafe {
+                        let raw: *mut AnyObject =
+                            msg_send![cls, agentServiceWithPlistName: ns_name.as_objc_ptr()];
+                        Retained::retain_raw(raw)
+                    }
                 }
             }
         }
@@ -331,36 +339,56 @@ pub(super) mod live {
         fn service_status(&self, service: &Self::Service) -> LoginItemStatus {
             // SAFETY: `service` is a valid retained `SMAppService` instance; `status` returns
             // `SMAppServiceStatus` (`NSInteger`).
-            let raw: isize = unsafe { msg_send![&**service, status] };
+            let raw: isize = unsafe { msg_send![service.as_ptr(), status] };
             map_sm_status(raw)
         }
 
         fn register(&self, service: &Self::Service) -> Result<(), SmError> {
+            let mut err: *mut NSError = std::ptr::null_mut();
             // SAFETY: `service` is a valid retained `SMAppService` instance;
-            // `registerAndReturnError:` returns `BOOL` and writes an autoreleased `NSError*` on
-            // failure, which `objc2` translates into `Result<(), Retained<NSError>>`.
-            let res: Result<(), Retained<NSError>> =
-                unsafe { msg_send![&**service, registerAndReturnError: _] };
-            res.map_err(|err| SmError {
-                code: err.code(),
-                description: err.localizedDescription().to_string(),
+            // `registerAndReturnError:` returns `BOOL` and writes an autoreleased `NSError *` on failure.
+            let ok: BOOL =
+                unsafe { msg_send![service.as_ptr(), registerAndReturnError: &raw mut err] };
+            if from_objc_bool(ok) {
+                return Ok(());
+            }
+            // SAFETY: On `NO`, `registerAndReturnError:` writes a live autoreleased `NSError` or leaves `err` null.
+            Err(match unsafe { err.as_ref() } {
+                Some(err) => SmError {
+                    code: err.code(),
+                    description: err.localized_description().to_string_utf8(),
+                },
+                None => SmError {
+                    code: -1,
+                    description: "unknown ServiceManagement error".into(),
+                },
             })
         }
 
         fn unregister(&self, service: &Self::Service) -> Result<(), SmError> {
+            let mut err: *mut NSError = std::ptr::null_mut();
             // SAFETY: `service` is a valid retained `SMAppService` instance;
-            // `unregisterAndReturnError:` returns `BOOL` and writes an autoreleased `NSError*`
-            // on failure, which `objc2` translates into `Result<(), Retained<NSError>>`.
-            let res: Result<(), Retained<NSError>> =
-                unsafe { msg_send![&**service, unregisterAndReturnError: _] };
-            res.map_err(|err| SmError {
-                code: err.code(),
-                description: err.localizedDescription().to_string(),
+            // `unregisterAndReturnError:` returns `BOOL` and writes an autoreleased `NSError *` on failure.
+            let ok: BOOL =
+                unsafe { msg_send![service.as_ptr(), unregisterAndReturnError: &raw mut err] };
+            if from_objc_bool(ok) {
+                return Ok(());
+            }
+            // SAFETY: On `NO`, `unregisterAndReturnError:` writes a live autoreleased `NSError` or leaves `err` null.
+            Err(match unsafe { err.as_ref() } {
+                Some(err) => SmError {
+                    code: err.code(),
+                    description: err.localized_description().to_string_utf8(),
+                },
+                None => SmError {
+                    code: -1,
+                    description: "unknown ServiceManagement error".into(),
+                },
             })
         }
 
         fn open_settings(&self) {
-            let Some(cls) = AnyClass::get(c"SMAppService") else {
+            let Some(cls) = lookup_class(c"SMAppService") else {
                 return;
             };
             // SAFETY: `dispatch_open_settings` already checked
@@ -371,22 +399,22 @@ pub(super) mod live {
     }
 
     pub(in super::super) fn status(options: &LoginItemOptions) -> LoginItemStatus {
-        autoreleasepool(|_| dispatch_status(&LiveSmBackend, options))
+        autoreleasepool(|| dispatch_status(&LiveSmBackend, options))
     }
 
     pub(in super::super) fn enable(
         options: &LoginItemOptions,
     ) -> Result<LoginItemStatus, LoginItemError> {
-        autoreleasepool(|_| dispatch_enable(&LiveSmBackend, options))
+        autoreleasepool(|| dispatch_enable(&LiveSmBackend, options))
     }
 
     pub(in super::super) fn disable(
         options: &LoginItemOptions,
     ) -> Result<LoginItemStatus, LoginItemError> {
-        autoreleasepool(|_| dispatch_disable(&LiveSmBackend, options))
+        autoreleasepool(|| dispatch_disable(&LiveSmBackend, options))
     }
 
     pub(in super::super) fn open_settings() -> Result<(), LoginItemError> {
-        autoreleasepool(|_| dispatch_open_settings(&LiveSmBackend))
+        autoreleasepool(|| dispatch_open_settings(&LiveSmBackend))
     }
 }

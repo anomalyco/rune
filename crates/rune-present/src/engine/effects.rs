@@ -105,7 +105,9 @@ impl PresenterEngine {
         self.record_released_fences(released);
 
         let frame = Arc::new(outcome.frame);
-        let _ = self.history.push(Arc::clone(&frame));
+        if self.history.push(Arc::clone(&frame)).is_some() {
+            self.stats.history_evictions = self.history.evictions();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(deltas) = &mut self.ring_deltas {
             deltas.push(RingDelta::Push(Arc::clone(&frame)));

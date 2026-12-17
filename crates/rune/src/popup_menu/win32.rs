@@ -14,19 +14,19 @@
 
 #![allow(unsafe_code)]
 
-use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}}};
+use std::{cell::{Cell, RefCell}, rc::Rc, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
-use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::{HWND, POINT, RECT};
+use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use rune_win32::Win32::UI::HiDpi::GetDpiForWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, EndMenu, GetClientRect, GetCursorPos, GetForegroundWindow,
     IsWindow, IsWindowVisible, KillTimer, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    SetForegroundWindow, SetTimer, TPM_LAYOUTRTL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx,
-    WM_NCDESTROY, WM_NULL, WindowFromPoint,
+    WM_NULL, WindowFromPoint,
 };
+use winit::platform::windows::WindowExtWindows;
 use winit::window::Window;
 
 use super::{PopupEntry, PopupMenu, Session, Show};
@@ -38,10 +38,6 @@ pub(super) const SUPPORTED: bool = true;
 /// The menu's owner while `TrackPopupMenuEx` runs, so `EndMenu` (which ends whatever menu this
 /// thread tracks) only ends this one.
 pub(super) type Tracking = HWND;
-
-/// The next menu's subclass id. `GetWindowSubclass` would find an earlier one by a fixed id,
-/// but the comctl32 an app without a v6 manifest loads exports it by ordinal only.
-static NEXT: AtomicUsize = AtomicUsize::new(1);
 
 /// The timer asking for the event loop's idle turn while a menu tracks, about once a frame.
 /// Each active `Turns` gets its own timer id so nested modal loops never cancel each other's timer.
@@ -100,24 +96,27 @@ struct Pending { show: Show, dark: bool, session: Rc<Session>, wake: Option<Wake
 /// answers `None`.
 pub(super) fn show(window: &Arc<Window>, show: Show, dark: bool, session: Rc<Session>, wake: Option<Waker>) -> bool {
     let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
-    // Each menu has its own subclass, named in its message: one handed over earlier whose
-    // message hasn't come yet was cancelled, and goes when that message comes.
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: Win32 calls on a live window owned by this thread; a subclass's data is the
-    // `Pending` boxed here, taken back exactly once, by whoever removes the subclass.
-    unsafe {
-        let pending = Box::into_raw(Box::new(Pending { show, dark, session, wake }));
-        if SetWindowSubclass(hwnd, Some(procedure), id, pending as usize) == 0 {
-            drop(Box::from_raw(pending));
-            return false;
+    let raw = hwnd as isize;
+    let pending = Pending { show, dark, session, wake };
+    window.post_win32_deferred_action(Box::new(move |opens| {
+        let mut pointer = None;
+        let picked = if opens {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                track(raw as HWND, &pending, &mut pointer)
+            }))
+        } else {
+            Ok(None)
+        };
+        let picked = picked.unwrap_or_else(|_| {
+            eprintln!("rune: pop-up menu panicked");
+            None
+        });
+        if pending.session.resolve(picked, pointer)
+            && let Some(wake) = &pending.wake
+        {
+            wake();
         }
-        if PostMessageW(hwnd, open_message(), id, 0) == 0 {
-            RemoveWindowSubclass(hwnd, Some(procedure), id);
-            drop(Box::from_raw(pending));
-            return false;
-        }
-    }
-    true
+    }))
 }
 
 /// Stops the menu tracking on this thread. Its `TrackPopupMenuEx` returns once the handler that
@@ -132,34 +131,6 @@ pub(super) fn stop(_: Tracking) {
 pub(super) fn start(turn: Waker) {
     crate::platform::win32::dark_mode::follow_system();
     TURN.with(|t| *t.borrow_mut() = Some(turn));
-}
-
-fn open_message() -> u32 {
-    static MESSAGE: OnceLock<u32> = OnceLock::new();
-    // SAFETY: the name is NUL-terminated.
-    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("Rune::PopupMenu").as_ptr()) })
-}
-
-unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM, id: usize, data: usize) -> LRESULT {
-    if (message == open_message() && w == id) || message == WM_NCDESTROY {
-        // SAFETY: `data` is the `Pending` `show` boxed for this subclass, taken back once, here,
-        // as the subclass goes. A window destroyed first answers `None`.
-        let pending = unsafe {
-            RemoveWindowSubclass(hwnd, Some(procedure), id);
-            Box::from_raw(data as *mut Pending)
-        };
-        let opens = message != WM_NCDESTROY;
-        let mut pointer = None;
-        let picked = if opens { std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| track(hwnd, &pending, &mut pointer))) } else { Ok(None) };
-        let picked = picked.unwrap_or_else(|_| {
-            eprintln!("rune: pop-up menu panicked");
-            None
-        });
-        if pending.session.resolve(picked, pointer) && let Some(wake) = &pending.wake { wake(); }
-        if opens { return 0; }
-    }
-    // SAFETY: passes every other message on to winit's window procedure.
-    unsafe { DefSubclassProc(hwnd, message, w, l) }
 }
 
 unsafe extern "system" fn turn(_: HWND, _: u32, _: usize, _: u32) {
@@ -324,6 +295,7 @@ unsafe fn build(menu: &PopupMenu, ids: &mut Vec<String>) -> Option<OwnedMenu> {
                         std::mem::forget(submenu);
                     }
                 }
+                _ => {}
             }
         }
         Some(hmenu)

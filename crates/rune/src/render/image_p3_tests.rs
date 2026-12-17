@@ -25,11 +25,7 @@ fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
 
 /// Encodes straight-alpha RGBA8 pixels as a PNG3 tagged with Display P3 `cICP` (`[12, 13, 0, 1]`).
 fn encode_display_p3_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-    use image::ImageEncoder;
-    let mut plain = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut plain)
-        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
-        .unwrap();
+    let plain = rune_codecs::png::encode_rgba8(w, h, rgba).unwrap();
     let ihdr_len = u32::from_be_bytes(plain[8..12].try_into().unwrap()) as usize;
     let split = 8 + 12 + ihdr_len;
     let mut out = Vec::with_capacity(plain.len() + 16);
@@ -111,10 +107,10 @@ fn display_p3_image_renders_unclamped_on_rgba16float_matching_color_p3() {
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 
@@ -400,10 +396,10 @@ fn display_p3_pixels_set_shared_and_set_gamut_render_matching_color_p3_and_png()
     let sample = |x: u32, y: u32| -> [f32; 4] {
         let at = ((y * w + x) * 8) as usize;
         [
-            half::f16::from_le_bytes([bytes[at], bytes[at + 1]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 2], bytes[at + 3]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 4], bytes[at + 5]]).to_f32(),
-            half::f16::from_le_bytes([bytes[at + 6], bytes[at + 7]]).to_f32(),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at], bytes[at + 1]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 4], bytes[at + 5]])),
+            rune_paint::f16_bits_to_f32(u16::from_le_bytes([bytes[at + 6], bytes[at + 7]])),
         ]
     };
 

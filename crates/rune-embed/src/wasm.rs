@@ -6,18 +6,10 @@ use wasm_bindgen::prelude::*;
 
 use crate::host::{EmbedHandle, EmbedOptions, mount_canvas};
 use crate::json::{
-    encode_event_json, encode_events_json, parse_command_json, parse_patch_json, parse_tree_json,
+    encode_event_json, encode_events_json, parse_command_json, parse_mount_options,
+    parse_node_ids, parse_patch_json, parse_tree_json,
 };
-use crate::types::{NodeId, PatchError};
-
-#[derive(serde::Deserialize, Default)]
-#[serde(default)]
-struct JsMountOptions {
-    width: Option<f32>,
-    height: Option<f32>,
-    transparent: bool,
-    fit_content_height: bool,
-}
+use crate::types::PatchError;
 
 /// JavaScript-facing handle for one embedded Rune `<canvas>` island.
 #[wasm_bindgen]
@@ -42,7 +34,7 @@ impl JsEmbedHost {
         if let Some(raw) = options_json
             && !raw.trim().is_empty()
         {
-            let parsed: JsMountOptions = serde_json::from_str(&raw)
+            let parsed = parse_mount_options(&raw)
                 .map_err(|e| js_err(format_args!("invalid mount options JSON: {e}")))?;
             if let (Some(w), Some(h)) = (parsed.width, parsed.height) {
                 opts = opts.size(w, h);
@@ -88,7 +80,7 @@ impl JsEmbedHost {
 
     /// Replaces the watched layout-rect node IDs from a JSON array of numbers (`[1, 2, 3]`).
     pub fn want_rects(&self, ids_json: &str) -> Result<(), JsValue> {
-        let ids: Vec<NodeId> = serde_json::from_str(ids_json)
+        let ids = parse_node_ids(ids_json)
             .map_err(|e| js_err(format_args!("invalid want_rects JSON: {e}")))?;
         self.handle.want_rects(ids);
         Ok(())

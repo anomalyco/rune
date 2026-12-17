@@ -57,7 +57,7 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
         assert!(seen.insert(android_id), "distinct AccessKit IDs must get distinct Android IDs");
         assert_eq!(id_map.get_or_assign(ak_id), Some(android_id), "mapping must be idempotent");
         assert_eq!(id_map.android_id(ak_id), Some(android_id));
-        assert_eq!(id_map.accesskit_id(android_id), Some(ak_id));
+        assert_eq!(id_map.custom_id(android_id), Some(ak_id));
         assert!(is_custom_action_id(android_id), "mapped id must be in custom namespace");
         assert!(android_id > 0, "mapped id {android_id:#x} must be positive");
         assert_eq!(
@@ -77,7 +77,7 @@ fn custom_action_ids_never_collide_with_android_standard_or_framework_actions() 
     // classified as Rune custom actions.
     for standard in [0, -1, 0x0102_0036, 0x0102_003d, 0x0102_0054, 0x0102_005e, 0x7F08_0001] {
         assert!(!is_custom_action_id(standard));
-        assert_eq!(id_map.accesskit_id(standard), None);
+        assert_eq!(id_map.custom_id(standard), None);
     }
 }
 
@@ -622,22 +622,26 @@ fn horizontal_list_and_focus_input_lookup_work() {
 #[test]
 fn pane_titles_and_pane_transition_events_track_sheets_dialogs_and_pages() {
     // Direct helper checks: label, labelled_by, blank, and non-pane roles.
-    let mut nodes = crate::runtime::HashMap::default();
     let mut heading = Node::new(Role::Label);
     heading.set_value("  Confirm delete  ");
-    nodes.insert(50, heading);
+    let mut dummy_root = Node::new(Role::Window);
+    dummy_root.set_children(vec![NodeId(50)]);
+    let direct_tree = rune_a11y::A11yTree::new(
+        tree(NodeId(1), NodeId(1), vec![(NodeId(1), dummy_root), (NodeId(50), heading)]),
+        true,
+    );
 
     let mut alert = Node::new(Role::AlertDialog);
     alert.set_labelled_by(vec![NodeId(50)]);
-    assert_eq!(pane_title_for_node(&alert, &nodes).as_deref(), Some("Confirm delete"));
+    assert_eq!(pane_title_for_node(&alert, &direct_tree).as_deref(), Some("Confirm delete"));
 
     let mut blank_dialog = Node::new(Role::Dialog);
     blank_dialog.set_label("   ");
-    assert_eq!(pane_title_for_node(&blank_dialog, &nodes), None);
+    assert_eq!(pane_title_for_node(&blank_dialog, &direct_tree), None);
 
     let mut group = Node::new(Role::Group);
     group.set_label("Card");
-    assert_eq!(pane_title_for_node(&group, &nodes), None);
+    assert_eq!(pane_title_for_node(&group, &direct_tree), None);
 
     // Lifecycle transitions across tree updates.
     let mut root1 = Node::new(Role::Window);

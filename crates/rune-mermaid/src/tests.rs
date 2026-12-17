@@ -374,3 +374,87 @@ fn a_parser_panic_costs_a_diagram_not_the_app() {
     assert!(supported("classDiagram\nA <|-- B"));
 }
 
+#[test]
+fn zero_and_non_finite_fit_scales_stay_positive_finite_and_wire_encodable() {
+    let base = DiagramStyle::neutral(true);
+    let mut buf = Vec::new();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let style = base.min_scale(bad);
+        assert_eq!(style.min_scale, 0.75, "non-finite min_scale {bad} falls back to default");
+        buf.clear();
+        super::wire::encode_style_request(&style, None, None, &mut buf)
+            .expect("sanitized min_scale encodes");
+    }
+
+    let mut raw_nan = base;
+    raw_nan.min_scale = f32::NAN;
+    let cases = [
+        (DiagramStyle { max_width: 0.0, ..base }.min_scale(0.0), 1.0e-3),
+        (DiagramStyle { max_width: -50.0, ..base }.min_scale(0.0), 1.0e-3),
+        (DiagramStyle { max_width: f32::NEG_INFINITY, ..base }.min_scale(0.0), 1.0e-3),
+        (DiagramStyle { max_width: f32::NAN, ..base }.min_scale(0.0), 1.0),
+        (DiagramStyle { max_width: f32::INFINITY, ..base }.min_scale(0.0), 1.0),
+        (DiagramStyle { max_width: 0.0, ..raw_nan }, 0.75),
+    ];
+    for (style, expected_scale) in cases {
+        let drawn = scene("flowchart TD\n  A --> B", &style, None).expect("draws");
+        assert_eq!(drawn.scale, expected_scale);
+        assert!(drawn.size.iter().all(|v| v.is_finite() && *v > 0.0), "size={:?}", drawn.size);
+        assert!(drawn.full.iter().all(|v| v.is_finite() && *v > 0.0), "full={:?}", drawn.full);
+        buf.clear();
+        super::wire::encode_scene_result(&Ok(drawn), None, true, &mut buf)
+            .expect("fitted scene encodes");
+        let resp = super::wire::decode_scene_result(&buf, style.font).expect("fitted scene decodes");
+        assert_eq!(resp.result.expect("ok scene").scale, expected_scale);
+    }
+
+    for raw_scale in [0.0, -1.0, 1.0e-9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut c = Canvas::default();
+        c.fill(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]], Color::WHITE);
+        let drawn = c.finish(raw_scale, &base).expect("non-empty canvas finishes");
+        let expected = if raw_scale.is_finite() { 1.0e-3 } else { 1.0 };
+        assert_eq!(drawn.scale, expected, "raw_scale={raw_scale}");
+        assert!(drawn.full.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(drawn.size.iter().all(|v| v.is_finite() && *v > 0.0));
+        buf.clear();
+        super::wire::encode_scene_result(&Ok(drawn), None, true, &mut buf)
+            .expect("finished canvas encodes");
+    }
+
+    let mut zero_w = Canvas::default();
+    zero_w.stroke(vec![[5.0, 0.0], [5.0, 20.0]], false, 0.0, Color::WHITE);
+    let drawn = zero_w.finish_fit(&DiagramStyle { max_width: 0.0, ..base }.min_scale(0.0)).expect("draws");
+    assert_eq!(drawn.scale, 1.0);
+}
+
+#[test]
+fn parse_color_spec_rejects_non_finite_and_malformed_rgb_components() {
+    for bad in [
+        "rgb()",
+        "rgb(1, 2)",
+        "rgb(1, 2, )",
+        "rgb(1, 2, 3, )",
+        "rgb(1, 2, 3, 1, 5)",
+        "rgba(255, bad, 0, 1)",
+        "rgb(255, , 0, 1)",
+        "rgb(NaN, 0, 0)",
+        "rgb(0, inf, 0)",
+        "rgb(0, 0, -inf)",
+        "rgb(0, 0, infinity)",
+        "rgba(0, 0, 0, NaN)",
+        "rgba(0, 0, 0, inf)",
+        "rgba(0, 0, 0, -inf)",
+        "rgb(1, 2, 3",
+        "rgb(1, 2, 3))",
+    ] {
+        assert_eq!(parse_color_spec(bad), None, "expected rejection for {bad:?}");
+    }
+    let rgb = parse_color_spec("rgb(30, 60, 90)").expect("valid rgb");
+    assert_eq!(rgb.a, 1.0);
+    let rgba = parse_color_spec("rgba(30, 60, 90, 0.5)").expect("valid rgba");
+    assert_eq!(rgba.a, 0.5);
+    assert_eq!((rgba.r, rgba.g, rgba.b), (rgb.r, rgb.g, rgb.b));
+    let rgb4 = parse_color_spec("RGB(30, 60, 90, 0.5)").expect("css color 4 rgb with alpha");
+    assert_eq!(rgb4, rgba);
+}
+

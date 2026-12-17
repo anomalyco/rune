@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use parley::fontique::{Blob, Language};
-use parley::PositionedLayoutItem;
+use crate::{FontBlob as Blob, Language};
+use crate::PositionedItem;
 
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
@@ -43,14 +43,14 @@ fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
         .collect()
 }
 
-fn glyph_snapshot(layout: &Layout<Ink>) -> Vec<(u64, u32, parley::fontique::Synthesis, Vec<(u32, u32, u32)>)> {
+fn glyph_snapshot(layout: &BrokenParagraph) -> Vec<(u64, u32, crate::fonts::locale::Synthesis, Vec<(u32, u32, u32)>)> {
     let mut out = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 let run = gr.run();
                 let font = run.font();
-                let face_hash = keying::fx_hash_bytes(font.data.as_ref());
+                let face_hash = keying::fx_hash_bytes(font.blob.as_ref());
                 let glyphs = gr
                     .positioned_glyphs()
                     .map(|g| (g.id, g.x.to_bits(), g.y.to_bits()))
@@ -62,11 +62,11 @@ fn glyph_snapshot(layout: &Layout<Ink>) -> Vec<(u64, u32, parley::fontique::Synt
     out
 }
 
-fn count_notdef(layout: &Layout<Ink>) -> usize {
+fn count_notdef(layout: &BrokenParagraph) -> usize {
     let mut n = 0;
     for line in layout.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 n += gr.glyphs().filter(|g| g.id == 0).count();
             }
         }
@@ -75,8 +75,8 @@ fn count_notdef(layout: &Layout<Ink>) -> usize {
 }
 
 fn register_synthetic_cjk(ts: &mut TextSystem) {
-    let blob = Blob::new(Arc::new(make_test_font("Test CJK Fallback", &['に', '漢', '字'], false)));
-    assert!(ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-fallback-7270.ttf"), blob.into())]));
+    let blob = Blob::from_vec(make_test_font("Test CJK Fallback", &['に', '漢', '字'], false));
+    assert!(ts.register_cjk_entries(vec![(PathBuf::from("test-cjk-fallback-7270.ttf"), blob)]));
     ts.invalidate_for_system_fallback();
 }
 
@@ -92,7 +92,7 @@ fn register_synthetic_arabic(ts: &mut TextSystem) {
     )));
     assert!(ts.register_script_entries(
         arab_idx,
-        vec![(PathBuf::from("test-arab-fallback-7270.ttf"), blob.into())],
+        vec![(PathBuf::from("test-arab-fallback-7270.ttf"), blob)],
     ));
     ts.invalidate_for_system_fallback();
 }
@@ -103,7 +103,7 @@ fn register_synthetic_emoji(ts: &mut TextSystem) {
         &['😀', '🚀'],
         true,
     )));
-    ts.add_symbol_entries(vec![(PathBuf::from("test-emoji-fallback-7270.ttf"), blob.into())]);
+    ts.add_symbol_entries(vec![(PathBuf::from("test-emoji-fallback-7270.ttf"), blob)]);
     ts.invalidate_for_system_fallback();
 }
 
@@ -300,7 +300,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
     assert_eq!(pl1.full_width.to_bits(), cold_pl.full_width.to_bits());
     assert_eq!(pl1.height.to_bits(), cold_pl.height.to_bits());
     assert_eq!(pl1.paragraphs.len(), cold_pl.paragraphs.len());
-    for (i, (a, b)) in pl1.paragraphs.iter().zip(cold_pl.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in pl1.resolved_paragraphs().zip(cold_pl.resolved_paragraphs()).enumerate() {
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y mismatch");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac mismatch");
         assert_eq!(a.height.to_bits(), b.height.to_bits(), "para {i} height mismatch");
@@ -399,7 +399,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     )));
     ts_prio.push_installed_family_for_test(
         "RuneTestArrivingSans7270".to_owned(),
-        vec![(PathBuf::from("arriving-custom-sans-7270.ttf"), custom_blob.into())],
+        vec![(PathBuf::from("arriving-custom-sans-7270.ttf"), custom_blob)],
     );
     assert!(ts_prio.follow_async_fallbacks());
 
@@ -450,7 +450,7 @@ fn shared_family_priority_same_family_bold_and_generic_prefix_force_invalidation
     let semi_blob = Blob::new(Arc::new(INTER_SEMI));
     ts_bold.push_installed_family_for_test(
         "Inter".to_owned(),
-        vec![(PathBuf::from("inter-semibold-7270.ttf"), semi_blob.into())],
+        vec![(PathBuf::from("inter-semibold-7270.ttf"), semi_blob)],
     );
     assert!(ts_bold.follow_async_fallbacks());
 
@@ -798,4 +798,175 @@ fn layout_tracker_stays_zero_balanced_across_promotion_refresh_and_rest() {
         0,
         "detached LayoutTracker bytes must return to 0 after promotion, refresh, and rest"
     );
+}
+
+/// Clones `INTER` and injects a synthetic `fvar` table exposing a single `slnt` axis `[-10.0, 0.0]`.
+fn make_slnt_inter_font() -> Vec<u8> {
+    let num = u16::from_be_bytes([INTER[4], INTER[5]]) as usize;
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = INTER[12..12 + num * 16]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|rec| {
+            let tag: [u8; 4] = rec[0..4].try_into().unwrap();
+            let off = u32::from_be_bytes(rec[8..12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(rec[12..16].try_into().unwrap()) as usize;
+            (tag, INTER[off..off + len].to_vec())
+        })
+        .collect();
+    let mut fvar = Vec::with_capacity(36);
+    for v in [1u16, 0, 16, 2, 1, 20, 0, 8] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    fvar.extend_from_slice(b"slnt");
+    for val in [-10i32, 0, 0] {
+        fvar.extend_from_slice(&(val << 16).to_be_bytes());
+    }
+    for v in [0u16, 256] {
+        fvar.extend_from_slice(&v.to_be_bytes());
+    }
+    tables.push((*b"fvar", fvar));
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let count = tables.len() as u16;
+    let mut es = 0u16;
+    while (1u16 << (es + 1)) <= count {
+        es += 1;
+    }
+    let sr = (1u16 << es) * 16;
+    let mut out = vec![0u8, 1, 0, 0];
+    for v in [count, sr, es, count * 16 - sr] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut off = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        for v in [0u32, off as u32, data.len() as u32] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        off += (data.len() + 3) & !3;
+    }
+    for (_, data) in tables {
+        out.extend_from_slice(&data);
+        out.resize((out.len() + 3) & !3, 0);
+    }
+    out
+}
+
+#[test]
+fn slnt_variable_italic_paragraph_stays_base_clean_across_fontique_sign_bridge() {
+    use crate::fonts::locale::Synthesis;
+
+    // Direct unit check on `synthesis_matches_fontique`: opposite `slnt` signs match, others do not.
+    let mut fontique_s = Synthesis::default();
+    fontique_s.vars[0] = (*b"slnt", 14.0);
+    fontique_s.len = 1;
+    let mut primary_s = Synthesis::default();
+    primary_s.vars[0] = (*b"slnt", -14.0);
+    primary_s.len = 1;
+    assert!(fallback_retain::synthesis_matches_fontique(fontique_s, primary_s));
+    let mut wrong_tag = Synthesis::default();
+    wrong_tag.vars[0] = (*b"wght", -700.0);
+    wrong_tag.len = 1;
+    let mut pos_wght = Synthesis::default();
+    pos_wght.vars[0] = (*b"wght", 700.0);
+    pos_wght.len = 1;
+    assert!(!fallback_retain::synthesis_matches_fontique(pos_wght, wrong_tag));
+
+    // End-to-end: synthetic Inter with `fvar` `slnt` [-10, 0] laid out italic stays base-clean and
+    // retains identical Rc pointers across an additive CJK fallback arrival.
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .with_font(make_slnt_inter_font())
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    );
+    let style = TextStyle { italic: true, ..TextStyle::new(14.0, 400.0) };
+    let primary = fallback_retain::resolve_stable_primary_face(&mut ts, style.family, style.weight, style.italic)
+        .expect("slnt primary face");
+    assert_eq!(primary.synthesis.variation_settings(), &[(*b"slnt", -14.0)]);
+
+    let doc = "Italic slnt paragraph one with enough words to wrap cleanly\nItalic slnt paragraph two with enough words to wrap cleanly";
+    let tl0 = ts.layout_text_owned(&editor_input(doc, &[], style), true, 1.0, Some(220.0), Alignment::Start, None);
+    let pl0 = as_paragraphs(&tl0).clone();
+    assert_eq!(pl0.paragraphs.len(), 2);
+    assert!(
+        pl0.paragraphs.iter().all(Paragraph::is_base_clean),
+        "italic variable-slnt paragraphs must be marked base-clean even while fontique emits positive slnt",
+    );
+    assert!(fallback_retain::is_paragraph_base_clean(
+        &pl0.paragraphs[0].layout,
+        "Italic slnt paragraph one with enough words to wrap cleanly",
+        primary,
+        true,
+    ));
+
+    let ptrs0 = layout_ptrs(&pl0);
+    register_synthetic_cjk(&mut ts);
+    let shaped_before = ts.shaped;
+    let tl1 = ts.layout_text_owned(&editor_input(doc, &[], style), true, 1.0, Some(220.0), Alignment::Start, Some(tl0));
+    let pl1 = as_paragraphs(&tl1);
+    assert_eq!(ts.shaped, shaped_before, "base-clean slnt italic layout must promote with 0 shapes");
+    assert_eq!(layout_ptrs(pl1), ptrs0);
+}
+
+#[test]
+fn fill_paragraphs_refreshes_stale_waiting_layout_after_additive_fallback() {
+    let mut ts = isolated_inter_ts(false);
+    let style = TextStyle::new(14.0, 400.0);
+    let doc: String = (0..120)
+        .map(|i| if i == 0 { "ime line 000 漢字".to_owned() } else { format!("ascii line {i:03} payload") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tl0 = ts.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None);
+    let mut pl = as_paragraphs(&tl0).clone();
+    let snap = pl.clone();
+    assert!(pl.waiting() && count_notdef(&pl.paragraphs[0].layout) > 0);
+    register_synthetic_cjk(&mut ts);
+
+    let (filled_ref, _) = ts.fill_paragraphs(&snap, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).expect("stale fill_paragraphs");
+    assert!(!filled_ref.waiting() && count_notdef(&filled_ref.paragraphs[0].layout) == 0);
+    assert!(snap.waiting() && count_notdef(&snap.paragraphs[0].layout) > 0, "snapshot must stay immutable");
+
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_some());
+    assert!(!pl.waiting() && pl.shaped_epoch.get() == ts.text_epoch() && count_notdef(&pl.paragraphs[0].layout) == 0);
+
+    // Hard reset must still reject stale fills.
+    let mut ts_hard = isolated_inter_ts(false);
+    let mut pl_hard = as_paragraphs(&ts_hard.layout_text_owned(&editor_input(&doc, &[], style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    ts_hard.drop_shaped();
+    assert!(ts_hard.fill_paragraphs(&pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+    assert!(ts_hard.fill_paragraphs_in_place(&mut pl_hard, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_none());
+}
+
+#[test]
+fn edit_after_fallback_retains_boot_ascii_bold_span_and_skips_double_shape() {
+    let mut ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER, INTER_SEMI]).families("Inter", "Inter").system_fonts(false));
+    let style = TextStyle::new(14.0, 400.0);
+    let mut doc: String = (0..120)
+        .map(|i| match i {
+            0 => "line 000 café 漢字".to_owned(),
+            27 => "spanned target line 027".to_owned(),
+            _ => format!("ascii line {i:03} payload"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let l27_s = doc.find("spanned target line 027").expect("l27 start");
+    let l27_e = l27_s + "spanned target line 027".len();
+    let spans = vec![Span::new(l27_s, l27_s + 7).bold()];
+    let mut pl = as_paragraphs(&ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, None)).clone();
+    let lh = pl.waiting_ascii().expect("ascii").height;
+    assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (25.5 * lh, 30.5 * lh), 0.0).is_some());
+    let line27_rc = pl.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27").layout.clone();
+
+    register_synthetic_cjk(&mut ts);
+    let e_at = doc.find('é').expect("e acute");
+    doc.replace_range(e_at..e_at + 'é'.len_utf8(), "ê");
+    let shaped_before = ts.shaped;
+    let tl1 = ts.layout_text_owned(&editor_input(&doc, &spans, style), true, 1.0, Some(420.0), Alignment::Start, Some(TextLayout::Paragraphs(pl)));
+    assert_eq!(ts.shaped - shaped_before, 1, "edit after fallback must shape only the edited line");
+    let pl1 = as_paragraphs(&tl1);
+    assert!(pl1.waiting() && count_notdef(&pl1.paragraphs[0].layout) == 0);
+    let l27_after = pl1.resolved_paragraphs().find(|p| p.start_byte() == l27_s && p.end_byte() == l27_e && p.is_shaped()).expect("l27 after");
+    assert!(Rc::ptr_eq(&l27_after.layout, &line27_rc), "boot-ASCII bold span must keep identical Rc<BrokenParagraph>");
 }

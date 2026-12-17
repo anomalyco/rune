@@ -397,11 +397,21 @@ on_each_backend!(
 fn byte_frames_do_not_retain_stale_binds_on(gpu: Gpu) {
     let mut renderer = SurfaceRenderer::new(&gpu.device, rune_gpu::TextureFormat::Rgba8UnormSrgb);
     let surface = NativeSurface::new();
+    let one_shot_native = cfg!(any(target_os = "macos", target_os = "ios"));
     for id in 1..=12u64 {
-        publish(&surface, synthetic(16, 16, id), id, cfg!(any(target_os = "macos", target_os = "ios")));
+        publish(&surface, synthetic(16, 16, id), id, one_shot_native);
         let _ = render_into(&gpu, &mut renderer, &[draw(&surface, [0.0, 0.0, 16.0, 16.0])], (16, 16), rune_gpu::TextureFormat::Rgba8UnormSrgb);
     }
-    assert_eq!(renderer.kept_bind_counts(), vec![0], "one-shot textures must not be retained in Prepared::binds");
+    if one_shot_native {
+        assert_eq!(renderer.kept_bind_counts(), vec![0], "one-shot textures must not be retained in Prepared::binds");
+    } else {
+        // `SurfaceRenderer` pools `Source::Bytes` in a 2-slot `ByteRingPool` in synchronous steady
+        // state (matching `pipeline::byte_ring_tests`), so `Prepared::binds` retains only the
+        // single standby slot across 12 frames and evicts it on `trim_unused`.
+        assert_eq!(renderer.kept_bind_counts(), vec![1], "pooled byte ring must retain only the standby slot's bind group");
+        renderer.trim_unused();
+        assert_eq!(renderer.kept_bind_counts(), vec![0], "trim_unused must evict the standby byte-ring bind group");
+    }
 }
 
 on_each_backend!(

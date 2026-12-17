@@ -68,6 +68,7 @@ fn many_backdrop_blurs_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let bins = Bins::of(&scene);
     assert_eq!(bins.blurs.len(), count, "CPU boot must blur every backdrop blur record");
@@ -107,6 +108,7 @@ fn translucent_backdrop_blur_matches_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints translucent backdrop blur");
@@ -185,6 +187,7 @@ fn scissor_clipped_layer_flattens_and_matches_gpu() {
         Instance::end_layer(),
     ];
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints flat scissor layers");
@@ -252,6 +255,7 @@ fn plus_lighter_overlapping_opaque_rects_match_gpu() {
     let atlas = Atlas::new();
     let images = ImageAtlas::default();
     let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render::layers::register_layer_effects();
     let scene = Scene::new(&instances, &atlas, &images, (w, h), clear).srgb_blend(true);
     let mut cpu_px = vec![0u8; (w * h * 4) as usize];
     paint(&scene, &mut Target::new(&mut cpu_px, w, h), 1).expect("CPU paints PlusLighter layers");
@@ -693,6 +697,156 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
         apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects, present_rects: &p.rects });
         assert_eq!(rects_surface, expected, "painted.rects fallback surface diverged at scroll_y={scroll_y}");
     }
+}
+
+#[test]
+fn damage_hashes_rehash_and_scope_marks_match_across_nested_layers_and_flats() {
+    use super::bin::{BinsScratch, plan_layers};
+    use super::damage::{Flat, hashes, rehash};
+    use super::image_stamps::ImageStamps;
+    use super::raster::Spawn;
+
+    let size = (256u32, 128u32);
+    let build = |inner_red: f32, flat_w: f32| -> Vec<Instance> {
+        let mut cutout = Instance::begin_layer([128.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default());
+        cutout.radii = [160.0, 32.0, 6.0, 10.0];
+        let mut nested_cutout = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+        nested_cutout.radii = [32.0, 32.0, 4.0, 8.0];
+        let mut rounded_flat = rect([0.0, 64.0, flat_w, 64.0], [0.2, 0.4, 0.6, 0.8], NO_CLIP);
+        rounded_flat.radii = [12.0; 4];
+        vec![
+            rect([0.0, 0.0, 256.0, 128.0], [0.08, 0.09, 0.11, 1.0], NO_CLIP),
+            Instance::begin_layer([0.0, 0.0, 128.0, 128.0], NO_CLIP, LayerSpec::default())
+                .turned(std::f32::consts::FRAC_PI_2, [64.0, 64.0]),
+            Instance::begin_layer([8.0, 8.0, 64.0, 64.0], NO_CLIP, LayerSpec::default())
+                .turned(std::f32::consts::FRAC_PI_2, [40.0, 40.0]),
+            rect([12.0, 12.0, 24.0, 24.0], [inner_red, 0.3, 0.2, 1.0], NO_CLIP),
+            nested_cutout,
+            rect([18.0, 18.0, 20.0, 20.0], [0.1, 0.8, 0.4, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            Instance::begin_layer([0.0, 0.0, 64.0, 64.0], NO_CLIP, LayerSpec::default()),
+            rect([4.0, 4.0, 12.0, 12.0], [0.9, 0.9, 0.1, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::begin_layer([0.0, 0.0, 32.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.0, ..LayerSpec::default() }),
+            rect([2.0, 2.0, 8.0, 8.0], [1.0, 0.0, 1.0, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            Instance::end_layer(),
+            cutout,
+            rect([132.0, 4.0, 56.0, 56.0], [0.3, 0.6, 0.9, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            rounded_flat,
+            Instance::begin_layer([64.0, 0.0, 128.0, 64.0], NO_CLIP, LayerSpec { opacity: 0.5, ..LayerSpec::default() }),
+            rect([64.0, 0.0, 128.0, 64.0], [0.4, 0.2, 0.8, 1.0], NO_CLIP),
+            Instance::end_layer(),
+            rect([200.0, 100.0, 18.0, 14.0], [0.95, 0.5, 0.1, 1.0], NO_CLIP),
+            rect([220.0, 8.0, 12.0, 12.0], [0.2, 0.9, 0.9, 1.0], NO_CLIP),
+        ]
+    };
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let base_insts = build(0.7, 192.0);
+    let empty_insts: [Instance; 0] = [];
+    let no_flat_insts = [rect([4.0, 4.0, 12.0, 12.0], [0.5, 0.5, 0.5, 1.0], NO_CLIP)];
+    let mut reused = Bins::default();
+    let mut b_scratch = BinsScratch::default();
+    for insts in [&base_insts[..], &empty_insts[..], &no_flat_insts[..], &base_insts[..]] {
+        let scene = Scene::new(insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+        reused.refill(&scene, &mut b_scratch);
+        let (_, want_scope) = plan_layers(insts, size);
+        let marks = reused.scope.as_slice();
+        assert!(marks.windows(2).all(|w| w[0].0 < w[1].0), "scope marks must stay strictly ascending");
+        assert_eq!(marks.len(), want_scope.len());
+        for idx in 0..=(insts.len() as u32 + 2) {
+            assert_eq!(reused.scope.get(&idx), want_scope.get(&idx), "scope mismatch at {idx}");
+        }
+    }
+    assert!(reused.layers.iter().any(|l| matches!(l.show, Show::InlineCutout(_))));
+    assert!(reused.layers.iter().any(|l| l.show == Show::Render && l.turn.is_some()));
+
+    let base_scene = Scene::new(&base_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let (mut each1, mut out1, mut flats1, mut stamps1) =
+        (Vec::new(), Vec::new(), Vec::<(u32, Flat)>::new(), ImageStamps::default());
+    let (mut each4, mut out4, mut flats4, mut stamps4) =
+        (Vec::new(), Vec::new(), Vec::<(u32, Flat)>::new(), ImageStamps::default());
+    hashes(&base_scene, &reused, &mut each1, &mut out1, &mut flats1, &mut stamps1, &Spawn(1));
+    hashes(&base_scene, &reused, &mut each4, &mut out4, &mut flats4, &mut stamps4, &Spawn(4));
+    assert_eq!(out1, out4);
+    let mut r_scratch = Vec::new();
+    for (t, &want) in out1.iter().enumerate() {
+        assert_eq!(rehash(&base_scene, &reused, &each1, &mut r_scratch, t), want, "rehash tile {t}");
+    }
+
+    // Mutating the rect inside the nested turned-in-turned scope invalidates the outer turned tile
+    // while leaving the disjoint bottom-right tile untouched.
+    let mut_insts = build(0.2, 192.0);
+    let mut_scene = Scene::new(&mut_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let mut_bins = Bins::of(&mut_scene);
+    let (mut meach, mut mout, mut mflats, mut mstamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&mut_scene, &mut_bins, &mut meach, &mut mout, &mut mflats, &mut mstamps, &Spawn(1));
+    assert_ne!(mout[0], out1[0]);
+    assert_eq!(mout[out1.len() - 1], out1[out1.len() - 1]);
+
+    // Growing `rounded_flat` outward keeps tile (1, 2) (covered by its solid span) clean.
+    let grown_insts = build(0.7, 256.0);
+    let grown_scene = Scene::new(&grown_insts, &atlas, &images, size, [0.0, 0.0, 0.0, 1.0]);
+    let grown_bins = Bins::of(&grown_scene);
+    let (mut geach, mut gout, mut gflats, mut gstamps) =
+        (Vec::new(), Vec::new(), Vec::new(), ImageStamps::default());
+    hashes(&grown_scene, &grown_bins, &mut geach, &mut gout, &mut gflats, &mut gstamps, &Spawn(1));
+    assert_eq!(gout[2 * reused.cols as usize + 1], out1[2 * reused.cols as usize + 1]);
+}
+
+#[test]
+fn check_target_rejects_overflowing_strides_and_oversized_dimensions_without_panicking() {
+    use super::bin::{TILE_H, TILE_W};
+    use super::{NeedsGpu, check_target};
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = |w, h| Scene::new(&[], &atlas, &images, (w, h), [0.0; 4]);
+    let mut empty: [u8; 0] = [];
+    let mut small = [0u8; 64];
+
+    assert_eq!(Target::new(&mut empty, u32::MAX, 1).stride, (u32::MAX as usize).saturating_mul(4));
+
+    for (w, h, stride) in [
+        (1, 2, usize::MAX),
+        (1, 2, usize::MAX - 2),
+        (1, 3, (usize::MAX / 2) + 1),
+        (1, 5, (usize::MAX / 4) + 1),
+        (4, 2, 12),
+    ] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::with_stride(&mut small, w, h, stride)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h}) stride={stride}",
+        );
+    }
+    assert_eq!(
+        paint(&scene(1, 3), &mut Target::with_stride(&mut small, 1, 3, (usize::MAX / 2) + 1), 1)
+            .unwrap_err(),
+        NeedsGpu::Target,
+    );
+
+    let over_i32 = (i32::MAX as u32) + 1;
+    let wide_tiles = TILE_W * 65_536;
+    let tall_tiles = TILE_H * 65_536;
+    for (w, h) in [(u32::MAX, 1), (over_i32, 1), (1, over_i32), (0x4000_0001, 1), (wide_tiles, tall_tiles)] {
+        assert_eq!(
+            check_target(&scene(w, h), &Target::new(&mut empty, w, h)),
+            Err(NeedsGpu::Target),
+            "size=({w}, {h})",
+        );
+    }
+
+    assert_eq!(check_target(&scene(0, 0), &Target::new(&mut empty, 0, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut empty, 4, 0)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 0), &Target::new(&mut small[..16], 4, 0)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..31], 4, 2)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::new(&mut small[..32], 4, 2)), Ok(()));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..39], 4, 2, 24)), Err(NeedsGpu::Target));
+    assert_eq!(check_target(&scene(4, 2), &Target::with_stride(&mut small[..40], 4, 2, 24)), Ok(()));
 }
 
 #[path = "paint_mode_tests.rs"]

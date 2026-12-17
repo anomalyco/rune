@@ -13,7 +13,6 @@ mod wgsl;
 use std::hash::Hasher;
 use std::mem::{offset_of, size_of};
 
-use bytemuck::{Pod, Zeroable};
 use rune_core::BlendMode;
 
 pub use gpu::bind_entries;
@@ -28,7 +27,7 @@ pub use wgsl::{WGSL, source};
 pub const LAYER_MOTION_BLUR_PARAM: f32 = 6.0;
 
 /// Maximum total smear displacement magnitude in device pixels.
-pub const MAX_MOTION_BLUR_RADIUS: f32 = 128.0;
+pub use rune_paint::MAX_MOTION_BLUR_RADIUS;
 
 /// Smears shorter than a quarter device pixel are treated as stationary and skip layer isolation.
 pub const MIN_MOTION_BLUR_PX: f32 = 0.25;
@@ -329,7 +328,7 @@ impl LayerMotionBlurDraw {
 
 /// GPU uniform block matching `MotionBlurUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct MotionBlurUniforms {
     /// `[pivot_x, pivot_y, offset_x, offset_y]` in device pixels.
     pub pivot_offset: [f32; 4],
@@ -345,6 +344,7 @@ const _: () = {
     assert!(offset_of!(MotionBlurUniforms, linear) == 16);
     assert!(offset_of!(MotionBlurUniforms, bounds_meta) == 32);
 };
+crate::pod::impl_pod_zeroable!(MotionBlurUniforms { pivot_offset: [f32; 4], linear: [f32; 4], bounds_meta: [f32; 4] });
 
 /// Lazily compiled per-`(format, blend)` composite pipelines and dynamic-offset uniform slab for
 /// shutter motion-blurred layers.

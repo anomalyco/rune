@@ -184,3 +184,120 @@ fn markdown_slots_dispatches_pluggable_slots_and_interactive_tasks() {
     assert!(has_state(task_after, "checked"));
     assert!(!has_state(task_after, "disabled"));
 }
+
+#[test]
+fn markdown_slots_uses_unique_hierarchical_keys_and_caps_depth() {
+    use std::cell::Cell;
+    use std::collections::HashSet;
+
+    fn collect_keys(v: &serde_json::Value, seen: &mut HashSet<String>) {
+        if let Some(k) = v["key"].as_str() {
+            assert!(seen.insert(k.to_owned()), "duplicate element key: {k}");
+        }
+        if let Some(children) = v["children"].as_array() {
+            for c in children {
+                collect_keys(c, seen);
+            }
+        }
+    }
+
+    fn view(doc: &MarkdownDocument, _: &mut Cx<MarkdownDocument>) -> El {
+        MarkdownSlots::new("doc").build(doc)
+    }
+
+    let sep = || MarkdownBlock::ThematicBreak { source: 0..0 };
+    let doc = MarkdownDocument::new(vec![
+        MarkdownBlock::BlockQuote { blocks: (0..1025).map(|_| sep()).collect(), source: 0..0 },
+        MarkdownBlock::BlockQuote { blocks: vec![sep()], source: 0..0 },
+        MarkdownBlock::List {
+            ordered_start: None,
+            items: vec![
+                MarkdownListItem {
+                    task: None,
+                    blocks: (0..33).map(|_| sep()).collect(),
+                    source: 0..0,
+                },
+                MarkdownListItem { task: None, blocks: vec![sep()], source: 0..0 },
+            ],
+            source: 0..0,
+        },
+    ]);
+
+    let mut rt = Runtime::new(doc, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a11y = rt.accessibility_json();
+    let mut seen = HashSet::new();
+    collect_keys(&a11y, &mut seen);
+    for expected in [
+        "doc",
+        "doc-b-0",
+        "doc-b-0-q-0",
+        "doc-b-0-q-1024",
+        "doc-b-1",
+        "doc-b-1-q-0",
+        "doc-b-2",
+        "doc-b-2-li-0",
+        "doc-b-2-li-0-b-0",
+        "doc-b-2-li-0-b-32",
+        "doc-b-2-li-1",
+        "doc-b-2-li-1-b-0",
+    ] {
+        assert!(seen.contains(expected), "missing key: {expected}");
+    }
+
+    // Empty root key leaves the root unkeyed while keeping list-item keys well-formed.
+    let unkeyed = MarkdownSlots::new("").build(&MarkdownDocument::new(vec![sep()]));
+    assert_eq!(unkeyed.key_ref(), None);
+
+    // Recursion stops at `MAX_MARKDOWN_DEPTH` (depths `0..128` render; depth `>= 128` is empty).
+    fn wrap_quotes(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+        for _ in 0..depth {
+            inner = MarkdownBlock::BlockQuote { blocks: vec![inner], source: 0..0 };
+        }
+        inner
+    }
+
+    fn wrap_lists(depth: usize, mut inner: MarkdownBlock) -> MarkdownBlock {
+        for _ in 0..depth {
+            inner = MarkdownBlock::List {
+                ordered_start: None,
+                items: vec![MarkdownListItem { task: None, blocks: vec![inner], source: 0..0 }],
+                source: 0..0,
+            };
+        }
+        inner
+    }
+
+    let leaf = MarkdownBlock::CodeBlock { language: None, code: "ok".into(), source: 0..2 };
+    let hits = Rc::new(Cell::new(0usize));
+    let hits_c = hits.clone();
+    let slots = MarkdownSlots::new("doc").code_slot(move |_| {
+        hits_c.set(hits_c.get() + 1);
+        row()
+    });
+
+    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+        slots::MAX_MARKDOWN_DEPTH - 1,
+        leaf.clone(),
+    )]));
+    assert_eq!(hits.get(), 1);
+
+    hits.set(0);
+    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+        slots::MAX_MARKDOWN_DEPTH,
+        leaf.clone(),
+    )]));
+    assert_eq!(hits.get(), 0);
+
+    let _ = slots.build(&MarkdownDocument::new(vec![wrap_quotes(
+        slots::MAX_MARKDOWN_DEPTH + 16,
+        leaf.clone(),
+    )]));
+    assert_eq!(hits.get(), 0);
+
+    let _ = slots.build(&MarkdownDocument::new(vec![wrap_lists(
+        slots::MAX_MARKDOWN_DEPTH,
+        leaf,
+    )]));
+    assert_eq!(hits.get(), 0);
+}

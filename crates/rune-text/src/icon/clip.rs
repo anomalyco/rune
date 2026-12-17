@@ -18,7 +18,7 @@ mod bounds;
 
 use std::collections::HashMap;
 
-use zeno::{Fill, Point, Transform};
+use rune_svg::{Fill, Point, Transform};
 
 use super::area;
 use super::convex;
@@ -233,6 +233,19 @@ fn is_shape_tag(tag: &str) -> bool {
 pub(super) fn mul_mask(dst: &mut [u8], mask: &[u8]) {
     for (d, &m) in dst.iter_mut().zip(mask) {
         *d = ((*d as u32 * m as u32 + 127) / 255) as u8;
+    }
+}
+
+/// Multiplies `dst` in-place by `mask` over the half-open rectangle `[x0, y0, x1, y1]`
+/// within a row-major buffer of width `stride`.
+pub(super) fn mul_mask_rect(dst: &mut [u8], mask: &[u8], stride: usize, rect: [u32; 4]) {
+    let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        for (d, &m) in dst[start..end].iter_mut().zip(&mask[start..end]) {
+            *d = ((*d as u32 * m as u32 + 127) / 255) as u8;
+        }
     }
 }
 

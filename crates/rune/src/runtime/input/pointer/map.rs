@@ -264,8 +264,8 @@ impl RuntimeCore {
     /// Dispatches a touch event whose coordinates have already been mapped to `Option<(f32, f32)>`.
     ///
     /// Off-plane starts and moves are ignored (`false`). Off-plane ends or cancellations cancel
-    /// any active touch at its last mapped position so touch capture never sticks and never fires
-    /// a spurious tap.
+    /// that finger at its last mapped position when it is currently tracked so touch capture never
+    /// sticks and never fires a spurious tap, while untracked off-plane lifts stay ignored.
     pub(crate) fn dispatch_mapped_touch(
         &mut self,
         app: &mut dyn AppDriver,
@@ -279,10 +279,19 @@ impl RuntimeCore {
             self.touch_with_pointer(app, id, phase, vx, vy, time, pointer);
             return true;
         }
-        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) && self.touching() {
-            let (lx, ly) = self.pointer.touch.raw.last_window_pos(id).or_else(|| self.pointer()).unwrap_or((0.0, 0.0));
-            self.touch_with_pointer(app, id, TouchPhase::Cancelled, lx, ly, time, pointer);
-            return true;
+        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            let raw_pos = self.pointer.touch.raw.last_window_pos(id);
+            let tracked = raw_pos.is_some()
+                || self.pointer.gesture_arena.has_contact(id)
+                || self.pointer.touch.state().has_contact(id);
+            if tracked {
+                let (lx, ly) = raw_pos
+                    .or_else(|| self.pointer.touch.state().contact_pos(id))
+                    .or_else(|| self.pointer())
+                    .unwrap_or((0.0, 0.0));
+                self.touch_with_pointer(app, id, TouchPhase::Cancelled, lx, ly, time, pointer);
+                return true;
+            }
         }
         false
     }

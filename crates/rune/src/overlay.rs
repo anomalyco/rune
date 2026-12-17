@@ -475,6 +475,7 @@ pub(in crate::overlay) struct OverlayCore {
     gpu: Option<Arc<Gpu>>,
     gpu_pool: Rc<RefCell<Weak<Gpu>>>,
     rest: crate::window::Rest,
+    pub(in crate::overlay) rest_after: Duration,
     retire: Retire,
     dark: bool,
     dirty: bool,
@@ -652,6 +653,8 @@ pub(in crate::overlay) struct OverlayCore {
     pub(in crate::overlay) test_layer_can_present: Option<bool>,
     #[cfg(test)]
     test_window_backing: bool,
+    #[cfg(test)]
+    test_window_drag_fail: bool,
     #[cfg(test)]
     test_window_drags: u32,
     #[cfg(test)]

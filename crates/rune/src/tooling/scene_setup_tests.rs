@@ -304,7 +304,7 @@ fn headless_scene_snap_and_script_focus_key_end_to_end() {
     assert_eq!(find_el(&htree, "toolbar-1")["opacity"].as_f64(), Some(1.0));
     assert_eq!(find_el(&htree, "badge-1")["opacity"].as_f64(), Some(1.0));
     // Verify the green toolbar inside row-1 (y = 40..80, x = 0..24) actually rendered in the PNG.
-    let himg = ::image::open(&hover_snap).unwrap().into_rgba8();
+    let himg = crate::tooling::test_png::open(&hover_snap).unwrap();
     let px = himg.get_pixel(12, 52).0;
     assert!(px[1] > px[0] + 40 && px[1] > px[2] + 40, "hovered row-1 toolbar rendered green: {px:?}");
 

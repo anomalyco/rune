@@ -1,7 +1,9 @@
 //! Shared D3D12-to-D3D11 drag render targets and the bounded capacited ring that owns them.
 
 use rune_gpu::d3d11_interop::{SharedRenderTarget, create_shared_render_target, d3d12_device_luid};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+#[cfg(test)]
+use rune_gpu::win_com::DXGI_FORMAT;
+use rune_gpu::win_com::{D3D12_RESOURCE_STATE_COMMON, ID3D11Texture2D};
 
 use super::{DragDevice, RING_SLOTS, dxgi_format_for, grow_capacity};
 
@@ -15,7 +17,7 @@ pub(crate) struct SharedDragTarget {
     pub(crate) size: (u32, u32),
     pub(crate) format: rune_gpu::TextureFormat,
     #[cfg(test)]
-    pub(in crate::window::win32::resize_sync) dxgi_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    pub(in crate::window::win32::resize_sync) dxgi_format: DXGI_FORMAT,
 }
 
 impl SharedDragTarget {
@@ -45,24 +47,11 @@ impl SharedDragTarget {
                 | rune_gpu::TextureUsages::COPY_DST,
             view_formats: &[],
         };
-        // SAFETY: `resource12` is a single-mip, single-sample 2D texture created on `device`'s
-        // raw D3D12 device with matching `size` and `format`, starting in `COMMON` (which wgpu's
-        // DX12 backend models as `TextureUses::PRESENT`).
-        let wgpu_texture = unsafe {
-            let hal = rune_gpu::hal::dx12::Device::texture_from_raw(
-                resource12,
-                desc.format,
-                desc.dimension,
-                desc.size,
-                desc.mip_level_count,
-                desc.sample_count,
-            );
-            device.create_texture_from_hal::<rune_gpu::hal::api::Dx12>(
-                hal,
-                &desc,
-                rune_gpu::TextureUses::PRESENT,
-            )
-        };
+        let wgpu_texture = device.texture_from_d3d12(
+            resource12,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+        );
         let view = wgpu_texture.create_view(&rune_gpu::TextureViewDescriptor::default());
         Ok(Self {
             wgpu_texture,

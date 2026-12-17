@@ -316,11 +316,18 @@ impl RuntimeCore {
                 one.pressing = pressing;
                 self.dispatch_link_hover(app, &path, url.as_deref(), rect, one)
             }
+            Action::TextHoverOffset(path, offset, pressing) => {
+                one.pressing = pressing;
+                self.dispatch_text_hover_offset(app, &path, offset, one)
+            }
             Action::SecondaryPress(path, point, clicks) => {
-                let Some(n) = self.node(&path).filter(|n| !self.is_exiting(n.id)) else {
+                let Some(i) = self
+                    .node_index(&path)
+                    .filter(|&i| !self.is_exiting(self.tree.nodes[i].id) && !self.node_disabled(i))
+                else {
                     return false;
                 };
-                if let Some(f) = n.handlers.on_secondary_press.clone() {
+                if let Some(f) = self.tree.nodes[i].handlers.on_secondary_press.clone() {
                     log_event!(self, "secondary press {path}");
                     one.press_clicks = clicks;
                     f(app.states(), point, one);
@@ -431,7 +438,7 @@ impl RuntimeCore {
             }
             Action::Files(event) => self.run_files(app, event, one),
             Action::AppDrag(event) => self.run_app_drag(app, *event, one),
-            Action::Key { ev, repeat, stage } => {
+            Action::Key { ev, repeat, stage, ime_commit } => {
                 if self.kbd.held_gate(None, Some(&ev.key), repeat) {
                     self.kbd.note_key_consumed(false);
                     return false;
@@ -441,6 +448,8 @@ impl RuntimeCore {
                 }
                 let outcome = if stage {
                     self.route_stage_key(app, &ev, one)
+                } else if ime_commit {
+                    self.route_key_with_cause(app, &ev, repeat, crate::InputCause::ImeCommit, one)
                 } else {
                     self.route_key(app, &ev, repeat, one)
                 };

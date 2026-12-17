@@ -248,8 +248,8 @@ fn manifest_declares_opt_in_exr_feature_and_forwards_from_rune() {
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:image", "image?/exr"]"#),
-        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:image\", \"image?/exr\"]`"
+        image_manifest.lines().any(|l| l.trim() == r#"exr = ["dep:rune-exr"]"#),
+        "rune-image Cargo.toml must declare opt-in `exr = [\"dep:rune-exr\"]`"
     );
     assert!(
         rune_manifest.lines().any(|l| l.trim() == r#"exr = ["rune-image/exr"]"#),
@@ -283,18 +283,14 @@ fn exr_bytes_error_cleanly_when_feature_disabled() {
 #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn decode_rgba32f_exr_roundtrip_srgb_and_nan_inf_clamping() {
-    use ::image::{DynamicImage, ImageFormat, Rgba, Rgba32FImage};
-    use std::io::Cursor;
-
-    let mut src = Rgba32FImage::new(4, 1);
-    src.put_pixel(0, 0, Rgba([0.0, 0.0, 0.0, 1.0]));
-    src.put_pixel(1, 0, Rgba([0.5, 0.5, 0.5, 1.0]));
-    src.put_pixel(2, 0, Rgba([2.5, -0.5, 1.0, 1.0]));
-    src.put_pixel(3, 0, Rgba([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]));
-
-    let mut exr_bytes = Vec::new();
-    DynamicImage::ImageRgba32F(src)
-        .write_to(&mut Cursor::new(&mut exr_bytes), ImageFormat::OpenExr)
+    let pixels: [[f32; 4]; 4] = [
+        [0.0, 0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.5, 1.0],
+        [2.5, -0.5, 1.0, 1.0],
+        [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+    ];
+    let flat: Vec<f32> = pixels.into_iter().flatten().collect();
+    let exr_bytes = rune_exr::encode_rgba_f32(4, 1, &flat, rune_exr::Compression::Zip)
         .expect("encode RGBA32F EXR");
     assert!(is_exr(&exr_bytes));
 
@@ -317,17 +313,15 @@ fn decode_rgba32f_exr_roundtrip_srgb_and_nan_inf_clamping() {
 #[cfg(all(feature = "exr", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[test]
 fn decode_rgb32f_exr_defaults_alpha_to_opaque() {
-    use ::image::{DynamicImage, ImageFormat, Rgb, Rgb32FImage};
-    use std::io::Cursor;
-
-    let mut src = Rgb32FImage::new(2, 1);
-    src.put_pixel(0, 0, Rgb([0.5, 0.0, 1.0]));
-    src.put_pixel(1, 0, Rgb([f32::NAN, 4.0, -2.0]));
-
-    let mut exr_bytes = Vec::new();
-    DynamicImage::ImageRgb32F(src)
-        .write_to(&mut Cursor::new(&mut exr_bytes), ImageFormat::OpenExr)
-        .expect("encode RGB32F EXR");
+    let pixels: [[f32; 3]; 2] = [[0.5, 0.0, 1.0], [f32::NAN, 4.0, -2.0]];
+    let flat: Vec<f32> = pixels.into_iter().flatten().collect();
+    let exr_bytes = rune_exr::encode_rgb_f32_with_options(
+        2,
+        1,
+        &flat,
+        &rune_exr::EncodeOptions::default(),
+    )
+    .expect("encode RGB32F EXR");
 
     let decoded = crate::decode(&exr_bytes).expect("decode RGB32F EXR");
     assert_eq!((decoded.mips[0].width, decoded.mips[0].height), (2, 1));

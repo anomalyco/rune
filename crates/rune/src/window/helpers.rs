@@ -44,10 +44,18 @@ pub(crate) fn screen_origin_from_position(
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "ios", target_os = "android")))]
 pub(crate) fn screen_origin_for(window: &Window, inner: (i32, i32)) -> (f32, f32) {
-    let o = window
-        .primary_monitor()
-        .map_or(winit::dpi::PhysicalPosition::new(0, 0), |m| m.position());
-    screen_origin_from_position(inner, (o.x, o.y), window.scale_factor())
+    // The primary monitor's top-left is always (0, 0) in Win32 virtual-screen coordinates; skip
+    // `primary_monitor()` (`GetMonitorInfoW` / `GetDpiForMonitor` / `EnumDisplaySettingsExW`).
+    #[cfg(target_os = "windows")]
+    let primary = (0, 0);
+    #[cfg(not(target_os = "windows"))]
+    let primary = {
+        let o = window
+            .primary_monitor()
+            .map_or(winit::dpi::PhysicalPosition::new(0, 0), |m| m.position());
+        (o.x, o.y)
+    };
+    screen_origin_from_position(inner, primary, window.scale_factor())
 }
 
 /// A window's content top-left in points from the primary display's top-left (see
@@ -162,6 +170,7 @@ pub(crate) fn touch_core_at(rt: &mut RuntimeCore, app: &mut dyn AppDriver, touch
         ),
         None => crate::platform::win32::touch_input::current_touch_telemetry(
             touch.id,
+            phase,
             fallback_pressure,
             rt.input_scale(),
         ),

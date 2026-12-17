@@ -185,3 +185,71 @@ fn urgent_admission_bypasses_ambient_and_low_power_caps_once_then_returns_to_cap
     let t2 = t0 + period_120 * 2;
     assert_eq!(core.claim(Some(t2 + period_120), t2), Opportunity::Wait);
 }
+
+#[test]
+fn display_link_normalizes_zero_and_handles_max_period() {
+    let t0 = rune_core::time::now();
+    let zero = DisplayLinkCore::new(Duration::ZERO);
+    assert_eq!(zero.hw_period(), LOW_POWER_FRAME);
+    assert_eq!(zero.frame_period(), LOW_POWER_FRAME);
+    assert!(zero.refresh_hz().is_finite());
+
+    let mut max = DisplayLinkCore::new(Duration::MAX);
+    assert_eq!(max.tick_after(t0), t0);
+    let t1 = t0 + Duration::from_millis(16);
+    let t2 = t0 + Duration::from_millis(32);
+    let _ = max.start();
+    assert_eq!(max.claim(Some(t1), t0), Opportunity::Tick(t1));
+    max.presented(t0 + Duration::from_millis(1));
+    assert_eq!(
+        max.claim_with_skip(Some(t2), false, t1),
+        (Opportunity::Wait, Some(PacingSkip::TargetGap))
+    );
+    assert!(!max.defers_start(t1));
+    assert!(!rested(Some(t0), Some(t0), t1, Duration::MAX));
+    assert!(tick_is_fresh(
+        Duration::from_millis(1),
+        Duration::MAX / 2,
+        Duration::MAX,
+        true,
+    ));
+    assert!(!tick_is_fresh(
+        Duration::MAX,
+        Duration::MAX,
+        Duration::MAX,
+        true,
+    ));
+    max.note_submitted(1, t1, Duration::from_millis(1));
+    max.note_presented(1, Some(t2));
+    assert_eq!(max.drain().phase(), DrainPhase::default());
+    assert_eq!(max.drain().min_seen_lag(), Some(Duration::from_millis(16)));
+    let mut drain = PresentDrain::new();
+    assert_eq!(
+        drain.on_tick_opportunity(Some(t0), t1, Duration::MAX, false, false),
+        TickDecision::Draw
+    );
+    assert_eq!(
+        drain.on_tick_opportunity(Some(t0), t1, Duration::MAX / 6, false, false),
+        TickDecision::Draw
+    );
+}
+
+#[test]
+fn ios_target_pacer_guards_invalid_and_large_targets() {
+    use crate::pacing::ios::{MAX_TARGET_LEAD_SECS, TargetPacer};
+
+    let t0 = rune_core::time::now();
+    let mut pacer = TargetPacer::default();
+    let nan = pacer.next_target(t0, 1.0, Some(f64::NAN));
+    assert_eq!(nan.target, t0);
+    assert!(!nan.from_display_link);
+    let inf = pacer.next_target(t0, 1.0, Some(f64::INFINITY));
+    assert_eq!(inf.target, t0);
+    assert!(!inf.from_display_link);
+    let huge = pacer.next_target(t0, 1.0, Some(1e300));
+    assert!(huge.from_display_link);
+    assert_eq!(
+        huge.target,
+        t0 + Duration::from_secs_f64(MAX_TARGET_LEAD_SECS)
+    );
+}

@@ -49,18 +49,16 @@ mod native {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
 
-    use block2::{Block, RcBlock};
-    use objc2::rc::autoreleasepool;
-    use objc2::runtime::{AnyClass, AnyObject, NSObject, NSObjectProtocol};
-    use objc2::{MainThreadMarker, msg_send};
-    use objc2_foundation::{
-        NSArray, NSData, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions, NSNull,
-        NSNumber, NSString,
+    use rune_objc::foundation::{
+        NSArray, NSData, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
+        NSNumber, NSObject, NSThread,
     };
+    use rune_objc::{AnyObject, Block, RcBlock, autoreleasepool, class, lookup_class, msg_send};
 
     use crate::app::remote_notification::{
         self, RemoteNotificationCompletion, RemoteNotificationFetchResult,
     };
+    use crate::platform::ios::host::objc::{downcast_ref, is_kind_of, read_nsstring_if_kind};
     use crate::platform::main_queue;
 
     use super::{EMPTY_PAYLOAD_JSON, normalize_error_message, normalize_payload_json_owned};
@@ -92,7 +90,7 @@ mod native {
     /// queue automatically. Results arrive asynchronously at
     /// [`crate::App::on_remote_notification_token`].
     pub fn register_remote_notifications() {
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             register_remote_notifications_on_main();
         } else {
             main_queue::on_main(register_remote_notifications_on_main);
@@ -103,8 +101,8 @@ mod native {
         // SAFETY: called on UIKit's main thread inside an autorelease pool;
         // `UIApplication.sharedApplication.registerForRemoteNotifications` takes no arguments and
         // returns void.
-        autoreleasepool(|_| unsafe {
-            let Some(app_cls) = AnyClass::get(c"UIApplication") else {
+        autoreleasepool(|| unsafe {
+            let Some(app_cls) = lookup_class(c"UIApplication") else {
                 return;
             };
             let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
@@ -142,12 +140,13 @@ mod native {
 
     /// Converts an Objective-C object to its `[obj description]` string.
     fn object_description(obj: &AnyObject) -> String {
-        if let Some(s) = obj.downcast_ref::<NSString>() {
-            return s.to_string();
+        // SAFETY: `obj` is a live Foundation object.
+        if let Some(s) = unsafe { read_nsstring_if_kind(obj) } {
+            return s;
         }
-        obj.downcast_ref::<NSObject>()
-            .and_then(|ns_obj| ns_obj.description().downcast::<NSString>().ok())
-            .map(|s| s.to_string())
+        // SAFETY: `obj` is a live Foundation object.
+        unsafe { downcast_ref::<NSObject>(obj, class!(NSObject)) }
+            .map(|ns_obj| ns_obj.description().to_string_utf8())
             .unwrap_or_default()
     }
 
@@ -176,42 +175,50 @@ mod native {
     /// values (such as `NSDate`, `NSData`, or `NSURL`) rejected by `NSJSONSerialization`.
     fn write_ns_object_json(obj: &AnyObject, depth: usize, out: &mut String) {
         use std::fmt::Write as _;
-        if depth >= MAX_JSON_DEPTH || obj.downcast_ref::<NSNull>().is_some() {
+        // SAFETY: `obj` is a live Foundation object.
+        if depth >= MAX_JSON_DEPTH || unsafe { is_kind_of(obj, class!(NSNull)) } {
             out.push_str("null");
             return;
         }
-        if let Some(s) = obj.downcast_ref::<NSString>() {
-            push_json_str(out, &s.to_string());
+        // SAFETY: `obj` is a live Foundation object.
+        if let Some(s) = unsafe { read_nsstring_if_kind(obj) } {
+            push_json_str(out, &s);
             return;
         }
-        if let Some(num) = obj.downcast_ref::<NSNumber>() {
-            let yes_num = NSNumber::numberWithBool(true);
+        // SAFETY: `obj` is a live Foundation object.
+        if let Some(num) = unsafe { downcast_ref::<NSNumber>(obj, class!(NSNumber)) } {
+            let yes_num = NSNumber::new_bool(true);
             if ptr::eq(num, &*yes_num) {
                 out.push_str("true");
                 return;
             }
-            let no_num = NSNumber::numberWithBool(false);
+            let no_num = NSNumber::new_bool(false);
             if ptr::eq(num, &*no_num) {
                 out.push_str("false");
                 return;
             }
-            // SAFETY: `NSValue::objCType` returns a non-null, NUL-terminated C type-encoding
-            // string valid for the lifetime of `num`.
-            let tag = unsafe { CStr::from_ptr(num.objCType().as_ptr()) }
-                .to_bytes()
-                .first()
-                .copied()
-                .unwrap_or(0);
+            let objc_type = num.objc_type();
+            let tag = if objc_type.is_null() {
+                0
+            } else {
+                // SAFETY: `NSValue::objc_type` returns a NUL-terminated C type-encoding string
+                // valid for the lifetime of `num`.
+                unsafe { CStr::from_ptr(objc_type) }
+                    .to_bytes()
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+            };
             match tag {
-                b'B' => out.push_str(if num.boolValue() { "true" } else { "false" }),
+                b'B' => out.push_str(if num.bool_value() { "true" } else { "false" }),
                 b'c' | b's' | b'i' | b'l' | b'q' => {
-                    write!(out, "{}", num.longLongValue()).ok();
+                    write!(out, "{}", num.long_long_value()).ok();
                 }
                 b'C' | b'S' | b'I' | b'L' | b'Q' => {
-                    write!(out, "{}", num.unsignedLongLongValue()).ok();
+                    write!(out, "{}", num.unsigned_long_long_value()).ok();
                 }
                 _ => {
-                    let v = num.doubleValue();
+                    let v = num.double_value();
                     if v.is_finite() {
                         let start = out.len();
                         write!(out, "{v}").ok();
@@ -225,25 +232,30 @@ mod native {
             }
             return;
         }
-        if let Some(arr) = obj.downcast_ref::<NSArray>() {
+        // SAFETY: `obj` is a live Foundation object.
+        if let Some(arr) = unsafe { downcast_ref::<NSArray>(obj, class!(NSArray)) } {
             let count = arr.count();
             out.push('[');
             for idx in 0..count {
                 if idx > 0 {
                     out.push(',');
                 }
-                let item = arr.objectAtIndex(idx);
-                write_ns_object_json(&item, depth + 1, out);
+                match arr.object_at_index(idx) {
+                    Some(item) => write_ns_object_json(&item, depth + 1, out),
+                    None => out.push_str("null"),
+                }
             }
             out.push(']');
             return;
         }
-        if let Some(dict) = obj.downcast_ref::<NSDictionary>() {
-            let keys = dict.allKeys();
+        // SAFETY: `obj` is a live Foundation object.
+        if let Some(dict) = unsafe { downcast_ref::<NSDictionary>(obj, class!(NSDictionary)) } {
+            let keys = dict.all_keys();
             let mut entries = std::collections::BTreeMap::new();
             for idx in 0..keys.count() {
-                let key = keys.objectAtIndex(idx);
-                entries.insert(object_description(&key), idx);
+                if let Some(key) = keys.object_at_index(idx) {
+                    entries.insert(object_description(&key), idx);
+                }
             }
             out.push('{');
             for (pos, (key_str, idx)) in entries.into_iter().enumerate() {
@@ -252,8 +264,11 @@ mod native {
                 }
                 push_json_str(out, &key_str);
                 out.push(':');
-                let key = keys.objectAtIndex(idx);
-                match dict.objectForKey(&key) {
+                let val = keys.object_at_index(idx).and_then(|key| {
+                    // SAFETY: `key` is a live retained key from `dict.all_keys()`.
+                    unsafe { dict.object_for_key(key.as_ptr()) }
+                });
+                match val {
                     Some(v) => write_ns_object_json(&v, depth + 1, out),
                     None => out.push_str("null"),
                 }
@@ -274,9 +289,9 @@ mod native {
         // `dataWithJSONObject:options:error:` so Foundation never throws
         // `NSInvalidArgumentException`.
         let serialized = unsafe {
-            NSJSONSerialization::isValidJSONObject(user_info)
+            NSJSONSerialization::is_valid_json_object(user_info)
                 .then(|| {
-                    NSJSONSerialization::dataWithJSONObject_options_error(
+                    NSJSONSerialization::data_with_json_object(
                         user_info,
                         NSJSONWritingOptions::empty(),
                     )
@@ -287,7 +302,8 @@ mod native {
         if let Some(data) = serialized {
             return normalize_payload_json_owned(data.to_vec());
         }
-        if user_info.downcast_ref::<NSDictionary>().is_none() {
+        // SAFETY: `user_info` is a live Foundation object.
+        if unsafe { !is_kind_of(user_info, class!(NSDictionary)) } {
             return EMPTY_PAYLOAD_JSON.to_owned();
         }
         let mut out = String::with_capacity(128);
@@ -316,7 +332,7 @@ mod native {
         let send_block = SendFetchBlock(copied);
         RemoteNotificationCompletion::new(move |result| {
             let raw = result.to_raw_uikit();
-            if MainThreadMarker::new().is_some() {
+            if NSThread::is_main_thread() {
                 let caught = catch_unwind(AssertUnwindSafe(move || {
                     send_block.call(raw);
                 }));
@@ -337,13 +353,16 @@ mod native {
     /// `device_token` must be null or a live `NSData *` passed by UIKit on the main thread.
     pub(in crate::platform::ios) unsafe fn did_register_device_token(device_token: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            let bytes = autoreleasepool(|_| {
+            let bytes = autoreleasepool(|| {
                 // SAFETY: caller guarantees `device_token` is null or a live `NSData *` on the
                 // main thread, valid for this autorelease pool.
-                unsafe { device_token.as_ref() }
-                    .and_then(|obj| obj.downcast_ref::<NSData>())
-                    .map(NSData::to_vec)
-                    .unwrap_or_default()
+                unsafe {
+                    device_token
+                        .as_ref()
+                        .and_then(|obj| downcast_ref::<NSData>(obj, class!(NSData)))
+                }
+                .map(NSData::to_vec)
+                .unwrap_or_default()
             });
             let _accepted = remote_notification::try_receive_token(Ok(bytes));
         }));
@@ -358,12 +377,15 @@ mod native {
     /// `error` must be null or a live `NSError *` passed by UIKit on the main thread.
     pub(in crate::platform::ios) unsafe fn did_fail_to_register(error: *mut AnyObject) {
         let caught = catch_unwind(AssertUnwindSafe(|| {
-            let message = autoreleasepool(|_| {
+            let message = autoreleasepool(|| {
                 // SAFETY: caller guarantees `error` is null or a live `NSError *` on the main
                 // thread, valid for this autorelease pool.
-                let desc = unsafe { error.as_ref() }
-                    .and_then(|obj| obj.downcast_ref::<NSError>())
-                    .map(|err| err.localizedDescription().to_string());
+                let desc = unsafe {
+                    error
+                        .as_ref()
+                        .and_then(|obj| downcast_ref::<NSError>(obj, class!(NSError)))
+                }
+                .map(|err| err.localized_description().to_string_utf8());
                 normalize_error_message(desc.as_deref())
             });
             let _accepted = remote_notification::try_receive_token(Err(message));
@@ -387,7 +409,7 @@ mod native {
         // SAFETY: caller guarantees `completion_handler` matches the UIKit block ABI (or is null).
         let completion = unsafe { wrap_fetch_completion(completion_handler) };
         let caught = catch_unwind(AssertUnwindSafe(move || {
-            let payload_json = autoreleasepool(|_| {
+            let payload_json = autoreleasepool(|| {
                 // SAFETY: caller guarantees `user_info` is null or a live `NSDictionary *` on the
                 // main thread, valid for this autorelease pool.
                 unsafe { user_info.as_ref() }

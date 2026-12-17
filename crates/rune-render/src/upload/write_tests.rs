@@ -8,10 +8,10 @@ use crate::{Instance, KIND_IMAGE, KIND_RECT, NO_CLIP, shader_consts};
 
 use super::flush::{WideWriteStats, flush_wide_with_compact};
 use super::super::{
-    GlobalsWritePlan, NATIVE_WIDE_HOLE_COALESCE_MAX, WASM_WIDE_COALESCE_MAX_SKIPPED,
-    WASM_WIDE_HOLE_COALESCE_MAX, WIDE_COALESCE_MAX_SKIPPED, WIDE_HOLE_COALESCE_MAX,
-    for_each_excluding_coalesced, plan_globals_write,
+    NATIVE_WIDE_HOLE_COALESCE_MAX, WASM_WIDE_COALESCE_MAX_SKIPPED, WASM_WIDE_HOLE_COALESCE_MAX,
+    WIDE_COALESCE_MAX_SKIPPED, WIDE_HOLE_COALESCE_MAX, for_each_excluding_coalesced,
 };
+use super::{GlobalsWritePlan, plan_globals_write};
 
 fn collect(span: Range<usize>, excluded: &[Range<u32>], max_hole: usize) -> Vec<Range<usize>> {
     let mut out = Vec::new();

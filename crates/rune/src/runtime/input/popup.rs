@@ -294,6 +294,7 @@ impl RuntimeCore {
     }
 
     #[cfg(any(feature = "json", target_arch = "wasm32", test))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn popup_json(&self) -> Option<serde_json::Value> {
         let request = self.host.popups.front()?;
         let mut v = request.menu.to_json();

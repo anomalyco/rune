@@ -15,8 +15,8 @@ use crate::controls::text_input::{field_shell, kit_rich_style};
 use crate::controls::time_field::field_look_setters;
 use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler, NumberFieldWiring};
 pub use crate::headless::{
-    CodecDraft, FixedDecimalCodec, Int64Codec, NumberFieldCodec, NumberFieldScrubTextHandler, NumberFieldState,
-    NumberFieldTextHandler, ScrubPhase, Uint64Codec,
+    CodecDraft, DecimalSymbols, FixedDecimalCodec, Int64Codec, NumberFieldCodec,
+    NumberFieldScrubTextHandler, NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
 };
 use crate::{Kit, State, glyphs, headless};
 
@@ -141,6 +141,11 @@ impl NumberField {
         /// Whether clearing the field produces `None` (default `true`, distinct from `Some(0.0)`).
         /// When `false`, committing an empty field restores the last accepted value.
         pub fn allow_empty(allow: bool);
+        /// When `true`, committing an invalid, disallowed-empty, out-of-bounds, excess-decimals,
+        /// or non-committable intermediate (`"-"`, `"."`) draft on blur or `Enter` keeps the
+        /// user's text untouched and marks the field invalid instead of clamping or reverting.
+        /// Default `false`.
+        pub fn preserve_invalid_draft(preserve: bool);
         /// Sets the decimal separator character used when formatting, stepping, scrubbing, and
         /// committing, while accepting either the configured separator or `'.'` (at most one total)
         /// during draft and commit parsing. Default `'.'`.
@@ -151,6 +156,14 @@ impl NumberField {
         /// [`Self::decimal_separator`] and `'.'`, without changing formatted output (for example,
         /// accepting `','` from European/Turkish numpads while keeping canonical `'.'` formatting).
         pub fn alternate_decimal_separator(sep: char);
+        /// Sets the optional thousands-grouping separator formatted on commit, step, scrub, and
+        /// idle sync, and accepted during input (default `None`).
+        pub fn grouping_separator(sep: Option<char>);
+        /// Applies both decimal and thousands-grouping separators from `symbols`.
+        pub fn decimal_symbols(symbols: DecimalSymbols);
+        /// Derives decimal and thousands-grouping separators from a BCP 47 or POSIX locale tag via
+        /// [`DecimalSymbols::from_locale`].
+        pub fn locale(locale: &str);
         /// Binds a canonical external numeric value over the app-owned [`NumberFieldState`]: renders
         /// `value` while unfocused and not scrubbing, and lazily syncs state before focus, edit, step,
         /// scrub, or assistive updates without overwriting active drafts.
@@ -169,6 +182,18 @@ impl NumberField {
         pub fn invalid(invalid: bool);
         /// Keeps focus, caret, and navigation while refusing edits, stepping, and clearing.
         pub fn read_only(read_only: bool);
+        /// Marks the inner spinbutton as required before submitting (`aria-required`,
+        /// [`El::required`](rune::El::required)). Unset by default.
+        pub fn required(required: bool);
+        /// Length budget with explicit counting unit and enforcement scope
+        /// ([`El::input_budget`](rune::El::input_budget)).
+        pub fn input_budget(budget: rune::InputBudget);
+        /// Virtual keyboard layout and input mode hint ([`El::input_mode`](rune::El::input_mode)).
+        pub fn input_mode(mode: rune::InputMode);
+        /// Browser and OS autofill hint ([`El::autofill`](rune::El::autofill), HTML `autocomplete`).
+        pub fn autofill(hint: rune::Autofill);
+        /// Text direction of the inner editor ([`El::dir`](rune::El::dir)).
+        pub fn dir(dir: rune::Direction);
         /// Enables sideways pointer scrubbing (default `false`).
         ///
         /// When a non-empty [`Self::prefix`] is set, dragging the prefix sideways adjusts the value
@@ -393,7 +418,7 @@ impl NumberField {
 
         let pr = if self.stepper { 4.0 } else { m.padding_x };
         let mut box_el = row().role("textbox").h(height).pr(pr).gap(6.0).child(value_row);
-        box_el = match self.width {
+        box_el = match crate::controls::sanitize_opt_width(self.width, Some(160.0)) {
             Some(w) => box_el.w(w),
             None => box_el.w_full(),
         };
@@ -488,3 +513,7 @@ mod codec_tests;
 #[cfg(test)]
 #[path = "controlled_tests.rs"]
 mod controlled_tests;
+
+#[cfg(test)]
+#[path = "locale_tests.rs"]
+mod locale_tests;

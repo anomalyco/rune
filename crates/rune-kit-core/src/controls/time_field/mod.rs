@@ -11,7 +11,7 @@ pub(crate) mod picker;
 pub(crate) mod segment_ui;
 
 use rune::{Color, El, TextStyle, row};
-use rune_headless::{DatePickerPopover, TimeSegment};
+use rune_headless::DatePickerPopover;
 
 use self::picker::{BindPopover, wrap_styled_picker_popover};
 use self::segment_ui::{SegmentLook, field_colors_and_height, leading_icon, time_separator_el};
@@ -20,8 +20,8 @@ use crate::{Kit, State, glyphs};
 
 pub use date_time::DateTimeField;
 pub use rune_headless::{
-    DateOrder, DateTimeFieldState, DateTimeValue, DateValue, HourCycle, ParseDateTimeError, TimeFieldState, TimeValue,
-    Weekday,
+    DateFieldFormat, DateOrder, DateSep, DateTimeFieldState, DateTimeSegment, DateTimeValue,
+    DateValue, HourCycle, ParseDateTimeError, TimeFieldState, TimeSegment, TimeValue, Weekday,
 };
 
 /// Shared `Kit` presentation and accessibility state for [`TimeField`], [`DateTimeField`], and
@@ -33,6 +33,7 @@ pub(crate) struct SegmentedFieldChrome {
     pub(crate) style: Option<TextStyle>,
     pub(crate) height: Option<f32>,
     pub(crate) width: Option<f32>,
+    default_width: f32,
     pub(crate) plain: bool,
     pub(crate) invalid: bool,
     pub(crate) read_only: bool,
@@ -95,6 +96,7 @@ impl SegmentedFieldChrome {
             style: None,
             height: None,
             width: Some(default_width),
+            default_width,
             plain: false,
             invalid: false,
             read_only: false,
@@ -117,7 +119,8 @@ impl SegmentedFieldChrome {
         let m = k.field_metrics();
         let pr = if has_picker { 4.0 } else { m.padding_x };
         let mut container = row().h(height).pl(m.padding_x).pr(pr).gap(6.0).center_y();
-        container = match self.width {
+        let resolved_w = crate::controls::sanitize_opt_width(self.width, Some(self.default_width));
+        container = match resolved_w {
             Some(w) => container.w(w),
             None => container.w_full(),
         };
@@ -136,7 +139,7 @@ impl SegmentedFieldChrome {
                 plain: self.plain,
                 visual_state: self.visual_state,
                 show_invalid,
-                full_width: self.width.is_none(),
+                full_width: resolved_w.is_none(),
             },
         }
     }
@@ -217,7 +220,7 @@ macro_rules! impl_segmented_field_builders {
 
         /// Overrides the box height in points (clamped to at least one point).
         pub fn height(mut self, points: f32) -> Self {
-            self.chrome.height = Some(points.max(1.0));
+            self.chrome.height = crate::controls::finite_pos(points);
             self
         }
 
@@ -289,6 +292,22 @@ macro_rules! impl_segmented_field_builders {
             self
         }
 
+        /// Called with the raw clipboard text when a paste into this field cannot be parsed or is
+        /// rejected by a disabled-date constraint.
+        pub fn on_paste_rejected<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &str, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.inner = self.inner.on_paste_rejected(f);
+            self
+        }
+
+        /// Installs a pre-erased [`rune_headless::StrHandler`] invoked when a paste is rejected.
+        pub fn on_paste_rejected_handler(mut self, handler: rune_headless::StrHandler) -> Self {
+            self.inner = self.inner.on_paste_rejected_handler(handler);
+            self
+        }
+
         /// Called with `true` when focus enters the field and `false` when focus leaves it.
         pub fn on_focus_change<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut rune::Tx) + 'static) -> Self {
             self.inner = self.inner.on_focus_change(f);
@@ -305,19 +324,19 @@ macro_rules! impl_segmented_field_builders {
         }
     };
     (time) => {
-        /// Sets the 12-hour or 24-hour display and entry cycle. When unset, follows
-        /// [`crate::Kit::hour_cycle`] (the window's [`rune::Cx::system_hour_cycle`] via
-        /// [`crate::KitCx::kit`], or [`crate::HourCycle::H24`] on a standalone [`crate::Kit`]).
+        /// Sets the 12-hour or 24-hour display and entry cycle (overrides any `locale`). When
+        /// unset and no recognized `locale` was provided, follows [`crate::Kit::hour_cycle`]
+        /// (the window's [`rune::Cx::system_hour_cycle`] via [`crate::KitCx::kit`], or
+        /// [`crate::HourCycle::H24`] on a standalone [`crate::Kit`]).
         pub fn hour_cycle(mut self, cycle: crate::HourCycle) -> Self {
             self.inner = self.inner.hour_cycle(cycle);
-            self.hour_cycle_set = true;
             self
         }
 
-        /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
+        /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode (overrides any
+        /// `locale`).
         pub fn hour_12(mut self, use_12_hour: bool) -> Self {
             self.inner = self.inner.hour_12(use_12_hour);
-            self.hour_cycle_set = true;
             self
         }
 
@@ -346,8 +365,27 @@ macro_rules! impl_segmented_field_builders {
             self
         }
 
-        /// Sets the date segment order from a BCP 47 locale tag via
-        /// [`DateOrder::from_locale`](crate::DateOrder::from_locale).
+        /// Sets the complete date segment order, gap separators, trailing literal, and padding.
+        pub fn format(mut self, format: crate::DateFieldFormat) -> Self {
+            self.inner = self.inner.format(format);
+            self
+        }
+
+        /// Sets both gap separators between date segments and clears any trailing literal.
+        pub fn separator(mut self, sep: &str) -> Self {
+            self.inner = self.inner.separator(sep);
+            self
+        }
+
+        /// Sets both gap separators and an optional trailing literal after the third date segment.
+        pub fn separators(mut self, separators: [&str; 2], trailing: &str) -> Self {
+            self.inner = self.inner.separators(separators, trailing);
+            self
+        }
+
+        /// Derives date formatting (order, separators, padding), calendar `first_day_of_week`,
+        /// and (on `DateTimeField`) 12/24-hour clock cycle from a BCP 47 or POSIX locale tag.
+        /// Explicit overrides take precedence regardless of call order.
         pub fn locale(mut self, locale: &str) -> Self {
             self.inner = self.inner.locale(locale);
             self
@@ -368,6 +406,13 @@ macro_rules! impl_segmented_field_builders {
         /// Marks dates matching `f` as disabled in the calendar popover and typed validation.
         pub fn is_date_disabled(mut self, f: impl Fn(crate::DateValue) -> bool + 'static) -> Self {
             self.inner = self.inner.is_date_disabled(f);
+            self
+        }
+
+        /// Shows or hides the previous/next year buttons in the calendar popover header (default
+        /// `true`).
+        pub fn year_navigation(mut self, show: bool) -> Self {
+            self.inner = self.inner.year_navigation(show);
             self
         }
 
@@ -421,7 +466,6 @@ pub(crate) use impl_segmented_field_builders;
 /// ```
 pub struct TimeField {
     inner: rune_headless::TimeField,
-    hour_cycle_set: bool,
     leading_icon: bool,
     chrome: SegmentedFieldChrome,
 }
@@ -433,7 +477,6 @@ impl TimeField {
     pub fn new(state: &TimeFieldState) -> TimeField {
         TimeField {
             inner: rune_headless::TimeField::new(state),
-            hour_cycle_set: false,
             leading_icon: true,
             chrome: SegmentedFieldChrome::new(140.0),
         }
@@ -441,6 +484,14 @@ impl TimeField {
 
     impl_segmented_field_builders!(common: TimeValue);
     impl_segmented_field_builders!(time);
+
+    /// Derives the 12-hour vs. 24-hour clock cycle from a BCP 47 or POSIX locale tag (honoring
+    /// `-u-hc-*`). Explicit [`Self::hour_cycle`] / [`Self::hour_12`] calls take precedence
+    /// regardless of call order.
+    pub fn locale(mut self, locale: &str) -> Self {
+        self.inner = self.inner.locale(locale);
+        self
+    }
 
     /// Shows or hides the leading clock icon (default `true`).
     pub fn leading_icon(mut self, show: bool) -> Self {
@@ -464,7 +515,7 @@ impl TimeField {
         let style = prep.style;
         let sep_color = prep.sep_color;
 
-        let base = if self.hour_cycle_set {
+        let base = if self.inner.has_hour_cycle_override() {
             self.inner
         } else {
             self.inner.hour_cycle(k.hour_cycle())

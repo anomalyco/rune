@@ -15,6 +15,7 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 /// cluster; but a CR LF and an emoji sequence (a variation selector, a skin tone, a keycap, a
 /// flag's pair, a tag sequence, a ZWJ sequence of emoji) go whole.
 pub fn prev_backspace(s: &str, i: usize) -> usize {
+    let i = s.floor_char_boundary(i.min(s.len()));
     let b = s.as_bytes();
     if i == 0 {
         return 0;

@@ -2,216 +2,41 @@
 //! field, such as a chat composer's `@`-mention and `/`-command popovers, and the shared list
 //! inside [`crate::Combobox`].
 
-use std::borrow::Cow;
-use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[cfg(test)]
+use std::borrow::Cow;
+#[cfg(test)]
 use rune::row;
-use rune::{Align, El, GrowthSpec, PointerButton, PointerEvent, Side, Transition, Tx, TxHandler, col, el, text};
+use rune::{Align, El, GrowthSpec, PointerButton, PointerEvent, ScrollPos, Side, Transition, Tx, col, el, text};
 
+mod handlers;
 mod row;
 
+pub(super) use self::handlers::PopupHandlers;
+use self::handlers::{OutsidePressFn, PopupBind, RowBuild, RowKey, outside_press_observer};
 pub use self::row::PopupItem;
-pub(super) use self::row::PopupRows;
-use self::row::{IndexedRows, build_row, resolve_row_height};
+pub(super) use self::row::{PopupItemKind, PopupRowRef, PopupRows, SlotEl};
+use self::row::{IndexedRows, PopupRowTokens, build_row, default_item_height, resolve_row_height};
 use super::combobox::{builder_setters, popup_surface_setters};
-use super::overlay::{Placement, anchor_origin, content_key, scrim, scrim_key};
+use super::overlay::{Placement, anchor_origin, content_key, scrim_key};
 use super::popover::{PopupSurface, fit_scroll, raised_with, scroll_area_key};
 use crate::{Kit, headless};
 
-type RowKey = Rc<dyn Fn(usize) -> String>;
-type RowBuild = Rc<dyn Fn(usize, &dyn Fn() -> Option<Option<f32>>, &dyn PopupBind) -> El>;
-
-type ActiveFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
-type HoverChangeFn<S> = Rc<dyn Fn(&mut S, Option<usize>, &mut Tx)>;
-type ChooseFn<S> = Rc<dyn Fn(&mut S, &str, &mut Tx)>;
-type CloseFn<S> = Rc<dyn Fn(&mut S)>;
-type OutsidePressFn<S> = Rc<dyn Fn(&mut S, PointerButton, PointerEvent, &mut Tx)>;
-type RowHeightFn<S> = Rc<dyn Fn(&S, usize) -> Option<f32>>;
-
-/// Suppresses row hover callbacks when scroll or layout moves rows under a stationary pointer.
-#[derive(Clone, Default)]
-struct HoverGate {
-    moved: Rc<Cell<bool>>,
-    last_pos: Rc<Cell<Option<(f32, f32)>>>,
-}
-
-impl HoverGate {
-    fn record_move(&self, p: PointerEvent) {
-        let pos = (p.window_x, p.window_y);
-        if self.last_pos.replace(Some(pos)) != Some(pos) { self.moved.set(true); }
-    }
-    fn on_scroll(&self) { self.moved.set(false); }
-    fn clear(&self) { self.moved.set(false); self.last_pos.set(None); }
-    fn take(&self) -> bool { self.moved.replace(false) }
-}
-
-pub(super) trait PopupBind {
-    fn bind_disabled_item(&self, item: El) -> El;
-    fn bind_item(&self, item: El, index: usize, id: String) -> El;
-    fn bind_viewport(&self, viewport: El) -> El;
-    fn scrim(&self, key: String) -> Option<El>;
-    fn bind_content(&self, content: El) -> El;
-    fn has_row_heights(&self) -> bool;
-    /// `list` as a virtual list of `count` rows keyed by `key` and built by `build` with these
-    /// handlers, as each mounts.
-    fn virtual_rows(
-        &self,
-        list: El,
-        count: usize,
-        row_h: f32,
-        items: &Rc<dyn PopupRows>,
-        key: RowKey,
-        build: RowBuild,
-    ) -> El;
-}
-
-pub(super) struct PopupHandlers<S> {
-    pub(super) on_active: Option<ActiveFn<S>>,
-    pub(super) on_hover_change: Option<HoverChangeFn<S>>,
-    pub(super) on_choose: Option<ChooseFn<S>>,
-    pub(super) on_close: Option<CloseFn<S>>,
-    row_heights: Option<RowHeightFn<S>>,
-    row_heights_version: Option<u64>,
-    gate: HoverGate,
-}
-
-impl<S> Default for PopupHandlers<S> {
-    fn default() -> Self {
-        Self {
-            on_active: None,
-            on_hover_change: None,
-            on_choose: None,
-            on_close: None,
-            row_heights: None,
-            row_heights_version: None,
-            gate: HoverGate::default(),
-        }
-    }
-}
-
-impl<S: 'static> PopupBind for PopupHandlers<S> {
-    fn bind_disabled_item(&self, mut item: El) -> El {
-        if let Some(on_hover_change) = &self.on_hover_change {
-            let (on_hover_change, gate) = (on_hover_change.clone(), self.gate.clone());
-            // Use `on_hover_change` rather than `on_hover_handler` so disabled rows do not
-            // claim `primary_target` and blur outside inputs on press while still reporting
-            // `None` when the pointer enters them.
-            item = item.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                if !inside || !gate.take() { tx.live_only(); return; }
-                on_hover_change(s, None, tx);
-            });
-        }
-        item
-    }
-
-    fn bind_item(&self, mut item: El, index: usize, id: String) -> El {
-        if self.on_active.is_some() || self.on_hover_change.is_some() {
-            let (on_active, on_hover_change, gate) =
-                (self.on_active.clone(), self.on_hover_change.clone(), self.gate.clone());
-            item = item.on_hover_handler(TxHandler::new(move |s: &mut S, tx: &mut Tx| {
-                if !gate.take() { tx.live_only(); return; }
-                if let Some(f) = &on_active { f(s, index, tx); }
-                if let Some(f) = &on_hover_change { f(s, Some(index), tx); }
-            }));
-        }
-        if let Some(on_choose) = &self.on_choose {
-            let on_choose = on_choose.clone();
-            item.on_press(move |s: &mut S, tx: &mut Tx| on_choose(s, &id, tx))
-        } else {
-            item.on_press(|_: &mut S| {})
-        }
-    }
-
-    fn bind_viewport(&self, viewport: El) -> El {
-        if self.on_active.is_none() && self.on_hover_change.is_none() {
-            return viewport;
-        }
-        let (move_gate, scroll_gate, leave_gate) = (self.gate.clone(), self.gate.clone(), self.gate.clone());
-        let on_hover_change = self.on_hover_change.clone();
-        viewport
-            .on_pointer_move_any(move |p, tx| { move_gate.record_move(p); tx.live_only(); })
-            .chain_scroll_offset(move |_| scroll_gate.on_scroll())
-            .on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| {
-                if inside { tx.live_only(); return; }
-                leave_gate.clear();
-                match &on_hover_change {
-                    Some(f) => f(s, None, tx),
-                    None => tx.live_only(),
-                }
-            })
-    }
-
-    fn scrim(&self, key: String) -> Option<El> {
-        self.on_close.as_ref().map(|close| {
-            let close = close.clone();
-            scrim(key, move |s: &mut S| close(s))
-        })
-    }
-
-    fn bind_content(&self, content: El) -> El {
-        content.on_press(|_: &mut S| {})
-    }
-
-    fn has_row_heights(&self) -> bool {
-        self.row_heights.is_some()
-    }
-
-    fn virtual_rows(
-        &self,
-        list: El,
-        count: usize,
-        row_h: f32,
-        items: &Rc<dyn PopupRows>,
-        key: RowKey,
-        build: RowBuild,
-    ) -> El {
-        let bind = PopupHandlers::<S> {
-            on_active: self.on_active.clone(),
-            on_hover_change: self.on_hover_change.clone(),
-            on_choose: self.on_choose.clone(),
-            on_close: None,
-            row_heights: None,
-            row_heights_version: None,
-            gate: self.gate.clone(),
-        };
-        let row_heights_build = self.row_heights.clone();
-        let mut rows = list.virtual_rows(
-            count,
-            row_h,
-            move |_: &S, i| Cow::Owned(key(i)),
-            move |s: &S, i| {
-                let callback_h = || row_heights_build.as_ref().map(|f| f(s, i));
-                build(i, &callback_h, &bind)
-            },
-        );
-        let has_known = items.has_known_heights();
-        if let Some(heights) = self.row_heights.clone() {
-            if has_known {
-                let items = items.clone();
-                rows = rows.virtual_row_heights(move |s: &S, i| {
-                    items.known_height(i).or_else(|| heights(s, i))
-                });
-            } else {
-                rows = rows.virtual_row_heights(move |s: &S, i| heights(s, i));
-            }
-            if let Some(version) = self.row_heights_version {
-                rows = rows.virtual_row_heights_version(version);
-            }
-        } else if has_known {
-            let items = items.clone();
-            rows = rows.virtual_row_heights_erased(move |_, i| items.known_height(i));
-        }
-        rows
-    }
+fn panel_divider(k: &Kit, key: &'static str) -> El {
+    el().key(key)
+        .w_full()
+        .h(k.divider_thickness())
+        .fill(k.c.border_weak)
+        .a11y_hidden()
 }
 
 pub(super) struct PopupListCore {
     pub(super) key: String,
     pub(super) anchor: String,
+    pub(super) anchor_rect: Option<[f32; 4]>,
     pub(super) open: bool,
     pub(super) side: Side,
     pub(super) align: Align,
@@ -225,28 +50,42 @@ pub(super) struct PopupListCore {
     pub(super) items: Vec<PopupItem>,
     /// Rows to show instead of `items`, built as they mount.
     pub(super) rows: Option<Rc<dyn PopupRows>>,
+    pub(super) row_is_option: Option<Rc<dyn Fn(usize) -> bool>>,
+    pub(super) row_is_composite: Option<Rc<dyn Fn(usize) -> bool>>,
+    pub(super) header: Option<El>,
+    pub(super) footer: Option<El>,
+    pub(super) header_divider: bool,
+    pub(super) footer_divider: bool,
     pub(super) animate_filtering: bool,
     pub(super) active: Option<usize>,
+    pub(super) reveal_selected: bool,
+    pub(super) viewport_key: Option<String>,
     pub(super) empty: String,
     pub(super) label: Option<String>,
     pub(super) surface: PopupSurface,
     pub(super) modal_wheel_outside: bool,
     pub(super) non_blocking_dismiss: bool,
+    pub(super) exclude_anchor_press: bool,
+    pub(super) exclude_dismiss_keys: Vec<String>,
     pub(super) multiselectable: bool,
 }
 
 impl PopupListCore {
     pub(super) fn new(key: String, anchor: String) -> Self {
         Self {
-            key, anchor, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
+            key, anchor, anchor_rect: None, open: true, side: Side::Top, align: Align::Start, gutter: 4.0,
             boundary: None, width: 260.0, max_height: 240.0, padding: 4.0, row_radius: None,
-            auto_row_height: false, items: Vec::new(), rows: None, animate_filtering: false,
-            active: None, empty: "No results".into(), label: None, surface: PopupSurface::default(),
-            modal_wheel_outside: false, non_blocking_dismiss: false, multiselectable: false,
+            auto_row_height: false, items: Vec::new(), rows: None, row_is_option: None,
+            row_is_composite: None, header: None, footer: None,
+            header_divider: true, footer_divider: true, animate_filtering: false,
+            active: None, reveal_selected: true, viewport_key: None, empty: "No results".into(),
+            label: None, surface: PopupSurface::default(), modal_wheel_outside: false,
+            non_blocking_dismiss: false, exclude_anchor_press: false,
+            exclude_dismiss_keys: Vec::new(), multiselectable: false,
         }
     }
 
-    pub(super) fn build_list(mut self, k: &Kit, bind: &dyn PopupBind) -> El {
+    fn build_list_inner(&mut self, k: &Kit, bind: &dyn PopupBind) -> El {
         let row_m = k.popup_row_metrics();
         let row_h = row_m.height;
         let row_r = self.row_radius.map(crate::tokens::metrics::non_neg).unwrap_or(row_m.radius);
@@ -255,25 +94,100 @@ impl PopupListCore {
             None => Rc::new(std::mem::take(&mut self.items)),
         };
         let count = items.len();
-        let active = headless::Listbox::clamp_active(self.active, count, |i| items.disabled(i));
-        let prefix: Rc<str> = format!("{}-option-", self.key).into();
+        let lazy_items = items.lazy_items();
+        let row_is_option = lazy_items.then(|| self.row_is_option.take()).flatten();
+        let row_is_composite = lazy_items.then(|| self.row_is_composite.take()).flatten();
+        let active = headless::Listbox::clamp_active(self.active, count, |i| {
+            row_is_option.as_ref().is_some_and(|f| !f(i)) || items.disabled(i)
+        });
+        let list_key: Rc<str> = self.key.as_str().into();
         let key: RowKey = {
-            let (items, prefix) = (items.clone(), prefix.clone());
-            Rc::new(move |i| format!("{prefix}{}", items.id(i)))
+            let (items, list_key, is_composite) =
+                (items.clone(), list_key.clone(), row_is_composite.clone());
+            Rc::new(move |i| {
+                let id = items.id(i);
+                if items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i)) {
+                    format!("{list_key}-row-{id}")
+                } else {
+                    match items.kind(i) {
+                        PopupItemKind::Option => format!("{list_key}-option-{id}"),
+                        PopupItemKind::SectionHeader => format!("{list_key}-header-{id}"),
+                        PopupItemKind::Divider => format!("{list_key}-divider-{id}"),
+                    }
+                }
+            })
+        };
+        let option_map: Option<(Rc<[Option<usize>]>, usize)> = if !lazy_items && items.has_non_options() {
+            let mut next_opt = 0usize;
+            let mut map = Vec::with_capacity(count);
+            for i in 0..count {
+                if items.kind(i) == PopupItemKind::Option {
+                    map.push(Some(next_opt));
+                    next_opt += 1;
+                } else {
+                    map.push(None);
+                }
+            }
+            Some((map.into(), next_opt))
+        } else if let Some(is_opt) = &row_is_option {
+            let mut has_non_opt = false;
+            let mut next_opt = 0usize;
+            let mut map = Vec::with_capacity(count);
+            for i in 0..count {
+                if is_opt(i) {
+                    map.push(Some(next_opt));
+                    next_opt += 1;
+                } else {
+                    has_non_opt = true;
+                    map.push(None);
+                }
+            }
+            has_non_opt.then(|| (map.into(), next_opt))
+        } else {
+            None
         };
         let multiselectable = self.multiselectable;
         let auto_row_height = self.auto_row_height;
         let selected = active.map(|i| key(i));
+        let row_tokens = PopupRowTokens::from_kit(k);
         let build: RowBuild = {
-            let (items, k) = (items.clone(), Rc::new(k.clone()));
+            let (items, list_key, is_composite) =
+                (items.clone(), list_key.clone(), row_is_composite.clone());
             Rc::new(move |i, callback_h, bind| {
-                let option = items.item(i);
-                let override_h = match option.resolved_height() {
-                    Some(h) => Some(Some(h)),
-                    None => callback_h(),
+                let mut callback_h = Some(callback_h);
+                let row_id = items.id(i);
+                let outer_is_row =
+                    items.has_trailing_actions(i) || is_composite.as_ref().is_some_and(|f| f(i));
+                let option_pos = match &option_map {
+                    Some((map, total)) => map[i].map(|pos| (pos, *total)),
+                    None => Some((i, count)),
                 };
-                let row_height = resolve_row_height(override_h, auto_row_height, row_h);
-                build_row(&k, &option, i, count, active == Some(i), multiselectable, row_height, row_r, bind)
+                items.with_row(i, &mut |option| {
+                    let default_h = default_item_height(option.kind, row_h);
+                    let override_h = match option.height {
+                        Some(h) => Some(Some(h)),
+                        None => match callback_h.take().and_then(|f| f()) {
+                            Some(Some(h)) => Some(Some(h)),
+                            Some(None) if option.is_option() => Some(None),
+                            Some(None) | None => None,
+                        },
+                    };
+                    let row_height = resolve_row_height(override_h, auto_row_height, default_h);
+                    build_row(
+                        row_tokens,
+                        &list_key,
+                        &row_id,
+                        outer_is_row,
+                        option,
+                        i,
+                        option_pos,
+                        active == Some(i),
+                        multiselectable,
+                        row_height,
+                        row_r,
+                        bind,
+                    )
+                })
             })
         };
         let mut rows = bind
@@ -285,16 +199,15 @@ impl PopupListCore {
                 key,
                 build,
             )
-            .reveal_selected(true)
+            .reveal_selected(self.reveal_selected)
             .virtual_selected_row(selected.as_deref());
-        if items.index_keyed() {
+        if items.index_keyed() && row_is_composite.is_none() {
             rows = rows.virtual_rows_version((self.key.as_str(), count));
         }
         // The viewport and the empty state both stay mounted, so the popover's height springs
         // between them as the search edits it instead of swapping one box for the other.
         let empty = count == 0;
         let has_explicit_heights = bind.has_row_heights() || items.has_known_heights();
-        let lazy_items = items.lazy_items();
         let variable_heights = auto_row_height || has_explicit_heights || lazy_items;
         let scroll = fit_scroll(rows);
         let scroll = if !variable_heights {
@@ -308,7 +221,8 @@ impl PopupListCore {
             let min_floor = if has_explicit_heights || lazy_items { 0.0 } else { row_h.min(self.max_height) };
             scroll.max_h(self.max_height).min_h(min_floor)
         };
-        let mut listbox = headless::Listbox::new("viewport")
+        let vp_key = self.viewport_key.as_deref().unwrap_or("viewport");
+        let mut listbox = headless::Listbox::new(vp_key)
             .container(scroll.clip_soft(0.0))
             .focus_group(false)
             .emit_orientation(false);
@@ -325,7 +239,7 @@ impl PopupListCore {
             .w_full()
             .shrink()
             .min_h(0.0)
-            .child(crate::scroll_bar(k, &scroll_area_key(&self.key), "viewport", viewport).w_full().shrink().min_h(0.0))
+            .child(crate::scroll_bar(k, &scroll_area_key(&self.key), vp_key, viewport).w_full().shrink().min_h(0.0))
             .child(
                 el().key("empty")
                     .h(if empty { row_h } else { 0.0 })
@@ -334,11 +248,37 @@ impl PopupListCore {
                     .clip_soft(0.0)
                     .pixel_snap(empty)
                     .opacity(if empty { 1.0 } else { 0.0 })
-                    .child(text(self.empty).font(k.ty.ui_compact).color(k.c.text_weak)),
+                    .child(text(std::mem::take(&mut self.empty)).font(k.ty.ui_compact).color(k.c.text_weak)),
             )
     }
 
-    fn build(self, k: &Kit, layer: &mut Vec<El>, bind: &dyn PopupBind, outside_observer: Option<El>) {
+    pub(super) fn build_list(mut self, k: &Kit, bind: &dyn PopupBind) -> El {
+        let header = self.header.take();
+        let footer = self.footer.take();
+        let has_chrome = header.is_some() || footer.is_some();
+        let list = self.build_list_inner(k, bind);
+        if !has_chrome {
+            return list;
+        }
+        let mut panel = col().key("panel").w_full().shrink().min_h(0.0);
+        if let Some(header) = header {
+            panel = panel.child(col().key("header").w_full().child(header));
+            if self.header_divider {
+                panel = panel.child(panel_divider(k, "header-divider"));
+            }
+        }
+        let list = if self.padding > 0.0 { list.padding(self.padding) } else { list };
+        panel = panel.child(list);
+        if let Some(footer) = footer {
+            if self.footer_divider {
+                panel = panel.child(panel_divider(k, "footer-divider"));
+            }
+            panel = panel.child(col().key("footer").w_full().child(footer));
+        }
+        panel
+    }
+
+    fn build(mut self, k: &Kit, layer: &mut Vec<El>, bind: &dyn PopupBind, outside_observer: Option<El>) {
         if !self.open {
             return;
         }
@@ -347,20 +287,50 @@ impl PopupListCore {
             .flatten()
             .map(|s| if self.modal_wheel_outside { s.wheel_dismiss_below(true) } else { s });
         let key = content_key(&self.key);
-        let (anchor, side, align, gutter, boundary) =
-            (self.anchor.clone(), self.side, self.align, self.gutter, self.boundary.clone());
+        let (anchor, anchor_rect, side, align, gutter, boundary) = (
+            self.anchor.clone(),
+            self.anchor_rect,
+            self.side,
+            self.align,
+            self.gutter,
+            self.boundary.clone(),
+        );
         let (width, padding, instant, surface_cfg) =
             (self.width, self.padding, !self.animate_filtering, self.surface);
-        let list = self.build_list(k, bind);
-        let mut content = bind.bind_content(col().key(key).preserve_focus_on_press(true).w(width).padding(padding));
+        let header = self.header.take();
+        let footer = self.footer.take();
+        let header_divider = self.header_divider;
+        let footer_divider = self.footer_divider;
+        let has_chrome = header.is_some() || footer.is_some();
+        let list = self.build_list_inner(k, bind);
+
+        let mut content = col().key(key).preserve_focus_on_press(true).w(width);
+        if !has_chrome {
+            content = content.padding(padding);
+        }
+        content = bind.bind_content(content);
         if let Some(observer) = outside_observer {
             content = content.child(observer);
         }
+        if let Some(header) = header {
+            content = content.child(col().key("header").w_full().child(header));
+            if header_divider {
+                content = content.child(panel_divider(k, "header-divider"));
+            }
+        }
+        let list = if has_chrome && padding > 0.0 { list.padding(padding) } else { list };
         content = content.child(list);
+        if let Some(footer) = footer {
+            if footer_divider {
+                content = content.child(panel_divider(k, "footer-divider"));
+            }
+            content = content.child(col().key("footer").w_full().child(footer));
+        }
         if instant {
             content = content.instant_changes();
         }
         if let Some(s) = dismiss {
+            let s = if !anchor.is_empty() { s.anchored_backdrop(anchor.clone()) } else { s };
             layer.push(s);
         }
         let surface = raised_with(k, content, k.radius.md, surface_cfg);
@@ -368,40 +338,19 @@ impl PopupListCore {
         if let Some(boundary) = boundary {
             placement = placement.boundary(boundary);
         }
+        let positioned = match anchor_rect {
+            Some(rect) => {
+                let el = placement.apply_rect(surface, rect);
+                if !anchor.is_empty() { el.anchored_scope(anchor) } else { el }
+            }
+            None => placement.apply(surface, &anchor),
+        };
         layer.push(
-            placement
-                .apply(surface, &anchor)
+            positioned
                 .transition(Transition::scale_anchor(0.96, anchor_origin(side, align)))
                 .token_motion(k.motion.overlay),
         );
     }
-}
-
-/// Passive outside-press observer mounted on a hidden pinned child covering `{key}-content`'s
-/// full layout box (Rune borders take no layout space), leaving the returned surface element's
-/// own `on_any_press` slot free for callers.
-fn outside_press_observer<S: 'static>(
-    on_outside_press: Option<OutsidePressFn<S>>,
-    on_close: Option<CloseFn<S>>,
-) -> Option<El> {
-    if on_outside_press.is_none() && on_close.is_none() {
-        return None;
-    }
-    Some(
-        el().key("dismiss-observer")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .a11y_hidden()
-            .on_any_press(move |s: &mut S, btn, p, tx| {
-                if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
-                    if let Some(outside) = &on_outside_press {
-                        outside(s, btn, p, tx);
-                    }
-                    if let Some(close) = &on_close {
-                        close(s);
-                    }
-                }
-            }),
-    )
 }
 
 /// An anchored popup listbox driven by an outside field:
@@ -423,9 +372,32 @@ impl<S: 'static> PopupList<S> {
             on_outside_press: None,
         }
     }
-    /// Anchor to `anchor` with explicit side, alignment and offset, as [`El::anchored`].
+    /// Anchor to the element keyed `anchor`, clearing any prior [`Self::anchor_rect`].
+    pub fn anchor(mut self, anchor: impl Into<String>) -> Self {
+        self.core.anchor = anchor.into();
+        self.core.anchor_rect = None;
+        self
+    }
+    /// Anchor to `anchor` with explicit side, alignment and offset, as [`El::anchored`], clearing
+    /// any prior [`Self::anchor_rect`].
     pub fn anchored(mut self, anchor: impl Into<String>, side: Side, align: Align, gap: f32) -> Self {
         self.core.anchor = anchor.into();
+        self.core.anchor_rect = None;
+        (self.core.side, self.core.align, self.core.gutter) = (side, align, gap);
+        self
+    }
+    /// Anchor to an explicit window-point rect `[x, y, w, h]` (such as a text caret from
+    /// `Cx::caret`) via [`El::anchored_rect_fit`](rune::El::anchored_rect_fit). Any non-empty
+    /// anchor key passed to [`Self::new`] is preserved as [`El::anchored_scope`](rune::El::anchored_scope)
+    /// so the list stays live inside enclosing modals.
+    pub fn anchor_rect(mut self, rect: [f32; 4]) -> Self {
+        self.core.anchor_rect = Some(rect);
+        self
+    }
+    /// Anchor to an explicit window-point rect `[x, y, w, h]` with explicit side, alignment, and
+    /// gap, preserving any non-empty anchor key as [`El::anchored_scope`](rune::El::anchored_scope).
+    pub fn anchored_rect(mut self, rect: [f32; 4], side: Side, align: Align, gap: f32) -> Self {
+        self.core.anchor_rect = Some(rect);
         (self.core.side, self.core.align, self.core.gutter) = (side, align, gap);
         self
     }
@@ -435,7 +407,6 @@ impl<S: 'static> PopupList<S> {
     }
     popup_surface_setters!(core.surface);
     builder_setters! {
-        [into] anchor(anchor: impl Into<String>) => core.anchor;
         [set] side(side: Side) => core.side;
         [set] align(align: Align) => core.align;
         [set] offset(gap: f32) => core.gutter;
@@ -460,16 +431,35 @@ impl<S: 'static> PopupList<S> {
         [set] open(open: bool) => core.open;
         [set] width(width: f32) => core.width;
         [set] max_height(max_height: f32) => core.max_height;
-        /// Space between the popover's edge and its rows, in points (default 4).
+        /// Space between the popover's edge and its rows, in points (default 4). When
+        /// [`Self::header`] or [`Self::footer`] is set, this padding moves onto the list wrapper
+        /// so header/footer dividers span edge-to-edge.
         [set] padding(padding: f32) => core.padding;
         /// Corner radius of each row's highlight, in points (overrides `Kit::metrics.popup_row`).
         [some] row_radius(radius: f32) => core.row_radius;
+        /// Optional header slot mounted above the list (such as a search bar or filter tabs).
+        /// Separated by an edge-to-edge divider unless [`Self::header_divider`]`(false)` is set.
+        [some] header(header: El) => core.header;
+        /// Optional footer slot mounted below the list (such as a keyboard hint bar or action).
+        /// Separated by an edge-to-edge divider unless [`Self::footer_divider`]`(false)` is set.
+        [some] footer(footer: El) => core.footer;
+        /// Shows or hides the hairline divider below [`Self::header`] (default `true`).
+        [set] header_divider(show: bool) => core.header_divider;
+        /// Shows or hides the hairline divider above [`Self::footer`] (default `true`).
+        [set] footer_divider(show: bool) => core.footer_divider;
         /// Animate a change to the rows: the popover springs to its new height, and the rows it
         /// drops fade out where they stood (a 0.24 s spring) as the new ones fade in (0.3 s).
         /// Off by default, so a list that follows each keystroke swaps at once. Opening, closing
         /// and the hover highlight animate either way.
         [set] animate_filtering(animate: bool) => core.animate_filtering;
         [set] active(active: Option<usize>) => core.active;
+        /// Automatically scrolls the active row into view when [`Self::active`] changes (default
+        /// `true`). Set `false` when managing scroll position manually.
+        [set] reveal_selected(reveal: bool) => core.reveal_selected;
+        /// Overrides the element key of the scrollable listbox viewport (default `"viewport"`),
+        /// allowing callers to target it with `Tx::scroll_to` or `Tx::read_scroll_offset`.
+        /// Passing an empty string restores `"viewport"`.
+        [non_empty] viewport_key(key: impl Into<String>) => core.viewport_key;
         [into] empty_message(text: impl Into<String>) => core.empty;
         [some_into] label(label: impl Into<String>) => core.label;
         /// Like [`Self::on_active`], also passing [`Tx`] so live-preview callers can call
@@ -480,6 +470,10 @@ impl<S: 'static> PopupList<S> {
         [rc] on_hover_change_tx(f: impl Fn(&mut S, Option<usize>, &mut Tx) + 'static) => handlers.on_hover_change;
         [rc] on_choose(f: impl Fn(&mut S, &str, &mut Tx) + 'static) => handlers.on_choose;
         [rc] on_close(f: impl Fn(&mut S) + 'static) => handlers.on_close;
+        /// Observes scroll offset updates on the list's scroll viewport, chained via
+        /// [`El::chain_scroll_offset`](rune::El::chain_scroll_offset) so built-in hover gating
+        /// continues working alongside it.
+        [rc] on_scroll_offset(f: impl Fn(ScrollPos) + 'static) => handlers.on_scroll_offset;
         /// Called on pointer button-down outside the popup surface when [`Self::non_blocking_dismiss`]
         /// is `true` (in any builder call order), receiving the pressed [`PointerButton`], a
         /// [`PointerEvent`] relative to the popup surface's layout box (plus window coordinates), and
@@ -534,6 +528,34 @@ impl<S: 'static> PopupList<S> {
         ///     .non_blocking_dismiss(true);
         /// ```
         [set] non_blocking_dismiss(enabled: bool) => core.non_blocking_dismiss;
+        /// When `true` and [`Self::non_blocking_dismiss`] is active, ignores outside presses
+        /// landing on the popup's `anchor` element (or any descendant inside it) so toggle buttons
+        /// never double-toggle. Off (`false`) by default on [`PopupList`] so synchronous
+        /// [`Self::on_outside_press`] ordering is preserved unless explicitly opted in.
+        [set] exclude_anchor_press(exclude: bool) => core.exclude_anchor_press;
+    }
+
+    /// Excludes presses landing on the element keyed `key` (or any descendant inside it) from
+    /// triggering [`Self::non_blocking_dismiss`] (`on_outside_press` and `on_close`). Empty
+    /// strings are ignored.
+    pub fn exclude_dismiss_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if !key.is_empty() && !self.core.exclude_dismiss_keys.iter().any(|k| k == &key) {
+            self.core.exclude_dismiss_keys.push(key);
+        }
+        self
+    }
+
+    /// Excludes presses landing on any element keyed in `keys` (or any descendant inside them)
+    /// from triggering [`Self::non_blocking_dismiss`]. Empty strings are ignored.
+    pub fn exclude_dismiss_keys(
+        mut self,
+        keys: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        for key in keys {
+            self = self.exclude_dismiss_key(key);
+        }
+        self
     }
 
     /// Lets mounted rows grow past the default popup row height to fit wrapped or multi-line
@@ -624,10 +646,11 @@ impl<S: 'static> PopupList<S> {
     /// avoiding eager materialization of a full `Vec<PopupItem>` for large lists.
     ///
     /// Row elements are keyed by index (`{key}-option-{i}`), so `row_fn` is never called for
-    /// unmounted rows when reconciling keys (at most one extra call checks `disabled` on the
-    /// current [`Self::active`] index). [`Self::on_choose`] still receives the
-    /// [`PopupItem::id`] returned by `row_fn(i)`. Replaces any rows set by [`Self::items`],
-    /// [`Self::item`], or [`Self::from_count_keyed`].
+    /// unmounted rows when reconciling keys or clamping [`Self::active`]. Pair with
+    /// [`Self::row_is_option`] and
+    /// [`Self::row_is_composite`] when lazy rows include section headers, dividers, or trailing
+    /// actions. [`Self::on_choose`] still receives the [`PopupItem::id`] returned by `row_fn(i)`.
+    /// Replaces any rows set by [`Self::items`], [`Self::item`], or [`Self::from_count_keyed`].
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -663,6 +686,22 @@ impl<S: 'static> PopupList<S> {
         row_fn: impl Fn(usize) -> PopupItem + 'static,
     ) -> Self {
         self.set_indexed(count, Some(Rc::new(id_fn)), row_fn)
+    }
+    /// Supplies a lightweight predicate for lazy [`Self::from_count`] / [`Self::from_count_keyed`]
+    /// lists telling which indices are options (`true`) versus section headers or dividers
+    /// (`false`), keeping offscreen rows unbuilt while computing exact option-only `position` /
+    /// `setSize` and active-row clamping. Ignored for eager [`Self::items`] lists.
+    pub fn row_is_option(mut self, f: impl Fn(usize) -> bool + 'static) -> Self {
+        self.core.row_is_option = Some(Rc::new(f));
+        self
+    }
+    /// Supplies a lightweight predicate for lazy [`Self::from_count`] / [`Self::from_count_keyed`]
+    /// lists telling which indices carry [`PopupItem::trailing_action`]s without building offscreen
+    /// rows, keying their outer virtual row `{key}-row-{id}` and inner `role="option"`
+    /// `{key}-option-{id}`. Ignored for eager [`Self::items`] lists.
+    pub fn row_is_composite(mut self, f: impl Fn(usize) -> bool + 'static) -> Self {
+        self.core.row_is_composite = Some(Rc::new(f));
+        self
     }
     pub fn item(mut self, item: impl Into<PopupItem>) -> Self {
         self.core.rows = None;
@@ -700,17 +739,27 @@ impl<S: 'static> PopupList<S> {
     ///     .build_list(&k);
     /// ```
     pub fn build_list(self, k: &Kit) -> El {
+        let mut handlers = self.handlers;
+        handlers.attach_hover_slot(&self.core.key);
         let instant = !self.core.animate_filtering;
-        let list = self.core.build_list(k, &self.handlers);
+        let list = self.core.build_list(k, &handlers);
         if instant { list.instant_changes() } else { list }
     }
 
-    pub fn build(self, k: &Kit, layer: &mut Vec<El>) {
+    pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) {
         if !self.core.open {
             return;
         }
+        self.handlers.attach_hover_slot(&self.core.key);
         let outside_observer = if self.core.non_blocking_dismiss {
-            outside_press_observer(self.on_outside_press, self.handlers.on_close.clone())
+            let mut excluded = std::mem::take(&mut self.core.exclude_dismiss_keys);
+            if self.core.exclude_anchor_press
+                && !self.core.anchor.is_empty()
+                && !excluded.iter().any(|k| k == &self.core.anchor)
+            {
+                excluded.push(self.core.anchor.clone());
+            }
+            outside_press_observer(self.on_outside_press, self.handlers.on_close.clone(), excluded)
         } else {
             None
         };
@@ -724,6 +773,9 @@ mod height_tests;
 #[cfg(test)]
 #[path = "popup_list_hover_tests.rs"]
 mod hover_tests;
+#[cfg(test)]
+#[path = "popup_list_sections_tests.rs"]
+mod sections_tests;
 #[cfg(test)]
 #[path = "popup_list_tests.rs"]
 mod tests;

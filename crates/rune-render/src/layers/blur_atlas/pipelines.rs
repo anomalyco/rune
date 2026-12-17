@@ -10,6 +10,7 @@ use super::{
 };
 
 /// Lazily compiled pipelines for batched blur passes and atlas compositing.
+#[derive(Clone)]
 pub struct BlurAtlasPipelines {
     blur_bind_layout: rune_gpu::BindGroupLayout,
     blur_pipeline_layout: rune_gpu::PipelineLayout,
@@ -151,7 +152,7 @@ impl BlurAtlasPipelines {
                 self.blur_shader = Some(s);
                 p
             } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas pass"), wgsl::BLUR_WGSL);
+                let s = crate::dxbc::Shaders::from_effect_wgsl(device, Some("blur atlas pass"), wgsl::BLUR_WGSL);
                 let p = make(&s);
                 self.blur_shader = Some(s);
                 p
@@ -202,7 +203,7 @@ impl BlurAtlasPipelines {
                 self.composite_shader = Some(s);
                 p
             } else {
-                let s = crate::dxbc::Shaders::from_wgsl(device, Some("blur atlas composite"), src);
+                let s = crate::dxbc::Shaders::from_effect_wgsl(device, Some("blur atlas composite"), src);
                 let p = make(&s);
                 self.composite_shader = Some(s);
                 p
@@ -220,6 +221,11 @@ impl BlurAtlasPipelines {
     #[inline]
     pub fn get_composite(&self, format: rune_gpu::TextureFormat) -> Option<&rune_gpu::RenderPipeline> {
         self.composite_entries.iter().find(|(f, _)| *f == format).map(|(_, p)| p)
+    }
+
+    #[inline]
+    pub(crate) fn pipeline_count(&self) -> usize {
+        self.blur_entries.len() + self.composite_entries.len()
     }
 }
 pub(super) const BLUR_QUAD_ATTRS: [rune_gpu::VertexAttribute; 5] = [

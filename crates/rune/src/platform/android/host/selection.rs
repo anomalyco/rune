@@ -5,7 +5,7 @@
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::JNIEnv;
+use rune_core::android_ffi::JNIEnv;
 
 use crate::platform::android::machine::Event;
 use crate::platform::android::selection::{self, HandleKind, Presentation};

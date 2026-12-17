@@ -29,7 +29,7 @@ impl RuntimeCore {
 
     /// Starts an [`Runtime::update`] transaction with the clock reading now and begins its
     /// stall timer right before the app callback runs.
-    pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::tooling::perf_warn::Stall) {
+    pub(crate) fn begin_update(&self, app: &dyn ViewDriver) -> (Tx, crate::runtime::tooling_hooks::Stall) {
         // Its wakes count from now (`schedule_pending_wakes`), so its clock reads now too.
         let now = self.now_clock();
         let one = Tx {
@@ -37,7 +37,7 @@ impl RuntimeCore {
             wall_time_ns: Some(self.frame.wall_now_ns(now)),
             ..self.transaction(app)
         };
-        (one, crate::tooling::perf_warn::Stall::start())
+        (one, crate::runtime::tooling_hooks::Stall::start())
     }
 
     /// Finishes an [`Runtime::update`] / `update_if` / `update_if_ordered` call after its
@@ -45,7 +45,7 @@ impl RuntimeCore {
     pub(crate) fn finish_update(
         &mut self,
         app: &mut dyn AppDriver,
-        stall: crate::tooling::perf_warn::Stall,
+        stall: crate::runtime::tooling_hooks::Stall,
         mut one: Tx,
         changed: bool,
         ordered: bool,
@@ -250,6 +250,10 @@ impl RuntimeCore {
             self.latch_popup_menu_resolution(app, picked, tx);
         }
         self.latch_drop_finishes(tx);
+        let touch_handle_ops = tx.take_cold(|cold| &mut cold.touch_handle_ops);
+        if !touch_handle_ops.is_empty() {
+            self.apply_touch_handle_ops(app, touch_handle_ops);
+        }
         self.shell_request = self.shell_request.max(tx.take_cold(|cold| &mut cold.shell));
         if let Some(next) = tx.take_cold(|cold| &mut cold.quit_consent) {
             self.quit_consent = Some(match self.quit_consent {
@@ -283,6 +287,8 @@ impl RuntimeCore {
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
+        let open_with_paths = tx.take_cold(|cold| &mut cold.open_with_paths);
+        if !open_with_paths.is_empty() { self.open_paths_with(open_with_paths); }
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
@@ -302,6 +308,7 @@ impl RuntimeCore {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;
             self.edit.pill_copy = None;
+            self.edit.clear_single_caret_cache();
         }
         for superseded in tx.take_cold(|cold| &mut cold.superseded_copy_images).into_iter().filter_map(|cb| cb.take()) {
             self.edit.next_clipboard_read += 1;
@@ -355,10 +362,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Content,
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Content));
                         }
                     }
                     crate::el::PendingClipboardRead::Formats(read) => {
@@ -366,10 +370,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_formats_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Formats,
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Formats));
                         }
                     }
                     crate::el::PendingClipboardRead::Format { mime, cb } => {
@@ -377,10 +378,7 @@ impl RuntimeCore {
                             self.edit.next_clipboard_read += 1;
                             let id = self.edit.next_clipboard_read;
                             self.edit.clipboard_format_reads.push((id, false, read));
-                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                id,
-                                kind: crate::ClipboardReadKind::Format { mime },
-                            });
+                            self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::Format { mime }));
                         }
                     }
                     crate::el::PendingClipboardRead::PrimarySelection(read) => {
@@ -397,10 +395,7 @@ impl RuntimeCore {
                             if let Some(text) = own {
                                 let _ = self.primary_read_result(id, text.clone());
                             } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                    id,
-                                    kind: crate::ClipboardReadKind::PrimarySelection,
-                                });
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelection));
                             }
                         }
                     }
@@ -422,10 +417,7 @@ impl RuntimeCore {
                                     .flatten();
                                 let _ = self.format_read_result(id, bytes);
                             } else {
-                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest {
-                                    id,
-                                    kind: crate::ClipboardReadKind::PrimarySelectionFormat { mime },
-                                });
+                                self.edit.clipboard_read_requests.push(crate::ClipboardReadRequest::from_parts(id, crate::ClipboardReadKind::PrimarySelectionFormat { mime }));
                             }
                         }
                     }
@@ -514,6 +506,7 @@ impl RuntimeCore {
         if let Some(limits) = tx.take_cold(|cold| &mut cold.window_size_limits) { self.host.window_size_limits = Some(limits); }
         if let Some(ratio) = tx.take_cold(|cold| &mut cold.window_aspect_ratio) { self.host.window_aspect_ratio = Some(ratio); }
         if let Some(keep_awake) = tx.take_cold(|cold| &mut cold.keep_awake) { self.host.keep_awake = keep_awake; self.host.window_keep_awake = Some(keep_awake); }
+        if let Some(inhibit) = tx.take_cold(|cold| &mut cold.inhibit_shortcuts) { self.host.inhibit_shortcuts = inhibit; self.host.window_inhibit_shortcuts = Some(inhibit); }
 
         if let Some(path) = tx.take_cold(|cold| &mut cold.represented_file) { self.host.represented_file.set(crate::window::spec::normalize_represented_file(path)); }
         if let Some(edited) = tx.take_cold(|cold| &mut cold.document_edited) { self.host.document_edited.set(edited); }
@@ -589,7 +582,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn transaction(&self, app: &dyn ViewDriver) -> Tx {
         let (selection, virtual_selection) = self.selection_state_snapshot(app);
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
-            input_time: crate::input::time::current(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
+            input_time: crate::input::time::current(), frame_id: self.frame.active_frame_id(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
             assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);

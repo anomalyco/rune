@@ -12,10 +12,10 @@ use std::fmt;
 use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
-use windows::Win32::System::LibraryLoader::GetProcAddress;
-use windows::core::{HRESULT, Interface, PCSTR};
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+
+use crate::win_com::{DxWrapper, HResult, ID3DBlob};
 
 use crate::d3d11_interop::load_system_dll;
 
@@ -63,7 +63,8 @@ impl std::error::Error for ShaderError {}
 /// runtime WGSL->HLSL->DXBC compiler hooks.
 #[derive(Clone, Debug, Default)]
 pub struct RootSignatureBindings {
-    /// `(group, binding) -> (register_space, base_register)` for static views and buffers.
+    /// `(group, binding) -> (register_space, base_register)` for static views and buffers, plus
+    /// `(0, ordinal)` for samplers in caller-declared `Dx12BindGroupLayout` order.
     pub resource_map: Vec<((u32, u32), (u32, u32))>,
     /// `group -> (register_space, base_register)` for per-group sampler index SRVs.
     pub sampler_index_buffers: Vec<(u32, (u32, u32))>,
@@ -85,6 +86,7 @@ pub struct Dx12WgslCompilerHooks {
         entry_point: &str,
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
     ) -> Result<Vec<u8>, String>,
 }
 
@@ -96,10 +98,27 @@ pub fn register_wgsl_compiler(hooks: Dx12WgslCompilerHooks) -> bool {
     WGSL_HOOKS.set(hooks).is_ok()
 }
 
-/// Returns the currently registered WGSL compiler hook, if any.
+/// Returns the currently registered WGSL compiler hook, if any, lazily installing the built-in
+/// `rune_gpu::wgsl` hook when `rune_core::render_used::wgsl_compiler_used` is latched and
+/// `wgsl-compiler` is enabled.
 #[inline]
 pub fn wgsl_compiler() -> Option<Dx12WgslCompilerHooks> {
-    WGSL_HOOKS.get().copied()
+    if let Some(hooks) = WGSL_HOOKS.get().copied() {
+        return Some(hooks);
+    }
+    #[cfg(feature = "wgsl-compiler")]
+    if rune_core::render_used::wgsl_compiler_used() {
+        register_builtin_wgsl_compiler_cold();
+        return WGSL_HOOKS.get().copied();
+    }
+    None
+}
+
+#[cfg(feature = "wgsl-compiler")]
+#[cold]
+#[inline(never)]
+fn register_builtin_wgsl_compiler_cold() {
+    let _ = crate::wgsl::install_dx12_hook();
 }
 
 /// Backing shader payload inside a [`Dx12ShaderModule`].
@@ -165,20 +184,27 @@ impl Dx12ShaderModule {
         }
     }
 
-    /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point and layout.
+    /// Resolves this shader module into raw DXBC/DXIL bytes for a specific entry point,
+    /// pipeline layout, and optional pipeline override `constants`.
     pub(crate) fn resolve_bytecode<'a>(
         &'a self,
         entry_point: &str,
         stage: ShaderStageKind,
         bindings: &RootSignatureBindings,
+        constants: &[(&str, f64)],
     ) -> Result<std::borrow::Cow<'a, [u8]>, ShaderError> {
         match &self.binary {
             Dx12ShaderBinary::Dxbc(bytes) | Dx12ShaderBinary::Dxil(bytes) => {
                 Ok(std::borrow::Cow::Borrowed(bytes.as_slice()))
             }
             Dx12ShaderBinary::Wgsl(src) => {
+                if let Some(precompiled) =
+                    crate::builtin_dxbc::lookup_builtin_dxbc_with_constants(src, entry_point, constants)
+                {
+                    return Ok(std::borrow::Cow::Borrowed(precompiled));
+                }
                 let hook = wgsl_compiler().ok_or(ShaderError::NoWgslCompiler)?;
-                let compiled = (hook.compile)(src, entry_point, stage, bindings)
+                let compiled = (hook.compile)(src, entry_point, stage, bindings, constants)
                     .map_err(ShaderError::CompileFailed)?;
                 validate_dxbc_container(&compiled)?;
                 Ok(std::borrow::Cow::Owned(compiled))
@@ -201,16 +227,16 @@ pub fn validate_dxbc_container(bytes: &[u8]) -> Result<(), ShaderError> {
 type D3DCompileFn = unsafe extern "system" fn(
     p_src_data: *const c_void,
     src_data_size: usize,
-    p_source_name: PCSTR,
+    p_source_name: *const u8,
     p_defines: *const c_void,
     p_include: *const c_void,
-    p_entrypoint: PCSTR,
-    p_target: PCSTR,
+    p_entrypoint: *const u8,
+    p_target: *const u8,
     flags1: u32,
     flags2: u32,
     pp_code: *mut *mut c_void,
     pp_error_msgs: *mut *mut c_void,
-) -> HRESULT;
+) -> HResult;
 
 static FXC_COMPILE_FN: OnceLock<D3DCompileFn> = OnceLock::new();
 
@@ -223,7 +249,7 @@ fn load_fxc_compile() -> Result<D3DCompileFn, ShaderError> {
     let module: HMODULE = load_system_dll("d3dcompiler_47.dll")
         .ok_or_else(|| ShaderError::CompilerUnavailable("d3dcompiler_47.dll missing in System32".into()))?;
     // SAFETY: `module` is a process-lifetime System32 `HMODULE` and symbol name is NUL-terminated.
-    let sym = unsafe { GetProcAddress(module, PCSTR(c"D3DCompile".as_ptr().cast())) }
+    let sym = unsafe { GetProcAddress(module, c"D3DCompile".as_ptr().cast()) }
         .ok_or_else(|| ShaderError::CompilerUnavailable("D3DCompile export missing".into()))?;
     // SAFETY: `D3DCompile` matches `D3DCompileFn` ABI.
     let func: D3DCompileFn = unsafe { std::mem::transmute_copy(&sym) };
@@ -256,11 +282,11 @@ pub fn compile_hlsl_fxc(
         compile(
             hlsl.as_ptr().cast(),
             hlsl.len(),
-            PCSTR::null(),
             ptr::null(),
             ptr::null(),
-            PCSTR(entry_c.as_ptr().cast()),
-            PCSTR(target_c.as_ptr().cast()),
+            ptr::null(),
+            entry_c.as_ptr().cast(),
+            target_c.as_ptr().cast(),
             D3DCOMPILE_OPT3,
             0,
             &mut code_raw,

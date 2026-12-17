@@ -11,9 +11,8 @@ fn main() {
     // Work after `run` returns below: the process tears down in order rather than ending at once.
     rune::orderly_exit();
     use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
-    use objc2::{msg_send, runtime::AnyObject};
-    use objc2_foundation::NSString;
     use rune::*;
+    use rune_objc::{AnyObject, BOOL, NSString, from_objc_bool, msg_send};
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" { fn CGWindowListCopyWindowInfo(options: u32, relative: u32) -> *mut AnyObject; }
@@ -25,7 +24,7 @@ fn main() {
         unsafe {
             let all = CGWindowListCopyWindowInfo(0, 0);
             let count: usize = msg_send![all, count];
-            let get = |row: *mut AnyObject, key: &str| -> *mut AnyObject { msg_send![row, objectForKey: &*NSString::from_str(key)] };
+            let get = |row: *mut AnyObject, key: &str| -> *mut AnyObject { msg_send![row, objectForKey: NSString::from_str(key).as_objc_ptr()] };
             for i in 0..count {
                 let row: *mut AnyObject = msg_send![all, objectAtIndex: i];
                 let pid: u32 = msg_send![get(row, "kCGWindowOwnerPID"), unsignedIntValue];
@@ -35,7 +34,7 @@ fn main() {
                 let sharing: usize = msg_send![get(row, "kCGWindowSharingState"), unsignedIntegerValue];
                 let alpha: f64 = msg_send![get(row, "kCGWindowAlpha"), doubleValue];
                 let visible = get(row, "kCGWindowIsOnscreen");
-                let onscreen = !visible.is_null() && msg_send![visible, boolValue];
+                let onscreen = !visible.is_null() && { let v: BOOL = msg_send![visible, boolValue]; from_objc_bool(v) };
                 println!("{label}: level={level} alpha={alpha} sharing={sharing} onscreen={onscreen}");
                 if onscreen { on_screen += 1; }
                 if hidden && onscreen { clean = false; }

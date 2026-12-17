@@ -2,7 +2,7 @@
 //! [`rune::El::virtual_rows_erased`], and WAI-ARIA `table` / `grid` / `treegrid` helpers.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
@@ -254,7 +254,7 @@ pub struct Table {
     multi_select: bool,
     cycle_sort: bool,
     show_header: bool,
-    version: u64,
+    version: Option<u64>,
     container: Option<El>,
     header_row: Option<El>,
     state_ref: Option<TableStateRef>,
@@ -288,7 +288,7 @@ impl Table {
             multi_select: false,
             cycle_sort: false,
             show_header: true,
-            version: 0,
+            version: None,
             container: None,
             header_row: None,
             state_ref: None,
@@ -377,7 +377,7 @@ impl Table {
 
     /// Sets the row-content version forwarded to [`El::virtual_rows_version`].
     pub fn version(mut self, version: u64) -> Self {
-        self.version = version;
+        self.version = Some(version);
         self
     }
 
@@ -643,6 +643,10 @@ impl Table {
         let on_row_select = self.on_row_select;
         let row_count = self.row_count;
         let multi = self.multi_select;
+        let row_ids_cache: Option<(Rc<OnceCell<Rc<[String]>>>, TableRowIdFn)> = row_id_b
+            .as_ref()
+            .filter(|_| multi && state_mut.is_some())
+            .map(|f| (Rc::new(OnceCell::new()), Rc::clone(f)));
         let interactive_grid = self.role != TableRole::Table;
         let key_k = table_key.clone();
         let key_b = table_key.clone();
@@ -654,7 +658,7 @@ impl Table {
             on_cell_select: self.on_cell_select,
         });
 
-        let body = col()
+        let mut body = col()
             .key([table_key.as_str(), "-rows"].concat())
             .w_full()
             .growth(self.growth)
@@ -706,18 +710,47 @@ impl Table {
                     if state_mut.is_some() || on_row_select.is_some() {
                         let id_owned = id_cow.into_owned();
                         let state_mut = state_mut.clone();
+                        let row_ids_snap: Option<Rc<[String]>> =
+                            row_ids_cache.as_ref().map(|(cell, f)| {
+                                Rc::clone(cell.get_or_init(|| {
+                                    (0..row_count).map(|i| f(s, i).into_owned()).collect()
+                                }))
+                            });
                         let on_row_select = on_row_select.clone();
                         let focus_key = focus_key.clone();
                         row_el = row_el.on_press(TxHandler::from_erased(
                             move |mut sa, tx| {
                                 if let Some(lens) = &state_mut {
-                                    let st = lens(sa.reborrow());
                                     let mods = tx.mods();
-                                    if multi && mods.cmd {
-                                        let id_c = id_owned.clone();
-                                        st.click_row(row_count, idx, true, mods, |_| {
-                                            id_c.clone()
-                                        });
+                                    let st = lens(sa.reborrow());
+                                    if multi && mods.shift {
+                                        let anchor_idx =
+                                            st.row_anchor().and_then(|a| match &row_ids_snap {
+                                                Some(ids) => ids.iter().position(|id| id == a),
+                                                None => a.parse::<usize>().ok().filter(|&i| {
+                                                    i < row_count && i.to_string() == a
+                                                }),
+                                            });
+                                        st.click_row_with_anchor(
+                                            row_count,
+                                            idx,
+                                            anchor_idx,
+                                            true,
+                                            mods,
+                                            |i| match &row_ids_snap {
+                                                Some(ids) => ids[i].clone(),
+                                                None => i.to_string(),
+                                            },
+                                        );
+                                    } else if multi && mods.cmd {
+                                        st.click_row_with_anchor(
+                                            row_count,
+                                            idx,
+                                            None,
+                                            true,
+                                            mods,
+                                            |_| id_owned.clone(),
+                                        );
                                     } else {
                                         st.select_row(id_owned.clone());
                                         st.set_focused_row(Some(idx));
@@ -740,8 +773,10 @@ impl Table {
                     }
                     aria_row(row_el, Some(selected), Some(row_index), nesting)
                 },
-            )
-            .virtual_rows_version(self.version);
+            );
+        if let Some(version) = self.version {
+            body = body.virtual_rows_version(version);
+        }
 
         root.child(
             col()

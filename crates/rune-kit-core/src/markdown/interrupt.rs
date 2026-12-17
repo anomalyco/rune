@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::iter::Peekable;
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Tag, TagEnd};
+use rune_markdown::{Event, Tag, TagEnd};
 
 type Ev<'a> = (Event<'a>, Range<usize>);
 

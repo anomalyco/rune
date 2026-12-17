@@ -10,7 +10,7 @@ mod pip {
     pub(super) use super::pip_state::PipSlot;
     use super::Objects;
     use crate::video::Shared;
-    use objc2::MainThreadMarker;
+    use super::MainThreadMarker;
     use std::sync::Arc;
 
     /// No-op Picture-in-Picture controller stub on iOS (AppKit/AVKit host view is macOS-only).
@@ -70,10 +70,9 @@ use super::turn::{self, Turn};
 use super::{Control, Kind, Shared, playback_enabled};
 use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2_av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
-use objc2_core_media::CMTime;
+use rune_objc::av_foundation::{AVPlayer, AVPlayerItem, AVPlayerItemVideoOutput};
+use rune_objc::core_media::CMTime;
+use rune_objc::{AnyObject, Retained};
 use port::Av;
 #[cfg(test)]
 use posters::{PosterDone, PosterJob, PosterPool, fail_poster_job, run_poster_job};
@@ -84,6 +83,21 @@ use rune_core::time::Instant;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
+
+/// Zero-sized witness proving the calling thread is the process main thread.
+#[derive(Clone, Copy)]
+pub(super) struct MainThreadMarker {
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl MainThreadMarker {
+    /// Returns `Some` when called on the main thread (`+[NSThread isMainThread]`).
+    #[inline]
+    pub(super) fn new() -> Option<Self> {
+        rune_objc::foundation::NSThread::is_main_thread()
+            .then_some(Self { _not_send_sync: std::marker::PhantomData })
+    }
+}
 
 /// How often playing audio checks for its end, loops and loading.
 const AUDIO_TICK: Duration = Duration::from_millis(50);
@@ -155,7 +169,7 @@ pub(super) struct Objects {
     /// None for audio.
     pub(super) output: Option<Retained<AVPlayerItemVideoOutput>>,
     /// `NSNotificationCenter` token for `AVPlayerItemDidPlayToEndTimeNotification`, removed on drop.
-    pub(super) end_observer: Option<Retained<objc2::runtime::AnyObject>>,
+    pub(super) end_observer: Option<Retained<AnyObject>>,
     /// Set when `item` posts `AVPlayerItemDidPlayToEndTimeNotification`; cleared on seek/start.
     pub(super) ended: Arc<AtomicBool>,
     /// Keeps an in-memory stream's loader delegate alive while the item can still load.
@@ -335,7 +349,6 @@ pub(super) fn apply(shared: &Arc<Shared>) {
 
 /// Main thread: completes an asynchronous `AVPlayer` seek, retrying cancelled or drifted exact
 /// seeks and launching any deferred positive playback rate once the target position has landed.
-#[allow(unsafe_code)]
 pub(super) fn seek_done(shared: &Arc<Shared>, seq: u64, finished: bool) {
     if !playback_enabled() || MainThreadMarker::new().is_none() {
         return;
@@ -354,8 +367,7 @@ pub(super) fn seek_done(shared: &Arc<Shared>, seq: u64, finished: bool) {
             p.pending_seek = None;
             return;
         }
-        // SAFETY: `o.player` and `o.item` are live AVFoundation objects accessed on the main thread.
-        let (raw_cur, item_duration) = unsafe { (o.player.currentTime(), asset::seconds(o.item.duration())) };
+        let (raw_cur, item_duration) = (o.player.current_time(), asset::seconds(o.item.duration()));
         let current = if asset::is_numeric(raw_cur) { asset::seconds(raw_cur) } else { f64::NAN };
         let duration = ctl_duration.filter(|d| *d > 0.0).unwrap_or(item_duration);
         match playback::resolve_seek_done(&mut p.pending_seek, seq, finished, current, duration, frame_duration, now) {
@@ -422,7 +434,6 @@ pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
 
 /// Audio, on the main thread: what a live player (`Control::live`) reports now, while it plays.
 /// `live`: the player's own position is the one to read (`Control::live`).
-#[allow(unsafe_code)]
 pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
     if !live || MainThreadMarker::new().is_none() {
         return None;
@@ -432,8 +443,7 @@ pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
         return None;
     }
     let p = native.player.as_ref()?;
-    // SAFETY: on the main thread (checked above) under `shared.native` lock; `player` is a live `AVPlayer`.
-    let time = asset::seconds(unsafe { p.objects.as_ref()?.player.currentTime() });
+    let time = asset::seconds(p.objects.as_ref()?.player.current_time());
     let c = lock(&shared.ctl);
     c.playing().then(|| c.duration.map_or(time, |d| time.clamp(0.0, d)))
 }

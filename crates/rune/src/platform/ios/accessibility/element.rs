@@ -9,13 +9,17 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use rune_a11y::NodeId;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, NSObject, Sel};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSMutableArray, NSString};
+use rune_objc::foundation::{NSMutableArray, NSString};
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NO, Retained, Sel, YES,
+    ivar_ptr_mut, lookup_class, msg_send, msg_send_super, objc_bool, sel,
+};
 
 use crate::a11y::ios::{IosElement, IosFrame, IosTraits};
+use crate::platform::ios::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, is_kind_of,
+    read_boxed_ivars, responds_to, rune_subclass,
+};
 
 use super::super::display_link::WakeSlot;
 use super::text_input::rune_text_a11y_element_class;
@@ -98,10 +102,9 @@ unsafe fn uikit_traits(traits: IosTraits) -> u64 {
 }
 
 fn new_mutable_array(capacity: usize) -> Option<Retained<AnyObject>> {
-    let arr = NSMutableArray::<AnyObject>::arrayWithCapacity(capacity);
-    Some(Retained::into_super(Retained::into_super(
-        Retained::into_super(arr),
-    )))
+    let arr = NSMutableArray::with_capacity(capacity);
+    // SAFETY: `NSMutableArray` is a subclass of `NSObject` / valid `AnyObject`.
+    Some(unsafe { arr.cast::<AnyObject>() })
 }
 
 macro_rules! set_opt_str {
@@ -109,7 +112,7 @@ macro_rules! set_opt_str {
         match $val {
             Some(s) => {
                 let ns = NSString::from_str(s);
-                let _: () = msg_send![$obj, $setter: &*ns];
+                let _: () = msg_send![$obj, $setter: ns.as_objc_ptr()];
             }
             None => {
                 let nil: *const AnyObject = ptr::null();
@@ -139,41 +142,60 @@ struct CustomActionIvars {
     action_id: i32,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneIosCustomActionTarget"]
-    #[ivars = CustomActionIvars]
-    struct CustomActionTarget;
+extern "C-unwind" fn custom_action_perform(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _action: *mut AnyObject,
+) -> BOOL {
+    // SAFETY: `this` is a live `RuneIosCustomActionTarget` on UIKit's main thread.
+    let Some(ivars) = (unsafe { read_boxed_ivars::<CustomActionIvars>(this) }) else {
+        return NO;
+    };
+    let Some(view) = ivars.slot.upgrade() else {
+        return NO;
+    };
+    // SAFETY: UIKit invokes `UIAccessibilityCustomAction` on the main thread with a
+    // strongly retained live `RuneView`.
+    objc_bool(unsafe { dispatch_a11y_custom_action(view.as_ptr(), ivars.node_id, ivars.action_id) })
+}
 
-    impl CustomActionTarget {
-        #[unsafe(method(performAction:))]
-        fn perform_action(&self, _action: *mut AnyObject) -> Bool {
-            let Some(view) = self.ivars().slot.upgrade() else {
-                return Bool::NO;
-            };
-            // SAFETY: UIKit invokes `UIAccessibilityCustomAction` on the main thread with a
-            // strongly retained live `RuneView`.
-            let ok = unsafe {
-                dispatch_a11y_custom_action(
-                    Retained::as_ptr(&view).cast_mut(),
-                    self.ivars().node_id,
-                    self.ivars().action_id,
-                )
-            };
-            if ok { Bool::YES } else { Bool::NO }
+fn custom_action_target_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosCustomActionTarget", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match `UIAccessibilityCustomAction` target and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(performAction:),
+                c"B@:@",
+                custom_action_perform => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> BOOL
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<CustomActionIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
         }
-    }
-);
+    })
+}
 
-impl CustomActionTarget {
-    fn new(slot: Arc<WakeSlot>, node_id: NodeId, action_id: i32) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(CustomActionIvars {
-            slot,
-            node_id,
-            action_id,
-        });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
-        unsafe { msg_send![super(this), init] }
+fn new_custom_action_target(
+    slot: Arc<WakeSlot>,
+    node_id: NodeId,
+    action_id: i32,
+) -> Option<Retained<AnyObject>> {
+    // SAFETY: `custom_action_target_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe {
+        alloc_init_with_ivars(
+            custom_action_target_class(),
+            CustomActionIvars {
+                slot,
+                node_id,
+                action_id,
+            },
+        )
     }
 }
 
@@ -185,7 +207,7 @@ pub(super) struct ElementBridgeState {
     pub(super) focused: bool,
     pub(super) has_text: bool,
     /// Keeps weak-referenced `UIAccessibilityCustomAction` targets alive while owned by this element.
-    custom_targets: Vec<Retained<CustomActionTarget>>,
+    custom_targets: Vec<Retained<AnyObject>>,
 }
 
 pub(super) struct ElementBridge {
@@ -196,92 +218,59 @@ pub(super) struct ElementBridge {
 
 const BRIDGE_IVAR: &std::ffi::CStr = c"_runeA11yBridge";
 
-pub(super) fn rune_a11y_element_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
-    CLASS.get_or_init(|| {
-        let Some(superclass) = AnyClass::get(c"UIAccessibilityElement") else {
-            panic!("rune: UIKit UIAccessibilityElement class unavailable on iOS");
-        };
-        let Some(mut builder) = ClassBuilder::new(c"RuneAccessibilityElement", superclass) else {
-            return AnyClass::get(c"RuneAccessibilityElement").unwrap_or(superclass);
-        };
-        builder.add_ivar::<*mut c_void>(BRIDGE_IVAR);
-        // SAFETY: all selector signatures match UIKit's `UIAccessibility` / `UIAccessibilityAction`
-        // / `UIAccessibilityFocus` Objective-C ABI contracts.
+pub(super) fn rune_a11y_element_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneAccessibilityElement", c"UIAccessibilityElement", |builder| {
+        // SAFETY: all ivar/selector signatures match UIKit's `UIAccessibility` ABI contracts.
         unsafe {
-            builder.add_method(
-                sel!(isAccessibilityElement),
-                elem_is_accessibility_element as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(accessibilityActivate),
-                elem_activate as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(accessibilityIncrement),
-                elem_increment as extern "C" fn(*mut AnyObject, Sel),
-            );
-            builder.add_method(
-                sel!(accessibilityDecrement),
-                elem_decrement as extern "C" fn(*mut AnyObject, Sel),
-            );
-            builder.add_method(
-                sel!(accessibilityScroll:),
-                elem_scroll as extern "C" fn(*mut AnyObject, Sel, isize) -> Bool,
-            );
-            builder.add_method(
-                sel!(accessibilityPerformEscape),
-                elem_perform_escape as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(accessibilityPerformMagicTap),
-                elem_perform_magic_tap as extern "C" fn(*mut AnyObject, Sel) -> Bool,
-            );
-            builder.add_method(
-                sel!(accessibilityElementDidBecomeFocused),
-                elem_did_become_focused as extern "C" fn(*mut AnyObject, Sel),
-            );
-            builder.add_method(
-                sel!(accessibilityElementDidLoseFocus),
-                elem_did_lose_focus as extern "C" fn(*mut AnyObject, Sel),
-            );
-            builder.add_method(
-                sel!(dealloc),
-                elem_dealloc as extern "C" fn(*mut AnyObject, Sel),
-            );
+            builder.add_ivar::<*mut c_void>(BRIDGE_IVAR, c"^v");
+            add_method!(builder, sel!(isAccessibilityElement), c"B@:", elem_is_accessibility_element => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(accessibilityActivate), c"B@:", elem_activate => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(accessibilityIncrement), c"v@:", elem_increment => extern "C-unwind" fn(*mut AnyObject, Sel));
+            add_method!(builder, sel!(accessibilityDecrement), c"v@:", elem_decrement => extern "C-unwind" fn(*mut AnyObject, Sel));
+            add_method!(builder, sel!(accessibilityScroll:), c"B@:q", elem_scroll => extern "C-unwind" fn(*mut AnyObject, Sel, isize) -> BOOL);
+            add_method!(builder, sel!(accessibilityPerformEscape), c"B@:", elem_perform_escape => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(accessibilityPerformMagicTap), c"B@:", elem_perform_magic_tap => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL);
+            add_method!(builder, sel!(accessibilityElementDidBecomeFocused), c"v@:", elem_did_become_focused => extern "C-unwind" fn(*mut AnyObject, Sel));
+            add_method!(builder, sel!(accessibilityElementDidLoseFocus), c"v@:", elem_did_lose_focus => extern "C-unwind" fn(*mut AnyObject, Sel));
+            add_method!(builder, sel!(dealloc), c"v@:", elem_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
-        builder.register()
     })
 }
 
 pub(super) unsafe fn bridge_ptr(obj: &AnyObject) -> *mut ElementBridge {
-    let Some(ivar) = obj.class().instance_variable(BRIDGE_IVAR) else {
+    // SAFETY: `_runeA11yBridge` was registered as `*mut c_void` on `RuneAccessibilityElement`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), BRIDGE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeA11yBridge` was registered as `*mut c_void` on `RuneAccessibilityElement`.
-    let raw: *mut c_void = unsafe { *ivar.load::<*mut c_void>(obj) };
-    raw.cast::<ElementBridge>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<ElementBridge>()
 }
 
-unsafe fn set_bridge_ptr(obj: &mut AnyObject, ptr: *mut ElementBridge) {
-    if let Some(ivar) = obj.class().instance_variable(BRIDGE_IVAR) {
-        // SAFETY: `_runeA11yBridge` was registered as `*mut c_void` on `RuneAccessibilityElement`.
-        unsafe { *ivar.load_mut::<*mut c_void>(obj) = ptr.cast::<c_void>() };
+unsafe fn set_bridge_ptr(obj: &AnyObject, value: *mut ElementBridge) {
+    // SAFETY: `_runeA11yBridge` was registered as `*mut c_void` on `RuneAccessibilityElement`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), BRIDGE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
-extern "C" fn elem_is_accessibility_element(_this: *mut AnyObject, _cmd: Sel) -> Bool {
-    Bool::YES
+extern "C-unwind" fn elem_is_accessibility_element(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+    YES
 }
 
-extern "C" fn elem_activate(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn elem_activate(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: UIKit invokes `accessibilityActivate` on a live element on the main thread.
     let bridge = unsafe { bridge_ptr(&*this) };
     if bridge.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: `bridge` lives until `elem_dealloc`.
     let (view, node_id, activatable) = unsafe {
@@ -290,17 +279,16 @@ extern "C" fn elem_activate(this: *mut AnyObject, _cmd: Sel) -> Bool {
         (b.slot.upgrade(), b.node_id, activatable)
     };
     let Some(view) = view else {
-        return Bool::NO;
+        return NO;
     };
     if !activatable {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let ok = unsafe { dispatch_a11y_activate(Retained::as_ptr(&view).cast_mut(), node_id) };
-    if ok { Bool::YES } else { Bool::NO }
+    objc_bool(unsafe { dispatch_a11y_activate(view.as_ptr(), node_id) })
 }
 
-extern "C" fn elem_increment(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn elem_increment(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -317,11 +305,11 @@ extern "C" fn elem_increment(this: *mut AnyObject, _cmd: Sel) {
     };
     if adjustable && let Some(view) = view {
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-        unsafe { dispatch_a11y_increment(Retained::as_ptr(&view).cast_mut(), node_id) };
+        unsafe { dispatch_a11y_increment(view.as_ptr(), node_id) };
     }
 }
 
-extern "C" fn elem_decrement(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn elem_decrement(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -338,18 +326,18 @@ extern "C" fn elem_decrement(this: *mut AnyObject, _cmd: Sel) {
     };
     if adjustable && let Some(view) = view {
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-        unsafe { dispatch_a11y_decrement(Retained::as_ptr(&view).cast_mut(), node_id) };
+        unsafe { dispatch_a11y_decrement(view.as_ptr(), node_id) };
     }
 }
 
-extern "C" fn elem_scroll(this: *mut AnyObject, _cmd: Sel, direction: isize) -> Bool {
+extern "C-unwind" fn elem_scroll(this: *mut AnyObject, _cmd: Sel, direction: isize) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: UIKit invokes `accessibilityScroll:` on a live element on the main thread.
     let bridge = unsafe { bridge_ptr(&*this) };
     if bridge.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: `bridge` lives until `elem_dealloc`.
     let (view, node_id) = unsafe {
@@ -357,43 +345,40 @@ extern "C" fn elem_scroll(this: *mut AnyObject, _cmd: Sel, direction: isize) -> 
         (b.slot.upgrade(), b.node_id)
     };
     let Some(view) = view else {
-        return Bool::NO;
+        return NO;
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let ok =
-        unsafe { dispatch_a11y_scroll(Retained::as_ptr(&view).cast_mut(), Some(node_id), direction) };
-    if ok { Bool::YES } else { Bool::NO }
+    objc_bool(unsafe { dispatch_a11y_scroll(view.as_ptr(), Some(node_id), direction) })
 }
 
-extern "C" fn elem_perform_escape(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn elem_perform_escape(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     if this.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: UIKit invokes `accessibilityPerformEscape` on a live element on the main thread.
     let bridge = unsafe { bridge_ptr(&*this) };
     if bridge.is_null() {
-        return Bool::NO;
+        return NO;
     }
     // SAFETY: `bridge` lives until `elem_dealloc`.
     let Some(view) = (unsafe { (*bridge).slot.upgrade() }) else {
-        return Bool::NO;
+        return NO;
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-    let ok = unsafe { dispatch_a11y_escape(&view) };
-    if ok { Bool::YES } else { Bool::NO }
+    objc_bool(unsafe { dispatch_a11y_escape(&view) })
 }
 
-extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
+extern "C-unwind" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> BOOL {
     let mut declined_view: Option<Retained<AnyObject>> = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if this.is_null() {
-            return Bool::NO;
+            return NO;
         }
         // SAFETY: UIKit invokes `accessibilityPerformMagicTap` on a live element on the main
         // thread.
         let bridge = unsafe { bridge_ptr(&*this) };
         if bridge.is_null() {
-            return Bool::NO;
+            return NO;
         }
         // SAFETY: `bridge` lives until `elem_dealloc`.
         let (view, node_id) = unsafe {
@@ -401,13 +386,13 @@ extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
             (b.slot.upgrade(), b.node_id)
         };
         let Some(view) = view else {
-            return Bool::NO;
+            return NO;
         };
         let view = declined_view.insert(view);
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
         let ok = unsafe { dispatch_a11y_magic_tap(view, Some(node_id)) };
         declined_view = None;
-        if ok { Bool::YES } else { Bool::NO }
+        objc_bool(ok)
     }));
     match result {
         Ok(handled) => handled,
@@ -425,12 +410,12 @@ extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
                     eprintln!("rune: failed to mark declined iOS magic tap after element panic");
                 }
             }
-            Bool::NO
+            NO
         }
     }
 }
 
-extern "C" fn elem_did_become_focused(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn elem_did_become_focused(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -446,11 +431,11 @@ extern "C" fn elem_did_become_focused(this: *mut AnyObject, _cmd: Sel) {
     };
     if let Some(view) = view {
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-        unsafe { dispatch_a11y_element_focused(Retained::as_ptr(&view).cast_mut(), node_id) };
+        unsafe { dispatch_a11y_element_focused(view.as_ptr(), node_id) };
     }
 }
 
-extern "C" fn elem_did_lose_focus(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn elem_did_lose_focus(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -467,11 +452,11 @@ extern "C" fn elem_did_lose_focus(this: *mut AnyObject, _cmd: Sel) {
     };
     if let Some(view) = view {
         // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
-        unsafe { dispatch_a11y_element_lost_focus(Retained::as_ptr(&view).cast_mut(), node_id) };
+        unsafe { dispatch_a11y_element_lost_focus(view.as_ptr(), node_id) };
     }
 }
 
-extern "C" fn elem_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn elem_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -479,11 +464,11 @@ extern "C" fn elem_dealloc(this: *mut AnyObject, _cmd: Sel) {
     unsafe {
         let bridge = bridge_ptr(&*this);
         if !bridge.is_null() {
-            set_bridge_ptr(&mut *this, ptr::null_mut());
+            set_bridge_ptr(&*this, ptr::null_mut());
             let _ = Box::from_raw(bridge);
         }
-        if let Some(superclass) = AnyClass::get(c"UIAccessibilityElement") {
-            let _: () = msg_send![super(&*this, superclass), dealloc];
+        if let Some(superclass) = lookup_class(c"UIAccessibilityElement") {
+            let _: () = msg_send_super![this, superclass, dealloc];
         }
     }
 }
@@ -505,8 +490,7 @@ pub(super) unsafe fn retire_element(element: &AnyObject) {
 pub(super) unsafe fn matches_kind(element: &AnyObject, desc: &IosElement) -> bool {
     let text_cls = rune_text_a11y_element_class();
     // SAFETY: `element` is a live `RuneAccessibilityElement` on the UIKit main thread.
-    let is_text: Bool = unsafe { msg_send![element, isKindOfClass: text_cls] };
-    is_text.as_bool() == desc.traits.contains(IosTraits::TEXT_ENTRY)
+    (unsafe { is_kind_of(element, text_cls) }) == desc.traits.contains(IosTraits::TEXT_ENTRY)
 }
 
 pub(super) unsafe fn allocate_element(
@@ -524,8 +508,9 @@ pub(super) unsafe fn allocate_element(
     // (or `RuneTextAccessibilityElement` subclass).
     let element: Retained<AnyObject> = unsafe {
         let allocated: *mut AnyObject = msg_send![cls, alloc];
-        let raw: *mut AnyObject = msg_send![allocated, initWithAccessibilityContainer: container];
-        Retained::from_raw(raw)?
+        let raw: *mut AnyObject =
+            msg_send![allocated, initWithAccessibilityContainer: ptr::from_ref(container)];
+        Retained::from_retained(raw)?
     };
     let bridge = Box::into_raw(Box::new(ElementBridge {
         slot: Arc::clone(slot),
@@ -540,9 +525,8 @@ pub(super) unsafe fn allocate_element(
             custom_targets: Vec::new(),
         }),
     }));
-    let elem_ptr = Retained::as_ptr(&element).cast_mut();
     // SAFETY: `element` is freshly allocated and exclusively owned here.
-    unsafe { set_bridge_ptr(&mut *elem_ptr, bridge) };
+    unsafe { set_bridge_ptr(&element, bridge) };
     Some(element)
 }
 
@@ -553,7 +537,7 @@ pub(super) unsafe fn configure_element(
 ) {
     // SAFETY: `element` is a live `RuneAccessibilityElement` on the UIKit main thread.
     unsafe {
-        let _: () = msg_send![element, setIsAccessibilityElement: Bool::YES];
+        let _: () = msg_send![element, setIsAccessibilityElement: YES];
         set_opt_str!(element, setAccessibilityLabel, desc.label.as_deref());
         set_opt_str!(element, setAccessibilityValue, desc.value.as_deref());
         set_opt_str!(element, setAccessibilityHint, desc.hint.as_deref());
@@ -563,18 +547,16 @@ pub(super) unsafe fn configure_element(
         let frame = cg_rect(desc.frame);
         let _: () = msg_send![element, setAccessibilityFrameInContainerSpace: frame];
 
-        let has_user_input_labels: bool =
-            msg_send![element, respondsToSelector: sel!(setAccessibilityUserInputLabels:)];
-        if has_user_input_labels {
+        if responds_to(ptr::from_ref(element), sel!(setAccessibilityUserInputLabels:)) {
             if desc.user_input_labels.is_empty() {
                 let nil: *const AnyObject = ptr::null();
                 let _: () = msg_send![element, setAccessibilityUserInputLabels: nil];
             } else if let Some(arr) = new_mutable_array(desc.user_input_labels.len()) {
                 for label in &desc.user_input_labels {
                     let ns = NSString::from_str(label);
-                    let _: () = msg_send![&*arr, addObject: &*ns];
+                    let _: () = msg_send![&*arr, addObject: ns.as_objc_ptr()];
                 }
-                let _: () = msg_send![element, setAccessibilityUserInputLabels: &*arr];
+                let _: () = msg_send![element, setAccessibilityUserInputLabels: arr.as_ptr()];
             }
         }
 
@@ -583,25 +565,29 @@ pub(super) unsafe fn configure_element(
             let nil: *const AnyObject = ptr::null();
             let _: () = msg_send![element, setAccessibilityCustomActions: nil];
         } else if let (Some(action_cls), Some(actions_arr)) = (
-            AnyClass::get(c"UIAccessibilityCustomAction"),
+            lookup_class(c"UIAccessibilityCustomAction"),
             new_mutable_array(desc.custom_actions.len()),
         ) {
             for action in &desc.custom_actions {
-                let target = CustomActionTarget::new(Arc::clone(slot), desc.node_id, action.id);
+                let Some(target) =
+                    new_custom_action_target(Arc::clone(slot), desc.node_id, action.id)
+                else {
+                    continue;
+                };
                 let ns_name = NSString::from_str(&action.name);
                 let allocated: *mut AnyObject = msg_send![action_cls, alloc];
                 let raw: *mut AnyObject = msg_send![
                     allocated,
-                    initWithName: &*ns_name,
-                    target: &*target,
+                    initWithName: ns_name.as_objc_ptr(),
+                    target: target.as_ptr(),
                     selector: sel!(performAction:)
                 ];
-                if let Some(ca) = Retained::from_raw(raw) {
-                    let _: () = msg_send![&*actions_arr, addObject: &*ca];
+                if let Some(ca) = Retained::from_retained(raw) {
+                    let _: () = msg_send![&*actions_arr, addObject: ca.as_ptr()];
                     custom_targets.push(target);
                 }
             }
-            let _: () = msg_send![element, setAccessibilityCustomActions: &*actions_arr];
+            let _: () = msg_send![element, setAccessibilityCustomActions: actions_arr.as_ptr()];
         }
 
         let bridge = bridge_ptr(element);

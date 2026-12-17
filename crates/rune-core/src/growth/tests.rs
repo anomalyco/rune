@@ -893,3 +893,105 @@ fn lower_edge_finishes_the_visible_fraction_before_cutting_the_hidden_tail() {
     assert!(900.0 - last_visible < 0.1, "landed early at {last_visible}");
     assert!(samples.iter().all(|(_, h)| *h <= 900.0 || *h == 1311.0));
 }
+
+#[test]
+fn non_finite_targets_zero_or_negative_dt_and_negative_catch_up_never_panic_or_poison_nan() {
+    let bad_edge = [-1.0_f32, -0.01, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+    for catch_up in bad_edge {
+        for duration in bad_edge {
+            let edge = StreamEdge { catch_up, duration, ..edge::FEATHER };
+            let mut t = GrowTrack { streaming: true, ..GrowTrack::settled(0.0) };
+            t.retarget(20.0);
+            t.step_by(SUBSTEP, GROWTH, &edge, false, false);
+            assert!(
+                t.h.is_finite() && t.v.is_finite() && t.target.is_finite() && t.age.is_finite() && t.mask.is_finite(),
+                "catch_up={catch_up} duration={duration} produced non-finite state: {t:?}",
+            );
+            assert!(t.h >= 0.0 && t.h <= 20.0, "catch_up={catch_up} duration={duration} h={}", t.h);
+        }
+    }
+
+    let mut t = GrowTrack::settled(10.0);
+    t.retarget(100.0);
+    t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    let snap = (t.h, t.v, t.target, t.age, t.mask, t.exact_h());
+    for dt in [0.0, -0.0, -SUBSTEP, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(substeps(dt).count(), 0, "dt={dt}");
+        t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        assert_eq!((t.h, t.v, t.target, t.age, t.mask, t.exact_h()), snap, "dt={dt}");
+        assert!(!t.v.is_nan(), "dt={dt}");
+    }
+    t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert!(t.h > snap.0 && t.v.is_finite() && t.v > 0.0);
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let s = GrowTrack::settled(bad);
+        assert_eq!((s.h, s.target, s.exact_h()), (0.0, 0.0, 0.0));
+        assert!(!s.moving());
+    }
+
+    let mut fold = GrowTrack::settled(640.0);
+    fold.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+    fold.retarget(120.0);
+    assert_eq!(fold.hide_above(12.0), 12.0);
+    let fold_snap = (fold.h, fold.target, fold.lift(), fold.moving());
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        fold.retarget(bad);
+        assert_eq!((fold.h, fold.target, fold.lift(), fold.moving()), fold_snap);
+        assert!(matches!(fold.motion, Motion::Fold { limit, shut: true, .. } if limit == f32::INFINITY));
+    }
+    fold.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert!(matches!(fold.motion, Motion::Fold { limit, .. } if limit == f32::INFINITY));
+    assert!(fold.h.is_finite() && fold.v.is_finite() && fold.h < fold_snap.0);
+
+    let mut corrupt = GrowTrack::settled(10.0);
+    corrupt.h = f32::NAN;
+    corrupt.v = f32::NAN;
+    corrupt.target = f32::INFINITY;
+    corrupt.age = f32::NAN;
+    corrupt.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert_eq!((corrupt.h, corrupt.v, corrupt.target, corrupt.age), (0.0, 0.0, 0.0, 0.0));
+    assert!(corrupt.exact_h().is_finite() && !corrupt.moving());
+
+    let mut keep_h = GrowTrack::settled(40.0);
+    keep_h.target = f32::NEG_INFINITY;
+    keep_h.age = -2.0;
+    keep_h.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert_eq!((keep_h.h, keep_h.target, keep_h.age), (40.0, 40.0, 0.0));
+
+    let mut bad_exact = GrowTrack::settled(40.0);
+    bad_exact.h = 10.0;
+    bad_exact.h_exact = f64::NAN;
+    bad_exact.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    assert_eq!((bad_exact.h, bad_exact.exact_h()), (40.0, 40.0));
+
+    let mut huge_dur = GrowTrack { streaming: true, duration: f32::MAX, ..GrowTrack::settled(0.0) };
+    huge_dur.retarget(20.0);
+    huge_dur.step_by(SUBSTEP, GROWTH, &StreamEdge { duration: 2.0, ..edge::FEATHER }, false, false);
+    assert!(huge_dur.h.is_finite() && huge_dur.v.is_finite() && huge_dur.h > 0.0);
+}
+
+#[test]
+fn span_scaled_spring_durations_out_of_range_never_panic() {
+    let mut whole = GrowTrack { whole: true, duration: 6000.0, ..GrowTrack::settled(0.0) };
+    whole.retarget(1200.0);
+    assert_eq!(whole.span, 1200.0);
+    whole.step(GROWTH, &edge::FEATHER, false);
+    assert!(whole.h.is_finite() && whole.v.is_finite() && whole.mask.is_finite());
+
+    let mut fold_ride = GrowTrack::settled(0.0);
+    fold_ride.set_kind(false, false, Some((FoldGlide { spring: FOLD, feather: None }, f32::INFINITY)));
+    fold_ride.retarget(1.0e12);
+    fold_ride.ride_up_within(1.0e12, 1.0e12, 0.0);
+    fold_ride.step(GROWTH, &edge::FEATHER, false);
+    assert!(fold_ride.h.is_finite() && fold_ride.v.is_finite() && fold_ride.h > 0.0 && fold_ride.h <= 1.0e12);
+
+    for bad_span in [f32::MAX, f32::INFINITY, f32::NAN, -10.0] {
+        for track in [&mut whole, &mut fold_ride] {
+            track.span = bad_span;
+            track.step(GROWTH, &edge::FEATHER, false);
+            assert!(track.h.is_finite() && track.v.is_finite() && track.mask.is_finite());
+        }
+    }
+    assert!(matches!(fold_ride.stage, Stage::RideTo(_)));
+}

@@ -1,0 +1,19 @@
+[package]
+name = "rune-layout"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, iterative, SoA retained CSS layout engine for Rune."
+publish = false
+
+[features]
+default = []
+# Relax non-latch `#[inline(always)]` attributes so `opt-level = "z"` / `release-lean` builds let
+# LLVM choose whether to inline helpers instead of force-inlining them. Monotonic Grid and Block
+# latch helpers stay `#[inline(always)]` so LTO constant-folding dead-stripping stays intact.
+size-lean = []
+
+[dependencies]
+
+[lints]
+workspace = true

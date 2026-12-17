@@ -143,7 +143,7 @@ pub(crate) fn read_double_click_fallback() -> Option<u32> {
 pub(crate) unsafe fn with_gsettings<T>(
     schema_id: &std::ffi::CStr,
     key: &std::ffi::CStr,
-    read: impl FnOnce(&libloading::Library, *mut std::ffi::c_void, *const std::ffi::c_char) -> Option<T>,
+    read: impl FnOnce(&rune_unix::Library, *mut std::ffi::c_void, *const std::ffi::c_char) -> Option<T>,
 ) -> Option<T> {
     if left_to_app() {
         return None;
@@ -153,14 +153,14 @@ pub(crate) unsafe fn with_gsettings<T>(
     // SAFETY: signatures match GIO/GLib's public C API; every reference is released while
     // the library is loaded. Null source/schema/settings are handled before use.
     unsafe {
-        static GIO: std::sync::OnceLock<Option<libloading::Library>> = std::sync::OnceLock::new();
-        let gio = GIO.get_or_init(|| libloading::Library::new("libgio-2.0.so.0").ok()).as_ref()?;
-        let default = gio.get::<unsafe extern "C" fn() -> Ptr>(b"g_settings_schema_source_get_default\0").ok()?;
-        let lookup = gio.get::<unsafe extern "C" fn(Ptr, *const c_char, i32) -> Ptr>(b"g_settings_schema_source_lookup\0").ok()?;
-        let has_key = gio.get::<unsafe extern "C" fn(Ptr, *const c_char) -> i32>(b"g_settings_schema_has_key\0").ok()?;
-        let new = gio.get::<unsafe extern "C" fn(Ptr, Ptr, *const c_char) -> Ptr>(b"g_settings_new_full\0").ok()?;
-        let schema_unref = gio.get::<unsafe extern "C" fn(Ptr)>(b"g_settings_schema_unref\0").ok()?;
-        let unref = gio.get::<unsafe extern "C" fn(Ptr)>(b"g_object_unref\0").ok()?;
+        static GIO: std::sync::OnceLock<Option<rune_unix::Library>> = std::sync::OnceLock::new();
+        let gio = GIO.get_or_init(|| rune_unix::Library::open_cstr(c"libgio-2.0.so.0").ok()).as_ref()?;
+        let default = gio.get::<unsafe extern "C" fn() -> Ptr>(c"g_settings_schema_source_get_default").ok()?;
+        let lookup = gio.get::<unsafe extern "C" fn(Ptr, *const c_char, i32) -> Ptr>(c"g_settings_schema_source_lookup").ok()?;
+        let has_key = gio.get::<unsafe extern "C" fn(Ptr, *const c_char) -> i32>(c"g_settings_schema_has_key").ok()?;
+        let new = gio.get::<unsafe extern "C" fn(Ptr, Ptr, *const c_char) -> Ptr>(c"g_settings_new_full").ok()?;
+        let schema_unref = gio.get::<unsafe extern "C" fn(Ptr)>(c"g_settings_schema_unref").ok()?;
+        let unref = gio.get::<unsafe extern "C" fn(Ptr)>(c"g_object_unref").ok()?;
         let source = default();
         if source.is_null() { return None; }
         let schema = lookup(source, schema_id.as_ptr(), 1);
@@ -182,7 +182,7 @@ unsafe fn gnome_animations() -> Option<bool> {
     // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
     unsafe {
         with_gsettings(c"org.gnome.desktop.interface", c"enable-animations", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_boolean\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_boolean").ok()?;
             Some(get(settings, key) != 0)
         })
     }
@@ -194,7 +194,7 @@ unsafe fn gnome_double_click_ms() -> Option<u32> {
     // SAFETY: `g_settings_get_int` matches GIO's C ABI and `settings` is valid for the closure.
     unsafe {
         with_gsettings(c"org.gnome.desktop.peripherals.mouse", c"double-click", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_int\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_int").ok()?;
             let ms = get(settings, key);
             u32::try_from(ms).ok().and_then(clamp_double_click_ms)
         })
@@ -207,7 +207,7 @@ unsafe fn gnome_high_contrast() -> Option<bool> {
     // SAFETY: `g_settings_get_boolean` matches GIO's C ABI and `settings` is valid for the closure.
     unsafe {
         with_gsettings(c"org.gnome.desktop.a11y.interface", c"high-contrast", |gio, settings, key| {
-            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(b"g_settings_get_boolean\0").ok()?;
+            let get = gio.get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> i32>(c"g_settings_get_boolean").ok()?;
             Some(get(settings, key) != 0)
         })
     }

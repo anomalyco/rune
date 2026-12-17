@@ -1,7 +1,7 @@
 //! Regression tests for per-child vertical margins in growth stacks (`#6834`).
 use super::*;
 use crate::{ElementInfo, TextEdit, TextStyle, text, text_input};
-use rune_taffy::prelude::{CompactStyle, auto, percent};
+use rune_layout::prelude::{CompactStyle, auto, percent};
 
 fn find_el<'a>(els: &'a [ElementInfo], key: &str) -> &'a ElementInfo {
     els.iter()

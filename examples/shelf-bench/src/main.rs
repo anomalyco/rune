@@ -621,6 +621,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .virtual_row_heights_version(plan_version)
             .virtual_rows_version(plan_version)
             .virtual_overscan(s.overscan.overscan_vp(), SHELF_OVERSCAN_EDGE)
+            .virtual_fill(s.overscan.fill_mode())
     } else {
         let version = (s.filter_version, uniform_cols, uniform_col_w.round() as u32);
         col()
@@ -662,6 +663,7 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .virtual_grid_cols(uniform_cols)
             .virtual_rows_version(version)
             .virtual_overscan(s.overscan.overscan_vp(), SHELF_OVERSCAN_EDGE)
+            .virtual_fill(s.overscan.fill_mode())
     };
 
     col()

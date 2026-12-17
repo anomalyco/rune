@@ -1,4 +1,4 @@
-//! Regression tests for `MemoCache::commit_flattened_with_frozen`:
+//! Regression tests for `MemoReuseCache::commit_flattened_with_frozen`:
 //! - Rebasing empty 1-node virtual lists (`len == 1`) when rows remount on `CommitKind::Remount`
 //!   so subsequent memo reuse renders every visible row identically to a fresh build.
 //! - Excluding newly remounted non-reusable rows (`aspect_fit`, `modal`) and actively frozen
@@ -95,7 +95,7 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let max_x = flow
         .range_boxes(0, byte, true)
         .into_iter()
-        .map(|(bb, _)| bb.x1 as f32 / scale)
+        .map(|(bb, _)| bb.x1 / scale)
         .fold(0.0f32, f32::max);
     left + max_x
 }
@@ -218,11 +218,11 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
         "list past overscan must start empty (len == 1)"
     );
     assert_eq!(
-        rt_m.commit.memo.flattened.values().next().expect("empty region cached").len,
+        rt_m.commit.memo_reuse.flattened.values().next().expect("empty region cached").len,
         1
     );
     assert_eq!(
-        rt_m.commit.memo.flattened_lists.values().next().expect("empty list cached").len,
+        rt_m.commit.memo_reuse.flattened_lists.values().next().expect("empty list cached").len,
         1
     );
     assert_parity(&rt_m, &rt_f, "initial-empty-vlist");
@@ -244,11 +244,11 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
     assert!(mounted >= 5, "visible rows must mount (got {mounted})");
     let expected_len = 1 + mounted * 2;
     assert_eq!(
-        rt_m.commit.memo.flattened.values().next().expect("rebased region").len,
+        rt_m.commit.memo_reuse.flattened.values().next().expect("rebased region").len,
         expected_len
     );
     assert_eq!(
-        rt_m.commit.memo.flattened_lists.values().next().expect("rebased list").len,
+        rt_m.commit.memo_reuse.flattened_lists.values().next().expect("rebased list").len,
         expected_len
     );
     assert_parity(&rt_m, &rt_f, "remounted-from-empty");
@@ -262,9 +262,9 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
         settle_step(rt);
     }
     assert!(
-        rt_m.commit.memo.last_reused_nodes >= expected_len,
+        rt_m.commit.memo_reuse.last_reused_nodes >= expected_len,
         "subsequent Rebuild must reuse full rebased span ({} >= {expected_len})",
-        rt_m.commit.memo.last_reused_nodes
+        rt_m.commit.memo_reuse.last_reused_nodes
     );
     assert_parity(&rt_m, &rt_f, "rebuild-memo-reuse-after-empty-remount");
 
@@ -282,7 +282,7 @@ fn virtual_list_scrolled_empty_then_remounted_rebases_span_for_subsequent_memo_r
     let mounted2 = rt_m.commit.virtuals()[&list_path].range.len();
     assert!(mounted2 >= 5);
     assert_eq!(
-        rt_m.commit.memo.flattened.values().next().expect("rebased region 2").len,
+        rt_m.commit.memo_reuse.flattened.values().next().expect("rebased region 2").len,
         1 + mounted2 * 2
     );
     for rt in [&mut rt_m, &mut rt_f] {
@@ -375,8 +375,8 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
         );
         settle(&mut rt_m);
         settle(&mut rt_f);
-        assert!(!rt_m.commit.memo.flattened.is_empty());
-        assert!(!rt_m.commit.memo.flattened_lists.is_empty());
+        assert!(!rt_m.commit.memo_reuse.flattened.is_empty());
+        assert!(!rt_m.commit.memo_reuse.flattened_lists.is_empty());
 
         for rt in [&mut rt_m, &mut rt_f] {
             rt.update_if(|_, tx| {
@@ -387,11 +387,11 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
             settle_step(rt);
         }
         assert!(
-            rt_m.commit.memo.flattened.is_empty(),
+            rt_m.commit.memo_reuse.flattened.is_empty(),
             "use_modal={use_modal}: non-reusable remounted row must evict enclosing region span"
         );
         assert!(
-            rt_m.commit.memo.flattened_lists.is_empty(),
+            rt_m.commit.memo_reuse.flattened_lists.is_empty(),
             "use_modal={use_modal}: non-reusable remounted row must evict list span"
         );
         assert_parity(&rt_m, &rt_f, "remount-non-reusable-row");
@@ -490,8 +490,8 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
         });
         settle_step(rt);
     }
-    assert!(!rt_m.commit.memo.flattened.is_empty());
-    assert!(!rt_m.commit.memo.flattened_lists.is_empty());
+    assert!(!rt_m.commit.memo_reuse.flattened.is_empty());
+    assert!(!rt_m.commit.memo_reuse.flattened_lists.is_empty());
 
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update_if(|_, tx| {
@@ -502,11 +502,11 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
         settle_step(rt);
     }
     assert!(
-        rt_m.commit.memo.flattened.is_empty(),
+        rt_m.commit.memo_reuse.flattened.is_empty(),
         "remounted frozen-text row must evict enclosing region span"
     );
     assert!(
-        rt_m.commit.memo.flattened_lists.is_empty(),
+        rt_m.commit.memo_reuse.flattened_lists.is_empty(),
         "remounted frozen-text row must evict list span"
     );
     assert_parity(&rt_m, &rt_f, "remount-frozen-row");
@@ -532,4 +532,46 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
             .any(|t| t.content.contains("Item 0 v2")),
         "unfrozen row 0 must reflect live version v2 without stale cached frozen text"
     );
+}
+
+#[test]
+fn memo_reuse_cache_tables_gauge_tracks_capacity_rest_and_clear() {
+    use crate::runtime::memo_reuse::{FlattenedMemo, MemoReuseCache, ParkedFlatSubtree};
+
+    let memo = crate::memo::MemoCache::default();
+    let mut reuse = MemoReuseCache::default();
+    reuse.flattened.reserve(64);
+    reuse.flattened_lists.reserve(32);
+    reuse.flattened_siblings.reserve(32);
+    reuse.split_scratch.reserve(256);
+    reuse.park_staging.reserve(64);
+    reuse.sync_tables_gauge();
+    if procwatch::gauges_enabled() {
+        let flat_entry = std::mem::size_of::<(u64, FlattenedMemo)>();
+        let staging_cap_bytes =
+            reuse.park_staging.capacity() * std::mem::size_of::<ParkedFlatSubtree>();
+        let tables_before = reuse.table_bytes();
+        assert!(tables_before >= 64 * flat_entry);
+        assert!(tables_before >= staging_cap_bytes);
+        assert!(crate::memo::live_gauge().get() >= tables_before as i64);
+    }
+    reuse.rest(&memo, false);
+    assert_eq!(reuse.park_staging.capacity(), 0, "rest() must release park_staging capacity");
+    assert!(reuse.split_scratch.capacity() <= 64);
+    reuse.clear();
+    if procwatch::gauges_enabled() {
+        assert_eq!(reuse.table_bytes(), 0, "clear() must zero reuse table_bytes()");
+    }
+}
+
+#[test]
+fn matched_crop_alignment_is_part_of_same_visual() {
+    let leading = el().matched_crop();
+    let centered = el().matched_crop_centered();
+    assert!(!crate::runtime::memo_reuse::same_visual(&el().vis, &centered.vis));
+    assert!(!crate::runtime::memo_reuse::same_visual(&leading.vis, &centered.vis));
+    assert!(crate::runtime::memo_reuse::same_visual(
+        &leading.matched_crop_centered().vis,
+        &centered.vis,
+    ));
 }

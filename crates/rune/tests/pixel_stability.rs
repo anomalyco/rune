@@ -281,7 +281,90 @@ fn shorter_folding_column_beside_taller_sibling_stays_pixel_locked() {
 }
 
 #[test]
+fn scaled_scroll_uses_the_layer_grid_for_both_columns() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let stripe = || el().size(44.0, 14.0).fill(Color::WHITE);
+        let inner = col().key("inner").size(60.0, 40.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().child(stripe()).child(el().h(80.0)));
+        let outer = col().key("outer").size(160.0, 100.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().pt(30.0).child(row().w_full().h(40.0).child(stripe()).child(inner)).child(el().h(120.0)));
+        col().size(200.0, 200.0).origin(0.0, 0.0).scale(0.5).child(outer)
+    }
+    let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(rune::FontSmoothing::On);
+    rt.frame(0.0);
+    for y in [12.25, 13.25] {
+        rt.update(move |_, tx| tx.scroll_to_instant("outer", 0.0, y));
+        rt.frame(0.0);
+        let mut stripes = rt.instances.iter().filter(|i| i.params[1] == KIND_RECT && i.fill[3] > 0.5);
+        let first = stripes.next().unwrap();
+        let second = stripes.next().unwrap();
+        assert_eq!(first.rect[1], second.rect[1], "offset={y}");
+    }
+}
+
+#[test]
+fn pinned_inner_fold_does_not_move_the_line_below_it() {
+    fn view(open: &bool, _: &mut Cx<bool>) -> El {
+        let fold = col().key("inner-fold").instant_changes().w_full()
+            .fold_glide(rune::Spring::new(0.55, 0.0))
+            .child(el().instant_changes().w_full().h(if *open { 40.0 } else { 20.0 }));
+        let inner = col().key("inner").size(240.0, 100.0).scroll(ScrollSpec::stick_bottom()).child(
+            col().key("inner-stack").w_full().whole_rows().growth(GrowthSpec::default())
+                .child(el().w_full().h(62.0)).child(fold)
+                .child(col().key("line").w_full().h(28.0).clip_soft(0.0).child(text("Pinned").color(Color::WHITE))),
+        );
+        col().key("outer").size(240.0, 180.0).scroll(ScrollSpec { stick_bottom: false })
+            .child(col().w_full().pt(20.0).child(inner).child(el().h(180.0)))
+    }
+
+    for (outlines, offset) in [false, true].into_iter().flat_map(|outlines| {
+        [12.25, 12.125, 12.375].map(|offset| (outlines, offset))
+    }) {
+        let mut rt = Runtime::new(false, view, (240.0, 180.0), Env::new(true, 2.0));
+        if outlines {
+            rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+            rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
+        } else {
+            rt.set_font_smoothing(rune::FontSmoothing::On);
+        }
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        rt.update(move |_, tx| tx.scroll_to_instant("outer", 0.0, offset));
+        rt.frame(0.0);
+        assert_eq!(rt.scroll_offset_f64("outer"), Some((0.0, f64::from(offset))));
+        assert_eq!(rt.scroll_offset_f64("inner"), Some((0.0, 10.0)));
+        // The outer viewport stopped this frame. Its pixel must survive both
+        // the next repaint and every frame of the child's independent fold.
+        let line = |rt: &Runtime<bool>| rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH)
+            .map(|i| (i.rect[1], i.clip[1], i.clip[3])).collect::<Vec<_>>();
+        let rest = line(&rt);
+        assert!(!rest.is_empty());
+        for open in [true, false] {
+            rt.update(move |s, _| *s = open);
+            let mut moving = 0;
+            for f in 0..145 {
+                rt.frame(if f == 0 { 0.0 } else { 1.0 / 120.0 });
+                let y = rt.scroll_offset_f64("inner").unwrap().1;
+                if y > 10.01 && y < 29.99 { moving += 1; }
+                assert_eq!(rest, line(&rt), "outlines={outlines} offset={offset} open={open} frame={f} inner={y}");
+                assert_eq!(rt.paint_keep_mismatches(), 0);
+            }
+            assert!(moving >= 10, "expected an animated fold, open={open} moving={moving}");
+        }
+    }
+}
+
+#[test]
 fn idle_nested_scroll_follows_pinned_fold() {
+    // Atlas text snaps scrolls to pixels. Also exercise the fractional path
+    // that exposes a second, independently settling scrollport.
+    for (outlines, reduced) in [(true, false), (false, false), (true, true)] {
+        check_idle_nested_scroll(outlines, reduced);
+    }
+}
+
+fn check_idle_nested_scroll(outlines: bool, reduced: bool) {
     // The two lines ride the same pinned scroll. Only the second sits in an idle
     // scrollport. An unrelated fade ends while the fold is still moving.
     fn view((open, pad): &(bool, f32), _: &mut Cx<(bool, f32)>) -> El {
@@ -303,7 +386,13 @@ fn idle_nested_scroll_follows_pinned_fold() {
 
     for (scale, pad) in [(1.25, 0.0), (1.5, 0.0), (2.0, 0.0), (2.0, 12.0), (1.5, 13.0), (2.0, 12.25), (2.0, 12.125)] {
         let mut rt = Runtime::new((false, pad), view, (400.0, 360.0), Env::new(true, scale));
-        rt.text.set_font_smoothing(rune::text::FontSmoothing::On);
+        rt.set_system_reduced_motion(reduced);
+        if outlines {
+            rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+            rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
+        } else {
+            rt.set_font_smoothing(rune::FontSmoothing::On);
+        }
         rt.set_paint_keep_strict(true);
         rt.frame(0.0);
         if pad > 0.0 {
@@ -321,7 +410,8 @@ fn idle_nested_scroll_follows_pinned_fold() {
                 // mask page and UV as well as placement and both clip edges.
                 let mut lines = [vec![], vec![]];
                 for i in rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH) {
-                    let side = usize::from(i.rect[0] >= 180.0 * scale);
+                    // Outline padding can extend left of the column boundary.
+                    let side = usize::from(i.clip[0] > 90.0 * scale);
                     // Padding and negative scroll both round half up at rest. The
                     // resulting one-pixel separation must stay constant in flight.
                     let dy = if side == 1 && (pad * scale).fract() == 0.5 { 1.0 } else { 0.0 };
@@ -329,26 +419,161 @@ fn idle_nested_scroll_follows_pinned_fold() {
                     fractional |= i.clip[1].fract() != 0.0;
                 }
                 assert!(!lines[0].is_empty());
-                assert_eq!(lines[0], lines[1], "scale={scale} pad={pad} open={open} frame={f}");
+                assert_eq!(lines[0], lines[1], "outlines={outlines} reduced={reduced} scale={scale} pad={pad} open={open} frame={f}");
             }
         }
-        assert!(fractional, "expected a subpixel scroll at {scale}x");
+        assert_eq!(fractional, outlines && !reduced, "unexpected scroll mode at {scale}x, pad={pad}");
+    }
+}
+
+/// The inner viewport just stopped at a fractional offset. Starting a fold
+/// should finish its correction on the same line as the stationary sibling.
+#[test]
+fn a_fold_carries_an_inner_scroll_that_is_still_settling() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stack { Pinned, AboveFold, BelowFold, Standalone, Collapse }
+    use Stack::*;
+    fn view(&(open, kind): &(bool, Stack), _: &mut Cx<(bool, Stack)>) -> El {
+        let line = || col().size(180.0, 28.0).clip_soft(0.0).child(text("Shell command").color(Color::WHITE));
+        let pair = row().key("pair").w_full().h(40.0).child(line()).child(
+            col().key("inner").size(180.0, 40.0).scroll(ScrollSpec::default())
+                .child(col().w_full().pt(12.25).child(line()).child(el().h(80.0))),
+        );
+        let height = match kind {
+            Collapse => if open { 600.0 } else { 0.0 },
+            _ => if open { 124.0 } else { 4.25 },
+        };
+        let fold = col().key("fold").instant_changes().w_full().fold_glide(rune::Spring::new(0.55, 0.0))
+            .child(el().key("hdr").w_full().h(28.0).sticky_top(0.0))
+            .child(el().instant_changes().w_full().h(height));
+        let stack = col().key("stack").w_full().whole_rows().growth(GrowthSpec::default());
+        let content = match kind {
+            Pinned => stack.child(el().h(500.0)).child(pair).child(fold).child(el().h(12.0)),
+            AboveFold => stack.child(el().h(52.0)).child(pair).child(fold).child(el().h(500.0)),
+            BelowFold => stack.child(el().h(52.0)).child(fold).child(pair).child(el().h(500.0)),
+            Standalone => stack.child(el().h(52.0)).child(fold).child(pair).child(el().h(50.0)),
+            Collapse => stack.child(el().h(500.0)).child(fold).child(pair).child(el().h(40.0)),
+        };
+        let outer = col().key("outer").size(400.0, 360.0);
+        if kind == Standalone { return outer.child(content); }
+        outer.scroll(ScrollSpec { stick_bottom: matches!(kind, Pinned | Collapse) }).child(content)
+    }
+
+    for (kind, moving) in [
+        (Pinned, false), (AboveFold, false), (BelowFold, false),
+        (AboveFold, true), (BelowFold, true), (Standalone, false), (Collapse, false),
+    ] {
+        let mut rt = Runtime::new((kind == Collapse, kind), view, (400.0, 360.0), Env::new(true, 2.0));
+        rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
+        rt.text.atlas.outlines.set_support(rune::text::outline::Support::Drawn);
+        rt.set_paint_keep_strict(true);
+        rt.frame(0.0);
+        let dt = 1.0 / 120.0;
+        if kind == Collapse {
+            rt.update(|_, tx| tx.scroll_to_y("outer", 828.0));
+            for _ in 0..12 { rt.frame(dt); }
+        }
+        rt.update(|_, tx| tx.scroll_to("inner", 0.0, 12.25));
+        for _ in 0..180 {
+            rt.frame(dt);
+            if moving || rt.scroll_offset_f64("inner") == Some((0.0, 12.25)) { break; }
+        }
+        if !moving { for _ in 0..3 { rt.frame(dt); } }
+        let lines = |rt: &Runtime<(bool, Stack)>| [false, true].map(|right| {
+            rt.instances.iter().find(|i| i.params[1] == KIND_GLYPH && (i.clip[0] > 180.0) == right)
+                .unwrap().rect[1] - if right { 1.0 } else { 0.0 }
+        });
+        if !moving {
+            let [a, b] = lines(&rt);
+            assert!((a - b).abs() > 0.1, "not settling: {a} vs {b}");
+        }
+        rt.update(|s, tx| {
+            s.0 = !s.0;
+            if kind == Collapse { tx.keep_on_screen("hdr"); tx.animated(); }
+        });
+        let mut checked = 0;
+        for k in 0..145 {
+            rt.frame(dt);
+            if rt.scroll_offset_f64("inner") != Some((0.0, 12.25)) { continue; }
+            checked += 1;
+            let [a, b] = lines(&rt);
+            assert!((a - b).abs() <= 0.01, "stack={kind:?} frame={k}: {a} vs {b}");
+            assert_eq!(rt.paint_keep_mismatches(), 0);
+        }
+        assert!(checked >= 90, "inner failed to land during the fold");
     }
 }
 
 #[test]
-fn outer_scroll_takes_over_settling_inner_y_only() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
-        let content = col().size(420.0, 420.0).pt(150.0).pl(80.0)
-            .child(el().size(16.0, 16.0).fill(Color::WHITE));
-        let inner = col().key("inner").size(200.0, 200.0).scroll_xy().child(content);
-        col().key("outer").size(360.0, 300.0).scroll(ScrollSpec { stick_bottom: false })
-            .child(col().w_full().child(inner).child(el().h(500.0)))
+fn a_nested_scroll_can_finish_settling_before_its_parent() {
+    let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let dt = 1.0 / 120.0;
+    rt.update(|_, tx| tx.scroll_to("outer", 0.0, 12.25));
+    for _ in 0..180 { rt.frame(dt); }
+    rt.update(|_, tx| tx.scroll_to("inner", 0.0, 13.0));
+    for _ in 0..180 {
+        rt.frame(dt);
+        if rt.scroll_offset_f64("inner") == Some((0.0, 13.0)) { break; }
     }
+    for _ in 0..3 { rt.frame(dt); }
+    rt.wheel(300.0, 160.0, 0.21875);
+    let mut last = f32::INFINITY;
+    for frame in 0..30 {
+        rt.frame(dt);
+        let error = (rect_for_fill(&rt)[1] - 250.0).abs();
+        assert!(error <= last + 0.001, "frame {frame}: left the resting pixel: {last} -> {error}");
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        last = error;
+    }
+    assert_eq!(last, 0.0);
+}
+
+fn nested_xy_view(_: &(), _: &mut Cx<()>) -> El {
+    let content = col().size(420.0, 420.0).pt(150.0).pl(80.0)
+        .child(el().size(16.0, 16.0).fill(Color::WHITE));
+    let inner = col().key("inner").size(200.0, 200.0).scroll_xy().child(content);
+    col().key("outer").size(360.0, 300.0).scroll(ScrollSpec { stick_bottom: false })
+        .child(col().w_full().child(inner).child(el().h(500.0)))
+}
+
+#[test]
+fn subpixel_outer_pan_preserves_an_inner_settle_on_the_same_pixel_phase() {
+    let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let dt = 1.0 / 120.0;
+    rt.update(|_, tx| tx.scroll_to("outer", 0.0, 12.25));
+    for _ in 0..180 { rt.frame(dt); }
+    rt.update(|_, tx| tx.scroll_to("inner", 0.0, 13.0));
+    for _ in 0..180 {
+        rt.frame(dt);
+        if rt.scroll_offset_f64("inner") == Some((0.0, 13.0)) { break; }
+    }
+    for _ in 0..3 { rt.frame(dt); }
+    // Same half-pixel rest target for both viewports. The child hasn't got there yet.
+    let raw = 300.0 - (12.25 + 13.0) * 2.0;
+    let y0 = rect_for_fill(&rt)[1];
+    let correction = y0 - raw;
+    assert!(correction.abs() < 0.3 && correction.abs() > 0.001, "no settle: {y0}");
+    rt.wheel(300.0, 160.0, -0.125);
+    rt.frame(dt);
+    let y1 = rect_for_fill(&rt)[1];
+    // A quarter pixel of travel releases a quarter of the current correction.
+    let expected = raw - 0.25 + 0.75 * correction;
+    assert!((y1 - expected).abs() < 0.02, "inner snapped: {y0} -> {y1}, expected {expected}");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    for _ in 0..30 { rt.frame(dt); }
+    assert_eq!(rect_for_fill(&rt)[1], (raw - 0.25).round());
+}
+
+#[test]
+fn outer_scroll_takes_over_settling_inner_y_only() {
     // Both inner axes land on half pixels. Interrupt their 80 ms settle
     // with an outer pan, an instant notch, or a fast wheel ease.
     for (glide, pan) in [(false, Some(2.0)), (false, Some(2.125)), (false, Some(2.25)), (false, None), (true, None)] {
-        let mut rt = Runtime::new((), view, (360.0, 300.0), Env::new(true, 2.0));
+        let mut rt = Runtime::new((), nested_xy_view, (360.0, 300.0), Env::new(true, 2.0));
         rt.set_paint_keep_strict(true);
         rt.set_wheel_glide(glide);
         rt.set_wheel_curve(rune::WheelCurve::Chromium);

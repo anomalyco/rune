@@ -315,7 +315,7 @@ fn discover_in_follows_symlinks_like_distro_hunspell_dirs() {
 }
 
 #[test]
-fn manifest_gates_spellbook_behind_hunspell_feature() {
+fn manifest_gates_rune_hunspell_behind_hunspell_feature() {
     let spell_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-spell/Cargo.toml");
     assert!(
@@ -323,27 +323,43 @@ fn manifest_gates_spellbook_behind_hunspell_feature() {
         "rune-spell must enable hunspell by default"
     );
     assert!(
-        spell_manifest.contains("\"dep:spellbook\"") && spell_manifest.contains("\"dep:unicode-segmentation\""),
-        "rune-spell hunspell feature must gate optional spellbook and unicode-segmentation"
+        spell_manifest.contains("\"dep:rune-hunspell\"") && spell_manifest.contains("\"dep:rune-unicode\""),
+        "rune-spell hunspell feature must gate optional rune-hunspell and rune-unicode"
     );
     assert!(
-        spell_manifest.contains("spellbook = { version = \"0.4\", optional = true }"),
-        "rune-spell spellbook target dependency must be optional"
+        !spell_manifest.contains("spellbook"),
+        "rune-spell must not depend on spellbook"
+    );
+    assert!(
+        !spell_manifest.contains("icu_properties"),
+        "rune-spell must not depend on icu_properties"
+    );
+    assert!(
+        !spell_manifest.contains("unicode-segmentation"),
+        "rune-spell must not depend on unicode-segmentation"
+    );
+    assert!(
+        spell_manifest.contains("rune-hunspell = { workspace = true, optional = true }"),
+        "rune-spell rune-hunspell target dependency must be optional"
     );
     assert!(
         spell_manifest.contains(r#"[target.'cfg(target_os = "linux")'.dependencies]"#),
-        "rune-spell must scope spellbook exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
+        "rune-spell must scope rune-hunspell exclusively to Linux so browser wasm32 offloads it to lazy spell.wasm"
     );
 
     let rune_manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
         .expect("read crates/rune/Cargo.toml");
     assert!(
-        rune_manifest.contains("hunspell = [\"rune-spell/hunspell\"]"),
-        "rune must forward hunspell feature to rune-spell/hunspell"
+        rune_manifest.contains("spellcheck = [\"dep:rune-spell\"]"),
+        "rune must define spellcheck feature enabling dep:rune-spell"
     );
     assert!(
-        rune_manifest.contains("rune-spell = { workspace = true, default-features = false }"),
-        "rune must disable rune-spell default features so --no-default-features omits spellbook on Linux and wasm32"
+        rune_manifest.contains("hunspell = [\"spellcheck\", \"rune-spell?/hunspell\"]"),
+        "rune must forward hunspell feature to spellcheck and weak rune-spell?/hunspell"
+    );
+    assert!(
+        rune_manifest.contains("rune-spell = { workspace = true, default-features = false, optional = true }"),
+        "rune must keep rune-spell optional with default-features = false so --no-default-features omits rune-spell and rune-hunspell"
     );
     assert!(
         !rune_manifest.contains("rune-spell = { workspace = true, features = [\"hunspell\"] }"),

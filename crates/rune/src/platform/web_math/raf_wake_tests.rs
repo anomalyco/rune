@@ -916,3 +916,76 @@ fn web_setup_waker_marks_shared_woken_for_coalesced_updates_and_islands() {
     setup_waker2();
     assert_eq!(fallback_wakes2.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn about_to_wait_skips_same_turn_rest_woke_with_zero_rest_after_then_fires_next_turn() {
+    use std::time::Duration;
+
+    let step_after_draw = |raf: &mut WebRafState, rest_state: &mut Rest, now| -> Vec<RestEffect> {
+        let mut out = Vec::new();
+        for event in rest::after_draw_events(now, false) {
+            note_web_rest_event(raf, event);
+            out.extend(rest::step_with_delay(rest_state, event, Duration::ZERO));
+        }
+        out
+    };
+    let trailing_wake = |raf: &mut WebRafState, rest_state: &mut Rest, now| -> Vec<RestEffect> {
+        if !take_about_to_wait_rest_wake(raf) { return Vec::new(); }
+        let event = RestEvent::Woke { now };
+        note_web_rest_event(raf, event);
+        rest::step_with_delay(rest_state, event, Duration::ZERO).into_iter().collect()
+    };
+
+    let t0 = crate::time::now() + Duration::from_secs(1);
+    let mut raf = idle_state();
+    let mut rest_state = Rest::default();
+
+    // Turn 1: single draw settling idle with `rest_after(Duration::ZERO)`.
+    assert!(step_after_draw(&mut raf, &mut rest_state, t0).is_empty());
+    assert_eq!(raf.unseen_rest_hook, UnseenRestHook::Pending);
+    assert!(raf.rest_drew_this_turn);
+    let expected = Rest::Drawing { due: t0, soft_due: t0 + rest::SUSTAINED_TRIM_AFTER };
+    assert_eq!(rest_state, expected);
+
+    // Same-turn trailing `about_to_wait` skips `GiveBackUnused`, stays `Drawing`, and schedules
+    // `WaitUntil` at exact unquantized `due` (no timer starvation and no `RequestRedraw` spin).
+    let t0_end = t0 + Duration::from_millis(1);
+    assert!(trailing_wake(&mut raf, &mut rest_state, t0_end).is_empty());
+    assert!(!raf.rest_drew_this_turn);
+    assert_eq!(rest_state, expected);
+    assert_eq!(rest_state.wake_deadline(false, true, t0_end), Some(t0));
+    let plan = |r, rd, e| plan_canvas_wake_with_cap(r, false, false, None, None, rd, None, None, e, e);
+    assert_eq!(plan(raf, Some(1.0), 1.001), CanvasWakeAction::WaitUntil(1.0));
+
+    // Turn 2: subsequent idle wake without a draw emits `GiveBackUnused` once and returns `WaitOnly`.
+    assert_eq!(trailing_wake(&mut raf, &mut rest_state, t0_end), vec![RestEffect::GiveBackUnused]);
+    assert_eq!(rest_state, Rest::Idle);
+    assert_eq!(rest_state.wake_deadline(false, true, t0_end), None);
+    assert_eq!(plan(raf, None, 1.001), CanvasWakeAction::WaitOnly);
+
+    // Armed rAF stays `Drawing` with `WaitOnly`, still emits `TrimUnused` at `soft_due`, and lets
+    // a later drawless timer `Woke` transition to `Idle`.
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(step_after_draw(&mut raf, &mut rest_state, t1).is_empty());
+    assert_eq!(step_web_raf(&mut raf, WebRafEvent::RequestRedraw), Effects::one(WebRafEffect::RequestRedraw));
+    assert!(trailing_wake(&mut raf, &mut rest_state, t1).is_empty());
+    assert_eq!(rest_state.wake_deadline(true, false, t1), None);
+    assert_eq!(plan(raf, None, 3.0), CanvasWakeAction::WaitOnly);
+    let t_trim = t1 + rest::SUSTAINED_TRIM_AFTER;
+    assert_eq!(step_after_draw(&mut raf, &mut rest_state, t_trim), vec![RestEffect::TrimUnused]);
+    assert!(trailing_wake(&mut raf, &mut rest_state, t_trim).is_empty());
+    assert!(matches!(rest_state, Rest::Drawing { .. }));
+    let woke = RestEvent::Woke { now: t_trim };
+    note_web_rest_event(&mut raf, woke);
+    assert_eq!(rest::step_with_delay(&mut rest_state, woke, Duration::ZERO), Effects::one(RestEffect::GiveBackUnused));
+    assert_eq!(rest_state, Rest::Idle);
+
+    // Covered `about_to_wait` and occlusion both clear the same-turn latch so it never leaks.
+    let mut cap = FrameCap::new(None, None, true);
+    assert!(step_after_draw(&mut raf, &mut rest_state, t_trim + Duration::from_secs(1)).is_empty());
+    let _ = step_web_occluded(&mut raf, &mut cap, &mut rest_state, true, false, false);
+    assert!(!raf.rest_drew_this_turn);
+    assert!(step_after_draw(&mut raf, &mut rest_state, t_trim + Duration::from_secs(2)).is_empty());
+    assert!(!take_about_to_wait_rest_wake(&mut raf));
+    assert!(take_about_to_wait_rest_wake(&mut raf));
+}

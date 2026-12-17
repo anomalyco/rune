@@ -88,6 +88,8 @@ fn assert_inline_plan_parity(got: &Renderer, reference: &Renderer, ctx: &str) {
             b.limit.map(f32::to_bits),
             "{ctx}: plan[{i}].limit"
         );
+        assert_eq!(a.vis.map(f32::to_bits), b.vis.map(f32::to_bits), "{ctx}: plan[{i}].vis");
+        assert_eq!(a.edges.map(f32::to_bits), b.edges.map(f32::to_bits), "{ctx}: plan[{i}].edges");
         assert_eq!(a.planned, b.planned, "{ctx}: plan[{i}].planned");
     }
 }
@@ -97,6 +99,7 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
@@ -270,6 +273,7 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
     let Some((device, queue)) = test_device_and_queue() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
         return;
     };
@@ -317,4 +321,127 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
         prepares_1 + 1,
         "mutating inside isolated layer must fail closed"
     );
+}
+#[test]
+fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed() {
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    crate::layers::register_layer_effects();
+    let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
+        return;
+    };
+    let Ok(mut reference) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
+        return;
+    };
+    let mut atlas = rune_text::Atlas::new();
+    let mut scene = vec![
+        rect_inst([0.0, 0.0, 800.0, 600.0], [0.1, 0.1, 0.12, 1.0]), // 0: root bg
+        inline_layer([200.0, 0.0, 600.0, 700.0], [200.0, 0.0, 800.0, 700.0]), // 1: outer
+        glyph_inst(220.0, 40.0),                                    // 2
+        inline_layer([220.0, 420.0, 300.0, 80.0], [220.0, 420.0, 520.0, 500.0]), // 3: inner
+        glyph_inst(240.0, 440.0),                                   // 4
+        Instance::end_layer(),                                      // 5
+        Instance::end_layer(),                                      // 6
+    ];
+
+    renderer.next_instances(1, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 600));
+    reference.prepare_layers(&device, &queue, &scene, (800, 600));
+    let prepares_1 = renderer.layers.prepares;
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 600.0]);
+    assert_inline_plan_parity(&renderer, &reference, "initial inline resize scene");
+
+    // 1. Height shrink keeping both inline layers visible reuses plan and refreshes vis/edges/guard.
+    scene[0].rect[3] = 560.0;
+    scene[1] = inline_layer([200.0, 0.0, 600.0, 560.0], [200.0, 0.0, 800.0, 560.0]);
+    renderer.next_instances(2, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 560));
+    reference.prepare_layers(&device, &queue, &scene, (800, 560));
+    assert_eq!(renderer.layers.prepares, prepares_1, "inline-only resize must reuse layer plan");
+    assert_eq!(renderer.layers.viewport, (800, 560));
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 560.0]);
+    assert!(
+        renderer.layers.plan_guard == Some(renderer.layer_plan_guard(scene.len(), (800, 560))),
+        "plan_guard must refresh to resized viewport"
+    );
+    assert_inline_plan_parity(&renderer, &reference, "inline-only viewport shrink");
+
+    // 2. Pure viewport grow with untouched outer layer (`bounds == clip` extending to 700) updates
+    //    `vis` and `edges` from 560 -> 700 without re-running `prepare_layers`.
+    scene[1] = inline_layer([200.0, 0.0, 600.0, 700.0], [200.0, 0.0, 800.0, 700.0]);
+    renderer.next_instances(3, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 560));
+    assert_eq!(renderer.layers.prepares, prepares_1);
+    scene[0].rect[3] = 720.0;
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 720));
+    reference.prepare_layers(&device, &queue, &scene, (800, 720));
+    assert_eq!(renderer.layers.prepares, prepares_1, "untouched inline-only grow must reuse plan");
+    assert_eq!(renderer.layers.viewport, (800, 720));
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 700.0]);
+    assert_inline_plan_parity(&renderer, &reference, "untouched inline-only viewport grow");
+
+    // `can_keep_unchanged_layers` remains strict on viewport changes.
+    let staging = renderer.uploads.staging(&device, &queue);
+    assert!(!renderer.can_keep_unchanged_layers(scene.len(), (900, 720), &staging));
+
+    // 3. Shrinking viewport so inner card [220, 420, 520, 500] falls off-screen must fail closed.
+    scene[0].rect[3] = 400.0;
+    renderer.next_instances(5, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 400));
+    reference.prepare_layers(&device, &queue, &scene, (800, 400));
+    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "off-screen inline clip must fail closed");
+    assert_eq!(renderer.layers.viewport, (800, 400));
+    assert_inline_plan_parity(&renderer, &reference, "off-screen inline clip after resize");
+
+    // 4. Child extending past `inst.rect` and clamped to old viewport bottom (560) must fail
+    //    closed on grow (560 -> 720) so exact child-union `vis`/`edges` are rescanned.
+    let mut overflow_scene = vec![
+        rect_inst([0.0, 0.0, 800.0, 560.0], [0.1, 0.1, 0.12, 1.0]),
+        inline_layer([200.0, 0.0, 300.0, 300.0], [200.0, 0.0, 800.0, 800.0]),
+        glyph_inst(220.0, 650.0), // extends to y = 662, clamped to 560 initially
+        Instance::end_layer(),
+    ];
+    renderer.next_instances(6, None, &overflow_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &overflow_scene, (800, 560));
+    let prepares_ov = renderer.layers.prepares;
+    overflow_scene[0].rect[3] = 720.0;
+    renderer.next_instances(7, None, &overflow_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &overflow_scene, (800, 720));
+    reference.prepare_layers(&device, &queue, &overflow_scene, (800, 720));
+    assert_eq!(
+        renderer.layers.prepares,
+        prepares_ov + 1,
+        "clamped overflow child must fail closed on viewport grow"
+    );
+    assert_inline_plan_parity(&renderer, &reference, "clamped overflow child after viewport grow");
+
+    // 5. Child moving past `inst.rect` on a steady viewport/clip must fail closed immediately so
+    //    `vis`/`edges` do not stay stale at `inst.rect` and mislead a subsequent viewport grow.
+    let mut move_scene = vec![
+        rect_inst([0.0, 0.0, 800.0, 560.0], [0.1, 0.1, 0.12, 1.0]),
+        inline_layer([200.0, 0.0, 300.0, 300.0], [200.0, 0.0, 800.0, 800.0]),
+        glyph_inst(220.0, 100.0), // inside marker rect initially -> vis bottom = 300
+        Instance::end_layer(),
+    ];
+    renderer.next_instances(8, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
+    let prepares_mv = renderer.layers.prepares;
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 300.0]);
+
+    move_scene[2] = glyph_inst(220.0, 650.0); // extends past marker rect & clamps to 560
+    renderer.next_instances(9, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
+    reference.prepare_layers(&device, &queue, &move_scene, (800, 560));
+    assert_eq!(renderer.layers.prepares, prepares_mv + 1, "child move past marker rect must fail closed");
+    assert_inline_plan_parity(&renderer, &reference, "child move past marker rect");
+
+    move_scene[0].rect[3] = 720.0;
+    renderer.next_instances(10, None, &move_scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 720));
+    reference.prepare_layers(&device, &queue, &move_scene, (800, 720));
+    assert_eq!(renderer.layers.prepares, prepares_mv + 2, "grow after clamped child move must rescan");
+    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 662.0]);
+    assert_inline_plan_parity(&renderer, &reference, "viewport grow after child move");
 }

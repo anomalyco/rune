@@ -4,7 +4,7 @@ mod load;
 
 use std::rc::Rc;
 
-use parley::FontFamilyName;
+use crate::fonts::css::FontFamilyName;
 
 use crate::fonts::blob::FontBlob as Blob;
 use crate::fonts::collection::{CharmapIndex, FamilyId, FontCollection as Collection};
@@ -38,7 +38,7 @@ pub(super) fn push_family_ids<'a>(
     for family in names {
         match family {
             FontFamilyName::Named(name) => push_named_ids(collection, aliases, [&*name], out),
-            FontFamilyName::Generic(g) => push_unique(out, collection.generic_families(g.into())),
+            FontFamilyName::Generic(g) => push_unique(out, collection.generic_families(g)),
         }
     }
 }
@@ -56,7 +56,7 @@ pub(super) fn push_named_ids<'a>(
 
 /// Lazy per-family charmap cache for a stack of resolved `FamilyId`s.
 ///
-/// Families are queried through `fontique::Query` one at a time, only when earlier families do
+/// Families are queried through `FontCollection` one at a time, only when earlier families do
 /// not map the requested character, matching Parley's own face selection and charmap rules.
 pub(super) struct FamilyCoverage {
     ids: Rc<[FamilyId]>,
@@ -304,12 +304,10 @@ impl TextSystem {
     all(test, not(target_arch = "wasm32")),
 ))]
 pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
-    use icu_properties::{CodePointMapData, props::Script as UScript};
-    let script_map = CodePointMapData::<UScript>::new();
     let mut scripts: Vec<[u8; 4]> = Vec::new();
     for &ch in chars {
-        let script = script_map.get(ch);
-        if matches!(script, UScript::Common | UScript::Inherited | UScript::Unknown) {
+        let script = rune_unicode::script(ch);
+        if script.is_neutral() {
             continue;
         }
         let Some(bytes) = crate::fonts::script_fonts::script_iso_tag(script) else {
@@ -322,8 +320,8 @@ pub(super) fn script_tags(chars: &[char]) -> Vec<[u8; 4]> {
     scripts
 }
 
-/// Canonical `(script, locale)` cache key for fontconfig fallback queries, using fontique's own
-/// [`parley::fontique::FallbackKey`] locale canonicalization so equivalent tags such as `"zh"`,
+/// Canonical `(script, locale)` cache key for fontconfig fallback queries, using Rune's
+/// [`FallbackKey`] locale canonicalization so equivalent tags such as `"zh"`,
 /// `"zh-CN"`, `"zh-Hans"`, and `"zh-Hans-CN"` share one entry without collapsing distinct CJK
 /// locales (`"zh-TW"`/`"zh-Hant"`, `"zh-HK"`, `"zh-MO"`, `"zh-SG"`, `"ja"`, `"ko"`).
 #[cfg(any(

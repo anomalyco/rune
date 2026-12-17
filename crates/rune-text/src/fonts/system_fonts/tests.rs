@@ -367,9 +367,9 @@ pub(super) fn glyph_signature(ts: &mut TextSystem, text: &str, spans: &[Span], s
     let mut glyphs = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            let PositionedItem::GlyphRun(run) = item else { continue };
             let font = run.run().font();
-            let family = FontRef::from_index(font.data.as_ref(), font.index)
+            let family = FontRef::from_index(font.blob.as_ref(), font.index)
                 .ok()
                 .and_then(|f| {
                     use skrifa::MetadataProvider;

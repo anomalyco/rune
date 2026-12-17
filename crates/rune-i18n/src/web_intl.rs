@@ -1,13 +1,12 @@
 //! Browser `Intl.*` formatting and locale negotiation backend for `wasm32-unknown-unknown`.
 //!
-//! Replaces ICU4X (`icu_decimal`, `icu_list`, `icu_locale`, `icu_plurals`, `icu_provider`,
-//! `fixed_decimal`, `writeable`) on browser WebAssembly targets so the `.wasm` module carries zero
-//! embedded CLDR tables or `regex-automata`, delegating instead to the host browser's
-//! `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
+//! Keeps the browser WebAssembly module at `0 B` of embedded CLDR tables by delegating to the host
+//! browser's `Intl.PluralRules`, `Intl.NumberFormat`, `Intl.ListFormat`, and `Intl.Locale` APIs.
 
 #![forbid(unsafe_code)]
 
-mod decimal;
+mod datetime;
+mod symbols;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -16,12 +15,15 @@ use std::thread::LocalKey;
 use js_sys::{Array, Function, Intl, Object, Reflect};
 use wasm_bindgen::{JsCast, JsValue};
 
+use crate::decimal::{
+    Decimal, format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
+};
 use crate::format::{PluralCategory, join_commas};
 use crate::locale::normalize_tag_sep;
-pub use decimal::Decimal;
-use decimal::{
-    format_root_decimal, format_root_f64, format_root_integer, reduce_decimal_for_plural,
+pub(crate) use datetime::{
+    date_locale_data, day_periods, format_date_time, format_relative, month_names, weekday_names,
 };
+pub(crate) use symbols::{date_field_format, decimal_symbols, hour_cycle};
 
 /// Maximum number of cached `Intl.*` formatter instances per thread-local cache.
 const MAX_CACHE_ENTRIES: usize = 32;
@@ -31,13 +33,13 @@ const MAX_SAFE_INT_U64: u64 = (1u64 << 53) - 1;
 const MAX_SAFE_INT_I64: i64 = (1i64 << 53) - 1;
 
 #[derive(Clone)]
-struct CachedMethod {
-    instance: JsValue,
-    method: Function,
+pub(super) struct CachedMethod {
+    pub(super) instance: JsValue,
+    pub(super) method: Function,
 }
 
 impl CachedMethod {
-    fn call(&self, arg: &JsValue) -> Option<String> {
+    pub(super) fn call(&self, arg: &JsValue) -> Option<String> {
         self.method
             .call1(&self.instance, arg)
             .ok()
@@ -45,22 +47,22 @@ impl CachedMethod {
     }
 }
 
-struct SmallCache<K, V> {
+pub(super) struct SmallCache<K, V> {
     entries: VecDeque<(K, V)>,
 }
 
 impl<K, V> SmallCache<K, V> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
         }
     }
 
-    fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
+    pub(super) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
         self.entries.iter().find(|(k, _)| pred(k)).map(|(_, v)| v)
     }
 
-    fn insert(&mut self, key: K, value: V) {
+    pub(super) fn insert(&mut self, key: K, value: V) {
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.pop_front();
         }
@@ -88,7 +90,7 @@ enum ListKind {
 type MethodCache<K> = RefCell<SmallCache<(Box<str>, K), Option<CachedMethod>>>;
 
 thread_local! {
-    static PLURAL_CACHE: MethodCache<u8> = const { RefCell::new(SmallCache::new()) };
+    static PLURAL_CACHE: MethodCache<(u8, bool)> = const { RefCell::new(SmallCache::new()) };
     static NUMBER_CACHE: MethodCache<NumberFormatKind> = const { RefCell::new(SmallCache::new()) };
     static LIST_CACHE: MethodCache<ListKind> = const { RefCell::new(SmallCache::new()) };
 }
@@ -143,17 +145,17 @@ fn supports_locale(ctor: &Function, tag: &str) -> bool {
         .is_some_and(|arr| arr.length() > 0)
 }
 
-fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
+pub(super) fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
     let ctor = intl_constructor(name)?;
     supports_locale(&ctor, tag).then_some(ctor)
 }
 
-fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
+pub(super) fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
     let args = Array::of2(&JsValue::from_str(tag), options.as_ref());
     Reflect::construct(ctor, &args).ok()
 }
 
-fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
+pub(super) fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     let method = Reflect::get(&instance, &JsValue::from_str(name))
         .ok()?
         .dyn_into::<Function>()
@@ -161,7 +163,7 @@ fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     Some(CachedMethod { instance, method })
 }
 
-fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
+pub(super) fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),
@@ -171,7 +173,17 @@ fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     .then_some(())
 }
 
-fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
+pub(super) fn set_bool_opt(options: &Object, key: &str, value: bool) -> Option<()> {
+    Reflect::set(
+        options.as_ref(),
+        &JsValue::from_str(key),
+        &JsValue::from_bool(value),
+    )
+    .is_ok()
+    .then_some(())
+}
+
+pub(super) fn set_u8_opt(options: &Object, key: &str, value: u8) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),
@@ -397,10 +409,14 @@ fn parse_bcp47_fallback(tag: &str) -> Option<MaximizedTag> {
     })
 }
 
-fn make_plural_rules(tag: &str, fraction_digits: u8) -> Option<CachedMethod> {
+fn make_plural_rules(tag: &str, fraction_digits: u8, is_ordinal: bool) -> Option<CachedMethod> {
     let ctor = intl_ctor_for("PluralRules", tag)?;
     let options = Object::new();
-    set_str_opt(&options, "type", "cardinal")?;
+    set_str_opt(
+        &options,
+        "type",
+        if is_ordinal { "ordinal" } else { "cardinal" },
+    )?;
     if fraction_digits > 0 {
         set_u8_opt(&options, "minimumFractionDigits", fraction_digits)?;
         set_u8_opt(&options, "maximumFractionDigits", fraction_digits)?;
@@ -419,9 +435,10 @@ fn parse_plural_category(name: &str) -> PluralCategory {
     }
 }
 
-fn select_plural(tag: &str, fraction_digits: u8, value: f64) -> PluralCategory {
-    let Some(rules) = cached_method(&PLURAL_CACHE, tag, fraction_digits, || {
-        make_plural_rules(tag, fraction_digits)
+fn select_plural(tag: &str, fraction_digits: u8, is_ordinal: bool, value: f64) -> PluralCategory {
+    let key = (fraction_digits, is_ordinal);
+    let Some(rules) = cached_method(&PLURAL_CACHE, tag, key, || {
+        make_plural_rules(tag, fraction_digits, is_ordinal)
     }) else {
         return PluralCategory::Other;
     };
@@ -439,7 +456,7 @@ fn reduce_u64_for_plural(count: u64) -> f64 {
 }
 
 pub(crate) fn plural(tag: &str, count: u64) -> PluralCategory {
-    select_plural(tag, 0, reduce_u64_for_plural(count))
+    select_plural(tag, 0, false, reduce_u64_for_plural(count))
 }
 
 pub(crate) fn plural_i64(tag: &str, count: i64) -> PluralCategory {
@@ -449,7 +466,15 @@ pub(crate) fn plural_i64(tag: &str, count: i64) -> PluralCategory {
 pub(crate) fn plural_decimal(tag: &str, count: &Decimal) -> PluralCategory {
     let (_, unsigned) = count.split_sign();
     let (value, fraction_digits) = reduce_decimal_for_plural(unsigned);
-    select_plural(tag, fraction_digits, value)
+    select_plural(tag, fraction_digits, false, value)
+}
+
+pub(crate) fn ordinal(tag: &str, count: u64) -> PluralCategory {
+    select_plural(tag, 0, true, reduce_u64_for_plural(count))
+}
+
+pub(crate) fn ordinal_i64(tag: &str, count: i64) -> PluralCategory {
+    ordinal(tag, count.unsigned_abs())
 }
 
 fn construct_max_fraction(ctor: &Function, tag: &str, max_fraction: u8) -> Option<JsValue> {

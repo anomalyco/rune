@@ -16,6 +16,16 @@ use rune_core::tok::{OpticalSize, TextStyle};
 #[derive(Default)]
 pub(crate) struct KeyHasher(u64);
 
+impl KeyHasher {
+    /// Resumes hashing from a previously snapshotted [`Hasher::finish`] state.
+    ///
+    /// Safe because [`KeyHasher::finish`] returns `self.0` without a finalizer.
+    #[inline(always)]
+    pub(crate) const fn from_state(state: u64) -> Self {
+        Self(state)
+    }
+}
+
 const SEED: u64 = 0x243f_6a88_85a3_08d3;
 const STYLE_K0: u64 = 0x9e37_79b9_7f4a_7c15;
 const STYLE_K1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -256,7 +266,7 @@ pub(crate) fn plain_layout_keys(
     let key = break_key(
         sk,
         max_width,
-        parley::Alignment::Start,
+        crate::Alignment::Start,
         None,
         0.0,
         crate::HangingIndent::None,
@@ -453,6 +463,18 @@ pub fn mix_line_height_mode(key: u64, mode: LineHeightMode) -> u64 {
     h.finish()
 }
 
+/// Mixes an explicit per-element content [`Language`] into a [`shape_key`]. Returns `key`
+/// unchanged when `language` is `None`, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_language(key: u64, language: Option<crate::Language>) -> u64 {
+    let Some(lang) = language else {
+        return key;
+    };
+    let mut h = KeyHasher::default();
+    (key, 0x6c61_6e67_7561_6765u64, lang).hash(&mut h);
+    h.finish()
+}
+
 /// Mixes no-wrap byte ranges into a [`shape_key`]. Returns `key` unchanged when
 /// `no_wrap_ranges` is empty, keeping plain text keys bit-identical.
 #[doc(hidden)]
@@ -486,6 +508,8 @@ pub fn mix_inline_boxes(key: u64, inline_boxes: &[InlineBoxRun]) -> u64 {
             b.slot.height().to_bits(),
             b.slot.alignment(),
             b.slot.baseline_offset().map(f32::to_bits),
+            b.slot.keeps_with_prev(),
+            b.slot.keeps_with_next(),
         )
             .hash(&mut h);
     }
@@ -510,11 +534,11 @@ pub fn mix_line_widgets(key: u64, line_widgets: &[crate::LineWidgetRun]) -> u64 
 /// [`shape_key`] for a paragraph laid out in `base`: left to right keeps the key, the others
 /// salt it, as their bidi levels shape the same text differently.
 #[doc(hidden)]
-pub fn directed(key: u64, base: parley::BaseDirection) -> u64 {
+pub fn directed(key: u64, base: crate::BaseDirection) -> u64 {
     match base {
-        parley::BaseDirection::Auto => key,
-        parley::BaseDirection::Rtl => key ^ 0x6a09_e667_f3bc_c909,
-        parley::BaseDirection::Ltr => key ^ 0xbb67_ae85_84ca_a73b,
+        crate::BaseDirection::Auto => key,
+        crate::BaseDirection::Rtl => key ^ 0x6a09_e667_f3bc_c909,
+        crate::BaseDirection::Ltr => key ^ 0xbb67_ae85_84ca_a73b,
     }
 }
 
@@ -535,14 +559,14 @@ pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
 pub(crate) fn break_key(
     shape: u64,
     max_width: Option<f32>,
-    align: parley::Alignment,
+    align: crate::Alignment,
     blocks: Option<&[crate::Block]>,
     text_indent: f32,
     hanging_indent: crate::HangingIndent,
 ) -> u64 {
     let hang_bits = hanging_indent.hash_bits();
     if max_width.is_none()
-        && align == parley::Alignment::Start
+        && align == crate::Alignment::Start
         && blocks.is_none()
         && text_indent == 0.0
         && hang_bits == (0, 0)
@@ -607,7 +631,7 @@ pub fn elide_key(
     mode: u8,
     param: usize,
     max_width: f32,
-    align: parley::Alignment,
+    align: crate::Alignment,
     blocks: Option<&[crate::Block]>,
 ) -> u64 {
     let mut h = KeyHasher::default();

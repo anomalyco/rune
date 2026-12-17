@@ -1,0 +1,11 @@
+[package]
+name = "rune-alloc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, #![no_std] + alloc, #![forbid(unsafe_code)] core container, hashing, byte-search, and bitflags primitives."
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,15 +1,20 @@
-//! Offline WGSL -> SPIR-V 1.3 precompiler for Rune's built-in shader libraries.
+//! Offline WGSL -> SPIR-V 1.3 and DXBC SM 5.1 precompiler for Rune's built-in shader libraries.
 //!
-//! Compiles every built-in WGSL shader in `rune-render`, `rune-gpu`, `rune-fx`, `rune-light`, and
-//! `rune-media` to SPIR-V 1.3 via vendored `naga`, sanitizes Vulkan 1.1+ standalone SPIR-V layout
-//! decorations (`VUID-StandaloneSpirv-None-10684`), validates every emitted SPIR-V binary through
-//! `spirv-val --target-env vulkan1.1` (when available / required) and a full
-//! `naga::front::spv::Frontend` + `naga::valid::Validator` round-trip, packs deduplicated
-//! word-aligned `.spv` archives, and writes sorted Rust lookup tables with archive BLAKE3 digests.
+//! Uses published crates.io `naga = "30.0.1"` (completely independent of `vendor/naga`) with
+//! token/comment-aware source-level `override` specialization (immune to `gfx-rs/wgpu#7793`),
+//! sanitizes Vulkan 1.1+ standalone SPIR-V layout decorations (`VUID-StandaloneSpirv-None-10684`),
+//! validates every emitted SPIR-V binary through `spirv-val --target-env vulkan1.1` (when
+//! available / required) and a full `naga::front::spv::Frontend` + `naga::valid::Validator`
+//! round-trip, packs deduplicated `.spv` / `.dxbc` archives, and writes sorted Rust lookup tables
+//! with archive BLAKE3 digests.
 
 mod blake3;
+mod dxbc_fxc;
+mod dxbc_gen;
 mod inventory;
 mod spirv_fix;
+#[cfg(test)]
+mod webgl_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -46,7 +51,7 @@ struct PackedBucket {
     shader_count: usize,
 }
 
-fn canonical_variant_key(short_hash: &str, constants: &[(&str, f64)]) -> String {
+pub(crate) fn canonical_variant_key(short_hash: &str, constants: &[(&str, f64)]) -> String {
     if constants.is_empty() {
         return short_hash.to_owned();
     }
@@ -65,6 +70,334 @@ fn canonical_variant_key(short_hash: &str, constants: &[(&str, f64)]) -> String 
         write!(&mut key, "{name}={val}").ok();
     }
     key
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Strips `//` line comments and nested `/* ... */` block comments from a WGSL snippet while
+/// preserving token separation.
+fn strip_wgsl_comments(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    let mut out = String::with_capacity(s.len());
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1u32;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Token/comment-aware source-level `[@id(N)] override NAME[: TYPE][ = DEFAULT];` ->
+/// `const NAME[: TYPE] = VALUE;` specializer.
+///
+/// Properly skips `//` line comments, nested `/* ... */` block comments, and braces, and handles
+/// multiline, attributed (`@id(...)`), or trailing-comment `override` declarations cleanly.
+pub(crate) fn specialize_overrides(wgsl: &str, constants: &[(&str, f64)]) -> String {
+    if !wgsl.contains("override") {
+        return wgsl.to_owned();
+    }
+    let b = wgsl.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len + 32);
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_id_attr: Option<usize> = None;
+
+    while i < len {
+        // Preserve line comments verbatim.
+        if b[i] == b'/' && i + 1 < len && b[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < len && b[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&wgsl[start..i]);
+            continue;
+        }
+        // Preserve nested block comments verbatim.
+        if b[i] == b'/' && i + 1 < len && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1u32;
+            while i < len && depth > 0 {
+                if b[i] == b'/' && i + 1 < len && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < len && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&wgsl[start..i]);
+            continue;
+        }
+        if b[i] == b'{' {
+            brace_depth += 1;
+            pending_id_attr = None;
+            out.push('{');
+            i += 1;
+            continue;
+        }
+        if b[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            pending_id_attr = None;
+            out.push('}');
+            i += 1;
+            continue;
+        }
+        // Track top-level `@id(...)` attribute so it is stripped when converting `override` -> `const`.
+        if brace_depth == 0 && b[i] == b'@' && wgsl[i..].starts_with("@id") {
+            let attr_out_start = out.len();
+            let mut j = i + 3;
+            while j < len && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && b[j] == b'(' {
+                let mut pd = 1u32;
+                j += 1;
+                while j < len && pd > 0 {
+                    if b[j] == b'(' {
+                        pd += 1;
+                    } else if b[j] == b')' {
+                        pd -= 1;
+                    }
+                    j += 1;
+                }
+                pending_id_attr = Some(attr_out_start);
+                out.push_str(&wgsl[i..j]);
+                i = j;
+                continue;
+            }
+        }
+        // Match top-level `override` keyword token.
+        if brace_depth == 0
+            && wgsl[i..].starts_with("override")
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+            && i + 8 < len
+            && !is_ident_byte(b[i + 8])
+        {
+            // Scan forward to terminating `;`, skipping nested comments.
+            let mut j = i + 8;
+            while j < len && b[j] != b';' {
+                if b[j] == b'/' && j + 1 < len && b[j + 1] == b'/' {
+                    j += 2;
+                    while j < len && b[j] != b'\n' {
+                        j += 1;
+                    }
+                } else if b[j] == b'/' && j + 1 < len && b[j + 1] == b'*' {
+                    j += 2;
+                    let mut d = 1u32;
+                    while j < len && d > 0 {
+                        if b[j] == b'/' && j + 1 < len && b[j + 1] == b'*' {
+                            d += 1;
+                            j += 2;
+                        } else if b[j] == b'*' && j + 1 < len && b[j + 1] == b'/' {
+                            d -= 1;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if j < len && b[j] == b';' {
+                let decl = strip_wgsl_comments(&wgsl[i + 8..j]);
+                let (lhs, default_opt) = match decl.split_once('=') {
+                    Some((l, r)) => (l.trim(), Some(r.trim())),
+                    None => (decl.trim(), None),
+                };
+                let (name, ty_opt) = match lhs.split_once(':') {
+                    Some((n, t)) => (n.trim(), Some(t.trim())),
+                    None => (lhs.trim(), None),
+                };
+                if let Some(attr_pos) = pending_id_attr.take() {
+                    out.truncate(attr_pos);
+                }
+                let ty_str = ty_opt.unwrap_or("");
+                let is_bool_inferred = ty_str == "bool"
+                    || (ty_str.is_empty() && matches!(default_opt, Some("true" | "false")));
+                let value = if let Some(&(_, val)) = constants.iter().find(|&&(k, _)| k == name) {
+                    if is_bool_inferred {
+                        if val != 0.0 { "true".to_owned() } else { "false".to_owned() }
+                    } else {
+                        match ty_str {
+                            "u32" => format!("{}u", val as u32),
+                            "i32" => format!("{}i", val as i32),
+                            "f32" => {
+                                let s = format!("{val}");
+                                if s.contains('.') || s.contains('e') || s.contains('E') {
+                                    s
+                                } else {
+                                    format!("{s}.0")
+                                }
+                            }
+                            _ => format!("{val}"),
+                        }
+                    }
+                } else if let Some(d) = default_opt {
+                    match ty_str {
+                        "u32" if !d.ends_with('u') && d.bytes().all(|c| c.is_ascii_digit()) => {
+                            format!("{d}u")
+                        }
+                        "i32"
+                            if !d.ends_with('i')
+                                && d.bytes().all(|c| c.is_ascii_digit() || c == b'-') =>
+                        {
+                            format!("{d}i")
+                        }
+                        _ => d.to_owned(),
+                    }
+                } else {
+                    match ty_str {
+                        "bool" => "false".to_owned(),
+                        "u32" => "0u".to_owned(),
+                        "i32" => "0i".to_owned(),
+                        _ => "0.0".to_owned(),
+                    }
+                };
+                if let Some(ty) = ty_opt {
+                    write!(out, "const {name}: {ty} = {value};").ok();
+                } else {
+                    write!(out, "const {name} = {value};").ok();
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        if !b[i].is_ascii_whitespace() {
+            pending_id_attr = None;
+        }
+        let ch = wgsl[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Lowers `texture_external` + `textureSampleBaseClampToEdge` into the EXACT Vulkan descriptor
+/// ABI defined by `crates/rune-gpu/src/vulkan/descriptors.rs:53-77`:
+/// - `@group(0) @binding(1)` -> `binding_array<texture_2d<f32>, 3>` (`SAMPLED_IMAGE`, count 3)
+/// - `@group(0) @binding(3)` -> `var<uniform> t_ext_params: RuneExternalTextureParams` (208-byte
+///   `UNIFORM_BUFFER` at `next_synthetic_binding = max_declared_binding + 1 = 3`)
+///
+/// Applies `sample_transform`, per-plane half-texel clamping, `yuv_conversion_matrix`,
+/// `src_tf` piecewise decode, `gamut_conversion_matrix`, and `dst_tf` piecewise encode matching
+/// `NagaExternalTextureParams` / WebGPU spec.
+fn lower_external_texture_for_spv(wgsl: &str) -> String {
+    if !wgsl.contains("texture_external") {
+        return wgsl.to_owned();
+    }
+    format!(
+        "enable wgpu_binding_array;\n{}",
+        wgsl.replace(
+        "@group(0) @binding(1) var t_ext: texture_external;",
+        "struct RuneExternalTextureTransfer {\n\
+            a: f32, b: f32, g: f32, k: f32,\n\
+        };\n\
+        struct RuneExternalTextureParams {\n\
+            yuv_conversion_matrix: mat4x4<f32>,\n\
+            gamut_conversion_matrix: mat3x3<f32>,\n\
+            src_tf: RuneExternalTextureTransfer,\n\
+            dst_tf: RuneExternalTextureTransfer,\n\
+            sample_transform_0: vec2<f32>,\n\
+            sample_transform_1: vec2<f32>,\n\
+            sample_transform_2: vec2<f32>,\n\
+            load_transform_0: vec2<f32>,\n\
+            load_transform_1: vec2<f32>,\n\
+            load_transform_2: vec2<f32>,\n\
+            size: vec2<u32>,\n\
+            num_planes: u32,\n\
+            _pad: u32,\n\
+        };\n\
+        @group(0) @binding(1) var t_ext_planes: binding_array<texture_2d<f32>, 3>;\n\
+        @group(0) @binding(3) var<uniform> t_ext_params: RuneExternalTextureParams;\n\
+        fn rune_apply_sample_xform(uv: vec2<f32>) -> vec2<f32> {\n\
+            return t_ext_params.sample_transform_0 * uv.x\n\
+                + t_ext_params.sample_transform_1 * uv.y\n\
+                + t_ext_params.sample_transform_2;\n\
+        }\n\
+        fn rune_sample_external(s: sampler, uv_in: vec2<f32>) -> vec4<f32> {\n\
+            let coords = rune_apply_sample_xform(uv_in);\n\
+            let b0 = rune_apply_sample_xform(vec2<f32>(0.0, 0.0));\n\
+            let b1 = rune_apply_sample_xform(vec2<f32>(1.0, 1.0));\n\
+            let bmin = min(b0, b1);\n\
+            let bmax = max(b0, b1);\n\
+            let p0_half = vec2<f32>(0.5) / max(vec2<f32>(textureDimensions(t_ext_planes[0u])), vec2<f32>(1.0));\n\
+            let p0_uv = clamp(coords, bmin + p0_half, bmax - p0_half);\n\
+            var src_gamma_rgb: vec3<f32>;\n\
+            var alpha: f32 = 1.0;\n\
+            if (t_ext_params.num_planes == 1u) {\n\
+                let sample0 = textureSampleLevel(t_ext_planes[0u], s, p0_uv, 0.0);\n\
+                src_gamma_rgb = sample0.xyz;\n\
+                alpha = sample0.w;\n\
+            } else {\n\
+                let y = textureSampleLevel(t_ext_planes[0u], s, p0_uv, 0.0).x;\n\
+                let p1_half = vec2<f32>(0.5) / max(vec2<f32>(textureDimensions(t_ext_planes[1u])), vec2<f32>(1.0));\n\
+                let p1_uv = clamp(coords, bmin + p1_half, bmax - p1_half);\n\
+                var cb: f32;\n\
+                var cr: f32;\n\
+                if (t_ext_params.num_planes == 2u) {\n\
+                    let cbcr = textureSampleLevel(t_ext_planes[1u], s, p1_uv, 0.0).xy;\n\
+                    cb = cbcr.x;\n\
+                    cr = cbcr.y;\n\
+                } else {\n\
+                    let p2_half = vec2<f32>(0.5) / max(vec2<f32>(textureDimensions(t_ext_planes[2u])), vec2<f32>(1.0));\n\
+                    let p2_uv = clamp(coords, bmin + p2_half, bmax - p2_half);\n\
+                    cb = textureSampleLevel(t_ext_planes[1u], s, p1_uv, 0.0).x;\n\
+                    cr = textureSampleLevel(t_ext_planes[2u], s, p2_uv, 0.0).x;\n\
+                }\n\
+                src_gamma_rgb = (t_ext_params.yuv_conversion_matrix * vec4<f32>(y, cb, cr, 1.0)).xyz;\n\
+            }\n\
+            let src_lin = select(\n\
+                pow(max((src_gamma_rgb + vec3<f32>(t_ext_params.src_tf.a - 1.0)) / t_ext_params.src_tf.a, vec3<f32>(0.0)), vec3<f32>(t_ext_params.src_tf.g)),\n\
+                src_gamma_rgb / t_ext_params.src_tf.k,\n\
+                src_gamma_rgb < vec3<f32>(t_ext_params.src_tf.k * t_ext_params.src_tf.b),\n\
+            );\n\
+            let dst_lin = t_ext_params.gamut_conversion_matrix * src_lin;\n\
+            let dst_gamma = select(\n\
+                t_ext_params.dst_tf.a * pow(max(dst_lin, vec3<f32>(0.0)), vec3<f32>(1.0 / t_ext_params.dst_tf.g)) - vec3<f32>(t_ext_params.dst_tf.a - 1.0),\n\
+                t_ext_params.dst_tf.k * dst_lin,\n\
+                dst_lin < vec3<f32>(t_ext_params.dst_tf.b),\n\
+            );\n\
+            return vec4<f32>(dst_gamma, alpha);\n\
+        }",
+    )
+    .replace(
+        "textureSampleBaseClampToEdge(t_ext, s_lin, in.uv)",
+        "rune_sample_external(s_lin, in.uv)",
+    )
+    )
 }
 
 fn spv_options() -> spv::Options<'static> {
@@ -146,11 +479,6 @@ fn is_vector_expr(
     }
 }
 
-/// Works around two known Naga `spv-in` frontend lowering mismatches against valid SPIR-V 1.3
-/// emitted by Naga `spv-out`:
-/// 1. Vector `OpLogicalAnd`/`OpLogicalOr` (valid per SPIR-V 1.3 §3.32.16) lowered to scalar-only
-///    `BinaryOperator::LogicalAnd`/`LogicalOr`.
-/// 2. `GLSL.std.450 UMin(i32, u32) -> u32` lowered to `MathFunction::Min(i32, u32)`.
 fn fixup_spv_in_quirks(module: &mut naga::Module) {
     let mut bool_fixups: Vec<(usize, naga::Handle<naga::Expression>, naga::BinaryOperator)> =
         Vec::new();
@@ -334,16 +662,7 @@ fn compile_shader_spec(
 ) -> Result<Vec<CompiledEntry>, String> {
     let full_hash = blake3::blake3_hex(spec.wgsl.as_bytes());
     let short_hash = &full_hash[..32];
-
-    let module = naga::front::wgsl::parse_str(&spec.wgsl)
-        .map_err(|e| format!("{}: WGSL parse failed:\n{}", spec.label, e.emit_to_string(&spec.wgsl)))?;
-    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
-    let info = validator
-        .validate(&module)
-        .map_err(|e| format!("{}: WGSL validation failed: {e}", spec.label))?;
-
-    let expected_entries = collect_entry_points(&module);
-    let expected_bindings = collect_bindings(&module);
+    let spv_source = lower_external_texture_for_spv(&spec.wgsl);
 
     let mut variant_sets: Vec<Vec<(&'static str, f64)>> =
         Vec::with_capacity(1 + spec.override_variants.len());
@@ -359,20 +678,23 @@ fn compile_shader_spec(
             format!("{} ({constants:?})", spec.label)
         };
 
-        let mut words = if !module.overrides.is_empty() || !constants.is_empty() {
-            let pc: naga::back::PipelineConstants = constants
-                .iter()
-                .map(|&(k, v)| (k.to_owned(), v))
-                .collect();
-            let (resolved_mod, resolved_info) =
-                naga::back::pipeline_constants::process_overrides(&module, &info, None, &pc)
-                    .map_err(|e| format!("{label}: process_overrides failed: {e:?}"))?;
-            spv::write_vec(&resolved_mod, &resolved_info, options, None)
-                .map_err(|e| format!("{label}: spv::write_vec failed: {e:?}"))?
-        } else {
-            spv::write_vec(&module, &info, options, None)
-                .map_err(|e| format!("{label}: spv::write_vec failed: {e:?}"))?
-        };
+        let specialized = specialize_overrides(&spv_source, &constants);
+        let module = naga::front::wgsl::parse_str(&specialized).map_err(|e| {
+            format!(
+                "{label}: WGSL parse failed:\n{}",
+                e.emit_to_string(&specialized)
+            )
+        })?;
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        let info = validator
+            .validate(&module)
+            .map_err(|e| format!("{label}: WGSL validation failed: {e}"))?;
+
+        let expected_entries = collect_entry_points(&module);
+        let expected_bindings = collect_bindings(&module);
+
+        let mut words = spv::write_vec(&module, &info, options, None)
+            .map_err(|e| format!("{label}: spv::write_vec failed: {e:?}"))?;
 
         spirv_fix::sanitize_vulkan_array_strides(&mut words)?;
         validate_spirv_roundtrip(
@@ -452,18 +774,22 @@ fn format_entries_array(const_name: &str, rows: &[PackedRow], entry_ty: &str) ->
     out
 }
 
-fn render_gpu_table(core: &PackedBucket, effects: &PackedBucket) -> String {
+fn render_gpu_table(flat: &PackedBucket, uber: &PackedBucket, effects: &PackedBucket) -> String {
     let mut out = format!(
         "// Generated by `tools/shader-precompile` (`scripts/precompile-spv-shaders.sh`).\n\
-         // Sorted SPIR-V 1.3 lookup tables for `builtin_vulkan.spv` and `effects_vulkan.spv`.\n\n\
+         // Sorted SPIR-V 1.3 lookup tables for `builtin_flat_vulkan.spv`, `uber_vulkan.spv`, and `effects_vulkan.spv`.\n\n\
          use crate::builtin_spv::BuiltinSpvEntry;\n\n\
          #[cfg_attr(not(test), allow(dead_code))]\n\
-         pub(crate) const CORE_ARCHIVE_BLAKE3: &str = {:?};\n\
+         pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = {:?};\n\
+         #[cfg_attr(not(test), allow(dead_code))]\n\
+         pub(crate) const UBER_ARCHIVE_BLAKE3: &str = {:?};\n\
          #[cfg_attr(not(test), allow(dead_code))]\n\
          pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = {:?};\n\n",
-        core.archive_blake3, effects.archive_blake3
+        flat.archive_blake3, uber.archive_blake3, effects.archive_blake3
     );
-    out.push_str(&format_entries_array("CORE_ENTRIES", &core.rows, "BuiltinSpvEntry"));
+    out.push_str(&format_entries_array("FLAT_ENTRIES", &flat.rows, "BuiltinSpvEntry"));
+    out.push('\n');
+    out.push_str(&format_entries_array("UBER_ENTRIES", &uber.rows, "BuiltinSpvEntry"));
     out.push('\n');
     out.push_str(&format_entries_array("EFFECTS_ENTRIES", &effects.rows, "BuiltinSpvEntry"));
     out
@@ -482,7 +808,7 @@ fn render_crate_table(label: &str, bucket: &PackedBucket) -> String {
     out
 }
 
-fn write_or_check(
+pub(crate) fn write_or_check(
     root: &Path,
     rel: &str,
     content: &[u8],
@@ -502,7 +828,7 @@ fn write_or_check(
         };
         if !matches {
             return Err(format!(
-                "stale generated artifact {rel} (actual {} bytes, expected {} bytes); run scripts/precompile-spv-shaders.sh",
+                "stale generated artifact {rel} (actual {} bytes, expected {} bytes); rerun shader-precompile",
                 existing.len(),
                 content.len()
             ));
@@ -520,21 +846,30 @@ fn run() -> Result<(), String> {
     let mut repo_root = PathBuf::from(".");
     let mut check_only = false;
     let mut require_spirv_val = false;
+    let mut dxbc_mode = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check_only = true,
             "--require-spirv-val" => require_spirv_val = true,
+            "--dxbc" => dxbc_mode = true,
             "--repo" => {
                 let val = args.next().ok_or("--repo requires a path argument")?;
                 repo_root = PathBuf::from(val);
             }
             "--help" | "-h" => {
-                println!("usage: shader-precompile [--repo <path>] [--check] [--require-spirv-val]");
+                println!(
+                    "usage: shader-precompile [--repo <path>] [--dxbc] [--check] [--require-spirv-val]"
+                );
                 return Ok(());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+
+    let specs = inventory::load_inventory(&repo_root);
+    if dxbc_mode {
+        return dxbc_gen::run_dxbc(&repo_root, &specs, check_only);
     }
 
     let spirv_val_bin = Command::new("spirv-val")
@@ -548,7 +883,6 @@ fn run() -> Result<(), String> {
         return Err("--require-spirv-val set, but spirv-val was not found on PATH".to_owned());
     }
 
-    let specs = inventory::load_inventory(&repo_root);
     let options = spv_options();
 
     let mut per_bucket_entries: BTreeMap<Bucket, Vec<CompiledEntry>> = BTreeMap::new();
@@ -558,7 +892,7 @@ fn run() -> Result<(), String> {
         per_bucket_shaders.insert(bucket, 0);
     }
 
-    for spec in &specs {
+    for spec in specs.iter().filter(|s| !s.dxbc_only) {
         let compiled = compile_shader_spec(spec, &options, spirv_val_bin)?;
         *per_bucket_shaders.get_mut(&spec.bucket).unwrap() += 1;
         per_bucket_entries.get_mut(&spec.bucket).unwrap().extend(compiled);
@@ -604,7 +938,7 @@ fn run() -> Result<(), String> {
         );
     }
 
-    let gpu_table = render_gpu_table(&packed[&Bucket::Core], &packed[&Bucket::Effects]);
+    let gpu_table = render_gpu_table(&packed[&Bucket::Flat], &packed[&Bucket::Uber], &packed[&Bucket::Effects]);
     write_or_check(
         &repo_root,
         "crates/rune-gpu/src/spv_table.rs",
@@ -616,7 +950,11 @@ fn run() -> Result<(), String> {
     let crate_tables = [
         (Bucket::Fx, "rune-fx", "crates/rune-fx/src/spv_table.rs"),
         (Bucket::Light, "rune-light", "crates/rune-light/src/spv_table.rs"),
-        (Bucket::Media, "rune-media", "crates/rune-media/src/native_surface/spv_table.rs"),
+        (
+            Bucket::Media,
+            "rune-media",
+            "crates/rune-media/src/native_surface/spv_table.rs",
+        ),
     ];
     for (bucket, label, rel) in crate_tables {
         let table = render_crate_table(label, &packed[&bucket]);
@@ -625,7 +963,7 @@ fn run() -> Result<(), String> {
 
     println!(
         "summary: {} shaders, {} lookup entries, {} unique SPIR-V 1.3 modules, {} bytes total (all round-trip validated{})",
-        specs.len(),
+        specs.iter().filter(|s| !s.dxbc_only).count(),
         total_entries,
         total_unique,
         total_bytes,
@@ -641,5 +979,119 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn override_specializer_handles_comments_multiline_and_id_attr() {
+        let src = r#"
+// override COMMENTED_LINE: u32 = 99;
+/* outer /* override NESTED: bool = true; */ still comment */
+@id(1)
+override MODE: u32 =
+    0; // trailing comment
+override ADDITIVE: bool = false;
+override INFERRED_FLAG = false;
+"#;
+        let out = specialize_overrides(src, &[("MODE", 2.0), ("ADDITIVE", 1.0), ("INFERRED_FLAG", 1.0)]);
+        assert!(out.contains("const INFERRED_FLAG = true;"), "inferred bool override failed:
+{out}");
+        assert!(out.contains("// override COMMENTED_LINE: u32 = 99;"));
+        assert!(out.contains("/* outer /* override NESTED: bool = true; */ still comment */"));
+        assert!(out.contains("const MODE: u32 = 2u;"));
+        assert!(out.contains("const ADDITIVE: bool = true;"));
+        assert!(!out.contains("@id(1)"));
+    }
+
+    #[test]
+    fn image_fast_dxbc_binds_images_at_t1_and_images_plain_at_t3() {
+        let root = repo_root();
+        let src = inventory::read_lf(&root, "crates/rune-render/src/shaders/image_fast.wgsl");
+        let module = naga::front::wgsl::parse_str(&src).expect("parse image_fast.wgsl");
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect("validate image_fast.wgsl");
+        let opts = dxbc_gen::build_hlsl_options(&module, inventory::DxbcLayoutKind::WindfoilGroup0);
+        // Windfoil group 0: binding 1 (atlas) -> t0, binding 2 (images) -> t1,
+        // binding 5 (outlines) -> t2, binding 6 (images_plain) -> t3, sampler idx buf -> t4.
+        let images_bt = opts
+            .binding_map
+            .get(&naga::ResourceBinding { group: 0, binding: 2 })
+            .expect("images binding");
+        assert_eq!((images_bt.space, images_bt.register), (0, 1), "images must bind at t1");
+        let plain_bt = opts
+            .binding_map
+            .get(&naga::ResourceBinding { group: 0, binding: 6 })
+            .expect("images_plain binding");
+        assert_eq!((plain_bt.space, plain_bt.register), (0, 3), "images_plain must bind at t3");
+
+        let mut hlsl_src = String::new();
+        let pipe = naga::back::hlsl::PipelineOptions {
+            entry_point: Some((naga::ShaderStage::Fragment, "fs".to_owned())),
+        };
+        let mut writer = naga::back::hlsl::Writer::new(&mut hlsl_src, &opts, &pipe);
+        writer.write(&module, &info, None).expect("write image_fast HLSL");
+        assert!(
+            hlsl_src.contains("images : register(t1)") || hlsl_src.contains("images : register(t1, space0)"),
+            "image_fast:fs HLSL must bind images at t1:\n{hlsl_src}"
+        );
+        assert!(
+            hlsl_src.contains("images_plain : register(t3)")
+                || hlsl_src.contains("images_plain : register(t3, space0)"),
+            "image_fast:fs HLSL must bind images_plain at t3:\n{hlsl_src}"
+        );
+    }
+
+    #[test]
+    fn pinned_classic_k7_dxbc_binds_images_plain_at_t3() {
+        let root = repo_root();
+        let clip = inventory::read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
+        let shader = inventory::read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
+        let src = inventory::pinned_wgsl(&format!("{clip}\n{shader}"), 7);
+        let module = naga::front::wgsl::parse_str(&src).expect("parse pin_c7");
+        let opts = dxbc_gen::build_hlsl_options(&module, inventory::DxbcLayoutKind::WindfoilGroup0);
+        let plain = opts
+            .binding_map
+            .get(&naga::ResourceBinding { group: 0, binding: 6 })
+            .expect("images_plain binding");
+        assert_eq!((plain.space, plain.register), (0, 3), "pin_c7 images_plain must bind at t3");
+    }
+
+    #[test]
+    fn vulkan_external_texture_matches_descriptors_abi() {
+        let root = repo_root();
+        let src = inventory::read_lf(&root, "crates/rune-media/src/grade/pass_external.wgsl");
+        let lowered = lower_external_texture_for_spv(&src);
+        assert!(lowered.contains("@group(0) @binding(1) var t_ext_planes: binding_array<texture_2d<f32>, 3>;"));
+        assert!(lowered.contains("@group(0) @binding(3) var<uniform> t_ext_params: RuneExternalTextureParams;"));
+        let module = naga::front::wgsl::parse_str(&lowered).expect("parse lowered external");
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect("validate lowered external");
+        let mut words = spv::write_vec(&module, &info, &spv_options(), None).expect("spv write");
+        spirv_fix::sanitize_vulkan_array_strides(&mut words).expect("sanitize");
+        let spirv_val = Command::new("spirv-val")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+            .then_some("spirv-val");
+        validate_spirv_roundtrip(
+            "pass_external",
+            &collect_entry_points(&module),
+            &collect_bindings(&module),
+            &words,
+            spirv_val,
+        )
+        .expect("pass_external SPIR-V valid under vulkan1.1");
     }
 }

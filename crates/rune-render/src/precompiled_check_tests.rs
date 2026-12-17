@@ -154,7 +154,7 @@ mod fs_tests {
 
     use super::super::precompiled_check::{
         DXBC_PINNED_SPECS, GLYPH_BRANCH, ShaderTexts, StaleReport, blake3_hex, check_dxbc,
-        check_metallib, opt_file_expr, parse_pinned_kind_decl, validate_pinned_marker,
+        check_metallib, parse_pinned_kind_decl, validate_pinned_marker,
     };
 
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -257,9 +257,7 @@ mod fs_tests {
         validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
 
         for rel in [
-            "src/shaders/uber.metallib",
             "src/shaders/uber_native.metallib",
-            "src/shaders/uber_windfoil.metallib",
             "src/shaders/uber_windfoil_native.metallib",
         ] {
             tree.write(rel, b"MTLB");
@@ -282,9 +280,6 @@ mod fs_tests {
         );
 
         let blob_hash = blake3_hex(b"DXBC");
-        for name in ["uber.vs.dxbc", "uber.fs.dxbc", "uber.vs-dual.dxbc", "uber.fs-dual.dxbc"] {
-            tree.write(&format!("shaders/dxbc/{name}"), b"DXBC");
-        }
         tree.write(
             "src/uber/dxbc_hash.rs",
             format!(
@@ -295,8 +290,7 @@ mod fs_tests {
         );
         let pinned_wgsl: Vec<String> = DXBC_PINNED_SPECS
             .iter()
-            .map(|&(kind, classic_src, tag)| {
-                tree.write(&format!("shaders/dxbc/uber.fs-{tag}.dxbc"), b"DXBC");
+            .map(|&(kind, classic_src, _tag)| {
                 let base = if classic_src { &uber.classic } else { &uber.windfoil };
                 let h = blake3_hex(
                     base.replacen(&pinned_off, &format!("const PINNED_KIND: f32 = {kind}.0;"), 1)
@@ -387,7 +381,7 @@ mod fs_tests {
         validate_pinned_marker(&uber.classic, &uber.windfoil, &pinned_off);
         let mut report = StaleReport::default();
         let decls = check_dxbc(root, &wgsl, &uber, &pinned_off, expected_abis, &mut report, &mut |_| {});
-        assert!(decls.contains("PINNED_VS_BLAKE3"));
+        assert!(decls.contains("PINNED_WGSL_BLAKE3"));
         (report, decls)
     }
 
@@ -472,28 +466,15 @@ mod fs_tests {
         );
         tree.write("src/shaders/surface_alpha.wgsl", b"// surface_alpha v2");
         tree.write("src/shaders/rect_fast.wgsl", b"// rect_fast v2");
-        tree.write("shaders/dxbc/uber.fs-k0.dxbc", b"");
-        tree.write("shaders/dxbc/uber.fs-dual.dxbc", b"");
+        let orig_pinned = std::fs::read_to_string(tree.path().join("src/uber/dxbc_pinned_hash.rs")).unwrap();
+        let bad_pinned = orig_pinned.replacen("UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 7] = [\"", "UBER_DXBC_PINNED_WGSL_BLAKE3: [&str; 7] = [\"stale_", 1);
+        tree.write("src/uber/dxbc_pinned_hash.rs", bad_pinned.as_bytes());
         let (dxbc_stale, _) = run_dxbc(tree.path(), &[]);
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("affine")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("scroll_fade_blur_pass1")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("alpha")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("rect_fast")));
         assert!(dxbc_stale.messages.iter().any(|m| m.contains("k0")));
-        assert!(dxbc_stale.messages.iter().any(|m| m.contains("uber.fs-dual.dxbc")));
-
-        tree.write("src/shaders/uber.metallib", b"");
-        assert!(run_metallib(tree.path(), false, true, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.is_empty());
-
-        tree.write("src/shaders/uber_windfoil_native.metallib", b"");
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
-
-        tree.write(
-            "src/uber/metallib_hash.rs",
-            format!("pub const UBER_WGSL_BLAKE3: &str = \"0000\";\npub const UBER_ABI_FNV64: u64 = {TEST_UBER_ABI:#018x};\n").as_bytes(),
-        );
-        assert!(run_metallib(tree.path(), true, false, &[]).0.messages.iter().any(|m| m.contains("uber.metallib")));
     }
 
     #[test]
@@ -525,26 +506,11 @@ mod fs_tests {
     #[test]
     fn missing_blobs_emit_empty_slices_instead_of_include_bytes() {
         let tree = make_fresh_fixture("missing");
-        tree.remove("shaders/dxbc/uber.vs.dxbc");
         tree.remove("shaders/dxbc/alpha.vs.dxbc");
         tree.remove("shaders/dxbc/layer_blur.fs2.dxbc");
-        tree.remove("src/shaders/uber.metallib");
         tree.remove("src/shaders/uber_windfoil_native.metallib");
-
-        assert_eq!(opt_file_expr(tree.path(), "src/shaders/uber.metallib"), "b\"\"");
-        assert!(opt_file_expr(tree.path(), "src/shaders/uber_native.metallib").starts_with("include_bytes!("));
-
-        let (dxbc_report, dxbc_decls) = run_dxbc(tree.path(), &[]);
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("uber.vs.dxbc")));
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("alpha")));
-        assert!(dxbc_report.messages.iter().any(|m| m.contains("layer_blur")));
-        assert!(dxbc_decls.contains("UBER_DXBC_BYTES: [&[u8]; 4] = [b\"\""));
-        assert!(dxbc_decls.contains("ALPHA_DXBC_BYTES: [&[u8]; 2] = [b\"\""));
-
-        let (metal_report, metal_decls) = run_metallib(tree.path(), true, true, &[]);
-        assert!(metal_report.messages.iter().any(|m| m.contains("uber.metallib")));
+        let (metal_report, metal_decls) = run_metallib(tree.path(), true, false, &[]);
         assert!(metal_report.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));
-        assert!(metal_decls.contains("UBER_METALLIB_BYTES: &[u8] = b\"\";"));
         assert!(metal_decls.contains("UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = b\"\";"));
     }
 }

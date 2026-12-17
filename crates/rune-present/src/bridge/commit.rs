@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use rune_motion::Vec2;
 use rune_core::fx::FxHashMap;
 
+use super::latch::used;
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
 use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
@@ -18,8 +19,8 @@ use crate::patch::{FallbackRejection, PatchApplyError, PropertyUpdate, ScenePatc
 #[cfg(not(target_arch = "wasm32"))]
 use crate::threaded::SubmitError;
 use crate::types::{
-    FallbackReason, HitRegion, LayerTraits, RetainedLayerDesc, RetainedLayerId, TargetGeneration,
-    TargetId, sanitize_scale,
+    FallbackReason, HitRegion, LayerTraits, ResourceFence, RetainedLayerDesc, RetainedLayerId,
+    TargetGeneration, TargetId, empty_hit_regions, empty_resource_fences, sanitize_scale,
 };
 
 mod patch;
@@ -36,6 +37,15 @@ impl PresentBridge {
     /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<Vec<Instance>>` reuse.
     #[inline]
     pub fn prev_content(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
+        if !used() {
+            return None;
+        }
+        self.prev_content_cold(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prev_content_cold(&self, id: RetainedLayerId) -> Option<&RetainedLayerContent> {
         self.contents
             .iter()
             .find(|c| c.layer_id == id)
@@ -46,23 +56,46 @@ impl PresentBridge {
     /// in-place `loop_step` icon-slot mirror updates `content.glyph_pages_mask`.
     #[inline]
     pub fn refresh_glyph_pages(&mut self) {
+        if !used() {
+            return;
+        }
+        self.refresh_glyph_pages_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refresh_glyph_pages_cold(&mut self) {
         let mut mask = 0u32;
         for content in &self.contents {
             mask |= content.glyph_pages_mask;
         }
         self.glyph_pages = mask;
+        self.invalidate_base_fingerprint();
     }
 
     /// Allocates a fresh monotonic non-zero [`LayerContentKey`].
     #[inline]
     pub fn alloc_content_key(&mut self) -> LayerContentKey {
+        if !used() {
+            return LayerContentKey(0);
+        }
         let key = self.next_content_key;
         self.next_content_key = key.next();
         key
     }
 
     /// Ensures `id` has a live generation counter; returns it without bumping while live.
+    #[inline]
     pub fn target_generation_for(&mut self, id: TargetId) -> TargetGeneration {
+        if !used() {
+            return TargetGeneration(0);
+        }
+        self.target_generation_for_cold(id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn target_generation_for_cold(&mut self, id: TargetId) -> TargetGeneration {
         let floor = self.target_gen_floor;
         *self.target_gens.entry(id).or_insert(floor)
     }
@@ -94,22 +127,38 @@ impl PresentBridge {
 
     /// Commits the current paint pass's captured eligible & fallback layers into the presenter via
     /// either an authoritative [`SceneSnapshot`] or a minimal incremental [`ScenePatch`].
+    #[inline]
     pub fn commit_captures(
         &mut self,
         viewport: PresentRect,
         dpi_scale: f32,
         now_s: f64,
     ) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.commit_captures_cold(viewport, dpi_scale, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn commit_captures_cold(
+        &mut self,
+        viewport: PresentRect,
+        dpi_scale: f32,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
         let scale = sanitize_scale(dpi_scale);
-        let (mut eligible_count, mut want_threaded) = (0usize, false);
+        let (mut eligible_count, mut want_threaded, mut want_independent) = (0usize, false, false);
         for cap in &self.frame_captures {
             if let CapturedLayer::Eligible { spec, .. } = cap {
                 eligible_count += 1;
                 want_threaded |= spec.prefer_threaded;
+                want_independent |= spec.independent_present;
             }
         }
         if eligible_count > 0 {
-            self.ensure_executor_mode(want_threaded);
+            self.ensure_executor_mode(want_threaded, want_independent);
         }
 
         let viewport_changed =
@@ -215,11 +264,44 @@ impl PresentBridge {
         }
     }
 
+    pub(super) fn shared_hit_regions(
+        scratch: &[HitRegion],
+        prev: Option<&Arc<[HitRegion]>>,
+    ) -> Arc<[HitRegion]> {
+        if let Some(existing) = prev
+            && &**existing == scratch
+        {
+            return Arc::clone(existing);
+        }
+        if scratch.is_empty() {
+            empty_hit_regions()
+        } else {
+            Arc::from(scratch)
+        }
+    }
+
+    pub(super) fn shared_resource_fences(
+        fences: Vec<ResourceFence>,
+        prev: Option<&Arc<[ResourceFence]>>,
+    ) -> Arc<[ResourceFence]> {
+        if let Some(existing) = prev
+            && &**existing == fences.as_slice()
+        {
+            return Arc::clone(existing);
+        }
+        if fences.is_empty() {
+            empty_resource_fences()
+        } else {
+            Arc::from(fences)
+        }
+    }
+
     fn make_layer_desc(
         spec: &RetainedLayerSpec,
         content: &RetainedLayerContent,
         generation: TargetGeneration,
-        hit_regions: Vec<HitRegion>,
+        hit_regions: Arc<[HitRegion]>,
+        resource_fences: Arc<[ResourceFence]>,
     ) -> RetainedLayerDesc {
         let mut desc =
             RetainedLayerDesc::new(spec.id, generation, content.base_bounds, content.base_clip)
@@ -229,12 +311,10 @@ impl PresentBridge {
                 .with_force_isolated(spec.force_isolated)
                 .with_pinned_for_composition(spec.pinned_for_composition)
                 .with_hit_regions(hit_regions)
+                .with_resource_fences(resource_fences)
                 .with_traits(LayerTraits::SUPPORTED_2D);
         if let Some(scroll) = spec.scroll {
             desc = desc.with_scroll(scroll);
-        }
-        if !spec.resource_fences.is_empty() {
-            desc.resource_fences.clone_from(&spec.resource_fences);
         }
         desc
     }
@@ -245,7 +325,8 @@ impl PresentBridge {
         spec: RetainedLayerSpec,
         content: &RetainedLayerContent,
         generation: TargetGeneration,
-        hit_regions: Vec<HitRegion>,
+        hit_regions: Arc<[HitRegion]>,
+        resource_fences: Arc<[ResourceFence]>,
     ) -> CommittedLayerMeta {
         CommittedLayerMeta {
             generation,
@@ -257,9 +338,10 @@ impl PresentBridge {
             opacity: spec.opacity,
             force_isolated: spec.force_isolated,
             pinned_for_composition: spec.pinned_for_composition,
+            independent_present: spec.independent_present,
             scroll: spec.scroll,
             last_scroll_impulse_seq: spec.scroll_impulse.map(|(s, _)| s),
-            resource_fences: spec.resource_fences,
+            resource_fences,
             hit_regions,
         }
     }
@@ -280,18 +362,28 @@ impl PresentBridge {
             FxHashMap::with_capacity_and_hasher(eligible.len(), Default::default());
         let mut pending_impulses: Vec<(RetainedLayerId, Vec2)> = Vec::new();
 
-        for (spec, content) in eligible.drain(..) {
-            let (generation, prev_impulse_seq, mut hit_regions) =
-                match old_committed.remove(&spec.id) {
-                    Some(old) => (old.generation, old.last_scroll_impulse_seq, old.hit_regions),
-                    None => (
-                        self.layer_generation_for(spec.id, false),
-                        None,
-                        Vec::with_capacity(content.targets.len()),
-                    ),
-                };
-            super::pool::fill_hit_regions(&content.targets, &mut hit_regions);
-            let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
+        for (mut spec, content) in eligible.drain(..) {
+            self.capture_pool.fill_hit_regions_scratch(&content.targets);
+            let old = old_committed.remove(&spec.id);
+            let (generation, prev_impulse_seq) = match &old {
+                Some(prev) => (prev.generation, prev.last_scroll_impulse_seq),
+                None => (self.layer_generation_for(spec.id, false), None),
+            };
+            let hit_regions = Self::shared_hit_regions(
+                &self.capture_pool.scratch_hit_regions,
+                old.as_ref().map(|m| &m.hit_regions),
+            );
+            let resource_fences = Self::shared_resource_fences(
+                core::mem::take(&mut spec.resource_fences),
+                old.as_ref().map(|m| &m.resource_fences),
+            );
+            let desc = Self::make_layer_desc(
+                &spec,
+                &content,
+                generation,
+                Arc::clone(&hit_regions),
+                Arc::clone(&resource_fences),
+            );
             descs.push(desc);
             if let Some((seq, vel)) = spec.scroll_impulse
                 && prev_impulse_seq != Some(seq)
@@ -301,14 +393,14 @@ impl PresentBridge {
             }
             next_committed.insert(
                 spec.id,
-                Self::committed_meta(spec, &content, generation, hit_regions),
+                Self::committed_meta(spec, &content, generation, hit_regions, resource_fences),
             );
             self.contents.push(content);
         }
 
         self.committed = next_committed;
         for (id, old) in old_committed {
-            for r in &old.hit_regions {
+            for r in old.hit_regions.iter() {
                 self.bump_target_generation(r.target);
             }
             let _ = self.layer_generation_for(id, true);
@@ -368,12 +460,10 @@ impl PresentBridge {
                 .with_opacity(meta.opacity)
                 .with_force_isolated(meta.force_isolated)
                 .with_pinned_for_composition(meta.pinned_for_composition)
-                .with_hit_regions(meta.hit_regions.clone());
+                .with_hit_regions(Arc::clone(&meta.hit_regions))
+                .with_resource_fences(Arc::clone(&meta.resource_fences));
                 if let Some(sc) = meta.scroll {
                     desc = desc.with_scroll(sc);
-                }
-                if !meta.resource_fences.is_empty() {
-                    desc.resource_fences.clone_from(&meta.resource_fences);
                 }
                 descs.push(desc);
             }
@@ -463,7 +553,21 @@ impl PresentBridge {
     }
 
     /// Submits an imperative [`PropertyUpdate`] directly to the live presenter.
+    #[inline]
     pub fn send_property(
+        &mut self,
+        update: PropertyUpdate,
+        now_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.send_property_cold(update, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn send_property_cold(
         &mut self,
         update: PropertyUpdate,
         now_s: f64,
@@ -476,7 +580,21 @@ impl PresentBridge {
     }
 
     /// Submits a caller-authored [`ScenePatch`] directly to the live presenter.
+    #[inline]
     pub fn apply_external_patch(
+        &mut self,
+        patch: ScenePatch,
+        now_s: f64,
+    ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        if !used() {
+            return Err(PatchApplyError::Stopped);
+        }
+        self.apply_external_patch_cold(patch, now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn apply_external_patch_cold(
         &mut self,
         patch: ScenePatch,
         now_s: f64,
@@ -514,7 +632,17 @@ impl PresentBridge {
 
     /// Advances `InlinePresenter` if a tick is due at `now_s`, or reads the latest frame emitted by
     /// native `ThreadedPresenter` (clearing the coalesced wake latch).
+    #[inline]
     pub fn sample_or_latest(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
+        if !used() {
+            return None;
+        }
+        self.sample_or_latest_cold(now_s)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sample_or_latest_cold(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
         #[cfg(not(target_arch = "wasm32"))]
         self.wake_pending.store(false, Ordering::Release);
         match &mut self.executor {

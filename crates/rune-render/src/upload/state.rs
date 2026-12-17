@@ -1,6 +1,6 @@
 //! Retained GPU upload staging, shadow/hash baseline state, and maintenance helpers (`Uploads`).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 
 use rune_staging::Staging;
 
@@ -67,6 +67,13 @@ pub struct Uploads {
     pub viewport: AtomicU64,
     /// Gamma-space blend, byte-source, and packed scroll-fade stops last written to globals.
     pub srgb: Option<(bool, bool, [u32; 2])>,
+    /// Lifecycle state of the trailing `PROJ_BYTES` (16 B) fallback projection slot in
+    /// `Renderer::globals` (see `upload/write/globals.rs`): uninitialized, pending in `Staging`, or
+    /// confirmed submitted/written immediately.
+    pub(crate) globals_fallback_state: AtomicU8,
+    /// Submission sync paired with `Layers::encode_tracker` so a fallback-zero copy flushed into
+    /// an unsubmitted `CommandEncoder` is not treated as confirmed until `Renderer::before_submit`.
+    pub(crate) globals_fallback_sync: std::sync::Arc<crate::layers::encode::TargetEncodeSync>,
     /// `Staging::lost` as last seen by `prepare` and by `upload_images`.
     pub lost: (u64, u64),
     /// `Atlas::resets` as last seen by `prepare`, so page resets invalidate layer render reuse
@@ -110,6 +117,9 @@ pub struct Uploads {
     pub promoted: Vec<Instance>,
     /// Reused dirty wide-span scratch collected before filtering out compact gray-glyph runs.
     pub dirty_spans: Vec<(std::ops::Range<usize>, image_fast::SpanImageScan)>,
+    /// Sorted disjoint root instance ranges skipped from wide GPU uploads when `CompactGlyphGpu`
+    /// was dropped without an intervening `prepare` (e.g. failed uber rebind or host loss).
+    pub(crate) orphaned_wide_skipped: Vec<std::ops::Range<u32>>,
     /// Conservative front-to-back opaque-occluder map for skipping hidden draw subranges.
     pub occlusion: occlude::Occlusion,
     /// Precomputed per-run expanded bounds for disjoint `Rect`/`Glyph` hoisting when
@@ -124,6 +134,8 @@ pub struct Uploads {
     pub gauge: procwatch::Lease,
     #[cfg(any(test, feature = "test-hooks"))]
     pub globals_writes: u64,
+    #[cfg(test)]
+    pub globals_fallback_writes: u32,
     #[cfg(any(test, feature = "test-hooks"))]
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
@@ -160,6 +172,8 @@ impl Default for Uploads {
             first_layer: None,
             viewport: AtomicU64::new(u64::MAX),
             srgb: None,
+            globals_fallback_state: AtomicU8::new(write::FALLBACK_UNINITIALIZED),
+            globals_fallback_sync: std::sync::Arc::new(crate::layers::encode::TargetEncodeSync::default()),
             lost: (0, 0),
             atlas_resets: 0,
             atlas_clock: 0,
@@ -178,6 +192,7 @@ impl Default for Uploads {
             lists: Vec::new(),
             promoted: Vec::new(),
             dirty_spans: Vec::new(),
+            orphaned_wide_skipped: Vec::new(),
             occlusion: occlude::Occlusion::default(),
             run_bounds: Vec::new(),
             run_bounds_len: 0,
@@ -188,6 +203,8 @@ impl Default for Uploads {
             gauge: procwatch::Lease::empty(&UPLOADS_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             globals_writes: 0,
+            #[cfg(test)]
+            globals_fallback_writes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
@@ -299,6 +316,8 @@ impl Uploads {
                 * std::mem::size_of::<Instance>()
                 + self.dirty_spans.capacity()
                     * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
+                + self.orphaned_wide_skipped.capacity()
+                    * std::mem::size_of::<std::ops::Range<u32>>()
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
@@ -310,6 +329,7 @@ impl Uploads {
         self.lists = Vec::new();
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
+        self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
         self.run_bounds = Vec::new();
         self.run_bounds_len = 0;
@@ -329,6 +349,9 @@ impl Uploads {
         }
         self.promoted = Vec::new();
         self.dirty_spans = Vec::new();
+        if self.orphaned_wide_skipped.is_empty() {
+            self.orphaned_wide_skipped = Vec::new();
+        }
         self.occlusion.trim_unused();
         if !self.run_bounds_valid || self.run_bounds.is_empty() {
             self.run_bounds = Vec::new();
@@ -501,13 +524,12 @@ impl Renderer {
     /// Windfoil/untried renderers on `Support::MasksOnly` so CPU frames never emit direct outline
     /// quads or bypass `fill_masks` until handover commits.
     #[inline]
-    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_text::outline::Support {
-        let support = self.uber.support();
-        if retain_cpu && support.draws_outlines() {
-            rune_text::outline::Support::MasksOnly
-        } else {
-            support
-        }
+    pub(crate) fn effective_outline_support(&self, retain_cpu: bool) -> rune_paint::atlas::OutlineSupport {
+        variant::windfoil_warm::effective_outline_support_for(
+            self.uber.support(),
+            cfg!(target_os = "android") && matches!(self.uber, variant::Uber::Classic),
+            retain_cpu,
+        )
     }
 }
 

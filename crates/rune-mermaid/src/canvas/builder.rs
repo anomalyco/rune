@@ -11,13 +11,18 @@ use super::model::{Label, Op, Scene, room};
 use super::parts::{Mark, Names, pieces};
 use crate::DiagramStyle;
 
+/// Smallest fit scale allowed when shrinking a diagram, keeping `1.0 / scale` finite.
+const MIN_FIT_SCALE: f32 = 1.0e-3;
+
 /// How much a canvas `width` points wide is drawn at to fit its card in `paint.max_width`, down
 /// to `paint.min_scale`.
 fn fit(width: f32, paint: &DiagramStyle) -> f32 {
-    if width <= room(paint) {
+    let avail = room(paint);
+    if !width.is_finite() || width <= 0.0 || avail.is_nan() || width <= avail {
         1.0
     } else {
-        (room(paint) / width).max(paint.min_scale.clamp(0.0, 1.0))
+        let floor = if paint.min_scale.is_finite() { paint.min_scale.clamp(0.0, 1.0) } else { 0.75 };
+        (avail.max(0.0) / width).max(floor).clamp(MIN_FIT_SCALE, 1.0)
     }
 }
 
@@ -398,6 +403,7 @@ impl Canvas {
     }
 
     pub(crate) fn finish(mut self, scale: f32, paint: &DiagramStyle) -> Option<Scene> {
+        let scale = if scale.is_finite() { scale.max(MIN_FIT_SCALE) } else { 1.0 };
         if self.ops.is_empty() && self.labels.is_empty() {
             return None;
         }

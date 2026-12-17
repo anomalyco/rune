@@ -9,7 +9,7 @@ description = "Small macOS helpers for Rune apps: a remembered window frame, ful
 rune-notify = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { workspace = true }
+rune-objc = { workspace = true }
 
 [lints]
 workspace = true

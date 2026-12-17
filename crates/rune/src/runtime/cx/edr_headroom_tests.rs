@@ -77,7 +77,7 @@ fn from_raw_apple_normalizes_idle_active_and_invalid_values() {
 #[test]
 fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
     // Empty/default wgpu info reports unknown (`None`).
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&rune_gpu::DisplayHdrInfo::default()), None);
+    assert_eq!(super::edr_headroom::from_display_hdr_info(&rune_gpu::DisplayHdrInfo::default()), None);
 
     // Apple relative headroom reported directly.
     let apple = rune_gpu::DisplayHdrInfo {
@@ -89,7 +89,7 @@ fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
         ..Default::default()
     };
     assert_eq!(
-        EdrHeadroom::from_display_hdr_info(&apple),
+        super::edr_headroom::from_display_hdr_info(&apple),
         Some(EdrHeadroom::new(3.25, 16.0, None)),
     );
 
@@ -108,7 +108,7 @@ fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
         ..Default::default()
     };
     assert_eq!(
-        EdrHeadroom::from_display_hdr_info(&dxgi_hdr),
+        super::edr_headroom::from_display_hdr_info(&dxgi_hdr),
         Some(EdrHeadroom::new(5.0, 5.0, None)),
     );
 
@@ -126,7 +126,7 @@ fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
         }),
         ..Default::default()
     };
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&dxgi_sdr), Some(EdrHeadroom::SDR));
+    assert_eq!(super::edr_headroom::from_display_hdr_info(&dxgi_sdr), Some(EdrHeadroom::SDR));
 
     // Malformed zero SDR white level returns None (no divide-by-zero / infinity).
     let dxgi_bad = rune_gpu::DisplayHdrInfo {
@@ -141,7 +141,7 @@ fn from_display_hdr_info_handles_apple_dxgi_and_unknown() {
         }),
         ..Default::default()
     };
-    assert_eq!(EdrHeadroom::from_display_hdr_info(&dxgi_bad), None);
+    assert_eq!(super::edr_headroom::from_display_hdr_info(&dxgi_bad), None);
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn headless_setter_skips_rebuild_when_view_never_reads_headroom() {
     assert_eq!(rt.state.views.get(), 1, "view that never read cx.edr_headroom() must not rebuild");
 
     // Non-finite setter input sanitizes to SDR without breaking equality tracking.
-    rt.set_edr_headroom(EdrHeadroom { current: f32::NAN, potential: -2.0, reference: Some(0.0) });
+    rt.set_edr_headroom(EdrHeadroom::from_raw(f32::NAN, -2.0, Some(0.0)));
     assert_eq!(rt.edr_headroom(), EdrHeadroom::SDR);
 }
 

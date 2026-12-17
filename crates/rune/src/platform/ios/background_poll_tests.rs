@@ -75,7 +75,7 @@ fn background_runs_poll_tick_clamps_to_10hz_and_keeps_display_link_stopped() {
 fn background_idle_and_non_finite_wakes_disarm_timer_and_latch_dirty_for_foreground() {
     let mut s = State::for_ios_view(false);
     attach(&mut s);
-    let _ = collect(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+    let _ = collect(&mut s, Event::frame_done(false, None));
     assert!(!s.pending_wake);
 
     let _ = collect(&mut s, Event::Backgrounded);

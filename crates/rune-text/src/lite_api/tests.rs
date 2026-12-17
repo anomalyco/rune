@@ -1,0 +1,129 @@
+//! Smoke tests for the non-`text-full` `lite_api` surface (`--no-default-features` and
+//! `--no-default-features --features text-system`).
+
+use rune_core::tok::TextStyle;
+use rune_paint::atlas::{FillDriftSource, GlyphAtlas, OutlineSurface};
+
+use crate::{
+    ATLAS_SIZE, Alignment, Atlas, Block, CertifiedSpans, CodeBlockLayout, ColorSpan, FontConfig,
+    GlyphQuad, InlineBox, Span, TextInput, TextSystem, collapse_whitespace, engine, segmenter,
+};
+
+#[test]
+fn lite_atlas_starts_unallocated_and_implements_paint_traits() {
+    let mut atlas = Atlas::new();
+    assert!(atlas.data.is_empty(), "atlas backing must allocate lazily");
+    assert_eq!(atlas.page_count(), 1);
+    assert_eq!(atlas.page_rows(0), 0);
+    assert!(!atlas.page_needs_upload(0));
+    assert_eq!(atlas.take_dirty_rect(0), None);
+
+    let dyn_atlas: &dyn GlyphAtlas = &atlas;
+    assert_eq!(dyn_atlas.page_count(), 1);
+    let dyn_outlines: &dyn OutlineSurface = dyn_atlas.outlines();
+    assert!(!dyn_outlines.has_records());
+    assert!(!dyn_outlines.has_dirty_texels());
+
+    let ts = TextSystem::default();
+    let dyn_drift: &dyn FillDriftSource = &ts;
+    assert_eq!(dyn_drift.gpu_fills_reconstructed().1, 0);
+}
+
+#[test]
+fn lite_text_system_layout_and_value_types_smoke() {
+    assert_eq!(ATLAS_SIZE, 2048);
+    assert_eq!(std::mem::size_of::<ColorSpan>(), 24);
+    assert_eq!(std::mem::size_of::<InlineBox>(), 20);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<engine::InlineBox>(), 48);
+
+    let mut ts = TextSystem::with_config(FontConfig::new().families("Inter", "ui-monospace"));
+    assert!(ts.is_isolated());
+
+    let style = TextStyle::new(14.0, 400.0);
+    let spec = TextInput::plain("Hello Rune", &[], style);
+    let layout = ts.layout_text(&spec, false, 1.0, Some(400.0), Alignment::Start, None);
+    let flow = layout.view();
+    let mut quads: Vec<GlyphQuad> = Vec::new();
+    for piece in flow.pieces() {
+        ts.glyphs_for_layout(piece.layout, 1.0, [0.0, 0.0], false, &mut quads);
+    }
+
+    #[cfg(not(feature = "text-system"))]
+    {
+        assert!(quads.is_empty());
+        assert!(ts.atlas.data.is_empty());
+        assert_eq!(ts.atlas.take_dirty_rect(0), None);
+    }
+
+    #[cfg(feature = "text-system")]
+    if !quads.is_empty() {
+        assert!(ts.atlas.page_rows(0) > 0);
+        assert!(ts.atlas.page_needs_upload(0));
+        let rect = ts.atlas.take_dirty_rect(0).expect("dirty rect after glyph insert");
+        assert!(rect.2 > rect.0 && rect.3 > rect.1);
+        assert!(!ts.atlas.page_needs_upload(0));
+        ts.atlas.resend_page(0);
+        assert!(ts.atlas.page_needs_upload(0));
+        let count_before = quads.len();
+        ts.release_masks();
+        assert!(ts.atlas.data.is_empty());
+        // Retained layouts remain valid across release_masks() and re-rasterize cleanly.
+        quads.clear();
+        for piece in flow.pieces() {
+            ts.glyphs_for_layout(piece.layout, 1.0, [0.0, 0.0], false, &mut quads);
+        }
+        assert_eq!(quads.len(), count_before);
+
+        // measure() returns logical points regardless of display scale.
+        let (w1, h1) = ts.measure("Hello Rune", style, 1.0);
+        let (w2, h2) = ts.measure("Hello Rune", style, 2.0);
+        assert!(w1 > 0.0 && w2 > 0.0);
+        assert!((w1 - w2).abs() <= w1 * 0.25 + 2.0, "expected point widths near each other: {w1} vs {w2}");
+        assert!((h1 - h2).abs() <= 2.0, "expected point heights near each other: {h1} vs {h2}");
+    }
+
+    let spans = CertifiedSpans::from_spans(vec![Span::new(0, 5).bold()]);
+    assert!(!spans.is_paint_only());
+    assert!(spans.is_sorted_disjoint());
+    assert_eq!(collapse_whitespace("  a\t\nb  "), "a b");
+    assert_eq!(segmenter::floor_grapheme_boundary("aé", 2), 1);
+    assert_eq!(segmenter::ceil_grapheme_boundary("aé", 2), 3);
+    assert!(Block::Heading(2).is_heading());
+    assert!(CodeBlockLayout::DEFAULT.is_default());
+}
+
+#[cfg(feature = "text-system")]
+#[test]
+fn lite_atlas_defers_overflow_reset_until_unpinned_frame() {
+    use super::atlas::SysGlyphKey;
+    use crate::GlyphMask;
+
+    let mut atlas = Atlas::new();
+    let big = GlyphMask { width: 1020, height: 1020, left: 0, top: 0, pixels: vec![255; 1020 * 1020] };
+    // Four 1022x1022 padded slots fill the 2048x2048 single page; the fifth must miss without
+    // wiping page 0 mid-frame.
+    for i in 0..4u16 {
+        let key = SysGlyphKey { font_id: 1, glyph_id: i, size_q: 16 };
+        assert!(atlas.insert_glyph(key, &big).is_some(), "slot {i} should fit");
+    }
+    let resets_before = atlas.resets();
+    let overflow_key = SysGlyphKey { font_id: 1, glyph_id: 4, size_q: 16 };
+    assert!(atlas.insert_glyph(overflow_key, &big).is_none());
+    assert_eq!(atlas.resets(), resets_before);
+    assert_eq!(atlas.missed(), 1);
+    assert!(atlas.missed_this_frame());
+    assert_eq!(atlas.glyph_entries(), 4);
+
+    // Pinned page 0 keeps existing placements across frame start.
+    atlas.begin_frame_with_pins(1);
+    assert_eq!(atlas.resets(), resets_before);
+    assert!(!atlas.missed_this_frame());
+    assert_eq!(atlas.glyph_entries(), 4);
+
+    // Unpinned frame start executes the deferred reset.
+    atlas.begin_frame_with_pins(0);
+    assert_eq!(atlas.resets(), resets_before + 1);
+    assert_eq!(atlas.glyph_entries(), 0);
+    assert!(atlas.insert_glyph(overflow_key, &big).is_some());
+}

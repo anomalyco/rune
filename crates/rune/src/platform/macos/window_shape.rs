@@ -15,35 +15,26 @@
 //! would sample the old pixels again; ordinary frames never call it.
 
 use crate::frame::present_time::metal::{wake_main, Log};
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::NSWindow;
+use rune_objc::app_kit::NSWindow;
+use rune_objc::quartz_core::{kCACornerCurveCircular, kCACornerCurveContinuous};
+use rune_objc::{BOOL, Retained, from_objc_bool, msg_send};
 use std::cell::Cell;
 use std::sync::Arc;
-
-#[link(name = "QuartzCore", kind = "framework")]
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    static kCACornerCurveContinuous: &'static AnyObject;
-    static kCACornerCurveCircular: &'static AnyObject;
-}
 
 /// Rounds the window's content layer when the options ask for it and the window is
 /// transparent and borderless. Runs on each native creation, after wgpu adds its layer.
 #[allow(unsafe_code)]
 pub(crate) fn apply_corners(window: &winit::window::Window, options: &crate::MacWindowOptions, transparent: bool, borderless: bool) {
     let Some(radius) = options.corner_radius.filter(|_| transparent && borderless) else { return };
-    let Some(view) = crate::platform::macos::content_view(window) else { return };
-    // SAFETY: AppKit and Core Animation calls on the main thread; the layer is the view's own.
+    let Some(view) = super::geometry::rune_content_view(window) else { return };
+    let Some(layer) = view.layer() else { return };
+    layer.set_corner_radius(f64::from(radius));
+    // SAFETY: AppKit and Core Animation calls on the main thread; curve constants are immutable.
     unsafe {
-        let layer: *mut AnyObject = msg_send![&*view, layer];
-        let Some(layer) = layer.as_ref() else { return };
         let curve = if options.corner_curve_circular { kCACornerCurveCircular } else { kCACornerCurveContinuous };
-        let _: () = msg_send![layer, setCornerRadius: f64::from(radius)];
-        let _: () = msg_send![layer, setCornerCurve: curve];
-        let _: () = msg_send![layer, setMasksToBounds: true];
+        layer.set_corner_curve(curve);
     }
+    layer.set_masks_to_bounds(true);
 }
 
 /// When to re-sample a transparent window's shadow. Drawables are numbered by [`Log`].
@@ -86,8 +77,14 @@ impl Resample {
 }
 
 /// Whether a window re-samples its shadow: transparent, with the system shadow on.
+#[allow(unsafe_code)]
 pub(crate) fn resamples(window: &winit::window::Window, transparent: bool) -> bool {
-    transparent && crate::platform::macos::ns_window(window).is_some_and(|w| w.hasShadow())
+    transparent
+        && super::geometry::rune_ns_window(window).is_some_and(|w| {
+            // SAFETY: `w` is a live `NSWindow` on the main thread; `hasShadow` returns `BOOL`.
+            let has: BOOL = unsafe { msg_send![&*w, hasShadow] };
+            from_objc_bool(has)
+        })
 }
 
 /// Pure state machine for [`Shadow`], combining Metal's presented-handler watermark
@@ -147,7 +144,7 @@ pub(crate) struct Shadow {
 impl Shadow {
     /// `first`: the window is on screen (or prewarming) and its first frame is coming.
     pub(crate) fn new(window: &winit::window::Window, log: Arc<Log>, first: bool) -> Option<Self> {
-        let shadow = Shadow { window: crate::platform::macos::ns_window(window)?, log, state: Cell::default() };
+        let shadow = Shadow { window: super::geometry::rune_ns_window(window)?, log, state: Cell::default() };
         if first { shadow.update(ShadowState::redraw); }
         Some(shadow)
     }
@@ -169,7 +166,7 @@ impl Shadow {
         let invalidate = state.turn(self.log.landed());
         self.state.set(state);
         if invalidate {
-            self.window.invalidateShadow();
+            self.window.invalidate_shadow();
         }
         self.log.watch(state.watching());
     }

@@ -3,12 +3,55 @@
 
 use std::mem::size_of;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     ALPHA_BLUR_WGSL, DropShadowBlurUniforms, DropShadowCompositeUniforms,
     MAX_DROP_SHADOW_BLUR_SLOTS, composite_source,
 };
 use crate::{BlendMode, blend_mode_state, metallib, pipelines::cache};
+
+pub(super) const INITIAL_BLUR_CAPACITY: usize = 16;
+pub(super) const INITIAL_COMP_CAPACITY: usize = 8;
+
+/// Process-wide monotonic slab generation so recreating `DropShadowPipelines` after an external
+/// pipeline drop (`pipelines = None`) never aliases cached bind-group generation `1`.
+static NEXT_SLAB_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(super) fn next_slab_gen() -> u64 {
+    let g = NEXT_SLAB_GEN.fetch_add(1, Ordering::Relaxed);
+    if g == 0 { NEXT_SLAB_GEN.fetch_add(1, Ordering::Relaxed) } else { g }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlabAction { Reuse, DeferRotate, Allocate(usize), FailClosed }
+
+/// Computes the next uniform-slab slot count without exceeding `max_buffer_size` or `u32::MAX`.
+pub(super) fn uniform_slab_capacity(current: usize, needed: usize, stride: u32, min_cap: usize, max_buffer_size: u64) -> usize {
+    if stride == 0 { return 0; }
+    let max_cap = (max_buffer_size.min(u32::MAX as u64) / u64::from(stride)) as usize;
+    if needed <= current { return current.min(max_cap); }
+    needed.checked_next_power_of_two().unwrap_or(usize::MAX).max(min_cap).min(max_cap).max(current.min(max_cap))
+}
+
+pub(super) fn plan_uniform_slab(
+    current: usize, needed: usize, stride: u32, min_cap: usize, max_buffer_size: u64, force_recreate: bool, rotate_pending: bool,
+) -> SlabAction {
+    if needed == 0 {
+        return if force_recreate { SlabAction::DeferRotate } else { SlabAction::Reuse };
+    }
+    let recreate = force_recreate || rotate_pending;
+    if !recreate && needed <= current { return SlabAction::Reuse; }
+    let target = uniform_slab_capacity(current, needed, stride, min_cap, max_buffer_size);
+    if target == 0 { SlabAction::FailClosed } else if !recreate && target <= current { SlabAction::Reuse } else { SlabAction::Allocate(target) }
+}
+
+#[inline]
+pub(super) fn checked_slab_offset(idx: usize, capacity: usize, stride: u32) -> Option<u32> {
+    if idx >= capacity { return None; }
+    u32::try_from(idx).ok()?.checked_mul(stride)
+}
 
 /// Standalone group 0 bind-group layout entries for the drop-shadow `R8Unorm` alpha blur pass.
 pub const fn blur_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 3] {
@@ -128,7 +171,7 @@ pub(crate) fn compile_blur_wgsl_now(device: &rune_gpu::Device) {
         immediate_size: 0,
     });
     let shaders =
-        crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL);
+        crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -165,7 +208,7 @@ pub(crate) fn compile_composite_wgsl_now(
         immediate_size: 0,
     });
     let wgsl = composite_source();
-    let shaders = crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow composite"), &wgsl);
+    let shaders = crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow composite"), &wgsl);
     let _ = shaders.create_render_pipeline(
         device,
         &crate::dxbc::RenderPipelineSpec {
@@ -191,6 +234,7 @@ pub(super) fn make_r8_texture(
     label: &'static str,
     size: [u32; 2],
 ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+    debug_assert!(size[0] >= 1 && size[1] >= 1, "drop shadow R8 texture must be non-zero");
     let texture =
         rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some(label),
@@ -215,6 +259,7 @@ pub(super) fn make_accum_texture(
     format: rune_gpu::TextureFormat,
     size: [u32; 2],
 ) -> (rune_staging::OwnedTexture, rune_gpu::TextureView) {
+    debug_assert!(size[0] >= 1 && size[1] >= 1, "drop shadow accum texture must be non-zero");
     let texture =
         rune_staging::OwnedTexture::from(device.create_texture(&rune_gpu::TextureDescriptor {
             label: Some("drop shadow accum"),
@@ -242,7 +287,7 @@ fn make_uniform_buffer(
 ) -> rune_staging::OwnedBuffer {
     rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some(label),
-        size: u64::from(stride) * (capacity.max(1) as u64),
+        size: u64::from(stride).saturating_mul(capacity.max(1) as u64),
         usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }))
@@ -263,6 +308,7 @@ pub struct DropShadowPipelines {
     blur_capacity: usize,
     pub(super) blur_uniforms: rune_staging::OwnedBuffer,
     pub(super) blur_slab_gen: u64,
+    pub(super) blur_rotate_pending: bool,
 
     comp_bind_layout: rune_gpu::BindGroupLayout,
     comp_pipeline_layout: rune_gpu::PipelineLayout,
@@ -276,6 +322,7 @@ pub struct DropShadowPipelines {
     comp_capacity: usize,
     pub(super) comp_uniforms: rune_staging::OwnedBuffer,
     pub(super) comp_slab_gen: u64,
+    pub(super) comp_rotate_pending: bool,
 
     linear_sampler: rune_gpu::Sampler,
     pub(super) dummy_r8: rune_staging::OwnedTexture,
@@ -294,7 +341,7 @@ impl DropShadowPipelines {
         uber_key: Option<cache::UberKey>,
     ) -> Self {
         rune_gpu::register_effects_metallib();
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(1);
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(4);
         let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow blur bind layout"),
             entries: &blur_bind_entries(),
@@ -305,13 +352,8 @@ impl DropShadowPipelines {
             immediate_size: 0,
         });
         let blur_stride = (size_of::<DropShadowBlurUniforms>() as u32).next_multiple_of(align);
-        let blur_capacity = 16;
-        let blur_uniforms = make_uniform_buffer(
-            device,
-            "drop shadow blur uniforms",
-            blur_stride,
-            blur_capacity,
-        );
+        let blur_capacity = INITIAL_BLUR_CAPACITY;
+        let blur_uniforms = make_uniform_buffer(device, "drop shadow blur uniforms", blur_stride, blur_capacity);
 
         let comp_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("drop shadow composite bind layout"),
@@ -323,13 +365,8 @@ impl DropShadowPipelines {
             immediate_size: 0,
         });
         let comp_stride = (size_of::<DropShadowCompositeUniforms>() as u32).next_multiple_of(align);
-        let comp_capacity = 8;
-        let comp_uniforms = make_uniform_buffer(
-            device,
-            "drop shadow composite uniforms",
-            comp_stride,
-            comp_capacity,
-        );
+        let comp_capacity = INITIAL_COMP_CAPACITY;
+        let comp_uniforms = make_uniform_buffer(device, "drop shadow composite uniforms", comp_stride, comp_capacity);
 
         let linear_sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
             label: Some("drop shadow linear sampler"),
@@ -352,7 +389,8 @@ impl DropShadowPipelines {
             blur_stride,
             blur_capacity,
             blur_uniforms,
-            blur_slab_gen: 1,
+            blur_slab_gen: next_slab_gen(),
+            blur_rotate_pending: false,
             comp_bind_layout,
             comp_pipeline_layout,
             comp_shader: None,
@@ -364,7 +402,8 @@ impl DropShadowPipelines {
             comp_stride,
             comp_capacity,
             comp_uniforms,
-            comp_slab_gen: 1,
+            comp_slab_gen: next_slab_gen(),
+            comp_rotate_pending: false,
             linear_sampler,
             dummy_r8,
             dummy_view,
@@ -416,7 +455,7 @@ impl DropShadowPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow alpha blur"), ALPHA_BLUR_WGSL)
         });
         self.blur_shader = Some(shaders);
     }
@@ -466,7 +505,7 @@ impl DropShadowPipelines {
                 self.blur_pipeline = Some(pipeline);
                 return;
             }
-            self.blur_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.blur_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("drop shadow alpha blur"),
                 ALPHA_BLUR_WGSL,
@@ -512,7 +551,7 @@ impl DropShadowPipelines {
             reason = "off Windows there is no precompiled bytecode, so the option is a literal None"
         )]
         let shaders = precompiled.unwrap_or_else(|| {
-            crate::dxbc::Shaders::from_wgsl(device, Some("drop shadow composite"), &wgsl)
+            crate::dxbc::Shaders::from_effect_wgsl(device, Some("drop shadow composite"), &wgsl)
         });
         self.comp_shader = Some(shaders);
     }
@@ -572,7 +611,7 @@ impl DropShadowPipelines {
                 return;
             }
             let wgsl = composite_source();
-            self.comp_shader = Some(crate::dxbc::Shaders::from_wgsl(
+            self.comp_shader = Some(crate::dxbc::Shaders::from_effect_wgsl(
                 device,
                 Some("drop shadow composite"),
                 &wgsl,
@@ -618,32 +657,44 @@ impl DropShadowPipelines {
             .map(|(_, _, p)| p)
     }
 
-    pub(super) fn ensure_blur_capacity(&mut self, device: &rune_gpu::Device, needed: usize) {
-        if needed > self.blur_capacity {
-            let new_cap = needed.next_power_of_two();
-            self.blur_uniforms = make_uniform_buffer(
-                device,
-                "drop shadow blur uniforms",
-                self.blur_stride,
-                new_cap,
-            );
-            self.blur_capacity = new_cap;
-            self.blur_slab_gen = self.blur_slab_gen.wrapping_add(1);
+    #[inline]
+    pub(super) fn mark_rotate_pending(&mut self) { self.blur_rotate_pending = true; self.comp_rotate_pending = true; }
+
+    fn ensure_slab(
+        device: &rune_gpu::Device, label: &'static str, stride: u32, min_cap: usize,
+        capacity: &mut usize, buffer: &mut rune_staging::OwnedBuffer, slab_gen: &mut u64,
+        rotate_pending: &mut bool, needed: usize, force_recreate: bool,
+    ) -> (usize, bool) {
+        match plan_uniform_slab(*capacity, needed, stride, min_cap, device.limits().max_buffer_size, force_recreate, *rotate_pending) {
+            SlabAction::Reuse => (*capacity, false),
+            SlabAction::DeferRotate => { *rotate_pending = true; (*capacity, false) }
+            SlabAction::Allocate(new_cap) => {
+                *buffer = make_uniform_buffer(device, label, stride, new_cap);
+                *capacity = new_cap;
+                *slab_gen = next_slab_gen();
+                *rotate_pending = false;
+                (new_cap, true)
+            }
+            SlabAction::FailClosed => (0, false),
         }
     }
 
-    pub(super) fn ensure_comp_capacity(&mut self, device: &rune_gpu::Device, needed: usize) {
-        if needed > self.comp_capacity {
-            let new_cap = needed.next_power_of_two();
-            self.comp_uniforms = make_uniform_buffer(
-                device,
-                "drop shadow composite uniforms",
-                self.comp_stride,
-                new_cap,
-            );
-            self.comp_capacity = new_cap;
-            self.comp_slab_gen = self.comp_slab_gen.wrapping_add(1);
-        }
+    pub(super) fn ensure_blur_capacity_or_recreate(&mut self, device: &rune_gpu::Device, needed: usize, force_recreate: bool) -> (usize, bool) {
+        Self::ensure_slab(
+            device, "drop shadow blur uniforms", self.blur_stride, INITIAL_BLUR_CAPACITY,
+            &mut self.blur_capacity, &mut self.blur_uniforms, &mut self.blur_slab_gen,
+            &mut self.blur_rotate_pending, needed, force_recreate,
+        )
+    }
+
+    pub(super) fn ensure_comp_capacity_or_recreate(&mut self, device: &rune_gpu::Device, needed: usize, force_recreate: bool) -> (usize, bool) {
+        let (cap, replaced) = Self::ensure_slab(
+            device, "drop shadow composite uniforms", self.comp_stride, INITIAL_COMP_CAPACITY,
+            &mut self.comp_capacity, &mut self.comp_uniforms, &mut self.comp_slab_gen,
+            &mut self.comp_rotate_pending, needed, force_recreate,
+        );
+        if replaced { self.zero_blur_composite_bind = None; }
+        (cap, replaced)
     }
 
     pub(super) fn make_blur_bind(
@@ -718,12 +769,8 @@ impl DropShadowPipelines {
     }
 
     #[inline]
-    pub(super) fn blur_offset(&self, idx: usize) -> u32 {
-        (idx as u32) * self.blur_stride
-    }
+    pub(super) fn blur_offset_checked(&self, idx: usize) -> Option<u32> { checked_slab_offset(idx, self.blur_capacity, self.blur_stride) }
 
     #[inline]
-    pub(super) fn comp_offset(&self, idx: usize) -> u32 {
-        (idx as u32) * self.comp_stride
-    }
+    pub(super) fn comp_offset_checked(&self, idx: usize) -> Option<u32> { checked_slab_offset(idx, self.comp_capacity, self.comp_stride) }
 }

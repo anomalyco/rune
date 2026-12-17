@@ -3,17 +3,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use objc2::MainThreadMarker;
-use objc2::runtime::AnyObject;
-use objc2_app_kit::NSScreen;
-use objc2_foundation::{NSNotificationCenter, NSObject, NSString};
+use rune_objc::app_kit::NSScreen;
+use rune_objc::foundation::{NSNotificationCenter, NSObject, NSThread};
+use rune_objc::{AnyObject, NSString};
 
 use super::{EdrObserver, main_screen_edr_headroom, screen_edr_headroom};
 
 #[test]
 fn off_main_thread_returns_none() {
     // libtest always spawns worker threads, even with `--test-threads=1`.
-    assert!(MainThreadMarker::new().is_none());
+    assert!(!NSThread::is_main_thread());
     assert_eq!(main_screen_edr_headroom(), None);
 }
 
@@ -22,9 +21,10 @@ fn live_macos_nsscreen_edr_headroom_is_at_least_sdr() {
     crate::testing::on_main();
 }
 
-fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(mtm: MainThreadMarker) {
-    let screens = NSScreen::screens(mtm);
-    if screens.iter().next().is_none() {
+fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(_mtm: crate::testing::MainThreadMarker) {
+    // SAFETY: `register_main_thread_tests!` runs on the AppKit main thread.
+    let screens = unsafe { NSScreen::screens() };
+    if screens.is_empty() {
         assert_eq!(main_screen_edr_headroom(), None);
         return;
     }
@@ -37,7 +37,10 @@ fn live_macos_nsscreen_edr_headroom_is_at_least_sdr_on_main(mtm: MainThreadMarke
     assert!(main.potential.is_finite() && main.potential >= main.current);
     assert!(main.reference.is_none_or(|r| r.is_finite() && r >= 1.0));
 
-    for screen in screens.iter() {
+    for i in 0..screens.count() {
+        let Some(obj) = screens.object_at_index(i) else { continue };
+        // SAFETY: `NSScreen.screens` contains only `NSScreen` instances.
+        let screen = unsafe { obj.cast::<NSScreen>() };
         let h = screen_edr_headroom(&screen);
         assert!(h.current.is_finite() && h.current >= 1.0);
         assert!(h.potential.is_finite() && h.potential >= h.current);
@@ -50,8 +53,8 @@ fn observer_coalesces_screen_and_window_notifications_and_drops_cleanly() {
     let center = NSNotificationCenter::new();
     let this_win = NSObject::new();
     let other_win = NSObject::new();
-    let this_obj: &AnyObject = &this_win;
-    let other_obj: &AnyObject = &other_win;
+    let this_obj = this_win.as_any_object();
+    let other_obj = other_win.as_any_object();
 
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
@@ -67,7 +70,7 @@ fn observer_coalesces_screen_and_window_notifications_and_drops_cleanly() {
     let post = |name: &str, object: Option<&AnyObject>| {
         let ns_name = NSString::from_str(name);
         // SAFETY: `center` is a local `NSNotificationCenter` and `object` is live for the call.
-        unsafe { center.postNotificationName_object(&ns_name, object) };
+        unsafe { center.post_notification_name(&ns_name, object, None) };
     };
 
     // Burst of 237 ramp notifications coalesces into a single wake.

@@ -1,6 +1,6 @@
 //! Testing Library-style headless integration tests for `examples/react-port`.
 //!
-//! Drives the app through `App::headless_runtime_with_on_ready` and asserts on the AccessKit
+//! Drives the app through `App::headless_runtime_with_on_ready` and asserts on the accessibility
 //! accessibility JSON (`Runtime::accessibility_json`) rather than internal view structs.
 
 #![forbid(unsafe_code)]

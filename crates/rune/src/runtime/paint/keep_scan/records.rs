@@ -8,6 +8,53 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::retained::keep::prev_paint_slices;
 
+#[cold]
+#[inline(never)]
+pub(in crate::runtime::paint::keep) fn classify_unfit_node(n: &Node) -> crate::frame::stage::PaintKeepMissReason {
+    use crate::frame::stage::PaintKeepMissReason;
+    if n.vis.has_surface()
+        || n.vis.pixels.is_some()
+        || n.vis.cold.get().is_some_and(|vc| vc.web_image.is_some())
+    {
+        return PaintKeepMissReason::ImageOrMedia;
+    }
+    if n.vis_flags.cache()
+        || n.vis_flags.raise()
+        || n.scroll_edges.fade_style.has_blur()
+        || n.vis.cold.get().is_some_and(|vc| {
+            vc.backdrop_blur > 0.0
+                || vc.effect.is_some_and(|e| e.backdrop_bounded)
+                || vc.shader.is_some()
+                || vc.mask.is_some()
+                || vc.motion_blur.is_some()
+                || vc.alpha_cast != 0
+        })
+        || n.cold.get().is_some_and(|c| {
+            c.material.is_some() || c.native_view.is_some() || c.retained_layer.is_some()
+        })
+    {
+        return PaintKeepMissReason::EffectOrLayer;
+    }
+    if n.vis.cold.get().is_some_and(|vc| vc.clip_in_scroll || vc.clip_fade_while_moving) {
+        return PaintKeepMissReason::ClipChanged;
+    }
+    if n.static_scale != 1.0 || n.scale_track() {
+        return PaintKeepMissReason::OpacityOrTransform;
+    }
+    if n.input.is_some() || n.ime_cursor() || n.text().is_some() {
+        return PaintKeepMissReason::TextOrSelection;
+    }
+    if n.growth.is_some()
+        || n.cold.get().is_some_and(|c| c.looping.is_some())
+    {
+        return PaintKeepMissReason::MotionActive;
+    }
+    if n.cold.get().is_some_and(|c| c.scroll.is_some() || c.scroll_axes.x() || c.sticky.is_some()) {
+        return PaintKeepMissReason::ScrollShiftBlocked;
+    }
+    PaintKeepMissReason::Other
+}
+
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
 /// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
 /// after `owner` this paint can have, all below `hi`.
@@ -220,7 +267,7 @@ impl RuntimeCore {
         }
     }
 
-    /// Debug builds: compares freshly painted instances byte-for-byte against a horizontally
+    /// Debug builds: compares freshly painted instances byte-for-byte against a 2D
     /// layout-shifted subtree slice from `was`.
     pub(in crate::runtime::paint::keep) fn instances_match_layout_shift(
         &self,
@@ -245,13 +292,13 @@ impl RuntimeCore {
             if kind == KIND_LAYER_END {
                 depth = depth.saturating_sub(1);
             } else {
-                if sp.shift_x != 0.0 { exp.translate_geometry(sp.shift_x, 0.0); }
+                if sp.shift_x != 0.0 || sp.shift_y != 0.0 { exp.translate_geometry(sp.shift_x, sp.shift_y); }
                 if let Some((prev_ox, cur_ox, d_int)) = outline_x_rebase {
                     super::layout_shift::rebase_outline_glyph_x(&mut exp, q, prev_ox, cur_ox, d_int);
                 }
-                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, 0.0); }
-                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, 0.0); }
-                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, 0.0); }
+                if depth > 0 { shift::layers::shift_open_clip(&mut exp.clip, sp.shift_x, sp.shift_y); }
+                else if sp.clip_changed { super::reclip::patch_instance_clip(&mut exp, sp.old_outer_paint_clip, sp.outer_paint_clip, has_inner, sp.shift_x, sp.shift_y); }
+                else if has_inner { shift::layers::shift_clip_against_outer(&mut exp.clip, sp.outer_paint_clip, sp.shift_x, sp.shift_y); }
                 if kind == KIND_LAYER { depth += 1; }
             }
             bytes(std::slice::from_ref(p)) == bytes(std::slice::from_ref(&exp))
@@ -260,14 +307,14 @@ impl RuntimeCore {
     }
 
     /// Debug builds: strictly bit-exact (`to_bits()`) hit/wheel/overlay/help/drop rect verification
-    /// for horizontal layout-shifted reuse (no `near_rect` masking).
+    /// for 2D layout-shifted reuse (no `near_rect` masking).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint::keep) fn check_layout_shifted_hits(
         &self,
         r: usize,
         now: PaintRec,
         was: PaintRec,
-        ddx: f32,
+        [ddx, ddy]: [f32; 2],
         outer_clip: [f32; 4],
         s: f32,
         pow2: bool,
@@ -277,15 +324,15 @@ impl RuntimeCore {
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let eq_node = |id: NodeId, a: [f32; 4], b: [f32; 4], for_hit: bool| {
-            let [x0, x1] = if pow2 {
-                [b[0] + ddx, b[2] + ddx]
+            let exp = if pow2 {
+                [b[0] + ddx, b[1] + ddy, b[2] + ddx, b[3] + ddy]
             } else {
-                match super::layout_shift::node_hit_x_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
-                    Some(bx) => bx,
+                match super::layout_shift::node_hit_xy_bounds(&self.tree, &self.paint, &self.scene, id, r, outer_clip, s, for_hit) {
+                    Some(bounds) => bounds,
                     None => return false,
                 }
             };
-            a.map(f32::to_bits) == [x0, b[1], x1, b[3]].map(f32::to_bits)
+            a.map(f32::to_bits) == exp.map(f32::to_bits)
         };
         let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
         let (ah, bh) = (&self.hit.hits[range(now_hits)], prev.hits);
@@ -293,7 +340,7 @@ impl RuntimeCore {
         let (aw, bw) = (&self.hit.wheel_hits[range(now.wheel(&k.rec_extras))], prev.wheel);
         if aw.len() != bw.len() || aw.iter().zip(bw).any(|(&(i1, r1), &(i2, r2))| i1 != i2 || !eq_node(i1, r1, r2, false)) { differ.push("wheel hits"); }
         let (ao, bo) = (&self.hit.overlay_hits[range(now.overlay(&k.rec_extras))], prev.overlay);
-        if ao.len() != bo.len() || ao.iter().zip(bo).any(|(&r1, &r2)| r1.map(f32::to_bits) != [r2[0] + ddx, r2[1], r2[2] + ddx, r2[3]].map(f32::to_bits)) { differ.push("overlay hits"); }
+        if ao.len() != bo.len() || ao.iter().zip(bo).any(|(&r1, &r2)| r1.map(f32::to_bits) != [r2[0] + ddx, r2[1] + ddy, r2[2] + ddx, r2[3] + ddy].map(f32::to_bits)) { differ.push("overlay hits"); }
         let (ahp, bhp) = (&self.hit.help_hits[range(now.help(&k.rec_extras))], prev.help);
         if ahp.len() != bhp.len() || ahp.iter().zip(bhp).any(|(&(i1, r1, s1, l1), &(i2, r2, s2, l2))| i1 != i2 || !eq_node(i1, r1, r2, false) || s1 - now_hits[0] as usize != s2 - was_hits[0] as usize || l1 != l2) { differ.push("help hits"); }
         let (ad, bd) = (&self.hit.drop_hits[range(now.drop_hits(&k.rec_extras))], prev.drop);

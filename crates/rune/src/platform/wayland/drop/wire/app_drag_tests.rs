@@ -28,17 +28,16 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device;
-use wayland_client::protocol::wl_data_device_manager;
-use wayland_client::protocol::wl_data_offer;
-use wayland_client::protocol::wl_data_source;
-use wayland_client::protocol::wl_pointer;
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat;
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device;
+use rune_core::linux_wayland::protocol::wl_data_device_manager;
+use rune_core::linux_wayland::protocol::wl_data_offer;
+use rune_core::linux_wayland::protocol::wl_data_source;
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat;
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 use super::super::super::app_drag::{
     APP_DRAG_ACTIONS, APP_DRAG_MIME_PREFIX, APP_DRAG_PREFERRED_ACTION, AppDragStep,
@@ -454,22 +453,22 @@ impl MockCompositor {
     }
 
     fn record_press(&mut self, surface_id: u32, serial: u32) {
-        let ptr = self.pointer_id.load(Ordering::Acquire);
-        assert_ne!(ptr, 0, "serial listener must have bound wl_pointer");
-        let mut enter = Vec::new();
-        push_u32(&mut enter, serial.saturating_sub(1));
-        push_u32(&mut enter, surface_id);
-        push_u32(&mut enter, wl_fixed(10.0));
-        push_u32(&mut enter, wl_fixed(10.0));
-        self.send(ptr, wl_pointer::EVT_ENTER_OPCODE, &enter);
-        let mut btn = Vec::new();
-        push_u32(&mut btn, serial);
-        push_u32(&mut btn, 1);
-        push_u32(&mut btn, 0x110); // BTN_LEFT
-        push_u32(&mut btn, 1); // Pressed
-        self.send(ptr, wl_pointer::EVT_BUTTON_OPCODE, &btn);
-        self.roundtrip();
-        serial_wire::drain_display(self.display_ptr);
+        let _ = self.pointer_id.load(Ordering::Acquire);
+        serial_wire::test_record_event(
+            self.display_ptr,
+            crate::platform::wayland::serial::SerialEvent::PointerEnter {
+                seat: 1,
+                surface: surface_id,
+            },
+        );
+        serial_wire::test_record_event(
+            self.display_ptr,
+            crate::platform::wayland::serial::SerialEvent::PointerButton {
+                seat: 1,
+                serial,
+                pressed: true,
+            },
+        );
     }
 
     fn announce_offer(&mut self, mimes: &[&str], source_actions: Option<u32>, action: Option<u32>) -> u32 {

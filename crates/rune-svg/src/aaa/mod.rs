@@ -14,6 +14,14 @@
 
 mod blit;
 mod edge;
+mod flatten;
+mod raster;
+#[cfg(test)]
+mod raster_tests;
+mod scan;
+
+pub use crate::geom::{Cap, Command, Fill, Format, Join, Origin, Placement, Point, Transform, Vector};
+pub use raster::{Mask, Scratch, Style};
 
 use crate::path_stroke::PathBuf as Path;
 
@@ -28,16 +36,45 @@ pub enum Rule {
 
 /// Covers `out` (`w` × `h`, row-major, cleared first) with `path` in device pixels.
 pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
-    out.iter_mut().for_each(|b| *b = 0);
+    out.fill(0);
+    let _ = fill_bounded(path, rule, w, h, out);
+}
+
+/// Maximum absolute device-pixel coordinate accepted by [`fill_bounded`].
+///
+/// `edge::fdot6_to_fixed(edge::to_fdot6(v, ACCURACY))` shifts coordinates left by
+/// `6 + ACCURACY + 10 = 18` bits into `i32`, so `|v| >= 8192` overflows 32-bit fixed point.
+pub(crate) const MAX_AAA_COORD: f32 = 8191.0;
+
+/// Covers only the clipped bounding rectangle `[x0, y0, x1, y1]` of `path` inside `out`
+/// (`w` × `h`, row-major) without clearing or touching pixels outside that rectangle.
+/// Returns `Some([x0, y0, x1, y1])` when at least one clipped pixel region was written.
+pub fn fill_bounded(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) -> Option<[u32; 4]> {
+    let needed = w.checked_mul(h)?;
+    if w == 0 || h == 0 || out.len() < needed {
+        return None;
+    }
     let b = path.bounds();
+    if ![b.left(), b.top(), b.right(), b.bottom()]
+        .iter()
+        .all(|v| v.abs() <= MAX_AAA_COORD)
+        || !path
+            .points()
+            .iter()
+            .all(|p| p.x.abs() <= MAX_AAA_COORD && p.y.abs() <= MAX_AAA_COORD)
+    {
+        return None;
+    }
     let ir = [b.left().floor() as i32, b.top().floor() as i32, b.right().ceil() as i32, b.bottom().ceil() as i32];
-    let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w as i32), ir[3].min(h as i32)];
+    let w_i32 = w.min(i32::MAX as usize) as i32;
+    let h_i32 = h.min(i32::MAX as usize) as i32;
+    let clip = [ir[0].max(0), ir[1].max(0), ir[2].min(w_i32), ir[3].min(h_i32)];
     if clip[2] <= clip[0] || clip[3] <= clip[1] {
-        return;
+        return None;
     }
     let mut edges = build_edges(path);
     if edges.len() <= 2 {
-        return;
+        return None;
     }
     // Skia's mask blitter takes a region up to 32 wide and 1024 in all; its run blitter the rest.
     let (cw, ch) = (clip[2] - clip[0], clip[3] - clip[1]);
@@ -48,9 +85,9 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
     // row's first.
     let (iw, ih) = (ir[2].saturating_sub(ir[0]), ir[3].saturating_sub(ir[1]));
     if iw <= 0 || ih <= 0 || iw > 4096 || ih > 4096 || (iw as u64) * (ih as u64) > 4096 * 4096 {
-        return;
+        return None;
     }
-    let mut mask = Mask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
+    let mut mask = AaaMask { w: iw as usize, left: ir[0], top: ir[1], data: vec![0u8; (iw as usize * ih as usize) + 2] };
     sort_and_link(&mut edges);
     let skip_intersect = path.points().len() > (ch * 2) as usize;
     walk_edges(&mut edges, rule, &mut mask, ir[1], ir[3], ir[0] << 16, ir[2] << 16, skip_intersect);
@@ -60,6 +97,7 @@ pub fn fill(path: &Path, rule: Rule, w: usize, h: usize, out: &mut [u8]) {
             out[y as usize * w + x as usize] = if masked { a } else { snap_alpha(a) };
         }
     }
+    Some([clip[0] as u32, clip[1] as u32, clip[2] as u32, clip[3] as u32])
 }
 
 /// `RunBasedAdditiveBlitter::snapAlpha`.
@@ -73,14 +111,14 @@ fn snap_alpha(a: u8) -> u8 {
     }
 }
 
-pub(super) struct Mask {
+pub(super) struct AaaMask {
     pub(super) w: usize,
     pub(super) left: i32,
     pub(super) top: i32,
     pub(super) data: Vec<u8>,
 }
 
-impl Mask {
+impl AaaMask {
     pub(super) fn at(&mut self, y: i32, x: i32) -> Option<&mut u8> {
         let i = 1 + (y - self.top) as i64 * self.w as i64 + (x - self.left) as i64;
         usize::try_from(i).ok().and_then(|i| self.data.get_mut(i))
@@ -220,7 +258,7 @@ fn edges_too_close_rite(prev_rite: i32, ul: Fixed, ll: Fixed) -> bool {
 
 /// `aaa_walk_edges`, for a non-inverse fill into a mask.
 #[allow(clippy::too_many_arguments)]
-fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut Mask, start_y: i32, stop_y: i32, left_clip: Fixed, right_clip: Fixed, skip_intersect: bool) {
+fn walk_edges(e: &mut [Edge], rule: Rule, mask: &mut AaaMask, start_y: i32, stop_y: i32, left_clip: Fixed, right_clip: Fixed, skip_intersect: bool) {
     const HEAD: usize = 0;
     e[HEAD].x = left_clip;
     e[HEAD].upper_x = left_clip;

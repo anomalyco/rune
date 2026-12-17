@@ -2,13 +2,9 @@
 //! `"cursor"` glyph fallback (zero `xcursor` crate, zero `libXcursor`).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::render::{self, ConnectionExt as _};
-use x11rb::protocol::xproto::{self, ConnectionExt as _};
-use x11rb::xcb_ffi::XCBConnection;
+use rune_core::linux_x11::{XcbConn, render, xproto};
 
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
 
@@ -117,112 +113,16 @@ fn x11_cursor_glyph(icon: CursorIcon) -> u16 {
     }
 }
 
-fn xcursor_candidates(icon: CursorIcon) -> [&'static str; 3] {
-    match icon {
-        CursorIcon::Default => ["default", "left_ptr", "arrow"],
-        CursorIcon::Pointer => ["pointer", "hand2", "hand1"],
-        CursorIcon::Text => ["text", "xterm", "ibeam"],
-        CursorIcon::Wait => ["wait", "watch", "left_ptr"],
-        CursorIcon::Progress => ["progress", "left_ptr_watch", "watch"],
-        CursorIcon::Crosshair => ["crosshair", "cross", "tcross"],
-        CursorIcon::Move => ["move", "fleur", "left_ptr"],
-        CursorIcon::Grab => ["grab", "openhand", "hand2"],
-        CursorIcon::Grabbing => ["grabbing", "closedhand", "fleur"],
-        CursorIcon::NotAllowed | CursorIcon::NoDrop => ["not-allowed", "no-drop", "crossed_circle"],
-        CursorIcon::EwResize | CursorIcon::ColResize => ["ew-resize", "col-resize", "sb_h_double_arrow"],
-        CursorIcon::NsResize | CursorIcon::RowResize => ["ns-resize", "row-resize", "sb_v_double_arrow"],
-        CursorIcon::NResize => ["n-resize", "top_side", "sb_v_double_arrow"],
-        CursorIcon::SResize => ["s-resize", "bottom_side", "sb_v_double_arrow"],
-        CursorIcon::EResize => ["e-resize", "right_side", "sb_h_double_arrow"],
-        CursorIcon::WResize => ["w-resize", "left_side", "sb_h_double_arrow"],
-        CursorIcon::NeResize | CursorIcon::SwResize | CursorIcon::NeswResize => {
-            ["nesw-resize", "ne-resize", "top_right_corner"]
-        }
-        CursorIcon::NwResize | CursorIcon::SeResize | CursorIcon::NwseResize => {
-            ["nwse-resize", "nw-resize", "top_left_corner"]
-        }
-        _ => [icon.name(), "default", "left_ptr"],
-    }
-}
-
 fn load_themed_xcursor(xconn: &XConnection, icon: CursorIcon) -> Option<xproto::Cursor> {
-    let target = rune_core::env::var("XCURSOR_SIZE")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(24);
-    let theme = rune_core::env::var("XCURSOR_THEME")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from("default"));
-
-    let mut dirs = Vec::new();
-    if let Some(path) = rune_core::env::var("XCURSOR_PATH") {
-        dirs.extend(path.split(':').filter(|s| !s.is_empty()).map(PathBuf::from));
-    }
-    if let Some(home) = rune_core::env::var("HOME") {
-        dirs.push(PathBuf::from(&home).join(".icons"));
-        dirs.push(PathBuf::from(&home).join(".local/share/icons"));
-    }
-    dirs.push(PathBuf::from("/usr/share/icons"));
-
-    let names = xcursor_candidates(icon);
-    for dir in &dirs {
-        for th in [theme.as_str(), "default", "Adwaita", "DMZ-White"] {
-            let cursors_dir = dir.join(th).join("cursors");
-            for name in names {
-                if let Ok(bytes) = std::fs::read(cursors_dir.join(name)) {
-                    if let Some((w, h, xhot, yhot, argb)) = parse_xcursor_argb(&bytes, target) {
-                        return create_argb_cursor(xconn, w, h, xhot, yhot, &argb);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_xcursor_argb(bytes: &[u8], target_size: u32) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
-    const IMAGE_TYPE: u32 = 0xfffd_0002;
-    if bytes.len() < 16 || &bytes[0..4] != b"Xcur" {
+    let img = crate::unix::xcursor::load_xcursor_icon(icon, 1)?;
+    if img.width <= 0 || img.height <= 0 || img.width > 512 || img.height > 512 {
         return None;
     }
-    let header_len = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-    let ntoc = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
-    if header_len < 16 || header_len.saturating_add(ntoc.saturating_mul(12)) > bytes.len() {
-        return None;
-    }
-    let mut best_pos = None;
-    let mut best_diff = u32::MAX;
-    for i in 0..ntoc {
-        let off = header_len + i * 12;
-        if u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) != IMAGE_TYPE {
-            continue;
-        }
-        let subtype = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?);
-        let pos = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().ok()?) as usize;
-        let diff = subtype.abs_diff(target_size);
-        if diff < best_diff {
-            best_diff = diff;
-            best_pos = Some(pos);
-        }
-    }
-    let pos = best_pos?;
-    if pos.checked_add(36)? > bytes.len() {
-        return None;
-    }
-    let w = u32::from_le_bytes(bytes[pos + 16..pos + 20].try_into().ok()?);
-    let h = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().ok()?);
-    let xhot = u32::from_le_bytes(bytes[pos + 24..pos + 28].try_into().ok()?);
-    let yhot = u32::from_le_bytes(bytes[pos + 28..pos + 32].try_into().ok()?);
-    if w == 0 || h == 0 || w > 512 || h > 512 {
-        return None;
-    }
-    let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-    let start = pos + 36;
-    let end = start.checked_add(len)?;
-    if end > bytes.len() {
-        return None;
-    }
-    Some((w as u16, h as u16, xhot as u16, yhot as u16, bytes[start..end].to_vec()))
+    let w = u16::try_from(img.width).ok()?;
+    let h = u16::try_from(img.height).ok()?;
+    let xhot = u16::try_from(img.xhot.max(0)).ok()?;
+    let yhot = u16::try_from(img.yhot.max(0)).ok()?;
+    create_argb_cursor(xconn, w, h, xhot, yhot, &img.argb)
 }
 
 /// Uploads a validated custom RGBA cursor via XRender `CreateCursor`.
@@ -281,7 +181,7 @@ fn create_argb_cursor(
 }
 
 /// Frees a transient custom cursor XID previously allocated by `create_rgba_cursor`.
-pub(crate) fn free_cursor(xcb: &XCBConnection, cursor: xproto::Cursor) {
+pub(crate) fn free_cursor(xcb: &XcbConn, cursor: xproto::Cursor) {
     if let Ok(c) = xcb.free_cursor(cursor) {
         c.ignore_error();
     }

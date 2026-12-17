@@ -2,20 +2,142 @@
 //! [`TimeField`](super::TimeField), [`DateField`](super::DateField), and
 //! [`DateTimeField`](super::DateTimeField).
 
-use std::rc::Rc;
+use std::any::Any;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use rune::{
-    BoolHandler, El, KeyHandler, StateAccess, StepHandler, Tx, TxHandler, ValueHandler, row, text,
+    BoolHandler, El, Key, KeyEvent, KeyHandler, StateAccess, StepHandler, Tx, TxHandler,
+    ValueHandler, row, text,
 };
+
+struct PasteEntry {
+    prefix: Rc<str>,
+    mount_gen: u64,
+    live: Vec<(Weak<()>, Rc<dyn Any>)>,
+}
+
+impl PasteEntry {
+    fn has_live(&self) -> bool {
+        self.live.iter().any(|(token, _)| token.strong_count() > 0)
+    }
+
+    fn prune_dead(&mut self) -> bool {
+        self.live.retain(|(token, _)| token.strong_count() > 0);
+        !self.live.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct LivePasteSlot {
+    next_gen: u64,
+    entries: Vec<PasteEntry>,
+}
+
+/// Per-field-instance live paste anchor owned by each segmented field state.
+///
+/// Tracks still-alive wired, writable `WiringInner<B>` registrations per key prefix without any
+/// global map. Each registration moves an `Rc<()>` token into its `seg_row`'s `on_unmount_any`
+/// closure and appends `(Weak<()>, wiring)` to the prefix's `live` stack, keeping the newest
+/// still-alive registration active. Dropping a same-key wired dry render (such as a
+/// non-committing measurement pass) leaves the mounted field's token intact; dropping or
+/// disarming the mounted element's `on_unmount` handler (such as transitioning to unwired under
+/// the same key) expires its token; unwired builds leave the slot untouched; and `on_unmount_any`
+/// removes an entry only when both `prefix` and `mount_gen` match.
+#[derive(Clone, Default)]
+pub(crate) struct PasteSlot(Rc<RefCell<LivePasteSlot>>);
+
+impl core::fmt::Debug for PasteSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("PasteSlot(..)")
+    }
+}
+
+impl PasteSlot {
+    fn register_live(&self, prefix: &Rc<str>, wiring: Rc<dyn Any>, live: Weak<()>) -> u64 {
+        let mut guard = self.0.borrow_mut();
+        guard.entries.retain_mut(PasteEntry::prune_dead);
+        if let Some(entry) = guard
+            .entries
+            .iter_mut()
+            .find(|e| e.prefix.as_ref() == prefix.as_ref())
+        {
+            entry.live.push((live, wiring));
+            return entry.mount_gen;
+        }
+        guard.next_gen = guard.next_gen.wrapping_add(1);
+        let mount_gen = guard.next_gen;
+        guard.entries.push(PasteEntry {
+            prefix: Rc::clone(prefix),
+            mount_gen,
+            live: vec![(live, wiring)],
+        });
+        mount_gen
+    }
+
+    fn clear_prefix(&self, prefix: &str) {
+        self.0
+            .borrow_mut()
+            .entries
+            .retain_mut(|e| e.prefix.as_ref() != prefix && e.prune_dead());
+    }
+
+    fn downgrade(&self) -> Weak<RefCell<LivePasteSlot>> {
+        Rc::downgrade(&self.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.0.borrow().entries.len()
+    }
+}
+
+fn unmount_paste_slot(slot: &Weak<RefCell<LivePasteSlot>>, prefix: &str, mount_gen: u64) {
+    if let Some(rc) = slot.upgrade() {
+        rc.borrow_mut().entries.retain_mut(|e| {
+            (e.prefix.as_ref() != prefix || e.mount_gen != mount_gen) && e.prune_dead()
+        });
+    }
+}
+
+fn latest_live_wiring<B: FieldBackend>(
+    slot: &Weak<RefCell<LivePasteSlot>>,
+    prefix: &str,
+    captured_gen: u64,
+) -> Option<Rc<WiringInner<B>>> {
+    let rc = slot.upgrade()?;
+    let any = {
+        let guard = rc.borrow();
+        let entry = guard
+            .entries
+            .iter()
+            .find(|e| e.prefix.as_ref() == prefix && e.mount_gen == captured_gen)?;
+        let (_, wiring) = entry.live.iter().rev().find(|(token, _)| token.strong_count() > 0)?;
+        Rc::clone(wiring)
+    };
+    Rc::downcast::<WiringInner<B>>(any).ok()
+}
+
+fn is_prefix_segment_focused<B: FieldBackend>(backend: &B, prefix: &str, tx: &Tx) -> bool {
+    let Some(suffix) = tx
+        .focused()
+        .and_then(|key| key.strip_prefix(prefix))
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    backend.segments().into_iter().any(|seg| seg.key_suffix() == suffix)
+}
 
 use super::bind::{ValueFn, notify, notify_change};
 use super::keys::{SegmentKey, SegmentOps, handle_segment_key};
 use super::labels::DateLabels;
 use super::machine::{
     Change, DateSegment, DateTimeSegment, FormattedSegment, SegmentEditEvent, SegmentEditPhase,
-    SegmentState, TimeSegment, apply_no_effect, decorate_segment, seg_key, step_segment_phase,
+    SegmentState, TimeSegment, apply_no_effect, decorate_segment, neighbor, seg_key,
+    step_segment_phase,
 };
-use crate::Lens;
+use crate::{Lens, StrHandler};
 
 pub(super) type RenderSegmentFn<Seg> = Box<dyn Fn(SegmentState<'_, Seg>) -> El>;
 
@@ -52,6 +174,7 @@ pub(super) struct FieldCommon<State, Value, Seg: Copy + Eq> {
     pub(super) lens: Option<Lens<State>>,
     pub(super) on_change: Option<ValueFn<Value>>,
     pub(super) on_commit: Option<ValueFn<Value>>,
+    pub(super) on_paste_rejected: Option<StrHandler>,
     pub(super) on_focus_change: Option<BoolHandler>,
     pub(super) on_key: Option<KeyHandler>,
     pub(super) container: Option<El>,
@@ -77,6 +200,7 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
             lens: None,
             on_change: None,
             on_commit: None,
+            on_paste_rejected: None,
             on_focus_change: None,
             on_key: None,
             container: None,
@@ -123,13 +247,37 @@ impl<State, Value, Seg: FieldSegment> FieldCommon<State, Value, Seg> {
         }
     }
 
-    pub(super) fn finish_container<B: FieldBackend>(
+    pub(super) fn finish_container<B: FieldBackend<State = State>>(
         &mut self,
+        prefix: &str,
         show_invalid: bool,
-        seg_row: El,
+        mut seg_row: El,
         trailing: Option<El>,
         wire: Option<&SegmentFieldWiring<B>>,
     ) -> El {
+        if self.lens.is_some() {
+            let slot = B::paste_slot(&self.state);
+            if !self.disabled
+                && !self.read_only
+                && let Some(w) = wire
+            {
+                let mount_token = Rc::new(());
+                let this_gen = slot.register_live(
+                    &w.0.prefix,
+                    Rc::clone(&w.0) as Rc<dyn Any>,
+                    Rc::downgrade(&mount_token),
+                );
+                let slot_unmount = slot.downgrade();
+                let unmount_prefix = Rc::clone(&w.0.prefix);
+                seg_row = seg_row.on_unmount_any(move |tx| {
+                    let _keep_alive = &mount_token;
+                    tx.live_only();
+                    unmount_paste_slot(&slot_unmount, &unmount_prefix, this_gen);
+                });
+            } else {
+                slot.clear_prefix(prefix);
+            }
+        }
         let (container, off) = (self.container.take().unwrap_or_else(row), self.disabled);
         let mut box_el = container.role("group").invalid(show_invalid).disabled(off);
         if let Some(key) = self.key.take()
@@ -196,6 +344,10 @@ macro_rules! impl_segmented_field_builders {
         pub fn on_commit_tx<S: 'static>(self, f: impl Fn(&mut S, Option<$Value>, &mut rune::Tx) + 'static) -> Self { self.on_commit_handler($crate::date_time::bind::erase_notify(f)) }
         /// Installs a pre-erased commit callback.
         pub fn on_commit_handler(mut self, handler: $crate::Notify<Option<$Value>>) -> Self { self.common.on_commit = Some(handler); self }
+        /// Called with the raw clipboard text when a paste cannot be parsed or is rejected by a disabled-date constraint.
+        pub fn on_paste_rejected<S: 'static>(self, f: impl Fn(&mut S, &str, &mut rune::Tx) + 'static) -> Self { self.on_paste_rejected_handler($crate::date_time::bind::erase_str(f)) }
+        /// Installs a pre-erased [`crate::StrHandler`] invoked when a paste is rejected.
+        pub fn on_paste_rejected_handler(mut self, handler: $crate::StrHandler) -> Self { self.common.on_paste_rejected = Some(handler); self }
         /// Called with `true` when focus enters the field and `false` when focus leaves it.
         pub fn on_focus_change<S: 'static>(self, f: impl Fn(&mut S, bool, &mut rune::Tx) + 'static) -> Self { self.on_focus_change_handler($crate::date_time::bind::erase_bool(f)) }
         /// Installs a pre-erased [`rune::BoolHandler`] for field focus-within changes.
@@ -221,6 +373,12 @@ macro_rules! impl_common_backend_ops {
         type Value = $Value;
         type Seg = $Seg;
 
+        fn state_id(state: &$State) -> u64 {
+            state.id
+        }
+        fn paste_slot(state: &$State) -> &$crate::date_time::wiring::PasteSlot {
+            &state.paste
+        }
         fn phase(state: &mut $State) -> &mut $crate::date_time::SegmentEditPhase<$Seg> {
             &mut state.phase
         }
@@ -266,6 +424,8 @@ pub(super) trait FieldBackend: 'static {
     type Value: Copy + 'static;
     type Seg: FieldSegment;
 
+    fn state_id(state: &Self::State) -> u64;
+    fn paste_slot(state: &Self::State) -> &PasteSlot;
     fn phase(state: &mut Self::State) -> &mut SegmentEditPhase<Self::Seg>;
     fn first_segment(&self) -> Self::Seg;
     fn segments(&self) -> Vec<Self::Seg>;
@@ -276,6 +436,9 @@ pub(super) trait FieldBackend: 'static {
     fn clear_segment(&self, state: &mut Self::State, seg: Self::Seg) -> Change<Self::Value>;
     fn apply_digit(&self, state: &mut Self::State, seg: Self::Seg, v: u32) -> Change<Self::Value>;
     fn is_separator(&self, seg: Self::Seg, text: &str) -> bool;
+    fn is_auto_advanced_separator(&self, seg: Self::Seg, text: &str) -> bool {
+        self.is_separator(seg, text)
+    }
     fn digit_bounds(&self, state: &Self::State, seg: Self::Seg) -> Option<(u8, u32, u32, bool)>;
     fn alt_down(&self, _: StateAccess<'_>, _: &Lens<Self::State>, _: bool, _: &mut Tx) -> bool {
         false
@@ -289,16 +452,35 @@ pub(super) trait FieldBackend: 'static {
     ) -> Option<Change<Self::Value>> {
         None
     }
+    fn apply_paste(&self, _state: &mut Self::State, _text: &str) -> Outcome<Self::Value> {
+        None
+    }
+}
+
+fn is_paste_key(ev: &KeyEvent) -> bool {
+    let no_cmd = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+    if ev.key == Key::Insert && ev.mods.shift && no_cmd {
+        return true;
+    }
+    if ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    if ev.is_command('v') {
+        return true;
+    }
+    matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("v")) && (ev.mods.cmd || ev.mods.ctrl)
 }
 
 struct WiringInner<B: FieldBackend> {
     lens: Lens<B::State>,
     on_change: Option<ValueFn<B::Value>>,
     on_commit: Option<ValueFn<B::Value>>,
+    on_paste_rejected: Option<StrHandler>,
     on_key: Option<KeyHandler>,
     backend: B,
     prefix: Rc<str>,
     read_only: bool,
+    paste_slot: Weak<RefCell<LivePasteSlot>>,
 }
 
 impl<B: FieldBackend> WiringInner<B> {
@@ -319,14 +501,17 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
         backend: B,
     ) -> Option<Self> {
         let lens = Rc::clone(common.lens.as_ref().filter(|_| !common.disabled)?);
+        let paste_slot = B::paste_slot(&common.state).downgrade();
         Some(Self(Rc::new(WiringInner {
             lens,
             on_change: common.on_change.clone(),
             on_commit: common.on_commit.clone(),
+            on_paste_rejected: common.on_paste_rejected.clone(),
             on_key: common.on_key.clone(),
             backend,
             prefix: Rc::from(prefix),
             read_only: common.read_only,
+            paste_slot,
         })))
     }
 
@@ -387,6 +572,58 @@ impl<B: FieldBackend> SegmentFieldWiring<B> {
             if let Some(hook) = &w.on_key
                 && hook.call(s.reborrow(), ev, tx)
             {
+                return true;
+            }
+            if is_paste_key(ev) {
+                if !w.read_only {
+                    let slot_weak = Weak::clone(&w.paste_slot);
+                    let prefix = Rc::clone(&w.prefix);
+                    let captured_gen = slot_weak.upgrade().and_then(|rc| {
+                        rc.borrow()
+                            .entries
+                            .iter()
+                            .find(|e| e.prefix.as_ref() == prefix.as_ref() && e.has_live())
+                            .map(|e| e.mount_gen)
+                    });
+                    let orig_id = B::state_id((w.lens)(s.reborrow()));
+                    if let Some(captured_gen) = captured_gen {
+                        tx.read_clipboard_erased(move |mut s, content, tx| {
+                            // Upgrade Weak + verify prefix, mount_gen, live token & focused
+                            // prefix BEFORE resolving any lens so unmounting, disabling,
+                            // unwiring, cross-mirror focus moves, or cross-window rendering can
+                            // never leak or apply a stale paste.
+                            let Some(latest) =
+                                latest_live_wiring::<B>(&slot_weak, &prefix, captured_gen)
+                            else {
+                                return;
+                            };
+                            if latest.read_only
+                                || !is_prefix_segment_focused(&latest.backend, &prefix, tx)
+                            {
+                                return;
+                            }
+                            let state = (latest.lens)(s.reborrow());
+                            if B::state_id(state) != orig_id || !B::phase(state).is_focused() {
+                                return;
+                            }
+                            let raw = content.text();
+                            if let Some((changed, committed)) =
+                                latest.backend.apply_paste(state, raw)
+                            {
+                                notify(
+                                    s,
+                                    tx,
+                                    changed,
+                                    committed,
+                                    &latest.on_change,
+                                    &latest.on_commit,
+                                );
+                            } else if let Some(cb) = &latest.on_paste_rejected {
+                                cb(s, raw, tx);
+                            }
+                        });
+                    }
+                }
                 return true;
             }
             let mut ops = FieldOps { s: &mut s, w: &w };
@@ -457,16 +694,23 @@ impl<B: FieldBackend> SegmentOps for FieldOps<'_, '_, B> {
     fn is_separator(&self, seg: B::Seg, text: &str) -> bool {
         self.w.backend.is_separator(seg, text)
     }
+    fn is_auto_advanced_separator(&self, seg: B::Seg, text: &str) -> bool {
+        self.w.backend.is_auto_advanced_separator(seg, text)
+    }
     fn digit_bounds(&mut self, seg: B::Seg) -> Option<(u8, u32, u32, bool)> {
         let state = (self.w.lens)(self.s.reborrow());
         self.w.backend.digit_bounds(state, seg)
     }
     fn apply_digit(&mut self, seg: B::Seg, value: u32, advance: bool, tx: &mut Tx) {
+        let next = advance.then(|| neighbor(&self.segments(), seg, 1)).flatten();
         let state = (self.w.lens)(self.s.reborrow());
         let changed = self.w.backend.apply_digit(state, seg, value);
+        if let Some(next) = next {
+            apply_no_effect(B::phase(state), SegmentEditEvent::AutoAdvanced(next));
+        }
         notify_change(self.s.reborrow(), tx, changed, &self.w.on_change);
-        if advance {
-            self.focus_neighbor(seg, 1, tx);
+        if let Some(next) = next {
+            tx.focus(seg_key(self.prefix(), next.key_suffix()), true);
         }
     }
     fn alt_down(&mut self, tx: &mut Tx) -> bool {

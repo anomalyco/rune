@@ -186,7 +186,9 @@ impl Markdown {
         /// code span still open draws styled (never its markers), markers at the very end wait for
         /// the next character, and a trailing `| …` line waits until it's a table or isn't. Off,
         /// the text is whole. Pair with [`Self::streaming_motion`]`(false)` to keep this structural
-        /// streaming behaviour without visual motion or transitions.
+        /// streaming behaviour without visual motion or transitions, and pair with
+        /// [`Self::windowed`]`(true)` when streaming long documents inside a vertical scroll viewport
+        /// so only visible blocks plus overscan stay mounted.
         [set] streaming(on: bool) => streaming;
         /// Windows large GFM tables (`> 32` body rows) and long top-level block sequences (`> 32`
         /// blocks) inside an enclosing vertical scroll viewport via [`El::virtual_rows_erased`] so

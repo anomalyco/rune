@@ -292,3 +292,27 @@ fn grow_buffer_cooldown_defers_live_2x_shrink_to_ensure_and_resets_on_burst() {
     assert_eq!(buf.buffer().size(), min_bytes);
     assert_eq!(buf.cooldown_state(), CooldownState::Active);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn readback_row_bytes_saturates_instead_of_overflowing() {
+    let Some((device, _queue)) = crate::tests::gpu() else { return };
+    let make = |width: u32, bytes_per_pixel: u32| Readback {
+        buffer: crate::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
+            label: Some("readback row_bytes test"),
+            size: 4,
+            usage: rune_gpu::BufferUsages::COPY_DST | rune_gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })),
+        width,
+        height: 1,
+        bytes_per_pixel,
+        padded_row: 0,
+    };
+    assert_eq!(make(64, 4).row_bytes(), 256);
+    assert_eq!(make(0, 4).row_bytes(), 0);
+    assert_eq!(
+        make(u32::MAX, u32::MAX).row_bytes(),
+        (u32::MAX as usize).saturating_mul(u32::MAX as usize),
+    );
+}

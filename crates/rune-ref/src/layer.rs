@@ -1,6 +1,6 @@
 //! Bounded layer planning matching `rune::render::layers` and `Instance::layer_bounds`.
 use crate::{NO_CLIP, Primitive};
-use libm::{ceilf, cosf, floorf, roundf, sinf};
+use rune_libm::{ceilf, cosf, floorf, roundf, sinf};
 
 /// Maximum offscreen dimension for a cached subtree (`layers::MAX_CACHE_DIM`).
 const MAX_CACHE_DIM: f32 = 4096.0;
@@ -241,6 +241,10 @@ pub(crate) fn turned_bounds(r: [f32; 4], angle: f32, p: [f32; 2]) -> [f32; 4] {
 
 fn union(a: &mut [f32; 4], b: [f32; 4]) {
     if b[2] <= b[0] || b[3] <= b[1] {
+        return;
+    }
+    if a[2] <= a[0] || a[3] <= a[1] {
+        *a = b;
         return;
     }
     a[0] = a[0].min(b[0]);

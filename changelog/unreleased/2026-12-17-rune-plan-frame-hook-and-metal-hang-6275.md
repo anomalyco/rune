@@ -1,0 +1,1 @@
+- Registered `ELEMENT_SHADER_RENDER_HOOK` via `rune_render::element_shader::register_element_shader_render()` in `plan_frame_tests::spec_isolates_cached_hit_shader_search_and_dependent_formats_stay_in_lockstep`, which calls `Renderer::set_element_shaders` and `Renderer::prepare_layers` directly without `El::shader` registration. (Part of #6275)

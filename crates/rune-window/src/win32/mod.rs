@@ -1,47 +1,62 @@
-//! Native Win32 (`windows 0.62`) windowing and event-loop backend for Rune.
+//! Native Win32 (`rune-win32`) windowing and event-loop backend for Rune.
 
 #![allow(unsafe_code)]
 
+pub(crate) mod cursor;
 pub(crate) mod dark_mode;
 pub(crate) mod dll;
 pub(crate) mod dpi;
 pub(crate) mod event_loop;
 pub(crate) mod fullscreen;
+pub(crate) mod hooks;
 pub(crate) mod icon;
 pub(crate) mod ime;
 pub(crate) mod keyboard;
 pub(crate) mod monitor;
 pub(crate) mod pointer;
 pub(crate) mod raw_input;
+pub(crate) mod runner;
 pub(crate) mod show_plan;
+pub(crate) mod standalone;
 pub(crate) mod state;
 pub(crate) mod window;
 pub(crate) mod wndproc;
 
 #[cfg(test)]
+mod atomics_tests;
+#[cfg(test)]
+mod cursor_tests;
+#[cfg(test)]
+mod dpi_nccalcsize_tests;
+#[cfg(test)]
+mod hooks_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wndproc_tests;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::mem;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HMODULE, HWND, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::System::LibraryLoader::{
+use rune_win32::Win32::Foundation::{HMODULE, HWND, POINT, RECT, WPARAM};
+use rune_win32::Win32::Graphics::Gdi::ClientToScreen;
+use rune_win32::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleHandleExW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VIRTUAL_KEY, VK_F4};
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, VK_F4};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     ClipCursor, GetClientRect, GetClipCursor, GetCursorPos, GetSystemMetrics, GetWindowPlacement,
     GetWindowRect, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsIconic,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
     ShowCursor, WINDOW_LONG_PTR_INDEX, WINDOWPLACEMENT,
 };
-use windows::core::PCWSTR;
+use rune_win32::core::PCWSTR;
 
 use crate::cursor::CursorIcon;
 use crate::event::DeviceId;
@@ -73,7 +88,7 @@ impl SendHwnd {
 
 #[inline]
 pub(crate) fn hwnd_to_window_id(hwnd: HWND) -> WindowId {
-    WindowId(hwnd.0 as usize as u64)
+    WindowId(hwnd as usize as u64)
 }
 
 #[inline]
@@ -119,8 +134,8 @@ pub(crate) fn decode_wide(wide: &[u16]) -> OsString {
 
 /// Returns the `HMODULE` of the binary image containing `rune-window`.
 pub(crate) fn get_instance_handle() -> HMODULE {
-    let mut module = HMODULE::default();
-    let addr = PCWSTR::from_raw((get_instance_handle as *const ()).cast::<u16>());
+    let mut module: HMODULE = ptr::null_mut();
+    let addr = (get_instance_handle as *const ()).cast::<u16>();
     // SAFETY: `FROM_ADDRESS | UNCHANGED_REFCOUNT` resolves this module without refcounting it.
     crate::win32::ignore(unsafe {
         GetModuleHandleExW(
@@ -137,12 +152,12 @@ pub(crate) unsafe fn get_window_long(hwnd: HWND, index: WINDOW_LONG_PTR_INDEX) -
     #[cfg(target_pointer_width = "64")]
     {
         // SAFETY: caller ensures `hwnd` and `index` are valid for `GetWindowLongPtrW`.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index) }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, index) }
     }
     #[cfg(target_pointer_width = "32")]
     {
         // SAFETY: caller ensures `hwnd` and `index` are valid for `GetWindowLongW`.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::GetWindowLongW(hwnd, index) as isize }
     }
 }
 
@@ -155,13 +170,13 @@ pub(crate) unsafe fn set_window_long(
     #[cfg(target_pointer_width = "64")]
     {
         // SAFETY: caller ensures `hwnd`, `index`, and `new_long` are valid for `SetWindowLongPtrW`.
-        unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long) }
+        unsafe { rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, index, new_long) }
     }
     #[cfg(target_pointer_width = "32")]
     {
         // SAFETY: caller ensures `hwnd`, `index`, and `new_long` are valid for `SetWindowLongW`.
         unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, new_long as i32)
+            rune_win32::Win32::UI::WindowsAndMessaging::SetWindowLongW(hwnd, index, new_long as i32)
                 as isize
         }
     }
@@ -179,19 +194,21 @@ impl WindowArea {
         match self {
             Self::Outer => {
                 // SAFETY: `rect` is a valid writable stack local.
-                unsafe { GetWindowRect(hwnd, &mut rect) }
-                    .map_err(|_| io::Error::last_os_error())?;
+                if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Self::Inner => {
                 // SAFETY: `rect` is a valid writable stack local.
-                unsafe { GetClientRect(hwnd, &mut rect) }
-                    .map_err(|_| io::Error::last_os_error())?;
+                if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 let mut tl = POINT { x: rect.left, y: rect.top };
                 let mut br = POINT { x: rect.right, y: rect.bottom };
                 // SAFETY: converts client coordinates to screen coordinates for `hwnd`.
                 unsafe {
-                    if !ClientToScreen(hwnd, &mut tl).as_bool()
-                        || !ClientToScreen(hwnd, &mut br).as_bool()
+                    if ClientToScreen(hwnd, &mut tl) == 0
+                        || ClientToScreen(hwnd, &mut br) == 0
                     {
                         return Err(io::Error::last_os_error());
                     }
@@ -215,7 +232,7 @@ pub(crate) fn is_focused(window: HWND) -> bool {
 #[inline]
 pub(crate) fn is_minimized(window: HWND) -> bool {
     // SAFETY: `IsIconic` safely queries minimized state for `window`.
-    unsafe { IsIconic(window).as_bool() }
+    unsafe { IsIconic(window) != 0 }
 }
 
 #[inline]
@@ -225,28 +242,32 @@ pub(crate) fn is_maximized(window: HWND) -> bool {
         ..Default::default()
     };
     // SAFETY: `placement.length` is initialized to `size_of::<WINDOWPLACEMENT>()`.
-    let ok = unsafe { GetWindowPlacement(window, &mut placement).is_ok() };
-    ok && placement.showCmd == SW_MAXIMIZE.0 as u32
+    let ok = unsafe { GetWindowPlacement(window, &mut placement) != 0 };
+    ok && placement.showCmd == SW_MAXIMIZE as u32
 }
 
 pub(crate) fn get_cursor_position() -> io::Result<POINT> {
     let mut pt = POINT::default();
     // SAFETY: `pt` is a valid writable stack local.
-    unsafe { GetCursorPos(&mut pt) }.map_err(|_| io::Error::last_os_error())?;
+    if unsafe { GetCursorPos(&mut pt) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(pt)
 }
 
 pub(crate) fn get_cursor_clip() -> io::Result<RECT> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a valid writable stack local.
-    unsafe { GetClipCursor(&mut rect) }.map_err(|_| io::Error::last_os_error())?;
+    if unsafe { GetClipCursor(&mut rect) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(rect)
 }
 
 pub(crate) fn set_cursor_clip(rect: Option<RECT>) -> io::Result<()> {
-    // SAFETY: `ClipCursor` copies the provided `RECT` or removes clipping when `None`.
-    unsafe { ClipCursor(rect.as_ref().map(|r| r as *const RECT)) }
-        .map_err(|_| io::Error::last_os_error())
+    let ptr = rect.as_ref().map_or(ptr::null(), |r| r as *const RECT);
+    // SAFETY: `ClipCursor` copies the provided `RECT` or removes clipping when null.
+    if unsafe { ClipCursor(ptr) } != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub(crate) fn get_desktop_rect() -> RECT {
@@ -270,10 +291,10 @@ pub(crate) fn set_cursor_hidden(hidden: bool) {
     }
     if hidden {
         // SAFETY: decrements Win32 cursor display counter until hidden (`< 0`).
-        while unsafe { ShowCursor(false) } >= 0 {}
+        while unsafe { ShowCursor(0) } >= 0 {}
     } else {
         // SAFETY: increments Win32 cursor display counter until visible (`>= 0`).
-        while unsafe { ShowCursor(true) } < 0 {}
+        while unsafe { ShowCursor(1) } < 0 {}
     }
 }
 
@@ -312,5 +333,5 @@ pub(crate) fn to_windows_cursor(cursor: CursorIcon) -> PCWSTR {
 /// `F10`, and bare `Alt` menu activation in `DefWindowProcW`.
 #[inline]
 pub(crate) fn should_def_window_proc_syskeydown(wparam: WPARAM) -> bool {
-    VIRTUAL_KEY(wparam.0 as u16) != VK_F4
+    (wparam as u16) != VK_F4
 }

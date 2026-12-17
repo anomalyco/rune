@@ -4,7 +4,7 @@ use super::*;
 
 impl requests::ScrollTables {
     /// Steps viewport `id`'s horizontal limit and momentum once `overflow` is known.
-    /// Returns `(moving, hand_stepped)`.
+    /// Returns `(moving, hand_stepped, scroll_motion)`.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::scroll) fn step_x_state(
         &mut self,
@@ -20,11 +20,14 @@ impl requests::ScrollTables {
         instant: bool,
         settled: bool,
         shared_t_stop: Option<f64>,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let Some(st) = self.scrolls.get_mut(&id) else {
-            return (false, false);
+            return (false, false, false);
         };
-        st.x.max = overflow.max(0.0);
+        st.x.max = super::super::snap::clamp_max(overflow);
+        if !st.x.offset.is_finite() {
+            st.x.offset = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
+        }
         let (was_wheel, before) = (matches!(st.x.motion, XMotion::Wheel(_)), st.x.offset);
         let elastic = st.coast_elastic[0] && matches!(st.x.motion, XMotion::Momentum(_) | XMotion::Rest);
         if !elastic {
@@ -69,19 +72,22 @@ impl requests::ScrollTables {
             st.note_source(source);
         }
         let moving = stepped.moving;
-        if elastic && (moving || (st.x.offset - before).abs() > 1e-6) {
+        let elastic_motion = elastic && (moving || (st.x.offset - before).abs() > 1e-6);
+        if elastic_motion {
             st.frame_scroll_motion = true;
         }
         if !st.coast_elastic[0] {
-            let clamped = st.x.offset.clamp(0.0, st.x.max);
-            if (clamped - st.x.offset).abs() > 1e-6 {
+            let clamped = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
+            if !st.x.offset.is_finite() || (clamped - st.x.offset).abs() > 1e-6 {
                 st.x.offset = clamped;
                 st.note_source(crate::ScrollSource::Programmatic);
             }
+        } else if !st.x.offset.is_finite() {
+            st.x.offset = scroll_offset::clamp_axis_offset(st.x.offset, st.x.max);
         }
         let hand_stepped =
             hand && dt > 0.0 && ((st.x.offset - before).abs() > 1e-6 || (was_wheel && moving));
-        (moving, hand_stepped)
+        (moving, hand_stepped, elastic_motion || stepped.source.is_some())
     }
 }
 
@@ -100,7 +106,7 @@ impl RuntimeCore {
 
     /// How far horizontal viewport `i`'s content reaches past its end edge (its right, or its
     /// left right to left), negative while it fits.
-    fn scroll_overflow_x(&self, i: usize) -> f64 {
+    pub(in crate::runtime::scroll) fn scroll_overflow_x(&self, i: usize) -> f64 {
         let view = self.tree.nodes[i].target;
         let flow = self.tree.nodes[i].flow();
         let end_pad = f64::from(self.scroll_end_inset_x(i));
@@ -192,6 +198,7 @@ impl RuntimeCore {
         let id = self.tree.nodes[i].id;
         let overflow = self.scroll_overflow_x(i);
         if let Some(active) = self.step_touch_scroll(id, overflow, dt, true) {
+            self.scroll.scroll_motion_frame = self.frame.last_outer_frame_id();
             return active;
         }
         let scale = f64::from(self.env.scale);
@@ -204,10 +211,13 @@ impl RuntimeCore {
             .get(&id)
             .is_some_and(|st| st.coast_keep_reduced[0]);
         let instant = (self.reduced_motion && !keep_reduced) || self.settled;
-        let (moving, hand_stepped) = self.scroll.step_x_state(
+        let (moving, hand_stepped, scroll_motion) = self.scroll.step_x_state(
             id, overflow, dt, catch_up, scale, land_wheel, self.clock, track_hand, allow_rubber,
             instant, self.settled, shared_t_stop,
         );
+        if moving || hand_stepped || scroll_motion {
+            self.scroll.scroll_motion_frame = self.frame.last_outer_frame_id();
+        }
         if hand_stepped {
             self.note_hand_scroll_frame(id, self.clock);
         }
@@ -272,7 +282,7 @@ impl RuntimeCore {
                 f64::from(self.tree.nodes[v].scroll_edges.margin),
                 self.tree.nodes[v].id,
             );
-            let max = self.scroll_overflow_x(v).max(0.0);
+            let max = super::super::snap::clamp_max(self.scroll_overflow_x(v));
             let cur = {
                 let Some(st) = self.scroll.scrolls.get_mut(&id) else {
                     return;
@@ -297,6 +307,9 @@ impl RuntimeCore {
             };
             if (offset - cur).abs() < 1e-6 && pass > 0 {
                 return;
+            }
+            if offset.is_finite() && (!cur.is_finite() || (offset - cur).abs() > 1e-6) {
+                self.interrupt_scroll_coast(Some((id, true)));
             }
             if let Some(st) = self.scroll.scrolls.get_mut(&id)
                 && offset != st.x.offset

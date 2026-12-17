@@ -152,8 +152,8 @@ fn catalog_capture_real_loop_waits_for_after_and_writes_cropped_outputs_and_side
     assert_eq!(info["story"], "Test/Delayed");
     assert!(info["cpuMsP95"].as_f64().unwrap() >= info["cpuMsP50"].as_f64().unwrap());
     assert_eq!(std::fs::read_dir(&out).unwrap().count() as u64, n);
-    assert_eq!(image::image_dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
-    assert_eq!(image::image_dimensions(&snap).unwrap(), (21, 13));
+    assert_eq!(crate::tooling::test_png::dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
+    assert_eq!(crate::tooling::test_png::dimensions(&snap).unwrap(), (21, 13));
     let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
     assert!(tree["t"].as_f64().unwrap() < 4.0);
     let trace_text = std::fs::read_to_string(&trace).unwrap();
@@ -280,7 +280,7 @@ fn catalog_capture_start_waits_for_scripted_target_and_keeps_trace_crop_header()
             "--script", script.to_str().unwrap(), "--crop", "target", "--out", out.to_str().unwrap(),
             "--trace", trace.to_str().unwrap(), "--clip-out", clip.to_str().unwrap()]));
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
-    assert_eq!(image::image_dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
+    assert_eq!(crate::tooling::test_png::dimensions(out.join("frame_0000.png")).unwrap(), (22, 14));
     let info: Value = serde_json::from_slice(&std::fs::read(clip).unwrap()).unwrap();
     assert_eq!(info["cropPx"], json!([40, 20, 22, 14]));
     let text = std::fs::read_to_string(trace).unwrap();
@@ -313,7 +313,7 @@ fn catalog_capture_early_snapshot_preserves_chrome_and_nested_tree_placement() {
         let tree: Value = serde_json::from_slice(&std::fs::read(tree).unwrap()).unwrap();
         assert_eq!(tree["placed"]["frame"], json!([30.0, 40.0, 120.0, 60.0]));
         assert!(tree["t"].as_f64().unwrap() < 1.0);
-        captures.push(image::open(snap).unwrap().into_rgba8());
+        captures.push(crate::tooling::test_png::open(snap).unwrap());
     }
     assert_eq!(captures[0], captures[1], "early snapshots use the normal chrome overlay");
     assert!(captures[0].pixels().any(|p| p.0[0] > 200 && p.0[1] < 120 && p.0[2] < 120));

@@ -319,8 +319,10 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         lead,
         animated_changes,
         unmirrored,
+        lang,
         width_leads,
         instant_entrances,
+        mount_whole,
         option_as_alt,
         ime_purpose,
         window_drag_cold,
@@ -400,8 +402,10 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.lead == *lead
         && a.animated_changes == *animated_changes
         && a.unmirrored == *unmirrored
+        && a.lang == *lang
         && a.width_leads == *width_leads
         && a.instant_entrances == *instant_entrances
+        && a.mount_whole == *mount_whole
         && a.option_as_alt == *option_as_alt
         && a.ime_purpose == *ime_purpose
         && a.window_drag_cold == *window_drag_cold
@@ -629,10 +633,7 @@ pub(in crate::runtime) fn same_root_el(
     let expanded_virtual_root = expanded && cold.virtual_rows.is_some();
     let same_style = if expanded_virtual_root {
         let bp = style.padding();
-        let pt = |p: taffy::style::LengthPercentage| match p.expand() {
-            taffy::style::ExpandedLengthPercentage::Length(x) => Some(x),
-            _ => None,
-        };
+        let pt = |p: LengthPercentage| p.resolve_to_option(None);
         if cold
             .virtual_grid
             .is_some_and(crate::el::virtual_list::VirtualGridSpec::is_active)
@@ -676,7 +677,6 @@ pub(in crate::runtime) fn same_root_el(
         && same_handlers(&el.handlers, handlers)
         && el.scale == *scale
         && cold.live.is_empty()
-        && cold.input.is_none()
         && (crate::el::ElColdSlot::cold_ptr_eq(&el.cold, cold)
             || same_el_cold(&el.cold, cold, expanded_virtual_root))
 }

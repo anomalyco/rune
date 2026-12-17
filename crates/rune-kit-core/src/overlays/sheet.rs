@@ -7,7 +7,7 @@
 //! area, keyboard inset, and Reduce Motion from `&Cx<S>`.
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -49,11 +49,12 @@ struct LiveSheet {
     offset: Live<[f32; 2]>,
     scrim_opacity: Live<f32>,
     drag_active: Cell<bool>,
+    last_commit: Cell<u64>,
 }
 
 impl LiveSheet {
-    fn new() -> Self {
-        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false) }
+    fn new(commit: u64) -> Self {
+        Self { offset: Live::new([0.0, 0.0]), scrim_opacity: Live::new(1.0), drag_active: Cell::new(false), last_commit: Cell::new(commit) }
     }
     fn snap_rest(&self) {
         self.offset.snap([0.0, 0.0]);
@@ -72,21 +73,61 @@ impl LiveSheet {
 #[derive(Default)]
 struct SheetMap(HashMap<String, Rc<LiveSheet>>);
 
+fn rest_sheet_map(map: &mut SheetMap, commit_gen: u64) {
+    map.0.retain(|_, v| (commit_gen > 0 && v.last_commit.get() == commit_gen) || v.drag_active.get());
+    if map.0.is_empty() {
+        map.0.shrink_to_fit();
+    } else {
+        let cap = map.0.len().saturating_mul(2).max(8);
+        if map.0.capacity() > crate::budget::hash_usable_cap(cap) { map.0.shrink_to(cap); }
+    }
+}
+
+fn sheet_map() -> Rc<RefCell<SheetMap>> {
+    rune::runtime_slot(SheetMap::default, Some(rest_sheet_map))
+}
+
 fn live_slot(key: &str) -> Rc<LiveSheet> {
-    let slot = rune::runtime_slot(SheetMap::default, None);
+    let commit = rune::runtime_commit_generation();
+    let slot = sheet_map();
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
     // Every build looks its sheet up: a hit borrows `key` and never allocates one.
     if let Some(hit) = map.get(key) {
+        hit.last_commit.set(commit);
         return Rc::clone(hit);
     }
     if map.len() >= KEPT_SHEETS {
         map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
         if map.len() >= KEPT_SHEETS { map.retain(|_, v| v.drag_active.get()); }
     }
-    let created = Rc::new(LiveSheet::new());
+    let created = Rc::new(LiveSheet::new(commit));
     map.insert(key.to_owned(), Rc::clone(&created));
     created
+}
+
+struct DirProbe {
+    rtl: bool,
+    box_key: String,
+    start_key: String,
+}
+
+fn rect_x_bits(r: [f32; 4]) -> Option<u32> {
+    let x = r[0];
+    x.is_finite().then(|| if x == 0.0 { 0.0_f32.to_bits() } else { x.to_bits() })
+}
+
+/// Detects whether `key`'s sheet panel inherits `Direction::Rtl` by comparing an `El::unmirrored`
+/// 4 pt container against its flowing `x = 0` child. Only called when horizontal safe-area insets
+/// are asymmetric; `Cx::layout_with` settles within the same commit so frame 0 stays accurate.
+fn probe_inherited_rtl<S>(cx: &Cx<S>, key: &str) -> DirProbe {
+    let sheet_id = sheet_key(key);
+    let box_key = [sheet_id.as_str(), "-dir-probe"].concat();
+    let start_key = [sheet_id.as_str(), "-dir-start"].concat();
+    let origin = cx.layout_with(&box_key, rect_x_bits).flatten().map(f32::from_bits);
+    let start = cx.layout_with(&start_key, rect_x_bits).flatten().map(f32::from_bits);
+    let rtl = matches!((origin, start), (Some(ox), Some(sx)) if sx > ox + 0.5);
+    DirProbe { rtl, box_key, start_key }
 }
 
 /// Styled bottom sheet builder backed by an app-owned [`SheetState`].
@@ -252,7 +293,9 @@ impl<'a> Sheet<'a> {
                     None => el(),
                 };
                 if has_trigger && this.focus_return.is_none() { this.focus_return = Some(trig_key); }
-                this.build_sheet(k, metrics, cfg, reduced, &slot, layer);
+                let dir_probe = (metrics.safe_left != metrics.safe_right)
+                    .then(|| probe_inherited_rtl(cx, &this.key));
+                this.build_sheet(k, metrics, cfg, reduced, &slot, dir_probe, layer);
                 returned
             }
             SheetPresentation::Dialog => {
@@ -383,10 +426,19 @@ impl<'a> Sheet<'a> {
         cfg: SheetConfig,
         reduced: bool,
         slot: &Rc<LiveSheet>,
+        dir_probe: Option<DirProbe>,
         layer: &mut Vec<El>,
     ) {
         let detent = cfg.clamp_detent(self.state.detent());
         let layout = metrics.layout(detent, &cfg);
+        // Rune mirrors El::pl/El::pr under Direction::Rtl, while safe-area insets are physical.
+        let (left_inset, right_inset) = if dir_probe.as_ref().is_some_and(|p| p.rtl) {
+            (layout.content_right_padding, layout.content_left_padding)
+        } else {
+            (layout.content_left_padding, layout.content_right_padding)
+        };
+        let pad_left = self.padding + left_inset;
+        let pad_right = self.padding + right_inset;
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
 
@@ -409,6 +461,27 @@ impl<'a> Sheet<'a> {
             .corners([radius, radius, 0.0, 0.0])
             .border_sides([1.0, 1.0, 0.0, 1.0], k.c.border_base)
             .child(crate::headless::dialog_focus_shield());
+        if let Some(probe) = dir_probe {
+            panel = panel.child(
+                el().key(probe.box_key)
+                    .role("none")
+                    .absolute(0.0, 0.0)
+                    .size(4.0, 0.0)
+                    .unmirrored()
+                    .inert()
+                    .a11y_hidden()
+                    .focusable(false)
+                    .child(
+                        el().key(probe.start_key)
+                            .role("none")
+                            .absolute(0.0, 0.0)
+                            .size(0.0, 0.0)
+                            .inert()
+                            .a11y_hidden()
+                            .focusable(false),
+                    ),
+            );
+        }
 
         if self.grabber {
             let label = self.grabber_label.clone().unwrap_or_else(|| DEFAULT_GRABBER_LABEL.to_owned());
@@ -462,7 +535,8 @@ impl<'a> Sheet<'a> {
             let mut header = row()
                 .key("header")
                 .w_full()
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(if self.grabber { 4.0 } else { self.padding })
                 .pb(8.0)
                 .gap(8.0)
@@ -494,7 +568,8 @@ impl<'a> Sheet<'a> {
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .px(self.padding)
+                .pl(pad_left)
+                .pr(pad_right)
                 .pt(4.0)
                 .pb(body_pb)
                 .children(self.body),
@@ -504,7 +579,8 @@ impl<'a> Sheet<'a> {
             panel = panel.child(
                 row().key("footer")
                     .w_full()
-                    .px(self.padding)
+                    .pl(pad_left)
+                    .pr(pad_right)
                     .pt(12.0)
                     .pb(12.0 + layout.content_bottom_padding)
                     .items_center()
@@ -534,7 +610,7 @@ impl<'a> Sheet<'a> {
         if let Some(desc) = self.description { sheet_el = sheet_el.description(desc); }
         if let Some(ret) = self.focus_return { sheet_el = sheet_el.focus_return(ret); }
         sheet_el = if reduced {
-            sheet_el.transition(Transition::none())
+            sheet_el.transition(Transition::none()).instant_changes()
         } else {
             sheet_el.transition(Transition::offset(0.0, layout.height.max(1.0))).transition_motion(anim, anim)
         };
@@ -639,7 +715,7 @@ impl<'a> Sheet<'a> {
         );
         let mut scrim_el = el().fill(k.c.scrim);
         if reduced {
-            styled = styled.transition(Transition::none());
+            styled = styled.transition(Transition::none()).instant_changes();
             scrim_el = scrim_el.transition(Transition::none());
         } else {
             styled = styled.token_motion(k.motion.overlay);
@@ -666,10 +742,31 @@ impl<'a> Sheet<'a> {
             .placement(self.placement)
             .padding(DEFAULT_POPOVER_PADDING);
         if let Some(t) = self.trigger { pop = pop.trigger(t); }
-        if let Some(title) = self.title { pop = pop.title(title); }
-        else if let Some(label) = self.label { pop = pop.label(label); }
-        if let Some(desc) = self.description { pop = pop.description(desc); }
+        if let Some(ret) = self.focus_return { pop = pop.focus_return_key(ret); }
+        let can_close = cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some());
+        let (mut desc, mut plain_header) = (self.description, None);
+        if let Some(title) = self.title {
+            if can_close && self.close_button.unwrap_or(true) {
+                pop = pop.title(title);
+            } else {
+                pop = pop.label(title.clone());
+                plain_header = Some((title, desc.take()));
+            }
+        } else if let Some(label) = self.label {
+            pop = pop.label(label);
+        }
+        if let Some(d) = desc { pop = pop.description(d); }
         if let Some(w) = self.popover_width { pop = pop.width(w); }
+        if let Some((title, d)) = plain_header {
+            let pb = if d.is_some() { 2.0 } else { 4.0 };
+            pop = pop.child(
+                row().key("header").pb(pb).center_y()
+                    .child(text(title).key("title").font(k.ty.body_medium).color(k.c.text_strong).truncate()),
+            );
+            if let Some(d) = d {
+                pop = pop.child(row().key("description").pb(4.0).child(text(d).font(k.ty.text_small).color(k.c.std_text).wrap().shrink()));
+            }
+        }
         for c in self.body { pop = pop.child(c); }
         if let Some(footer) = self.footer {
             pop = pop.child(
@@ -682,7 +779,7 @@ impl<'a> Sheet<'a> {
                     .child(footer),
             );
         }
-        if cfg.dismissible && (self.any_lens.is_some() || self.any_close.is_some()) {
+        if can_close {
             let (any_lens, any_close) = (self.any_lens, self.any_close);
             pop = pop.on_close_tx(move |s: &mut S, tx: &mut Tx| {
                 let mut notify = true;

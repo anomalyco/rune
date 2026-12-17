@@ -3,6 +3,8 @@
 //! Registered lazily on `LightRenderer` / `GlassRenderer` initialization so binaries that never
 //! link or construct `rune-light` dead-strip its `.spv` bytes completely under Thin LTO.
 
+#![forbid(unsafe_code)]
+
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 #[path = "spv_table.rs"]
 pub(crate) mod table;

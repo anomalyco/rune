@@ -4,14 +4,13 @@
 //! `wgpu` / `wgpu-types` completely while `api_parity_tests` verifies bit-for-bit parity
 //! against `wgpu` 30.0.1 on every platform.
 
-#![cfg_attr(any(all(test, wgpu_backend), direct_dx12), allow(dead_code, unused_imports))]
+#![cfg_attr(all(not(feature = "test-gpu-noop"), any(target_os = "windows", target_os = "linux", target_os = "android")), allow(dead_code, unused_imports))]
 
-mod accel;
 mod caps;
 mod counters;
 mod descriptors;
 mod features;
-mod flags;
+pub(crate) mod flags;
 mod format;
 mod limits;
 pub(crate) mod macros;
@@ -23,7 +22,6 @@ mod texture;
 use core::fmt;
 use core::time::Duration;
 
-pub use accel::*;
 pub use caps::*;
 pub use counters::*;
 pub use descriptors::*;
@@ -35,6 +33,32 @@ pub use options::*;
 pub use pipeline::*;
 pub use surface::*;
 pub use texture::*;
+
+static NEXT_DEVICE_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Process-unique monotonic non-zero device identity shared across all direct backends.
+///
+/// Replaces `as_hal` pointer-address casts so renderer caches distinguish two logical devices even
+/// when created from separate instances on the same physical GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeviceKey(pub core::num::NonZeroU64);
+
+impl DeviceKey {
+    /// Allocates the next process-unique non-zero [`DeviceKey`].
+    #[inline]
+    #[must_use]
+    pub fn next() -> Self {
+        let id = NEXT_DEVICE_KEY.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Self(core::num::NonZeroU64::new(id.max(1)).expect("non-zero DeviceKey"))
+    }
+
+    /// Returns the raw non-zero numeric identifier.
+    #[inline]
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0.get()
+    }
+}
 
 /// Byte offset into a GPU buffer.
 pub type BufferAddress = u64;
@@ -56,8 +80,9 @@ pub const IMMEDIATE_DATA_ALIGNMENT: u32 = 4;
 pub const STORAGE_BINDING_SIZE_ALIGNMENT: u32 = 4;
 pub const QUERY_SET_MAX_QUERIES: u32 = 4096;
 pub const QUERY_SIZE: u32 = 8;
-pub const MINIMUM_SUBGROUP_MIN_SIZE: u32 = 4;
-pub const MAXIMUM_SUBGROUP_MAX_SIZE: u32 = 128;
+pub use rune_core::adapter_info::{
+    AdapterInfo, Backend, DeviceType, MAXIMUM_SUBGROUP_MAX_SIZE, MINIMUM_SUBGROUP_MIN_SIZE,
+};
 
 /// Marker trait matching `wgpu_types::WasmNotSend`.
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,8 +243,8 @@ impl Extent3d {
     pub fn physical_size(&self, format: TextureFormat) -> Self {
         let (bw, bh) = format.block_dimensions();
         Self {
-            width: self.width.div_ceil(bw) * bw,
-            height: self.height.div_ceil(bh) * bh,
+            width: self.width.div_ceil(bw).saturating_mul(bw),
+            height: self.height.div_ceil(bh).saturating_mul(bh),
             depth_or_array_layers: self.depth_or_array_layers,
         }
     }
@@ -241,15 +266,17 @@ impl Extent3d {
     #[must_use]
     pub fn mip_level_size(&self, level: u32, dim: TextureDimension) -> Self {
         Self {
-            width: u32::max(1, self.width >> level),
+            width: u32::max(1, self.width.checked_shr(level).unwrap_or(0)),
             height: match dim {
                 TextureDimension::D1 => 1,
-                _ => u32::max(1, self.height >> level),
+                _ => u32::max(1, self.height.checked_shr(level).unwrap_or(0)),
             },
             depth_or_array_layers: match dim {
                 TextureDimension::D1 => 1,
                 TextureDimension::D2 => self.depth_or_array_layers,
-                TextureDimension::D3 => u32::max(1, self.depth_or_array_layers >> level),
+                TextureDimension::D3 => {
+                    u32::max(1, self.depth_or_array_layers.checked_shr(level).unwrap_or(0))
+                }
             },
         }
     }
@@ -358,89 +385,6 @@ impl PresentationTimestamp {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DownlevelLimits {}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ShaderModel {
-    Sm2,
-    Sm4,
-    Sm5,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DownlevelCapabilities {
-    pub flags: DownlevelFlags,
-    pub limits: DownlevelLimits,
-    pub shader_model: ShaderModel,
-}
-
-impl Default for DownlevelCapabilities {
-    fn default() -> Self {
-        Self {
-            flags: DownlevelFlags::all(),
-            limits: DownlevelLimits::default(),
-            shader_model: ShaderModel::Sm5,
-        }
-    }
-}
-
-impl DownlevelCapabilities {
-    #[must_use]
-    pub fn is_webgpu_compliant(&self) -> bool {
-        self.flags.contains(DownlevelFlags::compliant())
-            && self.limits == DownlevelLimits::default()
-            && self.shader_model >= ShaderModel::Sm5
-    }
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Backend {
-    Noop = 0,
-    Vulkan = 1,
-    Metal = 2,
-    Dx12 = 3,
-    Gl = 4,
-    BrowserWebGpu = 5,
-}
-
-impl Backend {
-    pub const ALL: [Backend; 6] = [
-        Self::Noop,
-        Self::Vulkan,
-        Self::Metal,
-        Self::Dx12,
-        Self::Gl,
-        Self::BrowserWebGpu,
-    ];
-
-    #[must_use]
-    pub const fn to_str(self) -> &'static str {
-        match self {
-            Self::Noop => "noop",
-            Self::Vulkan => "vulkan",
-            Self::Metal => "metal",
-            Self::Dx12 => "dx12",
-            Self::Gl => "gl",
-            Self::BrowserWebGpu => "webgpu",
-        }
-    }
-}
-
-impl fmt::Display for Backend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.to_str())
-    }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
-pub enum FeatureLevel {
-    #[default]
-    Core,
-    Compatibility,
-}
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {
@@ -458,60 +402,6 @@ impl PowerPreference {
             "high" => Some(Self::HighPerformance),
             "none" => Some(Self::None),
             _ => None,
-        }
-    }
-}
-
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum DeviceType {
-    Other,
-    IntegratedGpu,
-    DiscreteGpu,
-    VirtualGpu,
-    Cpu,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AdapterLimitBucketInfo {
-    pub name: std::borrow::Cow<'static, str>,
-    pub raw_limits: Limits,
-    pub raw_features: Features,
-    pub raw_subgroup_min_size: u32,
-    pub raw_subgroup_max_size: u32,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AdapterInfo {
-    pub name: String,
-    pub vendor: u32,
-    pub device: u32,
-    pub device_type: DeviceType,
-    pub device_pci_bus_id: String,
-    pub driver: String,
-    pub driver_info: String,
-    pub backend: Backend,
-    pub subgroup_min_size: u32,
-    pub subgroup_max_size: u32,
-    pub transient_saves_memory: Option<bool>,
-    pub limit_bucket: Option<AdapterLimitBucketInfo>,
-}
-
-impl AdapterInfo {
-    pub const fn new(device_type: DeviceType, backend: Backend) -> Self {
-        Self {
-            name: String::new(),
-            vendor: 0,
-            device: 0,
-            device_type,
-            device_pci_bus_id: String::new(),
-            driver: String::new(),
-            driver_info: String::new(),
-            backend,
-            subgroup_min_size: MINIMUM_SUBGROUP_MIN_SIZE,
-            subgroup_max_size: MAXIMUM_SUBGROUP_MAX_SIZE,
-            transient_saves_memory: None,
-            limit_bucket: None,
         }
     }
 }
@@ -619,31 +509,70 @@ impl LoadOpDontCare {
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum CooperativeScalarType {
-    F32,
-    F16,
-    I32,
-    U32,
-}
-
-#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
-pub struct CooperativeMatrixProperties {
-    pub m_size: u32,
-    pub n_size: u32,
-    pub k_size: u32,
-    pub ab_type: CooperativeScalarType,
-    pub cr_type: CooperativeScalarType,
-    pub saturating_accumulation: bool,
-}
-
 /// Compatibility submodule matching `wgpu::wgt`.
 pub mod wgt {
     pub use super::{
-        AABB_GEOMETRY_MIN_STRIDE, BufferTextureCopyInfo, BufferTextureCopyInfoError,
-        BufferTransition, CooperativeMatrixProperties, CooperativeScalarType, DispatchIndirectArgs,
-        DrawIndexedIndirectArgs, DrawIndirectArgs, INSTANCE_BUFFER_ALIGNMENT, PollType,
-        STORAGE_BINDING_SIZE_ALIGNMENT, TRANSFORM_BUFFER_ALIGNMENT, TextureTransition,
+        BufferTextureCopyInfo, BufferTextureCopyInfoError, BufferTransition,
+        DispatchIndirectArgs, DrawIndexedIndirectArgs, DrawIndirectArgs, PollType,
+        STORAGE_BINDING_SIZE_ALIGNMENT, TextureTransition,
     };
 }
+
+/// Write-only slice view matching `wgpu::WriteOnly` for mapped staging writes.
+pub struct WriteOnly<'a, T: ?Sized>(&'a mut T);
+
+impl<'a, T: ?Sized> WriteOnly<'a, T> {
+    #[inline]
+    pub fn new(inner: &'a mut T) -> Self {
+        Self(inner)
+    }
+}
+
+impl<'a, T> WriteOnly<'a, [T]> {
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub fn slice<I: core::slice::SliceIndex<[T], Output = [T]>>(
+        &mut self,
+        bounds: I,
+    ) -> WriteOnly<'_, [T]> {
+        WriteOnly(&mut self.0[bounds])
+    }
+
+    #[inline]
+    pub fn copy_from_slice(&mut self, src: &[T])
+    where
+        T: Copy,
+    {
+        self.0.copy_from_slice(src);
+    }
+
+    #[inline]
+    pub fn fill(&mut self, value: T)
+    where
+        T: Clone,
+    {
+        self.0.fill(value);
+    }
+
+    #[inline]
+    pub fn into_chunks<const N: usize>(
+        self,
+    ) -> (WriteOnly<'a, [[T; N]]>, WriteOnly<'a, [T]>) {
+        let (chunks, rem) = self.0.as_chunks_mut::<N>();
+        (WriteOnly(chunks), WriteOnly(rem))
+    }
+}
+
+#[cfg(test)]
+mod tests;

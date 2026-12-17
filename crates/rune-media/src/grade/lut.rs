@@ -365,7 +365,14 @@ impl Lut3d {
         let mut frac = [0.0f32; 3];
         for c in 0..3 {
             let span = self.domain_max[c] - self.domain_min[c];
-            let norm = ((rgb[c] - self.domain_min[c]) / span).clamp(0.0, 1.0);
+            let raw = (rgb[c] - self.domain_min[c]) / span;
+            let norm = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else if raw > 0.0 {
+                1.0
+            } else {
+                0.0
+            };
             let scaled = norm * max_f;
             let idx = (scaled.floor() as usize).min(max_idx);
             lo[c] = idx;

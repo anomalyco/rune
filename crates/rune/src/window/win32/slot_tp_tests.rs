@@ -5,10 +5,10 @@ mod win32 {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
     };
-    use windows_sys::Win32::System::Threading::{
+    use rune_win32::Win32::System::Threading::{
         CreateSemaphoreW, GetCurrentProcess, PTP_WAIT, ReleaseSemaphore,
     };
 

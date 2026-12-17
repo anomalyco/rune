@@ -10,15 +10,17 @@ use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use rune_win32::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EVENT_OBJECT_FOCUS, GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetWindow, IsChild,
     IsWindowVisible, OBJID_CLIENT, PostMessageW, RegisterWindowMessageW, WINEVENT_OUTOFCONTEXT,
-    WM_DESTROY, WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WS_TABSTOP,
+    WM_DESTROY, WM_KILLFOCUS, WM_SETFOCUS, WS_TABSTOP,
+};
+use winit::platform::windows::{
+    Win32HookOutcome, Win32NativeViewHook, set_hwnd_native_view_hook,
 };
 
 use crate::platform::win32::is_live_hwnd;
@@ -26,9 +28,6 @@ use crate::platform::win32::is_live_hwnd;
 use super::super::focus::{FocusDir, FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewId, NativeViewInner};
 use super::wndproc::get_window_long_ptr;
-
-/// Unique Win32 `SetWindowSubclass` identifier (`"RUNV"` = Rune Native View).
-const SUBCLASS_ID: usize = 0x5255_4e56;
 
 /// Upper bound on descendant traversal when searching for focusable child `HWND`s.
 const MAX_FOCUS_CANDIDATES: usize = 256;
@@ -393,12 +392,71 @@ impl WinDispatch {
     }
 }
 
-/// RAII `SetWindowSubclass` guard on the host parent `HWND` handling deferred focus dispatch,
-/// `WM_KILLFOCUS`/`WM_SETFOCUS` handoff, and `WM_DESTROY` detach safety.
+struct NativeViewParentHook(Rc<WinDispatch>);
+
+impl Win32NativeViewHook for NativeViewParentHook {
+    fn on_parent_message(
+        &self,
+        raw_hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        _lparam: isize,
+    ) -> Win32HookOutcome {
+        let hwnd = raw_hwnd as HWND;
+        let handled = catch_unwind(AssertUnwindSafe(|| {
+            let state = &self.0;
+            let custom_msg = focus_msg_id();
+            if custom_msg != 0 && msg == custom_msg {
+                state.flush();
+                return Some(0);
+            }
+            match msg {
+                WM_DESTROY => {
+                    state.detach_all_on_parent_destroy(hwnd);
+                    None
+                }
+                WM_KILLFOCUS => {
+                    let gaining = wparam as HWND;
+                    if let Some(id) = state.find_active_slot_containing(gaining) {
+                        if !is_guard_active()
+                            && state.last_active_hosted.replace(Some(id)) != Some(id)
+                        {
+                            state.inbox.push(PlatformFocusEvent::ClickedIn { view: id });
+                        }
+                        return Some(0);
+                    }
+                    None
+                }
+                WM_SETFOCUS => {
+                    let losing = wparam as HWND;
+                    if !is_guard_active() && state.find_active_slot_containing(losing).is_some() {
+                        state.last_active_hosted.set(None);
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }));
+        match handled {
+            Ok(Some(ret)) => Win32HookOutcome::Handled(ret),
+            Ok(None) => Win32HookOutcome::Pass,
+            Err(_) => {
+                eprintln!("rune: Win32 native view parent hook panicked");
+                Win32HookOutcome::Pass
+            }
+        }
+    }
+
+    fn on_ncdestroy(&self, _hwnd: isize) {
+        self.0.subclass_installed.set(false);
+    }
+}
+
+/// RAII `RuneWndProc` parent hook guard on the host parent `HWND` handling deferred focus
+/// dispatch, `WM_KILLFOCUS`/`WM_SETFOCUS` handoff, and `WM_DESTROY` detach safety.
 pub(super) struct ParentHook {
     hwnd: HWND,
     dispatch: Rc<WinDispatch>,
-    raw: *const WinDispatch,
 }
 
 impl ParentHook {
@@ -406,18 +464,12 @@ impl ParentHook {
         if !is_live_hwnd(hwnd) {
             return None;
         }
-        let raw = Rc::into_raw(Rc::clone(dispatch));
-        // SAFETY: `raw` is reclaimed exactly once, either by `Drop` or `WM_NCDESTROY`, gated on
-        // `dispatch.subclass_installed` so a destroyed/recycled `HWND` is never detached twice.
-        if unsafe { SetWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID, raw as usize) }
-            == 0
-        {
-            // SAFETY: `SetWindowSubclass` failed so Windows never took ownership of `raw`.
-            drop(unsafe { Rc::from_raw(raw) });
+        let hook: Rc<dyn Win32NativeViewHook> = Rc::new(NativeViewParentHook(Rc::clone(dispatch)));
+        if !set_hwnd_native_view_hook(hwnd as isize, Some(hook)) {
             return None;
         }
         dispatch.subclass_installed.set(true);
-        Some(Self { hwnd, dispatch: Rc::clone(dispatch), raw })
+        Some(Self { hwnd, dispatch: Rc::clone(dispatch) })
     }
 
     #[inline]
@@ -428,99 +480,8 @@ impl ParentHook {
 
 impl Drop for ParentHook {
     fn drop(&mut self) {
-        if self.dispatch.subclass_installed.replace(false) && is_live_hwnd(self.hwnd) {
-            // SAFETY: `subclass_installed` was still `true`, so `WM_NCDESTROY` has not run for
-            // this `HWND` (ruling out a recycled handle). Removing the subclass reclaims the exact
-            // `Rc` reference handed to `SetWindowSubclass`.
-            unsafe {
-                if RemoveWindowSubclass(self.hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0 {
-                    drop(Rc::from_raw(self.raw));
-                }
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn parent_subclass_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _: usize,
-    data: usize,
-) -> LRESULT {
-    let ptr = data as *const WinDispatch;
-    if ptr.is_null() {
-        // SAFETY: forwards message to next subclass handler when no state pointer is attached.
-        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    }
-    if msg == WM_NCDESTROY {
-        // SAFETY: clears `subclass_installed` before `RemoveWindowSubclass` so `ParentHook::drop`
-        // can never detach a recycled `HWND`'s subclass or double-free `Rc<WinDispatch>`.
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            if (*ptr).subclass_installed.replace(false)
-                && RemoveWindowSubclass(hwnd, Some(parent_subclass_proc), SUBCLASS_ID) != 0
-            {
-                drop(Rc::from_raw(ptr));
-            }
-        }));
-        // SAFETY: forwards `WM_NCDESTROY` down the subclass chain.
-        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-    }
-
-    let handled = catch_unwind(AssertUnwindSafe(|| {
-        // Hold a strong ref across message handling so re-entrant teardown cannot free `WinDispatch`.
-        // SAFETY: `ptr` is the live `Rc<WinDispatch>` owned by this subclass until removal.
-        let state: Rc<WinDispatch> = unsafe {
-            Rc::increment_strong_count(ptr);
-            Rc::from_raw(ptr)
-        };
-        let custom_msg = focus_msg_id();
-        if custom_msg != 0 && msg == custom_msg {
-            state.flush();
-            return Some(0);
-        }
-        match msg {
-            WM_DESTROY => {
-                // Safety net: detach hosted `clip_hwnd`s back to their parking window BEFORE
-                // Windows destroys `hwnd`'s child windows.
-                state.detach_all_on_parent_destroy(hwnd);
-                None
-            }
-            WM_KILLFOCUS => {
-                let gaining = wparam as HWND;
-                if let Some(id) = state.find_active_slot_containing(gaining) {
-                    if !is_guard_active() && state.last_active_hosted.replace(Some(id)) != Some(id) {
-                        state.inbox.push(PlatformFocusEvent::ClickedIn { view: id });
-                    }
-                    // Suppress forwarding `WM_KILLFOCUS` to winit when focus moved into a hosted
-                    // child of this same window so top-level window activation (`WindowEvent::Focused`)
-                    // stays true (matching macOS `NSWindow` key-window semantics).
-                    return Some(0);
-                }
-                None
-            }
-            WM_SETFOCUS => {
-                let losing = wparam as HWND;
-                if !is_guard_active() && state.find_active_slot_containing(losing).is_some() {
-                    state.last_active_hosted.set(None);
-                }
-                None
-            }
-            _ => None,
-        }
-    }));
-
-    match handled {
-        Ok(Some(ret)) => ret,
-        Ok(None) => {
-            // SAFETY: forwards unhandled message down the Win32 subclass chain.
-            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
-        }
-        Err(_) => {
-            eprintln!("rune: Win32 native view parent subclass panicked");
-            // SAFETY: fallback after catching panic so unwinding never crosses FFI.
-            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        if self.dispatch.subclass_installed.replace(false) {
+            let _ = set_hwnd_native_view_hook(self.hwnd as isize, None);
         }
     }
 }
@@ -561,9 +522,9 @@ impl FocusHook {
 impl Drop for FocusHook {
     fn drop(&mut self) {
         let hook = self.hook;
-        let _ = FOCUS_HOOKS.try_with(|list| {
+        FOCUS_HOOKS.try_with(|list| {
             list.borrow_mut().retain(|entry| entry.hook != hook);
-        });
+        }).ok();
         if !hook.is_null() {
             // SAFETY: `hook` is a valid handle returned by `SetWinEventHook` on this thread.
             unsafe {
@@ -590,7 +551,7 @@ unsafe extern "system" fn win_event_focus_proc(
     {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         let dispatch = FOCUS_HOOKS
             .try_with(|list| {
                 let mut list = list.borrow_mut();
@@ -604,5 +565,6 @@ unsafe extern "system" fn win_event_focus_proc(
         if let Some(dispatch) = dispatch {
             dispatch.note_focus_changed(hwnd);
         }
-    }));
+    }))
+    .ok();
 }

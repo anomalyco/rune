@@ -1,7 +1,7 @@
 //! Inherited SVG presentation & CSS style state and property parsing.
 
 use rune_core::HashMap as FxHashMap;
-use zeno::{Cap, Join};
+use crate::geom::{Cap, Join};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::BlendMode;

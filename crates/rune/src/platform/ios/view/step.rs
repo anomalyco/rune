@@ -8,9 +8,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
 
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use rune_objc::{AnyObject, Retained, msg_send};
 
 use crate::file_dialog::DialogOutcome;
 use crate::machine::Attempt;
@@ -32,7 +30,7 @@ use crate::platform::ios::wake_timer::{
 
 use super::{
     ViewCell, ViewInner, cell_ptr, context_menu, drag_drop, inspect, large_content, lifecycle,
-    lookup, pointer, retain_live_view, selection, share, uiview,
+    lookup, pointer, retain_live_view, selection, share, trackpad, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -227,6 +225,7 @@ unsafe fn step_view_inner(
     let mut pending_text_effects: Vec<SessionEffect> = Vec::new();
     let mut pending_selection_ui = selection::PendingSelectionUi::default();
     let mut pending_pointer = pointer::PendingPointerUi::default();
+    let mut pending_trackpad_teardown = false;
     let mut pending_drag_drop_teardown = false;
     let mut pending_system_chrome: Option<crate::SystemChrome> = None;
     let mut pending_large_content_teardown = false;
@@ -249,6 +248,7 @@ unsafe fn step_view_inner(
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
+                &mut pending_trackpad_teardown,
                 &mut pending_drag_drop_teardown,
                 &mut pending_system_chrome,
                 &mut pending_large_content_teardown,
@@ -265,6 +265,7 @@ unsafe fn step_view_inner(
                 &mut pending_text_effects,
                 &mut pending_selection_ui,
                 &mut pending_pointer,
+                &mut pending_trackpad_teardown,
                 &mut pending_drag_drop_teardown,
                 &mut pending_system_chrome,
                 &mut pending_large_content_teardown,
@@ -302,6 +303,13 @@ unsafe fn step_view_inner(
         // `UIPointerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
         unsafe {
             pointer::flush_ui(&cell.pointer_host, view, pending_pointer, cell.slot.is_alive());
+        }
+    }
+    if pending_trackpad_teardown {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // gesture recognizer teardown cannot double-borrow `ViewCell`.
+        unsafe {
+            trackpad::teardown(&cell.trackpad_host, view);
         }
     }
     if teardown_context_menu {
@@ -371,6 +379,7 @@ unsafe fn run_event(
     text_effects: &mut Vec<SessionEffect>,
     selection_ui: &mut selection::PendingSelectionUi,
     pending_pointer: &mut pointer::PendingPointerUi,
+    pending_trackpad_teardown: &mut bool,
     pending_drag_drop_teardown: &mut bool,
     pending_system_chrome: &mut Option<crate::SystemChrome>,
     pending_large_content_teardown: &mut bool,
@@ -550,7 +559,17 @@ unsafe fn run_event(
                     }
                     pending_pointer.sync_target = Some(crate::runtime::PointerTarget::default());
                 }
+                Effect::Trackpad(output) => {
+                    let now = crate::time::now();
+                    crate::input::time::record_last(now);
+                    let _input = crate::input::time::scope(Some(now));
+                    inner.app.trackpad(output, inner.state.last_mods);
+                    if inner.state.hovering {
+                        pending_pointer.sync_target = Some(inner.app.current_pointer_target());
+                    }
+                }
                 Effect::StartDisplayLink => {
+                    inner.wake_timer = None;
                     // SAFETY: main-thread display-link control.
                     unsafe { inner.display_link.set_paused(slot, false) };
                 }
@@ -677,6 +696,7 @@ unsafe fn run_event(
                         queue.push_back(Event::FrameDone {
                             animating: frame.animating,
                             wake_after_secs: frame.wake_after_secs,
+                            wake_from_clock_secs: frame.wake_from_clock_secs,
                         });
                     } else {
                         wake_deadline = None;
@@ -684,6 +704,7 @@ unsafe fn run_event(
                         queue.push_back(Event::FrameDone {
                             animating: false,
                             wake_after_secs: None,
+                            wake_from_clock_secs: None,
                         });
                     }
                 }
@@ -702,6 +723,7 @@ unsafe fn run_event(
                     slot.mark_destroying();
                     inner.inspect.shutdown(&mut *inner.app);
                     pending_pointer.teardown = true;
+                    *pending_trackpad_teardown = true;
                     *pending_drag_drop_teardown = true;
                     *pending_large_content_teardown = true;
                     selection::cancel_all(inner, selection_ui, true);

@@ -23,9 +23,7 @@ use super::{
 /// Rune's event-loop thread.
 pub(crate) const RING_CAPACITY: usize = 1024;
 
-pub(super) trait Unsubscribe: Send + Sync {
-    fn unsubscribe(&self, id: u64);
-}
+use crate::window::desktop_pointer_types::Unsubscribe;
 
 pub(super) type Callback = Box<dyn FnMut(DesktopPointerEvent) + Send + 'static>;
 

@@ -40,10 +40,10 @@ mod win32 {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{
+    use rune_win32::Win32::Foundation::{
         CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
+    use rune_win32::Win32::System::Threading::{CreateEventW, CreateSemaphoreW, GetCurrentProcess, ReleaseSemaphore};
 
     use super::super::{
         CameBack, Slot, Take, TpContext, WAIT_FAILED_OUTCOME, WAIT_SIGNALLED, WAIT_TIMED_OUT,

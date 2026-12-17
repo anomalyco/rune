@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value as JsonValue;
-use toml_edit::{DocumentMut, Item};
+use rune_json::Node;
+use rune_toml::{DocumentMut, Value};
 
 use crate::args::{CheckArgs, error_fmt};
 use crate::config::{find_manifest, find_workspace_root, parse_toml};
@@ -19,6 +19,7 @@ use crate::{CliError, DEFAULT_REPO_URL, default_patches};
 
 pub(crate) use entries::collect_dep_entries;
 use lock::check_lock;
+pub(crate) use lock::{UnusedPatchLeak, find_unused_patch_leaks};
 
 /// File written beside a downstream workspace's `Cargo.toml` by `rune pins sync`.
 pub const RUNE_PIN_FILE: &str = ".rune-pin.json";
@@ -79,13 +80,14 @@ impl RunePin {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let value: JsonValue = serde_json::from_str(text).map_err(|err| pin_err(&err))?;
-        let object = value
-            .as_object()
-            .ok_or_else(|| pin_field_err("must be a JSON object"))?;
+        let doc = rune_json::parse(text).map_err(|err| pin_err(&err))?;
+        let object = doc.root();
+        if !object.is_object() {
+            return Err(pin_field_err("must be a JSON object"));
+        }
         let repo = object
             .get("repo")
-            .and_then(JsonValue::as_str)
+            .and_then(Node::as_str)
             .ok_or_else(|| pin_field_err("is missing \"repo\""))?;
         if !git_rev::is_upstream_rune_url(repo) {
             return Err(invalid(format_args!(
@@ -94,7 +96,7 @@ impl RunePin {
         }
         let rev = object
             .get("rev")
-            .and_then(JsonValue::as_str)
+            .and_then(Node::as_str)
             .ok_or_else(|| pin_field_err("is missing \"rev\""))?;
         if !is_full_git_sha(rev) {
             return Err(invalid(format_args!(
@@ -103,7 +105,7 @@ impl RunePin {
         }
         let patches = object
             .get("required_patches")
-            .and_then(JsonValue::as_array)
+            .and_then(Node::iter_array)
             .ok_or_else(|| pin_field_err("is missing \"required_patches\""))?;
         let mut names = Vec::with_capacity(patches.len());
         for patch in patches {
@@ -233,19 +235,13 @@ fn is_rune_crate(name: &str) -> bool {
 
 /// Extracts the required `[patch.crates-io]` crate names from a Rune root `Cargo.toml`.
 pub fn required_patches_from_manifest(rune_manifest_text: &str) -> Result<Vec<String>, String> {
-    let doc = rune_manifest_text
-        .parse::<DocumentMut>()
+    let doc = rune_toml::parse(rune_manifest_text)
         .map_err(|err| toml_err("Rune manifest", &err))?;
     let mut out = Vec::new();
-    if let Some(table) = doc
-        .get("patch")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("crates-io"))
-        .and_then(Item::as_table_like)
-    {
+    if let Some(table) = doc.get_path(&["patch", "crates-io"]).and_then(Value::as_table) {
         out.reserve(table.len());
-        for (key, _) in table.iter() {
-            out.push(key.to_string());
+        for (key, _) in table {
+            out.push(key.clone());
         }
     }
     Ok(out)
@@ -345,18 +341,12 @@ pub fn check_pins(
         .filter_map(|l| l.git_url.clone())
         .collect();
 
-    if let Some(patch_table) = doc
-        .get("patch")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("crates-io"))
-        .and_then(Item::as_table_like)
-    {
-        for (key, item) in patch_table.iter() {
-            if let Some(tbl) = item.as_table_like()
-                && let Some(git) = tbl.get("git").and_then(Item::as_str)
+    if let Some(patch_table) = doc.get(&["patch", "crates-io"]).and_then(Value::as_table) {
+        for (key, item) in patch_table {
+            if let Some(git) = item.get("git").and_then(Value::as_str)
                 && all_rune_urls.contains(norm_url(git))
             {
-                patched.insert(key);
+                patched.insert(key.as_str());
             }
         }
     }
@@ -503,10 +493,12 @@ pub(crate) fn combine_workspace_and_crate_if_needed(
     }
     let mut ws_doc = parse_toml(ws_text, ws_manifest)?;
     let crate_doc = parse_toml(crate_text, crate_manifest)?;
-    if ws_doc.get("dependencies").is_none()
-        && let Some(deps) = crate_doc.get("dependencies")
+    if ws_doc.get_key("dependencies").is_none()
+        && let Some(deps) = crate_doc.get_key("dependencies")
     {
-        ws_doc.insert("dependencies", deps.clone());
+        ws_doc
+            .insert(&["dependencies"], deps.clone())
+            .map_err(|err| error_fmt(format_args!("invalid TOML in {}: {err}", ws_manifest.display())))?;
     }
     Ok(ws_doc.to_string())
 }

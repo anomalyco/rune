@@ -37,7 +37,7 @@ fn resolve_process_id_maps_some_and_none_to_asfw_any() {
     #[cfg(target_os = "windows")]
     assert_eq!(
         ANY_PROCESS_ID,
-        windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY
+        rune_win32::Win32::UI::WindowsAndMessaging::ASFW_ANY
     );
 }
 

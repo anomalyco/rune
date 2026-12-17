@@ -160,3 +160,55 @@ fn canvas_wheel_mode_zoom_routes_plain_wheel_to_zoom_and_shift_or_touch_to_pan()
     assert!(close(rt.state.zoom.scale(), zoomed));
     assert_ne!(rt.state.zoom.resolved().1, pan_touch_before);
 }
+
+#[test]
+fn canvas_bounds_bounded_to_viewport_fits_padded_and_pans_edge_to_edge() {
+    struct App {
+        zoom: ZoomPan,
+        bounds: CanvasBounds,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        el().size(400.0, 300.0).child(
+            Canvas::new(|a: &mut App| &mut a.zoom, [800.0, 600.0], el().size(800.0, 600.0))
+                .padding(24.0)
+                .bounds(s.bounds)
+                .build(&s.zoom, [400.0, 300.0]),
+        )
+    }
+
+    // BoundedToViewport: fits inside 24pt padding, pans edge-to-edge (0..400, 0..300) when zoomed.
+    let mut rt = Runtime::new(
+        App { zoom: ZoomPan::new(), bounds: CanvasBounds::BoundedToViewport },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.state.zoom.overflows());
+    let fitted = rt.state.zoom.content_rect();
+    assert!(close(fitted[1], 24.0) && close(fitted[3], 252.0), "fitted must respect 24pt padding: {fitted:?}");
+
+    rt.update(|s, tx| {
+        s.zoom.zoom_at(1.0, [200.0, 150.0], tx);
+        s.zoom.pan_by([10_000.0, 10_000.0], tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let top_left = rt.state.zoom.content_rect();
+    assert!(close(top_left[0], 0.0) && close(top_left[1], 0.0), "BoundedToViewport top-left must clamp to 0: {top_left:?}");
+
+    // Default Bounded still lets panned content stop 24pt inside the viewport edge.
+    let mut rt_b = Runtime::new(
+        App { zoom: ZoomPan::new(), bounds: CanvasBounds::Bounded },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt_b.frame(0.0);
+    rt_b.update(|s, tx| {
+        s.zoom.zoom_at(1.0, [200.0, 150.0], tx);
+        s.zoom.pan_by([10_000.0, 10_000.0], tx);
+    });
+    rt_b.frame(1.0 / 60.0);
+    let top_left_b = rt_b.state.zoom.content_rect();
+    assert!(close(top_left_b[0], 24.0) && close(top_left_b[1], 24.0), "Bounded top-left must keep 24pt padding: {top_left_b:?}");
+}

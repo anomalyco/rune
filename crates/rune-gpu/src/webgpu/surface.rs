@@ -1,26 +1,30 @@
 //! `GPUCanvasContext` surface wrapper supporting `HtmlCanvasElement` and `OffscreenCanvas`,
 //! canvas resize on `configure()`, preferred canvas format + encoded extended-range `rgba16float`
-//! tone mapping, and error-scope-isolated `getCurrentTexture()` acquisition.
+//! tone mapping, and unscoped `getCurrentTexture()` acquisition so outer caller scopes and the
+//! device's `uncapturederror` listener observe swapchain errors directly.
 
-use core::cell::RefCell;
+use core::cell::Cell;
 use core::fmt;
 use core::marker::PhantomData;
 
 use js_sys::Array;
 use wasm_bindgen::JsCast;
-use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, ErrorFilter, Features, PresentMode,
+    CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, Features, PresentMode,
     SurfaceCapabilities, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
     SurfaceTarget, TextureFormat, TextureUsages,
 };
 
-use super::bindings::{Gpu, GpuCanvasContext, js_error_message, js_obj, set_prop, set_str, set_u32};
+use super::bindings::{
+    Gpu, GpuCanvasContext, get_string, js_error_message, js_obj, set_atom, set_cached_str,
+    set_prop, set_u32,
+};
+use super::cache::{Atom, with_cached_str};
 use super::device::{WebGpuAdapter, WebGpuDevice};
 use super::resources::WebGpuTexture;
 use super::{
+    AcquireExceptionStatus, canvas_dimension_updates, classify_acquire_exception,
     texture_format_to_webgpu, webgpu_alpha_mode, webgpu_color_space, webgpu_to_texture_format,
     webgpu_tone_mapping_mode,
 };
@@ -44,6 +48,8 @@ pub struct WebGpuSurfaceTexture {
     pub suboptimal: bool,
 }
 
+impl PartialEq for WebGpuSurfaceTexture { fn eq(&self, o: &Self) -> bool { self.texture == o.texture && self.suboptimal == o.suboptimal } }
+impl Eq for WebGpuSurfaceTexture {}
 impl WebGpuSurfaceTexture {
     /// Browser WebGPU automatically presents the swapchain texture at the end of the animation task.
     #[inline]
@@ -59,12 +65,14 @@ impl SurfaceCanvas {
     fn set_size(&self, width: u32, height: u32) {
         match self {
             Self::Html(c) => {
-                c.set_width(width);
-                c.set_height(height);
+                let (update_w, update_h) = canvas_dimension_updates((c.width(), c.height()), (width, height));
+                if update_w { c.set_width(width); }
+                if update_h { c.set_height(height); }
             }
             Self::Offscreen(c) => {
-                c.set_width(width);
-                c.set_height(height);
+                let (update_w, update_h) = canvas_dimension_updates((c.width(), c.height()), (width, height));
+                if update_w { c.set_width(width); }
+                if update_h { c.set_height(height); }
             }
         }
     }
@@ -75,15 +83,14 @@ pub struct WebGpuSurface<'window> {
     gpu: Gpu,
     canvas: SurfaceCanvas,
     context: GpuCanvasContext,
-    config: RefCell<Option<SurfaceConfiguration>>,
-    device: RefCell<Option<WebGpuDevice>>,
+    configured: Cell<Option<(TextureFormat, TextureUsages)>>,
     _marker: PhantomData<&'window ()>,
 }
 
 impl fmt::Debug for WebGpuSurface<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebGpuSurface")
-            .field("configured", &self.config.borrow().is_some())
+            .field("configured", &self.configured.get().is_some())
             .finish()
     }
 }
@@ -147,8 +154,7 @@ impl<'window> WebGpuSurface<'window> {
             gpu,
             canvas,
             context,
-            config: RefCell::new(None),
-            device: RefCell::new(None),
+            configured: Cell::new(None),
             _marker: PhantomData,
         }
     }
@@ -224,94 +230,71 @@ impl<'window> WebGpuSurface<'window> {
         self.canvas.set_size(config.width, config.height);
 
         let js_cfg = js_obj();
-        set_prop(&js_cfg, "device", device.as_js_value());
+        set_prop(&js_cfg, Atom::Device, device.as_js_value());
         if let Some(fmt) = texture_format_to_webgpu(config.format) {
-            set_str(&js_cfg, "format", fmt);
+            set_cached_str(&js_cfg, Atom::Format, fmt);
         }
-        set_u32(&js_cfg, "usage", config.usage.bits());
-        set_str(&js_cfg, "alphaMode", webgpu_alpha_mode(config.alpha_mode));
-        set_str(&js_cfg, "colorSpace", webgpu_color_space(config.color_space));
+        set_u32(&js_cfg, Atom::Usage, config.usage.bits());
+        set_cached_str(&js_cfg, Atom::AlphaMode, webgpu_alpha_mode(config.alpha_mode));
+        set_cached_str(&js_cfg, Atom::ColorSpace, webgpu_color_space(config.color_space));
 
         if webgpu_tone_mapping_mode(config.format, config.color_space) == "extended" {
             let tm = js_obj();
-            set_str(&tm, "mode", "extended");
-            set_prop(&js_cfg, "toneMapping", tm.as_ref());
+            set_atom(&tm, Atom::Mode, Atom::Extended);
+            set_prop(&js_cfg, Atom::ToneMapping, tm.as_ref());
         }
 
         if !config.view_formats.is_empty() {
             let views = Array::new();
             for &vf in &config.view_formats {
                 if let Some(name) = texture_format_to_webgpu(vf) {
-                    views.push(&JsValue::from_str(name));
+                    with_cached_str(name, |v| { views.push(v); });
                 }
             }
-            set_prop(&js_cfg, "viewFormats", views.as_ref());
+            set_prop(&js_cfg, Atom::ViewFormats, views.as_ref());
         }
 
         match self.context.configure(&js_cfg) {
-            Ok(()) => {
-                *self.config.borrow_mut() = Some(config.clone());
-                *self.device.borrow_mut() = Some(device.clone());
-            }
-            Err(_) => {
-                *self.config.borrow_mut() = None;
-                *self.device.borrow_mut() = None;
-            }
+            Ok(()) => self.configured.set(Some((config.format, config.usage))),
+            Err(_) => self.configured.set(None),
         }
+    }
+
+    /// Browser WebGPU does not expose synchronous display HDR metadata on `GPUCanvasContext`.
+    #[must_use]
+    pub fn display_hdr_info(&self, _adapter: &WebGpuAdapter) -> DisplayHdrInfo {
+        DisplayHdrInfo::default()
     }
 
     /// Unconfigures the `GPUCanvasContext` and releases its swapchain association.
     pub fn unconfigure(&self) {
-        self.context.unconfigure();
-        *self.config.borrow_mut() = None;
-        *self.device.borrow_mut() = None;
+        let _unconfigured = self.context.unconfigure();
+        self.configured.set(None);
     }
 
-    /// Acquires the current frame's swapchain texture wrapped inside browser error scopes so
-    /// Dawn/Vulkan `SwapchainError`s stay isolated from unrelated device scopes.
+    /// Acquires the current frame's swapchain texture directly without pushing per-frame
+    /// browser error scopes, allowing post-configure caller scopes (such as `acquire_texture`)
+    /// and the device's `uncapturederror` listener to observe swapchain errors.
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
-        let cfg = self.config.borrow().clone();
-        let dev = self.device.borrow().clone();
-        let Some(cfg) = cfg else {
+        let Some((format, usage)) = self.configured.get() else {
             return CurrentSurfaceTexture::Lost;
         };
 
-        let scopes = dev.as_ref().map(|d| {
-            (
-                d.push_error_scope(ErrorFilter::Validation),
-                d.push_error_scope(ErrorFilter::OutOfMemory),
-                d.push_error_scope(ErrorFilter::Internal),
-            )
-        });
-
-        let acquired = self.context.get_current_texture();
-
-        if let Some((validation, oom, internal)) = scopes {
-            let internal_fut = internal.pop();
-            let oom_fut = oom.pop();
-            let validation_fut = validation.pop();
-            spawn_local(async move {
-                let _ = internal_fut.await;
-                let _ = oom_fut.await;
-                let _ = validation_fut.await;
-            });
-        }
-
-        match acquired {
+        match self.context.get_current_texture() {
             Ok(raw_tex) => {
-                let texture = WebGpuTexture::from_raw(raw_tex, cfg.format, cfg.usage);
+                let texture = WebGpuTexture::from_raw(raw_tex, format, usage);
                 CurrentSurfaceTexture::Success(WebGpuSurfaceTexture {
                     texture,
                     suboptimal: false,
                 })
             }
             Err(err) => {
-                let msg = js_error_message(&err);
-                if msg.contains("InvalidStateError") || msg.contains("unconfigured") {
-                    CurrentSurfaceTexture::Outdated
-                } else {
-                    CurrentSurfaceTexture::Lost
+                let name = get_string(&err, Atom::Name);
+                let msg = get_string(&err, Atom::Message).unwrap_or_else(|| js_error_message(&err));
+                match classify_acquire_exception(name.as_deref(), Some(msg.as_str())) {
+                    AcquireExceptionStatus::Outdated => CurrentSurfaceTexture::Outdated,
+                    AcquireExceptionStatus::Lost => CurrentSurfaceTexture::Lost,
                 }
             }
         }

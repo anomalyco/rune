@@ -153,9 +153,7 @@ fn auto_fit_and_auto_fill_rows_behave_symmetrically() {
 #[test]
 fn grid_auto_flow_column_and_dense_packing_place_items_at_exact_cells() {
     use crate::{GridAutoFlow, el};
-    use taffy::geometry::Line;
-    use taffy::style::GridPlacement;
-    use taffy::style_helpers::span;
+    use rune_layout::prelude::{GridPlacement, Line, span};
 
     fn span_cols(mut e: El, n: u16) -> El {
         e.style.modify_cold(|s| s.grid_column = Line { start: GridPlacement::Auto, end: span(n) });

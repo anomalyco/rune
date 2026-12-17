@@ -166,7 +166,7 @@ fn assert_visible_rows_shaped_at<S: 'static>(
     let band_hi = target_y_px + (viewport_h - 20.0) * scale;
     let mut visible_indices = Vec::new();
     let mut line_no = 0usize;
-    for q in p.paragraphs.iter() {
+    for q in p.resolved_paragraphs() {
         if q.y + q.height > band_lo && q.y < band_hi {
             assert!(
                 q.is_shaped(),

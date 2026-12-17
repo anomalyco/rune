@@ -18,6 +18,7 @@ fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
             * std::mem::size_of::<(u32, u32)>();
     assert!(a.cpu_heap_bytes() >= min_a);
 
+    crate::layers::register_layer_effects();
     a.sync_cpu_gauge();
     b.sync_cpu_gauge();
     if procwatch::gauges_enabled() {

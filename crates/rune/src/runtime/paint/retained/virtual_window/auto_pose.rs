@@ -149,7 +149,8 @@ impl RuntimeCore {
         vp_idx: usize,
     ) -> bool {
         let Some(n) = self.tree.nodes.get(vp_idx) else { return false };
-        if n.hidden()
+        if self.host.renderer_kind.is_cpu()
+            || n.hidden()
             || n.inert()
             || self.subtree_exiting(vp_idx)
             || n.vis_flags.cache()
@@ -233,7 +234,7 @@ impl RuntimeCore {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, false); }
             return;
         }
-        if self.commit.virtuals.is_empty() {
+        if self.commit.virtuals.is_empty() || self.host.renderer_kind.is_cpu() {
             if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
             return;
         }
@@ -242,9 +243,7 @@ impl RuntimeCore {
         for v in self.commit.virtuals.values() {
             let Some(&vp_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
             let Some(&vi) = self.tree.node_index.get(&vp_id) else { continue };
-            if chosen.is_some_and(|(cid, _)| cid == vp_id) || !self.is_auto_pose_virtual_viewport(vi) {
-                continue;
-            }
+            if chosen.is_some_and(|(cid, _)| cid == vp_id) { continue; }
             let st_active = self.scroll.scrolls.get(&vp_id).is_some_and(|st| {
                 matches!(
                     st.mode,
@@ -263,7 +262,7 @@ impl RuntimeCore {
                     || self.paint.present.as_deref().is_some_and(|b| {
                         b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
                     }));
-            if !(st_active || keep) { continue; }
+            if !(st_active || keep) || !self.is_auto_pose_virtual_viewport(vi) { continue; }
             if chosen.is_some() { chosen = None; break; }
             chosen = Some((vp_id, st_active));
         }
@@ -280,7 +279,7 @@ impl RuntimeCore {
         });
         if st_active {
             self.note_lazy_pose_arm_viewport(Some(vp_id));
-            let bridge = self.ensure_present_bridge(false);
+            let bridge = self.ensure_present_bridge_inner(false);
             if bridge.armed_pose_layer().is_none()
                 && !bridge.wants_lazy_pose_arm()
                 && bridge.consecutive_zero_pose_arms() < PresentBridge::MAX_ZERO_YIELD_REARMS
@@ -293,7 +292,9 @@ impl RuntimeCore {
     /// Returns `true` when pending `ImageAtlas` writes are either empty or strictly disjoint
     /// offscreen shelf writes that neither recreate/replace a bound page texture nor overlap any
     /// armed visible or retained instance's sampled texel slot (fail-closed otherwise).
-    pub(crate) fn dirty_images_safe_for_pose_only(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(in crate::runtime::paint::retained) fn dirty_images_safe_for_pose_only_impl(&self) -> bool {
         let rects = match self.images.dirty_images() {
             crate::pixels::DirtyImages::None => return true,
             crate::pixels::DirtyImages::Whole => return false,

@@ -247,54 +247,9 @@ impl Drop for TextEdit {
     }
 }
 
-/// Overwrites every byte `s` holds, its spare capacity too, with zeros the compiler can't leave
-/// out (volatile writes and a fence, as `zeroize`), then empties it. Eight bytes a write, not
-/// one: a 1.7 MB draft's copy goes in a tenth of a millisecond, where a byte at a time was most
-/// of one on every frame a long draft's field was built.
-#[allow(unsafe_code)]
-pub(crate) fn wipe(s: &mut String) {
-    if s.capacity() == 0 {
-        return;
-    }
-    // SAFETY: only zeros are written, inside the allocation (`capacity` bytes from its start),
-    // each at an address aligned for what's written there; the length is reset to 0 after.
-    unsafe {
-        let v = s.as_mut_vec();
-        let (p, cap) = (v.as_mut_ptr(), v.capacity());
-        let head = p.align_offset(8).min(cap);
-        let mut i = 0;
-        while i < head { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        while i + 8 <= cap { std::ptr::write_volatile(p.add(i).cast::<u64>(), 0); i += 8; }
-        while i < cap { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        v.set_len(0);
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Document text kept aside (an undo step's, a snapshot's): wiped when it goes, as the field's
-/// own text is.
+pub(crate) use rune_core::wipe;
 #[doc(hidden)]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Wiped(pub String);
-
-impl std::ops::Deref for Wiped {
-    type Target = String;
-    fn deref(&self) -> &String {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Wiped {
-    fn deref_mut(&mut self) -> &mut String {
-        &mut self.0
-    }
-}
-
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
+pub use rune_core::Wiped;
 
 /// What an edit asks of the host.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -1,4 +1,4 @@
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::*;
@@ -325,4 +325,164 @@ fn localized_labels_apply_to_date_field_segments_trigger_and_popover_calendar() 
         find(&rt, "jdue-calendar-day-2026-04-15").label.as_deref(),
         Some("2026年4月15日 (水曜日)")
     );
+}
+
+#[test]
+fn kit_fields_forward_year_navigation_and_on_paste_rejected() {
+    use rune::ClipboardContent;
+
+    use crate::{DateTimeField, DateTimeFieldState, TimeField, TimeFieldState};
+
+    struct App {
+        date: DateFieldState,
+        dt: DateTimeFieldState,
+        time: TimeFieldState,
+        rejected: Vec<String>,
+    }
+    fn field_view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let df = DateField::new(&s.date)
+            .key("kdf")
+            .year_navigation(false)
+            .on_edit(|s: &mut App| &mut s.date)
+            .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(format!("df:{raw}")))
+            .build(&k, &mut layer);
+        let dtf = DateTimeField::new(&s.dt)
+            .key("kdt")
+            .year_navigation(false)
+            .on_edit(|s: &mut App| &mut s.dt)
+            .on_paste_rejected(|s: &mut App, raw, _| s.rejected.push(format!("dt:{raw}")))
+            .build_with_picker(&k, &mut layer);
+        let tf = TimeField::new(&s.time)
+            .key("ktf")
+            .on_edit(|s: &mut App| &mut s.time)
+            .on_paste_rejected_handler(std::rc::Rc::new(|s, raw, _| {
+                s.downcast::<App>().rejected.push(format!("tf:{raw}"));
+            }))
+            .build(&k);
+        root(col().padding(16.0).gap(12.0).child(df).child(dtf).child(tf), layer)
+    }
+
+    let d = DateValue::new(2026, 4, 15);
+    let mut rt = Runtime::new(
+        App {
+            date: DateFieldState::new(d),
+            dt: DateTimeFieldState::empty(),
+            time: TimeFieldState::empty(),
+            rejected: Vec::new(),
+        },
+        field_view,
+        (480.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let has = |rt: &Runtime<App>, key: &str| rt.elements().iter().any(|e| e.key.as_deref() == Some(key));
+    let click = |rt: &mut Runtime<App>, key: &str| {
+        let r = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .rect;
+        rt.pointer_down(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.pointer_up(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.frame(1.0 / 60.0);
+    };
+    let paste = |rt: &mut Runtime<App>, raw: &str| {
+        rt.key(KeyEvent { key: Key::Command('v'), mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+        let reqs = rt.take_clipboard_read_requests();
+        assert_eq!(reqs.len(), 1);
+        assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new(raw)));
+        rt.frame(1.0 / 60.0);
+    };
+
+    // DateField popover omits year buttons when year_navigation(false) is set.
+    click(&mut rt, "kdf-picker");
+    assert!(rt.state.date.is_picker_open());
+    assert!(!has(&rt, "kdf-calendar-prev-year"));
+    assert!(!has(&rt, "kdf-calendar-next-year"));
+    assert!(has(&rt, "kdf-calendar-prev-month"));
+    assert!(has(&rt, "kdf-calendar-next-month"));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.date.is_picker_open());
+
+    // DateTimeField popover also omits year buttons when year_navigation(false) is set.
+    click(&mut rt, "kdt-picker");
+    assert!(rt.state.dt.is_picker_open());
+    assert!(!has(&rt, "kdt-calendar-prev-year"));
+    assert!(!has(&rt, "kdt-calendar-next-year"));
+    assert!(has(&rt, "kdt-calendar-prev-month"));
+    assert!(has(&rt, "kdt-calendar-next-month"));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.dt.is_picker_open());
+
+    // Rejected pastes trigger on_paste_rejected across DateField, DateTimeField, and TimeField.
+    click(&mut rt, "kdf-year");
+    paste(&mut rt, "bogus");
+    click(&mut rt, "kdt-year");
+    paste(&mut rt, "2026-3-9");
+    assert_eq!(rt.state.dt.date(), DateValue::new(2026, 3, 9));
+    paste(&mut rt, "bogus-dt");
+    click(&mut rt, "ktf-hour");
+    paste(&mut rt, "bogus-time");
+
+    assert_eq!(
+        rt.state.rejected,
+        vec![
+            "df:bogus".to_owned(),
+            "dt:bogus-dt".to_owned(),
+            "tf:bogus-time".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn kit_reexports_segment_types_and_preserves_paste_across_unwired_build() {
+    use rune::ClipboardContent;
+
+    use crate::{
+        DateSegment, DateTimeFieldState, DateTimeSegment, SegmentEditPhase, TimeFieldState,
+        TimeSegment, TimeValue,
+    };
+
+    let mut rt = mount(Harness::with(None));
+    assert!(!rt.state.date.has_draft());
+    assert_eq!(rt.state.date.draft(DateSegment::Month), None);
+
+    // Leading '0' enters Typing without exposing Some(0) as the month draft.
+    click(&mut rt, "due-month");
+    send_key(&mut rt, Key::Text("0".into()));
+    assert_eq!(
+        rt.state.date.phase(),
+        SegmentEditPhase::Typing { segment: DateSegment::Month, buffer: 0, digits: 1 }
+    );
+    assert_eq!(rt.state.date.draft(DateSegment::Month), None);
+    assert!(rt.state.date.has_draft());
+    send_key(&mut rt, Key::Text("5".into()));
+    assert_eq!(rt.state.date.month(), Some(5));
+    assert_eq!(rt.state.date.draft(DateSegment::Month), Some(5));
+
+    // Re-exported time and date-time segment types match the state draft accessors.
+    let mut time = TimeFieldState::empty();
+    let dt = DateTimeFieldState::empty();
+    assert_eq!(time.draft(TimeSegment::Hour), None);
+    assert_eq!(dt.draft(DateTimeSegment::Time(TimeSegment::Minute)), None);
+    time.set_value(TimeValue::hm(13, 30));
+    assert_eq!(time.draft(TimeSegment::Period), Some(1));
+
+    // An unwired same-key kit DateField dry render must not drop an in-flight paste.
+    send_key(&mut rt, Key::Command('v'));
+    let k = Kit::neutral(true);
+    let mut scratch = Vec::new();
+    let _ = DateField::new(&rt.state.date).key("due").build(&k, &mut scratch);
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(rt.complete_clipboard_read(reqs[0].id, ClipboardContent::new("2026-07-04")));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.date.value(), DateValue::new(2026, 7, 4));
 }

@@ -12,6 +12,7 @@
 pub(crate) mod coord;
 pub(crate) mod lcd;
 pub mod pinned;
+pub(crate) mod windfoil_warm;
 
 pub use lcd::Lcd;
 pub use pinned::PinnedState;
@@ -150,11 +151,17 @@ const _: () = {
 
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+pub fn image_fast_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::IMAGE_FAST
+}
 
 /// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
-pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+pub fn rect_opaque_wgsl() -> &'static str {
+    rune_gpu::register_uber_shader_library();
+    super::uber_wgsl::RECT_OPAQUE
+}
 
 /// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
 #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
@@ -309,11 +316,11 @@ impl Uber {
     }
 
     /// What text can expect of outlines from this renderer.
-    pub fn support(&self) -> rune_text::outline::Support {
+    pub fn support(&self) -> rune_paint::atlas::OutlineSupport {
         match self {
-            Uber::Classic => rune_text::outline::Support::Untried,
-            Uber::Windfoil { .. } => rune_text::outline::Support::Drawn,
-            Uber::Unavailable => rune_text::outline::Support::Unavailable,
+            Uber::Classic => rune_paint::atlas::OutlineSupport::Untried,
+            Uber::Windfoil { .. } => rune_paint::atlas::OutlineSupport::Drawn,
+            Uber::Unavailable => rune_paint::atlas::OutlineSupport::Unavailable,
         }
     }
 }
@@ -352,7 +359,7 @@ pub type With<'a> = dyn Fn(&rune_gpu::PipelineLayout, &rune_gpu::BindGroupLayout
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn beside<T>(other: impl FnOnce() + Send, make: impl FnOnce() -> T) -> T {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    use rune_win32::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
     static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // A slot the thread empties: when it can't start, `other` is still here to run.
     let other = std::sync::Mutex::new(Some(other));
@@ -410,14 +417,14 @@ impl Renderer {
     /// Tells `atlas` what this renderer does with outlines (`text::outline::Support`) before it
     /// first draws, so the first frame's glyph masks are queued for the GPU fill rather than
     /// filled on the CPU. `prepare` tells it again every frame.
-    pub fn attach_text(&self, atlas: &mut Atlas) {
-        if self.is_software_adapter {
+    pub fn attach_text(&self, atlas: &mut dyn GlyphAtlas) {
+        if self.retains_cpu_outlines() {
             atlas.ensure_cpu_outlines();
         }
         atlas
-            .outlines
+            .outlines_mut()
             .set_support(self.effective_outline_support(self.uploads.retain_cpu_for_handover));
-        atlas.outlines.limit_rows(self.max_texture_dim);
+        atlas.outlines_mut().limit_rows(self.max_texture_dim);
     }
 
     /// Marks Windfoil permanently unavailable on a Classic renderer after an external link check
@@ -501,10 +508,14 @@ impl Renderer {
                         continue;
                     }
 
-                    // Build only the Windfoil uber pipeline before Frame 1; FillPass allocates its
-                    // GPU buffers lazily on the first pending outline fill (hardware Vulkan on
-                    // Linux/Android warms the R8Unorm fill PSO asynchronously in parallel).
-                    let next = match Self::build_windfoil_only(device, cx.format, cx.vertex_entry) {
+                    // Build Windfoil before Frame 1 while keeping FillPass GPU buffers lazy; on
+                    // cold Linux/Android hardware Vulkan, overlap gated fill-PSO warmup with the
+                    // main color pipeline build (warm launches warm asynchronously afterward).
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    let (built_res, fill_approval) = Self::build_windfoil_for_run(device, &device_cache, uber_key, cx.format, cx.vertex_entry);
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                    let built_res = Self::build_windfoil_only(device, cx.format, cx.vertex_entry);
+                    let next = match built_res {
                         Ok(b) => {
                             let fill = fill::FillPass::lazy();
                             if let Some(c) = &device_cache {
@@ -517,12 +528,18 @@ impl Renderer {
                                 c.put_uber_pipeline(pipe_key, b.pipeline.clone());
                             }
                             #[cfg(any(target_os = "linux", target_os = "android"))]
+                            if let Some(g) = fill_approval { g.approve(); }
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
                             Self::warm_fill_pipeline_async(device, &device_cache, uber_key, &b);
                             let event = Event::Built { source: b.source, outlines, fill };
                             built = Some(b);
                             event
                         }
-                        Err(why) => Event::Refused(why),
+                        Err(why) => {
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            drop(fill_approval);
+                            Event::Refused(why)
+                        }
                     };
                     queue.extend(state.step(next));
                 }
@@ -541,6 +558,37 @@ impl Renderer {
         }
         built
     }
+    /// Cold-builds Windfoil on Linux/Android, launching gated `Kind::Glyph`-specialized `R8Unorm`
+    /// fill warmup ahead of the main color pipeline when hardware Vulkan has no loaded disk cache.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn build_windfoil_for_run(
+        device: &rune_gpu::Device,
+        device_cache: &Option<super::pipelines::cache::CacheHandle>,
+        uber_key: super::pipelines::cache::UberKey,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &'static str,
+    ) -> (Result<Built, String>, Option<super::pipelines::cache::fill_coord::FillApprovalGuard>) {
+        let Some(c) = device_cache.as_ref().filter(|c| {
+            let info = device.adapter_info();
+            should_build_vulkan_pinned(info.backend, info.device_type)
+                && !super::pipelines::cache::disk::has_loaded_disk_cache(device)
+                && c.get_fill_pipeline(uber_key).is_none()
+        }) else {
+            return (Self::build_windfoil_only(device, format, vertex_entry), None);
+        };
+        let bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor { label: None, entries: &windfoil_bind_entries() });
+        let layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bind_layout)], immediate_size: 0 });
+        let shader = match super::shader_check::checked_sync(device, || dxbc::Shaders::from_wgsl(device, Some("uber"), windfoil_wgsl())) {
+            Ok(s) => s,
+            Err(e) => return (Err(e.into()), None),
+        };
+        let approval = c.submit_fill_pipeline_warmup_early(uber_key, device.clone(), layout.clone(), shader.clone());
+        let res = super::shader_check::checked_sync(device, || Self::pipeline(device, &layout, &shader, format, vertex_entry, Blend::SourceOver))
+            .map(|pipeline| Built { bind_layout, layout, shader: Some(shader), pipeline, source: Source::Compiled })
+            .map_err(Into::into);
+        (res, approval)
+    }
+
     /// Submits background `R8Unorm` fill-pipeline compilation on Linux/Android hardware Vulkan so
     /// the fill PSO warms concurrently alongside Frame 1 while `FillPass` GPU buffers stay lazy.
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -599,9 +647,16 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
-        if !atlas.outlines.has_records() {
+        #[cfg(target_os = "android")]
+        if matches!(self.uber, Uber::Classic) {
+            if self.first_frame_submitted() && self.has_cached_windfoil_ready() {
+                return self.try_adopt_warmed_windfoil(device, atlas);
+            }
+            return (false, false, false);
+        }
+        if !atlas.outlines().has_records() {
             return (false, false, false);
         }
         register_windfoil_render();
@@ -614,43 +669,9 @@ impl Renderer {
     pub(crate) fn adopt_windfoil_for_atlas_impl(
         &mut self,
         device: &rune_gpu::Device,
-        atlas: &mut Atlas,
+        atlas: &mut dyn GlyphAtlas,
     ) -> (bool, bool, bool) {
-        if !self.select_without_rebind(device, Event::OutlinesWanted) {
-            return (false, false, false);
-        }
-        let mut glyph_dropped_or_replaced = false;
-        let mut atlas_changed = false;
-        if self.atlas_pages.len() > atlas.pages.len() {
-            self.atlas_pages.truncate(atlas.pages.len());
-            self.uploads.atlas_external_rows.truncate(1 + atlas.pages.len());
-            self.layers.truncate_glyph_versions(atlas.pages.len());
-            glyph_dropped_or_replaced = true;
-            atlas_changed = true;
-        }
-        let page_height = |page: usize, cur: u32, ext: u32| {
-            let min_rows = if page == 0 { ATLAS_PAGE0_START_ROWS } else { ATLAS_START_ROWS };
-            let rows = atlas.page_rows(page);
-            if rows == 0 && ext == 0 {
-                min_rows
-            } else {
-                cur.max(rows.next_power_of_two().clamp(min_rows, ATLAS_SIZE))
-            }
-        };
-        let h0 = page_height(0, self.atlas.height(), self.uploads.external_atlas_rows(0));
-        self.atlas = Self::atlas_texture(device, true, h0).into();
-        for (i, page) in self.atlas_pages.iter_mut().enumerate() {
-            let hi = page_height(i + 1, page.0.height(), self.uploads.external_atlas_rows(i + 1));
-            page.0 = Self::atlas_texture(device, true, hi).into();
-        }
-        if !self.atlas_pages.is_empty() {
-            glyph_dropped_or_replaced = true;
-        }
-        self.uploads.atlas_page_epochs.clear();
-        self.layers.bump_all_glyph_versions(self.atlas_pages.len());
-        self.rebind_all(device);
-        atlas.invalidate();
-        (true, glyph_dropped_or_replaced, atlas_changed)
+        windfoil_warm::adopt_windfoil_preserving_atlas(self, device, atlas)
     }
 
     /// Steps this renderer's shader machine on `event`, taking any Windfoil pipeline it builds;
@@ -675,7 +696,7 @@ impl Renderer {
         Self::build_windfoil_with(device, format, vertex_entry, Some(with))
     }
 
-    fn build_windfoil_only(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
+    pub(super) fn build_windfoil_only(device: &rune_gpu::Device, format: rune_gpu::TextureFormat, vertex_entry: &'static str) -> Result<Built, String> {
         Self::build_windfoil_with(device, format, vertex_entry, None)
     }
 
@@ -759,6 +780,18 @@ impl Renderer {
 fn compile(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), String> {
     super::shader_check::checked_sync(device, || {
         let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
+        let pipeline = make_pipeline(&shader);
+        (shader, pipeline)
+    })
+    .map_err(Into::into)
+}
+
+/// Like [`compile`], without registering `uber_*` archives (for `FLAT_CORE_ARCHIVE` shaders
+/// such as `rect_fast.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
+fn compile_flat(device: &rune_gpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> rune_gpu::RenderPipeline) -> Result<(dxbc::Shaders, rune_gpu::RenderPipeline), String> {
+    super::shader_check::checked_sync(device, || {
+        let shader = dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), wgsl);
         let pipeline = make_pipeline(&shader);
         (shader, pipeline)
     })

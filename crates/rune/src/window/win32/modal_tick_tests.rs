@@ -344,3 +344,41 @@ fn resize_sync_fallback_mid_drag_keeps_timer_when_animating_and_disarms_when_idl
         vec![ModalTickEffect::DisarmTimer],
     );
 }
+
+#[test]
+fn pending_resize_suppresses_stale_modal_timer_when_clock_or_slot_owns_wake() {
+    use super::needs_modal_resize_or_stale_tick;
+
+    // Staged resize sets rt.stale() via set_viewport; suppress the 8 ms modal timer while the
+    // compositor clock or DXGI waitable Slot already owns the wake.
+    assert!(!needs_modal_resize_or_stale_tick(false, false, false));
+    assert!(!needs_modal_resize_or_stale_tick(false, false, true));
+    assert!(!needs_modal_resize_or_stale_tick(false, true, true));
+    assert!(!needs_modal_resize_or_stale_tick(true, true, true));
+    assert_eq!(
+        compute_modal_demand(ModalDemandInputs {
+            drawable: true,
+            resize_sync_priming: false,
+            active_motion: needs_modal_resize_or_stale_tick(true, true, true),
+            redraw_pending: false,
+            next_deadline: None,
+        }),
+        ModalDemand::Idle,
+    );
+
+    // Unpaced/fallback pending resizes and non-resize stale layouts keep continuous demand.
+    assert!(needs_modal_resize_or_stale_tick(false, true, false));
+    assert!(needs_modal_resize_or_stale_tick(true, true, false));
+    assert!(needs_modal_resize_or_stale_tick(true, false, false));
+    assert!(needs_modal_resize_or_stale_tick(true, false, true));
+    assert_eq!(
+        compute_modal_demand(ModalDemandInputs {
+            drawable: true,
+            resize_sync_priming: false,
+            active_motion: needs_modal_resize_or_stale_tick(true, true, false),
+            redraw_pending: false,
+            next_deadline: None,
+        }),
+        ModalDemand::Continuous,
+    );
+}

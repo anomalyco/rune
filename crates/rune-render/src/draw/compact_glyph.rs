@@ -24,10 +24,9 @@ mod tests;
 
 use std::ops::Range;
 
-use bytemuck::{Pod, Zeroable};
-
 use super::classify::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, GlyphStyleKey,
+    classify_glyph_instance,
 };
 use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
 
@@ -52,13 +51,24 @@ pub const COMPACT_STYLE_BLOCK_BYTES: u64 = (COMPACT_MAX_STYLES as u64) * COMPACT
 /// Minimum byte floor when shrinking `CompactGlyphGpu::vertex_buffer` (256 glyphs = 6 KiB).
 pub const COMPACT_GLYPH_BUFFER_MIN_BYTES: u64 = 256 * COMPACT_GLYPH_BYTES;
 
+/// Power-of-two open-addressed hash table capacity for deduplicating up to `COMPACT_MAX_STYLES`
+/// (64) styles per uniform block (`<= 50%` load factor, 128 B on the stack).
+const STYLE_HASH_SLOTS: usize = COMPACT_MAX_STYLES * 2;
+const STYLE_HASH_MASK: usize = STYLE_HASH_SLOTS - 1;
+const EMPTY_SLOT: u8 = u8::MAX;
+
+const _: () = {
+    assert!(STYLE_HASH_SLOTS.is_power_of_two());
+    assert!(COMPACT_MAX_STYLES < EMPTY_SLOT as usize);
+};
+
 const KIND_GLYPH_BITS: u32 = KIND_GLYPH.to_bits();
 const KIND_LAYER_BITS: u32 = KIND_LAYER.to_bits();
 const KIND_LAYER_END_BITS: u32 = KIND_LAYER_END.to_bits();
 
 /// Packed `24 B` per-glyph vertex record for `glyph_compact.wgsl`'s `vs_glyph_compact`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompactGlyphInstance {
     /// Device-pixel quad `[x, y, w, h]`, bit-exact with [`Instance::rect`].
     pub rect: [f32; 4],
@@ -70,7 +80,7 @@ pub struct CompactGlyphInstance {
 
 /// Deduplicated `64 B` per-style uniform entry in `CompactStyleBlock::styles`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompactGlyphStyle {
     /// Premultiplied RGBA fill colour (`Instance::fill`).
     pub fill: [f32; 4],
@@ -371,6 +381,164 @@ pub(crate) fn affects_compact_plan(inst: &Instance) -> bool {
     bits == KIND_GLYPH_BITS || bits == KIND_LAYER_BITS || bits == KIND_LAYER_END_BITS
 }
 
+#[inline]
+fn hash_style_key(key: &GlyphStyleKey) -> usize {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let pack = |a: u32, b: u32| (u64::from(a) << 32) | u64::from(b);
+    let mut h = pack(key.fill[0], key.fill[1]).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pack(key.fill[2], key.fill[3])).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pack(key.clip[0], key.clip[1])).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pack(key.clip[2], key.clip[3])).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pack(key.fade[0], key.fade[1])).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ pack(key.fade[2], key.fade[3])).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ u64::from(key.gamma)).wrapping_mul(K);
+    ((h ^ (h >> 32)) as usize) & STYLE_HASH_MASK
+}
+
+/// Zero-allocation stack index over one 64-entry `CompactStyleBlock` combining a 1-slot MRU fast
+/// path with a 128-entry open-addressed hash table (eliminating the linear 64-entry scan).
+struct StyleBlockTable {
+    keys: [GlyphStyleKey; COMPACT_MAX_STYLES],
+    hash: [u8; STYLE_HASH_SLOTS],
+    len: usize,
+    mru: u8,
+}
+
+impl StyleBlockTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            keys: [GlyphStyleKey::ZERO; COMPACT_MAX_STYLES],
+            hash: [EMPTY_SLOT; STYLE_HASH_SLOTS],
+            len: 0,
+            mru: EMPTY_SLOT,
+        }
+    }
+
+    fn from_styles(styles: &[CompactGlyphStyle]) -> Self {
+        let mut table = Self::new();
+        for style in styles.iter().take(COMPACT_MAX_STYLES) {
+            let key = style.to_key();
+            let _ = table.insert_unchecked(key);
+        }
+        table
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.hash.fill(EMPTY_SLOT);
+        self.len = 0;
+        self.mru = EMPTY_SLOT;
+    }
+
+    #[inline]
+    fn find(&mut self, key: GlyphStyleKey) -> Option<u32> {
+        let mru = self.mru as usize;
+        if mru < self.len && self.keys[mru] == key {
+            return Some(mru as u32);
+        }
+        let mut slot = hash_style_key(&key);
+        loop {
+            let entry = self.hash[slot];
+            if entry == EMPTY_SLOT {
+                return None;
+            }
+            let idx = entry as usize;
+            if self.keys[idx] == key {
+                self.mru = entry;
+                return Some(idx as u32);
+            }
+            slot = (slot + 1) & STYLE_HASH_MASK;
+        }
+    }
+
+    #[inline]
+    fn insert_unchecked(&mut self, key: GlyphStyleKey) -> u32 {
+        let idx = self.len;
+        self.keys[idx] = key;
+        self.len += 1;
+        let idx_u8 = idx as u8;
+        self.mru = idx_u8;
+        let mut slot = hash_style_key(&key);
+        while self.hash[slot] != EMPTY_SLOT {
+            slot = (slot + 1) & STYLE_HASH_MASK;
+        }
+        self.hash[slot] = idx_u8;
+        idx as u32
+    }
+}
+
+/// Whether replacing `old` with `new` (known to differ) can alter the `24 B` compact glyph plan.
+/// Skips `Kind::Layer -> Kind::Layer` slots whose `(layer_is_compact_inline, is_normal)` tuple is
+/// unchanged (for example a resized integer-scissor clip on an inline scrollport).
+#[inline]
+pub(crate) fn alters_compact_plan(old: &Instance, new: &Instance) -> bool {
+    if !affects_compact_plan(old) && !affects_compact_plan(new) {
+        return false;
+    }
+    if old.kind() == Some(crate::Kind::Layer) && new.kind() == Some(crate::Kind::Layer) {
+        return (plan::layer_is_compact_inline(old), old.layer_blend_mode().is_normal())
+            != (plan::layer_is_compact_inline(new), new.layer_blend_mode().is_normal());
+    }
+    true
+}
+
+/// Verifies `instances[start..end]` contains no newly qualifying compact run, no non-normal
+/// `BlendMode` child isolating an open inline scope, and no eligible glyph that would merge into
+/// a following run on `(next_page, next_is_lcd)`, while advancing `inline_depth`.
+pub(super) fn scan_reclip_gap(
+    instances: &[Instance],
+    start: usize,
+    end: usize,
+    allow_lcd: bool,
+    next_page: u32,
+    next_is_lcd: bool,
+    inline_depth: &mut usize,
+) -> bool {
+    let mut non_inline_depth = 0u32;
+    let (mut run, mut run_page, mut run_lcd) = (0usize, 0u32, false);
+    for inst in &instances[start..end] {
+        let bits = inst.params[1].to_bits();
+        if bits == KIND_LAYER_BITS {
+            run = 0;
+            if non_inline_depth > 0 {
+                non_inline_depth = non_inline_depth.saturating_add(1);
+            } else if *inline_depth > 0 && !inst.layer_blend_mode().is_normal() {
+                return false;
+            } else if *inline_depth < plan::MAX_INLINE_LAYER_DEPTH && plan::layer_is_compact_inline(inst) {
+                *inline_depth += 1;
+            } else {
+                non_inline_depth = 1;
+            }
+        } else if bits == KIND_LAYER_END_BITS {
+            run = 0;
+            if non_inline_depth > 0 {
+                non_inline_depth -= 1;
+            } else {
+                *inline_depth = inline_depth.saturating_sub(1);
+            }
+        } else if non_inline_depth == 0
+            && bits == KIND_GLYPH_BITS
+            && let Some((_, is_lcd)) = classify_glyph_instance(inst, None).eligible_style(allow_lcd)
+        {
+            let page = inst.params[2] as u32;
+            if run > 0 && run_page == page && run_lcd == is_lcd {
+                run += 1;
+            } else {
+                run = 1;
+                run_page = page;
+                run_lcd = is_lcd;
+            }
+            if run >= MIN_COMPACT_GLYPH_RUN {
+                return false;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    non_inline_depth == 0 && (run == 0 || run_page != next_page || run_lcd != next_is_lcd)
+}
+
 /// Returns `true` if `span` overlaps any sorted, disjoint `u32` range in `ranges`.
 #[inline]
 pub(crate) fn span_overlaps_ranges(ranges: &[Range<u32>], span: &Range<usize>) -> bool {
@@ -394,6 +562,7 @@ pub(crate) fn span_overlaps_ranges(ranges: &[Range<u32>], span: &Range<usize>) -
 /// the new instances therefore catches both additions and removals of `Kind::Glyph`,
 /// `Kind::Layer`, and `Kind::LayerEnd` — including `< MIN_COMPACT_GLYPH_RUN` glyphs and layer
 /// boundaries absent from `wide_skipped`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn can_bypass_compact_for_shadow_spans(
     prev_len: usize,

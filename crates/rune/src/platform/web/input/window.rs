@@ -55,6 +55,7 @@ impl Running {
         let mut activate = crate::input::host_events::WebActivate::Never;
         let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
         let mut touch_end_range_before: Option<(bool, Option<u64>, bool)> = None;
+        let mut touch_end_guard: Option<(bool, bool, u64)> = None;
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
@@ -188,9 +189,10 @@ impl Running {
             // On a canvas as tall as its content the browser takes vertical pans and cancels the
             // touch; taps and horizontal drags stay Rune's.
             WindowEvent::Touch(touch) => {
-                let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
+                let was_touch_pan = matches!(touch.phase, TouchPhase::Moved | TouchPhase::Ended)
                     && self.app.rt().touch_pan_active_for(touch.id);
-                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, touch.phase, self.app.rt().zoom());
+                let lookup_id = web_math::pointer_telemetry::encode_web_touch_lookup_id(touch.id);
+                let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, lookup_id, touch.phase, self.app.rt().zoom());
                 let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
                 let (rt_now, perf_now_ms) = match crate::input::time::current()
                     .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))
@@ -200,20 +202,29 @@ impl Running {
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
                 let was_select_drag = self.app.rt().touch_in_select_drag();
-                if matches!(touch.phase, TouchPhase::Ended) {
-                    let before = self.app.rt().touch_selection_snapshot();
-                    let had_range = before.is_some_and(|s| matches!(
-                        s.kind,
-                        crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
-                    ));
-                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
-                }
-                let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
                     (touch.location.x, touch.location.y),
                     window.scale_factor(),
                     self.app.rt().window_scale(),
                 );
+                if matches!(touch.phase, TouchPhase::Ended) {
+                    let surf_scale = f64::from(self.app.rt().window_scale());
+                    let release_pos = (surf_scale.is_finite() && surf_scale > 0.0)
+                        .then(|| self.app.map_window_point((tx / surf_scale) as f32, (ty / surf_scale) as f32))
+                        .flatten();
+                    let rt = self.app.rt();
+                    let before = rt.touch_selection_snapshot();
+                    let had_range = before.is_some_and(|s| matches!(
+                        s.kind,
+                        crate::TouchSelectionKind::SelectableRange | crate::TouchSelectionKind::FieldRange
+                    ));
+                    touch_end_range_before = Some((had_range, before.map(|s| s.revision), was_select_drag));
+                    touch_end_guard = Some((
+                        rt.touch_suppresses_activation(),
+                        rt.touch_release_is_moved_gesture(touch.id, release_pos),
+                        rt.focus_gen(),
+                    ));
+                }
                 let scaled_touch = rune_window::event::Touch {
                     location: rune_window::dpi::PhysicalPosition::new(tx, ty),
                     ..*touch
@@ -230,18 +241,23 @@ impl Running {
                 if touch_select_active || was_select_drag {
                     self.sync_touch_handles(touch_select_active);
                 }
-                touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 // A tap is a user activation: links, the clipboard and focus act before the handler
-                // returns. Lifting the finger after a long press opened a menu or after catching a
-                // coasting scroll leaves DOM focus alone; in a page only a tap that left something
-                // focused needs activation.
+                // returns. A pure single-finger scroll-pan lift skips the synchronous `frame(0.0)`
+                // and keeps `ScrollOnly` so the coasting fling starts on the next rAF without
+                // hitching; all other releases commit immediately and resolve DOM activation after
+                // `frame(0.0)` using the pre-release gesture and focus-generation guard.
                 if matches!(touch.phase, TouchPhase::Ended) {
-                    activate = crate::input::host_events::web_touch_end_activate(
+                    let plan = web_math::focus_policy::plan_web_touch_end(
                         self.app.rt(),
-                        self.input.document,
-                        suppress_activate,
+                        was_touch_pan,
+                        is_finger,
+                        was_select_drag,
                     );
-                    immediate = true;
+                    immediate = plan.immediate;
+                    touch_scroll_only = plan.scroll_only
+                        && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
+                } else {
+                    touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 }
             }
             _ => return false,
@@ -250,6 +266,15 @@ impl Running {
         // commit before the DOM handler returns (clipboard, links and keyboard focus).
         if immediate {
             self.app.frame(0.0);
+            if let Some((suppress, was_gesture, gen_before)) = touch_end_guard {
+                activate = web_math::focus_policy::resolve_web_touch_end_activate(
+                    self.app.rt(),
+                    self.input.document,
+                    suppress,
+                    was_gesture,
+                    gen_before,
+                );
+            }
             if is_key_down {
                 let rt = self.app.rt_mut();
                 sync_key(&self.input.handle, rt.take_key_consumed());
@@ -275,7 +300,16 @@ impl Running {
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
             }
-        } else if matches!(event, WindowEvent::MouseInput { .. }) || (matches!(event, WindowEvent::Touch(_)) && !touch_scroll_only) {
+        } else if matches!(event, WindowEvent::MouseInput { .. })
+            || matches!(
+                event,
+                WindowEvent::Touch(t)
+                    if web_math::focus_policy::should_sync_click_through_on_deferred_touch(
+                        matches!(t.phase, TouchPhase::Ended | TouchPhase::Cancelled),
+                        touch_scroll_only,
+                    )
+            )
+        {
             self.sync_click_through_state();
         }
         if matches!(event, WindowEvent::MouseWheel { .. }) || touch_scroll_only { self.frame_touch.mark_scroll(); } else { self.frame_touch.mark_full(); }

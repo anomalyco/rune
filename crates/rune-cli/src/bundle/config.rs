@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Item, TableLike};
+use rune_toml::Value;
 
 use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
@@ -61,27 +61,27 @@ pub struct BundleEnv {
     pub windows_sign_dlib: Option<PathBuf>,
     pub windows_sign_dmdf: Option<PathBuf>,
     pub windows_sign_timestamp_url: Option<String>,
+    pub windows_sign_tool: Option<String>,
+    pub windows_sign_cmd: Option<String>,
     pub windows_publisher: Option<String>,
 }
 
 impl BundleEnv {
     pub fn from_env() -> Self {
         Self {
-            apple_sign_identity: env_str("APPLE_SIGN_IDENTITY")
-                .or_else(|| env_str("RUNE_BUNDLE_SIGN_IDENTITY")),
+            apple_sign_identity: env_str("APPLE_SIGN_IDENTITY").or_else(|| env_str("RUNE_BUNDLE_SIGN_IDENTITY")),
             apple_notary_profile: env_str("APPLE_NOTARY_PROFILE"),
             apple_notary_key: env_path("APPLE_NOTARY_KEY"),
             apple_notary_key_id: env_str("APPLE_NOTARY_KEY_ID"),
             apple_notary_issuer_id: env_str("APPLE_NOTARY_ISSUER_ID"),
-            windows_sign_sha1: env_str("WINDOWS_SIGN_SHA1")
-                .or_else(|| env_str("RUNE_WINDOWS_SIGN_SHA1")),
-            windows_sign_pfx: env_path("WINDOWS_SIGN_PFX")
-                .or_else(|| env_path("RUNE_WINDOWS_SIGN_PFX")),
-            windows_sign_pfx_pass: env_str("WINDOWS_SIGN_PFX_PASS")
-                .or_else(|| env_str("RUNE_WINDOWS_SIGN_PFX_PASS")),
+            windows_sign_sha1: env_str("WINDOWS_SIGN_SHA1").or_else(|| env_str("RUNE_WINDOWS_SIGN_SHA1")),
+            windows_sign_pfx: env_path("WINDOWS_SIGN_PFX").or_else(|| env_path("RUNE_WINDOWS_SIGN_PFX")),
+            windows_sign_pfx_pass: env_str("WINDOWS_SIGN_PFX_PASS").or_else(|| env_str("RUNE_WINDOWS_SIGN_PFX_PASS")),
             windows_sign_dlib: env_path("WINDOWS_SIGN_DLIB"),
             windows_sign_dmdf: env_path("WINDOWS_SIGN_DMDF"),
             windows_sign_timestamp_url: env_str("WINDOWS_SIGN_TIMESTAMP_URL"),
+            windows_sign_tool: env_str("WINDOWS_SIGN_TOOL").or_else(|| env_str("RUNE_WINDOWS_SIGN_TOOL")),
+            windows_sign_cmd: env_str("WINDOWS_SIGN_CMD").or_else(|| env_str("RUNE_WINDOWS_SIGN_CMD")),
             windows_publisher: env_str("RUNE_WINDOWS_PUBLISHER"),
         }
     }
@@ -117,6 +117,7 @@ pub struct FileBundleConfig {
     pub notarize: Option<bool>,
     pub sign: Option<bool>,
     pub publisher: Option<String>,
+    pub shortcut_basename: Option<String>,
 }
 
 /// Fully resolved and validated configuration for one `rune bundle` execution.
@@ -154,6 +155,7 @@ pub struct ResolvedBundleConfig {
     pub notarize: bool,
     pub sign: bool,
     pub publisher: String,
+    pub shortcut_basename: Option<String>,
     pub env: BundleEnv,
     pub dry_run: bool,
     pub json: bool,
@@ -338,12 +340,9 @@ pub fn resolve_bundle_config_with_env(
         sign_identity: args.sign_identity.clone().or_else(|| env.apple_sign_identity.clone()).or(merged.sign_identity),
         notarize: args.notarize || merged.notarize.unwrap_or(false),
         sign: args.sign || merged.sign.unwrap_or(false),
-        publisher: args
-            .publisher
-            .clone()
-            .or_else(|| env.windows_publisher.clone())
-            .or(merged.publisher)
-            .unwrap_or_else(|| DEFAULT_PUBLISHER.to_string()),
+        publisher: args.publisher.clone().or_else(|| env.windows_publisher.clone())
+            .or(merged.publisher).unwrap_or_else(|| DEFAULT_PUBLISHER.to_string()),
+        shortcut_basename: args.shortcut_basename.clone().or(merged.shortcut_basename),
         env: env.clone(),
         dry_run: args.dry_run,
         json: args.json,
@@ -398,6 +397,12 @@ fn validate_resolved_config(cfg: &ResolvedBundleConfig) -> Result<(), CliError> 
     validate_single_line_text("build-version", &cfg.build_version)?;
     validate_single_line_text("min-macos", &cfg.min_macos)?;
     validate_single_line_text("publisher", &cfg.publisher)?;
+    if let Some(sb) = &cfg.shortcut_basename {
+        validate_single_line_text("shortcut-basename", sb)?;
+        if sb.contains('/') || sb.contains('\\') || sb.contains("..") {
+            return Err(usage_fmt(format_args!("invalid shortcut-basename '{sb}': must not contain path separators or `..`")));
+        }
+    }
     if let Some(cat) = &cfg.category {
         validate_single_line_text("category", cat)?;
     }
@@ -611,14 +616,8 @@ fn load_cargo_bundle_metadata(manifest_path: &Path, crate_dir: &Path) -> Result<
         .map_err(|err| error_fmt(format_args!("failed to read {}: {err}", manifest_path.display())))?;
     let doc = parse_toml(&text, manifest_path)?;
     let Some(table) = doc
-        .get("package")
-        .and_then(Item::as_table_like)
-        .and_then(|p| p.get("metadata"))
-        .and_then(Item::as_table_like)
-        .and_then(|m| m.get("rune"))
-        .and_then(Item::as_table_like)
-        .and_then(|r| r.get("bundle"))
-        .and_then(Item::as_table_like)
+        .get(&["package", "metadata", "rune", "bundle"])
+        .filter(|v| v.is_table())
     else {
         return Ok(FileBundleConfig::default());
     };
@@ -637,13 +636,14 @@ pub(crate) fn load_rune_toml_bundle(crate_dir: &Path, workspace_root: &Path) -> 
         return Ok(None);
     };
     let doc = parse_toml(&text, &path)?;
-    let Some(table) = doc.get("bundle").and_then(Item::as_table_like) else { return Ok(None); };
+    let Some(table) = doc.get_key("bundle").filter(|v| v.is_table()) else { return Ok(None); };
     parse_bundle_table(table, &path, base_dir).map(Some)
 }
 
-fn reject_secret_keys(table: &dyn TableLike, path: &Path, prefix: &str) -> Result<(), CliError> {
-    for (key, item) in table.iter() {
-        let full = if prefix.is_empty() { key.to_string() } else { format!("{prefix}.{key}") };
+fn reject_secret_keys(table: &Value, path: &Path, prefix: &str) -> Result<(), CliError> {
+    let Some(entries) = table.as_table() else { return Ok(()); };
+    for (key, item) in entries {
+        let full = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
         let lower = key.to_ascii_lowercase();
         if FORBIDDEN_SECRET_PATTERNS.iter().any(|pat| lower.contains(pat)) {
             return Err(error_fmt(format_args!(
@@ -651,14 +651,14 @@ fn reject_secret_keys(table: &dyn TableLike, path: &Path, prefix: &str) -> Resul
                 path.display()
             )));
         }
-        if let Some(sub) = item.as_table_like() {
-            reject_secret_keys(sub, path, &full)?;
+        if item.is_table() {
+            reject_secret_keys(item, path, &full)?;
         }
     }
     Ok(())
 }
 
-fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Result<FileBundleConfig, CliError> {
+fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<FileBundleConfig, CliError> {
     reject_secret_keys(table, path, "bundle")?;
     let mut cfg = FileBundleConfig::default();
     let get_str = |k: &str| table.get(k).map(|i| expect_string(i, k, path)).transpose();
@@ -691,9 +691,9 @@ fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Re
     cfg.min_macos = get_str("min_macos")?;
     cfg.entitlements = get_str("entitlements")?.map(|s| resolve_relative(base_dir, Path::new(&s)));
     if let Some(item) = table.get("usage") {
-        let sub = item.as_table_like().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
-        for (k, v) in sub.iter() {
-            cfg.usage_descriptions.insert(k.to_string(), expect_string(v, &format!("usage.{k}"), path)?);
+        let sub = item.as_table().ok_or_else(|| invalid_field(path, "usage", "must be a table of KEY = \"DESC\""))?;
+        for (k, v) in sub {
+            cfg.usage_descriptions.insert(k.clone(), expect_string(v, &format!("usage.{k}"), path)?);
         }
     }
     cfg.mic = get_bool("mic")?;
@@ -710,6 +710,7 @@ fn parse_bundle_table(table: &dyn TableLike, path: &Path, base_dir: &Path) -> Re
     cfg.notarize = get_bool("notarize")?;
     cfg.sign = get_bool("sign")?;
     cfg.publisher = get_str("publisher")?;
+    cfg.shortcut_basename = get_str("shortcut_basename")?;
     Ok(cfg)
 }
 
@@ -719,7 +720,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(out_dir); ov!(name); ov!(id); ov!(version); ov!(build_version); ov!(icon);
     ov!(resources); ov!(schemes); ov!(file_types); ov!(category); ov!(copyright); ov!(min_macos);
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
-    ov!(sign); ov!(publisher);
+    ov!(sign); ov!(publisher); ov!(shortcut_basename);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
 }
 
@@ -758,15 +759,15 @@ fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn expect_string(item: &Item, key: &str, path: &Path) -> Result<String, CliError> {
+fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
     item.as_str().map(ToString::to_string).ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
-fn expect_bool(item: &Item, key: &str, path: &Path) -> Result<bool, CliError> {
+fn expect_bool(item: &Value, key: &str, path: &Path) -> Result<bool, CliError> {
     item.as_bool().ok_or_else(|| invalid_field(path, key, "must be a boolean"))
 }
 
-pub(crate) fn expect_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
+pub(crate) fn expect_string_array(item: &Value, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
     let arr = item.as_array().ok_or_else(|| invalid_field(path, key, "must be an array of strings"))?;
     let mut values = Vec::with_capacity(arr.len());
     for elem in arr.iter() {

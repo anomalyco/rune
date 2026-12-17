@@ -19,7 +19,7 @@ fn secure_input_masks_layout_inspector_and_unicode_pointer_indices() {
     let path = n.path.clone();
     let layout = rt.focused_layout().and_then(|l| l.single().cloned()).unwrap();
     let caret = Cursor::from_byte_index(&layout, 6, Affinity::Downstream).geometry(&layout, 1.0);
-    rt.frame.queue.push(Action::Focus(path.to_string(), caret.x0 as f32 + 0.1, ((caret.y0 + caret.y1) * 0.5) as f32));
+    rt.frame.queue.push(Action::Focus(path.to_string(), caret.x0 + 0.1, (caret.y0 + caret.y1) * 0.5));
     rt.frame(0.0);
     assert_eq!(rt.state.focus, 3);
     rt.paste("界"); rt.frame(0.0);
@@ -409,8 +409,8 @@ fn wrap_anywhere_wraps_unbroken_tokens_keeps_word_breaks_and_lowers_min_content_
     }
 
     // Min-content width (max_width = Some(0.0)) shrinks from the full token width to a single character's width.
-    let min_def = rt.text.layout_for_spec(&node("default_wrap").text().unwrap().as_text_input(1.0, false), 1.0, Some(0.0), parley::Alignment::Start);
-    let min_any = rt.text.layout_for_spec(&any_node.text().unwrap().as_text_input(1.0, false), 1.0, Some(0.0), parley::Alignment::Start);
+    let min_def = rt.text.layout_for_spec(&node("default_wrap").text().unwrap().as_text_input(1.0, false), 1.0, Some(0.0), crate::text::Alignment::Start);
+    let min_any = rt.text.layout_for_spec(&any_node.text().unwrap().as_text_input(1.0, false), 1.0, Some(0.0), crate::text::Alignment::Start);
     assert!(min_def.full_width() > 400.0);
     assert!(min_any.full_width() < 20.0, "wrap_anywhere min-content width is a single grapheme (got {})", min_any.full_width());
 
@@ -659,7 +659,7 @@ fn secure_label_masks_reveals_conceals_and_never_leaks_plaintext() {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, [0.07, 0.08, 0.09, 1.0]);
             target.copy(&mut enc);
-            gpu.queue.submit([enc.finish()]);
+            renderer.submit(&gpu.queue, enc);
             let out = target.read(&gpu.device);
             write_png(&dir.join(name), w, h, &out).unwrap();
         }

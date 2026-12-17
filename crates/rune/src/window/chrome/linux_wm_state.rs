@@ -75,14 +75,8 @@ pub(crate) fn decode_wayland_wm_state(raw: Option<WaylandConfigureState>) -> Win
         None => (None, None, None, None),
     };
     let maximize = if !raw.resizable { Some(false) } else { cap_maximize };
-    let actions = WindowActions {
-        window_menu,
-        maximize,
-        minimize,
-        fullscreen,
-        close: Some(raw.closeable),
-    };
-    WindowManagerState { decoration_mode, tiled_edges, actions }
+    let actions = WindowActions::from_parts(window_menu, maximize, minimize, fullscreen, Some(raw.closeable));
+    WindowManagerState::from_parts(decoration_mode, tiled_edges, actions)
 }
 
 /// Pure protocol-version gate matching vendored winit's `WindowState::wayland_wm_state`:

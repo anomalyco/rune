@@ -2,9 +2,9 @@
 
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
-use bitflags::bitflags;
+use rune_alloc::bitflags;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
@@ -21,11 +21,25 @@ use crate::event::{
 use crate::keyboard::{Modifiers, ModifiersState};
 
 use super::canvas::EventListenerHandle;
+use super::event_loop::{EventBatchGuard, RunnerCore};
+use super::turn_queue::dedup_focus_change;
 use super::{BrowserEngine, browser_engine, keyboard, scale_factor};
+
+/// Zero-extends a signed 32-bit DOM `PointerEvent.pointerId` via `u32` so negative iOS Safari
+/// IDs match JS `pointerId >>> 0` instead of sign-extending into `0xFFFF_FFFF_...`.
+#[inline]
+const fn web_pointer_id(raw: i32) -> u64 {
+    raw as u32 as u64
+}
+
+#[inline]
+fn begin_batch(core: &Weak<RunnerCore>) -> Option<EventBatchGuard> {
+    core.upgrade().map(|c| c.begin_batch())
+}
 
 bitflags! {
     /// W3C Pointer Events `buttons` bitmask.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) struct ButtonsState: u16 {
         const LEFT    = 0b00001;
         const RIGHT   = 0b00010;
@@ -34,6 +48,8 @@ bitflags! {
         const FORWARD = 0b10000;
     }
 }
+
+crate::impl_flags_debug!(ButtonsState);
 
 const STANDARD_BUTTON_BITS: [(ButtonsState, MouseButton); 5] = [
     (ButtonsState::LEFT, MouseButton::Left),
@@ -144,16 +160,21 @@ pub(crate) fn has_coalesced_events_support(event: &PointerEvent) -> bool {
     })
 }
 
-/// Yields coalesced pointer samples when supported and non-empty, falling back to `[event]`
-/// (for Safari/iOS where `getCoalescedEvents()` is absent or returns an empty array).
-pub(crate) fn pointer_move_events(event: PointerEvent) -> Vec<PointerEvent> {
+/// Invokes `f` for each coalesced pointer sample when supported and non-empty, or directly for
+/// `event` (for Safari/iOS where `getCoalescedEvents()` is absent or empty) with zero heap
+/// `Vec` allocations on every 120–240 Hz `pointermove`.
+pub(crate) fn for_each_pointer_move(event: PointerEvent, mut f: impl FnMut(PointerEvent)) {
     if has_coalesced_events_support(&event) {
         let coalesced = event.get_coalesced_events();
-        if coalesced.length() > 0 {
-            return coalesced.into_iter().map(PointerEvent::unchecked_from_js).collect();
+        let len = coalesced.length();
+        if len > 0 {
+            for i in 0..len {
+                f(PointerEvent::unchecked_from_js(coalesced.get(i)));
+            }
+            return;
         }
     }
-    vec![event]
+    f(event);
 }
 
 /// Browser-normalized pointer delta extractor (Gecko coalesced `clientX/Y` workaround).
@@ -202,32 +223,105 @@ pub(crate) fn wheel_delta(window: &Window, event: &WheelEvent) -> Option<MouseSc
     }
 }
 
-fn modifiers_from_flags(
+struct ModifierAtoms {
+    caps_lock: JsValue,
+    num_lock: JsValue,
+    scroll_lock: JsValue,
+    alt_graph: JsValue,
+    hyper: JsValue,
+    touch: JsValue,
+    mouse: JsValue,
+}
+
+impl ModifierAtoms {
+    fn init() -> Self {
+        Self {
+            caps_lock: JsValue::from_str("CapsLock"),
+            num_lock: JsValue::from_str("NumLock"),
+            scroll_lock: JsValue::from_str("ScrollLock"),
+            alt_graph: JsValue::from_str("AltGraph"),
+            hyper: JsValue::from_str("Hyper"),
+            touch: JsValue::from_str("touch"),
+            mouse: JsValue::from_str("mouse"),
+        }
+    }
+}
+
+fn with_modifier_atoms<R>(f: impl FnOnce(&ModifierAtoms) -> R) -> R {
+    thread_local! {
+        static ATOMS: OnceCell<ModifierAtoms> = const { OnceCell::new() };
+    }
+    ATOMS.with(|cell| f(cell.get_or_init(ModifierAtoms::init)))
+}
+
+#[wasm_bindgen]
+extern "C" {
+    type ModifierStateExt;
+    #[wasm_bindgen(method, js_name = getModifierState)]
+    fn get_modifier_state_js(this: &ModifierStateExt, key: &JsValue) -> bool;
+
+    type PointerTypeExt;
+    #[wasm_bindgen(method, getter, js_name = pointerType)]
+    fn pointer_type_raw(this: &PointerTypeExt) -> JsValue;
+}
+
+#[inline]
+fn pointer_type_js(e: &PointerEvent) -> JsValue {
+    e.unchecked_ref::<PointerTypeExt>().pointer_type_raw()
+}
+
+#[inline]
+fn is_touch_pointer(e: &PointerEvent) -> bool {
+    let ptype = pointer_type_js(e);
+    with_modifier_atoms(|a| ptype == a.touch)
+}
+
+const LOCK_MODIFIERS: ModifiersState = ModifiersState::CAPS_LOCK
+    .union(ModifiersState::NUM_LOCK)
+    .union(ModifiersState::SCROLL_LOCK)
+    .union(ModifiersState::ALT_GRAPH)
+    .union(ModifiersState::HYPER);
+
+fn modifiers_from_ext(
     shift: bool,
     ctrl: bool,
     alt: bool,
     meta: bool,
-    get_state: impl Fn(&str) -> bool,
+    ext: &ModifierStateExt,
 ) -> ModifiersState {
-    let mut state = ModifiersState::empty();
-    if shift { state |= ModifiersState::SHIFT; }
-    if ctrl { state |= ModifiersState::CONTROL; }
-    if alt { state |= ModifiersState::ALT; }
-    if meta { state |= ModifiersState::SUPER; }
-    if get_state("CapsLock") { state |= ModifiersState::CAPS_LOCK; }
-    if get_state("NumLock") { state |= ModifiersState::NUM_LOCK; }
-    if get_state("ScrollLock") { state |= ModifiersState::SCROLL_LOCK; }
-    if get_state("AltGraph") { state |= ModifiersState::ALT_GRAPH; }
-    if get_state("Hyper") { state |= ModifiersState::HYPER; }
-    state
+    with_modifier_atoms(|a| {
+        let mut state = ModifiersState::empty();
+        if shift { state |= ModifiersState::SHIFT; }
+        if ctrl { state |= ModifiersState::CONTROL; }
+        if alt { state |= ModifiersState::ALT; }
+        if meta { state |= ModifiersState::SUPER; }
+        if ext.get_modifier_state_js(&a.caps_lock) { state |= ModifiersState::CAPS_LOCK; }
+        if ext.get_modifier_state_js(&a.num_lock) { state |= ModifiersState::NUM_LOCK; }
+        if ext.get_modifier_state_js(&a.scroll_lock) { state |= ModifiersState::SCROLL_LOCK; }
+        if ext.get_modifier_state_js(&a.alt_graph) { state |= ModifiersState::ALT_GRAPH; }
+        if ext.get_modifier_state_js(&a.hyper) { state |= ModifiersState::HYPER; }
+        state
+    })
+}
+
+fn pointer_modifiers(e: &PointerEvent, is_touch: bool, prev: ModifiersState) -> ModifiersState {
+    if is_touch {
+        let mut state = prev & LOCK_MODIFIERS;
+        if e.shift_key() { state |= ModifiersState::SHIFT; }
+        if e.ctrl_key() { state |= ModifiersState::CONTROL; }
+        if e.alt_key() { state |= ModifiersState::ALT; }
+        if e.meta_key() { state |= ModifiersState::SUPER; }
+        return state;
+    }
+    mouse_modifiers(e)
 }
 
 pub(crate) fn keyboard_modifiers(e: &KeyboardEvent) -> ModifiersState {
-    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+    modifiers_from_ext(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), e.unchecked_ref())
 }
 
 pub(crate) fn mouse_modifiers(e: &MouseEvent) -> ModifiersState {
-    modifiers_from_flags(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), |k| e.get_modifier_state(k))
+    modifiers_from_ext(e.shift_key(), e.ctrl_key(), e.alt_key(), e.meta_key(), e.unchecked_ref())
 }
 
 fn sync_mods(next: ModifiersState, mods: &Cell<ModifiersState>, emit: &dyn Fn(WindowEvent)) {
@@ -259,11 +353,34 @@ fn emit_chorded_button_diff(
 #[derive(Default)]
 pub(crate) struct CanvasInputListeners {
     handles: Vec<Box<dyn Any>>,
+    prevent_default_handles: Vec<EventListenerHandle<dyn FnMut(Event)>>,
 }
 
 impl CanvasInputListeners {
     pub(crate) fn clear(&mut self) {
         self.handles.clear();
+        self.prevent_default_handles.clear();
+    }
+
+    /// Attaches or detaches non-passive `touchstart`, `touchend`, and `contextmenu` preventers
+    /// so canvases with `prevent_default == false` install zero blocking touch listeners.
+    pub(crate) fn sync_prevent_default(&mut self, canvas: &HtmlCanvasElement, prevent_default: bool) {
+        if !prevent_default {
+            self.prevent_default_handles.clear();
+            return;
+        }
+        if self.handles.is_empty() || !self.prevent_default_handles.is_empty() {
+            return;
+        }
+        for name in ["touchstart", "touchend", "contextmenu"] {
+            self.prevent_default_handles.push(EventListenerHandle::new(
+                canvas.clone(),
+                name,
+                Closure::<dyn FnMut(Event)>::new(|e: Event| {
+                    e.prevent_default();
+                }),
+            ));
+        }
     }
 
     pub(crate) fn attach(
@@ -272,22 +389,30 @@ impl CanvasInputListeners {
         canvas: HtmlCanvasElement,
         has_focus: Rc<Cell<bool>>,
         prevent_default: Rc<Cell<bool>>,
+        core: Weak<RunnerCore>,
         emit: Rc<dyn Fn(WindowEvent)>,
     ) {
-        self.handles.clear();
+        self.clear();
         let mods = Rc::new(Cell::new(ModifiersState::empty()));
         let active_buttons = Rc::new(Cell::new(ButtonsState::empty()));
-        let push_ptr = |h: &mut Vec<Box<dyn Any>>, name: &'static str, cb: Closure<dyn FnMut(PointerEvent)>| {
-            h.push(Box::new(EventListenerHandle::new(canvas.clone(), name, cb)));
+        let push_ptr = |h: &mut Vec<Box<dyn Any>>, name: &'static str, passive: bool, cb: Closure<dyn FnMut(PointerEvent)>| {
+            let handle = if passive {
+                EventListenerHandle::new_passive(canvas.clone(), name, cb)
+            } else {
+                EventListenerHandle::new(canvas.clone(), name, cb)
+            };
+            h.push(Box::new(handle));
         };
 
         for (name, enter) in [("pointerover", true), ("pointerout", false)] {
-            push_ptr(&mut self.handles, name, Closure::new({
-                let (mods, emit) = (Rc::clone(&mods), Rc::clone(&emit));
+            push_ptr(&mut self.handles, name, true, Closure::new({
+                let (mods, core, emit) = (Rc::clone(&mods), core.clone(), Rc::clone(&emit));
                 move |e: PointerEvent| {
-                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
-                    if e.pointer_type() != "touch" {
-                        let device_id = DeviceId(e.pointer_id() as u64);
+                    let _batch = begin_batch(&core);
+                    let is_touch = is_touch_pointer(&e);
+                    sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
+                    if !is_touch {
+                        let device_id = DeviceId(web_pointer_id(e.pointer_id()));
                         emit(if enter { WindowEvent::CursorEntered { device_id } } else { WindowEvent::CursorLeft { device_id } });
                     }
                 }
@@ -295,53 +420,62 @@ impl CanvasInputListeners {
         }
 
         for (name, pressed) in [("pointerdown", true), ("pointerup", false)] {
-            push_ptr(&mut self.handles, name, Closure::new({
-                let (window, canvas, prevent, mods, active_buttons, emit) = (
+            push_ptr(&mut self.handles, name, !pressed, Closure::new({
+                let (window, canvas, prevent, mods, active_buttons, core, emit) = (
                     window.clone(), canvas.clone(), Rc::clone(&prevent_default),
-                    Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
+                    Rc::clone(&mods), Rc::clone(&active_buttons), core.clone(), Rc::clone(&emit),
                 );
                 move |e: PointerEvent| {
                     if pressed && prevent.get() {
                         e.prevent_default();
                         canvas.focus().ok();
                     }
-                    sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                    let _batch = begin_batch(&core);
+                    let ptype = pointer_type_js(&e);
+                    let (is_touch, is_mouse) = with_modifier_atoms(|a| (ptype == a.touch, ptype == a.mouse));
+                    sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
                     active_buttons.set(mouse_buttons(&e));
-                    let pos = mouse_offset_position(&e).to_physical(scale_factor(&window));
-                    let device_id = DeviceId(e.pointer_id() as u64);
-                    let ptype = e.pointer_type();
-                    if ptype == "touch" {
+                    let raw_id = e.pointer_id();
+                    let id = web_pointer_id(raw_id);
+                    let device_id = DeviceId(id);
+                    let scale = scale_factor(&window);
+                    if is_touch {
+                        let pos = mouse_position_in_origin(&e, canvas_origin(&canvas)).to_physical(scale);
                         emit(WindowEvent::Touch(Touch {
                             device_id,
                             phase: if pressed { TouchPhase::Started } else { TouchPhase::Ended },
                             location: pos,
                             force: Some(Force::Normalized(f64::from(e.pressure()))),
-                            id: e.pointer_id() as u64,
+                            id,
                         }));
                     } else if let Some(button) = mouse_button(&e) {
+                        let pos = mouse_offset_position(&e).to_physical(scale);
                         emit(WindowEvent::CursorMoved { device_id, position: pos });
                         emit(WindowEvent::MouseInput {
                             device_id,
                             state: if pressed { ElementState::Pressed } else { ElementState::Released },
                             button,
                         });
-                        if pressed && ptype == "mouse" {
-                            canvas.set_pointer_capture(e.pointer_id()).ok();
+                        if pressed && is_mouse {
+                            canvas.set_pointer_capture(raw_id).ok();
                         }
                     }
                 }
             }));
         }
 
-        push_ptr(&mut self.handles, "pointermove", Closure::new({
-            let (window, canvas, prevent, mods, active_buttons, emit) = (
+        push_ptr(&mut self.handles, "pointermove", false, Closure::new({
+            let (window, canvas, prevent, mods, active_buttons, core, emit) = (
                 window.clone(), canvas.clone(), Rc::clone(&prevent_default),
-                Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
+                Rc::clone(&mods), Rc::clone(&active_buttons), core.clone(), Rc::clone(&emit),
             );
             move |e: PointerEvent| {
-                sync_mods(mouse_modifiers(&e), &mods, emit.as_ref());
+                let _batch = begin_batch(&core);
+                let is_touch = is_touch_pointer(&e);
+                sync_mods(pointer_modifiers(&e, is_touch, mods.get()), &mods, emit.as_ref());
                 let scale = scale_factor(&window);
-                let device_id = DeviceId(e.pointer_id() as u64);
+                let id = web_pointer_id(e.pointer_id());
+                let device_id = DeviceId(id);
                 let next_buttons = mouse_buttons(&e);
                 let prev_buttons = active_buttons.replace(next_buttons);
                 if let Some(button) = mouse_button(&e) {
@@ -356,13 +490,11 @@ impl CanvasInputListeners {
                     emit_chorded_button_diff(prev_buttons, next_buttons, Some(button), device_id, emit.as_ref());
                     return;
                 }
-                let is_touch = e.pointer_type() == "touch";
                 if !is_touch {
                     emit_chorded_button_diff(prev_buttons, next_buttons, None, device_id, emit.as_ref());
                 }
                 let origin = canvas_origin(&canvas);
-                let id = e.pointer_id() as u64;
-                for sample in pointer_move_events(e) {
+                for_each_pointer_move(e, |sample| {
                     let pos = mouse_position_in_origin(&sample, origin).to_physical(scale);
                     if is_touch {
                         emit(WindowEvent::Touch(Touch {
@@ -372,18 +504,18 @@ impl CanvasInputListeners {
                     } else {
                         emit(WindowEvent::CursorMoved { device_id, position: pos });
                     }
-                }
+                });
             }
         }));
 
-        push_ptr(&mut self.handles, "pointercancel", Closure::new({
-            let (window, emit) = (window.clone(), Rc::clone(&emit));
+        push_ptr(&mut self.handles, "pointercancel", true, Closure::new({
+            let (window, canvas, emit) = (window.clone(), canvas.clone(), Rc::clone(&emit));
             move |e: PointerEvent| {
-                if e.pointer_type() == "touch" {
-                    let id = e.pointer_id() as u64;
+                if is_touch_pointer(&e) {
+                    let id = web_pointer_id(e.pointer_id());
+                    let location = mouse_position_in_origin(&e, canvas_origin(&canvas)).to_physical(scale_factor(&window));
                     emit(WindowEvent::Touch(Touch {
-                        device_id: DeviceId(id), phase: TouchPhase::Cancelled,
-                        location: mouse_offset_position(&e).to_physical(scale_factor(&window)),
+                        device_id: DeviceId(id), phase: TouchPhase::Cancelled, location,
                         force: Some(Force::Normalized(f64::from(e.pressure()))), id,
                     }));
                 }
@@ -425,7 +557,11 @@ impl CanvasInputListeners {
             canvas.clone(), "focus",
             Closure::<dyn FnMut(FocusEvent)>::new({
                 let (has_focus, emit) = (Rc::clone(&has_focus), Rc::clone(&emit));
-                move |_: FocusEvent| { has_focus.set(true); emit(WindowEvent::Focused(true)); }
+                move |_: FocusEvent| {
+                    if dedup_focus_change(&has_focus, true) {
+                        emit(WindowEvent::Focused(true));
+                    }
+                }
             }),
         )));
         self.handles.push(Box::new(EventListenerHandle::new(
@@ -435,23 +571,16 @@ impl CanvasInputListeners {
                     Rc::clone(&has_focus), Rc::clone(&mods), Rc::clone(&active_buttons), Rc::clone(&emit),
                 );
                 move |_: FocusEvent| {
-                    has_focus.set(false);
-                    active_buttons.set(ButtonsState::empty());
-                    sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
-                    emit(WindowEvent::Focused(false));
+                    if dedup_focus_change(&has_focus, false) {
+                        active_buttons.set(ButtonsState::empty());
+                        sync_mods(ModifiersState::empty(), &mods, emit.as_ref());
+                        emit(WindowEvent::Focused(false));
+                    }
                 }
             }),
         )));
 
-        for name in ["touchstart", "touchend", "contextmenu"] {
-            self.handles.push(Box::new(EventListenerHandle::new(
-                canvas.clone(), name,
-                Closure::<dyn FnMut(Event)>::new({
-                    let prevent = Rc::clone(&prevent_default);
-                    move |e: Event| { if prevent.get() { e.prevent_default(); } }
-                }),
-            )));
-        }
+        self.sync_prevent_default(&canvas, prevent_default.get());
     }
 }
 
@@ -460,19 +589,21 @@ impl CanvasInputListeners {
 pub(crate) fn attach_global_device_listeners(
     window: &Window,
     list: &mut Vec<Box<dyn Any>>,
+    core: Weak<RunnerCore>,
     active: Rc<dyn Fn() -> bool>,
     emit: Rc<dyn Fn(DeviceId, DeviceEvent)>,
 ) {
-    list.push(Box::new(EventListenerHandle::new(
+    list.push(Box::new(EventListenerHandle::new_passive(
         window.clone(), "pointermove",
         Closure::<dyn FnMut(PointerEvent)>::new({
             let (win, active, emit) = (window.clone(), Rc::clone(&active), Rc::clone(&emit));
             move |e: PointerEvent| {
                 if !active() { return; }
+                let _batch = begin_batch(&core);
                 let scale = scale_factor(&win);
                 let mut delta = MouseDelta::init(&win, &e);
-                let device_id = DeviceId(e.pointer_id() as u64);
-                for sample in pointer_move_events(e) {
+                let device_id = DeviceId(web_pointer_id(e.pointer_id()));
+                for_each_pointer_move(e, |sample| {
                     let d = delta.delta(&sample).to_physical::<f64>(scale);
                     if d.x != 0.0 {
                         emit(device_id, DeviceEvent::Motion { axis: 0, value: d.x });
@@ -481,7 +612,7 @@ pub(crate) fn attach_global_device_listeners(
                         emit(device_id, DeviceEvent::Motion { axis: 1, value: d.y });
                     }
                     emit(device_id, DeviceEvent::MouseMotion { delta: (d.x, d.y) });
-                }
+                });
             }
         }),
     )));
@@ -497,13 +628,13 @@ pub(crate) fn attach_global_device_listeners(
         }),
     )));
     for (name, state) in [("pointerdown", ElementState::Pressed), ("pointerup", ElementState::Released)] {
-        list.push(Box::new(EventListenerHandle::new(
+        list.push(Box::new(EventListenerHandle::new_passive(
             window.clone(), name,
             Closure::<dyn FnMut(PointerEvent)>::new({
                 let (active, emit) = (Rc::clone(&active), Rc::clone(&emit));
                 move |e: PointerEvent| {
                     if active() && let Some(btn) = mouse_button(&e) {
-                        emit(DeviceId(e.pointer_id() as u64), DeviceEvent::Button { button: mouse_button_id(btn), state });
+                        emit(DeviceId(web_pointer_id(e.pointer_id())), DeviceEvent::Button { button: mouse_button_id(btn), state });
                     }
                 }
             }),

@@ -157,13 +157,7 @@ pub(crate) fn compute_intersection(
         if target[2] > 0.0 { target[2] } else { 0.0 },
         if target[3] > 0.0 { target[3] } else { 0.0 },
     ];
-    let empty = |root_rect: [f32; 4]| crate::IntersectionEntry {
-        is_intersecting: false,
-        intersection_ratio: 0.0,
-        intersection_rect: [0.0; 4],
-        target_rect,
-        root_rect,
-    };
+    let empty = |root_rect: [f32; 4]| crate::IntersectionEntry::from_parts(false, 0.0, [0.0; 4], target_rect, root_rect);
     let Some(root) = root else { return empty([0.0; 4]); };
     if !(root[2] > 0.0 && root[3] > 0.0) {
         return empty([0.0; 4]);
@@ -213,13 +207,7 @@ pub(crate) fn compute_intersection(
     } else {
         ((f64::from(iw) * f64::from(ih)) / (f64::from(tw) * f64::from(th))).clamp(0.0, 1.0) as f32
     };
-    crate::IntersectionEntry {
-        is_intersecting: true,
-        intersection_ratio: ratio,
-        intersection_rect: [ix0, iy0, iw, ih],
-        target_rect,
-        root_rect,
-    }
+    crate::IntersectionEntry::from_parts(true, ratio, [ix0, iy0, iw, ih], target_rect, root_rect)
 }
 
 /// Counts how many sorted ascending `thresholds` in `0.0..=1.0` are currently met.
@@ -479,10 +467,15 @@ impl RuntimeCore {
 
     /// Queues `on_visible` and `on_intersection` for elements whose visibility state or crossed
     /// threshold bucket changed since the last frame. True when it queued any.
+    #[inline]
     pub(super) fn report_visible(&mut self) -> bool {
-        if !self.tree.has_drawn_layout() && self.commit.visible_fired_empty() { return false; }
+        if (!self.tree.has_drawn_layout() || self.node_lists().on_visible.is_empty()) && self.commit.visible_fired_empty() { return false; }
+        self.report_visible_active()
+    }
+
+    #[inline(never)]
+    fn report_visible_active(&mut self) -> bool {
         let observers = self.node_lists();
-        if observers.on_visible.is_empty() && self.commit.visible_fired_empty() { return false; }
         // A page draws a band that starts above the window and ends below it; what's on screen is
         // the window inside the band, not the band.
         let (top, view) = self.page_window();

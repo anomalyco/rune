@@ -30,7 +30,7 @@ pub fn system_languages() -> Vec<String> {
 /// when queried during app startup), matching `rune`'s `text_scale.rs` registry-first pattern.
 #[cfg(target_os = "windows")]
 fn windows_profile_languages() -> Option<Vec<String>> {
-    let key = windows_registry::CURRENT_USER
+    let key = rune_core::win_reg::CURRENT_USER
         .open(r"Control Panel\International\User Profile")
         .ok()?;
     let langs = normalize(key.get_multi_string("Languages").ok()?);
@@ -40,18 +40,22 @@ fn windows_profile_languages() -> Option<Vec<String>> {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn windows_ui_languages() -> Vec<String> {
-    use windows::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
-    use windows::core::PWSTR;
+    use rune_win32::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
 
     let (mut count, mut len) = (0u32, 0u32);
     // SAFETY: the first call only writes the count and the buffer length it needs.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut len) }.is_err() || len == 0 {
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut len)
+    } == 0
+        || len == 0
+    {
         return Vec::new();
     }
     let mut buffer = vec![0u16; len as usize];
     // SAFETY: `buffer` holds the `len` UTF-16 units the first call asked for.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, Some(PWSTR(buffer.as_mut_ptr())), &mut len) }
-        .is_err()
+    if unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer.as_mut_ptr(), &mut len)
+    } == 0
     {
         return Vec::new();
     }
@@ -65,8 +69,18 @@ fn platform() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
 fn platform() -> Vec<String> {
-    normalize(objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()))
+    rune_objc::autoreleasepool(|| {
+        let languages = rune_objc::foundation::NSLocale::preferred_languages();
+        let tags = (0..languages.count()).filter_map(|index| {
+            let tag = languages.object_at_index(index)?;
+            // SAFETY: `+[NSLocale preferredLanguages]` returns an `NSArray<NSString *>`, and
+            // `tag` is a non-null retained element kept alive across `NSString::read_ptr`.
+            Some(unsafe { rune_objc::NSString::read_ptr(tag.as_ptr().cast_const()) })
+        });
+        normalize(tags)
+    })
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

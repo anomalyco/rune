@@ -13,6 +13,7 @@ fn needs_node_rare_meta(meta: &ColdMeta) -> bool {
         || meta.ime_purpose != crate::ImePurpose::Normal
         || meta.motion_overflow.is_some()
         || meta.hover_within_overflow.is_some()
+        || meta.lang_overflow.is_some()
         || meta.pixel_aspect.is_some()
         || meta.aspect_fit.is_some()
         || meta.input.is_some()
@@ -55,6 +56,7 @@ fn needs_node_rare(c: &crate::el::ElCold, meta: &ColdMeta) -> bool {
         || r.transition_motion.is_some()
         || r.transition_opacity_motion.is_some()
         || r.enter_in_instant
+        || r.mount_whole
         || r.matched.is_some()
         || r.matched_motion.is_some()
         || r.above.is_some()
@@ -107,6 +109,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             transition_motion: None,
             transition_opacity_motion: None,
             enter_in_instant: false,
+            mount_whole: false,
             matched: None,
             matched_motion: None,
             above: None,
@@ -138,6 +141,7 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
             motion_overflow: meta.motion_overflow,
             hover_within_overflow: meta.hover_within_overflow,
             inset_overflow: None,
+            lang_overflow: meta.lang_overflow,
             scroll_chrome: meta.scroll_chrome,
             #[cfg(debug_assertions)]
             scroll_source: None,
@@ -162,6 +166,24 @@ fn node_cold_meta_only(meta: ColdMeta) -> NodeCold {
         help_open: false,
         help_side: None,
         trailing_space_on_double_click: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_native_view(view: &crate::el::HostedNativeView) -> Option<crate::NativeView> {
+    let Some(native) = view.downcast_ref::<crate::NativeView>() else {
+        debug_assert!(false, "HostedNativeView did not contain crate::NativeView");
+        return None;
+    };
+    let desired_under = view.is_under();
+    let current_under = matches!(native.placement(), crate::NativeViewPlacement::Under);
+    if desired_under == current_under {
+        Some(native.clone())
+    } else if desired_under && crate::NativeView::under_supported() {
+        Some(native.with_placement(crate::NativeViewPlacement::Under))
+    } else {
+        Some(native.with_placement(crate::NativeViewPlacement::Above))
     }
 }
 
@@ -223,6 +245,7 @@ macro_rules! node_cold_from {
                 transition_motion: take_field!($mode, r.transition_motion),
                 transition_opacity_motion: take_field!($mode, r.transition_opacity_motion),
                 enter_in_instant: r.enter_in_instant,
+                mount_whole: r.mount_whole,
                 matched,
                 matched_motion: take_field!($mode, r.matched_motion),
                 above,
@@ -240,7 +263,7 @@ macro_rules! node_cold_from {
                 pixel_aspect: $m.pixel_aspect,
                 aspect_fit: $m.aspect_fit,
                 material: r.material,
-                native_view: take_field!($mode, r.native_view),
+                native_view: r.native_view.as_ref().and_then(resolve_native_view),
                 help_icons: take_field!($mode, r.help_icons),
                 help_cut_target: take_field!($mode, r.help_cut_target),
                 help_cut_rest: r.help_cut_rest,
@@ -254,6 +277,7 @@ macro_rules! node_cold_from {
                 motion_overflow: $m.motion_overflow,
                 hover_within_overflow: $m.hover_within_overflow,
                 inset_overflow: None,
+                lang_overflow: $m.lang_overflow,
                 scroll_chrome: $m.scroll_chrome,
                 #[cfg(debug_assertions)]
                 scroll_source: r.scroll_source,

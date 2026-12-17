@@ -120,14 +120,22 @@ impl TextEdit {
         }
     }
 
-    fn kill_to_end(&self, a: usize, end: usize, only_newline: bool) -> usize {
-        if end > a {
+    pub(super) fn kill_to_end_range(&self, a: usize, end: usize, only_newline: bool) -> (usize, usize) {
+        let bytes = self.text.as_bytes();
+        let from = input::snap_mid_crlf(bytes, a);
+        let end = input::snap_mid_crlf(bytes, end);
+        let to = if end > from {
             end
-        } else if a < self.text.len() && (!only_newline || self.text.as_bytes()[a] == b'\n') {
-            next_char(&self.text, a)
+        } else if from < bytes.len()
+            && (!only_newline
+                || bytes[from] == b'\n'
+                || (bytes[from] == b'\r' && bytes.get(from + 1) == Some(&b'\n')))
+        {
+            next_char(&self.text, from)
         } else {
-            a
-        }
+            from
+        };
+        (from, to)
     }
 
     fn apply_command_single(
@@ -180,7 +188,11 @@ impl TextEdit {
             }
             EditCmd::MoveParagraphForward { extend } => {
                 let end = self.paragraph_end(self.focus);
-                let to = if end == self.focus && end < self.text.len() { self.paragraph_end((end + 1).min(self.text.len())) } else { end };
+                let to = if end == self.focus && end < self.text.len() {
+                    self.paragraph_end(next_char(&self.text, end))
+                } else {
+                    end
+                };
                 self.set(to, extend);
             }
             EditCmd::MoveToBeginningOfDocument { extend } | EditCmd::MoveToEndOfDocument { extend } => {
@@ -215,12 +227,12 @@ impl TextEdit {
             EditCmd::DeleteToEndOfLine => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, false),
-                |s, a| (a, s.kill_to_end(a, s.line_edge(layout, true), true)),
+                |s, a| s.kill_to_end_range(a, s.line_edge(layout, true), true),
             ),
             EditCmd::DeleteToEndOfParagraph => self.delete_kill_range(
                 true, EditKind::DeleteRun, kill_buffer,
                 |s| s.multi_delete_to_end(layout, true),
-                |s, a| (a, s.kill_to_end(a, s.paragraph_end(a), false)),
+                |s, a| s.kill_to_end_range(a, s.paragraph_end(a), false),
             ),
             EditCmd::Transpose => self.transpose_at_caret(),
             EditCmd::Yank => {
@@ -444,11 +456,16 @@ impl TextEdit {
         if self.is_masked() || self.has_display_transforms() || !self.secondary.is_empty() || self.anchor != self.focus {
             return;
         }
-        let pos = self.focus;
+        let pos = input::snap_mid_crlf(self.text.as_bytes(), self.focus);
+        if pos != self.focus {
+            self.anchor = pos;
+            self.focus = pos;
+            self.affinity = Affinity::Downstream;
+        }
         if pos == 0 {
             return;
         }
-        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with('\n') {
+        let (a, b, c) = if pos < self.text.len() && !self.text[pos..].starts_with(['\n', '\r']) {
             (prev_char(&self.text, pos), pos, next_char(&self.text, pos))
         } else {
             let p2 = prev_char(&self.text, pos);
@@ -457,7 +474,7 @@ impl TextEdit {
             }
             (prev_char(&self.text, p2), p2, pos)
         };
-        if self.text[a..c].contains('\n') || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
+        if self.text[a..c].contains(['\n', '\r']) || self.marks.iter().any(|m| m.mark.is_pill() && m.start < c && a < m.end) {
             return;
         }
         let mut swapped = String::with_capacity(c - a);

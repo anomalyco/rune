@@ -7,15 +7,16 @@
 //! Fused single-pass bounded contour measurement and path dashing writing directly into a
 //! caller-supplied [`PathBuf`] scratch buffer.
 
-use zeno::Point;
+use crate::geom::Point;
 
 use super::geom::{
     NormalizedF32, NormalizedF32Exclusive, chop_cubic_at2, chop_quad_at, eval_cubic_pos_at,
     eval_quad_at, pt_distance, pt_is_finite,
 };
-use super::{PathBuf, PathBuilder, Segment, Verb};
+use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, Verb};
 
 const MAX_T_VALUE: u32 = 0x3FFF_FFFF;
+const MAX_DASH_SEGMENTS_CAP: usize = 65_536;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum SegKind {
@@ -79,6 +80,16 @@ impl DashScratch {
         self.builder.clear();
     }
 
+    /// Total heap bytes currently retained by this dash scratch buffer.
+    pub fn heap_bytes(&self) -> usize {
+        self.segments
+            .capacity()
+            .saturating_mul(std::mem::size_of::<MeasuredSeg>())
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<Point>()))
+            .saturating_add(self.contours.capacity().saturating_mul(std::mem::size_of::<ContourSpan>()))
+            .saturating_add(self.builder.heap_bytes())
+    }
+
     pub fn shrink_scratch(&mut self, max_cap: usize) {
         if self.segments.capacity() > max_cap {
             self.segments.clear();
@@ -116,6 +127,7 @@ pub fn measure_contours(
     if !res_scale.is_finite() || res_scale <= 0.0 {
         return None;
     }
+    let res_scale = res_scale.clamp(MIN_RES_SCALE, MAX_RES_SCALE);
     let tolerance = 0.5 * (1.0 / res_scale);
     if !tolerance.is_finite() || tolerance <= 0.0 {
         return None;
@@ -301,14 +313,35 @@ pub fn emit_dashed(
     max_segments: usize,
     out: &mut PathBuf,
 ) -> EmitDashResult {
-    if intervals.len() < 2 || (intervals.len() & 1) != 0 || !offset.is_finite() {
+    if intervals.len() < 2
+        || (intervals.len() & 1) != 0
+        || !offset.is_finite()
+        || intervals.iter().any(|&v| !v.is_finite() || v < 0.0)
+    {
         out.clear();
         return EmitDashResult::Empty;
     }
-    let interval_len: f32 = intervals.iter().sum();
-    if !interval_len.is_finite() || interval_len <= 0.0 {
+    let interval_len_f64: f64 = intervals.iter().map(|&v| f64::from(v)).sum();
+    if !interval_len_f64.is_finite()
+        || interval_len_f64 <= 0.0
+        || interval_len_f64 > f64::from(f32::MAX)
+    {
         out.clear();
         return EmitDashResult::Empty;
+    }
+    let interval_len = interval_len_f64 as f32;
+    let max_segments = max_segments.min(MAX_DASH_SEGMENTS_CAP);
+    let on_per_cycle = (intervals.len() / 2) as f64;
+    let mut min_emitted = 0.0f64;
+    for c in &scratch.contours {
+        if c.length.is_finite() && c.length > 0.0 {
+            let cycles = ((f64::from(c.length) / interval_len_f64).floor() - 1.0).max(0.0);
+            min_emitted += cycles * on_per_cycle;
+            if !min_emitted.is_finite() || min_emitted > max_segments as f64 {
+                out.clear();
+                return EmitDashResult::BudgetExceeded;
+            }
+        }
     }
 
     let adj_offset = adjust_dash_offset(offset, interval_len);
@@ -397,22 +430,12 @@ pub fn emit_dashed(
     }
 }
 
-fn adjust_dash_offset(mut offset: f32, len: f32) -> f32 {
-    if offset < 0.0 {
-        offset = -offset;
-        if offset > len {
-            offset %= len;
-        }
-        offset = len - offset;
-        if offset == len {
-            offset = 0.0;
-        }
-        offset
-    } else if offset >= len {
-        offset % len
-    } else {
-        offset
+fn adjust_dash_offset(offset: f32, len: f32) -> f32 {
+    if !offset.is_finite() || !len.is_finite() || len <= 0.0 {
+        return 0.0;
     }
+    let rem = offset.rem_euclid(len);
+    if rem.is_finite() && rem >= 0.0 && rem < len { rem } else { 0.0 }
 }
 
 fn find_first_interval(dash_array: &[f32], mut dash_offset: f32) -> (f32, usize) {
@@ -420,7 +443,7 @@ fn find_first_interval(dash_array: &[f32], mut dash_offset: f32) -> (f32, usize)
         if dash_offset > gap || (dash_offset == gap && gap != 0.0) {
             dash_offset -= gap;
         } else {
-            return (gap - dash_offset, i);
+            return ((gap - dash_offset).max(0.0), i);
         }
     }
     (dash_array[0], 0)

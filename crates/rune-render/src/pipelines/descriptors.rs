@@ -26,7 +26,40 @@ impl Renderer {
         label: &str,
         blend: Option<rune_gpu::BlendState>,
     ) -> rune_gpu::RenderPipeline {
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, true)
+    }
+
+    /// Like [`Self::pipeline_with_blend`], routing to the auxiliary Vulkan disk cache (`vk-*.bin`)
+    /// so background pinned-kind shaders never bloat or desynchronize the uber cache (`vku-*.bin`).
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    pub(crate) fn pipeline_with_aux_blend(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+    ) -> rune_gpu::RenderPipeline {
+        Self::pipeline_with_blend_tier(device, layout, shader, format, vertex_entry, label, blend, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pipeline_with_blend_tier(
+        device: &rune_gpu::Device,
+        layout: &rune_gpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: rune_gpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<rune_gpu::BlendState>,
+        use_uber_cache: bool,
+    ) -> rune_gpu::RenderPipeline {
+        let pipeline_cache = if use_uber_cache {
+            cache::borrow_uber_pipeline_cache(device)
+        } else {
+            cache::borrow_pipeline_cache(device)
+        };
         let pipeline = shader.create_render_pipeline(
             device,
             &dxbc::RenderPipelineSpec {
@@ -46,7 +79,11 @@ impl Renderer {
             },
         );
         if pipeline_cache.is_some() {
-            cache::note_pipeline_compiled(device);
+            if use_uber_cache {
+                cache::note_uber_pipeline_compiled(device);
+            } else {
+                cache::note_pipeline_compiled(device);
+            }
         }
         pipeline
     }
@@ -96,6 +133,36 @@ impl Renderer {
             dimension: rune_gpu::TextureDimension::D2,
             format,
             usage: rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST,
+            view_formats: plain_view_formats(device, format),
+        })
+    }
+
+    /// Dedicated per-image multi-mip `Rgba8UnormSrgb` texture for WebGPU
+    /// `copyExternalImageToTexture` uploads (and GPU mip generation when `mip_level_count > 1`).
+    ///
+    /// Always includes `RENDER_ATTACHMENT` — even when `mip_level_count == 1` — as required by
+    /// WebGPU §16.2, keeping native [`Self::standalone_image_texture`] free of `RENDER_ATTACHMENT`
+    /// so Apple Silicon Metal stays in `MTLStorageMode::Shared`.
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn external_standalone_image_texture(
+        device: &rune_gpu::Device,
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+    ) -> rune_gpu::Texture {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::upload::worker::note_texture_created();
+        let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
+        device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("image external standalone texture"),
+            size: rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: mip_level_count.max(1),
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format,
+            usage: rune_gpu::TextureUsages::TEXTURE_BINDING
+                | rune_gpu::TextureUsages::COPY_DST
+                | rune_gpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: plain_view_formats(device, format),
         })
     }

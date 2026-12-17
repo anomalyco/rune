@@ -18,10 +18,10 @@ pub use self::window::WaylandWindow;
 use std::ptr::NonNull;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, WaylandDisplayHandle};
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy};
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Proxy};
 
-use crate::backend::PlatformDisplayHandle;
+use crate::backend::DisplayBackend;
 use crate::dpi::{LogicalSize, PhysicalSize};
 use crate::event::DeviceId;
 use crate::window::WindowId;
@@ -47,6 +47,7 @@ pub(crate) fn logical_to_physical_rounded(
 }
 
 /// Reference-counted Wayland display handle keeping the [`Connection`] alive.
+#[derive(Clone)]
 pub(crate) struct WaylandOwnedDisplay {
     pub(crate) conn: Connection,
 }
@@ -57,7 +58,7 @@ impl WaylandOwnedDisplay {
     }
 }
 
-impl PlatformDisplayHandle for WaylandOwnedDisplay {
+impl DisplayBackend for WaylandOwnedDisplay {
     #[allow(unsafe_code)]
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let ptr = NonNull::new(self.conn.backend().display_ptr().cast())
@@ -67,3 +68,6 @@ impl PlatformDisplayHandle for WaylandOwnedDisplay {
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 }
+
+#[cfg(test)]
+mod tests;

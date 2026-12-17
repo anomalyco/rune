@@ -1,7 +1,7 @@
 //! iOS (`UIKit`) native view hosting (`UIView`).
 //!
 //! Uses runtime `ClassBuilder` subclasses of `UIView` (matching `platform::ios::view::uiview`,
-//! since `objc2-ui-kit` is not a dependency of `rune`). Each [`NativeView`](super::NativeView)
+//! via `rune-objc` without a separate UIKit bindings crate). Each [`NativeView`](super::NativeView)
 //! owns an outer clipping `UIView` (`RuneIosNativeViewClip`) and an inner container `UIView`
 //! (`RuneIosNativeViewContainer`) exposed through `HasWindowHandle` (`UiKitWindowHandle`).
 
@@ -11,15 +11,18 @@ mod focus;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_void};
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
-use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use rune_objc::foundation::NSThread;
+use rune_objc::quartz_core::{kCACornerCurveCircular, kCACornerCurveContinuous};
+use rune_objc::{
+    AnyObject, CGFloat, CGPoint, CGRect, CGSize, Class, ClassBuilder, Imp, NO, Retained, Sel, YES,
+    lookup_class, msg_send, msg_send_super, objc_bool, sel,
+};
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle};
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
@@ -41,11 +44,7 @@ const AUTORESIZE_WIDTH_HEIGHT: usize = 18;
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {}
 
-#[link(name = "QuartzCore", kind = "framework")]
-unsafe extern "C" {
-    static kCACornerCurveContinuous: &'static AnyObject;
-    static kCACornerCurveCircular: &'static AnyObject;
-}
+type HitTestFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject;
 
 #[inline]
 fn cg_rect(r: [f64; 4]) -> CGRect {
@@ -64,23 +63,23 @@ fn cg_rect_eq(a: CGRect, b: CGRect) -> bool {
 }
 
 fn register_uiview_subclass(
-    slot: &OnceLock<Option<&'static AnyClass>>,
+    slot: &OnceLock<Option<&'static Class>>,
     name: &'static CStr,
     configure: impl FnOnce(&mut ClassBuilder),
-) -> Option<&'static AnyClass> {
+) -> Option<&'static Class> {
     *slot.get_or_init(|| {
-        if let Some(existing) = AnyClass::get(name) {
+        if let Some(existing) = lookup_class(name) {
             return Some(existing);
         }
-        let superclass = AnyClass::get(c"UIView")?;
-        let mut builder = ClassBuilder::new(name, superclass)?;
+        let superclass = lookup_class(c"UIView")?;
+        let mut builder = ClassBuilder::new(superclass, name)?;
         configure(&mut builder);
         Some(builder.register())
     })
 }
 
 /// Pass-through `hitTest:withEvent:` so touches outside hosted subviews reach `RuneView`.
-extern "C" fn passthrough_hit_test(
+unsafe extern "C-unwind" fn passthrough_hit_test(
     this: *mut AnyObject,
     _cmd: Sel,
     point: CGPoint,
@@ -90,12 +89,12 @@ extern "C" fn passthrough_hit_test(
         return ptr::null_mut();
     }
     catch_unwind(AssertUnwindSafe(|| {
-        let Some(superclass) = AnyClass::get(c"UIView") else {
+        let Some(superclass) = lookup_class(c"UIView") else {
             return ptr::null_mut();
         };
         // SAFETY: UIKit invokes `hitTest:withEvent:` on a live `UIView` subclass on main thread.
         let hit: *mut AnyObject =
-            unsafe { msg_send![super(&*this, superclass), hitTest: point, withEvent: event] };
+            unsafe { msg_send_super![this, superclass, hitTest: point, withEvent: event] };
         if hit == this { ptr::null_mut() } else { hit }
     }))
     .unwrap_or(ptr::null_mut())
@@ -122,15 +121,15 @@ unsafe fn resize_subviews_to_bounds(container: &AnyObject) {
     }
 }
 
-extern "C" fn container_layout_subviews(this: *mut AnyObject, _cmd: Sel) {
+unsafe extern "C-unwind" fn container_layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     if catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: UIKit invokes `layoutSubviews` on a live `UIView` subclass on main thread.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"UIView") {
-                let _: () = msg_send![super(&*this, superclass), layoutSubviews];
+            if let Some(superclass) = lookup_class(c"UIView") {
+                let (): () = msg_send_super![this, superclass, layoutSubviews];
             }
             resize_subviews_to_bounds(&*this);
         }
@@ -141,22 +140,22 @@ extern "C" fn container_layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     }
 }
 
-extern "C" fn container_did_add_subview(this: *mut AnyObject, _cmd: Sel, subview: *mut AnyObject) {
+unsafe extern "C-unwind" fn container_did_add_subview(this: *mut AnyObject, _cmd: Sel, subview: *mut AnyObject) {
     if this.is_null() {
         return;
     }
     if catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: UIKit invokes `didAddSubview:` on a live `UIView` subclass on main thread.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"UIView") {
-                let _: () = msg_send![super(&*this, superclass), didAddSubview: subview];
+            if let Some(superclass) = lookup_class(c"UIView") {
+                let (): () = msg_send_super![this, superclass, didAddSubview: subview];
             }
             if let Some(child) = subview.as_ref() {
-                let bounds: CGRect = msg_send![&*this, bounds];
-                let _: () = msg_send![child, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
+                let bounds: CGRect = msg_send![this, bounds];
+                let (): () = msg_send![child, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
                 let cur: CGRect = msg_send![child, frame];
                 if !cg_rect_eq(cur, bounds) {
-                    let _: () = msg_send![child, setFrame: bounds];
+                    let (): () = msg_send![child, setFrame: bounds];
                 }
             }
         }
@@ -167,16 +166,13 @@ extern "C" fn container_did_add_subview(this: *mut AnyObject, _cmd: Sel, subview
     }
 }
 
-fn host_class() -> Option<&'static AnyClass> {
-    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+fn host_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<Option<&'static Class>> = OnceLock::new();
     register_uiview_subclass(&CLASS, c"RuneIosNativeViewHost", |builder| {
         // SAFETY: selector signature matches `-[UIView hitTest:withEvent:]`.
         unsafe {
-            builder.add_method(
-                sel!(hitTest:withEvent:),
-                passthrough_hit_test
-                    as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject,
-            );
+            let imp = mem::transmute::<HitTestFn, Imp>(passthrough_hit_test);
+            let _ = builder.add_method(sel!(hitTest:withEvent:), imp, c"@@:{CGPoint=dd}@");
         }
     })
 }
@@ -207,7 +203,7 @@ fn point_in_ios_clip_cutout(clip_ptr: usize, x: f64, y: f64) -> bool {
         .unwrap_or(false)
 }
 
-extern "C" fn clip_hit_test(
+unsafe extern "C-unwind" fn clip_hit_test(
     this: *mut AnyObject,
     cmd: Sel,
     point: CGPoint,
@@ -217,52 +213,39 @@ extern "C" fn clip_hit_test(
         return ptr::null_mut();
     }
     let blocked = catch_unwind(AssertUnwindSafe(|| {
-        point_in_ios_clip_cutout(this as usize, f64::from(point.x), f64::from(point.y))
+        point_in_ios_clip_cutout(this as usize, point.x, point.y)
     }))
     .unwrap_or(false);
     if blocked {
         return ptr::null_mut();
     }
-    passthrough_hit_test(this, cmd, point, event)
+    // SAFETY: caller forwarded a live `UIView` `hitTest:withEvent:` invocation.
+    unsafe { passthrough_hit_test(this, cmd, point, event) }
 }
 
-fn clip_class() -> Option<&'static AnyClass> {
-    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+fn clip_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<Option<&'static Class>> = OnceLock::new();
     register_uiview_subclass(&CLASS, c"RuneIosNativeViewClip", |builder| {
         // SAFETY: selector signature matches `-[UIView hitTest:withEvent:]`.
         unsafe {
-            builder.add_method(
-                sel!(hitTest:withEvent:),
-                clip_hit_test
-                    as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject,
-            );
+            let imp = mem::transmute::<HitTestFn, Imp>(clip_hit_test);
+            let _ = builder.add_method(sel!(hitTest:withEvent:), imp, c"@@:{CGPoint=dd}@");
         }
     })
 }
 
-fn container_class() -> Option<&'static AnyClass> {
-    static CLASS: OnceLock<Option<&'static AnyClass>> = OnceLock::new();
+fn container_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<Option<&'static Class>> = OnceLock::new();
+    type LayoutFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel);
+    type DidAddFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+    type PressesFn = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
     register_uiview_subclass(&CLASS, c"RuneIosNativeViewContainer", |builder| {
         // SAFETY: selector signatures match `UIView`'s Objective-C ABI contracts.
         unsafe {
-            builder.add_method(
-                sel!(hitTest:withEvent:),
-                passthrough_hit_test
-                    as extern "C" fn(*mut AnyObject, Sel, CGPoint, *mut AnyObject) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(layoutSubviews),
-                container_layout_subviews as extern "C" fn(*mut AnyObject, Sel),
-            );
-            builder.add_method(
-                sel!(didAddSubview:),
-                container_did_add_subview as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
-            );
-            builder.add_method(
-                sel!(pressesBegan:withEvent:),
-                container_presses_began
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-            );
+            let _ = builder.add_method(sel!(hitTest:withEvent:), mem::transmute::<HitTestFn, Imp>(passthrough_hit_test), c"@@:{CGPoint=dd}@");
+            let _ = builder.add_method(sel!(layoutSubviews), mem::transmute::<LayoutFn, Imp>(container_layout_subviews), c"v@:");
+            let _ = builder.add_method(sel!(didAddSubview:), mem::transmute::<DidAddFn, Imp>(container_did_add_subview), c"v@:@");
+            let _ = builder.add_method(sel!(pressesBegan:withEvent:), mem::transmute::<PressesFn, Imp>(container_presses_began), c"v@:@@");
         }
     })
 }
@@ -277,7 +260,7 @@ pub(crate) struct Backend {
 impl Backend {
     pub(crate) fn new(id: NativeViewId) -> Self {
         let inbox = Rc::new(RefCell::new(None));
-        if MainThreadMarker::new().is_none() {
+        if !NSThread::is_main_thread() {
             return Self { alive: Cell::new(false), clip: None, container: None, inbox };
         }
         let (Some(clip_cls), Some(cont_cls)) = (clip_class(), container_class()) else {
@@ -291,18 +274,18 @@ impl Backend {
             let cont_alloc: *mut AnyObject = msg_send![cont_cls, alloc];
             let cont_raw: *mut AnyObject = msg_send![cont_alloc, initWithFrame: zero];
             let (Some(clip), Some(container)) =
-                (Retained::from_raw(clip_raw), Retained::from_raw(cont_raw))
+                (Retained::from_retained(clip_raw), Retained::from_retained(cont_raw))
             else {
                 return Self { alive: Cell::new(false), clip: None, container: None, inbox };
             };
-            let _: () = msg_send![&*clip, setClipsToBounds: true];
-            let _: () = msg_send![&*clip, setHidden: true];
-            let _: () = msg_send![&*clip, setOpaque: false];
-            let _: () = msg_send![&*container, setOpaque: false];
-            let _: () = msg_send![&*clip, addSubview: &*container];
+            let (): () = msg_send![&clip, setClipsToBounds: YES];
+            let (): () = msg_send![&clip, setHidden: YES];
+            let (): () = msg_send![&clip, setOpaque: NO];
+            let (): () = msg_send![&container, setOpaque: NO];
+            let (): () = msg_send![&clip, addSubview: container.as_ptr()];
             (clip, container)
         };
-        register_container(Retained::as_ptr(&pair.1) as usize, id, Rc::clone(&inbox));
+        register_container(pair.1.as_ptr() as usize, id, Rc::clone(&inbox));
         Self { alive: Cell::new(true), clip: Some(pair.0), container: Some(pair.1), inbox }
     }
 
@@ -334,7 +317,7 @@ impl Backend {
 
     #[inline]
     pub(crate) fn is_backed(&self) -> bool {
-        MainThreadMarker::new().is_some() && self.alive.get() && self.container.is_some()
+        NSThread::is_main_thread() && self.alive.get() && self.container.is_some()
     }
 
     pub(crate) fn in_window(&self) -> bool {
@@ -379,8 +362,7 @@ impl Backend {
         let Some(container) = self.container.as_ref() else {
             return Err(HandleError::Unavailable);
         };
-        let ptr = NonNull::new(Retained::as_ptr(container).cast::<c_void>().cast_mut())
-            .ok_or(HandleError::Unavailable)?;
+        let ptr = container.as_non_null().cast::<c_void>();
         let raw = RawWindowHandle::UiKit(UiKitWindowHandle::new(ptr));
         // SAFETY: `self` owns a live retained `UIView` on UIKit's main thread; `WindowHandle`
         // borrows `&self`, and `alive` is cleared before teardown.
@@ -423,55 +405,46 @@ impl Backend {
         // SAFETY: main-thread `UIView` and `CALayer` setters on our live owned views.
         unsafe {
             if prev.is_none() {
-                let _: () = msg_send![&**clip, setHidden: false];
+                let (): () = msg_send![clip, setHidden: NO];
             }
             if prev.is_none_or(|p| p.hit_enabled != next.hit_enabled) {
-                let _: () = msg_send![&**clip, setUserInteractionEnabled: next.hit_enabled];
-                let _: () = msg_send![&**clip, setAccessibilityElementsHidden: !next.hit_enabled];
+                let (): () = msg_send![clip, setUserInteractionEnabled: objc_bool(next.hit_enabled)];
+                let (): () = msg_send![clip, setAccessibilityElementsHidden: objc_bool(!next.hit_enabled)];
             }
             if prev.is_none_or(|p| p.ignores_invert_colors != next.ignores_invert_colors) {
-                let ignores = next.ignores_invert_colors;
-                let _: () = msg_send![&**clip, setAccessibilityIgnoresInvertColors: ignores];
-                let _: () = msg_send![&**container, setAccessibilityIgnoresInvertColors: ignores];
+                let ignores = objc_bool(next.ignores_invert_colors);
+                let (): () = msg_send![clip, setAccessibilityIgnoresInvertColors: ignores];
+                let (): () = msg_send![container, setAccessibilityIgnoresInvertColors: ignores];
             }
             if prev.is_none_or(|p| p.alpha != next.alpha) {
                 let alpha = next.alpha as CGFloat;
-                let _: () = msg_send![&**clip, setAlpha: alpha];
+                let (): () = msg_send![clip, setAlpha: alpha];
             }
             if prev.is_none_or(|p| p.clip_frame != next.clip_frame) {
-                let _: () = msg_send![&**clip, setFrame: cg_rect(next.clip_frame)];
+                let (): () = msg_send![clip, setFrame: cg_rect(next.clip_frame)];
             }
             if let Some(mask) = next_mask.as_ref() {
-                let clip_layer: *mut AnyObject = msg_send![&**clip, layer];
+                let clip_layer: *mut AnyObject = msg_send![clip, layer];
                 if let Some(layer) = clip_layer.as_ref() {
-                    super::apple_mask::apply_clip_mask(
-                        layer,
-                        next.clip_frame[2],
-                        next.clip_frame[3],
-                        mask,
-                    );
+                    super::apple_mask::apply_clip_mask(layer, next.clip_frame[2], next.clip_frame[3], mask);
                 }
             }
             if prev.is_none_or(|p| p.inner_frame != next.inner_frame) {
-                let _: () = msg_send![&**container, setFrame: cg_rect(next.inner_frame)];
+                let (): () = msg_send![container, setFrame: cg_rect(next.inner_frame)];
                 resize_subviews_to_bounds(container);
             }
             if prev.is_none_or(|p| p.radius != next.radius || p.continuous != next.continuous) {
-                let layer: *mut AnyObject = msg_send![&**container, layer];
+                let layer: *mut AnyObject = msg_send![container, layer];
                 if let Some(layer) = layer.as_ref() {
-                    let _: () = msg_send![layer, setCornerRadius: next.radius as CGFloat];
-                    let curve: &AnyObject = if next.continuous {
-                        kCACornerCurveContinuous
-                    } else {
-                        kCACornerCurveCircular
-                    };
-                    let _: () = msg_send![layer, setCornerCurve: curve];
-                    let _: () = msg_send![layer, setMasksToBounds: next.radius > 0.0];
+                    let (): () = msg_send![layer, setCornerRadius: next.radius as CGFloat];
+                    let curve: *const AnyObject = if next.continuous { kCACornerCurveContinuous } else { kCACornerCurveCircular };
+                    let (): () = msg_send![layer, setCornerCurve: curve];
+                    let (): () = msg_send![layer, setMasksToBounds: objc_bool(next.radius > 0.0)];
                 }
             }
         }
         if let Some(mask) = next_mask {
-            set_ios_clip_mask(Retained::as_ptr(clip) as usize, mask);
+            set_ios_clip_mask(clip.as_ptr() as usize, mask);
         }
     }
 
@@ -482,7 +455,7 @@ impl Backend {
             let had = self.holds_first_responder();
             // SAFETY: main-thread hide of our live wrapper still inside `host`.
             unsafe {
-                let _: () = msg_send![&**clip, setHidden: true];
+                let (): () = msg_send![clip, setHidden: YES];
             }
             return had;
         }
@@ -506,12 +479,12 @@ impl Drop for Backend {
         self.alive.set(false);
         *self.inbox.borrow_mut() = None;
         if let Some(clip) = self.clip.as_ref() {
-            clear_ios_clip_mask(Retained::as_ptr(clip) as usize);
+            clear_ios_clip_mask(clip.as_ptr() as usize);
         }
         if let Some(container) = self.container.as_ref() {
-            unregister_container(Retained::as_ptr(container) as usize);
+            unregister_container(container.as_ptr() as usize);
         }
-        if MainThreadMarker::new().is_some()
+        if NSThread::is_main_thread()
             && let Some(clip) = self.clip.as_ref()
         {
             // SAFETY: main-thread teardown detaches `clip` and its child `container`.
@@ -558,7 +531,7 @@ impl NativeViews {
     pub(crate) fn schedule_focus(&self, parent: &AnyObject, cmd: ResponderCommand) {
         // SAFETY: retains live `RuneView` on the main thread.
         *self.dispatch.parent.borrow_mut() =
-            unsafe { Retained::retain((parent as *const AnyObject).cast_mut()) };
+            unsafe { Retained::retain_raw(ptr::from_ref(parent).cast_mut()) };
         self.dispatch.schedule(cmd);
     }
 
@@ -628,7 +601,7 @@ impl NativeViews {
             if !was_in_host {
                 // SAFETY: attaches `clip` to `host` on UIKit's main thread.
                 unsafe {
-                    let _: () = msg_send![&*host, addSubview: &**clip];
+                    let (): () = msg_send![&host, addSubview: clip.as_ptr()];
                 }
             }
             let prev = if let Some(entry) = self.tracked.iter_mut().find(|t| t.id == draw.view_id) {
@@ -656,7 +629,7 @@ impl NativeViews {
             if went_inert && !self.dispatch.has_pending_enter() {
                 self.schedule_focus(parent, ResponderCommand::Reclaim { view: Some(draw.view_id) });
             }
-            visible_clips.push(Retained::as_ptr(clip).cast_mut());
+            visible_clips.push(clip.as_ptr());
             seen_ids.push(draw.view_id);
             next_shown.push(state);
         }
@@ -676,7 +649,7 @@ impl NativeViews {
         *self.dispatch.host.borrow_mut() = Some(Retained::clone(&host));
         // SAFETY: retains live `RuneView` on the main thread.
         *self.dispatch.parent.borrow_mut() =
-            unsafe { Retained::retain((parent as *const AnyObject).cast_mut()) };
+            unsafe { Retained::retain_raw(ptr::from_ref(parent).cast_mut()) };
         if reclaim && !self.dispatch.has_pending_enter() {
             self.schedule_focus(parent, ResponderCommand::Reclaim { view: None });
         }
@@ -703,10 +676,10 @@ impl NativeViews {
                     inner.backend.detach_if_in_host(&host);
                 }
             }
-            if MainThreadMarker::new().is_some() {
+            if NSThread::is_main_thread() {
                 // SAFETY: main-thread removal of the host `UIView`.
                 unsafe {
-                    let _: () = msg_send![&*host, removeFromSuperview];
+                    let (): () = msg_send![&host, removeFromSuperview];
                 }
             }
         } else {
@@ -724,10 +697,10 @@ impl NativeViews {
                 let bounds: CGRect = msg_send![parent, bounds];
                 let alloc: *mut AnyObject = msg_send![cls, alloc];
                 let raw: *mut AnyObject = msg_send![alloc, initWithFrame: bounds];
-                let host = Retained::from_raw(raw)?;
-                let _: () = msg_send![&*host, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
-                let _: () = msg_send![&*host, setOpaque: false];
-                let _: () = msg_send![parent, addSubview: &*host];
+                let host = Retained::from_retained(raw)?;
+                let (): () = msg_send![&host, setAutoresizingMask: AUTORESIZE_WIDTH_HEIGHT];
+                let (): () = msg_send![&host, setOpaque: NO];
+                let (): () = msg_send![parent, addSubview: host.as_ptr()];
                 self.host = Some(host);
             }
         }
@@ -763,16 +736,16 @@ impl Drop for NativeViews {
     }
 }
 
-struct Transaction(Option<&'static AnyClass>);
+struct Transaction(Option<&'static Class>);
 
 impl Transaction {
     fn begin() -> Self {
-        let class = AnyClass::get(c"CATransaction");
+        let class = lookup_class(c"CATransaction");
         if let Some(t) = class {
             // SAFETY: main-thread `CATransaction` class methods, balanced by `commit` / `Drop`.
             unsafe {
-                let _: () = msg_send![t, begin];
-                let _: () = msg_send![t, setDisableActions: true];
+                let (): () = msg_send![t, begin];
+                let (): () = msg_send![t, setDisableActions: YES];
             }
         }
         Self(class)

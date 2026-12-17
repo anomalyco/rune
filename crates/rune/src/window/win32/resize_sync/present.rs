@@ -10,18 +10,13 @@
 
 #![allow(unsafe_code)]
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_SAMPLE_DESC,
+use rune_gpu::win_com::{
+    D3D11_BOX, DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SAMPLE_DESC,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, HResult, ID3D11Texture2D, IDXGISwapChain1,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGISwapChain1,
-};
-use windows::core::BOOL;
+use rune_win32::Win32::Foundation::HWND;
 
 use super::gpu::{DragDevice, DragSeam, SharedDragTarget};
 use crate::platform::win32::dcomp_handover::Handover;
@@ -31,7 +26,7 @@ use crate::platform::win32::dcomp_handover::Handover;
 pub(super) struct DxgiDragSwapChain {
     swap_chain: IDXGISwapChain1,
     size: (u32, u32),
-    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    format: DXGI_FORMAT,
 }
 
 impl DxgiDragSwapChain {
@@ -46,7 +41,7 @@ impl DxgiDragSwapChain {
             Width: size.0,
             Height: size.1,
             Format: format,
-            Stereo: BOOL(0),
+            Stereo: 0,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 1,
@@ -147,7 +142,7 @@ impl DxgiDragSwapChain {
 /// without re-encoding.
 fn swap_chain_format(
     format: rune_gpu::TextureFormat,
-) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+) -> DXGI_FORMAT {
     match format {
         rune_gpu::TextureFormat::Rgba8Unorm | rune_gpu::TextureFormat::Rgba8UnormSrgb => {
             DXGI_FORMAT_R8G8B8A8_UNORM
@@ -159,14 +154,14 @@ fn swap_chain_format(
 /// `what` failed with `e`, as one message; outlined off the per-frame drag present path.
 #[cold]
 #[inline(never)]
-fn com_err(what: &str, e: windows::core::Error) -> String {
+fn com_err(what: &str, e: HResult) -> String {
     format!("{what}: {e}")
 }
 
 /// Live Win32 seam borrowing the window's HWND, DirectComposition `Handover`, and drag swap
 /// chain slot for one transition.
 pub(super) struct Win32DragSeam<'a> {
-    pub(super) hwnd: windows_sys::Win32::Foundation::HWND,
+    pub(super) hwnd: rune_win32::Win32::Foundation::HWND,
     pub(super) handover: Option<&'a Handover>,
     pub(super) swap_chain: &'a mut Option<DxgiDragSwapChain>,
     pub(super) dcomp_detached: &'a mut bool,
@@ -181,7 +176,7 @@ impl DragSeam for Win32DragSeam<'_> {
         ready_value: u64,
         wait_for_present: bool,
     ) -> Result<u64, String> {
-        let win_hwnd = HWND(self.hwnd);
+        let win_hwnd = self.hwnd;
         if self.swap_chain.is_none() {
             *self.swap_chain = Some(DxgiDragSwapChain::new(drag, win_hwnd, copy_size, target.format)?);
         }

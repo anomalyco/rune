@@ -49,9 +49,11 @@ impl ErrorLog {
 pub fn removed(device: &crate::Device) -> bool {
     #[cfg(target_os = "windows")]
     {
-        // SAFETY: the device's D3D12 interface, asked whether it was removed.
-        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
-            .is_some_and(|d| unsafe { d.raw_device().GetDeviceRemovedReason() }.is_err())
+        device.is_lost()
+            || device
+                .try_raw_d3d12_device()
+                // SAFETY: plain status query on the live `ID3D12Device`.
+                .is_some_and(|d| unsafe { d.GetDeviceRemovedReason() }.is_err())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -122,7 +124,7 @@ pub struct Removal {
 
 /// D3D12 fences are free-threaded.
 #[cfg(target_os = "windows")]
-struct RemovalFence(windows::Win32::Graphics::Direct3D12::ID3D12Fence);
+struct RemovalFence(crate::win_com::ID3D12Fence);
 #[cfg(target_os = "windows")]
 // SAFETY: ID3D12Fence is free-threaded; it is only read.
 #[allow(unsafe_code)]
@@ -139,8 +141,9 @@ impl Removal {
         #[cfg(target_os = "windows")]
         {
             // SAFETY: a fence made on the device's D3D12 interface, only ever read.
-            let fence = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
-                .and_then(|d| unsafe { d.raw_device().CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.ok())
+            let fence = device
+                .try_raw_d3d12_device()
+                .and_then(|d| unsafe { d.CreateFence(0, crate::win_com::D3D12_FENCE_FLAG_NONE) }.ok())
                 .map(RemovalFence);
             Removal { fence }
         }
@@ -171,10 +174,7 @@ impl Removal {
 pub fn instance_is_current(instance: &crate::Instance) -> bool {
     #[cfg(target_os = "windows")]
     {
-        // SAFETY: borrows wgpu's DX12 HAL instance only to query `IDXGIFactory1::IsCurrent`,
-        // which takes no caller pointers and reads DXGI's topology generation counter.
-        unsafe { instance.as_hal::<wgpu::hal::api::Dx12>() }
-            .is_none_or(|hal| unsafe { hal.raw_factory4().IsCurrent() }.as_bool())
+        instance.is_current()
     }
     #[cfg(not(target_os = "windows"))]
     {

@@ -93,7 +93,8 @@ impl Stylesheet {
                 matched.push(rule);
             }
         }
-        matched.sort_by_key(|r| (r.selector.specificity, r.source_order));
+        // `source_order` is strictly unique per parsed rule (`0..self.rules.len()`).
+        matched.sort_unstable_by_key(|r| (r.selector.specificity, r.source_order));
 
         for rule in &matched {
             for d in &rule.declarations {
@@ -105,7 +106,11 @@ impl Stylesheet {
 
         // 3. Normal inline `style="..."`.
         let inline_decls: Vec<Declaration> = match doc.attr(node, "style") {
-            Some(s) if !s.trim().is_empty() => parse_inline_style(s)?,
+            Some(s) if !s.trim().is_empty() => {
+                let decls = parse_inline_style(s)?;
+                budget.charge_inline_style(s.len(), decls.len())?;
+                decls
+            }
             _ => Vec::new(),
         };
         for d in &inline_decls {

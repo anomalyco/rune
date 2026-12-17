@@ -18,7 +18,7 @@ use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni_sys::{JNIEnv, jmethodID, jobject};
+use rune_core::android_ffi::{JNIEnv, jmethodID, jobject};
 
 use crate::app::App;
 use crate::runtime::Waker;
@@ -33,6 +33,7 @@ use self::emit::post_wake_from_any_thread;
 
 mod back;
 mod emit;
+mod first_frame;
 mod insets;
 mod inspect;
 mod jni;
@@ -40,6 +41,8 @@ mod saved_state;
 mod selection;
 
 pub use self::jni::jni_on_load;
+#[cfg(test)]
+pub(super) use self::first_frame::FirstFrameLatch;
 #[cfg(feature = "accessibility")]
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
@@ -76,6 +79,7 @@ pub(super) struct ViewBridge {
     pub(super) set_pointer_icon: jmethodID,
     pub(super) set_back_gesture_intercept: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
+    pub(super) on_first_frame_presented: jmethodID,
 }
 
 // SAFETY: JNI global references and `jmethodID`s are process-wide and safe to pass across threads
@@ -130,6 +134,7 @@ impl ViewBridge {
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
+            let get_app_widget = get_method(c"getAppWidget", c"()Ldev/rune/RuneAppWidget;");
             let request_spell_check =
                 get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
             let update_selection_ui =
@@ -142,10 +147,12 @@ impl ViewBridge {
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            let on_first_frame_presented = first_frame::lookup_method(env, cls);
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
+            if !get_app_widget.is_null() { super::widget::init_app_widget(env, view, get_app_widget); }
             if !request_spell_check.is_null() {
                 super::spell_jni::set_spell_target(env, view, request_spell_check);
             }
@@ -177,6 +184,7 @@ impl ViewBridge {
                 set_pointer_icon,
                 set_back_gesture_intercept,
                 target_refresh_hz,
+                on_first_frame_presented,
             })
         }
     }
@@ -194,11 +202,12 @@ pub(super) struct Host {
     exclude_from_capture: bool,
     pointer_icon: i32,
     back_gesture_intercept: bool,
-    native_window: *mut ndk_sys::ANativeWindow,
+    pub(super) first_frame: first_frame::FirstFrameLatch,
+    native_window: *mut rune_core::android_ffi::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
-    pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
+    pub(super) inspect: Option<crate::runtime::tooling_hooks::mobile_inspect::MobileInspectBridgeHandle>,
     #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test))]
     pub(super) inspect_intent: Option<String>,
     #[cfg(feature = "accessibility")]
@@ -230,6 +239,7 @@ impl Host {
             exclude_from_capture: false,
             pointer_icon: super::touch::POINTER_ICON_ARROW,
             back_gesture_intercept: false,
+            first_frame: first_frame::FirstFrameLatch::new(),
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -282,7 +292,7 @@ impl Host {
         unsafe {
             (**env)
                 .IsSameObject
-                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+                .is_some_and(|same| same(env, view.obj, view_obj) != rune_core::android_ffi::JNI_FALSE)
         }
     }
 
@@ -364,13 +374,20 @@ impl Host {
         let drained = self.stack.take_haptics();
         drop(drained);
         self.release_native_window();
+        self.reset_view_state_for_reattach();
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { clear_bound_targets(env) };
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// Resets per-bound-`RuneView` latched state when detaching or reattaching to a recreated
+    /// `RuneView` so toggles and `onFirstFramePresented` re-sync cleanly.
+    pub(super) fn reset_view_state_for_reattach(&mut self) {
         self.surface_translucent = false;
         self.exclude_from_capture = false;
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         self.back_gesture_intercept = false;
-        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-        unsafe { clear_bound_targets(env) };
-        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.first_frame.reset();
     }
 
     /// Returns a pending `RuneView.setExcludeFromCapture(boolean)` call when the combined capture
@@ -429,7 +446,7 @@ impl Host {
             self.native_window = ptr::null_mut();
             // SAFETY: `win` was acquired from `ANativeWindow_fromSurface` and any `wgpu::Surface`
             // referencing it has already been dropped via `surface.detach_surface()`.
-            unsafe { ndk_sys::ANativeWindow_release(win) };
+            unsafe { rune_core::android_ffi::ANativeWindow_release(win) };
         }
     }
 
@@ -658,9 +675,9 @@ pub(crate) fn notify_opened() {
 /// # Safety
 /// `env` must be the UI thread's valid `JNIEnv*` and `this` the live `RuneView` reference.
 pub(super) unsafe extern "system" fn native_clock_changed(
-    env: *mut jni_sys::JNIEnv,
-    this: jni_sys::jobject,
-    kind: jni_sys::jint,
+    env: *mut rune_core::android_ffi::JNIEnv,
+    this: rune_core::android_ffi::jobject,
+    kind: rune_core::android_ffi::jint,
 ) {
     super::bridge::jni_guard((), || {
         if this.is_null() {

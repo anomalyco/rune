@@ -1,6 +1,8 @@
 //! Text field placeholder, selection, caret placement, IME composition, spellcheck and
 //! read-only selectable text marks/selection.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 
 impl RuntimeCore {
@@ -57,14 +59,14 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime::paint) fn caret_rect_for_flow(
-        flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: parley::Affinity,
+        flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: crate::text::Affinity,
         style: Option<crate::CaretStyle>, origin: [f32; 2], r0: f32, tk: f32, s: f32, gliding: bool,
     ) -> [f32; 4] {
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let bb = flow.caret(byte, affinity, width_pt * s);
-        let line_h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) as f32 } else { spec.style.line_px() * s };
+        let line_h = if bb.y1 > bb.y0 { bb.y1 - bb.y0 } else { spec.style.line_px() * s };
         let glide_x = gliding.then(|| pixel_snap::text_glide(r0));
-        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0 as f32, bb.y0 as f32, line_h, tk, s, glide_x, style)
+        helpers::caret_pixel_rect(origin[0], origin[1], bb.x0, bb.y0, line_h, tk, s, glide_x, style)
     }
 
     /// Walks focused field primary/secondary selections and secondary carets for node `n`, invoking
@@ -102,13 +104,36 @@ impl RuntimeCore {
                         let (ca, cb) = (da.max(shown_a), db.min(shown_b));
                         if ca < cb { emit_range(flow, highlight, ca, cb); }
                     }
+                    if selected_ink.is_none() && let Some(c) = ink {
+                        selected_ink = Some((0, 0, c));
+                    }
                 } else if input_caret.is_some() {
                     let byte = e.display_index(sf).min(spec.display_str(Some(inp)).len());
-                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, crate::text::affinity_to_parley(aff), inp.caret_style, origin, r0, tk, s, gliding));
+                    extra_carets.push(Self::caret_rect_for_flow(flow, spec, byte, aff, inp.caret_style, origin, r0, tk, s, gliding));
                 }
             }
         }
         selected_ink
+    }
+
+    /// Whether display byte `cbyte` falls inside primary selection `(a, b)` or any non-empty
+    /// secondary (multi-caret) selection of `n`. Zero heap allocations.
+    #[inline]
+    pub(in crate::runtime::paint) fn byte_in_selected_ink(n: &Node, (a, b): (usize, usize), cbyte: usize) -> bool {
+        if (a..b).contains(&cbyte) {
+            return true;
+        }
+        let Some(inp) = n.input.as_deref() else { return false };
+        let e = &inp.edit;
+        e.has_extra_carets()
+            && e.preedit().is_none()
+            && e.secondary_carets().any(|(sa, sf, _)| {
+                if sa == sf {
+                    return false;
+                }
+                let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+                (da..db).contains(&cbyte)
+            })
     }
 
     pub(in crate::runtime::paint) fn field_misspelled_ranges(
@@ -187,7 +212,7 @@ impl RuntimeCore {
                     inp.caret_style,
                 ),
                 None => {
-                    let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, parley::Affinity::Downstream));
+                    let (byte, aff) = self.caret_browse_collapsed_on(i).unwrap_or((0, crate::text::Affinity::Downstream));
                     (
                         spec.cold.caret.unwrap_or(color),
                         crate::runtime::selection::blink::CaretFingerprint::for_browse(n.id, byte, aff),
@@ -233,8 +258,10 @@ impl RuntimeCore {
             let may_spellcheck = inp.spellcheck && !e.is_secure() && e.preedit().is_none();
             (n.id, need_placeholder, e.focused, need_sel_shown, may_spellcheck)
         };
+        let show_selection = !focused && need_sel_shown && self.input_shows_selection(i);
+        let draw_selection = focused || show_selection;
         let has_drop_caret = self.edit.text_drag.drop_caret().is_some();
-        if !need_placeholder && !focused && !has_drop_caret && !may_spellcheck {
+        if !need_placeholder && !draw_selection && !has_drop_caret && !may_spellcheck {
             return;
         }
         let departing = !self.motion.flights().is_empty() && self.field_departing(i, now);
@@ -313,8 +340,8 @@ impl RuntimeCore {
                 }
             }
         }
-        if focused {
-            let window_focused = self.caret_window_focused();
+        if draw_selection {
+            let window_focused = focused && self.caret_window_focused();
             let n = &self.tree.nodes[i];
             let (Some(laid), Some(inp)) = (&n.text_layout(), &n.input) else {
                 return;
@@ -332,7 +359,8 @@ impl RuntimeCore {
                 &mut self.paint.extra_carets_scratch,
             );
             if let Some((da, db, c)) = Self::collect_field_selections_and_carets(
-                n, shown_bytes, origin, r[0], tk, s, gliding, window_focused, input_caret,
+                n, shown_bytes, origin, r[0], tk, s, gliding, window_focused,
+                if focused { input_caret } else { None },
                 &mut leaf.caret, extra_carets,
                 |flow, highlight, sa, sb| {
                     selectable::push_field_selection(
@@ -345,16 +373,16 @@ impl RuntimeCore {
             // The composition's underline: thin under what's composed, thick under the
             // clause being converted, each clause a point short at both ends so clauses
             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
-            if e.preedit().is_some() {
+            if focused && e.preedit().is_some() {
                 let pa = e.display_preedit_start();
                 let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
-                        let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                        let (x0, x1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                         let inset = if !is_custom && x1 - x0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
-                        let rect = [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
+                        let rect = [x0 + inset, origin[1] + bb.y1 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
                         if rect[2] > 0.0 {
                             self.instances.push(rect_inst(rect, premul(color, o, srgb), 0.0, clip, fade));
                         }
@@ -396,7 +424,7 @@ impl RuntimeCore {
                         for (bb, baseline) in flow.range_boxes(pa, pb, false) {
                             // Its top a point under the baseline, as Chromium's.
                             let top = origin[1] + (baseline + s) * tk;
-                            let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
+                            let (x0, x1) = (origin[0] + bb.x0 * tk, origin[0] + bb.x1 * tk);
                             push_spelling_marker(&mut self.instances, x0, x1, top, s * tk, color, clip, fade);
                         }
                     }

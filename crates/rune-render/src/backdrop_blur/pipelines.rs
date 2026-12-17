@@ -30,7 +30,7 @@ pub(super) const ADD_BLEND: rune_gpu::BlendState = rune_gpu::BlendState {
 };
 
 fn composite_from_wgsl(device: &rune_gpu::Device, wgsl: &str) -> crate::dxbc::Shaders {
-    crate::dxbc::Shaders::from_wgsl(device, Some("backdrop blur composite"), wgsl)
+    crate::dxbc::Shaders::from_effect_wgsl(device, Some("backdrop blur composite"), wgsl)
 }
 
 fn make_composite_shaders(device: &rune_gpu::Device) -> (crate::dxbc::Shaders, bool) {
@@ -137,13 +137,11 @@ impl WarmedBackdropBlur {
                 let precompiled = None;
                 #[allow(clippy::unnecessary_literal_unwrap, reason = "off Windows there is no precompiled bytecode, so the option is a literal None")]
                 let (down, up) = precompiled.unwrap_or_else(|| {
-                    crate::dxbc::release_vulkan_ir_after(|| {
-                        let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
-                            label: Some("backdrop blur"),
-                            source: rune_gpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
-                        });
-                        (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
-                    })
+                    let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
+                        label: Some("backdrop blur"),
+                        source: rune_gpu::ShaderSource::Wgsl(BLUR_WGSL.into()),
+                    });
+                    (pass(&shader, &shader, "fs_down"), pass(&shader, &shader, "fs_up"))
                 });
                 let sampler = device.create_sampler(&rune_gpu::SamplerDescriptor {
                     label: Some("backdrop blur"),

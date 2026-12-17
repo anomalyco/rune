@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 
-use objc2_foundation::NSPoint;
+use rune_objc::foundation::NSObject;
+use rune_objc::NSPoint;
 
 use super::*;
 
@@ -8,7 +9,7 @@ struct FakeWindow {
     frame: Cell<NSRect>,
     content_min_size: Cell<NSSize>,
     content_max_size: Cell<NSSize>,
-    title: RefCell<Retained<NSString>>,
+    title: RefCell<NSString>,
     level: Cell<NSWindowLevel>,
     alpha_value: Cell<CGFloat>,
     collection_behavior: Cell<NSWindowCollectionBehavior>,
@@ -51,8 +52,8 @@ impl RestorableTarget for FakeWindow {
     fn set_content_min_size(&self, size: NSSize) { self.content_min_size.set(size); }
     fn content_max_size(&self) -> NSSize { self.content_max_size.get() }
     fn set_content_max_size(&self, size: NSSize) { self.content_max_size.set(size); }
-    fn title(&self) -> Retained<NSString> { self.title.borrow().clone() }
-    fn set_title(&self, title: &NSString) { *self.title.borrow_mut() = NSString::from_str(&title.to_string()); }
+    fn title(&self) -> NSString { self.title.borrow().clone() }
+    fn set_title(&self, title: &NSString) { *self.title.borrow_mut() = title.clone(); }
     fn level(&self) -> NSWindowLevel { self.level.get() }
     fn set_level(&self, level: NSWindowLevel) { self.level.set(level); }
     fn alpha_value(&self) -> CGFloat { self.alpha_value.get() }
@@ -67,35 +68,50 @@ impl RestorableTarget for FakeWindow {
             let val = NSString::from_str(ws);
             let key = NSString::from_str("NSWindowWorkspaceID");
             // SAFETY: `val` is an `NSString` (`NSSecureCoding`) and `coder` is valid for writing.
-            unsafe { coder.encodeObject_forKey(Some(val.as_ref()), &key) };
+            unsafe {
+                let _: () = msg_send![coder, encodeObject: val.as_objc_ptr(), forKey: key.as_objc_ptr()];
+            }
         }
         // Plain `NSObject` does not implement `NSCoding`; `ArchiverDelegate` must skip it
         // cleanly instead of raising `NSInvalidArgumentException`.
         let unencodable = NSObject::new();
         let skip_key = NSString::from_str("RuneUnencodableObject");
         // SAFETY: `coder` is valid for writing; the delegate filters non-coding objects to `nil`.
-        unsafe { coder.encodeObject_forKey(Some(unencodable.as_ref()), &skip_key) };
+        unsafe {
+            let _: () = msg_send![coder, encodeObject: unencodable.as_objc_ptr(), forKey: skip_key.as_objc_ptr()];
+        }
     }
 
     unsafe fn restore_restorable_state(&self, coder: &NSCoder) {
         self.restore_calls.set(self.restore_calls.get() + 1);
         let key = NSString::from_str("NSWindowWorkspaceID");
         // SAFETY: `coder` is a valid reading `NSCoder`; requesting `NSString` via secure decoding.
-        let decoded = unsafe { coder.decodeObjectOfClass_forKey(NSString::class(), &key) };
-        *self.workspace_id.borrow_mut() = decoded
-            .and_then(|obj| obj.downcast::<NSString>().ok())
-            .map(|s| s.to_string());
+        let decoded: *mut AnyObject = unsafe {
+            msg_send![coder, decodeObjectOfClass: class!(NSString), forKey: key.as_objc_ptr()]
+        };
+        *self.workspace_id.borrow_mut() = if decoded.is_null() {
+            None
+        } else {
+            // SAFETY: `decoded` is a non-null object; verify it is an `NSString` before reading.
+            let is_str: BOOL = unsafe { msg_send![decoded, isKindOfClass: class!(NSString)] };
+            from_objc_bool(is_str).then(|| {
+                // SAFETY: Confirmed `NSString` above, kept alive by the enclosing autorelease pool.
+                unsafe { NSString::read_ptr(decoded) }
+            })
+        };
 
         // When `archiver:willEncodeObject:` returns `nil`, `NSKeyedArchiver` encodes a `$null`
         // placeholder under the key (so `containsValueForKey:` is `true`), and decoding it
         // returns `nil` with no coder error.
         let skip_key = NSString::from_str("RuneUnencodableObject");
         // SAFETY: `coder` is a valid reading `NSCoder`; requesting a secure-coding class decodes
-        // `$null` cleanly to `None` without raising an error.
-        let skipped = unsafe { coder.decodeObjectOfClass_forKey(NSString::class(), &skip_key) };
+        // `$null` cleanly to `nil` without raising an error.
+        let skipped: *mut AnyObject = unsafe {
+            msg_send![coder, decodeObjectOfClass: class!(NSString), forKey: skip_key.as_objc_ptr()]
+        };
         // SAFETY: `coder` is a valid reading `NSCoder`.
-        let decode_error = unsafe { coder.error() };
-        self.saw_unencodable.set(skipped.is_some() || decode_error.is_some());
+        let decode_error: *mut AnyObject = unsafe { msg_send![coder, error] };
+        self.saw_unencodable.set(!skipped.is_null() || !decode_error.is_null());
 
         // Simulate AppKit overwriting window geometry and properties during `restoreStateWithCoder:`.
         self.frame.set(NSRect::new(NSPoint::new(-5000.0, -5000.0), NSSize::new(200.0, 150.0)));
@@ -195,12 +211,14 @@ fn restore_ignores_empty_corrupt_and_truncated_bytes() {
 
 #[test]
 fn archiver_filter_accepts_secure_coding_and_rejects_plain_nsobject() {
-    autoreleasepool(|_| {
-        let archiver = NSKeyedArchiver::initRequiringSecureCoding(NSKeyedArchiver::alloc(), true);
+    autoreleasepool(|| {
+        let archiver = NSKeyedArchiver::new_requiring_secure_coding(true);
         let valid = NSString::from_str("space-uuid-1");
         let plain = NSObject::new();
-        assert!(should_encode_object(&archiver, valid.as_ref()));
-        assert!(!should_encode_object(&archiver, plain.as_ref()));
-        archiver.finishEncoding();
+        // SAFETY: `valid` is a live toll-free bridged `NSString *`.
+        let valid_obj = unsafe { &*valid.as_objc_ptr() };
+        assert!(should_encode_object(&archiver, valid_obj));
+        assert!(!should_encode_object(&archiver, plain.as_any_object()));
+        archiver.finish_encoding();
     });
 }

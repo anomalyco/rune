@@ -9,6 +9,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     assert_eq!(def.max_side(), MAX_SIDE);
     assert_eq!(def.max_pixels(), MAX_PIXELS);
     assert_eq!(def.max_alloc(), MAX_ALLOC);
+    assert_eq!(def.max_encoded_bytes(), MAX_ALLOC);
     assert_eq!(def.stream_animations_over(), None);
     assert!(!def.first_frame_only());
     assert!(def.mips());
@@ -52,7 +53,8 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
     let clamped = ImageLimits::new()
         .with_max_side(u32::MAX)
         .with_max_pixels(u64::MAX)
-        .with_max_alloc(u64::MAX);
+        .with_max_alloc(u64::MAX)
+        .with_max_encoded_bytes(u64::MAX);
     assert_eq!(clamped, def);
 
     // Effective pixel budget takes the minimum of max_pixels, max_side^2, and max_alloc / 4.
@@ -70,9 +72,7 @@ fn image_limits_clamps_above_global_caps_and_computes_rav1d_limit() {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn image_cache_load_with_limits_enforces_budgets_and_isolates_cache_keys() {
-    let mut png_bytes = Vec::new();
-    let img = image::RgbaImage::from_pixel(32, 16, image::Rgba([20, 40, 60, 255]));
-    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+    let png_bytes = crate::test_fixtures::encode_png_solid(32, 16, [20, 40, 60, 255]);
 
     let cache = ImageCache::new(Arc::new(|| {}));
 
@@ -150,9 +150,8 @@ fn image_limits_source_limits_opt_in_commutativity_and_cache_keys() {
     assert_eq!(huge_src.rav1d_frame_size_limit(), Some(u32::MAX));
 }
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 mod first_frame_tests {
-    use std::io::Cursor;
     use std::sync::Arc;
 
     use crate::{ColorGamut, ImageCache, ImageLimits};
@@ -189,11 +188,7 @@ mod first_frame_tests {
     }
 
     fn encode_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
-        out.into_inner()
+        crate::test_fixtures::encode_png_solid(w, h, rgba)
     }
 
     fn fctl_chunk(seq: u32, w: u32, h: u32, x: u32, y: u32) -> Vec<u8> {
@@ -232,32 +227,22 @@ mod first_frame_tests {
     }
 
     fn encode_webp_vp8l_chunk(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
-        use image::ImageEncoder;
-        let mut still = Vec::new();
-        let enc = image::codecs::webp::WebPEncoder::new_lossless(&mut still);
-        enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8).unwrap();
+        let still = crate::test_fixtures::encode_webp_rgba(w, h, rgba, None);
         assert_eq!(&still[12..16], b"VP8L");
         still[12..].to_vec()
     }
 
     fn encode_test_gif() -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut enc = image::codecs::gif::GifEncoder::new(&mut out);
-        enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
-        let delay = image::Delay::from_numer_denom_ms(100, 1);
-        let mut f0 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 0, 0, 0]));
-        for y in 2..6 {
-            for x in 4..12 {
-                f0.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+        let mut f0 = vec![0u8; 16 * 8 * 4];
+        for y in 2..6usize {
+            for x in 4..12usize {
+                let i = (y * 16 + x) * 4;
+                f0[i..i + 4].copy_from_slice(&[255, 0, 0, 255]);
             }
         }
-        let f1 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 255, 0, 255]));
-        let f2 = image::RgbaImage::from_pixel(16, 8, image::Rgba([0, 0, 255, 255]));
-        enc.encode_frame(image::Frame::from_parts(f0, 0, 0, delay)).unwrap();
-        enc.encode_frame(image::Frame::from_parts(f1, 0, 0, delay)).unwrap();
-        enc.encode_frame(image::Frame::from_parts(f2, 0, 0, delay)).unwrap();
-        drop(enc);
-        out
+        let f1 = [0u8, 255, 0, 255].repeat(16 * 8);
+        let f2 = [0u8, 0, 255, 255].repeat(16 * 8);
+        crate::test_fixtures::encode_gif_frames(16, 8, &[(&f0, 100), (&f1, 100), (&f2, 100)], true)
     }
 
     fn encode_subrect_animated_webp() -> Vec<u8> {
@@ -474,4 +459,59 @@ mod first_frame_tests {
         assert_eq!(scaled_still_png.wait(), Ok([8, 4]));
         assert!(!scaled_still_png.is_animated());
     }
+}
+
+#[test]
+fn image_limits_max_encoded_bytes_default_clamp_and_hash_eq() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn std_hash(limits: ImageLimits) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        limits.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn key_hash(limits: ImageLimits) -> [u8; 32] {
+        let mut hasher = rune_core::blake3::Hasher::new();
+        crate::decode::hash_limits(&mut hasher, limits);
+        *hasher.finalize().as_bytes()
+    }
+
+    let def = ImageLimits::default();
+    assert_eq!(def.max_encoded_bytes(), MAX_ALLOC);
+    assert!(def.is_default());
+
+    let capped = ImageLimits::new().with_max_encoded_bytes(128);
+    assert_eq!(capped.max_encoded_bytes(), 128);
+    assert!(!capped.is_default());
+    assert_eq!(capped.for_source_decode().max_encoded_bytes(), 128);
+    assert_eq!(capped.for_probe().max_encoded_bytes(), 128);
+    assert_eq!(capped.for_web_scaled_preflight().max_encoded_bytes(), 128);
+    assert_ne!(capped, def);
+    assert_ne!(key_hash(capped), key_hash(def));
+
+    let same_capped = ImageLimits::new().with_max_encoded_bytes(128);
+    assert_eq!(capped, same_capped);
+    assert_eq!(std_hash(capped), std_hash(same_capped));
+    assert_eq!(key_hash(capped), key_hash(same_capped));
+
+    let zero = ImageLimits::new().with_max_encoded_bytes(0);
+    assert_eq!(zero.max_encoded_bytes(), 0);
+    assert!(!zero.is_default());
+    assert_ne!(zero, capped);
+    assert_ne!(key_hash(zero), key_hash(capped));
+
+    // Values at or above MAX_ALLOC clamp to MAX_ALLOC and match default.
+    let at_max = capped.with_max_encoded_bytes(MAX_ALLOC);
+    let over_max = ImageLimits::new().with_max_encoded_bytes(MAX_ALLOC.saturating_add(1));
+    let u64_max = ImageLimits::new().with_max_encoded_bytes(u64::MAX);
+    assert_eq!(at_max, def);
+    assert_eq!(over_max, def);
+    assert_eq!(u64_max, def);
+    assert!(at_max.is_default());
+    assert!(over_max.is_default());
+    assert!(u64_max.is_default());
+    assert_eq!(std_hash(over_max), std_hash(def));
+    assert_eq!(key_hash(over_max), key_hash(def));
 }

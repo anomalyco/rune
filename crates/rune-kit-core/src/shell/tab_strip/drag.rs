@@ -20,9 +20,12 @@ mod shift;
 pub(super) use drop_onto::{
     DEFAULT_DROP_ONTO_DWELL, DROP_ONTO_DRAGGED_OPACITY, DROP_ONTO_DRAGGED_SCALE, DROP_TARGET_BORDER_WIDTH,
     DROP_TARGET_FILL_ALPHA, cross_axis_contains, resolve_incoming_band_index, resolve_incoming_drop_onto,
-    step_incoming_dwell, validate_drop_onto,
+    step_incoming_dwell, validate_drop_onto, validate_group_reorder, validate_group_tear_out, validate_tab_reorder,
+    validate_tab_tear_out,
 };
 
+#[cfg(test)]
+pub(super) use drop_onto::{unit_partition_from_breaks, unpinned_units};
 use self::drop_onto::{DropOntoDwell, IncomingDwell, resolve_in_strip_drop_onto, step_in_strip_dwell};
 use self::incoming::Incoming;
 
@@ -109,13 +112,13 @@ impl Default for Gesture {
 
 #[derive(Clone, Debug, PartialEq)]
 enum PressTarget {
-    Tab { index: usize, pinned: bool, tab_pitch: f32 },
+    Tab { id: String, index: usize, pinned: bool, tab_pitch: f32 },
     Group { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum ActiveDrag {
-    Tab(TabDragMode),
+    Tab { id: String, mode: TabDragMode },
     Group(GroupDragActive),
 }
 
@@ -155,12 +158,16 @@ enum DropState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Grab {
     at: [f32; 2],
+    /// Press offset along the strip's logical axis from the grabbed tab's leading edge.
+    grab_along: f32,
     scrolled: f32,
     pitch: f32,
     /// Points the pointer travels before a press becomes a drag (matches `El::click_slop`).
     slop: f32,
     /// Crossed the runtime's click slop on either axis, so no `on_press` follows the release.
     past_slop: bool,
+    /// Horizontal strip laid out right-to-left (`!vertical && direction == Rtl`).
+    rtl_x: bool,
 }
 
 /// A torn-out tab or group: its layout rect in window points once reported, and whether it shows
@@ -252,17 +259,12 @@ impl Lane {
 
 pub(super) struct GroupReorderRelease {
     pub(super) id: String,
-    pub(super) from: Range<usize>,
     pub(super) to: usize,
-    pub(super) from_group: usize,
     pub(super) to_group: usize,
-    pub(super) tab_ids: Box<[String]>,
 }
 
 pub(super) struct GroupTearOutRelease {
     pub(super) id: String,
-    pub(super) range: Range<usize>,
-    pub(super) tab_ids: Box<[String]>,
     pub(super) offset: [f32; 2],
 }
 
@@ -271,10 +273,10 @@ pub(super) enum Release {
     None,
     /// A press that never became a drag.
     Click,
-    Reorder { from: usize, to: usize },
+    Reorder { to: usize },
     /// Latched drop-onto target tab ID, revalidated against the live strip snapshot on release.
     DropOnto(Box<str>),
-    TearOut { from: usize, offset: [f32; 2] },
+    TearOut { offset: [f32; 2] },
     GroupReorder(Box<GroupReorderRelease>),
     GroupTearOut(Box<GroupTearOutRelease>),
 }
@@ -319,7 +321,7 @@ impl TabDragState {
     }
     pub(super) fn report_rect(&mut self, rect: [f32; 4]) {
         if let Gesture::Dragging {
-            active: ActiveDrag::Tab(TabDragMode::TearOut { .. }) | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
+            active: ActiveDrag::Tab { mode: TabDragMode::TearOut { .. }, .. } | ActiveDrag::Group(GroupDragActive::TearOut { .. }),
             lifted,
             ..
         } = &mut self.gesture
@@ -347,24 +349,33 @@ impl TabDragState {
         self.grip().map_or([0.0; 2], |g| g.at)
     }
 
-    /// The press landed at `grab` in a tab, with the strip scrolled `scrolled` along itself.
-    pub(super) fn press(&mut self, lane: &Lane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false };
+    /// Whether the active gesture runs in a horizontal right-to-left strip.
+    pub(super) fn is_rtl_x(&self) -> bool {
+        self.grip().is_some_and(|g| g.rtl_x)
+    }
+
+    /// The press landed at `grab` in a tab (`grab_along` from its leading edge along the strip),
+    /// with the strip scrolled `scrolled` along itself.
+    pub(super) fn press(&mut self, id: &str, lane: &Lane, grab: [f32; 2], grab_along: f32, scrolled: f32, rtl_x: bool) {
+        let grab = Grab { at: grab, grab_along, scrolled, pitch: lane.pitch, slop: lane.slop, past_slop: false, rtl_x };
         self.gesture = Gesture::Pressed {
-            target: PressTarget::Tab { index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
+            target: PressTarget::Tab { id: id.to_owned(), index: lane.index, pinned: lane.pinned, tab_pitch: lane.pitch },
             grab,
         };
     }
 
     /// The press landed at `grab` in a group header, with the strip scrolled `scrolled` along itself.
-    pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32) {
-        let grab = Grab { at: grab, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false };
+    pub(super) fn press_group(&mut self, lane: &GroupLane, grab: [f32; 2], scrolled: f32, rtl_x: bool) {
+        let grab = Grab { at: grab, grab_along: 0.0, scrolled, pitch: lane.drag_span, slop: lane.slop, past_slop: false, rtl_x };
         self.gesture = Gesture::Pressed { target: PressTarget::Group { id: lane.id.clone() }, grab };
     }
 
     /// Records pointer travel `offset` since the press, to know whether the runtime will suppress
     /// the release's `on_press`.
     pub(super) fn note_travel(&mut self, offset: [f32; 2]) {
+        if !(offset[0].is_finite() && offset[1].is_finite()) {
+            return;
+        }
         match &mut self.gesture {
             Gesture::Pressed { grab, .. } | Gesture::Dragging { grab, .. } => {
                 if offset[0].abs() > grab.slop || offset[1].abs() > grab.slop {
@@ -385,7 +396,7 @@ impl TabDragState {
         matches!(
             self.gesture,
             Gesture::Dragging {
-                active: ActiveDrag::Tab(TabDragMode::Reorder { .. }) | ActiveDrag::Group(GroupDragActive::Reorder { .. }),
+                active: ActiveDrag::Tab { mode: TabDragMode::Reorder { .. }, .. } | ActiveDrag::Group(GroupDragActive::Reorder { .. }),
                 ..
             }
         )

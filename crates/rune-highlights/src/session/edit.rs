@@ -187,6 +187,10 @@ impl HighlightSession {
                         self.revision = self.revision.saturating_add(1);
                         if need_compact {
                             let current = self.text();
+                            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                            {
+                                self.web_gen_checked = crate::web_ready_generation();
+                            }
                             self.engine = init_engine(self.lang, &current);
                             match &self.engine {
                                 Engine::Live { line_count: clc, pending: cp, .. } => {
@@ -200,6 +204,21 @@ impl HighlightSession {
                                         line_changes: vec![LineChange {
                                             old_lines: 0..prev_lc,
                                             new_lines: 0..*clc,
+                                        }],
+                                    })
+                                }
+                                Engine::Auto(doc) => {
+                                    let clc = doc.line_count();
+                                    Ok(EditReport {
+                                        revision: self.revision,
+                                        changed: true,
+                                        previous_line_count: prev_lc,
+                                        line_count: clc,
+                                        pending: doc.is_pending(),
+                                        next_pending_line: doc.next_pending_line(),
+                                        line_changes: vec![LineChange {
+                                            old_lines: 0..prev_lc,
+                                            new_lines: 0..clc,
                                         }],
                                     })
                                 }
@@ -305,26 +324,17 @@ impl HighlightSession {
         match &mut self.engine {
             Engine::Auto(doc) => doc.locate_byte_pair(start, end),
             Engine::Plain(doc) => {
-                for (idx, l) in doc.lines.iter().enumerate() {
-                    if start_loc.is_none()
-                        && let Some(loc) =
-                            check_byte_in_line(idx, l.start, &doc.text[l.start..l.end], l.ending, start)?
-                    {
-                        start_loc = Some(loc);
-                    }
-                    if end_loc.is_none()
-                        && let Some(loc) =
-                            check_byte_in_line(idx, l.start, &doc.text[l.start..l.end], l.ending, end)?
-                    {
-                        end_loc = Some(loc);
-                        break;
-                    }
-                }
                 let total = doc.text.len();
-                Ok((
-                    start_loc.ok_or(EditError::ByteOutOfBounds { offset: start, len: total })?,
-                    end_loc.ok_or(EditError::ByteOutOfBounds { offset: end, len: total })?,
-                ))
+                let locate = |offset: usize| -> Result<ByteLoc, EditError> {
+                    let idx = doc.line_of_byte(offset);
+                    let l = doc
+                        .lines
+                        .get(idx)
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })?;
+                    check_byte_in_line(idx, l.start, &doc.text[l.start..l.end], l.ending, offset)?
+                        .ok_or(EditError::ByteOutOfBounds { offset, len: total })
+                };
+                Ok((locate(start)?, locate(end)?))
             }
             Engine::Live { wasm, line_count, byte_len, .. } => {
                 let mut line_start = 0usize;
@@ -499,6 +509,24 @@ pub(super) fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<
         }
     }
     Ok(())
+}
+
+/// Pushes a [`LineChange`] onto `changes`, coalescing into the preceding span whenever the
+/// pre-edit range overlaps or touches `last.old_lines.end`.
+pub(super) fn push_coalesced_line_change(
+    changes: &mut Vec<LineChange>,
+    old_lines: Range<usize>,
+    new_lines: Range<usize>,
+) {
+    if let Some(last) = changes.last_mut()
+        && old_lines.start <= last.old_lines.end
+    {
+        last.old_lines.end = last.old_lines.end.max(old_lines.end);
+        last.new_lines.start = last.new_lines.start.min(new_lines.start);
+        last.new_lines.end = last.new_lines.end.max(new_lines.end);
+    } else {
+        changes.push(LineChange { old_lines, new_lines });
+    }
 }
 
 /// Appends `gap` then `tail` to a merged edit's text. A still-borrowed text becomes one exact-size

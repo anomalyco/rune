@@ -97,9 +97,9 @@ pub(crate) fn flush_with(
 
 #[cfg(target_os = "ios")]
 mod uikit {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2::{msg_send, sel};
+    use std::ptr;
+
+    use rune_objc::{AnyObject, BOOL, Class, Retained, from_objc_bool, lookup_class, msg_send, sel};
 
     use super::{IMPACT_STYLE_COUNT, IosHapticKind, flush_with, impact_slot};
     use crate::Haptic;
@@ -188,7 +188,7 @@ mod uikit {
 
         unsafe fn selection_generator(&mut self, view: &AnyObject) -> Option<&AnyObject> {
             if self.selection.is_none() {
-                let cls = AnyClass::get(c"UISelectionFeedbackGenerator")?;
+                let cls = lookup_class(c"UISelectionFeedbackGenerator")?;
                 // SAFETY: main-thread UIKit class instantiation.
                 self.selection = unsafe { make_view_bound_or_new(cls, view) };
             }
@@ -197,7 +197,7 @@ mod uikit {
 
         unsafe fn notification_generator(&mut self, view: &AnyObject) -> Option<&AnyObject> {
             if self.notification.is_none() {
-                let cls = AnyClass::get(c"UINotificationFeedbackGenerator")?;
+                let cls = lookup_class(c"UINotificationFeedbackGenerator")?;
                 // SAFETY: main-thread UIKit class instantiation.
                 self.notification = unsafe { make_view_bound_or_new(cls, view) };
             }
@@ -211,19 +211,24 @@ mod uikit {
         ) -> Option<&AnyObject> {
             let idx = impact_slot(style)?;
             if self.impact[idx].is_none() {
-                let cls = AnyClass::get(c"UIImpactFeedbackGenerator")?;
+                let cls = lookup_class(c"UIImpactFeedbackGenerator")?;
                 // SAFETY: selector presence is checked before invoking the iOS 17.5+ factory.
                 let created: Option<Retained<AnyObject>> = unsafe {
-                    let has_for_view: bool = msg_send![
+                    let has_for_view: BOOL = msg_send![
                         cls,
                         respondsToSelector: sel!(feedbackGeneratorWithStyle:forView:)
                     ];
-                    if has_for_view {
-                        msg_send![cls, feedbackGeneratorWithStyle: style, forView: view]
+                    if from_objc_bool(has_for_view) {
+                        let raw: *mut AnyObject = msg_send![
+                            cls,
+                            feedbackGeneratorWithStyle: style,
+                            forView: ptr::from_ref(view)
+                        ];
+                        Retained::retain_raw(raw)
                     } else {
                         let allocated: *mut AnyObject = msg_send![cls, alloc];
                         let raw: *mut AnyObject = msg_send![allocated, initWithStyle: style];
-                        Retained::from_raw(raw)
+                        Retained::from_retained(raw)
                     }
                 };
                 self.impact[idx] = created;
@@ -233,18 +238,20 @@ mod uikit {
     }
 
     unsafe fn make_view_bound_or_new(
-        cls: &AnyClass,
+        cls: &Class,
         view: &AnyObject,
     ) -> Option<Retained<AnyObject>> {
         // SAFETY: selector presence is checked before invoking iOS 17.5+ `feedbackGeneratorForView:`.
         unsafe {
-            let has_for_view: bool =
+            let has_for_view: BOOL =
                 msg_send![cls, respondsToSelector: sel!(feedbackGeneratorForView:)];
-            if has_for_view {
-                msg_send![cls, feedbackGeneratorForView: view]
+            if from_objc_bool(has_for_view) {
+                let raw: *mut AnyObject =
+                    msg_send![cls, feedbackGeneratorForView: ptr::from_ref(view)];
+                Retained::retain_raw(raw)
             } else {
                 let raw: *mut AnyObject = msg_send![cls, new];
-                Retained::from_raw(raw)
+                Retained::from_retained(raw)
             }
         }
     }

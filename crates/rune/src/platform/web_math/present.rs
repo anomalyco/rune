@@ -467,6 +467,49 @@ pub(crate) fn classify_web_presented_record(input: WebPresentedRecordInput) -> W
     }
 }
 
+/// Pre-planning inputs for deciding whether `platform::web::gpu::prepare_gpu_frame` should
+/// short-circuit to whole-frame rendering before scanning instances for partial damage.
+///
+/// On `wasm32`, scroll-blit planning is compiled out and `AppleTbdr` rejects retained-damage
+/// allocation above `8 MiB`, so evaluating static whole-frame blockers and active scroll motion
+/// up front avoids running an O(N) damage diff whose result would be discarded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WebGpuDamageGate {
+    pub(crate) images_changed: bool,
+    pub(crate) has_surfaces: bool,
+    pub(crate) compositor_draws_own: bool,
+    pub(crate) gpu_whole_reason: Option<&'static str>,
+    pub(crate) force_whole_frames: bool,
+    pub(crate) supports_clear: bool,
+    pub(crate) size_cap_reason: Option<&'static str>,
+    pub(crate) scroll_active: bool,
+}
+
+/// Returns the highest-priority reason a web GPU frame must draw whole without running
+/// partial-damage planning, or `None` when loop-patching / partial-damage diffing may proceed.
+#[inline]
+pub(crate) const fn web_gpu_whole_damage_reason(gate: WebGpuDamageGate) -> Option<&'static str> {
+    if gate.images_changed {
+        Some("image")
+    } else if gate.has_surfaces {
+        Some("surface")
+    } else if gate.compositor_draws_own {
+        Some("compositor")
+    } else if let Some(why) = gate.gpu_whole_reason {
+        Some(why)
+    } else if gate.force_whole_frames {
+        Some("whole frames")
+    } else if !gate.supports_clear {
+        Some("translucent clear")
+    } else if let Some(why) = gate.size_cap_reason {
+        Some(why)
+    } else if gate.scroll_active {
+        Some("scrolling")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 #[path = "present_tests.rs"]
 mod tests;
@@ -476,3 +519,6 @@ mod loop_tests;
 #[cfg(test)]
 #[path = "text_fill_skip_tests.rs"]
 mod text_fill_skip_tests;
+#[cfg(test)]
+#[path = "present_damage_tests.rs"]
+mod present_damage_tests;

@@ -20,8 +20,15 @@ json = ["dep:serde", "dep:serde_json"]
 # work stays on 8 ms timer slices with `can_wait() == false` and `wait() == None`. No effect on
 # native targets.
 jspi = []
+# Unix (non-Apple/Android/Redox): first-party Wayland client runtime and offline-generated
+# 30-protocol bindings over `dlopen("libwayland-client.so.0")` (zero external protocol crates).
+wayland = []
+# Linux/BSD: minimal first-party X11 wire client over dlopen("libxcb.so.1"). Off by default so
+# Wayland-only and non-Linux builds compile zero X11 code.
+x11 = []
 
 [dependencies]
+rune-deflate = { workspace = true, default-features = false }
 rune-motion = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -30,14 +37,14 @@ serde_json = { workspace = true, optional = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Time"] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
+rune-time = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = ["Storage", "Window"] }
-web-time = "1"
 
 [[test]]
 name = "handoff_scrub"

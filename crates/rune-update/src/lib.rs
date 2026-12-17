@@ -9,7 +9,7 @@
 //! - [`handoff`]: pure cross-OS `--apply-update` supervisor state machines parameterized over linear resources.
 //! - [`feed`]: built-in update feed adapters (`StaticJsonFeed`, `GitHubReleasesFeed`, `ElectronYamlFeed`, `AnomalyFeed`).
 //! - [`trust`]: canonical domain-separated Ed25519 signature verification, key rotation, and monotonic `sequence` checks.
-//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `ureq`/`rustls` backend.
+//! - [`transport`]: HTTP transport abstraction, streaming [`transport::VerifiedBodyReader`], and optional `rune-http` + OS-native TLS backend.
 //! - [`store`], [`hooks`], [`config`], [`service`]: persistence, host hooks, configuration, and off-UI service runner.
 //! - [`fault`]: zero-cost deterministic fault-injection plan/ledger under `test-hooks`.
 //! - [`tx`]: persistent install locking and transactional bundle swap skeleton.
@@ -19,6 +19,11 @@
 
 #[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(all(
+    feature = "ed25519",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod ed25519;
 #[cfg(feature = "runtime")]
 pub mod fault;
 #[cfg(feature = "runtime")]

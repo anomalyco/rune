@@ -156,8 +156,8 @@ fn offset_at(secs: i64) -> Option<i32> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn offset_at(secs: i64) -> Option<i32> {
-    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows_sys::Win32::System::Time::{
+    use rune_win32::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use rune_win32::Win32::System::Time::{
         DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
         SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID,
     };

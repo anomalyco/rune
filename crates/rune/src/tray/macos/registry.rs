@@ -8,8 +8,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use objc2::{DefinedClass, MainThreadMarker, rc::Retained, runtime::ProtocolObject};
-use objc2_app_kit::NSMenu;
+use rune_objc::Retained;
+use rune_objc::app_kit::NSMenu;
+use rune_objc::foundation::NSThread;
 
 use super::super::{TrayError, primary_click_opens_menu};
 use super::menu::{clear_menu_targets, make_image};
@@ -25,7 +26,6 @@ thread_local! {
     pub(super) static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
 }
 
-#[allow(clippy::type_complexity)]
 pub(super) fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {
     ITEMS
         .try_with(|map| map.borrow().get(&id).map(|live| (live.host.clone(), live.model.clone())))
@@ -33,7 +33,6 @@ pub(super) fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<M
         .flatten()
 }
 
-#[allow(clippy::type_complexity)]
 fn live_entry_with_target(
     id: u64,
 ) -> Option<(Rc<dyn StatusItemHost>, Retained<ButtonTarget>, Arc<Mutex<Model>>)> {
@@ -50,12 +49,13 @@ fn live_entry_with_target(
 fn detach_attached_menu(target: &ButtonTarget) {
     let detached = target.ivars().attached_menu.borrow_mut().take();
     if let Some((menu, _)) = detached {
-        menu.setDelegate(None);
+        // SAFETY: clearing the menu's delegate on the main thread before dropping `target`.
+        unsafe { menu.set_delegate(None) };
         clear_menu_targets(&menu);
     }
 }
 
-pub(super) fn apply_menu(id: u64, mtm: MainThreadMarker) {
+pub(super) fn apply_menu(id: u64) {
     let Some((host, target, model)) = live_entry_with_target(id) else { return };
     let should_attach = {
         let m = model.lock().unwrap_or_else(|e| e.into_inner());
@@ -65,10 +65,13 @@ pub(super) fn apply_menu(id: u64, mtm: MainThreadMarker) {
     if should_attach {
         let mut slot = ivars.attached_menu.borrow_mut();
         if slot.is_none() {
-            let menu = NSMenu::new(mtm);
-            menu.setAutoenablesItems(false);
+            // SAFETY: `apply_menu` is only invoked on the macOS main thread.
+            let menu = unsafe { NSMenu::new() };
+            menu.set_autoenables_items(false);
             crate::native_menu::set_layout_direction(&menu);
-            menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+            // SAFETY: `ButtonTarget` conforms to `NSMenuDelegate` (`menuNeedsUpdate:`,
+            // `menuDidClose:`) and stays retained in `ITEMS` until `detach_attached_menu` clears it.
+            unsafe { menu.set_delegate(Some(target.as_any_object())) };
             *slot = Some((menu.clone(), None));
             drop(slot);
             host.set_menu(Some(&menu));
@@ -109,15 +112,15 @@ pub(super) fn reapply_highlight(id: u64) {
     }
 }
 
-pub(super) fn apply_title(id: u64, mtm: MainThreadMarker) {
+pub(super) fn apply_title(id: u64) {
     let Some((host, model)) = live_entry(id) else { return };
     let title = model.lock().unwrap_or_else(|e| e.into_inner()).title.clone();
     host.set_title(&title);
     reapply_highlight(id);
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect();
 }
 
-pub(super) fn apply_icon(id: u64, mtm: MainThreadMarker) -> Result<(), TrayError> {
+pub(super) fn apply_icon(id: u64) -> Result<(), TrayError> {
     let Some((host, model)) = live_entry(id) else { return Ok(()) };
     let (icon, thickness, label) = {
         let m = model.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,13 +129,13 @@ pub(super) fn apply_icon(id: u64, mtm: MainThreadMarker) -> Result<(), TrayError
     let image = make_image(&icon, thickness, &label)?;
     host.set_image(&image);
     reapply_highlight(id);
-    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
+    model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect();
     Ok(())
 }
 
-pub(super) fn refresh_rect(id: u64, mtm: MainThreadMarker) -> Option<[i32; 4]> {
+pub(super) fn refresh_rect(id: u64) -> Option<[i32; 4]> {
     let (host, model) = live_entry(id)?;
-    let rect = host.screen_rect(mtm);
+    let rect = host.screen_rect();
     model.lock().unwrap_or_else(|e| e.into_inner()).rect = rect;
     rect
 }
@@ -148,14 +151,15 @@ pub(super) fn remove_item(id: u64) {
 }
 
 pub(super) fn remove_all_on_main() {
-    let ids: Vec<u64> = ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
+    let ids: Vec<u64> =
+        ITEMS.try_with(|map| map.borrow().keys().copied().collect()).unwrap_or_default();
     for id in ids {
         remove_item(id);
     }
 }
 
 pub(in crate::tray) fn remove_all() {
-    if MainThreadMarker::new().is_some() {
+    if NSThread::is_main_thread() {
         remove_all_on_main();
     } else {
         crate::platform::main_queue::on_main(remove_all_on_main);

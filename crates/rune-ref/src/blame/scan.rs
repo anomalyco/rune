@@ -187,10 +187,10 @@ impl Scene {
                     } else {
                         let edge = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
                         [
-                            edge(libm::floorf(p.clip[0]), self.width).max(scissor[0]),
-                            edge(libm::floorf(p.clip[1]), self.height).max(scissor[1]),
-                            edge(libm::ceilf(p.clip[2]), self.width).min(scissor[2]),
-                            edge(libm::ceilf(p.clip[3]), self.height).min(scissor[3]),
+                            edge(rune_libm::floorf(p.clip[0]), self.width).max(scissor[0]),
+                            edge(rune_libm::floorf(p.clip[1]), self.height).max(scissor[1]),
+                            edge(rune_libm::ceilf(p.clip[2]), self.width).min(scissor[2]),
+                            edge(rune_libm::ceilf(p.clip[3]), self.height).min(scissor[3]),
                         ]
                     };
                     if x < sub_scissor[0]

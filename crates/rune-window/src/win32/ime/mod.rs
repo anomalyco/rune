@@ -1,20 +1,27 @@
 //! IMM32 CJK composition reading, UTF-16 -> UTF-8 caret mapping, and candidate window anchoring.
 
 pub(crate) mod candidate;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
+use std::mem;
 use std::os::windows::ffi::OsStringExt;
+use std::ptr;
+use std::sync::Mutex;
 
-use windows::Win32::Foundation::{HWND, LPARAM};
-use windows::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
-    GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT, IME_COMPOSITION_STRING,
-    ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
-    ImmSetCandidateWindow, ImmSetCompositionWindow,
+use rune_win32::Win32::Foundation::{HWND, LPARAM};
+use rune_win32::Win32::UI::Input::Ime::{
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, IACE_CHILDREN, IACE_DEFAULT,
+    IME_COMPOSITION_STRING, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext,
+    ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+    NI_COMPOSITIONSTR,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use rune_win32::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
 
 use crate::dpi::{Position, Size};
 use crate::event::{Ime, WindowEvent};
@@ -24,7 +31,9 @@ use self::candidate::{
     CandidateWindowState, build_candidate_form, build_composition_form, candidate_area_rect,
     candidate_indices,
 };
-use super::state::ImeState;
+use super::hooks;
+use super::hwnd_to_window_id;
+use super::state::{ImeState, WindowState};
 use super::wndproc::WindowData;
 
 thread_local! {
@@ -34,7 +43,7 @@ thread_local! {
 
 /// `WM_IME_COMPOSITION` `lParam` flags signaling a preedit text, caret, attribute, or clause update.
 pub(crate) const WM_IME_COMPOSITION_PREEDIT_FLAGS: u32 =
-    GCS_COMPSTR.0 | GCS_CURSORPOS.0 | GCS_COMPATTR.0 | GCS_COMPCLAUSE.0;
+    GCS_COMPSTR | GCS_CURSORPOS | GCS_COMPATTR | GCS_COMPCLAUSE;
 
 /// RAII handle to a window's IMM32 input context (`HIMC`).
 pub(crate) struct ImeContext {
@@ -73,7 +82,7 @@ impl ImeContext {
 
     unsafe fn get_composition_cursor(&self, text: &str) -> Option<usize> {
         // SAFETY: `self.himc` is a live context handle owned by `self`.
-        let cursor = unsafe { ImmGetCompositionStringW(self.himc, GCS_CURSORPOS, None, 0) };
+        let cursor = unsafe { ImmGetCompositionStringW(self.himc, GCS_CURSORPOS, ptr::null_mut(), 0) };
         cursor_utf16_to_utf8_byte(text, cursor)
     }
 
@@ -92,7 +101,7 @@ impl ImeContext {
 
     unsafe fn get_composition_data(&self, mode: IME_COMPOSITION_STRING) -> Option<Vec<u8>> {
         // SAFETY: querying byte size with `None` buffer and `0` length.
-        let size = match unsafe { ImmGetCompositionStringW(self.himc, mode, None, 0) } {
+        let size = match unsafe { ImmGetCompositionStringW(self.himc, mode, ptr::null_mut(), 0) } {
             0 => return Some(Vec::new()),
             size if size < 0 => return None,
             size => size,
@@ -103,7 +112,7 @@ impl ImeContext {
             ImmGetCompositionStringW(
                 self.himc,
                 mode,
-                Some(buf.as_mut_ptr().cast::<c_void>()),
+                buf.as_mut_ptr().cast::<c_void>(),
                 size as u32,
             )
         };
@@ -122,18 +131,18 @@ impl ImeContext {
         if !unsafe { Self::system_has_ime() } {
             return;
         }
-        let mask = if !self.hwnd.0.is_null() {
+        let mask = if !self.hwnd.is_null() {
             CANDIDATE_STATES.with(|states| {
                 states
                     .borrow_mut()
-                    .entry(self.hwnd.0 as isize)
+                    .entry(self.hwnd as isize)
                     .or_default()
                     .set_cursor_area(spot, size)
             })
         } else {
             1
         };
-        if self.himc.0.is_null() {
+        if self.himc.is_null() {
             return;
         }
         let rc_area = candidate_area_rect(spot, size, scale_factor);
@@ -156,12 +165,12 @@ impl ImeContext {
         lparam: isize,
         scale_factor: f64,
     ) {
-        if hwnd.0.is_null() {
+        if hwnd.is_null() {
             return;
         }
         let refresh = CANDIDATE_STATES.with(|states| {
             let mut map = states.borrow_mut();
-            map.entry(hwnd.0 as isize).or_default().on_ime_notify(command, lparam)
+            map.entry(hwnd as isize).or_default().on_ime_notify(command, lparam)
         });
         let Some(((spot, size), mask)) = refresh else { return };
         // SAFETY: standard Win32 IMM availability check.
@@ -170,7 +179,7 @@ impl ImeContext {
         }
         // SAFETY: `hwnd` is a live window on this UI thread.
         let ctx = unsafe { Self::current(hwnd) };
-        if ctx.himc.0.is_null() {
+        if ctx.himc.is_null() {
             return;
         }
         let rc_area = candidate_area_rect(spot, size, scale_factor);
@@ -182,29 +191,29 @@ impl ImeContext {
     }
 
     pub(crate) fn on_end_composition(hwnd: HWND) {
-        if hwnd.0.is_null() {
+        if hwnd.is_null() {
             return;
         }
         CANDIDATE_STATES.with(|states| {
-            if let Some(state) = states.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            if let Some(state) = states.borrow_mut().get_mut(&(hwnd as isize)) {
                 state.on_end_composition();
             }
         });
     }
 
     pub(crate) fn remove_window_state(hwnd: HWND) {
-        if hwnd.0.is_null() {
+        if hwnd.is_null() {
             return;
         }
         CANDIDATE_STATES.with(|states| {
-            states.borrow_mut().remove(&(hwnd.0 as isize));
+            states.borrow_mut().remove(&(hwnd as isize));
         });
     }
 
     pub(crate) unsafe fn set_ime_allowed(hwnd: HWND, allowed: bool) {
-        if !allowed && !hwnd.0.is_null() {
+        if !allowed && !hwnd.is_null() {
             CANDIDATE_STATES.with(|states| {
-                if let Some(state) = states.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                if let Some(state) = states.borrow_mut().get_mut(&(hwnd as isize)) {
                     state.on_ime_allowed(false);
                 }
             });
@@ -215,7 +224,58 @@ impl ImeContext {
         }
         let flags = if allowed { IACE_DEFAULT } else { IACE_CHILDREN };
         // SAFETY: associates or disassociates the default IMM32 context on `hwnd`.
-        crate::win32::ignore(unsafe { ImmAssociateContextEx(hwnd, HIMC::default(), flags) });
+        crate::win32::ignore(unsafe { ImmAssociateContextEx(hwnd, ptr::null_mut(), flags) });
+    }
+
+    /// Applies an `ime_allowed` change on the UI thread, cancelling and detaching any active
+    /// IMM32 composition when disabling and emitting teardown [`Ime`] events without holding
+    /// `state`.
+    ///
+    /// # Safety
+    /// Must be called on the UI thread owning `hwnd` (or with a null `hwnd`).
+    pub(crate) unsafe fn apply_set_ime_allowed(
+        hwnd: HWND,
+        allowed: bool,
+        state: &Mutex<WindowState>,
+    ) {
+        if allowed {
+            state.lock().unwrap_or_else(|e| e.into_inner()).ime_allowed = true;
+            // SAFETY: associates the default IMM32 context on `hwnd` on the UI thread.
+            unsafe { Self::set_ime_allowed(hwnd, true) };
+            return;
+        }
+
+        // SAFETY: standard Win32 IMM availability and focus checks on the UI thread.
+        if !hwnd.is_null() && unsafe { Self::system_has_ime() && GetFocus() == hwnd } {
+            // SAFETY: `hwnd` is a live focused window on this UI thread.
+            let himc = unsafe { ImmGetContext(hwnd) };
+            if !himc.is_null() {
+                // SAFETY: cancels any in-flight composition string before detaching `himc`.
+                crate::win32::ignore(unsafe {
+                    ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0)
+                });
+                // SAFETY: balances `ImmGetContext(hwnd)` above before detaching.
+                crate::win32::ignore(unsafe { ImmReleaseContext(hwnd, himc) });
+            }
+        }
+        // SAFETY: clears cached candidate state and detaches the default IMM32 context on `hwnd`.
+        unsafe { Self::set_ime_allowed(hwnd, false) };
+
+        let prev = {
+            let mut ws = state.lock().unwrap_or_else(|e| e.into_inner());
+            ws.ime_allowed = false;
+            mem::replace(&mut ws.ime_state, ImeState::Disabled)
+        };
+        if prev == ImeState::Disabled || hwnd.is_null() {
+            return;
+        }
+        let window_id = hwnd_to_window_id(hwnd);
+        crate::win32::ignore(hooks::with_live_window(hwnd as isize, |wd| {
+            if prev == ImeState::Preedit {
+                wd.send_window_event(window_id, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
+            }
+            wd.send_window_event(window_id, WindowEvent::Ime(Ime::Disabled));
+        }));
     }
 
     unsafe fn system_has_ime() -> bool {
@@ -226,7 +286,7 @@ impl ImeContext {
 
 impl Drop for ImeContext {
     fn drop(&mut self) {
-        if !self.himc.0.is_null() {
+        if !self.himc.is_null() {
             // SAFETY: releases the context obtained via `ImmGetContext`.
             crate::win32::ignore(unsafe { ImmReleaseContext(self.hwnd, self.himc) });
         }
@@ -245,14 +305,14 @@ pub(crate) unsafe fn handle_ime_composition(
         w.ime_allowed && w.ime_state != ImeState::Disabled
     };
     if !active { return; }
-    if lparam.0 == 0 {
+    if lparam == 0 {
         userdata.send_window_event(window_id, WindowEvent::Ime(Ime::Preedit(String::new(), None)));
         return;
     }
     // SAFETY: `window` is a live HWND receiving `WM_IME_COMPOSITION` on the UI thread.
     let ctx = unsafe { ImeContext::current(window) };
     let mut committed = false;
-    if (lparam.0 as u32 & GCS_RESULTSTR.0) != 0 {
+    if (lparam as u32 & GCS_RESULTSTR) != 0 {
         // SAFETY: `ctx` holds a valid IMM32 context for `window`.
         if let Some(text) = unsafe { ctx.get_composed_text() } {
             committed = true;
@@ -261,10 +321,10 @@ pub(crate) unsafe fn handle_ime_composition(
             userdata.send_window_event(window_id, WindowEvent::Ime(Ime::Commit(text)));
         }
     }
-    if has_preedit_update_flags(lparam.0) {
+    if has_preedit_update_flags(lparam) {
         // SAFETY: `ctx` holds a valid IMM32 context for `window`.
         if let Some((text, first, last)) = unsafe { ctx.get_composing_text_and_cursor() } {
-            if should_emit_preedit(lparam.0, committed, text.is_empty()) {
+            if should_emit_preedit(lparam, committed, text.is_empty()) {
                 userdata.window_state_lock().ime_state = ImeState::Preedit;
                 let range = first.map(|f| (f, last.unwrap_or(f)));
                 userdata.send_window_event(window_id, WindowEvent::Ime(Ime::Preedit(text, range)));
@@ -281,7 +341,7 @@ pub(crate) const fn has_preedit_update_flags(lparam: isize) -> bool {
 
 /// Returns whether a queried composition string should emit `Ime::Preedit`.
 pub(crate) const fn should_emit_preedit(lparam: isize, committed: bool, text_empty: bool) -> bool {
-    !text_empty || (!committed && (lparam as u32 & GCS_COMPSTR.0) != 0)
+    !text_empty || (!committed && (lparam as u32 & GCS_COMPSTR) != 0)
 }
 
 /// Converts a Windows `GCS_CURSORPOS` UTF-16 code-unit offset into a valid UTF-8 byte index in

@@ -2,23 +2,24 @@
 
 use std::ffi::c_void;
 use std::mem;
+use std::ptr;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::Controls::SetWindowTheme;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW;
+use rune_win32::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use rune_win32::Win32::UI::Controls::SetWindowTheme;
+use rune_win32::Win32::UI::WindowsAndMessaging::{
+    SPI_GETHIGHCONTRAST, SystemParametersInfoW,
 };
-use windows::core::{BOOL, PCWSTR};
+use rune_win32::core::BOOL;
 
 use crate::window::Theme;
 
 use super::dll::{self, WCA_USEDARKMODECOLORS, WindowCompositionAttribData};
 use super::encode_wide;
 
-fn win10_build_version() -> Option<u32> {
+pub(crate) fn win10_build_version() -> Option<u32> {
     static BUILD: OnceLock<Option<u32>> = OnceLock::new();
     *BUILD.get_or_init(|| {
         let rtl_get_version = dll::rtl_get_version()?;
@@ -28,7 +29,7 @@ fn win10_build_version() -> Option<u32> {
         };
         // SAFETY: `vi.dwOSVersionInfoSize` is set to `size_of::<OSVERSIONINFOW>()`.
         let status = unsafe { rtl_get_version(&mut vi) };
-        (status.0 >= 0 && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0)
+        (status >= 0 && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0)
             .then_some(vi.dwBuildNumber)
     })
 }
@@ -64,7 +65,7 @@ pub(crate) fn try_theme(hwnd: HWND, preferred_theme: Option<Theme>) -> Theme {
             Theme::Light => light_theme_name(),
         };
         // SAFETY: `hwnd` is a valid window handle and `name` is NUL-terminated UTF-16.
-        let ok = unsafe { SetWindowTheme(hwnd, PCWSTR(name.as_ptr()), PCWSTR::null()) }.is_ok();
+        let ok = unsafe { SetWindowTheme(hwnd, name.as_ptr(), ptr::null()) } >= 0;
         if ok && set_dark_mode_for_window(hwnd, is_dark) {
             return theme;
         }
@@ -76,19 +77,27 @@ fn set_dark_mode_for_window(hwnd: HWND, is_dark_mode: bool) -> bool {
     let Some(set_attr) = dll::set_window_composition_attribute() else {
         return false;
     };
-    let mut dark_bool = BOOL::from(is_dark_mode);
+    let mut dark_bool: BOOL = i32::from(is_dark_mode);
     let mut data = WindowCompositionAttribData {
         Attrib: WCA_USEDARKMODECOLORS,
         pvData: (&raw mut dark_bool).cast::<c_void>(),
         cbData: mem::size_of_val(&dark_bool),
     };
     // SAFETY: `data` points to `dark_bool` for the duration of the synchronous Win32 call.
-    unsafe { set_attr(hwnd, &mut data) }.as_bool()
+    unsafe { set_attr(hwnd, &mut data) != 0 }
 }
 
 /// Returns whether applications should use Windows dark mode right now.
 pub(crate) fn should_use_dark_mode() -> bool {
     should_apps_use_dark_mode() && !is_high_contrast()
+}
+
+/// Decodes the raw byte returned in `AL` by `uxtheme.dll` ordinal 132 (`ShouldAppsUseDarkMode`).
+///
+/// Only bit 0 encodes dark mode; bits 1..=7 may be unmasked.
+#[inline]
+pub(crate) const fn decode_should_apps_use_dark_mode(raw: u8) -> bool {
+    (raw & 1) != 0
 }
 
 fn should_apps_use_dark_mode() -> bool {
@@ -97,8 +106,9 @@ fn should_apps_use_dark_mode() -> bool {
     }
     dll::should_apps_use_dark_mode_fn()
         .map(|f| {
-            // SAFETY: `uxtheme.dll` ordinal 132 takes no arguments on Win10 >= 17763.
-            unsafe { f() }
+            // SAFETY: `uxtheme.dll` ordinal 132 takes no arguments on Win10 >= 17763 and returns
+            // a raw byte in `AL` (reading `u8` avoids Rust `bool` validity UB on bits 1..=7).
+            decode_should_apps_use_dark_mode(unsafe { f() })
         })
         .unwrap_or(false)
 }
@@ -113,10 +123,14 @@ fn is_high_contrast() -> bool {
         SystemParametersInfoW(
             SPI_GETHIGHCONTRAST,
             mem::size_of_val(&hc) as u32,
-            Some((&raw mut hc).cast::<c_void>()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            (&raw mut hc).cast::<c_void>(),
+            0,
         )
     }
-    .is_ok();
-    ok && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+    != 0;
+    ok && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
 }
+
+#[cfg(test)]
+#[path = "dark_mode_tests.rs"]
+mod tests;

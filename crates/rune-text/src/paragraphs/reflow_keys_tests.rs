@@ -76,11 +76,11 @@ fn relayout(
     pl
 }
 
-fn glyph_bits(l: &Layout<Ink>) -> Vec<u32> {
+fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(run) = item {
+            if let crate::PositionedItem::GlyphRun(run) = item {
                 out.extend(run.positioned_glyphs().flat_map(|g| [g.id, g.x.to_bits(), g.y.to_bits()]));
             }
         }
@@ -103,7 +103,7 @@ fn snapshot_digest(pl: &ParagraphLayout, indices: &[usize]) -> SnapshotDigest {
     let sampled = indices
         .iter()
         .map(|&i| {
-            let p = &pl.paragraphs[i];
+            let p = pl.paragraph(i).unwrap();
             (
                 p.start,
                 p.end,
@@ -136,7 +136,7 @@ fn assert_prefill_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: pre-fill width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: pre-fill full_width");
     assert_eq!(inc.total_visual_lines(), cold.total_visual_lines(), "{label}: pre-fill visual lines");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: pre-fill para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: pre-fill para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: pre-fill para {i} y_frac");
@@ -164,7 +164,7 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
             "{label}: placed widget {i}"
         );
     }
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -178,15 +178,15 @@ fn assert_full_parity(inc: &ParagraphLayout, cold: &ParagraphLayout, sample_byte
     }
     let (fi, fc) = (TextFlow::Paragraphs(inc), TextFlow::Paragraphs(cold));
     for &at in sample_bytes {
-        let ci = fi.caret(at, parley::layout::Affinity::Downstream, 2.0);
-        let cc = fc.caret(at, parley::layout::Affinity::Downstream, 2.0);
+        let ci = fi.caret(at, crate::Affinity::Downstream, 2.0);
+        let cc = fc.caret(at, crate::Affinity::Downstream, 2.0);
         assert_eq!(
             (ci.x0.to_bits(), ci.y0.to_bits(), ci.x1.to_bits(), ci.y1.to_bits()),
             (cc.x0.to_bits(), cc.y0.to_bits(), cc.x1.to_bits(), cc.y1.to_bits()),
             "{label}: caret at {at}"
         );
-        let mid_x = ((ci.x0 + ci.x1) * 0.5) as f32;
-        let mid_y = ((ci.y0 + ci.y1) * 0.5) as f32;
+        let mid_x = (ci.x0 + ci.x1) * 0.5;
+        let mid_y = (ci.y0 + ci.y1) * 0.5;
         let hi = fi.hit(mid_x, mid_y);
         let hc = fc.hit(mid_x, mid_y);
         assert_eq!((hi.index, hi.side, hi.before), (hc.index, hc.side, hc.before), "{label}: hit at {at}");
@@ -232,7 +232,7 @@ fn width_reflow_of_blank_separated_note_stages_only_last_record_and_preserves_he
                 let _ = layout::take_staged_found_stats();
                 let next = relayout(&mut ts, &spec, true, scale, next_w, Alignment::Start, cur, use_owned, &label);
                 let (staged_len, staged_cap) = layout::take_staged_found_stats();
-                assert_eq!(staged_len, 1, "{label}: unchanged reflow must stage only the last record");
+                assert_eq!(staged_len, 0, "{label}: unchanged reflow must stage 0 records");
                 assert!(staged_cap <= 8, "{label}: staged Vec capacity ({staged_cap}) must stay <= 8");
                 assert_eq!(snapshot_digest(&held, &digest_indices), held_before, "{label}: held snapshot must remain bit-exact");
                 if settled {
@@ -273,7 +273,7 @@ fn hebrew_rtl_head_flow_and_direction_flip_suffix_rekey_preserve_prefill_eager_w
         let _ = layout::take_staged_found_stats();
         let pl1 = relayout(&mut ts, &spec0, true, scale, Some(200.0), Alignment::Start, pl0, false, "rtl-head-resize");
         let (staged_len, staged_cap) = layout::take_staged_found_stats();
-        assert_eq!(staged_len, 1, "unchanged Hebrew note resize must stage only the trailing neutral line");
+        assert_eq!(staged_len, 0, "unchanged Hebrew note resize must stage 0 records");
         assert!(staged_cap <= 8, "staged capacity ({staged_cap}) must stay <= 8");
         assert_eq!(pl1.paragraphs[19].flow(), Flow::Rtl, "trailing neutral line must inherit head_flow == Flow::Rtl");
         assert_full_parity(&drain_isolated(&pl1), &cold_drained(&spec0, true, scale, Some(200.0), Alignment::Start), &samples0, "rtl-head-resize");
@@ -461,12 +461,12 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let initial_runs = pl0.paragraphs.iter().filter(|p| !p.is_shaped() && p.is_run()).count();
     assert_eq!(initial_runs, 3, "1,200 lines must produce 3 waiting runs (RUN_LINES = 512)");
 
-    // 1. Fitting narrow (520 -> 460): streams head/tail with 1 staged record and 0 run rescans.
+    // 1. Fitting narrow (520 -> 460): streams head/tail with 0 staged records and 0 run rescans.
     let _ = layout::take_staged_found_stats();
     let _ = layout::take_rebreak_run_rescans();
     let mut pl1 = relayout(&mut ts, &spec0, true, scale, Some(460.0), Alignment::Start, pl0, false, "fit-460");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "fit-460 must stage only the last record");
+    assert_eq!(staged_len, 0, "fit-460 must stage 0 records");
     assert!(staged_cap <= 8, "fit-460 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), 0, "fit-460 must skip all 3 waiting runs");
     assert_prefill_parity(&pl1, &cold_raw(&spec0, true, scale, Some(460.0), Alignment::Start), "fit-460");
@@ -479,7 +479,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let _ = layout::take_rebreak_run_rescans();
     let pl2 = relayout(&mut ts, &spec0, true, scale, Some(420.0), Alignment::Start, pl1, false, "partial-420");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "partial-420 must stage only the last record");
+    assert_eq!(staged_len, 0, "partial-420 must stage 0 records");
     assert!(staged_cap <= 8, "partial-420 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), single_waiting, "partial-420 must skip all packed subruns");
     let cold420 = cold_drained(&spec0, true, scale, Some(420.0), Alignment::Start);
@@ -492,15 +492,14 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let _ = layout::take_rebreak_run_rescans();
     let pl3 = relayout(&mut ts, &spec0, true, scale, Some(220.0), Alignment::Start, pl2, false, "overflow-220");
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
-    assert_eq!(staged_len, 1, "overflow-220 must stage only the last record");
+    assert_eq!(staged_len, 0, "overflow-220 must stage 0 records");
     assert!(staged_cap <= 8, "overflow-220 staged cap ({staged_cap}) must stay <= 8");
     assert_eq!(layout::take_rebreak_run_rescans(), 1, "overflow-220 must rescan only the overflowing run");
     let wide_p = pl3
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == ranges0[700].0 && p.end_byte() == ranges0[700].1)
-        .expect("line 700 must be split into its own shaped paragraph");
-    assert!(wide_p.is_shaped() && wide_p.layout.len() >= 2, "line 700 must wrap at 220 px");
+        .expect("line 700 must split into its own waiting record");
+    assert!(!wide_p.is_shaped() && wide_p.is_fixed_wrap() && wide_p.lines >= 2, "line 700 must defer as wrapped at 220 px");
     let cold220 = cold_drained(&spec0, true, scale, Some(220.0), Alignment::Start);
     assert_eq!(pl3.height.to_bits(), cold220.height.to_bits(), "overflow-220 pre-fill height");
     assert_eq!(pl3.total_visual_lines(), cold220.total_visual_lines(), "overflow-220 pre-fill visual lines");
@@ -517,7 +516,7 @@ fn waiting_runs_partial_fill_and_overflow_split_compose_with_streamed_head_and_t
     let (staged_len, staged_cap) = layout::take_staged_found_stats();
     assert_eq!(staged_len, 1, "tail-edit-200 must stage only edited line 0");
     assert!(staged_cap <= 8, "tail-edit-200 staged cap ({staged_cap}) must stay <= 8");
-    assert_eq!(layout::take_rebreak_run_rescans(), 0, "tail-edit-200 must skip all fitting runs in streamed tail");
+    assert_eq!(layout::take_rebreak_run_rescans(), 0, "tail-edit-200 must serve the wrapped run via wrap interval cache and skip all fitting single-line runs");
     let cold200 = cold_drained(&spec1, true, scale, Some(200.0), Alignment::Start);
     assert_full_parity(&drain_isolated(&pl4), &cold200, &samples1, "tail-edit-200");
 }

@@ -123,12 +123,12 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
         rt.frame(1.0 / 60.0);
     }
     assert_same_tree(&rt_m, &rt_f, "unmount-rows");
-    assert_eq!(rt_m.commit.memo.parked.len(), 2, "4-node and 8-node row memos must both park");
-    assert_eq!(rt_m.commit.memo.parked.total_nodes(), 4 + 8);
-    assert!(rt_m.commit.memo.parked.all_taffy_sentinels());
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2, "4-node and 8-node row memos must both park");
+    assert_eq!(rt_m.commit.memo_reuse.parked.total_nodes(), 4 + 8);
+    assert!(rt_m.commit.memo_reuse.parked.all_taffy_sentinels());
 
     // Switch back to tab 0 -> both compact row memos splice directly from ParkedSubtrees.
-    let splices_before = rt_m.commit.memo.parked.splice_count();
+    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
             tx.instant();
@@ -138,11 +138,11 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
     }
     assert_same_tree(&rt_m, &rt_f, "remount-rows");
     assert_eq!(
-        rt_m.commit.memo.parked.splice_count(),
+        rt_m.commit.memo_reuse.parked.splice_count(),
         splices_before + 2,
         "both 4-node and 8-node row memos must splice cleanly on warm return",
     );
-    assert_eq!(rt_m.commit.memo.parked.len(), 0, "live spliced rows leave parked deck");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0, "live spliced rows leave parked deck");
 
     // Switch to tab 1 (parks tab 0's 2 rows), flush with rest() -> 0 B, then unmount tab 1
     // (3-node row < MIN_PARK_LEN = 4) -> must NOT park.
@@ -154,10 +154,10 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
         rt.frame(1.0 / 60.0);
     }
     assert_same_tree(&rt_m, &rt_f, "mount-tiny");
-    assert_eq!(rt_m.commit.memo.parked.len(), 2);
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 2);
     rt_m.rest();
-    assert_eq!(rt_m.commit.memo.parked.len(), 0, "rest() flushes parked subtrees");
-    assert_eq!(rt_m.commit.memo.parked.lease_bytes(), 0, "rest() flushes parked lease to 0 B");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0, "rest() flushes parked subtrees");
+    assert_eq!(rt_m.commit.memo_reuse.parked.lease_bytes(), 0, "rest() flushes parked lease to 0 B");
 
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| {
@@ -167,7 +167,7 @@ fn compact_four_to_eight_node_row_memos_park_and_splice_cleanly() {
         rt.frame(1.0 / 60.0);
     }
     assert_same_tree(&rt_m, &rt_f, "unmount-tiny");
-    assert_eq!(rt_m.commit.memo.parked.len(), 0, "3-node subtree (< MIN_PARK_LEN) must not park");
+    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0, "3-node subtree (< MIN_PARK_LEN) must not park");
 }
 
 #[test]
@@ -228,8 +228,8 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
             s.active = 1;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.len(), 1, "closure tab must park on unmount");
-        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+        assert_eq!(rt.commit.memo_reuse.parked.len(), 1, "closure tab must park on unmount");
+        (rt.commit.memo_reuse.parked.total_bytes(), rt.commit.memo.cold_bytes())
     };
     let (memo_parked_small, memo_cold_small) = measure_memo(false);
     let (memo_parked_large, memo_cold_large) = measure_memo(true);
@@ -294,8 +294,8 @@ fn parked_flat_core_deduplicates_memo_closures_and_charges_unmemoized_list_closu
             s.active = 1;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.len(), 1, "virtual_rows list must park on unmount");
-        (rt.commit.memo.parked.total_bytes(), rt.commit.memo.cold_bytes())
+        assert_eq!(rt.commit.memo_reuse.parked.len(), 1, "virtual_rows list must park on unmount");
+        (rt.commit.memo_reuse.parked.total_bytes(), rt.commit.memo.cold_bytes())
     };
     let (list_small, list_cold_small) = measure_list(false);
     let (list_large, list_cold_large) = measure_list(true);
@@ -366,8 +366,8 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 
     // Scroll far enough to unmount top row memos while `rows` virtual list stays mounted:
     // individual scrolled-out `ParkedKey::Memo` rows must NOT park into `ParkedSubtrees`.
@@ -380,11 +380,11 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         0,
         "scrolled-out row memos under a still-mounted virtual list must not park",
     );
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 
     // Scroll back to y = 0.0 before leaving Tab 0 so the parked snapshot captures the top window
     // and warm-splices cleanly on Tab 0 return (a scroll request during return disqualifies splice).
@@ -394,8 +394,8 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
         s.tick += 1;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 
     // Switch to Tab 1 (unmounting the whole virtual list): `FlatTarget::List` must still park.
     rt.update(|s, tx| {
@@ -404,25 +404,25 @@ fn live_virtual_list_skips_individual_row_parking_while_unmounted_tab_and_list_s
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(
-        rt.commit.memo.parked.len(),
+        rt.commit.memo_reuse.parked.len(),
         1,
         "whole unmounted virtual list must still park cleanly for warm tab return",
     );
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 1);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 1);
 
     // Switch back to Tab 0: warm splice hits via O(1) entry_index and clears the parked entry.
-    let splices_before = rt.commit.memo.parked.splice_count();
+    let splices_before = rt.commit.memo_reuse.parked.splice_count();
     rt.update(|s, tx| {
         tx.instant();
         s.tab = 0;
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.commit.memo.parked.splice_count() > splices_before,
+        rt.commit.memo_reuse.parked.splice_count() > splices_before,
         "returning to Tab 0 must splice the parked virtual list",
     );
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 }
 
 #[test]
@@ -451,21 +451,21 @@ fn parked_subtrees_entry_index_stays_exact_across_churn_eviction_and_rest() {
             s.tab = next_tab;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.memo.parked.entry_index_len(), rt.commit.memo.parked.len());
+        assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), rt.commit.memo_reuse.parked.len());
     }
-    assert_eq!(rt.commit.memo.parked.len(), 6);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 6);
 
     // Jump back to a middle parked tab (tab 2) -> O(1) splice hit and index stays synchronized.
-    let splices_before = rt.commit.memo.parked.splice_count();
+    let splices_before = rt.commit.memo_reuse.parked.splice_count();
     rt.update(|s, tx| {
         tx.instant();
         s.tab = 2;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.memo.parked.splice_count(), splices_before + 1);
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), rt.commit.memo.parked.len());
+    assert_eq!(rt.commit.memo_reuse.parked.splice_count(), splices_before + 1);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), rt.commit.memo_reuse.parked.len());
 
     rt.rest();
-    assert_eq!(rt.commit.memo.parked.len(), 0);
-    assert_eq!(rt.commit.memo.parked.entry_index_len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.len(), 0);
+    assert_eq!(rt.commit.memo_reuse.parked.entry_index_len(), 0);
 }

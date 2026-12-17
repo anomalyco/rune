@@ -1,4 +1,6 @@
 use super::{SurfaceDamagePlan, changed_surfaces_in_plain_scopes};
+use rune_text::Atlas;
+
 use crate::*;
 use rune_media::native_surface::{
     ByteFrame, ColorInfo, Format, NativeSurface, SurfaceDraw, SurfaceFit,
@@ -115,6 +117,7 @@ fn prepare_surfaces_preserves_unrelated_layer_render_reuse_and_admits_stationary
     let Some((device, queue)) = test_gpu() else {
         return;
     };
+    crate::layers::register_layer_effects();
     let size = (128u32, 64u32);
     let mut atlas = Atlas::new();
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
@@ -398,6 +401,7 @@ fn changed_surface_under_backdrop_blur_clamps_prefix_and_rejects_partial_halo_re
     let Some((device, queue)) = test_gpu() else {
         return;
     };
+    crate::backdrop_blur::register_backdrop_blur();
     let size = (128u32, 64u32);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut atlas = Atlas::new();
@@ -565,4 +569,128 @@ fn frameless_surface_draws_do_not_build_surface_renderer_until_first_frame_arriv
     renderer.trim_unused_surfaces();
     assert!(!renderer.has_any_surfaces());
     assert!(!renderer.has_active_surfaces());
+}
+
+#[test]
+fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let size = (32u32, 32u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut atlas = Atlas::new();
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let dst_tex = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("surface-trim-dst"),
+        size: rune_gpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let target = Offscreen::from_texture(dst_tex);
+    let instances = [plain_rect([0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 0.0, 1.0])];
+
+    let surface = NativeSurface::new();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    surface.set_observer(std::sync::Arc::new(move |t| {
+        if t.completed_at.is_some() {
+            done_tx.send(t.frame_id).ok();
+        }
+    }));
+    let draws = [SurfaceDraw::new(surface.clone(), [0.0, 0.0, 16.0, 16.0])];
+
+    let draw_frame = |renderer: &mut Renderer, atlas: &mut Atlas, draws: &[SurfaceDraw]| {
+        renderer.prepare_surfaces(&device, &queue, draws, size);
+        renderer.prepare_ui(&device, &queue, atlas, &instances, size);
+        let mut enc = device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        renderer.submit(&queue, enc);
+    };
+    let wait_completion_retired = |renderer: &Renderer| {
+        let deadline = rune_core::time::now() + std::time::Duration::from_secs(10);
+        while renderer
+            .surfaces
+            .as_ref()
+            .is_some_and(rune_media::native_surface::SurfaceRenderer::completion_spawned)
+            && rune_core::time::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            !renderer.surfaces.as_ref().unwrap().completion_spawned(),
+            "idle video completion worker must retire"
+        );
+    };
+
+    // Build a 2-slot ByteRing + active completion worker across two frames, then one stationary frame.
+    surface
+        .push_bytes(solid_byte_frame(16, 16, [255, 0, 0, 255]), 1)
+        .unwrap();
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(1));
+
+    surface
+        .push_bytes(solid_byte_frame(16, 16, [0, 255, 0, 255]), 2)
+        .unwrap();
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(2));
+
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(2));
+    assert!(renderer.surfaces.as_ref().unwrap().completion_spawned());
+    assert!(
+        renderer.surfaces.as_ref().unwrap().residency().evictable_bytes > 0,
+        "2-slot ByteRing should expose an evictable standby slot before trim"
+    );
+
+    let mut resident = std::collections::HashMap::new();
+    let images = ImageAtlas::default();
+    renderer.trim_unused(&mut resident, &images);
+    assert_eq!(
+        renderer.surfaces.as_ref().unwrap().residency().evictable_bytes,
+        0,
+        "Renderer::trim_unused must trim idle ByteRing standby slots"
+    );
+
+    // Grow back to 2 slots, settle stationary, and verify Renderer::give_back trims surfaces too.
+    surface
+        .push_bytes(solid_byte_frame(16, 16, [0, 0, 255, 255]), 3)
+        .unwrap();
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(3));
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(3));
+    assert!(renderer.surfaces.as_ref().unwrap().residency().evictable_bytes > 0);
+    renderer.give_back(false, &mut resident, &images);
+    assert_eq!(
+        renderer.surfaces.as_ref().unwrap().residency().evictable_bytes,
+        0,
+        "Renderer::give_back must trim idle ByteRing standby slots"
+    );
+
+    // Clearing draws + give_back retires completion and drops unshown surface residency to zero.
+    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.give_back(false, &mut resident, &images);
+    wait_completion_retired(&renderer);
+    assert_eq!(renderer.surfaces.as_ref().unwrap().residency().allocated_bytes, 0);
+
+    // A new surface frame respawns completion cleanly, and clearing + trim_unused retires it again.
+    surface
+        .push_bytes(solid_byte_frame(16, 16, [255, 255, 0, 255]), 4)
+        .unwrap();
+    draw_frame(&mut renderer, &mut atlas, &draws);
+    assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(10)), Ok(4));
+    assert!(renderer.surfaces.as_ref().unwrap().completion_spawned());
+
+    renderer.prepare_surfaces(&device, &queue, &[], size);
+    renderer.trim_unused(&mut resident, &images);
+    wait_completion_retired(&renderer);
+    assert_eq!(renderer.surfaces.as_ref().unwrap().residency().allocated_bytes, 0);
 }

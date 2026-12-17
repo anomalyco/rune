@@ -1,0 +1,1 @@
+- Fix quadratic complex-script planning and reordering in `rune-font` by deduplicating `LangSys` feature indices with a stack/fallible-heap bitset, capping staged lookup-link traversal at 262,144 with chunked reservations and periodic deduplication, and using linear-time `scratch`-backed reordering for long USE, Myanmar, and Indic syllables.

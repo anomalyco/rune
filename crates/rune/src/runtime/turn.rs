@@ -36,6 +36,44 @@ pub(in crate::runtime) fn has_presented_3d(scene: &Scene, n: &Node) -> bool {
     presented_rotate_y(scene, n) != 0.0 || presented_rotate_x(scene, n) != 0.0 || n.vis.has_transform_3d()
 }
 
+/// True when node `n`'s press scale uses independent X/Y tracks (`sx != sy` or `P_PRESS_SCALE_Y`
+/// is still settling back to `1.0`).
+#[inline]
+pub(in crate::runtime) fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
+    let Some([sx, sy]) = n.handlers.get().and_then(crate::el::Handlers::press_scale_opt) else {
+        return false;
+    };
+    if sx != sy {
+        return true;
+    }
+    let store = scene.store();
+    store
+        .get(n.id, P_PRESS_SCALE_Y)
+        .is_some_and(|y| (y - 1.0).abs() > 1e-5 || store.is_animating(n.id, P_PRESS_SCALE_Y))
+}
+
+/// True when node `n` has an active uniform `El::press_scale` eligible for the zero-layer crisp
+/// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
+#[inline]
+pub(in crate::runtime) fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
+    n.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+        && !press_scale_is_non_uniform(scene, n)
+}
+
+/// Active non-uniform `[px, py]` from `El::press_scale_xy` when away from `[1.0, 1.0]`.
+/// Uniform `El::press_scale` stays on the zero-layer `interaction_scale` fast path (`None` here).
+#[inline]
+pub(in crate::runtime) fn presented_press_scale_xy(scene: &Scene, n: &Node) -> Option<[f32; 2]> {
+    if !press_scale_is_non_uniform(scene, n) {
+        return None;
+    }
+    let px = scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0);
+    let py = scene.get(n.id, P_PRESS_SCALE_Y).unwrap_or(1.0);
+    let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
+    let py = if py.is_finite() && py > 0.0 { py } else { 1.0 };
+    ((px - 1.0).abs() > 1e-5 || (py - 1.0).abs() > 1e-5).then_some([px, py])
+}
+
 /// A composed 3×3 row-major projective homography in device pixels,
 /// `[h00, h01, h02, h10, h11, h12, h20, h21, h22]`: `(x, y, 1)^T` maps to
 /// `((h00·x + h01·y + h02) / w, (h10·x + h11·y + h12) / w)` where `w = h20·x + h21·y + h22 > 0`.
@@ -74,6 +112,7 @@ pub(super) fn resolve_own_turn(
     rotate_x: f32,
     rotate_y: f32,
     vis: &Visual,
+    press_scale_xy: Option<[f32; 2]>,
     pivot: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
@@ -81,25 +120,24 @@ pub(super) fn resolve_own_turn(
     let rx = if rotate_x.is_finite() && rotate_x != 0.0 { rotate_x } else { 0.0 };
     let ry = if rotate_y.is_finite() && rotate_y != 0.0 { rotate_y } else { 0.0 };
     if rx != 0.0 || ry != 0.0 || vis.has_transform_3d() {
-        return resolve_perspective_turn(angle, rx, ry, vis, pivot, px_per_pt);
+        return resolve_perspective_turn(angle, rx, ry, vis, press_scale_xy, pivot, px_per_pt);
     }
-    let Some(affine) = vis.layer_affine() else {
+    let affine = vis.layer_affine();
+    if affine.is_none() && press_scale_xy.is_none() {
         return (angle != 0.0).then_some(LayerTransform::Rotate { angle, pivot });
-    };
-    resolve_affine_turn(angle, affine, pivot, px_per_pt)
+    }
+    resolve_affine_turn(angle, affine, press_scale_xy, pivot, px_per_pt)
 }
 
 #[cold]
 #[inline(never)]
 fn local_affine_2x3(
     affine: Option<&crate::el::SubtreeTransform>,
+    press_scale_xy: Option<[f32; 2]>,
     px_per_pt: f64,
 ) -> (f64, f64, f64, f64, f64, f64) {
-    let Some(affine) = affine else {
-        return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
-    };
     // 1. General 2×3 matrix (column-major CSS `matrix(a, b, c, d, tx, ty)` -> row-major).
-    let (mut m00, mut m01, mut m10, mut m11, mut tx, mut ty) = match affine.matrix {
+    let (mut m00, mut m01, mut m10, mut m11, mut tx, mut ty) = match affine.and_then(|a| a.matrix) {
         Some([a, b, c, d, mx, my]) => (
             f64::from(a),
             f64::from(c),
@@ -111,21 +149,33 @@ fn local_affine_2x3(
         None => (1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
     };
 
-    // 2. scale_xy(sx, sy)
-    let (sx, sy) = (f64::from(affine.scale_xy[0]), f64::from(affine.scale_xy[1]));
-    m00 *= sx;
-    m01 *= sx;
-    tx *= sx;
-    m10 *= sy;
-    m11 *= sy;
-    ty *= sy;
+    // 1b. Non-uniform `El::press_scale_xy` right-multiplies local axes (`M_rest * P`), so
+    // inverse hit-testing unscales cleanly back to exact resting bounds under any composed turn.
+    if let Some([psx, psy]) = press_scale_xy {
+        let (psx, psy) = (f64::from(psx), f64::from(psy));
+        m00 *= psx;
+        m10 *= psx;
+        m01 *= psy;
+        m11 *= psy;
+    }
 
-    // 3. skew_xy(ax, ay) stored as [tan(ax), tan(ay)]: [[1, kx], [ky, 1]]
-    let (kx, ky) = (f64::from(affine.skew_xy[0]), f64::from(affine.skew_xy[1]));
-    if kx != 0.0 || ky != 0.0 {
-        let (n00, n01, ntx) = (m00 + kx * m10, m01 + kx * m11, tx + kx * ty);
-        let (n10, n11, nty) = (ky * m00 + m10, ky * m01 + m11, ky * tx + ty);
-        (m00, m01, tx, m10, m11, ty) = (n00, n01, ntx, n10, n11, nty);
+    if let Some(affine) = affine {
+        // 2. scale_xy(sx, sy)
+        let (sx, sy) = (f64::from(affine.scale_xy[0]), f64::from(affine.scale_xy[1]));
+        m00 *= sx;
+        m01 *= sx;
+        tx *= sx;
+        m10 *= sy;
+        m11 *= sy;
+        ty *= sy;
+
+        // 3. skew_xy(ax, ay) stored as [tan(ax), tan(ay)]: [[1, kx], [ky, 1]]
+        let (kx, ky) = (f64::from(affine.skew_xy[0]), f64::from(affine.skew_xy[1]));
+        if kx != 0.0 || ky != 0.0 {
+            let (n00, n01, ntx) = (m00 + kx * m10, m01 + kx * m11, tx + kx * ty);
+            let (n10, n11, nty) = (ky * m00 + m10, ky * m01 + m11, ky * tx + ty);
+            (m00, m01, tx, m10, m11, ty) = (n00, n01, ntx, n10, n11, nty);
+        }
     }
     (m00, m01, m10, m11, tx, ty)
 }
@@ -134,14 +184,16 @@ fn local_affine_2x3(
 #[inline(never)]
 fn resolve_affine_turn(
     angle: f32,
-    affine: &crate::el::SubtreeTransform,
+    affine: Option<&crate::el::SubtreeTransform>,
+    press_scale_xy: Option<[f32; 2]>,
     pivot: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
     let px = f64::from(pivot[0]);
     let py = f64::from(pivot[1]);
     let k = f64::from(if px_per_pt.is_finite() { px_per_pt } else { 1.0 });
-    let (mut m00, mut m01, mut m10, mut m11, mut tx, mut ty) = local_affine_2x3(Some(affine), k);
+    let (mut m00, mut m01, mut m10, mut m11, mut tx, mut ty) =
+        local_affine_2x3(affine, press_scale_xy, k);
 
     // 4. rotate(angle) clockwise in y-down screen coordinates
     if angle != 0.0 {
@@ -507,6 +559,7 @@ impl Turn {
     }
 
     /// Maps screen-space edges `r` back into this layer's upright device-pixel bounds.
+    #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
     pub(super) fn inverse_bounds(self, r: [f32; 4]) -> Option<[f32; 4]> {
         if let Some(m) = self.as_affine() {
             invert_affine_2x3(m).map(|inv| affine_bounds(r, inv))

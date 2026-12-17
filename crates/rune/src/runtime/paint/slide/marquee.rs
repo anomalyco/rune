@@ -355,7 +355,7 @@ impl paint_state::PaintState {
         if !(s > 0.0 && s.is_finite()) || !(clip[2] > clip[0] && clip[3] > clip[1]) {
             return Err("a marquee out of sight");
         }
-        let pmod = self.inh_mod_of(&pinh);
+        let pmod = self.inh_mod_of(pinh);
         if !pose_ok || pinh.in_cache() || pinh.skip_paint() || pmod.turn != 0
             || (pmod.scale - 1.0).abs() > 1e-5 || pcold.anchor != pcold.anchor_to
             || pcold.snap_layer != 0 || pcold.rounded.is_some() || pcold.blur != 0.0

@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use wayland_client::Connection;
+use rune_core::linux_wayland::Connection;
 use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
 
 use super::{Input, LayerSurface};

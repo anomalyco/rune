@@ -63,11 +63,18 @@ impl Mask {
 impl RuntimeCore {
     /// Fills the mask for this frame's paint and reports. No-op in O(1) when nothing is exiting
     /// or when the mask already matches `nodes_gen` and `scene.exiting()`.
+    #[inline]
     pub(in crate::runtime) fn begin_exit_mask(&mut self) {
         if self.scene.exiting().is_empty() {
             self.tree.exit_mask.forget();
             return;
         }
+        self.begin_exit_mask_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin_exit_mask_cold(&mut self) {
         let len = self.tree.nodes.len();
         let nodes_gen = self.tree.nodes_gen();
         if matches!(

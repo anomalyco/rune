@@ -78,13 +78,13 @@ fn a_tap_replays_as_its_move_down_and_up() {
 
 #[test]
 fn only_the_flag_turns_it_on_and_the_run_keeps_its_window() {
-    let off = crate::tooling::Args::parse_from(vec!["--size".into(), "1280x800".into(), "--theme".into(), "light".into()]);
+    let off = crate::app::Args::parse_from(vec!["--size".into(), "1280x800".into(), "--theme".into(), "light".into()]);
     assert!(off.window_script.is_none());
     assert!(crate::tooling::read_window_script(&off).is_none(), "no flag, no script");
     // The file is read and parsed with the arguments, before any window opens.
     let file = std::env::temp_dir().join(format!("rune-window-script-{}.json", std::process::id()));
     std::fs::write(&file, r#"[{"t": 0.5, "type": "move", "x": 1, "y": 2}]"#).unwrap();
-    let on = crate::tooling::Args::parse_from(vec!["--window-script".into(), file.to_string_lossy().into_owned()]);
+    let on = crate::app::Args::parse_from(vec!["--window-script".into(), file.to_string_lossy().into_owned()]);
     assert_eq!(on.window_script.as_deref(), Some(file.as_path()));
     assert!(!on.headless(), "a real window replays it: it is not a headless run");
     assert_eq!(crate::tooling::read_window_script(&on).map(|events| times(&events)), Some(vec![0.5]));
@@ -107,15 +107,15 @@ fn an_event_no_clock_can_reach_ends_the_replay_instead_of_panicking() {
 #[test]
 fn a_relaunch_takes_the_real_pointer_again() {
     let os = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-    let strip = |a: &[&str]| crate::tooling::without_relaunch_drops(os(a));
+    let strip = |a: &[&str]| crate::app::without_relaunch_drops(os(a));
     let kept = os(&["--server", "http://127.0.0.1:1", "--size", "1280x800"]);
     assert_eq!(strip(&["--server", "http://127.0.0.1:1", "--window-script", "s.json", "--size", "1280x800"]), kept);
     assert_eq!(strip(&["--window-script=s.json", "--server", "http://127.0.0.1:1", "--size", "1280x800"]), kept);
     assert_eq!(strip(&["--server", "http://127.0.0.1:1", "--size", "1280x800", "--window-script"]), kept, "a flag with no value");
     assert_eq!(strip(&["--window", "main", "--window-scripts", "x"]), os(&["--window", "main", "--window-scripts", "x"]), "other flags stay");
     assert_eq!(strip(&["--harness-writes", "--dirs-root", "r", "--trace", "t.json"]), os(&["--harness-writes", "--dirs-root", "r", "--trace", "t.json"]), "isolating and trace flags stay");
-    assert!(crate::tooling::RELAUNCH_DROPS.contains(&"--window-script"));
-    for flag in crate::tooling::RELAUNCH_DROPS {
+    assert!(crate::app::RELAUNCH_DROPS.contains(&"--window-script"));
+    for flag in crate::app::RELAUNCH_DROPS {
         assert_eq!(strip(&["--size", "1280x800", *flag, "v"]), os(&["--size", "1280x800"]), "{flag} VALUE");
         assert_eq!(strip(&[format!("{flag}=v").as_str(), "--size", "1280x800"]), os(&["--size", "1280x800"]), "{flag}=VALUE");
         assert_eq!(strip(&["--", *flag, "v"]), os(&["--"]), "{flag} after a bare --");
@@ -127,6 +127,8 @@ fn the_system_pointer_passes_without_a_script_and_is_dropped_with_one() {
     let left = WindowEvent::CursorLeft { device_id: DeviceId::dummy() };
     assert!(!drops(false, &left), "no script: the system's pointer reaches the app as today");
     assert!(drops(true, &left), "a script replays: the hidden desktop's instant leave cannot clear its hover");
+    assert!(!drops(false, &WindowEvent::CaptureLost), "no script: capture loss cancels normally");
+    assert!(drops(true, &WindowEvent::CaptureLost), "a script replays: physical capture loss cannot cancel scripted input");
     assert!(!drops(true, &WindowEvent::Focused(true)), "focus, keys and the rest still come from the system");
 }
 

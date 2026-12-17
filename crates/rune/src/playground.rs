@@ -347,46 +347,8 @@ fn split(path: &'static str, default: &'static str) -> (&'static str, &'static s
     path.rsplit_once('/').unwrap_or((default, path))
 }
 
-/// What a handler asks of the playground (`Tx::open_playground`, its keys and its controls),
-/// applied at the start of the next commit, before the view runs against the new stage.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Request {
-    Open(Option<String>),
-    /// [`Tx::open_playground_at`]: a story by path, name or slug, and a variant.
-    OpenAt(String, Option<String>),
-    Close,
-    Toggle,
-    Select(usize),
-    /// R: the stage's state made again, then its `'r'` trigger.
-    Replay,
-    /// [`Tx::keep_playground`].
-    Keep,
-    /// A digit: the open story's variant, by index, made as R makes it.
-    Variant(usize),
-    Trigger(char),
-    Dark(bool),
-    Size(usize),
-    ReduceMotion(bool),
-    /// Picks a stage animation speed preset by index into `time::TIME_SCALES`.
-    TimeScale(usize),
-    /// Pauses (`true`, `0×`) or resumes (`false`) the stage animation clock.
-    Paused(bool),
-    /// Advances the paused stage animation clock by one 60 Hz frame at the selected speed.
-    StepFrame,
-    /// Restores the stage animation speed to `1×` and unpauses.
-    ResetTime,
-    /// A group's header becomes the list's selection; the stage keeps its story.
-    Header(&'static str),
-    /// Folds a group (`Some(true)`), unfolds it, or toggles it (`None`).
-    Fold(&'static str, Option<bool>),
-}
+pub(crate) use rune_el::playground::Request;
 
-impl Request {
-    /// Whether this one changes the stage's state, so handlers built for the old one must go.
-    fn swaps_stage(&self) -> bool {
-        matches!(self, Request::Open(_) | Request::OpenAt(..) | Request::Close | Request::Toggle | Request::Select(_) | Request::Replay | Request::Variant(_))
-    }
-}
 
 /// What a key does in the open playground, for the runtime to carry out.
 pub(crate) enum Nav {
@@ -460,29 +422,6 @@ pub(crate) fn offered_by_env() -> bool {
     !hidden_by_env()
 }
 
-impl Tx {
-    /// Show [`App::playground`](crate::App::playground) in this window. Without one, or in a
-    /// run that doesn't show it (a release build, `RUNE_PLAYGROUND=0`, a headless render
-    /// without `--playground`), nothing happens.
-    pub fn open_playground(&mut self) {
-        self.cold_mut().playground.push(Request::Open(None));
-    }
-
-    /// Back to the app from the playground, as its Back button does.
-    pub fn close_playground(&mut self) {
-        self.cold_mut().playground.push(Request::Close);
-    }
-
-    /// Runs [`Playground::keep`] now, with the open scene's stage and the real state, as a
-    /// switch would before the stage goes. The stage stays.
-    pub fn keep_playground(&mut self) {
-        self.cold_mut().playground.push(Request::Keep);
-    }
-
-    pub fn toggle_playground(&mut self) {
-        self.cold_mut().playground.push(Request::Toggle);
-    }
-}
 
 /// Whether `key` is the stage's, around the story's root.
 pub(crate) fn is_stage(key: &str) -> bool {

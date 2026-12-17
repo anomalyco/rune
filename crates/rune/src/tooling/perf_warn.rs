@@ -8,28 +8,20 @@
 //! on stderr; `RUNE_PERF_WARN=0` silences them. Release builds
 //! contain none of it. `budget` is the exception: an opt-in line per slow commit, in any build.
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) mod budget;
+#[cfg(debug_assertions)]
 mod commits;
+#[cfg(debug_assertions)]
 mod idle;
 pub(crate) mod launch;
 #[cfg(any(feature = "tooling", feature = "devtools", debug_assertions, test))]
 pub(crate) mod runq;
 
 #[cfg(debug_assertions)]
-pub(crate) use idle::Drawn;
-pub(crate) use idle::IdleMeter;
 pub(crate) use commits::CommitMeter;
-
-/// A window's commit watch: what the commit underway is for (`RUNE_COMMIT_BUDGET_MS` prints
-/// it), and the commit warnings' meters.
-#[derive(Default)]
-pub(crate) struct Watch {
-    /// `CommitWhy` bits for the commit underway; 0 for one outside a frame's checks.
-    pub cause: u16,
-    pub meter: CommitMeter,
-    /// Interaction timing (`tooling::interaction`), when it's on.
-    pub interaction: crate::tooling::interaction::Tracker,
-}
+#[cfg(debug_assertions)]
+pub(crate) use idle::{Drawn, IdleMeter};
 
 #[cfg(debug_assertions)]
 use crate::time::Instant;
@@ -59,14 +51,19 @@ fn enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = FAKE_ENABLED.get() { return on; }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled_for(rune_core::env::var_os("RUNE_PERF_WARN").as_deref()))
+    *ON.get_or_init(|| {
+        crate::ensure_el_hooks();
+        enabled_for(rune_core::env::var_os("RUNE_PERF_WARN").as_deref())
+    })
 }
 
 /// Initializes the cached `RUNE_PERF_WARN` flag up front so the first timed callback does not
 /// heap-allocate while reading the environment variable, and starts Windows' thread cycle-rate
 /// calibration early without waiting.
+#[cfg(debug_assertions)]
 #[inline(always)]
 pub(crate) fn warm() {
+    crate::ensure_el_hooks();
     #[cfg(debug_assertions)]
     {
         let _ = enabled();
@@ -105,7 +102,10 @@ thread_local! {
 
 /// The warnings this thread printed since the last call.
 #[cfg(all(test, debug_assertions))]
-pub(crate) fn take_log() -> Vec<String> { LOG.take() }
+pub(crate) fn take_log() -> Vec<String> {
+    crate::ensure_el_hooks();
+    LOG.take()
+}
 
 #[cfg(all(test, debug_assertions))]
 thread_local! {
@@ -122,6 +122,7 @@ pub(super) struct FakeEnabled {
 #[cfg(all(test, debug_assertions))]
 impl FakeEnabled {
     pub(super) fn new(on: bool) -> Self {
+        crate::ensure_el_hooks();
         Self { previous: FAKE_ENABLED.replace(Some(on)) }
     }
 }
@@ -157,6 +158,7 @@ pub(super) struct FakeStallClock {
 #[cfg(all(test, debug_assertions))]
 impl FakeStallClock {
     pub(super) fn new() -> Self {
+        crate::ensure_el_hooks();
         let previous = FAKE_STALL.replace(Some(FakeSample {
             wall_ms: 0.0,
             cpu_ms: Some(0.0),
@@ -335,11 +337,12 @@ enum Stamp {
 
 /// Times one app callback on the main thread: [`Stall::end`] warns when it spent most of its
 /// time blocked rather than computing.
+#[cfg(debug_assertions)]
 pub(crate) struct Stall {
-    #[cfg(debug_assertions)]
     start: Option<Stamp>,
 }
 
+#[cfg(debug_assertions)]
 impl Stall {
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn start() -> Self {
@@ -465,7 +468,66 @@ fn end_slow_measured(
     });
 }
 
+#[cfg(debug_assertions)]
+fn stamp_to_hook(stamp: Stamp) -> crate::runtime::tooling_hooks::StallStamp {
+    match stamp {
+        Stamp::Real(wall, mark, faults) => {
+            crate::runtime::tooling_hooks::StallStamp::Real(wall, mark, faults)
+        }
+        #[cfg(test)]
+        Stamp::Fake(sample) => crate::runtime::tooling_hooks::StallStamp::Fake {
+            wall_ms: sample.wall_ms,
+            cpu_ms: sample.cpu_ms,
+            wait_ms: sample.wait_ms,
+            major_faults: sample.major_faults,
+        },
+    }
+}
+
+#[cfg(debug_assertions)]
+fn stamp_from_hook(stamp: crate::runtime::tooling_hooks::StallStamp) -> Stamp {
+    match stamp {
+        crate::runtime::tooling_hooks::StallStamp::Real(wall, mark, faults) => {
+            Stamp::Real(wall, mark, faults)
+        }
+        #[cfg(test)]
+        crate::runtime::tooling_hooks::StallStamp::Fake {
+            wall_ms,
+            cpu_ms,
+            wait_ms,
+            major_faults,
+        } => Stamp::Fake(FakeSample {
+            wall_ms,
+            cpu_ms,
+            wait_ms,
+            major_faults,
+        }),
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn stall_start_raw() -> Option<crate::runtime::tooling_hooks::StallStamp> {
+    Stall::start().start.map(stamp_to_hook)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn stall_end_raw(
+    stamp: crate::runtime::tooling_hooks::StallStamp,
+    what: &mut dyn FnMut() -> (String, String),
+) {
+    Stall { start: Some(stamp_from_hook(stamp)) }.end(what);
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn stall_end_named_raw(
+    stamp: crate::runtime::tooling_hooks::StallStamp,
+    name: &'static str,
+) {
+    Stall { start: Some(stamp_from_hook(stamp)) }.end_named(name);
+}
+
 /// Runs `f`, an app callback named `name` (a call site of its own), under a [`Stall`].
+#[cfg(debug_assertions)]
 #[inline(always)]
 pub(crate) fn timed<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     let stall = Stall::start();
@@ -498,10 +560,6 @@ pub(crate) fn poll_round_cap(rounds: usize) {
         )
     });
 }
-
-#[cfg(not(debug_assertions))]
-#[inline(always)]
-pub(crate) fn poll_round_cap(_rounds: usize) {}
 
 #[cfg(all(test, debug_assertions))]
 mod commits_tests;

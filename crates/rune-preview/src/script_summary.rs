@@ -2,7 +2,7 @@
 
 //! Bounded summarization of Rune `--script` JSON documents into declared [`ActionStep`] metadata.
 
-use serde_json::Value;
+use rune_json::Node;
 
 use super::manifest::{ActionStep, MAX_ACTIONS, MAX_MANIFEST_BYTES, MAX_TEXT_FIELD_BYTES};
 
@@ -19,17 +19,17 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
             raw.len()
         )));
     }
-    let parsed: Value = serde_json::from_str(raw)
+    let doc = rune_json::parse(raw)
         .map_err(|e| invalid(format_args!("invalid action script JSON: {e}")))?;
-    let items = match &parsed {
-        Value::Array(arr) => arr,
-        Value::Object(map) => map
-            .get("events")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "script JSON object must contain an \"events\" array".to_owned())?,
-        _ => {
-            return Err("script JSON must be an array of events or {\"events\": [...]}".to_owned());
-        }
+    let root = doc.root();
+    let items = if let Some(arr) = root.iter_array() {
+        arr
+    } else if root.is_object() {
+        root.get("events")
+            .and_then(Node::iter_array)
+            .ok_or_else(|| "script JSON object must contain an \"events\" array".to_owned())?
+    } else {
+        return Err("script JSON must be an array of events or {\"events\": [...]}".to_owned());
     };
     if items.len() > MAX_ACTIONS {
         return Err(invalid(format_args!(
@@ -39,12 +39,14 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     }
 
     let mut steps = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| invalid(format_args!("script event [{index}] must be a JSON object")))?;
+    for (index, item) in items.enumerate() {
+        if !item.is_object() {
+            return Err(invalid(format_args!("script event [{index}] must be a JSON object")));
+        }
+        let obj = item;
         let t_secs = match obj.get("t") {
-            None | Some(Value::Null) => 0.0,
+            None => 0.0,
+            Some(v) if v.is_null() => 0.0,
             Some(v) => v
                 .as_f64()
                 .ok_or_else(|| invalid(format_args!("script event [{index}] \"t\" must be a number")))?,
@@ -56,7 +58,7 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
         }
         let target = ["target", "key", "focus_key", "path", "selector", "window"]
             .into_iter()
-            .find_map(|k| obj.get(k).and_then(Value::as_str))
+            .find_map(|k| obj.get(k).and_then(Node::as_str))
             .map(bound_field);
         let detail = summarize_action_detail(obj).map(bound_owned);
         steps.push(ActionStep {
@@ -71,9 +73,9 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
 }
 
 /// Borrowed from the event or a static name; [`bound_field`] makes the one owned copy.
-fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
+fn infer_action_kind<'a>(obj: Node<'a>) -> &'a str {
     for key in ["type", "kind", "action", "event"] {
-        if let Some(val) = obj.get(key).and_then(Value::as_str)
+        if let Some(val) = obj.get(key).and_then(Node::as_str)
             && !val.trim().is_empty()
         {
             return val.trim();
@@ -81,36 +83,36 @@ fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
     }
     let known = "mark click press release move drag scroll wheel text paste resize prefer wait \
                  trigger focus_key shortcut physical modifier hold menu power open_url";
-    if let Some(known) = known.split(' ').find(|k| obj.contains_key(*k)) {
+    if let Some(known) = known.split(' ').find(|&k| obj.get(k).is_some()) {
         return known;
     }
-    if obj.contains_key("focus") {
+    if obj.get("focus").is_some() {
         return "focus";
     }
-    if obj.contains_key("key") || (obj.contains_key("x") && obj.contains_key("y")) {
+    if obj.get("key").is_some() || (obj.get("x").is_some() && obj.get("y").is_some()) {
         return "tap";
     }
-    if obj.contains_key("window") {
+    if obj.get("window").is_some() {
         return "window";
     }
     "tap"
 }
 
-fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<String> {
-    if let Some(mark) = obj.get("mark").and_then(Value::as_str) {
+fn summarize_action_detail(obj: Node<'_>) -> Option<String> {
+    if let Some(mark) = obj.get("mark").and_then(Node::as_str) {
         return Some(["mark: ", mark].concat());
     }
-    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+    if let Some(name) = obj.get("name").and_then(Node::as_str) {
         return Some(["key: ", name].concat());
     }
     if let Some(chord) = obj
         .get("shortcut")
         .or_else(|| obj.get("chord"))
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
     {
         return Some(["shortcut: ", chord].concat());
     }
-    if let Some(text) = obj.get("text").and_then(Value::as_str) {
+    if let Some(text) = obj.get("text").and_then(Node::as_str) {
         return Some(format!("text: {text:?}"));
     }
     let finite = |key: &str| obj.get(key)?.as_f64().filter(|n| n.is_finite());
@@ -123,7 +125,7 @@ fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<Strin
     if let (Some(w), Some(h)) = (finite("w"), finite("h")) {
         return Some(format!("{w:.0}x{h:.0}"));
     }
-    if let Some(note) = obj.get("detail").and_then(Value::as_str) {
+    if let Some(note) = obj.get("detail").and_then(Node::as_str) {
         return Some(note.to_owned());
     }
     None

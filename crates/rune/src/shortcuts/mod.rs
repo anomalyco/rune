@@ -1,85 +1,40 @@
 //! System-wide shortcuts. Native registrations belong to the app's event-loop thread.
 //! Nothing connects to the desktop until the first registration.
-mod double_tap;
-mod hold;
-mod parse;
-mod keys;
-#[cfg(target_os = "macos")]
+pub(crate) use rune_el::shortcuts::double_tap;
+pub(crate) use rune_el::shortcuts::hold;
+pub(crate) use rune_el::shortcuts::parse;
+pub(crate) use rune_el::shortcuts::keys;
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod layout_macos;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "macos"))]
 pub(crate) use layout_macos::force as force_layout;
 pub use keys::{PhysicalKeyCode, modifier_keycaps};
 pub(crate) use keys::us_char;
 mod service;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
-#[cfg(all(target_os = "linux", x11))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
 mod x11;
-#[cfg(any(all(target_os = "linux", x11), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", x11), test)))]
 mod x11_repeat;
-#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod wayland;
-#[cfg(any(all(target_os = "linux", feature = "dbus"), test))]
+#[cfg(all(feature = "desktop-shell", any(all(target_os = "linux", feature = "dbus"), test)))]
 mod wayland_session;
 
 pub use double_tap::{DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, ShortcutModifier};
 pub use hold::{GlobalShortcutEvent, ShortcutPhase};
 pub use parse::Shortcut;
-pub(crate) use service::{Guard, Hub, HubCore, register_shortcuts};
+pub(crate) use service::{Guard, Hub, register_shortcuts};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use service::HubCore;
 use service::ShortcutHandler;
 use std::sync::Arc;
 
-/// An opaque registration, unique within this process. It is not an accelerator hash.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ShortcutId(u32);
-
-/// Registration failures callers can act on without inspecting platform error strings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShortcutError {
-    Conflict,
-    Unsupported,
-    InvalidAccelerator(String),
-    /// Runtime registration requires a running app. Static builders work before run().
-    NotRunning,
-    UnknownId,
-    /// The user declined the portal's shortcut permission dialog.
-    PermissionDenied,
-    Backend(String),
-}
-
-impl std::fmt::Display for ShortcutError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Conflict => f.write_str("shortcut is already registered"),
-            Self::Unsupported => f.write_str("global shortcuts are unsupported in this desktop session"),
-            Self::InvalidAccelerator(s) => write!(f, "invalid accelerator: {s}"),
-            Self::NotRunning => f.write_str("the shortcut's app is not running"),
-            Self::UnknownId => f.write_str("unknown shortcut registration"),
-            Self::PermissionDenied => f.write_str("shortcut permission was declined"),
-            Self::Backend(s) => write!(f, "shortcut backend: {s}"),
-        }
-    }
-}
-impl std::error::Error for ShortcutError {}
-
-/// What a global shortcut registration listens for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Trigger {
-    Chord(Shortcut),
-    DoublePress(DoublePress),
-}
-
-impl Trigger {
-    pub(super) fn conflicts_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Chord(a), Self::Chord(b)) => a == b,
-            (Self::DoublePress(a), Self::DoublePress(b)) => a.modifier().conflicts_with(b.modifier()),
-            _ => false,
-        }
-    }
-}
+pub use rune_el::shortcuts::{ShortcutError, ShortcutId};
+pub(super) use rune_el::shortcuts::Trigger;
 
 /// Optional desktop metadata and phase preference for a global shortcut registration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -276,7 +231,7 @@ fn cached_linux_env() -> &'static CachedLinuxEnv {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(not(any(x11, feature = "dbus")), allow(unused_variables))]
+#[cfg_attr(not(all(feature = "desktop-shell", any(x11, feature = "dbus"))), allow(unused_variables))]
 fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let cached = cached_linux_env();
     let env = LinuxEnv {
@@ -289,15 +244,15 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
     open_linux_backend(
         env,
         || {
-            #[cfg(feature = "dbus")]
+            #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
             { Ok(Box::new(wayland::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(feature = "dbus"))]
+            #[cfg(not(all(feature = "desktop-shell", feature = "dbus")))]
             { Err(ShortcutError::Unsupported) }
         },
         || {
-            #[cfg(x11)]
+            #[cfg(all(feature = "desktop-shell", x11))]
             { Ok(Box::new(x11::Native::new(sink.clone())?) as NativeBackend) }
-            #[cfg(not(x11))]
+            #[cfg(not(all(feature = "desktop-shell", x11)))]
             { Err(ShortcutError::Unsupported) }
         },
     )
@@ -305,21 +260,21 @@ fn linux_backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutErr
 
 fn backend(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
     let _ = wayland;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return Ok(Box::new(macos::Native::new(sink)?));
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
     return Ok(Box::new(windows::Native::new(sink)?));
     #[cfg(target_os = "linux")]
     return linux_backend(wayland, sink);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "linux", all(feature = "desktop-shell", any(target_os = "macos", target_os = "windows")))))]
     { let _ = sink; Err(ShortcutError::Unsupported) }
 }
 
 /// The desktop's own claim on a chord. Only macOS publishes one (its symbolic hotkeys).
 fn system_owner(shortcut: &Shortcut) -> Option<String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     return macos::system_owner(shortcut);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(feature = "desktop-shell", target_os = "macos")))]
     { let _ = shortcut; None }
 }
 
@@ -512,14 +467,34 @@ impl<S: 'static> crate::AppHandle<S> {
     }
 }
 
-impl crate::Tx {
-    /// Wayland's compositor-issued token for this shortcut activation. Forward it to
-    /// `AppHandle::activate(token)` to show and focus the quick panel. None on other backends.
-    pub fn activation_token(&self) -> Option<&str> { self.cold().and_then(|cold| cold.shortcut_activation_token.as_deref()) }
-}
 
 #[cfg(test)]
 pub(crate) use service::shortcuts_hook_registered;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "."]
+mod double_tap_tests_wrap {
+    #[allow(unused_imports)] use rune_el::shortcuts::double_tap::*;
+    #[allow(unused_imports)] use rune_el::shortcuts::double_tap::Effect;
+    #[allow(unused_imports)] use std::time::Duration;
+    #[allow(unused_imports)] use crate::{ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, DoublePress, KeyPlatform, KeySide, Modifier, PhysicalKeyCode, DEFAULT_DOUBLE_PRESS_INTERVAL};
+    #[allow(unused_imports)] use std::rc::Rc;
+    mod double_tap_tests;
+}
+#[cfg(test)]
+#[path = "."]
+mod hold_tests_wrap {
+    #[allow(unused_imports)] use rune_el::shortcuts::hold::*;
+    #[allow(unused_imports)] use crate::*;
+    #[allow(unused_imports)] use std::rc::Rc;
+    mod hold_tests;
+}
+
+#[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+pub(crate) fn macos_shortcut_label(shortcut: &Shortcut, name: &str) -> Option<String> {
+    crate::ensure_el_hooks();
+    macos::keycode(name).and_then(|key| layout_macos::label(key, macos::carbon_mods(shortcut)))
+}

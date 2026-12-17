@@ -1,14 +1,13 @@
 //! Direct AT-SPI2 D-Bus wire types, object identifiers, event payloads, and window coordinate
-//! conversions.
+//! conversions over `rune-dbus`.
 
 use core::fmt;
 use core::ops::{BitAnd, BitOr, BitXor};
 
-use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Deserialize, Serialize, Serializer};
-use zbus::fdo;
-use zbus::names::UniqueName;
-use zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Signature, Type, Value};
+use rune_dbus::{
+    DbusDecode, DbusEncode, DecodeBody, Decoder, EncodeBody, Encoder, Message, MethodError,
+    ObjectPath, Signature, Value,
+};
 
 use crate::geometry::{Point, Rect};
 use crate::model::NodeId;
@@ -20,8 +19,8 @@ pub(crate) const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 pub(crate) const CACHE_PATH: &str = "/org/a11y/atspi/cache";
 pub(crate) const NULL_PATH: &str = "/org/a11y/atspi/null";
 
-pub(crate) fn cache_path() -> OwnedObjectPath {
-    ObjectPath::from_static_str_unchecked(CACHE_PATH).into()
+pub(crate) fn cache_path() -> ObjectPath {
+    ObjectPath::from_static(CACHE_PATH)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,13 +50,15 @@ impl std::error::Error for Error {}
 
 pub(crate) type Result<T> = core::result::Result<T, Error>;
 
-pub(crate) fn map_error(source: ObjectId, error: Error) -> fdo::Error {
+pub(crate) fn map_error(source: ObjectId, error: Error) -> MethodError {
     match error {
-        Error::Defunct | Error::UnsupportedInterface => fdo::Error::UnknownObject(source.path().to_string()),
-        Error::TooManyChildren => fdo::Error::Failed("Too many children.".into()),
-        Error::IndexOutOfRange => fdo::Error::Failed("Index is too big.".into()),
-        Error::TooManyCharacters => fdo::Error::Failed("Too many characters.".into()),
-        Error::UnsupportedTextGranularity => fdo::Error::Failed("Unsupported text granularity.".into()),
+        Error::Defunct | Error::UnsupportedInterface => {
+            MethodError::unknown_object(source.path().into_inner())
+        }
+        Error::TooManyChildren => MethodError::failed("Too many children."),
+        Error::IndexOutOfRange => MethodError::failed("Index is too big."),
+        Error::TooManyCharacters => MethodError::failed("Too many characters."),
+        Error::UnsupportedTextGranularity => MethodError::failed("Unsupported text granularity."),
     }
 }
 
@@ -74,36 +75,36 @@ pub(crate) enum ObjectId {
 }
 
 impl ObjectId {
-    pub(crate) fn to_address(self, bus_name: &UniqueName<'_>) -> ObjectAddress {
+    pub(crate) fn to_address(self, bus_name: &str) -> ObjectAddress {
         ObjectAddress::new(bus_name, self.path())
     }
 
-    pub(crate) fn path(self) -> OwnedObjectPath {
+    pub(crate) fn path(self) -> ObjectPath {
         match self {
-            Self::Root => ObjectPath::from_static_str_unchecked(ROOT_PATH).into(),
+            Self::Root => ObjectPath::from_static(ROOT_PATH),
             Self::Node { adapter, node } => {
-                ObjectPath::from_string_unchecked(format!("{ACCESSIBLE_PATH_PREFIX}{adapter}/{}", node.0)).into()
+                ObjectPath::from_string_unchecked(format!("{ACCESSIBLE_PATH_PREFIX}{adapter}/{}", node.0))
             }
         }
     }
 }
 
 /// D-Bus `(so)` object reference used across AT-SPI2 replies, signals, and cache items.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, OwnedValue, Type, Value)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ObjectAddress {
     pub(crate) bus_name: String,
-    pub(crate) path: OwnedObjectPath,
+    pub(crate) path: ObjectPath,
 }
 
 impl ObjectAddress {
-    pub(crate) fn new(bus_name: &UniqueName<'_>, path: OwnedObjectPath) -> Self {
-        Self { bus_name: bus_name.to_string(), path }
+    pub(crate) fn new(bus_name: &str, path: ObjectPath) -> Self {
+        Self { bus_name: bus_name.to_owned(), path }
     }
 
     pub(crate) fn null() -> Self {
         Self {
             bus_name: String::new(),
-            path: ObjectPath::from_static_str_unchecked(NULL_PATH).into(),
+            path: ObjectPath::from_static(NULL_PATH),
         }
     }
 }
@@ -112,7 +113,56 @@ impl Default for ObjectAddress {
     fn default() -> Self { Self::null() }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, OwnedValue, Type, Value)]
+impl From<ObjectAddress> for Value {
+    fn from(addr: ObjectAddress) -> Self {
+        Self::Struct(vec![Self::Str(addr.bus_name), Self::ObjectPath(addr.path)])
+    }
+}
+
+impl DbusEncode for ObjectAddress {
+    fn write_signature(out: &mut String) { out.push_str("(so)"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| {
+            enc.write_str(&self.bus_name)?;
+            enc.write_object_path(&self.path)
+        })
+    }
+}
+
+impl DbusDecode for ObjectAddress {
+    fn expected_signature(out: &mut String) { out.push_str("(so)"); }
+    fn alignment() -> usize { 8 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        dec.read_struct(|dec| {
+            let bus_name = dec.read_str()?.to_owned();
+            let path = dec.read_object_path()?;
+            Ok(Self { bus_name, path })
+        })
+    }
+}
+
+impl DecodeBody for ObjectAddress {
+    fn decode_body(msg: &Message) -> rune_dbus::Result<Self> {
+        if msg.header.signature.as_str() != "(so)" {
+            return Err(rune_dbus::Error::Protocol(format!(
+                "expected ObjectAddress signature '(so)', got {:?}",
+                msg.header.signature.as_str()
+            )));
+        }
+        let mut dec = msg.decoder();
+        let addr = Self::decode(&mut dec)?;
+        if dec.remaining() != 0 {
+            return Err(rune_dbus::Error::Protocol(format!(
+                "ObjectAddress body has {} trailing byte(s)",
+                dec.remaining()
+            )));
+        }
+        Ok(addr)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AtspiRect {
     pub(crate) x: i32,
     pub(crate) y: i32,
@@ -130,14 +180,66 @@ impl From<Rect> for AtspiRect {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+impl From<AtspiRect> for Value {
+    fn from(r: AtspiRect) -> Self {
+        Self::Struct(vec![
+            Self::I32(r.x),
+            Self::I32(r.y),
+            Self::I32(r.width),
+            Self::I32(r.height),
+        ])
+    }
+}
+
+impl DbusEncode for AtspiRect {
+    fn write_signature(out: &mut String) { out.push_str("(iiii)"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| {
+            enc.write_i32(self.x);
+            enc.write_i32(self.y);
+            enc.write_i32(self.width);
+            enc.write_i32(self.height);
+            Ok(())
+        })
+    }
+}
+
+impl DbusDecode for AtspiRect {
+    fn expected_signature(out: &mut String) { out.push_str("(iiii)"); }
+    fn alignment() -> usize { 8 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        dec.read_struct(|dec| {
+            Ok(Self {
+                x: dec.read_i32()?,
+                y: dec.read_i32()?,
+                width: dec.read_i32()?,
+                height: dec.read_i32()?,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AtspiAction {
     pub(crate) localized_name: String,
     pub(crate) description: String,
     pub(crate) key_binding: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+impl DbusEncode for AtspiAction {
+    fn write_signature(out: &mut String) { out.push_str("(sss)"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| {
+            enc.write_str(&self.localized_name)?;
+            enc.write_str(&self.description)?;
+            enc.write_str(&self.key_binding)
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DocumentTextSelection {
     pub(crate) start_obj: ObjectAddress,
     pub(crate) start_idx: i32,
@@ -146,26 +248,129 @@ pub(crate) struct DocumentTextSelection {
     pub(crate) start_is_active: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+impl DbusEncode for DocumentTextSelection {
+    fn write_signature(out: &mut String) { out.push_str("((so)i(so)ib)"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| {
+            self.start_obj.encode(enc)?;
+            enc.write_i32(self.start_idx);
+            self.end_obj.encode(enc)?;
+            enc.write_i32(self.end_idx);
+            enc.write_bool(self.start_is_active);
+            Ok(())
+        })
+    }
+}
+
+impl DbusDecode for DocumentTextSelection {
+    fn expected_signature(out: &mut String) { out.push_str("((so)i(so)ib)"); }
+    fn alignment() -> usize { 8 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        dec.read_struct(|dec| {
+            Ok(Self {
+                start_obj: ObjectAddress::decode(dec)?,
+                start_idx: dec.read_i32()?,
+                end_obj: ObjectAddress::decode(dec)?,
+                end_idx: dec.read_i32()?,
+                start_is_active: dec.read_bool()?,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum CoordType { Screen = 0, Window = 1, Parent = 2 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+impl DbusEncode for CoordType {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
+}
+
+impl DbusDecode for CoordType {
+    fn expected_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        match dec.read_u32()? {
+            0 => Ok(Self::Screen),
+            1 => Ok(Self::Window),
+            2 => Ok(Self::Parent),
+            other => Err(rune_dbus::Error::Protocol(format!("invalid AT-SPI2 CoordType: {other}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Granularity { Char = 0, Word = 1, Sentence = 2, Line = 3, Paragraph = 4 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+impl DbusEncode for Granularity {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
+}
+
+impl DbusDecode for Granularity {
+    fn expected_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        match dec.read_u32()? {
+            0 => Ok(Self::Char),
+            1 => Ok(Self::Word),
+            2 => Ok(Self::Sentence),
+            3 => Ok(Self::Line),
+            4 => Ok(Self::Paragraph),
+            other => Err(rune_dbus::Error::Protocol(format!("invalid AT-SPI2 Granularity: {other}"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum ScrollType { TopLeft = 0, BottomRight = 1, TopEdge = 2, BottomEdge = 3, LeftEdge = 4, RightEdge = 5, Anywhere = 6 }
+pub(crate) enum ScrollType {
+    TopLeft = 0,
+    BottomRight = 1,
+    TopEdge = 2,
+    BottomEdge = 3,
+    LeftEdge = 4,
+    RightEdge = 5,
+    Anywhere = 6,
+}
+
+impl DbusEncode for ScrollType {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
+}
+
+impl DbusDecode for ScrollType {
+    fn expected_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn decode(dec: &mut Decoder<'_>) -> rune_dbus::Result<Self> {
+        match dec.read_u32()? {
+            0 => Ok(Self::TopLeft),
+            1 => Ok(Self::BottomRight),
+            2 => Ok(Self::TopEdge),
+            3 => Ok(Self::BottomEdge),
+            4 => Ok(Self::LeftEdge),
+            5 => Ok(Self::RightEdge),
+            6 => Ok(Self::Anywhere),
+            other => Err(rune_dbus::Error::Protocol(format!("invalid AT-SPI2 ScrollType: {other}"))),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Layer { Widget = 3, Window = 7 }
 
-impl Serialize for Layer {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> { (*self as u32).serialize(s) }
+impl DbusEncode for Layer {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
 }
-impl Type for Layer { const SIGNATURE: &'static Signature = <u32 as Type>::SIGNATURE; }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -175,36 +380,37 @@ pub(crate) enum Politeness { #[default] None = 0, Polite = 1, Assertive = 2 }
 #[repr(u32)]
 pub(crate) enum RelationType { ControllerFor = 3 }
 
-impl Serialize for RelationType {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> { (*self as u32).serialize(s) }
+impl DbusEncode for RelationType {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
 }
-impl Type for RelationType { const SIGNATURE: &'static Signature = <u32 as Type>::SIGNATURE; }
 
 /// AT-SPI2 role discriminants matching `AtspiRole` in `at-spi2-core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub(crate) enum AtspiRole {
     Alert = 2, Canvas = 6, CheckBox = 7, CheckMenuItem = 8, ColumnHeader = 10, ComboBox = 11,
-    DateEditor = 12, Dialog = 16, Frame = 23, Image = 27, InternalFrame = 28, Label = 29,
+    DateEditor = 12, Dialog = 16, Frame = 23, Image = 27, Label = 29,
     List = 31, ListItem = 32, Menu = 33, MenuBar = 34, MenuItem = 35, PageTab = 37,
     PageTabList = 38, Panel = 39, PasswordText = 40, ProgressBar = 42, Button = 43,
     RadioButton = 44, RadioMenuItem = 45, RowHeader = 47, ScrollBar = 48, ScrollPane = 49,
     Separator = 50, Slider = 51, SpinButton = 52, StatusBar = 54, Table = 55, TableCell = 56,
     Terminal = 60, ToggleButton = 62, ToolBar = 63, ToolTip = 64, Tree = 65, TreeTable = 66,
     Unknown = 67, Window = 69, Extended = 70, Header = 71, Footer = 72, Paragraph = 73,
-    Application = 75, Embedded = 78, Entry = 79, Caption = 81, DocumentFrame = 82, Heading = 83,
-    Section = 85, RedundantObject = 86, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
+    Application = 75, Entry = 79, DocumentFrame = 82, Heading = 83,
+    Section = 85, Form = 87, Link = 88, TableRow = 90, TreeItem = 91,
     DocumentWeb = 95, Comment = 97, ListBox = 98, Notification = 101, LevelBar = 103,
-    TitleBar = 104, BlockQuote = 105, Audio = 106, Video = 107, Article = 109, Landmark = 110,
-    Log = 111, Marquee = 112, Math = 113, Timer = 115, Static = 116, DescriptionList = 121,
-    DescriptionTerm = 122, DescriptionValue = 123, Footnote = 124, ContentDeletion = 125,
-    ContentInsertion = 126,
+    BlockQuote = 105, Article = 109, Landmark = 110,
+    Log = 111, Timer = 115, Static = 116, DescriptionList = 121,
+    DescriptionTerm = 122, DescriptionValue = 123,
 }
 
-impl Serialize for AtspiRole {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> { (*self as u32).serialize(s) }
+impl DbusEncode for AtspiRole {
+    fn write_signature(out: &mut String) { out.push('u'); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> { enc.write_u32(*self as u32); Ok(()) }
 }
-impl Type for AtspiRole { const SIGNATURE: &'static Signature = <u32 as Type>::SIGNATURE; }
 
 /// AT-SPI2 state bit indices matching `AtspiStateType` in `at-spi2-core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -278,15 +484,17 @@ impl From<State> for StateSet { fn from(v: State) -> Self { Self::from_state(v) 
 impl BitOr for StateSet { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
 impl BitXor for StateSet { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 
-impl Serialize for StateSet {
-    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(2))?;
-        seq.serialize_element(&(self.0 as u32))?;
-        seq.serialize_element(&((self.0 >> 32) as u32))?;
-        seq.end()
+impl DbusEncode for StateSet {
+    fn write_signature(out: &mut String) { out.push_str("au"); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_array(4, |enc| {
+            enc.write_u32(self.0 as u32);
+            enc.write_u32((self.0 >> 32) as u32);
+            Ok(())
+        })
     }
 }
-impl Type for StateSet { const SIGNATURE: &'static Signature = <Vec<u32> as Type>::SIGNATURE; }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -335,21 +543,23 @@ impl BitAnd for InterfaceSet { type Output = Self; fn bitand(self, rhs: Self) ->
 impl BitOr for InterfaceSet { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }
 impl BitXor for InterfaceSet { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }
 
-impl Serialize for InterfaceSet {
-    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.count_ones() as usize))?;
-        for iface in Interface::ALL {
-            if self.contains(iface) {
-                seq.serialize_element(iface.as_dbus_name())?;
+impl DbusEncode for InterfaceSet {
+    fn write_signature(out: &mut String) { out.push_str("as"); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_array(4, |enc| {
+            for iface in Interface::ALL {
+                if self.contains(iface) {
+                    enc.write_str(iface.as_dbus_name())?;
+                }
             }
-        }
-        seq.end()
+            Ok(())
+        })
     }
 }
-impl Type for InterfaceSet { const SIGNATURE: &'static Signature = <Vec<String> as Type>::SIGNATURE; }
 
 /// D-Bus `((so)(so)(so)iiassusau)` item for `org.a11y.atspi.Cache`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Type)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CacheItem {
     pub(crate) object: ObjectAddress,
     pub(crate) app: ObjectAddress,
@@ -363,29 +573,69 @@ pub(crate) struct CacheItem {
     pub(crate) states: StateSet,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Type)]
-#[zvariant(signature = "a{sv}")]
-pub(crate) struct EmptyProperties;
-
-impl Serialize for EmptyProperties {
-    fn serialize<S: Serializer>(&self, s: S) -> core::result::Result<S::Ok, S::Error> {
-        s.serialize_map(Some(0))?.end()
+impl DbusEncode for CacheItem {
+    fn write_signature(out: &mut String) { out.push_str("((so)(so)(so)iiassusau)"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| {
+            self.object.encode(enc)?;
+            self.app.encode(enc)?;
+            self.parent.encode(enc)?;
+            enc.write_i32(self.index);
+            enc.write_i32(self.children);
+            self.ifaces.encode(enc)?;
+            enc.write_str(&self.short_name)?;
+            self.role.encode(enc)?;
+            enc.write_str(&self.name)?;
+            self.states.encode(enc)
+        })
     }
 }
 
-/// D-Bus `(siiva{sv})` AT-SPI2 event signal body.
-#[derive(Debug, Serialize, Type)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EmptyProperties;
+
+impl DbusEncode for EmptyProperties {
+    fn write_signature(out: &mut String) { out.push_str("a{sv}"); }
+    fn alignment() -> usize { 4 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_array(8, |_| Ok(()))
+    }
+}
+
+/// D-Bus `siiva{sv}` AT-SPI2 event signal body (5 top-level signal arguments; single-type
+/// signature `(siiva{sv})`).
+#[derive(Debug)]
 pub(crate) struct EventBody<'a> {
     pub(crate) kind: &'a str,
     pub(crate) detail1: i32,
     pub(crate) detail2: i32,
-    pub(crate) any_data: Value<'a>,
+    pub(crate) any_data: Value,
     pub(crate) properties: EmptyProperties,
 }
 
 impl Default for EventBody<'_> {
     fn default() -> Self {
-        Self { kind: "", detail1: 0, detail2: 0, any_data: Value::new(0u32), properties: EmptyProperties }
+        Self { kind: "", detail1: 0, detail2: 0, any_data: Value::U32(0), properties: EmptyProperties }
+    }
+}
+
+impl DbusEncode for EventBody<'_> {
+    fn write_signature(out: &mut String) { out.push_str("(siiva{sv})"); }
+    fn alignment() -> usize { 8 }
+    fn encode(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_struct(|enc| self.encode_body(enc))
+    }
+}
+
+impl EncodeBody for EventBody<'_> {
+    fn body_signature() -> Signature { Signature::from_static("siiva{sv}") }
+    fn encode_body(&self, enc: &mut Encoder) -> rune_dbus::Result<()> {
+        enc.write_str(self.kind)?;
+        enc.write_i32(self.detail1);
+        enc.write_i32(self.detail2);
+        self.any_data.encode(enc)?;
+        self.properties.encode(enc)
     }
 }
 
@@ -452,7 +702,7 @@ pub(crate) struct WindowBounds {
 impl WindowBounds {
     pub(crate) fn new(_outer: Rect, inner: Rect) -> Self { Self { inner } }
 
-    pub(crate) fn accesskit_point_to_atspi_point(
+    pub(crate) fn tree_point_to_atspi_point(
         &self,
         point: Point,
         parent: Option<NodeRef<'_>>,
@@ -462,7 +712,7 @@ impl WindowBounds {
         Point::new(origin.x + point.x, origin.y + point.y)
     }
 
-    pub(crate) fn atspi_point_to_accesskit_point(
+    pub(crate) fn atspi_point_to_tree_point(
         &self,
         point: Point,
         parent: Option<NodeRef<'_>>,

@@ -244,7 +244,10 @@ pub(crate) fn launch_arguments() -> (Vec<String>, Vec<std::path::PathBuf>) {
 /// The loop's side of a later launch without links (`on_relaunch`), and the window it brings
 /// forward (Windows).
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-pub(crate) use handoff::{exited, launches_waiting, on_relaunch, served};
+pub(crate) use handoff::{exited, launches_waiting, served};
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports)]
+pub(crate) use handoff::on_relaunch;
 #[cfg(target_os = "linux")]
 pub(crate) use handoff::token_waiting;
 
@@ -273,6 +276,7 @@ pub(crate) use windows::{raise_front, released};
 /// What Windows' pipe and Linux's socket share: the message, its answers and their waits, and
 /// what the first process does with a launch it took (and macOS's, outside a bundle).
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[cfg_attr(not(feature = "desktop-shell"), allow(dead_code))]
 mod handoff {
     use std::ffi::OsString;
     use std::path::PathBuf;
@@ -433,8 +437,13 @@ mod handoff {
     }
 
     /// The loop runs: a launch without links calls `relaunch` from now on (`WakeEvent::Reopen`).
+    #[allow(dead_code)]
     pub(crate) fn on_relaunch(relaunch: impl Fn() -> bool + Send + 'static) {
-        let prev = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).replace(Box::new(relaunch));
+        on_relaunch_boxed(Box::new(relaunch));
+    }
+
+    pub(super) fn on_relaunch_boxed(relaunch: Box<dyn Fn() -> bool + Send + 'static>) {
+        let prev = RELAUNCH.lock().unwrap_or_else(|e| e.into_inner()).replace(relaunch);
         drop(prev);
     }
 
@@ -531,20 +540,87 @@ mod handoff {
 mod frame;
 pub use frame::LaunchArgs;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 mod windows;
+#[cfg(all(not(feature = "desktop-shell"), target_os = "windows"))]
+#[allow(dead_code)]
+mod windows {
+    #[inline(always)]
+    pub(super) fn claim(_id: &str) -> bool { true }
+    #[inline(always)]
+    pub(super) fn release() {}
+    #[inline(always)]
+    pub(crate) fn released(_pid: u32) -> bool { true }
+    #[inline(always)]
+    pub(crate) fn raise_front() {}
+}
 
 /// Linux's socket, which a macOS process outside a bundle claims too.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(feature = "desktop-shell", any(target_os = "linux", target_os = "macos")))]
 mod linux;
+#[cfg(all(not(feature = "desktop-shell"), any(target_os = "linux", target_os = "macos")))]
+#[allow(dead_code)]
+mod linux {
+    #[inline(always)]
+    pub(super) fn claim(_id: &str) -> bool { true }
+    #[inline(always)]
+    pub(super) fn release() {}
+    #[cfg(all(target_os = "linux", feature = "dbus"))]
+    #[inline(always)]
+    pub(super) fn start_dbus(_enabled: bool) {}
+}
 
-#[cfg(all(target_os = "linux", feature = "dbus"))]
+#[cfg(all(feature = "desktop-shell", target_os = "linux", feature = "dbus"))]
 mod dbus;
+
+/// Lazily populates [`crate::window::shell_hooks`] on first use by desktop `crate::window`.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) fn ensure_window_shell_hooks() {
+    crate::window::shell_hooks::register(crate::window::shell_hooks::WindowShellHooks {
+        #[cfg(feature = "desktop-shell")]
+        tray_remove_all: crate::tray::remove_all,
+        #[cfg(feature = "desktop-shell")]
+        handoff_drain_prev_pid_asn: crate::handoff::drain_prev_pid_asn,
+        #[cfg(feature = "desktop-shell")]
+        desktop_pointer_enter_running: crate::desktop_pointer::enter_running_raw,
+        #[cfg(feature = "desktop-shell")]
+        desktop_pointer_drain: crate::desktop_pointer::drain,
+        #[cfg(feature = "desktop-shell")]
+        desktop_pointer_shutdown: crate::desktop_pointer::shutdown,
+        #[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
+        desktop_pointer_has_active_subscribers: crate::desktop_pointer::has_active_subscribers,
+        #[cfg(feature = "desktop-shell")]
+        new_power_watch: || Box::new(crate::power::PowerWatch::default()),
+        instance_start_dbus: start_dbus,
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        instance_on_relaunch: handoff::on_relaunch_boxed,
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        instance_launches_waiting: launches_waiting,
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        instance_served: served,
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        instance_exited: exited,
+        #[cfg(all(
+            feature = "desktop-shell",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
+        taskbar_apply_to_window: crate::taskbar::apply_to_window,
+        #[cfg(all(
+            feature = "desktop-shell",
+            any(target_os = "macos", target_os = "linux")
+        ))]
+        taskbar_remove_window: crate::taskbar::remove_window,
+        #[cfg(all(feature = "desktop-shell", target_os = "linux"))]
+        taskbar_register_window_app_id: crate::taskbar::linux::register_window_app_id,
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        system_material_set_policy_waker: crate::system_material::windows::set_policy_waker,
+    });
+}
 
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(feature = "desktop-shell", test, target_os = "linux"))]
 mod handoff_tests;
 
 #[cfg(target_os = "linux")]

@@ -33,6 +33,10 @@ impl RuntimeCore {
 
     /// Registers one latched [`Tx::capture_subtree`] request to run after the next painted frame.
     pub(in crate::runtime) fn request_subtree_capture(&mut self, request: SubtreeCaptureRequest) {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
+            return;
+        }
         let Some((key, cb)) = request.take() else { return };
         let sc = &mut self.host.subtree_captures;
         sc.next_id += 1;
@@ -44,7 +48,9 @@ impl RuntimeCore {
     /// Whether any [`Tx::capture_subtree`] request is waiting to be captured after this frame.
     #[inline]
     pub(crate) fn has_pending_subtree_captures(&self) -> bool {
-        !self.host.subtree_captures.pending.is_empty()
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        (cfg!(feature = "hot") || crate::el::used::subtree_capture_used())
+            && !self.host.subtree_captures.pending.is_empty()
     }
 
     /// Takes all pending `(id, key)` capture requests for a live host to execute.
@@ -124,6 +130,10 @@ impl RuntimeCore {
         renderer: &mut crate::render::Renderer,
         wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> bool {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
+            return false;
+        }
         if gpu.is_lost() {
             return self.cancel_pending_subtree_captures("GPU device lost");
         }
@@ -143,6 +153,10 @@ impl RuntimeCore {
         queue: &mut crate::render::subtree_readback::SubtreeReadbackQueue,
         reason: &str,
     ) {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
+            return;
+        }
         let failed = queue.fail_all(reason);
         self.resolve_subtree_captures(failed);
         self.cancel_pending_subtree_captures(reason);
@@ -166,10 +180,21 @@ impl RuntimeCore {
 
     /// On headless runtimes (no live host attached), fulfills any pending [`Tx::capture_subtree`]
     /// requests on the CPU right after the frame builds so their callbacks fire on the next frame.
+    #[inline]
     pub(in crate::runtime) fn fulfill_headless_subtree_captures(&mut self) {
-        if self.host.subtree_captures.hosted || self.host.subtree_captures.pending.is_empty() {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        if (!cfg!(feature = "hot") && !crate::el::used::subtree_capture_used())
+            || self.host.subtree_captures.hosted
+            || self.host.subtree_captures.pending.is_empty()
+        {
             return;
         }
+        self.fulfill_headless_subtree_captures_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fulfill_headless_subtree_captures_cold(&mut self) {
         let requests = self.take_subtree_captures();
         for (id, key) in requests {
             let result = self.capture_subtree_pixels_core(&key);
@@ -191,6 +216,8 @@ impl RuntimeCore {
     /// Synchronously captures the isolated element subtree named `key` into straight-alpha sRGB
     /// [`Pixels`](crate::Pixels) via Rune's CPU painter at this runtime's physical scale.
     pub(crate) fn capture_subtree_pixels_core(&mut self, key: &str) -> Result<crate::Pixels, String> {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
         let capture = self.prepare_subtree_capture(key)?;
         crate::render::cpu_boot::subtree::paint_prepared_subtree_pixels(
             &capture,
@@ -213,6 +240,7 @@ impl crate::render::cpu_boot::CpuPainter {
         rt: &mut crate::Runtime<S>,
         key: &str,
     ) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
         self.capture_subtree_core(rt.core_mut(), key)
     }
 
@@ -221,6 +249,8 @@ impl crate::render::cpu_boot::CpuPainter {
         rt: &mut RuntimeCore,
         key: &str,
     ) -> Result<crate::Pixels, String> {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
         let capture = rt.prepare_subtree_capture(key)?;
         self.capture_prepared_subtree(&capture, key, &mut rt.text.atlas, &rt.images)
     }
@@ -242,6 +272,7 @@ impl crate::render::Renderer {
         rt: &mut crate::Runtime<S>,
         key: &str,
     ) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
         let core = rt.core_mut();
         let capture = core.prepare_subtree_capture_bounded(key, self.max_texture_dim())?;
         self.capture_prepared_subtree_pixels(
@@ -285,6 +316,7 @@ impl<S: 'static> Runtime<S> {
     /// ```
     #[inline(always)]
     pub fn capture_subtree_pixels(&mut self, key: &str) -> Result<crate::Pixels, String> {
+        crate::el::used::mark_subtree_capture();
         self.core_mut().capture_subtree_pixels_core(key)
     }
 }

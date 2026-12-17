@@ -1,4 +1,4 @@
-//! Instance, backend, and adapter-request option types matching `wgpu-types` 30.0.1.
+//! Instance, backend, and adapter-request option types.
 
 use core::{fmt, mem, str::FromStr};
 
@@ -68,16 +68,12 @@ impl InstanceDescriptor {
 
     #[must_use]
     pub fn with_display_handle(self, display: Box<dyn WgpuHasDisplayHandle>) -> Self {
-        Self {
-            display: Some(display),
-            ..self
-        }
+        Self { display: Some(display), ..self }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct BackendOptions {
-    pub gl: GlBackendOptions,
     pub dx12: Dx12BackendOptions,
     pub noop: NoopBackendOptions,
 }
@@ -86,7 +82,6 @@ impl BackendOptions {
     #[must_use]
     pub fn from_env_or_default() -> Self {
         Self {
-            gl: GlBackendOptions::from_env_or_default(),
             dx12: Dx12BackendOptions::from_env_or_default(),
             noop: NoopBackendOptions::from_env_or_default(),
         }
@@ -95,207 +90,9 @@ impl BackendOptions {
     #[must_use]
     pub fn with_env(self) -> Self {
         Self {
-            gl: self.gl.with_env(),
             dx12: self.dx12.with_env(),
             noop: self.noop.with_env(),
         }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct GlBackendOptions {
-    pub gles_minor_version: Gles3MinorVersion,
-    pub fence_behavior: GlFenceBehavior,
-    pub debug_fns: GlDebugFns,
-}
-
-impl GlBackendOptions {
-    #[must_use]
-    pub fn from_env_or_default() -> Self {
-        Self {
-            gles_minor_version: Gles3MinorVersion::from_env().unwrap_or_default(),
-            fence_behavior: GlFenceBehavior::Normal,
-            debug_fns: GlDebugFns::from_env().unwrap_or_default(),
-        }
-    }
-
-    #[must_use]
-    pub fn with_env(self) -> Self {
-        Self {
-            gles_minor_version: self.gles_minor_version.with_env(),
-            fence_behavior: self.fence_behavior.with_env(),
-            debug_fns: self.debug_fns.with_env(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum GlDebugFns {
-    #[default]
-    Auto,
-    ForceEnabled,
-    Disabled,
-}
-
-impl GlDebugFns {
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        match rune_core::env::var("WGPU_GL_DEBUG_FNS")?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "auto" => Some(Self::Auto),
-            "forceenabled" | "force_enabled" | "enabled" => Some(Self::ForceEnabled),
-            "disabled" => Some(Self::Disabled),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_env(self) -> Self {
-        Self::from_env().unwrap_or(self)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum Gles3MinorVersion {
-    #[default]
-    Automatic,
-    Version0,
-    Version1,
-    Version2,
-}
-
-impl Gles3MinorVersion {
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        match rune_core::env::var("WGPU_GLES_MINOR_VERSION")?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "automatic" => Some(Self::Automatic),
-            "0" => Some(Self::Version0),
-            "1" => Some(Self::Version1),
-            "2" => Some(Self::Version2),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_env(self) -> Self {
-        Self::from_env().unwrap_or(self)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum GlFenceBehavior {
-    #[default]
-    Normal,
-    AutoFinish,
-}
-
-impl GlFenceBehavior {
-    pub fn is_auto_finish(&self) -> bool {
-        matches!(self, Self::AutoFinish)
-    }
-    pub fn is_normal(&self) -> bool {
-        matches!(self, Self::Normal)
-    }
-
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        match rune_core::env::var("WGPU_GL_FENCE_BEHAVIOR")?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "normal" => Some(Self::Normal),
-            "autofinish" => Some(Self::AutoFinish),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_env(self) -> Self {
-        Self::from_env().unwrap_or(self)
-    }
-}
-
-#[derive(Default, Clone, Debug)]
-pub struct ForceShaderModelToken {
-    inner: Option<DxcShaderModel>,
-}
-
-impl ForceShaderModelToken {
-    /// # Safety
-    ///
-    /// Callers must ensure the driver supports the forced shader model.
-    #[allow(unsafe_code)]
-    pub unsafe fn with_shader_model(sm: DxcShaderModel) -> Self {
-        Self { inner: Some(sm) }
-    }
-
-    pub fn get(&self) -> Option<DxcShaderModel> {
-        self.inner.clone()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Dx12AgilitySDKLoadFailure {
-    #[default]
-    Fallback,
-    Error,
-}
-
-impl Dx12AgilitySDKLoadFailure {
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        match rune_core::env::var("WGPU_DX12_AGILITY_SDK_REQUIRE")?.as_str() {
-            "1" => Some(Self::Error),
-            "0" => Some(Self::Fallback),
-            _ => None,
-        }
-    }
-
-    #[must_use]
-    pub fn with_env(self) -> Self {
-        Self::from_env().unwrap_or(self)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct Dx12AgilitySDK {
-    pub sdk_version: u32,
-    pub sdk_path: String,
-    pub on_load_failure: Dx12AgilitySDKLoadFailure,
-}
-
-impl Dx12AgilitySDK {
-    #[must_use]
-    pub fn from_env() -> Option<Self> {
-        let sdk_path = rune_core::env::var("WGPU_DX12_AGILITY_SDK_PATH")?;
-        let sdk_version = rune_core::env::var("WGPU_DX12_AGILITY_SDK_VERSION")?
-            .parse::<u32>()
-            .ok()?;
-        let on_load_failure = Dx12AgilitySDKLoadFailure::from_env().unwrap_or_default();
-        Some(Self {
-            sdk_version,
-            sdk_path,
-            on_load_failure,
-        })
-    }
-
-    #[must_use]
-    pub fn with_env(mut self) -> Self {
-        if let Some(sdk_path) = rune_core::env::var("WGPU_DX12_AGILITY_SDK_PATH") {
-            self.sdk_path = sdk_path;
-        }
-        if let Some(v) = rune_core::env::var("WGPU_DX12_AGILITY_SDK_VERSION")
-            && let Ok(sdk_version) = v.parse::<u32>()
-        {
-            self.sdk_version = sdk_version;
-        }
-        self.on_load_failure = self.on_load_failure.with_env();
-        self
     }
 }
 
@@ -304,8 +101,6 @@ pub struct Dx12BackendOptions {
     pub shader_compiler: Dx12Compiler,
     pub presentation_system: Dx12SwapchainKind,
     pub latency_waitable_object: Dx12UseFrameLatencyWaitableObject,
-    pub force_shader_model: ForceShaderModelToken,
-    pub agility_sdk: Option<Dx12AgilitySDK>,
 }
 
 impl Dx12BackendOptions {
@@ -316,8 +111,6 @@ impl Dx12BackendOptions {
             presentation_system: Dx12SwapchainKind::from_env().unwrap_or_default(),
             latency_waitable_object: Dx12UseFrameLatencyWaitableObject::from_env()
                 .unwrap_or_default(),
-            force_shader_model: ForceShaderModelToken::default(),
-            agility_sdk: Dx12AgilitySDK::from_env(),
         }
     }
 
@@ -327,11 +120,6 @@ impl Dx12BackendOptions {
             shader_compiler: self.shader_compiler.with_env(),
             presentation_system: self.presentation_system.with_env(),
             latency_waitable_object: self.latency_waitable_object.with_env(),
-            force_shader_model: ForceShaderModelToken::default(),
-            agility_sdk: self
-                .agility_sdk
-                .map(Dx12AgilitySDK::with_env)
-                .or_else(Dx12AgilitySDK::from_env),
         }
     }
 }
@@ -362,54 +150,10 @@ impl Dx12SwapchainKind {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum DxcShaderModel {
-    V6_0,
-    V6_1,
-    V6_2,
-    V6_3,
-    V6_4,
-    V6_5,
-    V6_6,
-    V6_7,
-    V6_8,
-    V6_9,
-}
-
-impl DxcShaderModel {
-    pub fn from_dxc_version(major: u32, minor: u32) -> Self {
-        if major > 1 {
-            Self::V6_9
-        } else {
-            Self::from_parts(6, minor)
-        }
-    }
-
-    pub fn from_parts(major: u32, minor: u32) -> Self {
-        if major > 6 || minor > 8 {
-            return Self::V6_9;
-        }
-        match minor {
-            0 => Self::V6_0,
-            1 => Self::V6_1,
-            2 => Self::V6_2,
-            3 => Self::V6_3,
-            4 => Self::V6_4,
-            5 => Self::V6_5,
-            6 => Self::V6_6,
-            7 => Self::V6_7,
-            8 => Self::V6_8,
-            _ => Self::V6_9,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub enum Dx12Compiler {
     Fxc,
-    DynamicDxc {
-        dxc_path: String,
-    },
+    DynamicDxc { dxc_path: String },
     StaticDxc,
     #[default]
     Auto,
@@ -417,9 +161,7 @@ pub enum Dx12Compiler {
 
 impl Dx12Compiler {
     pub fn default_dynamic_dxc() -> Self {
-        Self::DynamicDxc {
-            dxc_path: String::from("dxcompiler.dll"),
-        }
+        Self::DynamicDxc { dxc_path: String::from("dxcompiler.dll") }
     }
 
     #[must_use]
@@ -442,7 +184,7 @@ impl FromStr for Dx12Compiler {
             "staticdxc" => Self::StaticDxc,
             "fxc" => Self::Fxc,
             "auto" => Self::Auto,
-            _ => return Err("Expected `dynamicdxc` (alias `dxc`), `staticdxc`, `fxc`, or `auto`."),
+            _ => return Err("Expected dynamicdxc (alias dxc), staticdxc, fxc, or auto."),
         })
     }
 }
@@ -487,26 +229,17 @@ pub struct NoopBackendOptions {
 
 impl NoopBackendOptions {
     pub fn enabled() -> Self {
-        Self {
-            enable: true,
-            ..Default::default()
-        }
+        Self { enable: true, ..Default::default() }
     }
 
     #[must_use]
     pub fn from_env_or_default() -> Self {
-        Self {
-            enable: Self::enable_from_env().unwrap_or(false),
-            ..Default::default()
-        }
+        Self { enable: Self::enable_from_env().unwrap_or(false), ..Default::default() }
     }
 
     #[must_use]
     pub fn with_env(self) -> Self {
-        Self {
-            enable: Self::enable_from_env().unwrap_or(self.enable),
-            ..self
-        }
+        Self { enable: Self::enable_from_env().unwrap_or(self.enable), ..self }
     }
 
     fn enable_from_env() -> Option<bool> {

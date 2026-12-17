@@ -3,44 +3,76 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::ffi::CStr;
+use std::mem;
+use std::sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}};
 use std::time::Duration;
+
+use rune_objc::foundation::NSNull;
+use rune_objc::quartz_core::CAMetalLayer;
+use rune_objc::{AnyObject, Class, Imp, Retained, Sel, class, msg_send, register_once, sel};
 
 use super::*;
 use crate::frame::surface_stats::SurfaceMeter;
 use crate::render::Gpu;
-use objc2::{ClassType, define_class, msg_send, rc::Retained, runtime::{AnyClass, AnyObject, NSObject}};
 
 /// The fake window's `occlusionState`: 0 covered, 2 (`NSWindowOcclusionStateVisible`) shown.
 static OCCLUSION: AtomicUsize = AtomicUsize::new(0);
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneFakeOccludedView"]
-    struct FakeView;
+unsafe extern "C-unwind" fn fake_window(this: *mut AnyObject, _cmd: Sel) -> *mut AnyObject {
+    this
+}
 
-    impl FakeView {
-        #[unsafe(method(window))]
-        fn window(&self) -> *const Self { self }
+unsafe extern "C-unwind" fn fake_occlusion_state(_this: *mut AnyObject, _cmd: Sel) -> usize {
+    OCCLUSION.load(Ordering::Relaxed)
+}
 
-        #[unsafe(method(occlusionState))]
-        fn occlusion_state(&self) -> usize { OCCLUSION.load(Ordering::Relaxed) }
-    }
-);
+unsafe extern "C-unwind" fn covered_occlusion_state(_this: *mut AnyObject, _cmd: Sel) -> usize {
+    0
+}
+
+fn new_fake_view(
+    slot: &'static OnceLock<&'static Class>,
+    name: &CStr,
+    occlusion: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize,
+) -> Retained<AnyObject> {
+    let cls = register_once(slot, class!(NSObject), name, |builder| {
+        // SAFETY: `fake_window` matches `- (id)window` (`@@:`).
+        let window_imp = unsafe {
+            mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject, Imp>(
+                fake_window,
+            )
+        };
+        // SAFETY: `occlusion` matches `- (NSUInteger)occlusionState` (`Q@:` on LP64).
+        let occlusion_imp = unsafe {
+            mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> usize, Imp>(
+                occlusion,
+            )
+        };
+        // SAFETY: both IMPs and Objective-C type encodings match their selectors.
+        unsafe {
+            assert!(builder.add_method(sel!(window), window_imp, c"@@:"));
+            assert!(builder.add_method(sel!(occlusionState), occlusion_imp, c"Q@:"));
+        }
+    });
+    // SAFETY: `cls` is a registered `NSObject` subclass; `+new` returns a `+1` instance.
+    let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
+    // SAFETY: `raw` is `+1` retained per the `new` method family.
+    unsafe { Retained::from_retained(raw) }.expect("+[NSObject new] returned NULL")
+}
 
 /// An hour covered costs no failed `get_current_texture` (each leaks a texture id in
 /// wgpu-core 30.0.1) and a re-check at most every two seconds; uncovered, it draws.
 #[test]
 fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
-    // SAFETY: `FakeView` is a registered `NSObject` subclass; `+new` returns a retained instance.
-    let view: Retained<FakeView> = unsafe { msg_send![FakeView::class(), new] };
-    // SAFETY: `+[CAMetalLayer new]` allocates and returns a retained `CAMetalLayer`.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let view = new_fake_view(&CLASS, c"RuneFakeOccludedView", fake_occlusion_state);
+    let layer = CAMetalLayer::new();
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
-    let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
+    unsafe { layer.set_delegate(view.as_ptr()) };
     let instance = Gpu::instance();
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, layer.as_ptr().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),
@@ -52,7 +84,7 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
 
     OCCLUSION.store(0, Ordering::Relaxed);
     // SAFETY: `layer` is a live `CAMetalLayer` whose delegate is the live `FakeView` above.
-    assert!(unsafe { crate::platform::macos::layer_occluded(&layer) });
+    assert!(unsafe { crate::platform::macos::layer_occluded(layer.as_any_object()) });
     let mut meter = SurfaceMeter::new("occluded", Arc::default());
     let start = crate::time::now();
     let (mut at, mut backoff, mut checks) = (start, Backoff::default(), 0u64);
@@ -84,33 +116,18 @@ fn an_occluded_surface_never_asks_wgpu_and_draws_once_visible() {
     assert_eq!((meter.totals().presents, meter.totals().failed()), (1, 0));
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneFakeCoveredView"]
-    struct CoveredView;
-
-    impl CoveredView {
-        #[unsafe(method(window))]
-        fn window(&self) -> *const Self { self }
-
-        #[unsafe(method(occlusionState))]
-        fn occlusion_state(&self) -> usize { 0 }
-    }
-);
-
 /// A window's first frame draws before the window server reports the window on screen:
 /// `PresumeShown` gets it a drawable from wgpu, and puts the layer's own delegate back.
 #[test]
 fn a_presumed_shown_surface_gets_its_first_drawable_while_reported_covered() {
-    // SAFETY: `CoveredView` is a registered `NSObject` subclass; `+new` returns a retained instance.
-    let view: Retained<CoveredView> = unsafe { msg_send![CoveredView::class(), new] };
-    // SAFETY: `+[CAMetalLayer new]` allocates and returns a retained `CAMetalLayer`.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    let view = new_fake_view(&CLASS, c"RuneFakeCoveredView", covered_occlusion_state);
+    let layer = CAMetalLayer::new();
     // SAFETY: `layer` and `view` are live ObjC objects owned by this test; `view` outlives `layer`.
-    let _: () = unsafe { msg_send![&*layer, setDelegate: &*view] };
+    unsafe { layer.set_delegate(view.as_ptr()) };
     let instance = Gpu::instance();
     // SAFETY: `layer` is a live `CAMetalLayer` that outlives `surface` in this test.
-    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, Retained::as_ptr(&layer).cast_mut().cast()) }.expect("a Metal layer surface");
+    let surface = unsafe { crate::gpu::create_metal_surface_from_layer(&instance, layer.as_ptr().cast()) }.expect("a Metal layer surface");
     let gpu = match Gpu::try_new(instance, Some(&surface)) {
         Ok(gpu) => gpu,
         Err(error) => return eprintln!("skipped: {error}"),
@@ -124,20 +141,30 @@ fn a_presumed_shown_surface_gets_its_first_drawable_while_reported_covered() {
 
     let shown = crate::platform::macos::PresumeShown::new(&surface).expect("a Metal surface");
     assert!(!crate::platform::macos::surface_occluded(&surface));
-    // SAFETY: `layer` is a live `CAMetalLayer` while `shown` holds its stand-in delegate alive.
-    let stand_in: *const AnyObject = unsafe { msg_send![&*layer, delegate] };
-    // SAFETY: `+[NSNull null]` returns the process-lifetime singleton pointer.
-    let null: *const AnyObject = unsafe { msg_send![AnyClass::get(c"NSNull").expect("Foundation"), null] };
+    let stand_in = layer.delegate().expect("PresumeShown installed a stand-in delegate");
+    let null = NSNull::null();
     // SAFETY: `stand_in` is the live `ShownWindow` delegate installed by `PresumeShown::new`.
-    let action: *const AnyObject = unsafe { msg_send![stand_in, actionForLayer: &*layer, forKey: std::ptr::null::<AnyObject>()] };
-    assert_eq!(action, null, "PresumeShown suppresses implicit Core Animation actions");
+    let action: *const AnyObject = unsafe {
+        msg_send![
+            &stand_in,
+            actionForLayer: layer.as_objc_ptr(),
+            forKey: std::ptr::null::<AnyObject>()
+        ]
+    };
+    assert!(
+        std::ptr::eq(action, null.as_objc_ptr()),
+        "PresumeShown suppresses implicit Core Animation actions",
+    );
+    drop(stand_in);
     let frame = acquire(&surface, &gpu, &config, true, 1, &mut meter).expect("the first frame's drawable");
     drop(frame);
     drop(shown);
 
-    // SAFETY: `layer` is still alive and `PresumeShown::drop` restored its previous delegate.
-    let delegate: *const AnyObject = unsafe { msg_send![&*layer, delegate] };
-    assert!(std::ptr::eq(delegate, Retained::as_ptr(&view).cast()), "the layer's delegate is back");
+    let delegate = layer.delegate();
+    assert!(
+        delegate.is_some_and(|d| std::ptr::eq(d.as_ptr(), view.as_ptr())),
+        "the layer's delegate is back",
+    );
     assert!(crate::platform::macos::surface_occluded(&surface));
     assert_eq!(meter.totals().failed(), 0, "wgpu was never asked while covered");
 }

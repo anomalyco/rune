@@ -6,11 +6,12 @@ use std::sync::atomic::AtomicBool;
 
 use rune_core::{Blend, BlendMode};
 pub(crate) use rune_image::pixels::ImageAtlas;
-pub(crate) use rune_text::{ATLAS_SIZE, Atlas};
+pub(crate) use rune_paint::atlas::{ATLAS_SIZE, GlyphAtlas, OutlineSurface};
 
 #[doc(hidden)]
 pub mod backdrop_blur;
 mod blend;
+mod pod;
 #[doc(hidden)]
 pub mod breaker;
 #[doc(hidden)]
@@ -24,6 +25,9 @@ pub mod damaged;
 pub mod draw;
 #[doc(hidden)]
 pub mod dxbc;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod dxbc_freshness;
 #[doc(hidden)]
 pub mod effect_backdrop;
 #[doc(hidden)]
@@ -80,6 +84,9 @@ pub mod shader_check;
 pub mod surface_alpha;
 #[doc(hidden)]
 pub mod uber_wgsl;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod uber_wgsl_gen_tests;
 #[doc(hidden)]
 pub mod upload;
 #[doc(hidden)]
@@ -91,11 +98,16 @@ mod wgsl_minify;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod windfoil_metallib;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+use uber_wgsl_gen_tests::{
+    check_dxbc_keys, extract_escaped_const, gi_section, glass_section, parse_spv_table_keys,
+    read_lf_rel,
+};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod owned_residency_tests;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod webgl_shader_tests;
+
 
 use draw::RunKind;
 #[cfg(feature = "frame-profile")]
@@ -197,7 +209,7 @@ pub use residency::{
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
 pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub use uber_wgsl::vulkan_shader_fingerprint;
+pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
@@ -270,7 +282,7 @@ pub const CLIP_WGSL: &str = uber_wgsl::CLIP;
 pub fn uber_shader_identity() -> (&'static str, &'static str, u64) {
     (
         variant::windfoil_wgsl(),
-        uber_wgsl::WINDFOIL_BLAKE3,
+        uber_wgsl::windfoil_blake3(),
         variant::windfoil_abi_hash(),
     )
 }
@@ -381,6 +393,8 @@ macro_rules! def_renderer {
             $vis fills: std::sync::Mutex<Option<fill::PendingFills>>,
             $vis device_key: DeviceKey,
             $vis is_software_adapter: bool,
+            $vis cpu_atlas_fills: bool,
+            $vis allow_atlas_t2t_copy: bool,
             $vis prefer_backdrop_blit: bool,
             $vis supports_first_instance: bool,
             $vis host_hooks: Option<Arc<dyn host::HostDeviceHooks>>,
@@ -431,11 +445,35 @@ impl Renderer {
         self.is_software_adapter
     }
 
+    /// Whether this renderer rasterizes Windfoil glyph atlas masks on CPU instead of GPU `FillPass`
+    /// (software adapters and legacy pre-27/Haswell Intel DX12 drivers).
+    #[doc(hidden)]
+    #[inline]
+    pub fn uses_cpu_atlas_fills(&self) -> bool {
+        self.cpu_atlas_fills
+    }
+
+    /// Whether this renderer allows `R8Unorm` texture-to-texture copies when growing or shrinking
+    /// glyph atlas pages (disabled on legacy Gen7–Gen11 Intel iGPUs and Intel DX12 drivers `< 31.*`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn allows_atlas_t2t_copy(&self) -> bool {
+        self.allow_atlas_t2t_copy
+    }
+
+    /// Whether this renderer keeps `OutlineStore` on `OutlineBacking::Cpu` so CPU fills and
+    /// non-T2T-copy page-growth resends never lose settled Windfoil glyphs after `rest()`.
+    #[inline]
+    pub(crate) fn retains_cpu_outlines(&self) -> bool {
+        self.cpu_atlas_fills || !self.allow_atlas_t2t_copy
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn set_software_adapter_for_test(&mut self, software: bool) {
         self.is_software_adapter = software;
+        self.cpu_atlas_fills = software;
     }
 
     #[doc(hidden)]
@@ -516,7 +554,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
     ) -> Result<Renderer, ShaderError> {
-        Self::try_create(device, format, cfg!(target_os = "macos"))
+        Self::try_create(device, format, cfg!(any(target_os = "macos", target_os = "android")))
     }
 
     pub fn set_srgb_blend(&mut self, enabled: bool) {

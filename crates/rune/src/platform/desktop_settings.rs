@@ -135,9 +135,9 @@ impl Watch {
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 mod dbus {
     use std::collections::HashMap;
-    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
+    use std::sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
 
-    use zbus::zvariant::Value;
+    use rune_dbus::{Value, WakeReceiver, WakeSender, wake_channel};
 
     use super::{DesktopSetting, Watch};
 
@@ -151,18 +151,24 @@ mod dbus {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     /// The dispatch thread, started by the first `desktop_setting`; it owns every watch.
     static DISPATCH: OnceLock<Option<mpsc::Sender<Dispatch>>> = OnceLock::new();
-    type ReadsChannel = (async_channel::Sender<(String, String)>, async_channel::Receiver<(String, String)>);
+    type ReadsChannel = (WakeSender<(String, String)>, Mutex<Option<WakeReceiver<(String, String)>>>);
 
     /// Keys the worker is to read, in the order they were followed.
-    static READS: OnceLock<ReadsChannel> = OnceLock::new();
+    static READS: OnceLock<Option<ReadsChannel>> = OnceLock::new();
 
-    fn reads_channel() -> &'static ReadsChannel {
-        READS.get_or_init(async_channel::unbounded)
+    fn reads_channel() -> Option<&'static ReadsChannel> {
+        READS
+            .get_or_init(|| wake_channel().ok().map(|(tx, rx)| (tx, Mutex::new(Some(rx)))))
+            .as_ref()
     }
 
-    /// The keys followed so far and from now on, for the worker to read.
-    pub(crate) fn reads() -> async_channel::Receiver<(String, String)> {
-        reads_channel().1.clone()
+    /// Takes the receiver for keys followed so far and from now on, for the worker to read.
+    pub(crate) fn take_reads() -> Option<WakeReceiver<(String, String)>> {
+        reads_channel()?
+            .1
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     fn dispatch() -> Option<&'static mpsc::Sender<Dispatch>> {
@@ -217,8 +223,8 @@ mod dbus {
     }
 
     /// Decodes a portal value (`Read`, before `ReadOne`, wraps it twice).
-    pub(crate) fn decode(value: &Value<'_>) -> Option<DesktopSetting> {
-        Some(match value {
+    pub(crate) fn decode(value: &Value) -> Option<DesktopSetting> {
+        Some(match value.unwrap_variants() {
             Value::Bool(b) => DesktopSetting::Bool(*b),
             Value::I16(x) => DesktopSetting::Int(i64::from(*x)),
             Value::I32(x) => DesktopSetting::Int(i64::from(*x)),
@@ -228,8 +234,7 @@ mod dbus {
             Value::U32(x) => DesktopSetting::Uint(u64::from(*x)),
             Value::U64(x) => DesktopSetting::Uint(*x),
             Value::F64(x) => DesktopSetting::Double(*x),
-            Value::Str(s) => DesktopSetting::Str(s.to_string()),
-            Value::Value(inner) => return decode(inner),
+            Value::Str(s) => DesktopSetting::Str(s.clone()),
             _ => return None,
         })
     }
@@ -239,7 +244,9 @@ mod dbus {
         let Some(dispatch) = dispatch() else { return id };
         let watch = Watch { namespace: namespace.to_owned(), key: key.to_owned(), on_change, last: None };
         dispatch.send(Dispatch::Add(id, watch)).ok();
-        reads_channel().0.try_send((namespace.to_owned(), key.to_owned())).ok();
+        if let Some((tx, _)) = reads_channel() {
+            tx.try_send((namespace.to_owned(), key.to_owned())).ok();
+        }
         crate::platform::portal_appearance::begin_for_desktop_setting();
         id
     }
@@ -249,7 +256,7 @@ mod dbus {
     }
 
     /// A value the portal read or signalled, on the worker: queued for the dispatch thread.
-    pub(crate) fn changed(namespace: &str, key: &str, value: &Value<'_>) {
+    pub(crate) fn changed(namespace: &str, key: &str, value: &Value) {
         let Some(Some(dispatch)) = DISPATCH.get() else { return };
         let Some(value) = decode(value) else { return };
         dispatch.send(Dispatch::Value { namespace: namespace.to_owned(), key: key.to_owned(), value }).ok();
@@ -257,7 +264,7 @@ mod dbus {
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
-pub(crate) use dbus::{changed, reads};
+pub(crate) use dbus::{changed, take_reads};
 
 #[cfg(test)]
 #[path = "desktop_settings_tests.rs"]

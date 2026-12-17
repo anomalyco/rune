@@ -791,7 +791,7 @@ fn button_mapping_across_macos_win32_and_x11() {
 #[cfg(target_os = "windows")]
 #[test]
 fn win32_message_constants_match_windows_sys() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use rune_win32::Win32::UI::WindowsAndMessaging::*;
     assert_eq!(WIN32_WM_MOUSEMOVE, WM_MOUSEMOVE);
     assert_eq!(WIN32_WM_LBUTTONDOWN, WM_LBUTTONDOWN);
     assert_eq!(WIN32_WM_LBUTTONUP, WM_LBUTTONUP);

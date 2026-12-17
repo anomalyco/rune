@@ -1,7 +1,6 @@
 //! Fail-closed style eligibility & per-row pinning predicates for eager scroll culling.
 
-use taffy::style::{CoreStyle, Direction, ExpandedDimension, FlexboxContainerStyle, Overflow};
-use taffy::util::MaybeMath;
+use rune_layout::prelude::{Direction, ExpandedDimension, Overflow};
 
 use super::super::*;
 use crate::el::{Flow, Pin};
@@ -53,7 +52,7 @@ pub(super) fn inset_all_auto(r: Rect<LengthPercentageAuto>) -> bool {
     r.left.is_auto() && r.right.is_auto() && r.top.is_auto() && r.bottom.is_auto()
 }
 
-/// Fast fail-closed style check matching `rune_taffy::flex::cull::try_compute_culled_column_layout`.
+/// Fast fail-closed style check matching `rune_layout::flex::cull::try_compute_culled_column_layout`.
 #[inline]
 pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
     st.display() == Display::Flex
@@ -81,7 +80,7 @@ pub(super) fn list_style_eligible(st: &CompactStyle) -> bool {
         && fixed_lp(st.gap().height).is_some_and(|g| g >= 0.0)
 }
 
-/// Mirrors `rune_taffy::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
+/// Mirrors `rune_layout::flex::cull::derive_nowrap_row_height`: verifies an `Auto`-height `NoWrap`
 /// horizontal `FlexDirection::Row` child has `> 0` fixed-height in-flow children and no
 /// unclamped `Overflow::Visible` overflow against `max_size.height`.
 #[inline]
@@ -461,14 +460,16 @@ pub(super) fn node_pins_row(nodes: &[Node], start: usize, j: usize, ctx: &PinCon
         if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(nodes, start, j) {
             return true;
         }
-        if let Some(r) = h.rare.get()
-            && (r.on_layout.is_some()
-                || r.on_screen_layout.is_some()
-                || r.on_drawn_layout.is_some()
-                || r.on_visible.is_some()
-                || r.on_intersection.is_some()
-                || r.drawn_rect.is_some()
-                || r.reveal_caret.is_some())
+        if let Some(m) = h.mid.get()
+            && (m.on_layout.is_some()
+                || m.on_visible.is_some()
+                || m.rare.get().is_some_and(|r| {
+                    r.on_screen_layout.is_some()
+                        || r.on_drawn_layout.is_some()
+                        || r.on_intersection.is_some()
+                        || r.drawn_rect.is_some()
+                        || r.reveal_caret.is_some()
+                }))
         {
             return true;
         }

@@ -1,21 +1,22 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use windows_sys::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     NID_EXTERNAL_PEN, NID_EXTERNAL_TOUCH, NID_INTEGRATED_PEN, NID_INTEGRATED_TOUCH, NID_MULTI_INPUT,
-    NID_READY, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_TOUCH,
+    NID_READY,
 };
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, Touch, TouchPhase as WinitTouchPhase};
+use winit::platform::windows::{
+    Win32PenInfo, Win32PointerSample, Win32TouchInfo, with_win32_pointer_sample_for_test,
+};
 
 use super::{
-    MessagePointerKind, PromotedSource, SystemTouchMetrics, classify_extra_info,
-    classify_win32_message, has_touch_digitizer, is_tablet_posture, is_tablet_setting_change_area,
     PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION,
-    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, RawPenInfo, RawTouchInfo, TOUCH_MASK_CONTACTAREA,
-    TOUCH_MASK_PRESSURE, pen_info_to_telemetry, touch_info_to_telemetry,
-    with_current_pen_info_for_test, with_current_pointer_for_test,
+    PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PromotedSource, RawPenInfo, RawTouchInfo,
+    SystemTouchMetrics, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE, classify_extra_info,
+    current_touch_telemetry, has_touch_digitizer, is_tablet_posture, is_tablet_setting_change_area,
+    pen_info_to_telemetry, touch_info_to_telemetry,
 };
 use crate::runtime::PrimaryPointer;
 use crate::{Cx, El, Env, Runtime, col, el, text};
@@ -31,12 +32,10 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(!has_touch_digitizer(desktop_no_touch));
     assert!(!is_tablet_posture(desktop_no_touch));
 
-    // Slate mode = 0 without a touch digitizer is never tablet posture.
     let no_touch_slate_zero = SystemTouchMetrics { slate_mode: 0, mouse_present: 0, ..desktop_no_touch };
     assert!(!has_touch_digitizer(no_touch_slate_zero));
     assert!(!is_tablet_posture(no_touch_slate_zero));
 
-    // Pen-only digitizer (no touch flags) does not enable touch controls.
     let pen_only = SystemTouchMetrics {
         max_touches: 1,
         digitizer: NID_READY | NID_INTEGRATED_PEN | NID_EXTERNAL_PEN,
@@ -46,7 +45,6 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(!has_touch_digitizer(pen_only));
     assert!(!is_tablet_posture(pen_only));
 
-    // Touch digitizer without NID_READY is not ready.
     let unready_touch = SystemTouchMetrics {
         max_touches: 10,
         digitizer: NID_INTEGRATED_TOUCH | NID_MULTI_INPUT,
@@ -56,7 +54,6 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(!has_touch_digitizer(unready_touch));
     assert!(!is_tablet_posture(unready_touch));
 
-    // Hybrid touchscreen laptop in clamshell mode with mouse/trackpad: has touch, starts Hover.
     let clamshell_touch = SystemTouchMetrics {
         max_touches: 10,
         digitizer: NID_READY | NID_INTEGRATED_TOUCH | NID_MULTI_INPUT,
@@ -66,7 +63,6 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(has_touch_digitizer(clamshell_touch));
     assert!(!is_tablet_posture(clamshell_touch));
 
-    // External USB touchscreen paired with a desktop mouse: has touch, starts Hover.
     let external_touch_desktop = SystemTouchMetrics {
         max_touches: 10,
         digitizer: NID_READY | NID_EXTERNAL_TOUCH,
@@ -76,7 +72,6 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(has_touch_digitizer(external_touch_desktop));
     assert!(!is_tablet_posture(external_touch_desktop));
 
-    // 2-in-1 folded into slate/tablet mode: starts Touch even if a HID mouse driver reports present.
     let slate_tablet = SystemTouchMetrics {
         max_touches: 10,
         digitizer: NID_READY | NID_INTEGRATED_TOUCH | NID_MULTI_INPUT,
@@ -86,7 +81,6 @@ fn system_touch_metrics_classify_digitizer_and_tablet_posture() {
     assert!(has_touch_digitizer(slate_tablet));
     assert!(is_tablet_posture(slate_tablet));
 
-    // Touch-only Windows device with no mouse installed: starts Touch.
     let touch_only_kiosk = SystemTouchMetrics {
         max_touches: 5,
         digitizer: NID_READY | NID_EXTERNAL_TOUCH,
@@ -103,56 +97,13 @@ fn extra_info_distinguishes_mouse_pen_and_touch() {
     assert_eq!(classify_extra_info(0x1234_5678), PromotedSource::Mouse);
     assert_eq!(classify_extra_info(0xFF51_5680), PromotedSource::Mouse);
 
-    // MI_WP_SIGNATURE with bit 7 clear -> pen-promoted.
     assert_eq!(classify_extra_info(0xFF51_5700), PromotedSource::Pen);
     assert_eq!(classify_extra_info(0xFF51_5701), PromotedSource::Pen);
     assert_eq!(classify_extra_info(0xFF51_577F), PromotedSource::Pen);
 
-    // MI_WP_SIGNATURE with bit 7 set -> touch-promoted.
     assert_eq!(classify_extra_info(0xFF51_5780), PromotedSource::Touch);
     assert_eq!(classify_extra_info(0xFF51_5783), PromotedSource::Touch);
     assert_eq!(classify_extra_info(0xFF51_57FF), PromotedSource::Touch);
-}
-
-#[test]
-fn win32_message_classifies_wm_touch_and_wm_pointer_sources() {
-    // WM_TOUCH is unconditionally finger touch without calling GetPointerType.
-    let mut queried = false;
-    let touch_kind = classify_win32_message(WM_TOUCH, 0, |_| {
-        queried = true;
-        None
-    });
-    assert_eq!(touch_kind, Some(MessagePointerKind::Touch));
-    assert!(!queried);
-
-    // WM_POINTER* extracts LOWORD(wparam) as pointer_id and maps PT_TOUCH / PT_PEN / PT_MOUSE / PT_TOUCHPAD.
-    for msg in [WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP] {
-        let wparam = 0x1234_0042usize;
-        let mut seen_id = 0u32;
-        assert_eq!(
-            classify_win32_message(msg, wparam, |id| { seen_id = id; Some(PT_TOUCH) }),
-            Some(MessagePointerKind::Touch),
-        );
-        assert_eq!(seen_id, 0x0042);
-        assert_eq!(
-            classify_win32_message(msg, wparam, |_| Some(PT_PEN)),
-            Some(MessagePointerKind::Pen),
-        );
-        assert_eq!(
-            classify_win32_message(msg, wparam, |_| Some(PT_MOUSE)),
-            Some(MessagePointerKind::Hover),
-        );
-        assert_eq!(
-            classify_win32_message(msg, wparam, |_| Some(PT_TOUCHPAD)),
-            Some(MessagePointerKind::Hover),
-        );
-        assert_eq!(classify_win32_message(msg, wparam, |_| None), None);
-    }
-
-    assert_eq!(MessagePointerKind::Touch.primary_pointer(), PrimaryPointer::Touch);
-    assert_eq!(MessagePointerKind::Pen.primary_pointer(), PrimaryPointer::Hover);
-    assert_eq!(MessagePointerKind::Hover.primary_pointer(), PrimaryPointer::Hover);
-    assert_eq!(classify_win32_message(WM_MOUSEMOVE, 0, |_| Some(PT_TOUCH)), None);
 }
 
 #[test]
@@ -206,8 +157,7 @@ fn windows_touch_core_distinguishes_finger_touch_from_pen_without_breaking_click
         id,
     };
 
-    // Finger touch (WM_TOUCH / WM_POINTER* PT_TOUCH) activates touch_controls and clicks normally.
-    with_current_pointer_for_test(Some(MessagePointerKind::Touch), || {
+    with_win32_pointer_sample_for_test(Some(1), Some(Win32PointerSample::Touch(None)), || {
         let (core, mut app) = rt.split_mut();
         crate::window::touch_core_at(core, &mut app, &mk(1, WinitTouchPhase::Started), 0.0);
         crate::window::touch_core_at(core, &mut app, &mk(1, WinitTouchPhase::Ended), 0.02);
@@ -217,8 +167,7 @@ fn windows_touch_core_distinguishes_finger_touch_from_pen_without_breaking_click
     assert!(seen_hover_none.get(), "finger touch enables Cx::hover_none");
     assert_eq!(rt.state.clicks, 1, "finger tap still clicks");
 
-    // Windows pen (WM_POINTER* PT_PEN) returns Cx::touch_controls to false while still clicking.
-    with_current_pointer_for_test(Some(MessagePointerKind::Pen), || {
+    with_win32_pointer_sample_for_test(Some(2), Some(Win32PointerSample::Pen(None)), || {
         let (core, mut app) = rt.split_mut();
         crate::window::touch_core_at(core, &mut app, &mk(2, WinitTouchPhase::Started), 0.1);
         crate::window::touch_core_at(core, &mut app, &mk(2, WinitTouchPhase::Ended), 0.12);
@@ -228,8 +177,7 @@ fn windows_touch_core_distinguishes_finger_touch_from_pen_without_breaking_click
     assert!(!seen_hover_none.get(), "pen input leaves Cx::hover_none false");
     assert_eq!(rt.state.clicks, 2, "pen tap still clicks normally");
 
-    // Synthetic touch outside a Win32 message defaults to finger touch.
-    with_current_pointer_for_test(None, || {
+    with_win32_pointer_sample_for_test(None, None, || {
         let (core, mut app) = rt.split_mut();
         crate::window::touch_core_at(core, &mut app, &mk(3, WinitTouchPhase::Started), 0.2);
         crate::window::touch_core_at(core, &mut app, &mk(3, WinitTouchPhase::Ended), 0.22);
@@ -252,23 +200,19 @@ fn tablet_posture_sync_updates_on_transitions_without_clobbering_live_touch_on_r
         (100.0, 100.0),
         Env::new(true, 1.0),
     );
-    // Hybrid touchscreen laptop starts with tablet_mode = false.
     rt.core_mut().sync_system_tablet_mode(false);
     rt.frame(0.0);
     assert!(!seen.get());
 
-    // User touches the screen -> switches live to touch controls.
     rt.touch(1, crate::TouchPhase::Started, 50.0, 50.0, 0.0);
     rt.touch(1, crate::TouchPhase::Ended, 50.0, 50.0, 0.02);
     rt.frame(0.0);
     assert!(seen.get());
 
-    // Window regains focus with tablet_mode still false: live touch mode stays intact.
     assert!(!rt.core_mut().sync_system_tablet_mode(false));
     rt.frame(0.0);
     assert!(seen.get(), "unchanged tablet_mode on focus must not reset live touch mode");
 
-    // Device enters tablet mode (false -> true), then exits tablet mode (true -> false): switches back to Hover.
     let _ = rt.core_mut().sync_system_tablet_mode(true);
     rt.frame(0.0);
     assert!(seen.get());
@@ -300,7 +244,6 @@ fn pen_and_touch_info_convert_to_sanitized_w3c_telemetry() {
     assert!(m.barrel);
     assert!(m.eraser);
 
-    // Inverted flag also sets eraser; unmasked pressure falls back to winit force.
     let inv = pen_info_to_telemetry(
         RawPenInfo {
             pointer_id: 13,
@@ -318,7 +261,6 @@ fn pen_and_touch_info_convert_to_sanitized_w3c_telemetry() {
     assert_eq!((im.tilt_x, im.tilt_y, im.twist), (0.0, 0.0, 0.0));
     assert!(im.eraser && !im.barrel);
 
-    // Touch info scales physical contact area pixels by input_scale.
     let touch = touch_info_to_telemetry(
         RawTouchInfo {
             pointer_id: 4,
@@ -357,7 +299,7 @@ fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
     );
     rt.frame(0.0);
 
-    let pen_down = RawPenInfo {
+    let pen_down = Win32PenInfo {
         pointer_id: 99,
         pen_flags: PEN_FLAG_BARREL,
         pen_mask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION,
@@ -366,7 +308,7 @@ fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
         tilt_x: 15,
         tilt_y: -20,
     };
-    let pen_move = RawPenInfo { pressure: 768, tilt_x: 25, ..pen_down };
+    let pen_move = Win32PenInfo { pressure: 768, tilt_x: 25, ..pen_down };
     let mk = |phase: WinitTouchPhase, x: f64, y: f64| Touch {
         device_id: DeviceId::dummy(),
         phase,
@@ -375,19 +317,17 @@ fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
         id: 99,
     };
 
-    with_current_pointer_for_test(Some(MessagePointerKind::Pen), || {
-        with_current_pen_info_for_test(Some(pen_down), || {
-            let (core, mut app) = rt.split_mut();
-            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Started, 40.0, 40.0), 0.0);
-        });
-        with_current_pen_info_for_test(Some(pen_move), || {
-            let (core, mut app) = rt.split_mut();
-            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Moved, 80.0, 60.0), 0.016);
-        });
-        with_current_pen_info_for_test(Some(pen_move), || {
-            let (core, mut app) = rt.split_mut();
-            crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Ended, 80.0, 60.0), 0.032);
-        });
+    with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(Some(pen_down))), || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Started, 40.0, 40.0), 0.0);
+    });
+    with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(Some(pen_move))), || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Moved, 80.0, 60.0), 0.016);
+    });
+    with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(Some(pen_move))), || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(core, &mut app, &mk(WinitTouchPhase::Ended, 80.0, 60.0), 0.032);
     });
     rt.frame(0.0);
 
@@ -403,31 +343,71 @@ fn win32_pen_routes_through_hover_pointer_with_telemetry_and_no_scroll_pan() {
 }
 
 #[test]
-fn setting_change_area_reads_null_empty_matching_and_bounded_long_strings() {
-    fn area(units: &[u16]) -> Option<String> {
-        let lparam = units.as_ptr().expose_provenance() as windows_sys::Win32::Foundation::LPARAM;
-        super::wm_setting_change_area(lparam)
+fn win32_pen_capture_loss_cancels_active_pen_drag_without_touch_controls() {
+    #[derive(Default)]
+    struct S {
+        drags: Vec<(crate::Phase, bool, bool, crate::PointerKind, bool)>,
+        seen_touch_controls: Rc<Cell<bool>>,
     }
-    fn nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
-
-    assert_eq!(
-        super::wm_setting_change_area(0),
-        None,
-        "NULL lParam has no area"
+    let seen_touch_controls = Rc::new(Cell::new(false));
+    let mut rt = Runtime::new(
+        S { drags: Vec::new(), seen_touch_controls: seen_touch_controls.clone() },
+        |s: &S, cx: &mut Cx<S>| {
+            s.seen_touch_controls.set(cx.touch_controls());
+            col().size(200.0, 200.0).child(
+                el().key("pad").size(200.0, 200.0).on_drag(|s: &mut S, d: &mut crate::Drag, _| {
+                    s.drags.push((d.phase, d.cancelled(), d.escaped(), d.pointer_kind(), d.touch()));
+                }),
+            )
+        },
+        (200.0, 200.0),
+        Env::new(true, 1.0),
     );
-    assert_eq!(area(&[0]).as_deref(), Some(""));
-    let slate = area(&nul("ConvertibleSlateMode"));
-    assert_eq!(slate.as_deref(), Some("ConvertibleSlateMode"));
-    assert!(is_tablet_setting_change_area(slate.as_deref()));
-    // Longer than 128 units: only the first 128 are read.
-    assert_eq!(area(&nul(&"x".repeat(200))), Some("x".repeat(128)));
-    // Exactly 128 units and no NUL: the scan stops at the bound, inside the buffer.
-    assert_eq!(area(&[u16::from(b'y'); 128]), Some("y".repeat(128)));
-    // Unpaired surrogates decode lossily.
+    rt.frame(0.0);
+
+    let mk = |id: u64, phase: WinitTouchPhase, x: f64, y: f64| Touch {
+        device_id: DeviceId::dummy(),
+        phase,
+        location: PhysicalPosition::new(x, y),
+        force: None,
+        id,
+    };
+
+    // Exercises the production `RuneWndProc` pointer-sample scope matched by `pointer_id`.
+    with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(None)), || {
+        let (core, mut app) = rt.split_mut();
+        crate::window::touch_core_at(core, &mut app, &mk(99, WinitTouchPhase::Started, 40.0, 40.0), 0.0);
+    });
+    assert!(rt.core().pointer_captured(), "active pen drag holds pointer capture");
+
+    // Outer finger 100 sample does NOT leak into queries for pen 99; each buffered pen 99 event
+    // restores its own `Win32PointerSample::Pen` scope during `EventLoopRunner::dispatch_buffered_events`.
+    let finger100 = Win32TouchInfo { pointer_id: 100, touch_mask: 0, contact_width_px: 0, contact_height_px: 0, pressure: 0 };
+    with_win32_pointer_sample_for_test(Some(100), Some(Win32PointerSample::Touch(Some(finger100))), || {
+        let (p100, t100) = current_touch_telemetry(100, crate::TouchPhase::Started, None, 1.0);
+        assert_eq!(p100, PrimaryPointer::Touch);
+        assert_eq!(t100.kind, crate::PointerKind::Touch);
+
+        with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(None)), || {
+            let (core, mut app) = rt.split_mut();
+            crate::window::touch_core_at(core, &mut app, &mk(99, WinitTouchPhase::Moved, 70.0, 55.0), 0.016);
+        });
+        with_win32_pointer_sample_for_test(Some(99), Some(Win32PointerSample::Pen(None)), || {
+            let (core, mut app) = rt.split_mut();
+            crate::window::touch_core_at(core, &mut app, &mk(99, WinitTouchPhase::Cancelled, 70.0, 55.0), 0.032);
+        });
+    });
+
+    rt.frame(0.0);
+
+    assert!(!rt.core().pointer_captured(), "pen capture loss must release active pen capture");
+    assert!(!seen_touch_controls.get(), "buffered pen capture loss must not flip Cx::touch_controls");
     assert_eq!(
-        area(&[0xD800, u16::from(b'a'), 0]).as_deref(),
-        Some("\u{FFFD}a")
+        rt.state.drags,
+        vec![
+            (crate::Phase::Down, false, false, crate::PointerKind::Pen, false),
+            (crate::Phase::Move, false, false, crate::PointerKind::Pen, false),
+            (crate::Phase::Up, true, false, crate::PointerKind::Pen, false),
+        ],
     );
 }

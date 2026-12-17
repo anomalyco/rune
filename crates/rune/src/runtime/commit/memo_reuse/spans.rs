@@ -1,36 +1,24 @@
-//! Cross-commit reused-span tracking for incremental accessibility walks (`a11y/tree/cache/skip.rs`).
+//! Cross-commit reused-span tracking for incremental accessibility walks (`a11y/tree/cache/skip.rs`
+//! and `web/a11y/tree/cache/skip.rs`).
 //!
 //! Records `same_path` [`ReusedSpan`]s across commits (splitting each span into maximal sub-runs
-//! tagged with `box_clean` when Taffy did not rewrite the node's box and its local size/inset/target
-//! stayed bit-identical), composes spans across consecutive commits and `prune_exited` compactions,
-//! and resets to identity whenever `walk_cached` finishes on the current `nodes_gen`.
+//! tagged with `box_clean` and `local_xy_clean` when Taffy did not rewrite the node's box and its
+//! local geometry/inset/target stayed bit-identical), composes spans across consecutive commits and
+//! `prune_exited` compactions, retains a multi-consumer ring for `&self` web mirror readers, and
+//! resets the desktop tracker to identity whenever `walk_cached` finishes on the current `nodes_gen`.
 
 #![forbid(unsafe_code)]
 
 use super::*;
 
-#[cfg(not(feature = "baseline-taffy"))]
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
     taffy.boxes_clean_since_apply()
 }
 
-#[cfg(feature = "baseline-taffy")]
 #[inline(always)]
-fn boxes_clean_since_apply(_taffy: &LayoutEngine) -> bool {
-    false
-}
-
-#[cfg(not(feature = "baseline-taffy"))]
-#[inline(always)]
-fn is_box_written(taffy: &LayoutEngine, slot: rune_taffy::SlotId) -> bool {
+fn is_box_written(taffy: &LayoutEngine, slot: rune_layout::SlotId) -> bool {
     taffy.is_box_written(slot)
-}
-
-#[cfg(feature = "baseline-taffy")]
-#[inline(always)]
-fn is_box_written(_taffy: &LayoutEngine, _slot: rune_taffy::SlotId) -> bool {
-    true
 }
 
 /// One contiguous, sorted, disjoint span mapping `old_start..old_start + len` (in the previous
@@ -41,6 +29,111 @@ pub(crate) struct A11yReusedSpan {
     pub(crate) old_start: u32,
     pub(crate) len: u32,
     pub(crate) box_clean: bool,
+    pub(crate) local_xy_clean: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+const WEB_SPAN_RING_CAP: usize = 8;
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+struct WebSpanRing {
+    slots: [(u64, u64, Vec<A11yReusedSpan>); WEB_SPAN_RING_CAP],
+    head: usize,
+    len: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WebSpanRing {
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+        for slot in &mut self.slots {
+            slot.0 = 0;
+            slot.1 = 0;
+            slot.2.clear();
+        }
+    }
+
+    fn rest(&mut self) {
+        self.clear();
+        for slot in &mut self.slots {
+            if slot.2.capacity() > 32 {
+                slot.2.shrink_to(0);
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.2.capacity()))
+            .saturating_mul(std::mem::size_of::<A11yReusedSpan>())
+    }
+
+    fn push(&mut self, from_gen: u64, to_gen: u64, step: &[A11yReusedSpan]) {
+        if self.len > 0 {
+            let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
+            if self.slots[latest].1 != from_gen {
+                self.clear();
+            }
+        }
+        let slot = &mut self.slots[self.head];
+        slot.0 = from_gen;
+        slot.1 = to_gen;
+        slot.2.clear();
+        slot.2.extend_from_slice(step);
+        self.head = (self.head + 1) % WEB_SPAN_RING_CAP;
+        if self.len < WEB_SPAN_RING_CAP {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn on_identity_gen(&mut self, from_gen: u64, to_gen: u64) {
+        if self.len > 0 {
+            let latest = (self.head + WEB_SPAN_RING_CAP - 1) % WEB_SPAN_RING_CAP;
+            if self.slots[latest].1 == from_gen {
+                self.slots[latest].1 = to_gen;
+            }
+        }
+    }
+
+    fn compose_into(&self, from_gen: u64, to_gen: u64, out: &mut Vec<A11yReusedSpan>) -> bool {
+        out.clear();
+        if self.len == 0 || from_gen == to_gen {
+            return false;
+        }
+        let oldest = (self.head + WEB_SPAN_RING_CAP - self.len) % WEB_SPAN_RING_CAP;
+        let Some(mut off) = (0..self.len).find(|&o| self.slots[(oldest + o) % WEB_SPAN_RING_CAP].0 == from_gen) else {
+            return false;
+        };
+        let first = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
+        out.extend_from_slice(&first.2);
+        let mut cur_gen = first.1;
+        off += 1;
+        if cur_gen == to_gen {
+            return true;
+        }
+        let mut tmp = Vec::with_capacity(out.len());
+        while off < self.len {
+            let slot = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
+            if slot.0 != cur_gen {
+                out.clear();
+                return false;
+            }
+            tmp.clear();
+            compose_spans(out, &slot.2, &mut tmp);
+            std::mem::swap(out, &mut tmp);
+            cur_gen = slot.1;
+            if cur_gen == to_gen {
+                return true;
+            }
+            off += 1;
+        }
+        out.clear();
+        false
+    }
 }
 
 /// Tracks composed `same_path` reused spans from the last accessibility walk's `nodes_gen` to the
@@ -53,6 +146,8 @@ pub(in crate::runtime) struct A11yReusedTracker {
     identity: bool,
     spans: Vec<A11yReusedSpan>,
     scratch: Vec<A11yReusedSpan>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_ring: WebSpanRing,
 }
 
 #[inline]
@@ -64,6 +159,7 @@ fn push_merged(out: &mut Vec<A11yReusedSpan>, span: A11yReusedSpan) {
         && last.new_start + last.len == span.new_start
         && last.old_start + last.len == span.old_start
         && last.box_clean == span.box_clean
+        && last.local_xy_clean == span.local_xy_clean
     {
         last.len += span.len;
         return;
@@ -103,6 +199,7 @@ fn compose_spans(s1: &[A11yReusedSpan], s2: &[A11yReusedSpan], out: &mut Vec<A11
                         old_start: a.old_start + (mid_lo - a.new_start),
                         len: mid_hi - mid_lo,
                         box_clean: a.box_clean && b.box_clean,
+                        local_xy_clean: a.local_xy_clean && b.local_xy_clean,
                     },
                 );
             }
@@ -113,6 +210,59 @@ fn compose_spans(s1: &[A11yReusedSpan], s2: &[A11yReusedSpan], out: &mut Vec<A11
             }
         }
         hint = j;
+    }
+}
+
+fn build_prune_spans(remap: &[Option<usize>], out: &mut Vec<A11yReusedSpan>) {
+    let mut run_old = 0usize;
+    let mut run_new = 0usize;
+    let mut run_len = 0usize;
+    for (old_i, &mapped) in remap.iter().enumerate() {
+        if let Some(new_i) = mapped {
+            if run_len > 0 && old_i == run_old + run_len && new_i == run_new + run_len {
+                run_len += 1;
+            } else {
+                if run_len > 0 {
+                    push_merged(
+                        out,
+                        A11yReusedSpan {
+                            new_start: run_new as u32,
+                            old_start: run_old as u32,
+                            len: run_len as u32,
+                            box_clean: true,
+                            local_xy_clean: true,
+                        },
+                    );
+                }
+                run_old = old_i;
+                run_new = new_i;
+                run_len = 1;
+            }
+        } else if run_len > 0 {
+            push_merged(
+                out,
+                A11yReusedSpan {
+                    new_start: run_new as u32,
+                    old_start: run_old as u32,
+                    len: run_len as u32,
+                    box_clean: true,
+                    local_xy_clean: true,
+                },
+            );
+            run_len = 0;
+        }
+    }
+    if run_len > 0 {
+        push_merged(
+            out,
+            A11yReusedSpan {
+                new_start: run_new as u32,
+                old_start: run_old as u32,
+                len: run_len as u32,
+                box_clean: true,
+                local_xy_clean: true,
+            },
+        );
     }
 }
 
@@ -132,14 +282,25 @@ impl A11yReusedTracker {
         if self.to_nodes_gen == from_gen && (self.identity || !self.spans.is_empty()) {
             self.to_nodes_gen = to_gen;
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.web_ring.on_identity_gen(from_gen, to_gen);
     }
 
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.spans
+        let base = self
+            .spans
             .capacity()
             .saturating_add(self.scratch.capacity())
-            .saturating_mul(std::mem::size_of::<A11yReusedSpan>())
+            .saturating_mul(std::mem::size_of::<A11yReusedSpan>());
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            base.saturating_add(self.web_ring.heap_bytes())
+        }
+        #[cfg(not(any(target_arch = "wasm32", test)))]
+        {
+            base
+        }
     }
 
     #[inline]
@@ -158,16 +319,36 @@ impl A11yReusedTracker {
         }
     }
 
+    /// Composes per-commit reused spans from `from_gen` to `to_gen` into `out` for `&self` web
+    /// mirror consumers without mutating the desktop tracker.
+    #[cfg(any(target_arch = "wasm32", test))]
     #[inline]
-    pub(in crate::runtime) fn clear(&mut self) {
+    pub(in crate::runtime) fn compose_web_spans_into(
+        &self,
+        from_gen: u64,
+        to_gen: u64,
+        out: &mut Vec<A11yReusedSpan>,
+    ) -> bool {
+        self.web_ring.compose_into(from_gen, to_gen, out)
+    }
+
+    #[inline]
+    fn clear_desktop(&mut self) {
         self.from_nodes_gen = 0;
         self.to_nodes_gen = 0;
         self.identity = false;
         self.spans.clear();
     }
 
+    #[inline]
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.clear_desktop();
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.web_ring.clear();
+    }
+
     pub(in crate::runtime) fn rest(&mut self) {
-        self.clear();
+        self.clear_desktop();
         if self.spans.capacity() > 32 {
             self.spans.shrink_to(0);
         }
@@ -175,6 +356,8 @@ impl A11yReusedTracker {
         if self.scratch.capacity() > 32 {
             self.scratch.shrink_to(0);
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.web_ring.rest();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -191,8 +374,10 @@ impl A11yReusedTracker {
         text_epoch_unchanged: bool,
         no_reflow_widths: bool,
     ) {
-        if self.to_nodes_gen != prev_nodes_gen || (!self.identity && self.spans.is_empty()) {
-            self.clear();
+        let desktop_active =
+            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
+        if !desktop_active && !cfg!(any(target_arch = "wasm32", test)) {
+            self.clear_desktop();
             return;
         }
         let can_box_clean =
@@ -210,6 +395,7 @@ impl A11yReusedTracker {
             }
             let mut run_k = 0usize;
             let mut run_clean = false;
+            let mut run_xy = false;
             let mut in_run = false;
             for k in 0..span.len {
                 let ni = span.new_start + k;
@@ -225,6 +411,7 @@ impl A11yReusedTracker {
                                 old_start: (span.old_start + run_k) as u32,
                                 len: (k - run_k) as u32,
                                 box_clean: run_clean,
+                                local_xy_clean: run_xy,
                             },
                         );
                         in_run = false;
@@ -240,11 +427,14 @@ impl A11yReusedTracker {
                     && new_n.inset_idx != types::NodeTables::OVERFLOW
                     && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
+                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
+                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
                 if !in_run {
                     run_k = k;
                     run_clean = clean;
+                    run_xy = xy_clean;
                     in_run = true;
-                } else if clean != run_clean {
+                } else if clean != run_clean || xy_clean != run_xy {
                     push_merged(
                         &mut self.scratch,
                         A11yReusedSpan {
@@ -252,10 +442,12 @@ impl A11yReusedTracker {
                             old_start: (span.old_start + run_k) as u32,
                             len: (k - run_k) as u32,
                             box_clean: run_clean,
+                            local_xy_clean: run_xy,
                         },
                     );
                     run_k = k;
                     run_clean = clean;
+                    run_xy = xy_clean;
                 }
             }
             if in_run {
@@ -266,9 +458,17 @@ impl A11yReusedTracker {
                         old_start: (span.old_start + run_k) as u32,
                         len: (span.len - run_k) as u32,
                         box_clean: run_clean,
+                        local_xy_clean: run_xy,
                     },
                 );
             }
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
+        if !desktop_active {
+            self.clear_desktop();
+            self.scratch.clear();
+            return;
         }
         if self.identity {
             std::mem::swap(&mut self.spans, &mut self.scratch);
@@ -290,58 +490,24 @@ impl A11yReusedTracker {
         cur_nodes_gen: u64,
         remap: &[Option<usize>],
     ) {
-        if self.to_nodes_gen != prev_nodes_gen || (!self.identity && self.spans.is_empty()) {
-            self.clear();
+        let desktop_active =
+            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            self.scratch.clear();
+            build_prune_spans(remap, &mut self.scratch);
+            self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
+        }
+        if !desktop_active {
+            self.clear_desktop();
+            self.scratch.clear();
             return;
         }
-        self.scratch.clear();
         if self.identity {
-            let mut run_old = 0usize;
-            let mut run_new = 0usize;
-            let mut run_len = 0usize;
-            for (old_i, &mapped) in remap.iter().enumerate() {
-                if let Some(new_i) = mapped {
-                    if run_len > 0 && old_i == run_old + run_len && new_i == run_new + run_len {
-                        run_len += 1;
-                    } else {
-                        if run_len > 0 {
-                            push_merged(
-                                &mut self.scratch,
-                                A11yReusedSpan {
-                                    new_start: run_new as u32,
-                                    old_start: run_old as u32,
-                                    len: run_len as u32,
-                                    box_clean: true,
-                                },
-                            );
-                        }
-                        run_old = old_i;
-                        run_new = new_i;
-                        run_len = 1;
-                    }
-                } else if run_len > 0 {
-                    push_merged(
-                        &mut self.scratch,
-                        A11yReusedSpan {
-                            new_start: run_new as u32,
-                            old_start: run_old as u32,
-                            len: run_len as u32,
-                            box_clean: true,
-                        },
-                    );
-                    run_len = 0;
-                }
-            }
-            if run_len > 0 {
-                push_merged(
-                    &mut self.scratch,
-                    A11yReusedSpan {
-                        new_start: run_new as u32,
-                        old_start: run_old as u32,
-                        len: run_len as u32,
-                        box_clean: true,
-                    },
-                );
+            #[cfg(not(any(target_arch = "wasm32", test)))]
+            {
+                self.scratch.clear();
+                build_prune_spans(remap, &mut self.scratch);
             }
             std::mem::swap(&mut self.spans, &mut self.scratch);
             self.scratch.clear();
@@ -349,6 +515,7 @@ impl A11yReusedTracker {
             self.to_nodes_gen = cur_nodes_gen;
             return;
         }
+        self.scratch.clear();
         for &s in &self.spans {
             if s.len == 0 {
                 continue;
@@ -367,6 +534,7 @@ impl A11yReusedTracker {
                         old_start: s.old_start,
                         len: s.len,
                         box_clean: s.box_clean,
+                        local_xy_clean: s.local_xy_clean,
                     },
                 );
                 continue;
@@ -387,6 +555,7 @@ impl A11yReusedTracker {
                                     old_start: s.old_start + run_k as u32,
                                     len: run_len as u32,
                                     box_clean: s.box_clean,
+                                    local_xy_clean: s.local_xy_clean,
                                 },
                             );
                         }
@@ -402,6 +571,7 @@ impl A11yReusedTracker {
                             old_start: s.old_start + run_k as u32,
                             len: run_len as u32,
                             box_clean: s.box_clean,
+                            local_xy_clean: s.local_xy_clean,
                         },
                     );
                     run_len = 0;
@@ -415,6 +585,7 @@ impl A11yReusedTracker {
                         old_start: s.old_start + run_k as u32,
                         len: run_len as u32,
                         box_clean: s.box_clean,
+                        local_xy_clean: s.local_xy_clean,
                     },
                 );
             }

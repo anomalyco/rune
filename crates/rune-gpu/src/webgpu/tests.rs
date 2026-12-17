@@ -227,3 +227,380 @@ fn enum_to_webgpu_idl_strings_are_spec_exact() {
     );
     assert_eq!(query_type_to_webgpu(QueryType::Timestamp), Some("timestamp"));
 }
+
+#[test]
+fn acquire_exception_classification_maps_unconfigured_and_invalid_state_to_outdated() {
+    assert_eq!(
+        classify_acquire_exception(Some("InvalidStateError"), None),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("invalidstateerror"), Some("context lost")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("INVALIDSTATEERROR"), Some("")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("DOMException: InvalidStateError: canvas changed")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("Error"), Some("GPUCanvasContext is not configured")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("Canvas context NOT CONFIGURED for presentation")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("Surface is Unconfigured")),
+        AcquireExceptionStatus::Outdated
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("OperationError"), Some("device lost")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("AbortError"), Some("aborted")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(Some("TypeError"), Some("unexpected surface error")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(
+        classify_acquire_exception(None, Some("swapchain allocation failed")),
+        AcquireExceptionStatus::Lost
+    );
+    assert_eq!(classify_acquire_exception(None, None), AcquireExceptionStatus::Lost);
+}
+
+#[test]
+fn device_lost_scope_rejection_matches_operation_and_abort_errors_only() {
+    assert!(is_device_lost_scope_rejection(Some("OperationError")));
+    assert!(is_device_lost_scope_rejection(Some("AbortError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUValidationError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUOutOfMemoryError")));
+    assert!(!is_device_lost_scope_rejection(Some("GPUInternalError")));
+    assert!(!is_device_lost_scope_rejection(Some("InvalidStateError")));
+    assert!(!is_device_lost_scope_rejection(Some("operationerror")));
+    assert!(!is_device_lost_scope_rejection(Some("")));
+    assert!(!is_device_lost_scope_rejection(None));
+}
+
+#[test]
+fn error_hub_outer_scopes_capture_post_configure_acquire_and_steady_state_routes_uncaptured() {
+    use std::sync::{Arc, Mutex};
+
+    let hub = crate::error_hub::ErrorHub::new();
+    let uncaptured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let uncaptured_sink = Arc::clone(&uncaptured);
+    hub.on_uncaptured_error(Arc::new(move |err| {
+        uncaptured_sink.lock().unwrap().push(err.to_string());
+    }));
+
+    // Post-configure acquire: caller pushes outer scopes and acquires with zero inner scopes,
+    // so swapchain GPU errors surface in the outer scope instead of being swallowed.
+    let outer_validation = hub.push_error_scope(ErrorFilter::Validation);
+    let outer_oom = hub.push_error_scope(ErrorFilter::OutOfMemory);
+    let outer_internal = hub.push_error_scope(ErrorFilter::Internal);
+    hub.report_internal("SharedImage GOB-alignment swapchain failure");
+    let internal_err = rune_core::task::block_on(outer_internal.pop())
+        .expect("outer internal scope must capture post-configure swapchain error");
+    assert!(internal_err.to_string().contains("SharedImage GOB-alignment"));
+    assert!(rune_core::task::block_on(outer_oom.pop()).is_none());
+    assert!(rune_core::task::block_on(outer_validation.pop()).is_none());
+    assert!(uncaptured.lock().unwrap().is_empty());
+
+    // Steady-state acquire: zero scopes pushed, so runtime swapchain errors route directly to
+    // the device's uncapturederror handler.
+    hub.report_internal("steady-state swapchain error");
+    let seen = uncaptured.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("steady-state swapchain error"));
+}
+
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let esc = src[i..].chars().next().unwrap();
+                out.push(esc);
+                i += esc.len_utf8();
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        if ch == '"' {
+            in_string = true;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[test]
+fn webgpu_surface_get_current_texture_pushes_zero_error_scopes() {
+    let code = strip_rust_comments(include_str!("surface.rs"));
+    assert!(code.contains("configured: Cell<Option<(TextureFormat, TextureUsages)>>"));
+    assert!(code.contains("classify_acquire_exception"));
+    for forbidden in ["push_error_scope", "pop_error_scope", "ErrorFilter", "spawn_local", "RefCell"] {
+        assert!(
+            !code.contains(forbidden),
+            "surface.rs must not use `{forbidden}` in executable code"
+        );
+    }
+}
+
+fn contains_js_ident(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let needle = ident.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut start = 0;
+    while let Some(pos) = src[start..].find(ident) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !is_ident(bytes[abs - 1]);
+        let after = abs + needle.len();
+        let after_ok = after == bytes.len() || !is_ident(bytes[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+#[test]
+fn webgpu_atom_table_is_unique_bijective_and_non_empty() {
+    use std::collections::HashSet;
+
+    use super::cache::Atom;
+
+    assert_eq!(Atom::ALL.len(), Atom::COUNT);
+    assert!(Atom::COUNT >= 140);
+
+    let mut seen = HashSet::with_capacity(Atom::COUNT);
+    for (idx, &atom) in Atom::ALL.iter().enumerate() {
+        assert_eq!(atom as usize, idx, "Atom discriminant must match ALL index for {atom:?}");
+        let idl = atom.as_str();
+        assert!(!idl.is_empty(), "Atom::{atom:?} must not map to an empty string");
+        assert!(idl.is_ascii(), "Atom::{atom:?} must be ASCII IDL text");
+        assert!(seen.insert(idl), "duplicate WebGPU IDL atom string `{idl}`");
+    }
+
+    assert_eq!(Atom::ColorAttachments.as_str(), "colorAttachments");
+    assert_eq!(Atom::MaxTextureDimension2D.as_str(), "maxTextureDimension2D");
+    assert_eq!(Atom::Code.as_str(), "code");
+    assert_eq!(Atom::Auto.as_str(), "auto");
+    assert_eq!(Atom::Extended.as_str(), "extended");
+}
+
+#[test]
+fn webgpu_enum_atoms_match_idl_string_converters() {
+    use super::cache::{error_filter_atom, index_format_atom, store_op_atom, texture_aspect_atom};
+
+    for op in [StoreOp::Store, StoreOp::Discard] {
+        assert_eq!(store_op_atom(op).as_str(), store_op_to_webgpu(op));
+    }
+    for fmt in [IndexFormat::Uint16, IndexFormat::Uint32] {
+        assert_eq!(index_format_atom(fmt).as_str(), index_format_to_webgpu(fmt));
+    }
+    for aspect in [
+        TextureAspect::All,
+        TextureAspect::StencilOnly,
+        TextureAspect::DepthOnly,
+        TextureAspect::Plane0,
+        TextureAspect::Plane1,
+        TextureAspect::Plane2,
+    ] {
+        assert_eq!(texture_aspect_atom(aspect).as_str(), texture_aspect_to_webgpu(aspect));
+    }
+    for filter in [ErrorFilter::Validation, ErrorFilter::OutOfMemory, ErrorFilter::Internal] {
+        assert_eq!(error_filter_atom(filter).as_str(), error_filter_to_webgpu(filter));
+    }
+}
+
+#[test]
+fn bounded_str_cache_caps_at_128_entries_64_bytes_and_bypasses_oversize_without_eviction() {
+    use super::cache::{BoundedStrCache, MAX_STR_CACHE_BYTES, MAX_STR_CACHE_ENTRIES};
+
+    assert_eq!(MAX_STR_CACHE_ENTRIES, 128);
+    assert_eq!(MAX_STR_CACHE_BYTES, 64);
+    assert_eq!(MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES, 8 * 1024);
+
+    let mut cache = BoundedStrCache::<usize>::new();
+    let mut made = 0usize;
+    let mut keys = Vec::with_capacity(MAX_STR_CACHE_ENTRIES);
+
+    for i in 0..MAX_STR_CACHE_ENTRIES {
+        let key = if i == MAX_STR_CACHE_ENTRIES - 1 {
+            "x".repeat(MAX_STR_CACHE_BYTES)
+        } else {
+            format!("k-{i}")
+        };
+        let got = cache.with_or_insert(
+            &key,
+            |_| {
+                let id = made;
+                made += 1;
+                id
+            },
+            |&v| v,
+        );
+        assert_eq!(got, i);
+        keys.push(key);
+    }
+    assert_eq!(made, MAX_STR_CACHE_ENTRIES);
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    assert!(cache.total_key_bytes() <= MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES);
+
+    // Every resident entry hits without re-decoding.
+    for (i, key) in keys.iter().enumerate() {
+        let got = cache.with_or_insert(
+            key,
+            |_| {
+                made += 1;
+                usize::MAX
+            },
+            |&v| v,
+        );
+        assert_eq!(got, i);
+    }
+    assert_eq!(made, MAX_STR_CACHE_ENTRIES);
+
+    // Strings strictly longer than 64 bytes bypass the cache without evicting any resident entry.
+    let oversize = "w".repeat(MAX_STR_CACHE_BYTES + 1);
+    for expected in [MAX_STR_CACHE_ENTRIES, MAX_STR_CACHE_ENTRIES + 1] {
+        let got = cache.with_or_insert(
+            &oversize,
+            |_| {
+                let id = made;
+                made += 1;
+                id
+            },
+            |&v| v,
+        );
+        assert_eq!(got, expected);
+    }
+    assert!(!cache.contains(&oversize));
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    for key in &keys {
+        assert!(cache.contains(key), "oversize bypass must not evict `{key}`");
+    }
+
+    // Inserting a 129th short string evicts the oldest entry (FIFO) while preserving the cap.
+    let evictor = "k-evictor";
+    let got = cache.with_or_insert(
+        evictor,
+        |_| {
+            let id = made;
+            made += 1;
+            id
+        },
+        |&v| v,
+    );
+    assert_eq!(got, MAX_STR_CACHE_ENTRIES + 2);
+    assert_eq!(cache.len(), MAX_STR_CACHE_ENTRIES);
+    assert!(cache.contains(evictor));
+    assert!(!cache.contains(&keys[0]));
+    assert!(cache.contains(&keys[1]));
+    assert!(cache.total_key_bytes() <= MAX_STR_CACHE_ENTRIES * MAX_STR_CACHE_BYTES);
+}
+
+#[test]
+fn webgpu_hot_paths_stay_zero_from_str_zero_inline_js_and_stateless_es_module() {
+    let rust_sources = [
+        ("bindings.rs", include_str!("bindings.rs")),
+        ("command.rs", include_str!("command.rs")),
+        ("resources.rs", include_str!("resources.rs")),
+        ("pipeline.rs", include_str!("pipeline.rs")),
+        ("device.rs", include_str!("device.rs")),
+        ("surface.rs", include_str!("surface.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+    ];
+    for (name, src) in rust_sources {
+        let code = strip_rust_comments(src);
+        for forbidden in ["JsValue::from_str", "inline_js", "Function::new", "js_sys::eval"] {
+            assert!(
+                !code.contains(forbidden),
+                "{name} must not use `{forbidden}` in executable code"
+            );
+        }
+    }
+
+    let bindings_code = strip_rust_comments(include_str!("bindings.rs"));
+    assert!(bindings_code.contains("module = \"/src/webgpu/hot.js\""));
+    assert!(bindings_code.contains("wasm_bindgen::memory()"));
+    for dead_getter in [
+        "fn depth_or_array_layers",
+        "fn mip_level_count",
+        "fn sample_count",
+        "fn dimension",
+        "fn format",
+        "fn usage",
+    ] {
+        assert!(
+            !bindings_code.contains(dead_getter),
+            "bindings.rs must not keep dead GpuTexture getter `{dead_getter}`"
+        );
+    }
+
+    let pipeline_code = strip_rust_comments(include_str!("pipeline.rs"));
+    assert!(
+        pipeline_code.contains("set_fresh_str(&obj, Atom::Code, code)"),
+        "WGSL shader source must bypass the string cache via set_fresh_str"
+    );
+
+    let hot_js = strip_rust_comments(include_str!("hot.js"));
+    for forbidden_ident in ["let", "var", "Map", "Set", "eval", "Function"] {
+        assert!(
+            !contains_js_ident(&hot_js, forbidden_ident),
+            "hot.js must remain stateless and CSP-safe (found `{forbidden_ident}`)"
+        );
+    }
+}
+
+#[test]
+fn canvas_dimension_updates_skips_unchanged_axes_to_prevent_dom_canvas_reset() {
+    assert_eq!(canvas_dimension_updates((800, 600), (800, 600)), (false, false));
+    assert_eq!(canvas_dimension_updates((800, 600), (1024, 600)), (true, false));
+    assert_eq!(canvas_dimension_updates((800, 600), (800, 768)), (false, true));
+    assert_eq!(canvas_dimension_updates((800, 600), (1024, 768)), (true, true));
+    assert_eq!(canvas_dimension_updates((0, 0), (0, 0)), (false, false));
+}

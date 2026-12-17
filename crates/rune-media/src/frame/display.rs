@@ -298,21 +298,35 @@ impl Flip {
     }
 }
 
+const fn clamp_i8(v: i16) -> i8 {
+    if v < i8::MIN as i16 {
+        i8::MIN
+    } else if v > i8::MAX as i16 {
+        i8::MAX
+    } else {
+        v as i8
+    }
+}
+
 impl Orient {
     /// Composes `self` followed by `next` in upright image space, returning a single normalized
     /// quarter-turn/flip [`Orient`].
     ///
     /// Because `Orient` maps centred upright coordinates back to centred buffer coordinates
     /// (`buffer = M * upright`), applying `self` first and `next` second equals `self * next`.
+    /// Entries are widened to `i16` and clamped to `[i8::MIN, i8::MAX]` so valid `D4` matrices stay
+    /// exact while arbitrary `[i8; 4]` literals cannot overflow.
     #[must_use]
     pub const fn then(self, next: Self) -> Self {
         let [a0, a1, a2, a3] = self.0;
         let [b0, b1, b2, b3] = next.0;
+        let (a0, a1, a2, a3) = (a0 as i16, a1 as i16, a2 as i16, a3 as i16);
+        let (b0, b1, b2, b3) = (b0 as i16, b1 as i16, b2 as i16, b3 as i16);
         Self([
-            a0 * b0 + a1 * b2,
-            a0 * b1 + a1 * b3,
-            a2 * b0 + a3 * b2,
-            a2 * b1 + a3 * b3,
+            clamp_i8((a0 * b0).saturating_add(a1 * b2)),
+            clamp_i8((a0 * b1).saturating_add(a1 * b3)),
+            clamp_i8((a2 * b0).saturating_add(a3 * b2)),
+            clamp_i8((a2 * b1).saturating_add(a3 * b3)),
         ])
     }
 

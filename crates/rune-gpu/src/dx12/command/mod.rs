@@ -5,10 +5,25 @@
 
 #![allow(unsafe_code)]
 
+mod clear;
 mod copy;
-mod pass;
+mod init;
+pub(crate) mod pass;
+pub(crate) mod pass_state;
+#[cfg(test)]
+mod pass_state_tests;
 mod state;
+#[cfg(test)]
+mod tests;
 
+pub(crate) use clear::{
+    build_dsv_desc, build_rtv_desc, build_srv_desc, build_uav_desc, d3d12_plane_count,
+    infer_view_dimension, srv_plane_slice,
+};
+pub(crate) use init::{
+    LazyInitShadow, RecordedLazyInit, build_lazy_init_preamble,
+    ensure_subresource_initialized_direct, lazy_init_plane_count,
+};
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
 pub use state::{
     AllocatorPeak, AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, EncodingEffect,
@@ -20,16 +35,33 @@ use std::mem::ManuallyDrop;
 use std::ops::Range;
 use std::ptr;
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D12::*;
+use rune_win32::Win32::Foundation::RECT;
+use crate::win_com::{SendCom, d3d12::*};
 
 use crate::dx12::device::Dx12Device;
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
-use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
+use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlabPin, UploadSlice};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format, set_debug_name};
 use crate::types;
 
 const BARRIER_RETAIN_FLOOR: usize = 64;
+
+#[inline]
+pub(crate) const fn is_pure_generic_read_state(state: D3D12_RESOURCE_STATES) -> bool {
+    state.0 != 0 && (state.0 & !D3D12_RESOURCE_STATE_GENERIC_READ.0) == 0
+}
+
+#[inline]
+pub(crate) const fn combine_buffer_state(
+    prev: D3D12_RESOURCE_STATES,
+    target: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_STATES {
+    if is_pure_generic_read_state(prev) && is_pure_generic_read_state(target) {
+        D3D12_RESOURCE_STATES(prev.0 | target.0)
+    } else {
+        target
+    }
+}
 
 /// Holds strong references to every GPU dependency referenced by a command buffer until its
 /// submission fence completes on the GPU (preventing early `PlacedAllocation`, descriptor heap,
@@ -44,6 +76,15 @@ pub(crate) struct RetainedResources {
     pub compute_pipelines: Vec<Dx12ComputePipeline>,
     pub query_sets: Vec<Dx12QuerySet>,
     pub raw_resources: Vec<ID3D12Resource>,
+    pub upload_slices: Vec<UploadSlice>,
+    pub upload_slab_pins: Vec<UploadSlabPin>,
+}
+
+pub(crate) struct EncoderPendingMap {
+    pub(crate) buffer: Dx12Buffer,
+    pub(crate) mode: types::MapMode,
+    pub(crate) range: Range<u64>,
+    pub(crate) callback: Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>,
 }
 
 /// First-required and final local state of a texture's subresources recorded by one encoder.
@@ -59,24 +100,28 @@ pub(crate) struct RecordedBufferState {
     pub final_state: D3D12_RESOURCE_STATES,
 }
 
-struct PendingBarrier {
-    resource: ID3D12Resource,
-    subresource: u32,
-    before: D3D12_RESOURCE_STATES,
-    after: D3D12_RESOURCE_STATES,
-    is_uav: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::dx12::command) struct PendingBarrier<R = ID3D12Resource> {
+    pub(in crate::dx12::command) resource: R,
+    pub(in crate::dx12::command) subresource: u32,
+    pub(in crate::dx12::command) before: D3D12_RESOURCE_STATES,
+    pub(in crate::dx12::command) after: D3D12_RESOURCE_STATES,
+    pub(in crate::dx12::command) is_uav: bool,
 }
 
 /// Concrete finished DX12 command buffer ready for `Dx12Queue::submit`.
 pub struct Dx12CommandBuffer {
-    pub(crate) allocator: Option<ID3D12CommandAllocator>,
-    pub(crate) trim_state: Option<AllocatorTrimState>,
-    pub(crate) stats: SubmissionStats,
-    pub(crate) list: Option<ID3D12GraphicsCommandList>,
-    pub(crate) drain_marker: Option<(u32, u32)>,
+    pub(crate) list: Option<SendCom<ID3D12GraphicsCommandList>>,
+    pub(crate) retained: RetainedResources,
     pub(crate) initial_tex_states: Vec<RecordedTextureStates>,
     pub(crate) initial_buf_states: Vec<RecordedBufferState>,
-    pub(crate) retained: RetainedResources,
+    pub(crate) lazy_init_ops: Vec<RecordedLazyInit>,
+    pub(crate) pending_maps: Vec<EncoderPendingMap>,
+    pub(crate) pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
+    pub(crate) drain_marker: Option<(u32, u32)>,
+    pub(crate) trim_state: Option<AllocatorTrimState>,
+    pub(crate) stats: SubmissionStats,
+    pub(crate) allocator: Option<SendCom<ID3D12CommandAllocator>>,
 }
 
 /// Concrete DX12 query heap (`Timestamp` or `Occlusion`).
@@ -95,7 +140,6 @@ impl Dx12QuerySet {
         let heap_ty = match desc.ty {
             types::QueryType::Occlusion => D3D12_QUERY_HEAP_TYPE_OCCLUSION,
             types::QueryType::Timestamp => D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
         };
         let qdesc = D3D12_QUERY_HEAP_DESC { Type: heap_ty, Count: desc.count, NodeMask: 0 };
         let mut raw: Option<ID3D12QueryHeap> = None;
@@ -140,28 +184,33 @@ pub struct Dx12ComputePassDescriptor<'a> {
 /// Tracks resource transitions locally per subresource without mutating shared resource state
 /// until `Dx12Queue::submit()` so abandoned encoders never corrupt shared GPU state.
 pub struct Dx12CommandEncoder {
-    pub(super) device: Dx12Device,
-    allocator: ID3D12CommandAllocator,
-    pub(super) list: Option<ID3D12GraphicsCommandList>,
+    pub(super) list: Option<SendCom<ID3D12GraphicsCommandList>>,
+    pub(super) retained: RetainedResources,
+    pending_barriers: Vec<PendingBarrier>,
+    local_tex_states: HashMap<usize, RecordedTextureStates>,
+    local_buf_states: HashMap<usize, RecordedBufferState>,
+    pub(super) local_lazy_init: HashMap<usize, RecordedLazyInit>,
+    pub(crate) graphics_state: pass_state::Dx12GraphicsPassState,
+    pub(crate) compute_state: pass_state::Dx12ComputePassState,
+    pending_maps: Vec<EncoderPendingMap>,
+    pending_work_done: Vec<Box<dyn FnOnce() + Send>>,
     encoding: EncodingState,
     list_state: ListState,
     trim_state: AllocatorTrimState,
     pub(super) stats: SubmissionStats,
-    pending_barriers: Vec<PendingBarrier>,
-    local_tex_states: HashMap<usize, RecordedTextureStates>,
-    local_buf_states: HashMap<usize, RecordedBufferState>,
-    pub(super) retained: RetainedResources,
+    allocator: Option<SendCom<ID3D12CommandAllocator>>,
+    pub(super) device: Dx12Device,
 }
 
 impl Dx12CommandEncoder {
     pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
         let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
-        set_debug_name(&allocator, label);
+        set_debug_name(&*allocator, label);
         let mut encoding = EncodingState::Idle;
         let _ = encoding.step(EncodingEvent::Begin);
         Ok(Self {
             device: device.clone(),
-            allocator,
+            allocator: Some(allocator),
             list: None,
             encoding,
             list_state: ListState::Closed,
@@ -170,7 +219,12 @@ impl Dx12CommandEncoder {
             pending_barriers: Vec::new(),
             local_tex_states: HashMap::new(),
             local_buf_states: HashMap::new(),
+            local_lazy_init: HashMap::new(),
             retained: RetainedResources::default(),
+            graphics_state: pass_state::Dx12GraphicsPassState::new(),
+            compute_state: pass_state::Dx12ComputePassState::new(),
+            pending_maps: Vec::new(),
+            pending_work_done: Vec::new(),
         })
     }
 
@@ -212,7 +266,8 @@ impl Dx12CommandEncoder {
                 let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
             Some((first, prev)) => {
-                if prev == target {
+                let next = clear::combine_texture_state(prev, target);
+                if prev == next {
                     if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                         self.pending_barriers.push(PendingBarrier {
                             resource: texture.resource.clone(),
@@ -225,42 +280,33 @@ impl Dx12CommandEncoder {
                     }
                     return;
                 }
-                entry.subs[idx] = Some((first, target));
-                if let Some(last) = self.pending_barriers.last_mut() {
-                    if !last.is_uav
-                        && last.resource == texture.resource
-                        && last.subresource == subresource
-                        && last.after == prev
-                    {
-                        last.after = target;
-                        if last.before == last.after {
-                            self.pending_barriers.pop();
-                        }
-                        return;
-                    }
+                entry.subs[idx] = Some((first, next));
+                if clear::coalesce_transition_entry(
+                    &mut self.pending_barriers, &texture.resource, subresource, prev, next,
+                ) {
+                    let _ = self.encoding.step(EncodingEvent::QueueBarrier);
                 }
-                self.pending_barriers.push(PendingBarrier {
-                    resource: texture.resource.clone(),
-                    subresource,
-                    before: prev,
-                    after: target,
-                    is_uav: false,
-                });
-                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
             }
         }
     }
 
-    /// Records transitions for a texture view's `(mip, layer)` subresource range.
+    /// Records transitions for a texture view's `(mip, layer)` subresource range across the D3D12
+    /// plane(s) selected by its aspect and target state.
     pub fn queue_texture_view(
         &mut self,
         view: &Dx12TextureView,
         target: D3D12_RESOURCE_STATES,
     ) {
-        for layer in view.base_layer..(view.base_layer + view.layer_count) {
-            for mip in view.base_mip..(view.base_mip + view.mip_count) {
-                let sub = view.texture.calc_subresource(mip, layer);
-                self.queue_texture_subresource(&view.texture, sub, target);
+        let tex = &view.texture;
+        let (planes, len) = clear::view_transition_planes(
+            tex.format, view.format, view.aspect, tex.plane_slice, tex.plane_count(), target,
+        );
+        let mips = clear::view_mip_range(view);
+        for layer in clear::view_layer_range(view) {
+            for mip in mips.clone() {
+                for &plane in &planes[..len] {
+                    self.queue_texture_subresource(tex, tex.calc_subresource_plane(mip, layer, plane), target);
+                }
             }
         }
     }
@@ -280,7 +326,8 @@ impl Dx12CommandEncoder {
         let id = buffer.identity();
         if let Some(rec) = self.local_buf_states.get_mut(&id) {
             let prev = rec.final_state;
-            if prev == target {
+            let next = combine_buffer_state(prev, target);
+            if prev == next {
                 if target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
                     self.pending_barriers.push(PendingBarrier {
                         resource: buffer.resource.clone(),
@@ -293,15 +340,13 @@ impl Dx12CommandEncoder {
                 }
                 return;
             }
-            rec.final_state = target;
-            self.pending_barriers.push(PendingBarrier {
-                resource: buffer.resource.clone(),
-                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                before: prev,
-                after: target,
-                is_uav: false,
-            });
-            let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+            rec.final_state = next;
+            if clear::coalesce_transition_entry(
+                &mut self.pending_barriers, &buffer.resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prev, next,
+            ) {
+                let _ = self.encoding.step(EncodingEvent::QueueBarrier);
+            }
         } else {
             self.local_buf_states.insert(
                 id,
@@ -319,27 +364,24 @@ impl Dx12CommandEncoder {
         let eff = self.encoding.step(EncodingEvent::RecordCommand);
         if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed {
             if self.list.is_none() {
+                let alloc = self.allocator.as_deref().expect("allocator live before finish");
                 // SAFETY: create an open direct command list using `self.allocator`.
                 let list: ID3D12GraphicsCommandList = unsafe {
-                    self.device.raw.CreateCommandList(
-                        0,
-                        D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        &self.allocator,
-                        None,
-                    )
+                    self.device.raw.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, None)
                 }
                 .map_err(|e| {
                     let _ = self.encoding.step(EncodingEvent::Fail);
                     Dx12Error::from_win("CreateCommandList", &e)
                 })?;
-                self.list = Some(list);
+                // SAFETY: command list is exclusively owned by this encoder and never aliased.
+                self.list = Some(unsafe { SendCom::from_wrapper(list) });
                 self.list_state = ListState::Open;
                 self.stats.lists += 1;
             }
             self.bind_descriptor_heaps();
         }
         self.flush_pending_barriers();
-        Ok(self.list.as_ref().expect("list opened above"))
+        Ok(self.list.as_deref().expect("list opened above"))
     }
 
     fn bind_descriptor_heaps(&self) {
@@ -421,7 +463,6 @@ impl Dx12CommandEncoder {
         let qtype = match query_set.ty {
             types::QueryType::Timestamp => D3D12_QUERY_TYPE_TIMESTAMP,
             types::QueryType::Occlusion => D3D12_QUERY_TYPE_OCCLUSION,
-            types::QueryType::PipelineStatistics(_) => D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
         };
         // SAFETY: resolving queries into live `destination` buffer in `COPY_DEST`.
         unsafe {
@@ -438,6 +479,28 @@ impl Dx12CommandEncoder {
         Ok(())
     }
 
+    /// Stages `buffer` to be mapped once THIS encoder's submission finishes on the GPU (P1-8).
+    /// Abandoned encoders never register or fire staged callbacks against unrelated submissions.
+    pub fn map_buffer_on_submit(
+        &mut self,
+        buffer: &Dx12Buffer,
+        mode: types::MapMode,
+        range: core::ops::Range<u64>,
+        callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
+    ) {
+        self.pending_maps.push(EncoderPendingMap {
+            buffer: buffer.clone(),
+            mode,
+            range,
+            callback: Box::new(callback),
+        });
+    }
+
+    /// Stages `callback` to run once THIS encoder's submission finishes on the GPU (P1-8).
+    pub fn on_submitted_work_done(&mut self, callback: impl FnOnce() + Send + 'static) {
+        self.pending_work_done.push(Box::new(callback));
+    }
+
     /// Transitions a texture into `PRESENT` state prior to `Dx12SurfaceTexture::present`.
     pub fn transition_for_present(&mut self, texture: &Dx12Texture) {
         self.retained.textures.push(texture.clone());
@@ -448,57 +511,108 @@ impl Dx12CommandEncoder {
         &'a mut self,
         desc: &Dx12RenderPassDescriptor<'_>,
     ) -> Result<Dx12RenderPass<'a>, Dx12Error> {
-        let mut rtv_handles = Vec::with_capacity(desc.color_attachments.len());
+        let mut validated_colors = Vec::with_capacity(desc.color_attachments.len());
         let mut resolves = Vec::new();
-        let mut vp_w = 0u32;
-        let mut vp_h = 0u32;
+        let mut pending_lazy = Vec::new();
+        let (mut vp_w, mut vp_h) = (0u32, 0u32);
 
         for opt_ca in desc.color_attachments {
             let Some(ca) = opt_ca else { continue };
-            self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            self.retained.views.push(ca.view.clone());
-            self.retained.textures.push(ca.view.texture.clone());
             let rtv = ca
                 .view
                 .rtv()
                 .ok_or_else(|| Dx12Error::InvalidArgument("color attachment lacks RTV".into()))?;
-            rtv_handles.push((rtv, ca.ops.load));
+            init::push_color_attachment_lazy_init(&mut pending_lazy, ca.view, ca.ops);
             if vp_w == 0 {
                 vp_w = (ca.view.texture.size.width >> ca.view.base_mip).max(1);
                 vp_h = (ca.view.texture.size.height >> ca.view.base_mip).max(1);
             }
             if let Some(res_target) = ca.resolve_target {
-                self.retained.views.push(res_target.clone());
-                self.retained.textures.push(res_target.texture.clone());
-                resolves.push((
-                    ca.view.texture.clone(),
-                    ca.view.base_mip,
-                    res_target.texture.clone(),
-                    res_target.base_mip,
-                    map_texture_format(res_target.format),
-                ));
+                if res_target.rtv().is_none() {
+                    return Err(Dx12Error::InvalidArgument("resolve target lacks RTV".into()));
+                }
+                if ca.view.texture.sample_count <= 1 || res_target.texture.sample_count != 1 {
+                    return Err(Dx12Error::InvalidArgument(
+                        "resolve requires multisampled color view and single-sampled target".into(),
+                    ));
+                }
+                if res_target.format != ca.view.format {
+                    return Err(Dx12Error::InvalidArgument("resolve target format mismatch".into()));
+                }
+                let src_layers = clear::view_layer_range(ca.view);
+                let dst_layers = clear::view_layer_range(res_target);
+                for layer in dst_layers.clone() {
+                    init::push_subresource_lazy_init(
+                        &mut pending_lazy,
+                        &res_target.texture,
+                        res_target.base_mip,
+                        layer,
+                    );
+                }
+                resolves.push(pass::ResolveEntry {
+                    src: ca.view.texture.clone(),
+                    src_mip: ca.view.base_mip,
+                    src_base_layer: src_layers.start,
+                    dst: res_target.texture.clone(),
+                    dst_mip: res_target.base_mip,
+                    dst_base_layer: dst_layers.start,
+                    layer_count: (src_layers.end - src_layers.start)
+                        .min(dst_layers.end - dst_layers.start),
+                    format: map_texture_format(res_target.format),
+                });
             }
+            validated_colors.push((ca, rtv));
         }
 
-        let dsv_info = if let Some(ref ds) = desc.depth_stencil_attachment {
-            self.queue_texture_view(ds.view, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            self.retained.views.push(ds.view.clone());
-            self.retained.textures.push(ds.view.texture.clone());
+        let validated_ds = if let Some(ref ds) = desc.depth_stencil_attachment {
+            let (depth_included, stencil_included) =
+                clear::dsv_included_planes(ds.view.format, ds.view.aspect);
+            let (dsv_flags, ds_planes) = clear::plan_dsv_attachment(
+                ds.view.format, ds.view.aspect, ds.depth_ops.is_some(), ds.stencil_ops.is_some(),
+            );
             let dsv = ds
                 .view
-                .dsv()
+                .dsv_with_flags(dsv_flags)?
                 .ok_or_else(|| Dx12Error::InvalidArgument("depth attachment lacks DSV".into()))?;
+            let (depth_ops, stencil_ops) =
+                clear::writable_dsv_ops(ds.view.format, dsv_flags, ds.depth_ops, ds.stencil_ops);
+            init::push_depth_stencil_lazy_init(
+                &mut pending_lazy, ds.view, depth_included, stencil_included, depth_ops,
+                stencil_ops,
+            );
             if vp_w == 0 {
                 vp_w = (ds.view.texture.size.width >> ds.view.base_mip).max(1);
                 vp_h = (ds.view.texture.size.height >> ds.view.base_mip).max(1);
             }
-            Some((dsv, ds.depth_ops, ds.stencil_ops))
+            Some((ds, dsv, ds_planes, depth_ops, stencil_ops))
         } else {
             None
         };
 
-        let list = self.ensure_list()?;
-        let raw_rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = rtv_handles.iter().map(|(h, _)| *h).collect();
+        let inline_clears = self.prepare_inline_clears(&pending_lazy)?;
+        let _ = self.ensure_list()?;
+        self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
+
+        let mut raw_rtvs = Vec::with_capacity(validated_colors.len());
+        for &(ca, rtv) in &validated_colors {
+            self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            self.retained.views.push(ca.view.clone());
+            self.retained.textures.push(ca.view.texture.clone());
+            if let Some(res_target) = ca.resolve_target {
+                self.retained.views.push(res_target.clone());
+                self.retained.textures.push(res_target.texture.clone());
+            }
+            raw_rtvs.push(rtv);
+        }
+        let dsv_info = validated_ds.map(|(ds, dsv, ds_planes, depth_ops, stencil_ops)| {
+            self.queue_dsv_attachment_planes(ds.view, ds_planes);
+            self.retained.views.push(ds.view.clone());
+            self.retained.textures.push(ds.view.texture.clone());
+            (dsv, depth_ops, stencil_ops)
+        });
+
+        self.flush_pending_barriers();
+        let list = self.list.as_deref().expect("list opened above");
         let dsv_raw = dsv_info.map(|(h, _, _)| h);
         // SAFETY: all RTV/DSV handles belong to live views retained until fence completion.
         unsafe {
@@ -509,8 +623,8 @@ impl Dx12CommandEncoder {
                 dsv_raw.as_ref().map(ptr::from_ref),
             );
         }
-        for (rtv, load) in rtv_handles {
-            if let types::LoadOp::Clear(c) = load {
+        for (ca, rtv) in validated_colors {
+            if let types::LoadOp::Clear(c) = ca.ops.load {
                 let rgba = [c.r as f32, c.g as f32, c.b as f32, c.a as f32];
                 // SAFETY: `rtv` is bound in `RENDER_TARGET` state.
                 unsafe { list.ClearRenderTargetView(rtv, &rgba, None) };
@@ -520,20 +634,21 @@ impl Dx12CommandEncoder {
             let mut flags = D3D12_CLEAR_FLAGS(0);
             let mut depth = 1.0f32;
             let mut stencil = 0u8;
-            if let Some(ops) = d_ops {
-                if let types::LoadOp::Clear(v) = ops.load {
-                    flags |= D3D12_CLEAR_FLAG_DEPTH;
-                    depth = v;
-                }
+            if let Some(ops) = d_ops
+                && let types::LoadOp::Clear(v) = ops.load
+            {
+                flags |= D3D12_CLEAR_FLAG_DEPTH;
+                depth = v;
             }
-            if let Some(ops) = s_ops {
-                if let types::LoadOp::Clear(v) = ops.load {
-                    flags |= D3D12_CLEAR_FLAG_STENCIL;
-                    stencil = v as u8;
-                }
+            if let Some(ops) = s_ops
+                && let types::LoadOp::Clear(v) = ops.load
+            {
+                flags |= D3D12_CLEAR_FLAG_STENCIL;
+                stencil = v as u8;
             }
             if flags.0 != 0 {
-                // SAFETY: `dsv` is bound in `DEPTH_WRITE` state.
+                // SAFETY: `writable_dsv_ops` only yields `Some` for writable, aspect-present
+                // planes transitioned to `DEPTH_WRITE` (never marked read-only on `dsv`).
                 unsafe { list.ClearDepthStencilView(dsv, flags, depth, stencil, None) };
             }
         }
@@ -553,6 +668,7 @@ impl Dx12CommandEncoder {
         }
         self.stats.commands += 1;
 
+        self.graphics_state.reset();
         Ok(Dx12RenderPass::new(self, resolves))
     }
 
@@ -561,6 +677,7 @@ impl Dx12CommandEncoder {
         _desc: &Dx12ComputePassDescriptor<'_>,
     ) -> Result<Dx12ComputePass<'a>, Dx12Error> {
         let _ = self.ensure_list()?;
+        self.compute_state.reset();
         Ok(Dx12ComputePass::new(self))
     }
 
@@ -580,17 +697,17 @@ impl Dx12CommandEncoder {
         }
 
         let initial_tex_states: Vec<RecordedTextureStates> =
-            self.local_tex_states.into_values().collect();
+            core::mem::take(&mut self.local_tex_states).into_values().collect();
         let initial_buf_states: Vec<RecordedBufferState> =
-            self.local_buf_states.into_values().collect();
+            core::mem::take(&mut self.local_buf_states).into_values().collect();
+        let lazy_init_ops: Vec<RecordedLazyInit> =
+            core::mem::take(&mut self.local_lazy_init).into_values().collect();
 
         if self.list.is_none() {
             // Return unused allocator to the pool immediately!
-            self.device.sync.release_allocator(
-                self.allocator,
-                self.trim_state,
-                SubmissionStats::default(),
-            );
+            if let Some(allocator) = self.allocator.take() {
+                self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
+            }
             return Ok(Dx12CommandBuffer {
                 allocator: None,
                 trim_state: None,
@@ -599,7 +716,10 @@ impl Dx12CommandEncoder {
                 drain_marker: None,
                 initial_tex_states,
                 initial_buf_states,
-                retained: self.retained,
+                lazy_init_ops,
+                retained: core::mem::take(&mut self.retained),
+                pending_maps: core::mem::take(&mut self.pending_maps),
+                pending_work_done: core::mem::take(&mut self.pending_work_done),
             });
         }
         let list = self.list.take().expect("list present");
@@ -609,14 +729,28 @@ impl Dx12CommandEncoder {
             .map_err(|e| Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e))?;
         self.list_state = ListState::Closed;
         Ok(Dx12CommandBuffer {
-            allocator: Some(self.allocator),
+            allocator: self.allocator.take(),
             trim_state: Some(self.trim_state),
             stats: self.stats,
             list: Some(list),
             drain_marker,
             initial_tex_states,
             initial_buf_states,
-            retained: self.retained,
+            lazy_init_ops,
+            retained: core::mem::take(&mut self.retained),
+            pending_maps: core::mem::take(&mut self.pending_maps),
+            pending_work_done: core::mem::take(&mut self.pending_work_done),
         })
+    }
+}
+
+impl Drop for Dx12CommandEncoder {
+    fn drop(&mut self) {
+        if self.list_state == ListState::Open {
+            if let Some(list) = self.list.as_ref() {
+                // SAFETY: close an abandoned open command list before field drop releases list then allocator.
+                unsafe { list.Close() }.ok();
+            }
+        }
     }
 }

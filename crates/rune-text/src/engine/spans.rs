@@ -124,82 +124,142 @@ pub const SPAN_FLAG_VA_BOTTOM: u8 = 1 << 4;
 #[derive(Default)]
 pub struct SpanScratch {
     boundaries: Vec<usize>,
+    events: Vec<(usize, usize, u32)>,
+    active: Vec<(u32, usize)>,
     char_style_indices: Vec<u32>,
     style_runs: Vec<StyleRun>,
 }
 
-/// Flattened, sorted non-overlapping span table and per-char style map.
-pub struct FlattenedSpans<'a> {
-    pub styles: Vec<SpanInput<'a>>,
-    pub runs: Vec<StyleRun>,
-    pub char_style_indices: Vec<u32>,
+impl SpanScratch {
+    /// Clears all scratch buffers and releases their heap capacity back to `0`.
+    pub fn clear_and_shrink(&mut self) {
+        self.boundaries.clear();
+        self.boundaries.shrink_to(0);
+        self.events.clear();
+        self.events.shrink_to(0);
+        self.active.clear();
+        self.active.shrink_to(0);
+        self.char_style_indices.clear();
+        self.char_style_indices.shrink_to(0);
+        self.style_runs.clear();
+        self.style_runs.shrink_to(0);
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_capacity(&self) -> usize {
+        self.boundaries.capacity()
+            + self.events.capacity()
+            + self.active.capacity()
+            + self.char_style_indices.capacity()
+            + self.style_runs.capacity()
+    }
+}
+
+/// Inline single-style or heap multi-style storage for [`FlattenedSpans`], avoiding a `Vec`
+/// allocation on plain (single-style) paragraphs.
+pub enum FlattenedStyles<'a> {
+    Single([SpanInput<'a>; 1]),
+    Many(Vec<SpanInput<'a>>),
+}
+
+impl<'a> std::ops::Deref for FlattenedStyles<'a> {
+    type Target = [SpanInput<'a>];
+
+    #[inline]
+    fn deref(&self) -> &[SpanInput<'a>] {
+        match self {
+            Self::Single(one) => one,
+            Self::Many(many) => many,
+        }
+    }
+}
+
+/// Flattened, sorted non-overlapping span table and per-char style map borrowed from
+/// [`SpanScratch`]. When `char_style_indices` is empty, every character belongs to style `0`.
+pub struct FlattenedSpans<'a, 's> {
+    pub styles: FlattenedStyles<'a>,
+    pub runs: &'s [StyleRun],
+    pub char_style_indices: &'s [u32],
     pub has_multiple_styles: bool,
 }
 
-/// Flattens `default_span` and `override_spans` (last-writer-wins on overlaps) in one sweep line.
-pub fn flatten_spans<'a>(
+impl FlattenedSpans<'_, '_> {
+    /// Style index for character `char_idx` (`0` when `char_style_indices` uses the empty
+    /// single-style sentinel).
+    #[inline]
+    pub fn char_style_index(&self, char_idx: usize) -> u32 {
+        if self.char_style_indices.is_empty() {
+            0
+        } else {
+            self.char_style_indices[char_idx]
+        }
+    }
+}
+
+/// Flattens `default_span` and `override_spans` (last-writer-wins on overlaps) in one sweep line,
+/// borrowing reusable output slices from `scratch` (zero allocations when `override_spans` is
+/// empty once `scratch` is warm).
+pub fn flatten_spans<'a, 's>(
     text: &str,
     default_span: &SpanInput<'a>,
     override_spans: &[SpanInput<'a>],
-    scratch: &mut SpanScratch,
-) -> FlattenedSpans<'a> {
+    scratch: &'s mut SpanScratch,
+) -> FlattenedSpans<'a, 's> {
     let text_len = text.len();
-    let char_count = text.chars().count();
-    let mut styles = Vec::with_capacity(1 + override_spans.len());
-    styles.push(default_span.clone());
+    scratch.style_runs.clear();
+    scratch.char_style_indices.clear();
 
     if override_spans.is_empty() || text_len == 0 {
-        let runs = if text_len == 0 {
-            Vec::new()
-        } else {
-            vec![StyleRun {
-                byte_range: 0..text_len,
-                char_range: 0..char_count,
-                style_index: 0,
-                span_id: default_span.span_id,
-            }]
-        };
-        return FlattenedSpans {
-            styles,
-            runs,
-            char_style_indices: vec![0; char_count],
-            has_multiple_styles: false,
-        };
+        return single_style_spans(text, default_span, scratch);
     }
 
     scratch.boundaries.clear();
-    scratch.boundaries.push(0);
-    scratch.boundaries.push(text_len);
-    for ov in override_spans {
+    scratch.events.clear();
+    for (idx, ov) in override_spans.iter().enumerate() {
         let s = snap_char_boundary(text, ov.range.start.min(text_len));
         let e = snap_char_boundary(text, ov.range.end.min(text_len));
         if s < e {
+            if scratch.events.is_empty() {
+                scratch.boundaries.reserve(2 + 2 * (override_spans.len() - idx));
+                scratch.boundaries.push(0);
+                scratch.boundaries.push(text_len);
+                scratch.events.reserve(override_spans.len() - idx);
+            }
             scratch.boundaries.push(s);
             scratch.boundaries.push(e);
+            scratch.events.push((s, e, (idx + 1) as u32));
         }
-        styles.push(ov.clone());
     }
+    if scratch.events.is_empty() {
+        return single_style_spans(text, default_span, scratch);
+    }
+
+    let char_count = text.chars().count();
+    let mut styles = Vec::with_capacity(1 + override_spans.len());
+    styles.push(default_span.clone());
+    styles.extend(override_spans.iter().cloned());
     scratch.boundaries.sort_unstable();
     scratch.boundaries.dedup();
+    scratch.events.sort_unstable_by_key(|&(s, _, id)| (s, id));
 
-    scratch.style_runs.clear();
-    scratch.char_style_indices.clear();
     scratch.char_style_indices.reserve(char_count);
-
+    scratch.active.clear();
+    let mut ev_cursor = 0_usize;
     let mut char_cursor = 0_usize;
     for win in scratch.boundaries.windows(2) {
         let (seg_s, seg_e) = (win[0], win[1]);
         if seg_s >= seg_e {
             continue;
         }
-        let mut chosen = 0_u32;
-        for (idx, ov) in override_spans.iter().enumerate() {
-            let s = ov.range.start.min(text_len);
-            let e = ov.range.end.min(text_len);
-            if s <= seg_s && seg_e <= e {
-                chosen = (idx + 1) as u32;
+        scratch.active.retain(|&(_, e)| e > seg_s);
+        while ev_cursor < scratch.events.len() && scratch.events[ev_cursor].0 <= seg_s {
+            let (_, e, id) = scratch.events[ev_cursor];
+            ev_cursor += 1;
+            if e > seg_s {
+                scratch.active.push((id, e));
             }
         }
+        let chosen = scratch.active.iter().map(|&(id, _)| id).max().unwrap_or(0);
         let seg_chars = text[seg_s..seg_e].chars().count();
         let next_char = char_cursor + seg_chars;
         scratch.char_style_indices.resize(next_char, chosen);
@@ -221,10 +281,31 @@ pub fn flatten_spans<'a>(
 
     let has_multiple = scratch.style_runs.len() > 1;
     FlattenedSpans {
-        styles,
-        runs: scratch.style_runs.clone(),
-        char_style_indices: scratch.char_style_indices.clone(),
+        styles: FlattenedStyles::Many(styles),
+        runs: &scratch.style_runs,
+        char_style_indices: &scratch.char_style_indices,
         has_multiple_styles: has_multiple,
+    }
+}
+
+fn single_style_spans<'a, 's>(
+    text: &str,
+    default_span: &SpanInput<'a>,
+    scratch: &'s mut SpanScratch,
+) -> FlattenedSpans<'a, 's> {
+    if !text.is_empty() {
+        scratch.style_runs.push(StyleRun {
+            byte_range: 0..text.len(),
+            char_range: 0..text.chars().count(),
+            style_index: 0,
+            span_id: default_span.span_id,
+        });
+    }
+    FlattenedSpans {
+        styles: FlattenedStyles::Single([default_span.clone()]),
+        runs: &scratch.style_runs,
+        char_style_indices: &[],
+        has_multiple_styles: false,
     }
 }
 
@@ -238,7 +319,7 @@ fn snap_char_boundary(text: &str, mut byte_idx: usize) -> usize {
 
 /// Resolves [`SpanStyleMetrics`] and per-span flags for every style in `flattened.styles`.
 pub fn finalize_span_metrics(
-    flattened: &FlattenedSpans<'_>,
+    flattened: &FlattenedSpans<'_, '_>,
     collection: &FontCollection,
     builder: &mut ShapedParagraphBuilder,
     quantize: bool,
@@ -253,7 +334,7 @@ pub fn finalize_span_metrics(
     let mut root_font_size = 0.0_f32;
 
     for (idx, style) in flattened.styles.iter().enumerate() {
-        let font_metrics = first_available_font_metrics(style, collection, builder)
+        let font_metrics = first_available_font_metrics(idx as u32, style, flattened, collection, builder)
             .unwrap_or_else(|| FontMetrics::fallback(style.font_size));
         let line_height = style.line_height.resolve(style.font_size, &font_metrics, quantize);
         let (ascent, descent) = if quantize {
@@ -326,21 +407,30 @@ pub fn finalize_span_metrics(
 }
 
 fn first_available_font_metrics(
+    style_idx: u32,
     style: &SpanInput<'_>,
+    flattened: &FlattenedSpans<'_, '_>,
     collection: &FontCollection,
     builder: &ShapedParagraphBuilder,
 ) -> Option<FontMetrics> {
     let matched = collection.first_matching_face(&style.families, style.attributes())?;
-    if style.variations.is_empty() && matched.synthesis.variation_settings().is_empty() {
-        for run in &builder.runs {
-            let face = &builder.faces[run.face_id as usize];
-            if face.blob.id() == matched.face.blob().id()
-                && face.index == matched.face.index()
-                && face.synthesis == matched.synthesis
-                && run.font_size.to_bits() == style.font_size.to_bits()
-            {
-                return Some(builder.font_metrics[run.metrics_index as usize]);
-            }
+    let matched_blob_id = matched.face.blob().id();
+    let matched_index = matched.face.index();
+    let target_size_bits = style.font_size.to_bits();
+    for (run_idx, run) in builder.runs.iter().enumerate() {
+        let face = &builder.faces[run.face_id as usize];
+        let run_si = builder.run_style_indices.get(run_idx).copied().unwrap_or(0);
+        if face.blob.id() == matched_blob_id
+            && face.index == matched_index
+            && face.synthesis == matched.synthesis
+            && run.font_size.to_bits() == target_size_bits
+            && (run_si == style_idx
+                || flattened
+                    .styles
+                    .get(run_si as usize)
+                    .is_some_and(|rs| rs.variations == style.variations))
+        {
+            return Some(builder.font_metrics[run.metrics_index as usize]);
         }
     }
     let font_ref = skrifa::FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;

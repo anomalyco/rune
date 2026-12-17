@@ -46,13 +46,14 @@ macOS options:
   --notarize                      Submit to Apple notarization (`xcrun notarytool`) and staple
 
 Windows & Linux options:
-  --sign                          Sign Windows binaries/MSIX (or require signing on macOS)
-  --publisher <dn>                MSIX Publisher DN (e.g. CN=Example Corp)
+  --sign                          Sign Windows binaries/setup/MSIX (or require signing on macOS)
+  --publisher <dn>                Windows publisher / MSIX DN (e.g. CN=Example Corp)
+  --shortcut-basename <name>      Custom Windows Start menu/Desktop shortcut stem (without .lnk)
 
 Output options:
   --format <fmt>                  Output format (repeatable or comma-separated):
                                   macOS:   app, app-zip, dmg
-                                  Windows: win-dir, win-zip, msix
+                                  Windows: win-dir, win-zip, win-setup, msix
                                   Linux:   linux-dir, tar-gz, deb, appimage
   --dry-run                       Resolve plan and emit receipt without building or writing files
   --json                          Print the bundle receipt as pretty JSON to stdout
@@ -61,6 +62,7 @@ Output options:
 Environment (credentials are never read from TOML):
   APPLE_SIGN_IDENTITY / RUNE_BUNDLE_SIGN_IDENTITY
   APPLE_NOTARY_PROFILE  (or APPLE_NOTARY_KEY + APPLE_NOTARY_KEY_ID + APPLE_NOTARY_ISSUER_ID)
+  WINDOWS_SIGN_TOOL (signtool|osslsigncode|jsign) / WINDOWS_SIGN_CMD (argv template; {file})
   WINDOWS_SIGN_SHA1 / WINDOWS_SIGN_PFX + WINDOWS_SIGN_PFX_PASS
   WINDOWS_SIGN_DLIB + WINDOWS_SIGN_DMDF + WINDOWS_SIGN_TIMESTAMP_URL
 
@@ -102,6 +104,7 @@ pub struct BundleArgs {
     pub notarize: bool,
     pub sign: bool,
     pub publisher: Option<String>,
+    pub shortcut_basename: Option<String>,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -273,6 +276,10 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
             "--publisher" => {
                 let v = value_or_next(args, &mut i, "--publisher", inline)?;
                 opts.publisher = Some(v.to_string());
+            }
+            "--shortcut-basename" => {
+                let v = value_or_next(args, &mut i, "--shortcut-basename", inline)?;
+                opts.shortcut_basename = Some(v.to_string());
             }
             "--dry-run" => {
                 reject_inline("--dry-run", inline)?;

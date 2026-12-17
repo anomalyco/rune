@@ -91,6 +91,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) transition_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     pub(in crate::runtime) transition_opacity_motion: Option<Box<(rune_motion::Anim, rune_motion::Anim)>>,
     pub(in crate::runtime) enter_in_instant: bool,
+    /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
+    pub(in crate::runtime) mount_whole: bool,
     /// `El::matched` id, with the element's own (not inherited) layout spring.
     pub(in crate::runtime) matched: Option<(Rc<str>, Option<Spring>)>,
     pub(in crate::runtime) matched_motion: Option<Box<rune_motion::Anim>>,
@@ -144,6 +146,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) hover_within_overflow: Option<Box<(Anim, Anim)>>,
     /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
     pub(in crate::runtime) inset_overflow: Option<[f32; 4]>,
+    /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
+    pub(in crate::runtime) lang_overflow: Option<crate::text::Language>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
     pub(crate) scroll_chrome: Option<Rc<dyn crate::present::ScrollChromeDriver>>,
     #[cfg(debug_assertions)]
@@ -192,6 +196,7 @@ impl crate::cold::Empty for NodeRare {
         transition_motion: None,
         transition_opacity_motion: None,
         enter_in_instant: false,
+        mount_whole: false,
         matched: None,
         matched_motion: None,
         above: None,
@@ -203,7 +208,7 @@ impl crate::cold::Empty for NodeRare {
             fade: 0.0,
             fade_style: crate::el::FadeStyle::SMOOTH,
             margin: 0.0,
-            anchor: false,
+            anchor: 0,
             no_anchor: false,
             resize_proportion: false,
             x_wheel: false,
@@ -211,6 +216,7 @@ impl crate::cold::Empty for NodeRare {
             overscroll_x: crate::el::OverscrollBehavior::Auto,
             overscroll_y: crate::el::OverscrollBehavior::Auto,
             keyboard_dismiss: crate::el::KeyboardDismissMode::None,
+            always_bounce: 0,
         },
         wheel_scrolls: None,
         stick_bottom_stop: None,
@@ -235,6 +241,7 @@ impl crate::cold::Empty for NodeRare {
         motion_overflow: None,
         hover_within_overflow: None,
         inset_overflow: None,
+        lang_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
         scroll_source: None,
@@ -281,9 +288,14 @@ impl NodeCold {
                 .saturating_add(m.shortcut.as_ref().map_or(0, String::capacity))
                 .saturating_add(m.active.as_ref().map_or(0, String::capacity))
                 .saturating_add(m.href.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.controls.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.owns.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.test_id.as_ref().map_or(0, String::capacity));
+                .saturating_add(m.controls.as_deref().map_or(0, str::len))
+                .saturating_add(m.owns.as_deref().map_or(0, str::len))
+                .saturating_add(m.test_id.as_deref().map_or(0, str::len))
+                .saturating_add(
+                    m.settle_announce
+                        .as_deref()
+                        .map_or(0, |a| size_of_val(a).saturating_add(a.text.capacity())),
+                );
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1

@@ -6,6 +6,7 @@ mod route;
 
 use crate::Tx;
 use crate::machine::Effects;
+use crate::time::Instant;
 
 use super::super::actions::{PopupAction, PopupActionQueue, PopupActionSender};
 use super::super::machine::PopupEvent;
@@ -28,12 +29,14 @@ pub(super) enum HostPointerFocus {
 pub(super) enum HostPointerEvent {
     Move { id: PopupId, x: f32, y: f32 },
     Leave { id: PopupId },
+    Cancel { id: PopupId },
     PopupDestroyed { id: PopupId },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum HostPointerEffect {
     Leave(PopupId),
+    Cancel(PopupId),
     Move { id: PopupId, x: f32, y: f32 },
 }
 
@@ -57,6 +60,11 @@ pub(super) fn step_host_pointer(
             *state = HostPointerFocus::Outside;
             Effects::one(HostPointerEffect::Leave(cur))
         }
+        (HostPointerFocus::OnPopup(cur), HostPointerEvent::Cancel { id }) if cur == id => {
+            *state = HostPointerFocus::Outside;
+            Effects::one(HostPointerEffect::Cancel(id))
+        }
+        (_, HostPointerEvent::Cancel { id }) => Effects::one(HostPointerEffect::Cancel(id)),
         (HostPointerFocus::OnPopup(cur), HostPointerEvent::PopupDestroyed { id }) if cur == id => {
             *state = HostPointerFocus::Outside;
             Effects::none()
@@ -170,10 +178,23 @@ impl PopupHost {
         due
     }
 
-    /// Convenience helper for `AppSpec::poll`: when a transient acquire miss left a retryable
-    /// popup frame un-armed, schedules `tx.wake_at(due)` and returns `Some(due)`.
+    /// Convenience helper for `AppSpec::poll`: schedules `tx.wake_at(due)` for the earliest
+    /// pending acquire-miss retry deadline ([`Self::next_retry_deadline`]) or popup animation /
+    /// timed-wake deadline ([`Self::next_motion_delay`]), returning `Some(due)`.
     pub fn schedule_retry_wake(&mut self, tx: &mut Tx) -> Option<f64> {
-        let due = self.next_retry_deadline(tx.clock())?;
+        let now = tx.clock();
+        let retry_due = self.next_retry_deadline(now);
+        let motion_due = if now.is_finite() && now >= 0.0 {
+            self.next_motion_delay().map(|delay| now + delay)
+        } else {
+            None
+        };
+        let due = match (retry_due, motion_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }?;
         tx.wake_at(due);
         Some(due)
     }
@@ -189,7 +210,7 @@ impl PopupHost {
     /// `Configured` so initial layout commits once at the authoritative scale, routes interactive
     /// pointer/wheel/keyboard/focus events directly into each popup's retained `PopupContent`
     /// runtime, and returns popup ids whose presentation was deferred during this batch.
-    pub(super) fn drain_backend_events(&mut self) -> Vec<PopupId> {
+    pub(super) fn drain_backend_events(&mut self, now: Instant) -> Vec<PopupId> {
         let mut deferred = Vec::new();
         let mut events = self.backend.as_mut().drain_events();
         if events.is_empty() {
@@ -240,14 +261,15 @@ impl PopupHost {
                             scale_factor: effective_scale,
                         },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::Repositioned { id, token } => {
-                    self.step_popup(id, PopupEvent::Repositioned { token });
+                    self.step_popup_at(id, PopupEvent::Repositioned { token }, now);
                 }
                 BackendEvent::PopupDone { id } => {
                     let live_children = self.direct_live_children(id).len();
-                    self.step_popup(id, PopupEvent::CompositorPopupDone { live_children });
+                    self.step_popup_at(id, PopupEvent::CompositorPopupDone { live_children }, now);
                 }
                 BackendEvent::FrameReady { id } => {
                     deferred.retain(|&d| d != id);
@@ -266,6 +288,7 @@ impl PopupHost {
                         id,
                         PopupEvent::ScaleChanged { scale_factor },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::PreferredFractionalScale { id, scale_factor } => {
@@ -284,14 +307,18 @@ impl PopupHost {
                             scale_factor: sanitized,
                         },
                         &mut deferred,
+                        now,
                     );
                 }
                 BackendEvent::PointerEnter { id, x, y }
                 | BackendEvent::PointerMotion { id, x, y } => {
-                    self.route_pointer_move(id, x, y);
+                    self.route_pointer_move(id, x, y, now);
                 }
                 BackendEvent::PointerLeave { id } => {
-                    self.route_pointer_leave(id);
+                    self.route_pointer_leave(id, now);
+                }
+                BackendEvent::PointerCancel { id } => {
+                    self.route_pointer_cancel(id, now);
                 }
                 BackendEvent::PointerButton {
                     id,
@@ -302,10 +329,10 @@ impl PopupHost {
                     x,
                     y,
                 } => {
-                    self.route_pointer_button(id, seat, serial, button, pressed, x, y);
+                    self.route_pointer_button(id, seat, serial, button, pressed, x, y, now);
                 }
                 BackendEvent::PointerWheel { id, x, y, wheel } => {
-                    self.route_pointer_wheel(id, x, y, wheel);
+                    self.route_pointer_wheel(id, x, y, wheel, now);
                 }
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
@@ -325,7 +352,7 @@ impl PopupHost {
                         })
                         .collect();
                     for id in focused_ids {
-                        self.route_keyboard_focus(id, false);
+                        self.route_keyboard_focus(id, false, now);
                     }
                     self.serials.invalidate_all();
                     self.pending_parent_focus_restore = false;
@@ -343,7 +370,7 @@ impl PopupHost {
                         })
                         .collect();
                     for id in focused_ids {
-                        self.route_keyboard_focus(id, false);
+                        self.route_keyboard_focus(id, false, now);
                     }
                     self.serials.invalidate_all();
                     let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
@@ -361,14 +388,14 @@ impl PopupHost {
                     self.handle_parent_closed();
                 }
                 BackendEvent::KeyboardFocus { id, focused } => {
-                    self.route_keyboard_focus(id, focused);
+                    self.route_keyboard_focus(id, focused, now);
                 }
                 BackendEvent::KeyboardModifiers {
                     id,
                     mods,
                     modifier_state,
                 } => {
-                    self.route_keyboard_modifiers(id, mods, modifier_state);
+                    self.route_keyboard_modifiers(id, mods, modifier_state, now);
                 }
                 BackendEvent::KeyboardKey(key) => {
                     let BackendKeyEvent {
@@ -398,6 +425,7 @@ impl PopupHost {
                         modifier_state,
                         pressed,
                         repeat,
+                        now,
                     );
                 }
                 BackendEvent::SeatRemoved { seat } => {
@@ -441,6 +469,14 @@ impl PopupHost {
     #[cfg(test)]
     pub(crate) fn content_pointer(&self, id: PopupId) -> Option<(f32, f32)> {
         self.entries.get(&id)?.content.as_deref()?.core().pointer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_pressing(&self, id: PopupId) -> bool {
+        self.entries
+            .get(&id)
+            .and_then(|e| e.content.as_deref())
+            .is_some_and(|c| c.core().pressing())
     }
 
     #[cfg(test)]

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
-use windows_sys::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
+use rune_win32::Win32::{Foundation::{ERROR_ACCESS_DENIED, GetLastError, LPARAM, LRESULT, POINT, RECT, WPARAM}, UI::WindowsAndMessaging::*};
 use crate::input::pointer_observer::{FollowMode, Observer};
 use crate::time::Instant;
 
@@ -99,7 +99,7 @@ fn resolve_pointer(tracker: &Mutex<HookTracker>, read_cursor: impl FnOnce() -> O
 pub(crate) struct RawPointerSample {
     pub(crate) x: i32,
     pub(crate) y: i32,
-    pub(crate) kind: crate::desktop_pointer::DesktopPointerKind,
+    pub(crate) kind: crate::window::desktop_pointer_types::DesktopPointerKind,
 }
 
 /// Failure starting the shared `WH_MOUSE_LL` hook for desktop pointer observation.
@@ -166,11 +166,11 @@ impl Service {
             });
             let mut message = std::mem::zeroed();
             PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-            let id = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            let id = rune_win32::Win32::System::Threading::GetCurrentThreadId();
             let hook = SetWindowsHookExW(
                 WH_MOUSE_LL,
                 Some(hook),
-                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
+                rune_win32::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()),
                 0,
             );
             let err = if hook.is_null() { GetLastError() } else { 0 };
@@ -215,7 +215,7 @@ thread_local! {
 
 unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT {
     let message = kind as u32;
-    if code >= 0 && crate::desktop_pointer::is_win32_pointer_message(message) {
+    if code >= 0 && crate::window::desktop_pointer_types::is_win32_pointer_message(message) {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ms = std::ptr::with_exposed_provenance::<MSLLHOOKSTRUCT>(data as usize);
             // SAFETY: for `WH_MOUSE_LL` with `code >= 0`, Windows passes a valid
@@ -223,7 +223,7 @@ unsafe extern "system" fn hook(code: i32, kind: WPARAM, data: LPARAM) -> LRESULT
             // across `CallNextHookEx`.
             let point = unsafe { (&raw const (*ms).pt).read() };
             let mouse_data = unsafe { (&raw const (*ms).mouseData).read() };
-            let Some(dp_kind) = crate::desktop_pointer::win32_message_kind(message, mouse_data)
+            let Some(dp_kind) = crate::window::desktop_pointer_types::win32_message_kind(message, mouse_data)
             else {
                 return;
             };
@@ -300,8 +300,8 @@ impl MouseWatch {
     }
 
     /// Main-thread snapshot. The hook reads no HWND, application state, or renderer locks.
-    pub fn geometry(&self, hwnd: windows_sys::Win32::Foundation::HWND, follow: FollowMode) {
-        use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
+    pub fn geometry(&self, hwnd: rune_win32::Win32::Foundation::HWND, follow: FollowMode) {
+        use rune_win32::Win32::Graphics::Gdi::{ClientToScreen, EnumDisplayMonitors};
         // SAFETY: `RECT` is a plain Win32 C struct for which all-zeros is a valid initial value.
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         let mut origin = POINT { x: 0, y: 0 };
@@ -310,7 +310,7 @@ impl MouseWatch {
         let canvas = [origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom];
         if !self.observer.needs_geometry(canvas, follow) { return; }
         let mut displays: Vec<[i32; 4]> = Vec::new();
-        unsafe extern "system" fn monitor(_: windows_sys::Win32::Graphics::Gdi::HMONITOR, _: windows_sys::Win32::Graphics::Gdi::HDC, rect: *mut RECT, data: LPARAM) -> i32 {
+        unsafe extern "system" fn monitor(_: rune_win32::Win32::Graphics::Gdi::HMONITOR, _: rune_win32::Win32::Graphics::Gdi::HDC, rect: *mut RECT, data: LPARAM) -> i32 {
             // SAFETY: `EnumDisplayMonitors` passes a valid `RECT` pointer and the `&mut Vec<[i32; 4]>`
             // passed as `data`, which stays alive for the synchronous enumeration.
             let (r, displays) = unsafe { (&*rect, &mut *(data as *mut Vec<[i32; 4]>)) };

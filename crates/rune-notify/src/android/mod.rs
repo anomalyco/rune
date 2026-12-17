@@ -1,6 +1,6 @@
 //! Android notification backend built directly on platform `android.app.NotificationManager`,
 //! `android.app.NotificationChannel` (API 26+), `Notification.Builder`, and `PendingIntent` over
-//! `jni-sys` JNI 1.6 bindings (no AndroidX required; works in both AndroidX-free `RuneActivity`
+//! `rune_core::android_ffi` JNI 1.6 bindings (no AndroidX required; works in both AndroidX-free `RuneActivity`
 //! hosts and Gradle/AndroidX apps).
 //!
 //! ## Features

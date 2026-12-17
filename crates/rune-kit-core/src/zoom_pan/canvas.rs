@@ -41,6 +41,7 @@ pub struct Canvas<S> {
     min_scale: f32,
     max_scale: f32,
     grows: bool,
+    bounds: CanvasBounds,
     wheel_mode: Option<WheelMode>,
 }
 
@@ -68,6 +69,7 @@ impl<S: 'static> Canvas<S> {
             min_scale: g.min_scale,
             max_scale: g.max_scale,
             grows: g.grows,
+            bounds: g.bounds,
             wheel_mode: None,
         }
     }
@@ -111,6 +113,13 @@ impl<S: 'static> Canvas<S> {
         self
     }
 
+    /// Controls how panning and overflow are clamped relative to the pane and padding
+    /// ([`CanvasBounds::Bounded`] by default).
+    pub fn bounds(mut self, bounds: CanvasBounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
     /// Sets how a plain mouse wheel behaves on this canvas (default defers to [`ZoomPan::wheel_mode`],
     /// which defaults to [`WheelMode::Pan`]).
     pub fn wheel_mode(mut self, mode: WheelMode) -> Self {
@@ -128,7 +137,7 @@ impl<S: 'static> Canvas<S> {
             min_scale: self.min_scale,
             max_scale: self.max_scale,
             grows: self.grows,
-            bounds: CanvasBounds::Bounded,
+            bounds: self.bounds,
         });
         let content = match self.body {
             Body::El(e) => e,

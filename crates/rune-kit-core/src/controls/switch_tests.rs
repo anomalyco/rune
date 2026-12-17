@@ -163,3 +163,56 @@ fn styled_and_headless_switch_match_a11y_and_toggle_on_space_and_enter() {
     }
     assert_eq!(rt.state.disabled_toggles, 0);
 }
+
+#[test]
+fn track_on_color_overrides_checked_fill_across_appearances_while_preserving_off_and_disabled() {
+    const CUSTOM: Color = Color { r: 0.14, g: 0.72, b: 0.36, a: 1.0 };
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .padding(8.0)
+            .gap(6.0)
+            .child(Switch::new(true).track_on_color(CUSTOM).build(&k).key("compact-on"))
+            .child(Switch::new(false).track_on_color(CUSTOM).build(&k).key("compact-off"))
+            .child(Switch::new(true).track_on_color(CUSTOM).disabled(true).build(&k).key("compact-dis"))
+            .child(Switch::new(true).web().track_on_color(CUSTOM).build(&k).key("web-on"))
+            .child(Switch::new(false).web().track_on_color(CUSTOM).build(&k).key("web-off"))
+            .child(Switch::new(true).web().track_on_color(CUSTOM).disabled(true).build(&k).key("web-dis"))
+            .child(Switch::new(true).standard().track_on_color(CUSTOM).build(&k).key("std-on"))
+            .child(Switch::new(false).standard().track_on_color(CUSTOM).build(&k).key("std-off"))
+            .child(
+                Switch::new(true)
+                    .standard()
+                    .track_on_color(CUSTOM)
+                    .disabled(true)
+                    .build(&k)
+                    .key("std-dis"),
+            )
+    }
+
+    let k = Kit::neutral(true);
+    let mut rt = Runtime::new((), view, (200.0, 280.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    let ctrl = |key: &str| {
+        let suffix = format!("{key}/control");
+        els.iter()
+            .find(|e| e.path.ends_with(&suffix))
+            .unwrap_or_else(|| panic!("missing {suffix}"))
+    };
+
+    assert_eq!(ctrl("compact-on").fill, CUSTOM);
+    assert_eq!(ctrl("compact-off").fill, k.c.layer_04);
+    assert_eq!(ctrl("compact-dis").fill, k.c.bg_accent);
+    assert!(ctrl("compact-dis").layer_opacity < 0.7);
+    assert_eq!(ctrl("web-on").fill, CUSTOM);
+    assert_eq!(ctrl("web-off").fill, k.c.layer_04);
+    assert_eq!(ctrl("web-dis").fill, k.c.bg_accent);
+    assert!(ctrl("web-dis").layer_opacity < 0.7);
+    assert_eq!(ctrl("std-on").fill, CUSTOM);
+    assert_eq!(ctrl("std-on").border_color, Some(CUSTOM));
+    assert_eq!(ctrl("std-off").fill, k.c.surface_base);
+    assert_eq!(ctrl("std-dis").fill, k.c.surface_disabled);
+}

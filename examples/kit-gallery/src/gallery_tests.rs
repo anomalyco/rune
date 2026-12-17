@@ -49,6 +49,10 @@ fn index_virtualizes_stories_and_relayouts_on_resize() {
     rt.frame(1.0 / 60.0);
     assert!(duplicate_paths(&rt).is_empty(), "open combobox in index must have no duplicate keys: {:?}", duplicate_paths(&rt));
     assert!(rt.find("model-content").is_some(), "model-content should mount when s.combo is open");
+    // Let model-content finish its initial spread overscan fill before measuring resizes.
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
 
     let v1 = VIEWS.get();
     for w in [860.0, 920.0, 780.0] {

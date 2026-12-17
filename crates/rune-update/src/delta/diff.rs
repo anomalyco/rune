@@ -1,7 +1,7 @@
 //! Bundle-level binary delta generator supporting both `rnpatch-v1` and `ocpatch-v1`.
 //!
 //! Walks `old_dir` and `new_dir` deterministically, classifies every entry as `Copy`, `Patch`
-//! (`bidiff` with Gear-anchor `>= 1 MiB` shift-skip), `Replace`, or `Symlink`, compresses all
+//! (`rune-patch` with Gear-anchor `>= 1 MiB` shift-skip), `Replace`, or `Symlink`, compresses all
 //! payloads in one Zstd frame, and writes the final self-verifying patch file.
 
 #![forbid(unsafe_code)]
@@ -222,7 +222,7 @@ pub fn create_patch(
             format::validate_sha256(sha, label)?;
         }
     }
-    let diff_params = bidiff::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
+    let diff_params = rune_patch::DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
         .map_err(|e| format!("invalid bidiff params: {e}"))?;
     let old_tree = scan_tree(old_dir)?;
     let new_tree = scan_tree(new_dir)?;
@@ -260,35 +260,27 @@ fn build_patch_files(
     old_by_path: &BTreeMap<&str, &ScannedFile>,
     old_by_sha: &BTreeMap<&str, &str>,
     new_tree: &ScannedTree,
-    diff_params: &bidiff::DiffParams,
+    diff_params: &rune_patch::DiffParams,
     opts: &DiffOptions,
     tmp_payload: &Path,
     out_path: &Path,
 ) -> Result<DiffStats, String> {
     let payload_file =
         File::create(tmp_payload).map_err(|e| format!("could not create temp payload: {e}"))?;
-    let mut encoder = zstd::stream::write::Encoder::new(
-        BufWriter::with_capacity(IO_BUF_BYTES, payload_file),
-        opts.zstd_level,
-    )
-    .map_err(|e| format!("could not create zstd encoder: {e}"))?;
+    // Match libzstd's convention where level 0 selects the default level rather than raw/RLE.
+    let level = if opts.zstd_level == 0 {
+        rune_zstd::DEFAULT_LEVEL
+    } else {
+        opts.zstd_level
+    };
+    let mut encoder =
+        rune_zstd::Encoder::new(BufWriter::with_capacity(IO_BUF_BYTES, payload_file), level);
     encoder
         .window_log(DIFF_WINDOW_LOG)
         .map_err(|e| format!("could not set zstd window_log: {e}"))?;
-    match opts.zstd_threads {
-        Some(workers) if workers > 1 => encoder
-            .multithread(workers)
-            .map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?,
-        Some(_) => {}
-        None => {
-            let workers = std::thread::available_parallelism()
-                .map(|n| u32::try_from(n.get().min(8)).unwrap_or(1))
-                .unwrap_or(1);
-            if workers > 1 {
-                encoder.multithread(workers).ok();
-            }
-        }
-    }
+    // `rune-zstd` is strictly single-threaded; retain `DiffOptions::zstd_threads` for API
+    // compatibility without enabling multi-threaded libzstd (`zstdmt`).
+    let _ = opts.zstd_threads;
 
     let mut entries = Vec::with_capacity(new_tree.entries.len());
     let mut stats = DiffStats::default();

@@ -10,7 +10,7 @@
 use std::ptr;
 use std::sync::OnceLock;
 
-use jni_sys::{JNIEnv, jbyte, jbyteArray, jmethodID, jobject, jsize, jvalue};
+use rune_core::android_ffi::{JNIEnv, jbyte, jbyteArray, jmethodID, jobject, jsize, jvalue};
 use zeroize::Zeroizing;
 
 use crate::credentials::CredentialError;

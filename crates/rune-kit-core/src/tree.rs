@@ -49,19 +49,24 @@
 
 use std::cmp::Ordering;
 
-use rune::{KeyEvent, Tx};
+use rune::{KeyEvent, TextEdit, Tx};
 
+mod editing;
 mod file_tree;
+mod item;
 mod view;
 
+#[cfg(test)]
+mod explorer_tests;
 #[cfg(test)]
 mod leading_tests;
 #[cfg(test)]
 mod tests;
 
 pub use file_tree::{FileNode, FileTree, file_icon, natural_cmp};
+pub use item::{TreeItem, TreeStyle};
 pub use rune_headless::tree::{TreeKey, TreeRow};
-pub use view::{Tree, TreeItem, TreeStyle};
+pub use view::{Tree, TreeSelectCause};
 
 use rune_headless::tree::TreeState;
 
@@ -223,6 +228,27 @@ impl<T> TreeModel<T> {
     /// Opens the folders above `id`, selects it alone and scrolls its row into view, as a tree
     /// following an editor does. Returns false when `id` isn't in the tree.
     pub fn reveal(&mut self, id: &str, tx: &mut Tx) -> bool { self.meta.reveal(id, tx) }
+
+    /// Starts inline editing on node `id` with `initial` text fully selected, requesting initial
+    /// focus when the inline editor mounts. Returns `false` when `id` is not in the tree.
+    pub fn begin_edit(&mut self, id: &str, initial: impl Into<String>) -> bool { self.meta.begin_edit(id, initial) }
+    /// Like [`Self::begin_edit`], selecting only the filename stem for leaf nodes while selecting
+    /// the full name for branches (folders) and dotfiles such as `".gitignore"`.
+    pub fn begin_edit_stem(&mut self, id: &str, initial: impl Into<String>) -> bool { self.meta.begin_edit_stem(id, initial) }
+    /// The node id currently being edited inline, if any.
+    pub fn editing(&self) -> Option<&str> { self.meta.editing() }
+    /// Whether `id` is currently being edited inline.
+    pub fn is_editing(&self, id: &str) -> bool { self.meta.is_editing(id) }
+    /// Read-only access to the active inline [`TextEdit`] buffer, if any.
+    pub fn editor(&self) -> Option<&TextEdit> { self.meta.editor() }
+    /// Mutable access to the active inline [`TextEdit`] buffer, if any.
+    pub fn editor_mut(&mut self) -> Option<&mut TextEdit> { self.meta.editor_mut() }
+    /// Cancels and clears the active inline edit, returning the cancelled node id if any.
+    pub fn cancel_edit(&mut self) -> Option<String> { self.meta.cancel_edit() }
+    /// Finishes and clears the active inline edit, returning `(id, draft_text)` if any.
+    pub fn take_edit(&mut self) -> Option<(String, String)> { self.meta.take_edit() }
+    /// Consumes the pending one-shot focus request for the active inline editor.
+    pub fn take_edit_focus_request(&mut self) -> bool { self.meta.take_edit_focus_request() }
 
     /// Shows only the nodes `keep` matches, with the folders that lead to them (open), as a
     /// file tree's search does. A folder that matches shows without the children that don't.

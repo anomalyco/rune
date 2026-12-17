@@ -194,7 +194,19 @@ impl Frame {
         storage: FrameStorageKind,
     ) -> Self {
         let meta = FrameMeta::for_source(size, format, orient, storage);
-        Self { id, source, size, format, color, hdr_peak_nits, orient, meta, release: None }
+        Self {
+            id,
+            source,
+            size,
+            format,
+            color,
+            hdr_peak_nits,
+            orient,
+            meta,
+            release: None,
+            #[cfg(any(target_os = "linux", test))]
+            recycler: None,
+        }
     }
 }
 

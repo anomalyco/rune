@@ -324,3 +324,91 @@ fn rect_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
 pub(super) fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
+
+/// Updates active occluder and backdrop-blur guards for a single `Kind::BackdropBlur` instance at
+/// `index`, returning `covered_by` (`VISIBLE` if unoccluded). Clears both lists when the blur's
+/// source reach is non-finite or the guard cap overflows.
+#[inline]
+pub(super) fn record_backdrop_blur(
+    inst: &Instance,
+    index: usize,
+    occluders: &[Occluder],
+    occ_len: &mut usize,
+    blurs: &mut [BlurGuard; super::MAX_BLUR_GUARDS],
+    blur_len: &mut usize,
+) -> u32 {
+    if *occ_len == 0 {
+        return super::VISIBLE;
+    }
+    let covered_by = blur_composite_bounds(inst)
+        .and_then(|b| find_occluder(&occluders[..*occ_len], &blurs[..*blur_len], b))
+        .unwrap_or(super::VISIBLE);
+    let Some(reach) = blur_source_reach(inst) else {
+        *occ_len = 0;
+        *blur_len = 0;
+        return covered_by;
+    };
+    if !occluders[..*occ_len]
+        .iter()
+        .any(|o| o.index < covered_by && rects_overlap(o.opaque, reach))
+    {
+        return covered_by;
+    }
+    if *blur_len < super::MAX_BLUR_GUARDS {
+        blurs[*blur_len] = BlurGuard { index: index as u32, covered_by, reach };
+        *blur_len += 1;
+    } else {
+        *occ_len = 0;
+        *blur_len = 0;
+    }
+    covered_by
+}
+
+/// Rebuilds the active occluder and backdrop-blur guard arrays entering slot `0` by scanning only
+/// the fence-free prefix `(1..end0).rev()`, where `end0` is the earliest `Layer`, `LayerEnd`,
+/// `Effect`, or native-surface fence in `1..limit`. Leaves `occluded_by[1..end0]` untouched and
+/// returns the number of instances scanned in `1..end0`.
+pub(super) fn collect_slot0_occluders(
+    instances: &[Instance],
+    limit: usize,
+    surface_fences: &[u32],
+    occluders: &mut [Occluder; MAX_OCCLUDERS],
+    occ_len: &mut usize,
+    blurs: &mut [BlurGuard; super::MAX_BLUR_GUARDS],
+    blur_len: &mut usize,
+) -> usize {
+    let mut end0 = limit.min(instances.len());
+    let first_pos = surface_fences.partition_point(|&b| b == 0);
+    if let Some(&b) = surface_fences.get(first_pos) {
+        end0 = end0.min(b as usize);
+    }
+    for (j, inst) in instances.iter().enumerate().take(end0).skip(1) {
+        if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd | Kind::Effect)) {
+            end0 = j;
+            break;
+        }
+    }
+    *occ_len = 0;
+    *blur_len = 0;
+    for i in (1..end0).rev() {
+        let inst = &instances[i];
+        match inst.kind() {
+            Some(Kind::BackdropBlur) => {
+                let _ = record_backdrop_blur(inst, i, occluders, occ_len, blurs, blur_len);
+            }
+            Some(Kind::Rect) => {
+                if let Some(opaque) = occluder_opaque_box_max_area(inst) {
+                    let area = (opaque[2] - opaque[0]) * (opaque[3] - opaque[1]);
+                    insert_occluder(
+                        occluders,
+                        occ_len,
+                        &blurs[..*blur_len],
+                        Occluder { index: i as u32, opaque, area },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    end0.saturating_sub(1)
+}

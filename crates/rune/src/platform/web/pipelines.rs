@@ -1,18 +1,25 @@
 //! Async pipeline preparation on the web:
-//! - WebGPU (`pipelines.js`): Pass 1 diverts `createRenderPipeline` to `createRenderPipelineAsync`
-//!   under `without_pipeline_cache` (so stand-in pipelines never enter `DevicePipelineCache`) and
-//!   drops the discovery scaffold immediately before awaiting. Pass 2 replays the exact
-//!   `GPUShaderModule`s, layouts, and async-compiled `GPURenderPipeline`s into `Renderer::try_new`
-//!   (populating `DevicePipelineCache` for shared-device islands / format switches) and returns
-//!   that populated `Renderer` directly into `ReadyGpu`, eliminating a 3rd `Renderer::try_new` and
-//!   avoiding duplicate glyph-atlas textures, GPU buffers, and WGSL->MSL compilation on Safari/WebKit.
+//! - WebGPU (`pipelines.js`): two-phase core-first handover.
+//!   - Phase 1 (blocks handover): Pass 1 diverts `createRenderPipeline` to `createRenderPipelineAsync`
+//!     under `without_pipeline_cache` for ONLY core `Renderer::try_new` + `CompactGlyphGpu` and
+//!     unhooks `device` synchronously before awaiting. Pass 2 replays the exact `GPUShaderModule`s,
+//!     layouts, and async-compiled `GPURenderPipeline`s into the live `Renderer` (populating
+//!     `DevicePipelineCache`), spawns Phase 2 for any requested optional effects, and immediately
+//!     hands the `Renderer` over to `ReadyGpu`.
+//!   - Phase 2 (detached post-handover): runs Pass-1 diversion over a lightweight
+//!     `WebEffectWarmContext` per requested effect group inside per-group error scopes, unhooks
+//!     `device` synchronously before awaiting, and settles/replays each group independently via
+//!     `settleRange` into `DevicePipelineCache` without constructing a second `Renderer` or
+//!     overwriting entries already built by Frame 1.
 //! - WebGL2 (`KHR_parallel_shader_compile`): enables deferred linking on `wgpu_hal::gles::Device`,
 //!   constructs the real `Renderer` once (because `wgpu-hal::gles` keys `program_cache` on
 //!   monotonic `ShaderId`), turns deferred linking back off, polls `COMPLETION_STATUS_KHR` across
 //!   browser turns through `gl_links::GlLinkState`, and hands the verified `Renderer` to `gpu_side`.
 
+use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
-use crate::render::Renderer;
+use rune_render::effect_warm::WebEffectWarmContext;
+use crate::render::{PrewarmEffects, Renderer};
 
 #[wasm_bindgen(module = "/src/platform/web/pipelines.js")]
 extern "C" {
@@ -32,10 +39,16 @@ extern "C" {
     #[wasm_bindgen(js_name = groupScopeOk)]
     fn group_scope_ok(scopes: &JsValue, index: i32) -> bool;
     fn settle(diverted: &JsValue) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = settleRange)]
+    fn settle_range(diverted: &JsValue, start: u32, end: u32, scope_index: i32) -> js_sys::Promise;
     #[wasm_bindgen(js_name = rangeReady)]
     fn range_ready(diverted: &JsValue, pipelines: &JsValue, start: u32, end: u32) -> bool;
     #[wasm_bindgen(js_name = beginPartialReplay)]
     fn begin_partial_replay(diverted: &JsValue, pipelines: &JsValue, required: u32) -> bool;
+    #[wasm_bindgen(js_name = beginRangeReplay)]
+    fn begin_range_replay(diverted: &JsValue, pipelines: &JsValue, start: u32, end: u32) -> bool;
+    #[wasm_bindgen(js_name = pauseReplay)]
+    fn pause_replay(diverted: &JsValue);
     #[wasm_bindgen(js_name = replayMissed)]
     fn replay_missed(diverted: &JsValue) -> bool;
     #[wasm_bindgen(js_name = endReplay)]
@@ -102,74 +115,39 @@ fn discover_optional_group(diverted: &JsValue, device_js: &JsValue, build: impl 
     (entries_count(diverted), scope)
 }
 
-/// Compiles the renderer's core, `CompactGlyphGpu` (`glyph_compact.wgsl`), and optional effect
-/// (`Isolation`, `BackdropBlur`, `LayerBlur`, `BlurAtlas`) WebGPU pipelines asynchronously for
-/// `format`, installs the exact compiled `GPUShaderModule`s, layouts, and `wgpu::RenderPipeline`s
-/// into `DevicePipelineCache`, and returns the live Pass-2 [`Renderer`] directly for `ReadyGpu`
-/// so Frame-1 text, fades, blurs, and popovers can reuse pre-compiled pipelines instead of
-/// compiling them synchronously on the main thread. Returns `None` when async compilation is
-/// unsupported or any core pipeline failed (leaving `DevicePipelineCache` untouched); any failed
-/// optional group is isolated in its own error scope and skipped cleanly (transitioning
-/// `CompactGlyphState` to `Failed` when `CompactGlyphGpu` warming fails).
-pub(super) async fn warm(device: &rune_gpu::Device, format: rune_gpu::TextureFormat) -> Option<Renderer> {
-    use crate::render::PrewarmEffects;
-
+/// Phase 1 (blocks handover): compiles ONLY the renderer's core and `CompactGlyphGpu`
+/// (`glyph_compact.wgsl`) WebGPU pipelines asynchronously for `format`, installs the exact
+/// compiled `GPUShaderModule`s, layouts, and `wgpu::RenderPipeline`s into `DevicePipelineCache`,
+/// spawns detached Phase-2 warming for any requested optional `effects`, and immediately returns
+/// the live Pass-2 [`Renderer`] for `ReadyGpu`.
+///
+/// Returns `None` when async compilation is unsupported, the app is quitting, or any core pipeline
+/// failed (leaving `DevicePipelineCache` untouched); a failed `CompactGlyphGpu` group is isolated
+/// in its own error scope and transitions `CompactGlyphState` to `Failed` without discarding core.
+pub(super) async fn warm(
+    device: &rune_gpu::Device,
+    format: rune_gpu::TextureFormat,
+    effects: PrewarmEffects,
+    shared: &std::sync::Arc<crate::app::SharedCore>,
+) -> Option<Renderer> {
+    if shared.quitting.load(Ordering::Acquire) {
+        return None;
+    }
     let js: &JsValue = device.as_webgpu()?.as_ref();
     if !can_divert(js) { return None; }
     let diverted = divert(js);
     let mut divert_guard = HookGuard { diverted: &diverted, active: true };
-    // Pass 1 (diverted): discover every shader module and pipeline descriptor for core
-    // `Renderer::try_new`, `CompactGlyphGpu`, and `EffectWarm` while `divert` routes every
-    // `createRenderPipeline` to `createRenderPipelineAsync` in parallel and returns a tiny
-    // stand-in. Bypass `DevicePipelineCache` during Pass 1 so stand-ins can never enter it.
-    struct WarmPlan {
-        effects: PrewarmEffects,
-        core_end: u32,
-        compact: (u32, i32),
-        isolation: (u32, i32),
-        backdrop: (u32, i32),
-        layer_blur: (u32, i32),
-        blur_atlas: (u32, i32),
-    }
+    // Pass 1 (diverted): discover every shader module and pipeline descriptor for ONLY core
+    // `Renderer::try_new` and `CompactGlyphGpu` while `divert` routes every `createRenderPipeline`
+    // to `createRenderPipelineAsync` in parallel and returns a tiny stand-in. Bypass
+    // `DevicePipelineCache` during Pass 1 so stand-ins can never enter it.
     let discovered = crate::render::without_pipeline_cache(|| {
-        let mut renderer = Renderer::try_new(device, format)?;
+        let renderer = Renderer::try_new(device, format)?;
         let core_end = entries_count(&diverted);
         let compact = discover_optional_group(&diverted, js, || {
             renderer.core.prewarm_compact_glyph_pipeline(device);
         });
-        let effects = renderer.core.web_async_prewarm_effects();
-        let isolation = if effects.contains(PrewarmEffects::ISOLATION) {
-            discover_optional_group(&diverted, js, || {
-                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::ISOLATION);
-            })
-        } else {
-            (entries_count(&diverted), -1)
-        };
-        let backdrop = if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
-            discover_optional_group(&diverted, js, || {
-                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::BACKDROP_BLUR);
-            })
-        } else {
-            (entries_count(&diverted), -1)
-        };
-        let layer_blur = if effects.contains(PrewarmEffects::LAYER_BLUR) {
-            discover_optional_group(&diverted, js, || {
-                renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::LAYER_BLUR);
-            })
-        } else {
-            (entries_count(&diverted), -1)
-        };
-        let blur_atlas = if effects.contains(PrewarmEffects::LAYER_BLUR) {
-            discover_optional_group(&diverted, js, || {
-                renderer.core.prewarm_blur_atlas_for_cache(device, false);
-            })
-        } else {
-            (entries_count(&diverted), -1)
-        };
-        Ok::<(Renderer, WarmPlan), String>((
-            renderer,
-            WarmPlan { effects, core_end, compact, isolation, backdrop, layer_blur, blur_atlas },
-        ))
+        Ok::<(Renderer, u32, (u32, i32)), String>((renderer, core_end, compact))
     });
     // Always settle synchronously so temporary hooks on `device` are removed before awaiting.
     let settled = settle(&diverted);
@@ -177,50 +155,43 @@ pub(super) async fn warm(device: &rune_gpu::Device, format: rune_gpu::TextureFor
     divert_guard.active = false;
     drop(divert_guard);
     // Drop the discovery scaffold (atlases, buffers, stand-in pipelines) immediately before awaiting.
-    let (discovered, plan) = discovered.ok()?;
+    let (discovered, core_end, compact) = match discovered {
+        Ok(ok) => ok,
+        Err(_) => {
+            end_replay(&diverted);
+            return None;
+        }
+    };
     drop(discovered);
-    let pipelines = wasm_bindgen_futures::JsFuture::from(settled).await.ok()?;
+    let pipelines = match wasm_bindgen_futures::JsFuture::from(settled).await {
+        Ok(p) => p,
+        Err(_) => {
+            end_replay(&diverted);
+            return None;
+        }
+    };
     let scopes = wasm_bindgen_futures::JsFuture::from(settled_scopes).await.unwrap_or(JsValue::UNDEFINED);
-    // Pass 2 (replay): run `Renderer::try_new` plus every optional group whose async pipelines
-    // and WebGPU error scopes all succeeded, with `DevicePipelineCache` enabled while
-    // `begin_partial_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
-    // `GPURenderPipeline`s from Pass 1.
-    if !begin_partial_replay(&diverted, &pipelines, plan.core_end) {
+    if shared.quitting.load(Ordering::Acquire) {
+        end_replay(&diverted);
         return None;
     }
-    let compact_scope_ok = group_scope_ok(&scopes, plan.compact.1);
-    let replay_compact = compact_scope_ok && range_ready(&diverted, &pipelines, plan.core_end, plan.compact.0);
-    let compact_attempted = plan.compact.0 > plan.core_end || !compact_scope_ok;
-    let replay_isolation = plan.effects.contains(PrewarmEffects::ISOLATION)
-        && group_scope_ok(&scopes, plan.isolation.1)
-        && range_ready(&diverted, &pipelines, plan.compact.0, plan.isolation.0);
-    let replay_backdrop = plan.effects.contains(PrewarmEffects::BACKDROP_BLUR)
-        && group_scope_ok(&scopes, plan.backdrop.1)
-        && range_ready(&diverted, &pipelines, plan.isolation.0, plan.backdrop.0);
-    let replay_layer_blur = plan.effects.contains(PrewarmEffects::LAYER_BLUR)
-        && group_scope_ok(&scopes, plan.layer_blur.1)
-        && range_ready(&diverted, &pipelines, plan.backdrop.0, plan.layer_blur.0);
-    let replay_blur_atlas = plan.effects.contains(PrewarmEffects::LAYER_BLUR)
-        && group_scope_ok(&scopes, plan.blur_atlas.1)
-        && range_ready(&diverted, &pipelines, plan.layer_blur.0, plan.blur_atlas.0);
+    // Pass 2 (replay): run `Renderer::try_new` plus `CompactGlyphGpu` (when its async pipelines
+    // and WebGPU error scope succeeded) with `DevicePipelineCache` enabled while
+    // `begin_partial_replay` hands back the exact `GPUShaderModule`s, layouts, and async-compiled
+    // `GPURenderPipeline`s from Pass 1.
+    if !begin_partial_replay(&diverted, &pipelines, core_end) {
+        end_replay(&diverted);
+        return None;
+    }
+    let compact_scope_ok = group_scope_ok(&scopes, compact.1);
+    let replay_compact = compact_scope_ok && range_ready(&diverted, &pipelines, core_end, compact.0);
+    let compact_attempted = compact.0 > core_end || !compact_scope_ok;
     let replay_guard = HookGuard { diverted: &diverted, active: true };
     let populated = Renderer::try_new(device, format).map(|mut renderer| {
         if replay_compact {
             renderer.core.prewarm_compact_glyph_pipeline(device);
         } else if compact_attempted {
             renderer.core.mark_compact_glyphs_failed();
-        }
-        if replay_isolation {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::ISOLATION);
-        }
-        if replay_backdrop {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::BACKDROP_BLUR);
-        }
-        if replay_layer_blur {
-            renderer.core.prewarm_effect_pipelines_for_cache(device, PrewarmEffects::LAYER_BLUR);
-        }
-        if replay_blur_atlas {
-            renderer.core.prewarm_blur_atlas_for_cache(device, true);
         }
         renderer
     });
@@ -235,7 +206,193 @@ pub(super) async fn warm(device: &rune_gpu::Device, format: rune_gpu::TextureFor
         }
         return None;
     }
-    populated.ok()
+    let renderer = populated.ok()?;
+    // Phase 2 (detached post-handover background warm): kick off optional effect pipeline compiles
+    // in a background microtask so handover and Frame 1 never wait on unused blur/backdrop shaders.
+    if !effects.is_empty() && !shared.quitting.load(Ordering::Acquire) {
+        let ctx = renderer.core.web_effect_warm_context();
+        let bg_device = device.clone();
+        let bg_shared = std::sync::Arc::clone(shared);
+        wasm_bindgen_futures::spawn_local(async move {
+            warm_effects_after_core(bg_device, ctx, effects, bg_shared);
+        });
+    }
+    Some(renderer)
+}
+
+#[derive(Clone, Copy)]
+enum EffectGroup {
+    Isolation,
+    PlusLighter,
+    BackdropBlur,
+    LayerBlur,
+    BlurAtlas,
+}
+
+fn discover_effect_group(
+    diverted: &JsValue,
+    device_js: &JsValue,
+    groups: &mut Vec<(EffectGroup, u32, u32, i32)>,
+    group: EffectGroup,
+    build: impl FnOnce(),
+) {
+    let start = entries_count(diverted);
+    let (end, scope) = discover_optional_group(diverted, device_js, build);
+    if end > start {
+        groups.push((group, start, end, scope));
+    }
+}
+
+/// Phase 2 (detached post-core background warm): discovers requested optional effect groups over
+/// `ctx` inside per-group WebGPU error scopes, unhooks `device` synchronously via `settle` BEFORE
+/// awaiting, and spawns one independent task per group so each replays into `DevicePipelineCache`
+/// as soon as its own async pipelines and error scope finish (skipping on quit, cache eviction,
+/// scope/pipeline failure, or entries already populated by Frame 1).
+pub(super) fn warm_effects_after_core(
+    device: rune_gpu::Device,
+    ctx: WebEffectWarmContext,
+    effects: PrewarmEffects,
+    shared: std::sync::Arc<crate::app::SharedCore>,
+) {
+    if effects.is_empty() || shared.quitting.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(cache) = crate::render::pipelines::cache::for_device(&device) else {
+        return;
+    };
+    if cache.is_evicted() {
+        return;
+    }
+    // Skip any group already populated in `DevicePipelineCache` (for example when a shared-device
+    // sibling island warms additional effects on top of the primary app's cached set).
+    let need_isolation = effects.contains(PrewarmEffects::ISOLATION) && !ctx.is_isolation_cached(&cache);
+    let need_plus_lighter =
+        effects.contains(PrewarmEffects::PLUS_LIGHTER) && !ctx.is_plus_lighter_cached(&cache);
+    let need_backdrop_blur =
+        effects.contains(PrewarmEffects::BACKDROP_BLUR) && !ctx.is_backdrop_blur_cached(&cache);
+    let need_layer_blur =
+        effects.contains(PrewarmEffects::LAYER_BLUR) && !ctx.is_layer_blur_cached(&cache);
+    let need_blur_atlas =
+        effects.contains(PrewarmEffects::LAYER_BLUR) && !ctx.is_blur_atlas_cached(&cache);
+    if !(need_isolation || need_plus_lighter || need_backdrop_blur || need_layer_blur || need_blur_atlas) {
+        return;
+    }
+    let weak_cache = std::rc::Rc::downgrade(&cache);
+    drop(cache);
+
+    let Some(js_device) = device.as_webgpu() else {
+        return;
+    };
+    let js: &JsValue = js_device.as_ref();
+    if !can_divert(js) {
+        return;
+    }
+    let diverted = divert(js);
+    let mut divert_guard = HookGuard { diverted: &diverted, active: true };
+    let mut groups: Vec<(EffectGroup, u32, u32, i32)> = Vec::with_capacity(5);
+    crate::render::without_pipeline_cache(|| {
+        if need_isolation {
+            discover_effect_group(&diverted, js, &mut groups, EffectGroup::Isolation, || {
+                ctx.prewarm_isolation(&device);
+            });
+        }
+        if need_plus_lighter {
+            discover_effect_group(&diverted, js, &mut groups, EffectGroup::PlusLighter, || {
+                ctx.prewarm_plus_lighter(&device);
+            });
+        }
+        if need_backdrop_blur {
+            discover_effect_group(&diverted, js, &mut groups, EffectGroup::BackdropBlur, || {
+                ctx.prewarm_backdrop_blur(&device);
+            });
+        }
+        if need_layer_blur {
+            discover_effect_group(&diverted, js, &mut groups, EffectGroup::LayerBlur, || {
+                ctx.prewarm_layer_blur(&device);
+            });
+        }
+        if need_blur_atlas {
+            discover_effect_group(&diverted, js, &mut groups, EffectGroup::BlurAtlas, || {
+                ctx.prewarm_blur_atlas(&device);
+            });
+        }
+    });
+    // Always unhook `device` synchronously before awaiting so live frames hit the real
+    // `GPUDevice.createRenderPipeline` while optional effect pipelines compile off-thread.
+    let _ = settle(&diverted);
+    divert_guard.active = false;
+    drop(divert_guard);
+
+    if groups.is_empty() {
+        end_replay(&diverted);
+        return;
+    }
+
+    let diverted = std::rc::Rc::new(diverted);
+    let ctx = std::rc::Rc::new(ctx);
+    let remaining = std::rc::Rc::new(std::cell::Cell::new(groups.len()));
+    for (group, start, end, scope) in groups {
+        let settled = settle_range(&diverted, start, end, scope);
+        let diverted = std::rc::Rc::clone(&diverted);
+        let ctx = std::rc::Rc::clone(&ctx);
+        let device = device.clone();
+        let weak_cache = weak_cache.clone();
+        let shared = std::sync::Arc::clone(&shared);
+        let remaining = std::rc::Rc::clone(&remaining);
+        wasm_bindgen_futures::spawn_local(async move {
+            struct CleanupGuard {
+                diverted: std::rc::Rc<JsValue>,
+                remaining: std::rc::Rc<std::cell::Cell<usize>>,
+            }
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    let left = self.remaining.get().saturating_sub(1);
+                    self.remaining.set(left);
+                    if left == 0 {
+                        end_replay(&self.diverted);
+                    }
+                }
+            }
+            let _cleanup = CleanupGuard {
+                diverted: std::rc::Rc::clone(&diverted),
+                remaining,
+            };
+            let Ok(pipelines) = wasm_bindgen_futures::JsFuture::from(settled).await else {
+                return;
+            };
+            if pipelines.is_null() || pipelines.is_undefined() {
+                return;
+            }
+            if shared.quitting.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(cache) = weak_cache.upgrade().filter(|c| !c.is_evicted()) else {
+                return;
+            };
+            if !begin_range_replay(&diverted, &pipelines, start, end) {
+                return;
+            }
+            struct PauseGuard<'a>(&'a JsValue);
+            impl Drop for PauseGuard<'_> {
+                fn drop(&mut self) {
+                    pause_replay(self.0);
+                }
+            }
+            let pause_guard = PauseGuard(&diverted);
+            match group {
+                EffectGroup::Isolation => ctx.prewarm_isolation(&device),
+                EffectGroup::PlusLighter => ctx.prewarm_plus_lighter(&device),
+                EffectGroup::BackdropBlur => ctx.prewarm_backdrop_blur(&device),
+                EffectGroup::LayerBlur => ctx.prewarm_layer_blur(&device),
+                EffectGroup::BlurAtlas => ctx.prewarm_blur_atlas(&device),
+            }
+            let missed = replay_missed(&diverted);
+            drop(pause_guard);
+            if missed {
+                cache.evict();
+            }
+        });
+    }
 }
 
 /// Result of preparing a WebGL2 `Renderer` with `KHR_parallel_shader_compile`.
@@ -252,52 +409,24 @@ pub(super) enum WebGlWarm {
 }
 
 #[cfg(feature = "webgl")]
-#[allow(unsafe_code)]
-fn supports_parallel_compile(device: &rune_gpu::Device) -> bool {
-    // SAFETY: `as_hal` borrows the underlying GLES HAL device without modifying ownership.
-    unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .is_some_and(|hal| hal.supports_parallel_shader_compile())
-    }
+fn supports_parallel_compile(_device: &rune_gpu::Device) -> bool {
+    false
 }
 
 #[cfg(feature = "webgl")]
-#[allow(unsafe_code)]
-fn set_defer_links(device: &rune_gpu::Device, defer: bool) {
-    // SAFETY: toggles the atomic deferred-link flag on the GLES HAL device.
-    unsafe {
-        if let Some(hal) = device.as_hal::<rune_gpu::hal::api::Gles>() {
-            hal.set_defer_program_links(defer);
-        }
-    }
+fn set_defer_links(_device: &rune_gpu::Device, _defer: bool) {}
+
+#[cfg(feature = "webgl")]
+fn pending_links(_device: &rune_gpu::Device) -> usize {
+    0
 }
 
 #[cfg(feature = "webgl")]
-#[allow(unsafe_code)]
-fn pending_links(device: &rune_gpu::Device) -> usize {
-    // SAFETY: reads the count of pending deferred links without issuing GL queries.
-    unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .map_or(0, |hal| hal.pending_deferred_links())
-    }
-}
-
-#[cfg(feature = "webgl")]
-#[allow(unsafe_code)]
-fn poll_links(device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
-    // SAFETY: non-blocking `COMPLETION_STATUS_KHR` poll on the current thread's GLES device.
-    let status = unsafe {
-        device
-            .as_hal::<rune_gpu::hal::api::Gles>()
-            .map(|hal| hal.poll_deferred_links())
-            .unwrap_or_default()
-    };
+fn poll_links(_device: &rune_gpu::Device) -> super::super::gl_links::LinkPollOutcome {
     super::super::gl_links::LinkPollOutcome {
-        pending: status.pending,
-        error: status.error,
-        context_lost: status.context_lost,
+        pending: 0,
+        error: None,
+        context_lost: false,
     }
 }
 

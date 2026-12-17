@@ -6,8 +6,6 @@
 //! [`rune_render::RendererCore`] with Rune's optional [`gpu_loss::GpuHost`] attachment and
 //! `Runtime`-facing offscreen/subtree-capture entry points.
 
-use crate::pixels::ImageAtlas;
-use crate::text::Atlas;
 
 mod device;
 mod facade;
@@ -122,19 +120,23 @@ mod warm_tests;
 pub(crate) use prewarm_tests::lock_prewarm_for_test;
 
 pub use device::{
-    Gpu, prewarm_gpu, prewarm_gpu_on, set_gpu_experimental_features, set_gpu_limits,
+    Gpu, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
+    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
-pub(crate) use device::{choose_gpu_backend, discard_prewarm};
+pub(crate) use device::choose_gpu_backend;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use device::discard_prewarm;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use gpu_loss::RecoverWake;
 pub use loss_latch::GpuLossPolicy;
 pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
 pub(crate) use subtree_readback::SubtreeCapture;
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
 pub(crate) use surface_setup::SurfaceSetupError;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use surface_setup::format_window_setup_error;
@@ -161,6 +163,9 @@ pub use rune_render::DXBC_PINNED_KINDS;
 #[doc(hidden)]
 pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
+pub use cpu_boot::{
+    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
+};
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
 pub use rune_render::EffectPhase;
@@ -201,6 +206,7 @@ pub(crate) use rune_render::loop_pixel_check_failed;
 pub use rune_render::make_layer_blur;
 #[doc(hidden)]
 pub use rune_render::make_straight_alpha;
+#[cfg(any(feature = "partial-damage", test))]
 pub(crate) use rune_render::occluder_opaque_box_max_area;
 #[doc(hidden)]
 pub use rune_render::pinned_wgsl_blake3;
@@ -314,8 +320,8 @@ pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTie
     RenderTier::for_gpu(software)
 }
 
-/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, or browser
-/// WebGPU JS error scopes) into [`rune_render`] once per process.
+/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, the Windows
+/// accessibility screen-reader probe, or browser WebGPU JS error scopes) once per process.
 pub(crate) fn ensure_host_services() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -335,6 +341,8 @@ pub(crate) fn ensure_host_services() {
                 let _ = crate::frame::host_clock::cycles_per_ns_waiting();
             },
         });
+        #[cfg(all(target_os = "windows", feature = "accessibility"))]
+        crate::a11y::register_screen_reader_probe(crate::platform::win32::screen_reader);
         #[cfg(target_arch = "wasm32")]
         rune_render::register_web_host_services(rune_render::WebHostServices {
             push_scopes: crate::platform::web::health::push_owned_scopes,
@@ -351,75 +359,6 @@ pub struct Renderer {
     pub(self) gpu_host: Option<gpu_loss::GpuHost>,
 }
 
-impl Renderer {
-    #[doc(hidden)]
-    pub fn make_compact_glyph_unfaded(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_unfaded(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_lcd_unfaded(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_compact_glyph_lcd_gray(&self, device: &rune_gpu::Device) {
-        self.core.make_compact_glyph_lcd_gray(device);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[doc(hidden)]
-    pub fn make_image_fast(&self, device: &rune_gpu::Device) {
-        self.core.make_image_fast(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_backdrop_filter_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_backdrop_filter_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_affine_layer(&self, device: &rune_gpu::Device) {
-        self.core.make_affine_layer(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_layer_mask(&self, device: &rune_gpu::Device) {
-        self.core.make_layer_mask(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_pass1(&self, device: &rune_gpu::Device) {
-        self.core.make_scroll_fade_blur_pass1(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_scroll_fade_blur_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_scroll_fade_blur_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_drop_shadow_alpha_blur(&self, device: &rune_gpu::Device) {
-        self.core.make_drop_shadow_alpha_blur(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_drop_shadow_composite(&self, device: &rune_gpu::Device) {
-        self.core.make_drop_shadow_composite(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_cutout(&self, device: &rune_gpu::Device) {
-        self.core.make_cutout(device);
-    }
-
-    #[doc(hidden)]
-    pub fn make_motion_blur(&self, device: &rune_gpu::Device) {
-        self.core.make_motion_blur(device);
-    }
-}
-
-#[cfg(test)]
 impl std::ops::Deref for Renderer {
     type Target = rune_render::RendererCore;
     #[inline]
@@ -428,7 +367,6 @@ impl std::ops::Deref for Renderer {
     }
 }
 
-#[cfg(test)]
 impl std::ops::DerefMut for Renderer {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {

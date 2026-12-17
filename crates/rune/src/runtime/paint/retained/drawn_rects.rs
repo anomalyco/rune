@@ -145,7 +145,9 @@ impl RuntimeCore {
     /// `reconcile_retired_pose_frame()`.
     #[inline]
     pub(in crate::runtime) fn sync_captured_drawn_rects_latest(&self) {
-        if self.paint.keep.retained.drawn_rect_groups().is_empty() {
+        if !rune_core::render_used::retained_layer_used()
+            || self.paint.keep.retained.drawn_rect_groups().is_empty()
+        {
             return;
         }
         if let Some(frame) = self
@@ -421,7 +423,9 @@ impl RuntimeCore {
     /// Returns `true` when the single captured retained layer's root scroll viewport has settled
     /// `Some(reported)` observer states matching its current logical `st.offset` and captured
     /// `ScrollThresholdBounds`.
-    pub(crate) fn retained_scroll_observers_settled(&self) -> bool {
+    #[cold]
+    #[inline(never)]
+    pub(super) fn retained_scroll_observers_settled_impl(&self) -> bool {
         let Some(bridge) = self.paint.present.as_deref() else {
             return true;
         };
@@ -446,7 +450,8 @@ impl RuntimeCore {
     /// host short-circuits from skipping `maybe_stage_arm_retained_pose`.
     #[inline]
     pub(crate) fn wants_pending_pose_arm(&self) -> bool {
-        !self.has_pending_input()
+        rune_core::render_used::retained_layer_used()
+            && !self.has_pending_input()
             && !self.stale()
             && !self.has_continuous_pose_blocker()
             && self.paint.present.as_deref().is_some_and(|b| {
@@ -457,8 +462,10 @@ impl RuntimeCore {
     /// Disarms `bridge.pose_state` when host GPU preflight fails (`!gpu_ok`, alpha pass, or
     /// compositor draw), preserving or re-requesting same-gesture re-arm when a scroll gesture is
     /// currently active.
+    #[cold]
+    #[inline(never)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) {
+    pub(super) fn invalidate_armed_pose_from_host_impl(&mut self, reason: PoseRejectReason) {
         let active_gesture = self.wheel_ease_pose_active() || self.touch_coast_animating();
         if let Some(bridge) = self.paint.present.as_deref_mut() {
             let keep_rearm =

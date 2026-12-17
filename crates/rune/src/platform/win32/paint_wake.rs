@@ -19,13 +19,13 @@
 use std::cell::RefCell;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Graphics::Gdi::{
     GetUpdateRect, RDW_INTERNALPAINT, RDW_NOINTERNALPAINT, RedrawWindow,
 };
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+use rune_win32::Win32::UI::WindowsAndMessaging::IsWindow;
 
 /// Reasons a Win32 CPU frame owes a full-client `Blit::All` instead of a tight dirty-rect blit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

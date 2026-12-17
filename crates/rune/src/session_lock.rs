@@ -239,6 +239,22 @@ pub(crate) fn hub() -> &'static Hub {
     HUB.get_or_init(Hub::new)
 }
 
+/// Lazily populates [`crate::app::shell_hooks`] on first use by `crate::app`.
+#[cfg(any(
+    feature = "desktop-shell",
+    not(any(target_arch = "wasm32", target_os = "android")),
+))]
+pub(crate) fn ensure_app_shell_hooks() {
+    crate::app::shell_hooks::register(crate::app::shell_hooks::AppShellHooks {
+        #[cfg(feature = "desktop-shell")]
+        observe_desktop_pointer: crate::desktop_pointer::observe_desktop_pointer_boxed,
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        session_lock_push_lock: |on_event| hub().push_lock(on_event),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        session_lock_push_unlock: || hub().push_unlock(None),
+    });
+}
+
 #[cfg(test)]
 #[path = "session_lock_tests.rs"]
 mod tests;

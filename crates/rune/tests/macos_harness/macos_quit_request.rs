@@ -18,9 +18,10 @@ mod mac {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use block2::{Block, RcBlock};
-    use objc2::{MainThreadMarker, msg_send, runtime::AnyObject};
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::runtime::object_getClass;
+    use rune_objc::{AnyObject, BOOL, Class, Imp, Method, RcBlock, Retained, Sel, msg_send, sel};
     use rune::{App, AppSpec, QuitResponse, RunOptions, WindowSpec, el};
 
     const CASE: &str = "RUNE_MACOS_QUIT_REQUEST_CASE";
@@ -31,7 +32,7 @@ mod mac {
     unsafe extern "C" {
         static kCFRunLoopDefaultMode: *const c_void;
         fn CFRunLoopGetMain() -> *mut c_void;
-        fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: &Block<dyn Fn()>);
+        fn CFRunLoopPerformBlock(rl: *mut c_void, mode: *const c_void, block: *const c_void);
         fn CFRunLoopWakeUp(rl: *mut c_void);
         fn CFRelease(cf: *const c_void);
     }
@@ -66,20 +67,22 @@ mod mac {
         // CFRunLoopPerformBlock copies the block.
         unsafe {
             let rl = CFRunLoopGetMain();
-            CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, &block);
+            CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, block.as_raw());
             CFRunLoopWakeUp(rl);
         }
     }
 
-    fn check_hidden_app(mtm: MainThreadMarker) -> objc2::rc::Retained<NSApplication> {
-        let app = NSApplication::sharedApplication(mtm);
+    fn check_hidden_app() -> Retained<NSApplication> {
+        assert!(NSThread::is_main_thread(), "main thread");
+        // SAFETY: verified above to run on the macOS main thread.
+        let app = unsafe { NSApplication::shared_application() };
         assert!(
             matches!(
-                app.activationPolicy(),
+                app.activation_policy(),
                 NSApplicationActivationPolicy::Accessory | NSApplicationActivationPolicy::Prohibited
             ),
             "unexpected activation policy: {:?}",
-            app.activationPolicy(),
+            app.activation_policy(),
         );
         assert!(app.windows().is_empty(), "off-screen test must open no windows");
         app
@@ -101,16 +104,12 @@ mod mac {
         unsafe {
             let delegate: *mut AnyObject = msg_send![app, delegate];
             assert!(!delegate.is_null(), "NSApplication delegate missing");
-            msg_send![delegate, applicationShouldTerminate: app]
+            msg_send![delegate, applicationShouldTerminate: app.as_ptr()]
         }
     }
 
     fn trigger_real_terminate(app: &NSApplication) {
-        // SAFETY: main-thread AppKit call sending real -[NSApplication terminate:nil].
-        unsafe {
-            let nil: *mut AnyObject = std::ptr::null_mut();
-            let _: () = msg_send![app, terminate: nil];
-        }
+        app.terminate(None);
     }
 
     static HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -118,14 +117,26 @@ mod mac {
     static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     static HOST1_DEFER: AtomicBool = AtomicBool::new(false);
 
-    pub fn main() {
-        if std::env::var_os(CASE).is_some() {
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_secs(15));
-                eprintln!("macos_quit_request: child timed out");
-                std::process::exit(99);
-            });
+    struct WatchdogGuard(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for WatchdogGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() { let _sent = tx.send(()); }
         }
+    }
+
+    pub fn main() {
+        let _watchdog = if std::env::var_os(CASE).is_some() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                if matches!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    eprintln!("macos_quit_request: child timed out");
+                    std::process::exit(99);
+                }
+            });
+            Some(WatchdogGuard(Some(tx)))
+        } else {
+            None
+        };
         match rune::env::var(CASE).as_deref() {
             Some("no_hook_delegate_now") => case_no_hook_delegate_now(),
             Some("no_hook_terminate") => case_no_hook_terminate(),
@@ -216,8 +227,7 @@ mod mac {
         let handle = app.handle();
         let quit_handle = handle.clone();
         after_resumed(&handle, move || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             let reply = ask_delegate_directly(&ns);
             eprintln!("DELEGATE_ANSWER={reply}");
             assert_eq!(reply, TERMINATE_NOW);
@@ -237,8 +247,7 @@ mod mac {
             });
         let handle = app.handle();
         after_resumed(&handle, || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             eprintln!("BEFORE_TERMINATE");
             trigger_real_terminate(&ns);
         });
@@ -263,8 +272,7 @@ mod mac {
         let handle = app.handle();
         let quit_handle = handle.clone();
         after_resumed(&handle, move || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             let reply = ask_delegate_directly(&ns);
             eprintln!("DELEGATE_ANSWER={reply}");
             assert_eq!(reply, TERMINATE_LATER);
@@ -272,9 +280,9 @@ mod mac {
             std::thread::spawn(move || {
                 let start = rune::time::now();
                 while HOOK_COUNT.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(5) {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(10));
                 quit_handle.quit();
             });
         });
@@ -299,8 +307,7 @@ mod mac {
             });
         let handle = app.handle();
         after_resumed(&handle, || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             trigger_real_terminate(&ns);
         });
         app.run();
@@ -327,8 +334,7 @@ mod mac {
         let drive = handle.clone();
         after_resumed(&handle, move || {
             let handle = drive;
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             // 1. First real terminate: returns once replyToApplicationShouldTerminate:NO runs.
             trigger_real_terminate(&ns);
             eprintln!("TERMINATE1_RETURNED");
@@ -346,8 +352,9 @@ mod mac {
                 });
                 let h2 = h.clone();
                 on_default_mode(move || {
-                    let mtm = MainThreadMarker::new().expect("main thread");
-                    let ns = NSApplication::sharedApplication(mtm);
+                    assert!(NSThread::is_main_thread(), "main thread");
+                    // SAFETY: verified above to run on the macOS main thread.
+                    let ns = unsafe { NSApplication::shared_application() };
                     trigger_real_terminate(&ns);
                     eprintln!("TERMINATE2_RETURNED");
                     assert_eq!(HOOK_COUNT.load(Ordering::SeqCst), 2);
@@ -382,8 +389,7 @@ mod mac {
             });
         let handle = app.handle();
         after_resumed(&handle, || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             trigger_real_terminate(&ns);
         });
         app.run();
@@ -416,8 +422,7 @@ mod mac {
             let drive = h1_handle.clone();
             after_resumed(&h1_handle, move || {
                 let h1_handle = drive;
-                let mtm = MainThreadMarker::new().expect("main thread");
-                let ns = check_hidden_app(mtm);
+                let ns = check_hidden_app();
                 // First terminate: h1 allows, h2 defers -> both run in order.
                 trigger_real_terminate(&ns);
                 eprintln!("AFTER_T1={}", ORDER.lock().unwrap().join(","));
@@ -426,8 +431,9 @@ mod mac {
                 HOST1_DEFER.store(true, Ordering::SeqCst);
                 let h = h1_handle.clone();
                 on_default_mode(move || {
-                    let mtm = MainThreadMarker::new().expect("main thread");
-                    let ns = NSApplication::sharedApplication(mtm);
+                    assert!(NSThread::is_main_thread(), "main thread");
+                    // SAFETY: verified above to run on the macOS main thread.
+                    let ns = unsafe { NSApplication::shared_application() };
                     trigger_real_terminate(&ns);
                     eprintln!("AFTER_T2={}", ORDER.lock().unwrap().join(","));
                     h.quit();
@@ -442,26 +448,27 @@ mod mac {
     static REPLY_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
     static ORIG_REPLY_IMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+    #[link(name = "objc", kind = "dylib")]
     unsafe extern "C" {
-        fn class_getInstanceMethod(class: *const objc2::runtime::AnyClass, sel: objc2::runtime::Sel) -> *mut c_void;
-        fn method_getImplementation(method: *mut c_void) -> *const c_void;
-        fn method_setImplementation(method: *mut c_void, imp: *const c_void) -> *const c_void;
+        fn class_getInstanceMethod(cls: *const Class, sel: Sel) -> *mut Method;
+        fn method_getImplementation(method: *mut Method) -> Imp;
+        fn method_setImplementation(method: *mut Method, imp: Imp) -> Imp;
     }
 
-    extern "C" fn spy_reply_to_should_terminate(this: *mut AnyObject, cmd: objc2::runtime::Sel, should_terminate: objc2::runtime::Bool) {
+    extern "C-unwind" fn spy_reply_to_should_terminate(this: *mut AnyObject, cmd: Sel, should_terminate: BOOL) {
         REPLY_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
         let orig = ORIG_REPLY_IMP.load(Ordering::SeqCst);
         if orig != 0 {
             // SAFETY: `orig` is the original IMP for `-[NSApplication replyToApplicationShouldTerminate:]`.
-            let f: extern "C" fn(*mut AnyObject, objc2::runtime::Sel, objc2::runtime::Bool) =
+            let f: extern "C-unwind" fn(*mut AnyObject, Sel, BOOL) =
                 unsafe { std::mem::transmute(orig) };
             f(this, cmd, should_terminate);
         }
     }
 
     struct ReplySpyGuard {
-        method: *mut c_void,
-        orig: *const c_void,
+        method: *mut Method,
+        orig: Imp,
     }
 
     impl Drop for ReplySpyGuard {
@@ -479,14 +486,15 @@ mod mac {
         // SAFETY: main-thread swizzle on NSApplication's replyToApplicationShouldTerminate: in
         // this isolated child test process so we can assert zero spurious calls when MacReply::None.
         unsafe {
-            let cls = (app as *const NSApplication as *const AnyObject).as_ref().unwrap().class();
-            let method = class_getInstanceMethod(cls, objc2::sel!(replyToApplicationShouldTerminate:));
+            let cls = object_getClass(app.as_objc_ptr());
+            let method = class_getInstanceMethod(cls, sel!(replyToApplicationShouldTerminate:));
             assert!(!method.is_null(), "replyToApplicationShouldTerminate: method missing");
             let orig = method_getImplementation(method);
             ORIG_REPLY_IMP.store(orig as usize, Ordering::SeqCst);
-            let spy = spy_reply_to_should_terminate
-                as extern "C" fn(*mut AnyObject, objc2::runtime::Sel, objc2::runtime::Bool);
-            let _ = method_setImplementation(method, spy as *const c_void);
+            let spy = std::mem::transmute::<extern "C-unwind" fn(*mut AnyObject, Sel, BOOL), Imp>(
+                spy_reply_to_should_terminate,
+            );
+            let _ = method_setImplementation(method, spy);
             ReplySpyGuard { method, orig }
         }
     }
@@ -536,8 +544,7 @@ mod mac {
         let drive = handle.clone();
         let dec = std::sync::Arc::clone(&decisions);
         after_resumed(&handle, move || {
-            let mtm = MainThreadMarker::new().expect("main thread");
-            let ns = check_hidden_app(mtm);
+            let ns = check_hidden_app();
             ACTIVE_SPY.with(|s| *s.borrow_mut() = Some(install_reply_spy(&ns)));
 
             // 1. Dirty deferral + cancel via request_quit_then(Update) -> zero AppKit replies.

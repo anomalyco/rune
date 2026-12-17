@@ -360,7 +360,43 @@ fn x11_deferred_resize_and_roundtrip_wiring_stays_intact() {
 
     let wm_state_rs = read("crates/rune/src/platform/x11/wm_state.rs");
     assert!(
-        wm_state_rs.contains("q.wm_state_atoms.get()"),
-        "wm_state.rs must reuse cached EWMH/GTK atoms stored on X11Connection",
+        wm_state_rs.contains("window.read_x11_wm_properties()")
+            && !wm_state_rs.contains("intern_atom"),
+        "wm_state.rs must delegate to window.read_x11_wm_properties() instead of interning atoms per read",
+    );
+
+    let x11_platform_rs = read("crates/rune-window/src/platform/x11.rs");
+    assert!(
+        x11_platform_rs.contains("x11_ops::read_wm_properties(&w.inner)"),
+        "rune-window WindowExtX11::read_x11_wm_properties must delegate to x11_ops::read_wm_properties",
+    );
+
+    let x11_ops_rs = read("crates/rune-window/src/unix/x11/ops.rs");
+    let read_props_start = x11_ops_rs
+        .find("pub(crate) fn read_wm_properties(")
+        .expect("locate x11_ops::read_wm_properties");
+    let read_props_end = x11_ops_rs[read_props_start..]
+        .find("pub(crate) fn set_input_shape_on(")
+        .expect("locate end of x11_ops::read_wm_properties");
+    let read_props_body = &x11_ops_rs[read_props_start..read_props_start + read_props_end];
+    assert!(
+        read_props_body.contains("inner.xconn.atoms()") && !read_props_body.contains("intern_atom"),
+        "x11_ops::read_wm_properties must reuse cached XConnection atoms without interning",
+    );
+
+    let x11_conn_rs = read("crates/rune-window/src/unix/x11/connection.rs");
+    let atoms_fn_start = x11_conn_rs
+        .find("pub(crate) fn atoms(&self) -> &Atoms")
+        .expect("locate XConnection::atoms");
+    let atoms_fn_end = x11_conn_rs[atoms_fn_start..]
+        .find("pub(crate) fn default_screen_index(")
+        .expect("locate end of XConnection::atoms");
+    let atoms_fn_body = &x11_conn_rs[atoms_fn_start..atoms_fn_start + atoms_fn_end];
+    assert!(
+        x11_conn_rs.contains("atoms: Box<Atoms>,")
+            && x11_conn_rs.contains("Atoms::new(&xcb)")
+            && atoms_fn_body.contains("&self.atoms")
+            && !atoms_fn_body.contains("intern_atom"),
+        "XConnection must intern Atoms once on connect and return the cached table from atoms()",
     );
 }

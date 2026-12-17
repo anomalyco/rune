@@ -1,11 +1,11 @@
 //! Wayland `xdg_toplevel_icon_manager_v1` square premultiplied ARGB8888 window icon upload.
 
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::{
+use rune_core::linux_wayland::protocol::wl_shm::WlShm;
+use rune_core::linux_wayland::{Connection, Dispatch, QueueHandle};
+use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::{
     self, XdgToplevelIconManagerV1,
 };
-use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::{
+use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::{
     self, XdgToplevelIconV1,
 };
 

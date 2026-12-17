@@ -28,7 +28,7 @@ use rune_update::{
     fault::{FaultAction, FaultLedger, FaultPlan, FaultSite, with_fault_plan},
     handoff::windows::PublishFailure,
     store::MemoryUpdateStore,
-    tx::{BundleTx, TxState},
+    tx::{BundleTx, TxState, windows::os_has_txf_driver},
     windows::{
         FAULT_CROSS_DEVICE_EXDEV, beside,
         bundle::{self, FAULT_WIN_DISABLE_FILE_ID_INFO},
@@ -218,12 +218,13 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     stamp_single_mode(&root.join(exe_name), "my-app", "1.0.0", "happy");
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.0.0 (dev)");
 
-    // (a) BundleTx direct lock + KTM TxF swap + rollback.
+    // (a) BundleTx direct lock + KTM TxF swap + rollback (or plain-fallback without txf.sys).
+    let expected_mode = if os_has_txf_driver() { "transacted" } else { "plain-fallback" };
     let tx_stage = stage_probe_dir(&root, "ready-tx-0", exe_name, "1.1.0", "happy");
     let mut tx = BundleTx::new(&root);
     tx.acquire_lock(false).expect("acquire InstallLock");
     assert_eq!(tx.state(), TxState::Locked);
-    assert_eq!(tx.swap(&tx_stage).unwrap().strategy, "transacted");
+    assert_eq!(tx.swap(&tx_stage).unwrap().strategy, expected_mode);
     assert_eq!(run_version(&root.join(exe_name)), "my-app 1.1.0 (dev)");
     tx.rollback().expect("BundleTx::rollback");
     assert_eq!(tx.state(), TxState::RolledBack);
@@ -248,10 +249,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     let def_upd = default_updates_dir(&root, None);
     let inside_upd = default_updates_dir(&root, Some(&root.join(".updates")));
     assert!(!rune_core::handoff::is_inside_install_dir(&def_upd, &root));
-    assert!(!rune_core::handoff::is_inside_install_dir(
-        &inside_upd,
-        &root
-    ));
+    assert!(!rune_core::handoff::is_inside_install_dir(&inside_upd, &root));
     assert!(
         hand_off_staged(
             &root,
@@ -301,7 +299,7 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     assert!(
         std::fs::read_to_string(updates.join("apply.log"))
             .unwrap()
-            .contains("2.0.0 is in place (transacted)")
+            .contains(&format!("2.0.0 is in place ({expected_mode})"))
     );
     #[cfg(feature = "win-install")]
     assert_eq!(
@@ -414,8 +412,8 @@ fn windows_single_exe_transacted_and_plain_swap_relaunch() {
     #[cfg(feature = "win-install")]
     {
         rune_update::win_install::registry::remove_entry_under(&test_reg_base, &spec.app_id);
-        if let Err(e) = windows_registry::CURRENT_USER.remove_tree(&test_reg_base) {
-            assert_eq!(e.code().0, 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
+        if let Err(e) = rune_core::win_reg::CURRENT_USER.remove_tree(&test_reg_base) {
+            assert_eq!(e.code(), 0x8007_0002_u32 as i32, "remove_tree: {e:?}");
         }
     }
     std::fs::remove_dir_all(&sandbox).ok();

@@ -107,6 +107,20 @@ impl DisplayHzEntry {
             }
         }
     }
+
+    /// Returns `true` when this entry already sampled `monitor_id` at `scale_bits`, without
+    /// enforcing [`DISPLAY_HZ_TTL`] (TTL expiry refreshes lazily on the next [`DisplayHzEvent::Query`]).
+    #[cfg(any(target_os = "windows", test))]
+    pub(in crate::window) const fn matches_monitor(self, monitor_id: u64, scale_bits: u64) -> bool {
+        matches!(
+            self,
+            Self::Sampled {
+                monitor_id: Some(cached),
+                scale_bits: cached_scale,
+                ..
+            } if cached == monitor_id && cached_scale == scale_bits
+        )
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -182,7 +196,7 @@ pub(in crate::window) struct Win {
     pub(in crate::window) covered_draw: CoveredDraw,
     /// Its next frame (`redraw`).
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
-    /// `1 s` TTL-cached monitor refresh rate, invalidated on move, resize, scale, or display change.
+    /// `1 s` TTL-cached monitor refresh rate, invalidated on monitor/scale/display change (or any move/resize outside Windows).
     pub(in crate::window) display_hz: std::cell::Cell<DisplayHzEntry>,
 }
 
@@ -260,8 +274,27 @@ impl Win {
         self.native.mode.take_cpu_present_failed_wake()
     }
 
+    /// Like [`Self::invalidate_display_hz`], returning `true` only when the window's active monitor
+    /// or DPI scale changed (or could not be verified). On Windows, a same-`HMONITOR`, same-scale
+    /// move or resize stays on the `MonitorFromWindow` fast path instead of resetting CPU pacing,
+    /// re-querying `current_monitor()`, and waking `compositor_pace.on_display_changed`.
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn invalidate_display_hz_if_monitor_changed(&mut self) -> bool {
+        let monitor = crate::platform::win32::vblank_clock::monitor_key_for_window(&self.window);
+        let scale_bits = self.window.scale_factor().to_bits();
+        if !monitor.is_unspecified()
+            && self.display_hz.get().matches_monitor(monitor.0 as u64, scale_bits)
+            && self.native.compositor_pace.monitor() == monitor
+        {
+            return false;
+        }
+        self.invalidate_display_hz();
+        true
+    }
+
     /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
-    /// the OS (called on move, resize, scale-factor change, and `WM_DISPLAYCHANGE`).
+    /// the OS (called on `ScaleFactorChanged`, `WM_DISPLAYCHANGE`, cross-monitor move/resize on
+    /// Windows, and any move/resize on other platforms).
     pub(in crate::window) fn invalidate_display_hz(&mut self) {
         #[cfg(target_os = "windows")]
         if self.reset_cpu_pacing() {
@@ -279,8 +312,8 @@ impl Win {
     }
 
     /// Returns this window's monitor refresh rate in Hz using a `1 s` (`DISPLAY_HZ_TTL`) cache
-    /// invalidated on move, resize, scale-factor change, or display change, avoiding per-frame
-    /// `GetMonitorInfoW` + `EnumDisplaySettingsExW` queries.
+    /// invalidated on monitor/scale/display change (or any move/resize outside Windows), avoiding
+    /// per-frame `GetMonitorInfoW` + `EnumDisplaySettingsExW` queries.
     pub(in crate::window) fn cached_display_hz(&self) -> Option<f64> {
         let now = crate::time::now();
         let scale_bits = self.window.scale_factor().to_bits();
@@ -397,9 +430,9 @@ impl Win {
             (size.width, size.height),
             max_dim,
         );
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         if size.width > 0 && size.height > 0 && size.width <= max_dim && size.height <= max_dim {
-            self.native.x11_pending_resize.clear();
+            self.clear_pending_surface_resize();
         }
         if (self.config.width, self.config.height) == (width, height) {
             return false;
@@ -566,34 +599,54 @@ impl Win {
     /// Carries out a titlebar action (`Drag` or `DoubleClick`) on the window's live native
     /// target. Adopted macOS panels drag the `NSPanel` directly and ignore `DoubleClick` so
     /// neither `miniaturize:` nor `zoom:` (nor winit's borderless `setStyleMask:` / frame
-    /// fallback) can reach winit's hidden source `NSWindow`.
-    pub(in crate::window) fn titlebar_action(&self, action: crate::runtime::TitlebarAction) {
+    /// fallback) can reach winit's hidden source `NSWindow`. Returns `true` when the action was
+    /// dispatched (`drag_window()` returned `Ok(())`, a live macOS panel ran `drag_window()`, or
+    /// `DoubleClick` executed), or `false` when the OS rejected the grab or the action was
+    /// ignored.
+    pub(in crate::window) fn titlebar_action(&self, action: crate::runtime::TitlebarAction) -> bool {
         match crate::window::chrome::titlebar_target(action, self.is_panel()) {
             crate::window::chrome::TitlebarTarget::DragPanel => {
                 #[cfg(target_os = "macos")]
-                if let Some(panel) = &self.native.panel {
-                    panel.drag_window();
+                {
+                    if let Some(panel) = &self.native.panel {
+                        // `NSPanel::drag_window` reports whether the frame moved, not whether
+                        // AppKit's tracking loop ran and consumed mouse-up; treat a live panel
+                        // drag as started.
+                        let _ = panel.drag_window();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    false
                 }
             }
             crate::window::chrome::TitlebarTarget::DragWindow => {
-                self.window.drag_window().ok();
+                self.window.drag_window().is_ok()
             }
             crate::window::chrome::TitlebarTarget::DoubleClickWindow => {
                 crate::window::chrome::titlebar_double_click(&self.window);
+                true
             }
-            crate::window::chrome::TitlebarTarget::Ignore => {}
+            crate::window::chrome::TitlebarTarget::Ignore => false,
         }
     }
 
     /// Carries out a titlebar action while fencing `TitlebarAction::DoubleClick` in `rt`'s press
     /// machine so clicks whose native timestamps precede the end of a blocking toggle (macOS
-    /// `NSWindow::zoom:`) are dropped instead of replaying queued drags and zooms.
+    /// `NSWindow::zoom:`) are dropped instead of replaying queued drags and zooms. Returns
+    /// whether the action started or executed (`false` when the OS rejected `drag_window()` or
+    /// the action was ignored).
     pub(in crate::window) fn run_titlebar_action(
         &self,
         rt: &mut crate::runtime::RuntimeCore,
         action: crate::runtime::TitlebarAction,
-    ) {
-        rt.run_titlebar_action_with(action, |a| self.titlebar_action(a));
+    ) -> bool {
+        let mut started = false;
+        rt.run_titlebar_action_with(action, |a| started = self.titlebar_action(a));
+        started
     }
 
     /// Maximizes or restores this window. Adopted macOS panels ignore it.
@@ -681,7 +734,7 @@ impl Win {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.window.drag_resize_window(edge.into()).is_ok()
+            self.window.drag_resize_window(crate::windows::resize_direction(edge)).is_ok()
         }
         #[cfg(target_os = "macos")]
         {

@@ -1,10 +1,10 @@
 use super::*;
-use objc2::AnyThread;
-use objc2_foundation::NSString;
+use rune_objc::app_kit::NSMenu;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct TestDefaultsSuite {
-    name: Retained<NSString>,
+    name: NSString,
     defaults: Retained<NSUserDefaults>,
 }
 
@@ -14,41 +14,45 @@ impl TestDefaultsSuite {
             "co.anomaly.rune.appearance-test.{}.{suffix}",
             std::process::id(),
         ));
-        let defaults = NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name))
-            .expect("initWithSuiteName:");
+        let defaults = NSUserDefaults::with_suite_name(Some(&name)).expect("initWithSuiteName:");
         Self { name, defaults }
     }
 
     fn set_interface_style(&self, value: Option<&str>) {
-        let key = ns_string!("AppleInterfaceStyle");
+        let key = NSString::from_str("AppleInterfaceStyle");
         match value {
             Some(v) => {
                 let ns = NSString::from_str(v);
-                // SAFETY: `NSString` is a property-list value accepted by `NSUserDefaults`.
-                unsafe { self.defaults.setObject_forKey(Some(&ns), key) };
+                // SAFETY: `NSString` is a toll-free bridged property-list value accepted by `NSUserDefaults`.
+                let ns_obj = unsafe { &*ns.as_objc_ptr() };
+                // SAFETY: `ns_obj` is a valid property-list `NSString`.
+                unsafe { self.defaults.set_object_for_key(Some(ns_obj), &key) };
             }
-            None => self.defaults.removeObjectForKey(key),
+            None => self.defaults.remove_object_for_key(&key),
         }
     }
 
     fn set_switches_automatically(&self, value: Option<bool>) {
-        let key = ns_string!("AppleInterfaceStyleSwitchesAutomatically");
+        let key = NSString::from_str("AppleInterfaceStyleSwitchesAutomatically");
         match value {
-            Some(v) => self.defaults.setBool_forKey(v, key),
-            None => self.defaults.removeObjectForKey(key),
+            Some(v) => self.defaults.set_bool_for_key(v, &key),
+            None => self.defaults.remove_object_for_key(&key),
         }
     }
 }
 
 impl Drop for TestDefaultsSuite {
     fn drop(&mut self) {
-        self.defaults.removePersistentDomainForName(&self.name);
+        // SAFETY: `self.defaults` and `self.name` are valid Foundation instances.
+        unsafe {
+            let _: () = msg_send![&*self.defaults, removePersistentDomainForName: self.name.as_objc_ptr()];
+        }
     }
 }
 
 #[test]
 fn resolves_light_dark_system_and_unknown_appearances() {
-    objc2::rc::autoreleasepool(|_| {
+    autoreleasepool(|| {
         let light =
             resolve_appearance(crate::ColorScheme::Light).expect("resolve Light appearance");
         assert_eq!(light.name().to_string(), "NSAppearanceNameAqua");
@@ -63,20 +67,21 @@ fn resolves_light_dark_system_and_unknown_appearances() {
         assert!(resolve_appearance_named(Some("NSAppearanceNameVibrantDark")).is_none());
         assert!(resolve_appearance_named(Some("co.anomaly.rune.UnknownAppearance")).is_none());
 
-        if let Some(mtm) = MainThreadMarker::new() {
-            let menu = objc2_app_kit::NSMenu::new(mtm);
-            set_object_appearance(&*menu, crate::ColorScheme::Light);
-            assert_eq!(
-                menu.appearance().map(|a| a.name().to_string()).as_deref(),
-                Some("NSAppearanceNameAqua"),
-            );
-            set_object_appearance(&*menu, crate::ColorScheme::Dark);
-            assert_eq!(
-                menu.appearance().map(|a| a.name().to_string()).as_deref(),
-                Some("NSAppearanceNameDarkAqua"),
-            );
-            set_object_appearance(&*menu, crate::ColorScheme::System);
-            assert!(menu.appearance().is_none());
+        if NSThread::is_main_thread() {
+            // SAFETY: Main thread verified above.
+            let menu = unsafe { NSMenu::new() };
+            let menu_appearance = || {
+                // SAFETY: `menu` is a live `NSMenu` returning a nullable `NSAppearance *`.
+                let raw: *mut NSAppearance = unsafe { msg_send![&*menu, appearance] };
+                // SAFETY: Retains the returned appearance if non-null.
+                unsafe { Retained::retain_raw(raw) }.map(|a| a.name().to_string_utf8())
+            };
+            set_object_appearance(menu.as_any_object(), crate::ColorScheme::Light);
+            assert_eq!(menu_appearance().as_deref(), Some("NSAppearanceNameAqua"));
+            set_object_appearance(menu.as_any_object(), crate::ColorScheme::Dark);
+            assert_eq!(menu_appearance().as_deref(), Some("NSAppearanceNameDarkAqua"));
+            set_object_appearance(menu.as_any_object(), crate::ColorScheme::System);
+            assert!(menu_appearance().is_none());
         } else {
             set_app_appearance(crate::ColorScheme::Dark);
             set_app_appearance(crate::ColorScheme::System);
@@ -91,7 +96,7 @@ fn reads_apple_interface_style_independently_of_baseline() {
     assert_eq!(system_dark(), sampled);
 
     let defaults_baseline =
-        read_system_dark_with(&NSUserDefaults::standardUserDefaults(), None, None);
+        read_system_dark_with(&NSUserDefaults::standard_user_defaults(), None, None);
     let suite = TestDefaultsSuite::new("read");
     let other = TestDefaultsSuite::new("read-isolated");
     suite.set_switches_automatically(Some(false));
@@ -161,10 +166,7 @@ fn live_effective_appearance_overrides_stale_auto_defaults() {
 
 #[test]
 fn theme_observer_refreshes_cache_dedupes_and_removes_on_drop() {
-    let center_cls =
-        AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    // SAFETY: `NSNotificationCenter`'s `+new` returns a fresh retained instance.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let center = NSNotificationCenter::new();
     let suite = Rc::new(TestDefaultsSuite::new("observer"));
     suite.set_switches_automatically(Some(false));
     suite.set_interface_style(Some("Light"));
@@ -177,24 +179,18 @@ fn theme_observer_refreshes_cache_dedupes_and_removes_on_drop() {
     let cache_cb = cache.clone();
     let redraws_cb = redraws.clone();
 
-    let observer = ThemeObserver::register(center.clone(), std::ptr::null(), move || {
+    let observer = ThemeObserver::register(center.clone(), None, move || {
         let dark = read_system_dark_with(&suite_cb.defaults, None, cache_cb.get());
         if cache_cb.refresh(dark).1 {
             redraws_cb.fetch_add(1, Ordering::SeqCst);
         }
-    })
-    .expect("register ThemeObserver");
+    });
 
     let post = || {
-        // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; null queue
+        let name = NSString::from_str("AppleInterfaceThemeChangedNotification");
+        // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; `None` queue
         // delivers synchronously on the posting thread.
-        unsafe {
-            let _: () = msg_send![
-                &*center,
-                postNotificationName: ns_string!("AppleInterfaceThemeChangedNotification"),
-                object: std::ptr::null::<AnyObject>()
-            ];
-        }
+        unsafe { center.post_notification_name(&name, None, None) };
     };
 
     // Light -> Dark triggers one redraw and updates the cache.

@@ -6,19 +6,14 @@
 
 use super::{SharedTexture, format};
 use crate::native_surface::fence::WinFence;
-use ::windows::Win32::Foundation::GENERIC_ALL;
-use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_SHARED,
-    D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device5, ID3D11DeviceContext,
-    ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D,
+use rune_gpu::win_com::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, DXGI_FORMAT, DXGI_SAMPLE_DESC, DxWrapper, HResult,
+    ID3D11Device, ID3D11Device5, ID3D11DeviceContext, ID3D11DeviceContext4, ID3D11Fence,
+    ID3D11Texture2D, ID3D12Device, ID3D12Resource, IDXGIResource1,
 };
-use ::windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Device, ID3D12Resource,
-};
-use ::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
-use ::windows::Win32::Graphics::Dxgi::IDXGIResource1;
-use ::windows::core::Interface;
+use rune_win32::Win32::Foundation::GENERIC_ALL;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Weak};
 
@@ -74,13 +69,13 @@ impl SharedTexture {
             .map_err(|e| win_err_cold("query IDXGIResource1 on D3D11 texture", &e))?;
         // SAFETY: `dxgi` is a live `IDXGIResource1` created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`;
         // `CreateSharedHandle` returns a uniquely owned NT kernel handle on success.
-        let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL.0, None) }
+        let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL, None) }
             .map_err(|e| win_err_cold("create shared NT handle from D3D11 texture", &e))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("create shared NT handle from D3D11 texture: invalid handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         Ok(Self::from_shared_nt_handle(
             Arc::new(owned),
             [desc.Width, desc.Height],
@@ -131,13 +126,13 @@ impl SharedTexture {
         let dev = dev.ok_or_else(|| "query ID3D12Device from resource: null device".to_string())?;
         // SAFETY: `dev` owns `resource`; `CreateSharedHandle` succeeds for resources in a
         // `D3D12_HEAP_FLAG_SHARED` heap and returns a uniquely owned NT kernel handle.
-        let raw_handle = unsafe { dev.CreateSharedHandle(resource, None, GENERIC_ALL.0, None) }
+        let raw_handle = unsafe { dev.CreateSharedHandle(resource, None, GENERIC_ALL, None) }
             .map_err(|e| win_err_cold("create shared NT handle from D3D12 resource", &e))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("create shared NT handle from D3D12 resource: invalid handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle.0) };
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw_handle) };
         Ok(Self::from_shared_nt_handle(
             Arc::new(owned),
             [width, desc.Height],
@@ -198,13 +193,13 @@ impl D3d11FrameBridge {
         let fence = fence.ok_or_else(|| "create D3D11 shared fence: null object".to_string())?;
         // SAFETY: `fence` was created with `D3D11_FENCE_FLAG_SHARED`; `CreateSharedHandle` returns
         // a uniquely owned NT kernel handle on success.
-        let raw_handle = unsafe { fence.CreateSharedHandle(None, GENERIC_ALL.0, None) }
+        let raw_handle = unsafe { fence.CreateSharedHandle(None, GENERIC_ALL, None) }
             .map_err(|e| win_err_cold("share D3D11 fence", &e))?;
-        if !format::is_valid_win_handle_raw(raw_handle.0) {
+        if !format::is_valid_win_handle_raw(raw_handle) {
             return Err("share D3D11 fence: invalid NT handle".into());
         }
         // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-        let fence_handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle.0) });
+        let fence_handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle) });
         Ok(Self {
             device: device.clone(),
             fence,
@@ -376,7 +371,7 @@ impl D3d11FrameBridge {
 /// [`D3d11FrameBridge::import_slice`] path.
 #[cold]
 #[inline(never)]
-fn win_err_cold(what: &str, err: &::windows::core::Error) -> String {
+fn win_err_cold(what: &str, err: &HResult) -> String {
     format!("{what}: {err}")
 }
 
@@ -408,12 +403,12 @@ fn create_shared_slot_texture(
         .map_err(|e| win_err_cold("query IDXGIResource1 on staging texture", &e))?;
     // SAFETY: `texture` was created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`; `CreateSharedHandle`
     // returns a uniquely owned NT kernel handle on success.
-    let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL.0, None) }
+    let raw_handle = unsafe { dxgi.CreateSharedHandle(None, GENERIC_ALL, None) }
         .map_err(|e| win_err_cold("share D3D11 staging texture", &e))?;
-    if !format::is_valid_win_handle_raw(raw_handle.0) {
+    if !format::is_valid_win_handle_raw(raw_handle) {
         return Err("share D3D11 staging texture: invalid NT handle".into());
     }
     // SAFETY: `raw_handle` is a uniquely owned valid Win32 kernel handle from `CreateSharedHandle`.
-    let handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle.0) });
+    let handle = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_handle) });
     Ok((texture, handle))
 }

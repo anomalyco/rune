@@ -4,67 +4,53 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, c_void};
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{ClassType, MainThreadMarker, Message, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEvent, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
-use objc2_core_foundation::CGFloat;
-use objc2_foundation::{NSObject, NSString, NSUserDefaults};
+use rune_objc::app_kit::{NSApplication, NSView, NSWindow, NSWindowButton, NSWindowStyleMask};
+use rune_objc::foundation::{NSNotification, NSNotificationCenter, NSThread, NSUserDefaults};
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, Class, ClassBuilder, Imp, NSRect, NSString, ObjcObject, RcBlock,
+    Retained, Sel, Weak, autoreleasepool, class, from_objc_bool, lookup_class, msg_send, sel,
+};
+use winit::platform::macos::WindowExtMacOS;
 use winit::window::Window;
-use crate::platform::macos::{content_view, has_subclass, is_panel, is_panel_object, kvo_observed, ns_window};
+use crate::platform::macos::{content_view, is_panel, is_panel_object, ns_window};
+
+fn window_content_layout_rect(win: &NSWindow) -> NSRect {
+    // SAFETY: `win` is a live `NSWindow` on the main thread; `contentLayoutRect` returns `NSRect`.
+    unsafe { msg_send![win.as_objc_ptr(), contentLayoutRect] }
+}
+
+fn view_is_hidden_or_has_hidden_ancestor(view: &NSView) -> bool {
+    // SAFETY: `view` is a live `NSView` on the main thread; `isHiddenOrHasHiddenAncestor` returns `BOOL`.
+    let hidden: BOOL = unsafe { msg_send![view.as_objc_ptr(), isHiddenOrHasHiddenAncestor] };
+    from_objc_bool(hidden)
+}
 
 #[cfg(test)]
 #[path = "mac_tests.rs"]
 mod tests;
 
-unsafe extern "C" fn cannot_move_window(_: &AnyObject, _: Sel) -> Bool {
-    Bool::NO
-}
-
 /// The content view stops AppKit from moving the window when the titlebar band is pressed;
-/// only `.window_drag()` regions move it. Install an equal-sized subclass on this instance,
-/// never a method on winit's shared class. Other windows keep their original class.
+/// only `.window_drag()` regions move it. Handled directly by `RuneView::mouseDownCanMoveWindow`
+/// without dynamic Obj-C subclassing.
 pub fn own_window_dragging(window: &Window) {
-    let Some(view) = content_view(window) else { return };
-    let Some(win) = view.window() else { return };
-    let panel = is_panel_object(&win);
-    let full_size = win.styleMask().contains(NSWindowStyleMask::FullSizeContentView);
-    let borderless = !win.styleMask().contains(NSWindowStyleMask::Titled);
+    let Some(win) = ns_window(window) else { return };
+    let panel = is_panel_object(win.as_any_object());
+    let mask = win.style_mask();
+    let full_size = mask.contains(NSWindowStyleMask::FullSizeContentView);
+    let borderless = !mask.contains(NSWindowStyleMask::Titled);
     let chrome = crate::Chrome { full_size_content: full_size, drag_regions: true, ..crate::Chrome::DEFAULT };
     if !super::uses_drag_regions(chrome, borderless, panel) { return; }
-    // SAFETY: `view` is a live winit content view on the main thread, as `scope_drag_regions` requires.
-    unsafe { scope_drag_regions(&view) };
-}
-
-/// Main-thread native views only. The subclass adds no ivars, preserving winit's layout,
-/// methods and deallocation. Registered classes live for the process lifetime.
-/// Skips views already observed with KVO so Rune never places a subclass above KVO's.
-unsafe fn scope_drag_regions(view: &AnyObject) {
-    if has_subclass(view, b"RuneDragRegions_") { return; }
-    // SAFETY: caller guarantees `view` is a live ObjC object on the main thread.
-    if unsafe { kvo_observed(view) } { return; }
-    let base = view.class();
-    let Ok(name) = CString::new(format!("RuneDragRegions_{}", base.name().to_string_lossy())) else { return };
-    let class = match ClassBuilder::new(&name, base) {
-        Some(mut builder) => {
-            // SAFETY: the signature matches -[NSView mouseDownCanMoveWindow].
-            unsafe { builder.add_method(sel!(mouseDownCanMoveWindow), cannot_move_window as unsafe extern "C" fn(_, _) -> _) };
-            builder.register()
-        }
-        None => AnyClass::get(&name).expect("register Rune drag-region view"),
-    };
-    // SAFETY: called on a live view on the main thread. Only its isa changes, to a subclass
-    // without ivars; the original class is never modified.
-    unsafe { AnyObject::set_class(view, class) };
+    window.set_mouse_down_can_move_window(false);
 }
 
 /// Whether AppKit's `NSWindowStyleMask::FullScreen` bit is set on `window`.
 pub fn style_mask_full_screen(window: &Window) -> bool {
-    ns_window(window).is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen))
+    ns_window(window).is_some_and(|w| w.style_mask().contains(NSWindowStyleMask::FullScreen))
 }
 
 /// Initial full-screen transition state for a freshly attached macOS window. Adopted panels stay
@@ -80,43 +66,36 @@ pub(in crate::window) fn initial_full_screen_state(window: &Window) -> super::fu
 struct TitlebarObservers {
     window_ptr: usize,
     container_ptr: usize,
-    tokens: Vec<Retained<NSObject>>,
+    tokens: Vec<Retained<AnyObject>>,
 }
 
-fn remove_notification_observers(tokens: &[Retained<NSObject>]) {
-    if tokens.is_empty() { return; }
-    let Some(center_class) = AnyClass::get(c"NSNotificationCenter") else { return };
-    for token in tokens {
-        // SAFETY: removes an observer token previously added to the default notification center.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-            let _: () = msg_send![&*center, removeObserver: &**token];
+fn remove_notification_observers(tokens: &[Retained<AnyObject>]) {
+    if tokens.is_empty() || lookup_class(c"NSNotificationCenter").is_none() { return; }
+    autoreleasepool(|| {
+        let center = NSNotificationCenter::default_center();
+        for token in tokens {
+            center.remove_observer(token);
         }
-    }
+    });
 }
 
 unsafe fn add_notification_observer(
     name: &str,
     object: &AnyObject,
     handler: impl Fn() + 'static,
-) -> Option<Retained<NSObject>> {
-    let center_class = AnyClass::get(c"NSNotificationCenter")?;
-    let block = block2::RcBlock::new(move |_: *mut AnyObject| {
+) -> Option<Retained<AnyObject>> {
+    lookup_class(c"NSNotificationCenter")?;
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
         drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(&handler)));
     });
-    // SAFETY: main thread; `block` is retained by the notification center until the returned
-    // observer token is passed to `removeObserver:`.
-    unsafe {
-        let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-        let name = NSString::from_str(name);
-        msg_send![
-            &*center,
-            addObserverForName: &*name,
-            object: object,
-            queue: std::ptr::null::<AnyObject>(),
-            usingBlock: &*block
-        ]
-    }
+    let name = NSString::from_str(name);
+    autoreleasepool(|| {
+        let center = NSNotificationCenter::default_center();
+        // SAFETY: caller guarantees main thread and live `object`; `handler` is `'static` and
+        // catches panics before unwinding across ObjC. `add_observer_for_name` copies `block` and
+        // retains the returned observer token until passed to `remove_observer`.
+        Some(unsafe { center.add_observer_for_name(Some(&name), Some(object), None, &block) })
+    })
 }
 
 struct KvoCallback {
@@ -126,8 +105,8 @@ struct KvoCallback {
     on_redraw: Rc<dyn Fn()>,
 }
 
-extern "C" fn content_layout_kvo_changed(
-    _: &AnyObject,
+unsafe extern "C-unwind" fn content_layout_kvo_changed(
+    _: *mut AnyObject,
     _: Sel,
     _key: *mut AnyObject,
     _object: *mut AnyObject,
@@ -153,38 +132,44 @@ extern "C" fn content_layout_kvo_changed(
 }
 
 fn content_layout_kvo_observer() -> Option<Retained<AnyObject>> {
-    static CLASS: OnceLock<usize> = OnceLock::new();
-    let raw = *CLASS.get_or_init(|| {
+    static CLASS: OnceLock<Option<&'static Class>> = OnceLock::new();
+    let Some(class) = *CLASS.get_or_init(|| {
         const NAME: &CStr = c"RuneContentLayoutKvoObserver";
-        let class = AnyClass::get(NAME).or_else(|| {
-            let mut builder = ClassBuilder::new(NAME, NSObject::class())?;
-            // SAFETY: `content_layout_kvo_changed` matches `observeValueForKeyPath:ofObject:change:context:`.
-            unsafe {
+        lookup_class(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(lookup_class(c"NSObject")?, NAME)?;
+            type KvoFn = unsafe extern "C-unwind" fn(
+                *mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject, *mut c_void,
+            );
+            // SAFETY: `content_layout_kvo_changed` is a `"C-unwind"` fn matching `KvoFn` and
+            // `observeValueForKeyPath:ofObject:change:context:` (`v@:@@@^v`).
+            let imp = unsafe { std::mem::transmute::<KvoFn, Imp>(content_layout_kvo_changed) };
+            // SAFETY: `imp` and encoding `v@:@@@^v` match the KVO observer selector.
+            let added = unsafe {
                 builder.add_method(
                     sel!(observeValueForKeyPath:ofObject:change:context:),
-                    content_layout_kvo_changed as extern "C" fn(_, _, _, _, _, _),
-                );
-            }
-            Some(builder.register())
-        });
-        class.map_or(0, |c| c as *const AnyClass as usize)
-    });
-    if raw == 0 { return None; }
-    // SAFETY: `raw` is a static registered `AnyClass` pointer stored above.
-    let class = unsafe { &*(raw as *const AnyClass) };
-    // SAFETY: `new` on our `NSObject` subclass returns a retained instance.
-    let observer: Retained<AnyObject> = unsafe { msg_send![class, new] };
-    Some(observer)
+                    imp,
+                    c"v@:@@@^v",
+                )
+            };
+            added.then(|| builder.register())
+        })
+    }) else {
+        return None;
+    };
+    // SAFETY: `new` on our `NSObject` subclass returns a `+1` retained instance.
+    let raw: *mut AnyObject = unsafe { msg_send![class, new] };
+    // SAFETY: `raw` is `+1` retained per the `new` method family.
+    unsafe { Retained::from_retained(raw) }
 }
 
-struct ContentLayoutKvo<T: Message = NSWindow> {
+struct ContentLayoutKvo<T: ObjcObject = NSWindow> {
     target: Weak<T>,
-    key_path: Retained<NSString>,
+    key_path: NSString,
     observer: Retained<AnyObject>,
     context: *mut KvoCallback,
 }
 
-impl<T: Message> ContentLayoutKvo<T> {
+impl<T: ObjcObject> ContentLayoutKvo<T> {
     /// Registers a KVO observer on `target` for `key_path` that marks `changed` and invokes
     /// `on_redraw` while `state` is `State::FullScreen`.
     unsafe fn new(
@@ -200,10 +185,10 @@ impl<T: Message> ContentLayoutKvo<T> {
         // SAFETY: `target` is a live KVO-compliant ObjC object on the main thread; `Drop`
         // removes this observer with the matching `key_path` and `context` before freeing it.
         unsafe {
-            let _: () = msg_send![
-                &**target,
-                addObserver: &*observer,
-                forKeyPath: &*key_path,
+            let (): () = msg_send![
+                target,
+                addObserver: observer.as_ptr(),
+                forKeyPath: key_path.as_objc_ptr(),
                 options: 0usize,
                 context: context.cast::<c_void>()
             ];
@@ -212,15 +197,15 @@ impl<T: Message> ContentLayoutKvo<T> {
     }
 }
 
-impl<T: Message> Drop for ContentLayoutKvo<T> {
+impl<T: ObjcObject> Drop for ContentLayoutKvo<T> {
     fn drop(&mut self) {
         if let Some(target) = self.target.load() {
             // SAFETY: removes the exact observer and context registered in `new`.
             unsafe {
-                let _: () = msg_send![
-                    &*target,
-                    removeObserver: &*self.observer,
-                    forKeyPath: &*self.key_path,
+                let (): () = msg_send![
+                    &target,
+                    removeObserver: self.observer.as_ptr(),
+                    forKeyPath: self.key_path.as_objc_ptr(),
                     context: self.context.cast::<c_void>()
                 ];
             }
@@ -234,17 +219,16 @@ impl<T: Message> Drop for ContentLayoutKvo<T> {
 /// AppKit's detached full-screen titlebar window (holding the window's standard buttons in native
 /// full screen) and its titlebar container view, when currently detached from `win`.
 fn detached_titlebar_parts(win: &NSWindow) -> Option<(Retained<NSWindow>, Option<Retained<NSView>>)> {
-    let close = win.standardWindowButton(NSWindowButton::CloseButton)?;
+    let close = win.standard_window_button(NSWindowButton::CloseButton)?;
     let tb_win = close.window()?;
-    if std::ptr::eq(Retained::as_ptr(&tb_win), win as *const NSWindow) {
+    if std::ptr::eq(tb_win.as_ptr(), win.as_ptr()) {
         return None;
     }
-    // SAFETY: AppKit's standard window button hierarchy on the main thread.
-    let container = unsafe { close.superview() }.and_then(|parent| {
-        // SAFETY: `parent` is a live `NSView` in `tb_win`'s hierarchy on the main thread.
-        unsafe { parent.superview() }
+    let container = close.superview().and_then(|parent| {
+        parent
+            .superview()
             .filter(|grandparent| {
-                grandparent.window().is_some_and(|w| std::ptr::eq(Retained::as_ptr(&w), Retained::as_ptr(&tb_win)))
+                grandparent.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), tb_win.as_ptr()))
             })
             .or(Some(parent))
     });
@@ -331,8 +315,8 @@ fn sync_titlebar_observers_for_window(
     };
     attach_titlebar_observers(
         slot,
-        &tb_win,
-        container.as_deref().map(|v: &NSView| -> &AnyObject { v }),
+        tb_win.as_any_object(),
+        container.as_deref().map(NSView::as_any_object),
         state,
         changed,
         on_redraw,
@@ -347,7 +331,7 @@ fn sync_titlebar_observers_for_window(
 /// so `Cx::is_full_screen()`, `Cx::titlebar_inset()`, `Cx::chrome_insets()`, and
 /// `Cx::full_screen_top_inset()` stay in lockstep with AppKit.
 pub(in crate::window) struct FullScreenWatch {
-    observers: Vec<Retained<NSObject>>,
+    observers: Vec<Retained<AnyObject>>,
     window: Option<Weak<NSWindow>>,
     titlebar: Rc<RefCell<TitlebarObservers>>,
     _content_layout_kvo: Option<ContentLayoutKvo<NSWindow>>,
@@ -369,12 +353,12 @@ impl FullScreenWatch {
         let weak_win = Weak::from_retained(&win);
         let on_redraw: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(view) = weak_view.load() {
-                view.setNeedsDisplay(true);
+                view.set_needs_display(true);
             }
         });
         // SAFETY: `win` is a live `NSWindow` on the main thread; `Drop` removes all observers
         // before `Win` drops the window.
-        let mut watch = unsafe { Self::observe_with(&win, Some(weak_win), initial, on_redraw) };
+        let mut watch = unsafe { Self::observe_with(win.as_any_object(), Some(weak_win), initial, on_redraw) };
         // SAFETY: `NSWindow.contentLayoutRect` is documented as KVO-compliant; `Drop` removes
         // the observer before `Win` drops the window.
         watch._content_layout_kvo = unsafe {
@@ -525,29 +509,26 @@ pub(in crate::window) fn full_screen_top_inset(window: &Window, state: super::fu
         return 0.0;
     }
     let Some(win) = ns_window(window) else { return 0.0 };
-    let style_mask_full_screen = win.styleMask().contains(NSWindowStyleMask::FullScreen);
+    let style_mask_full_screen = win.style_mask().contains(NSWindowStyleMask::FullScreen);
     if !style_mask_full_screen {
         return 0.0;
     }
     let wf = win.frame();
-    let cl = win.contentLayoutRect();
+    let cl = window_content_layout_rect(&win);
     let (has_detached_titlebar_window, detached_titlebar_rect) = match detached_titlebar_parts(&win) {
         None => (false, None),
         Some((tb_win, container)) => {
-            // SAFETY: `alphaValue` returns `CGFloat` on live AppKit `NSWindow`/`NSView` objects.
-            let tb_alpha: CGFloat = unsafe { msg_send![&*tb_win, alphaValue] };
-            let rect = if !tb_win.isVisible() || tb_alpha <= 0.0 {
+            let rect = if !tb_win.is_visible() || tb_win.alpha_value() <= 0.0 {
                 None
             } else if let Some(container) = container {
                 // SAFETY: `container` is a retained, live `NSView` from `tb_win`'s titlebar
-                // hierarchy, read on the main thread; `-alphaValue` takes no arguments and
-                // returns `CGFloat`, the type it is read as.
-                let view_alpha: CGFloat = unsafe { msg_send![&*container, alphaValue] };
-                if container.isHiddenOrHasHiddenAncestor() || view_alpha <= 0.0 {
+                // hierarchy, read on the main thread; `-alphaValue` returns `CGFloat`.
+                let view_alpha: CGFloat = unsafe { msg_send![container.as_objc_ptr(), alphaValue] };
+                if view_is_hidden_or_has_hidden_ancestor(&container) || view_alpha <= 0.0 {
                     None
                 } else {
-                    let in_win = container.convertRect_toView(container.bounds(), None);
-                    let screen = tb_win.convertRectToScreen(in_win);
+                    let in_win = container.convert_rect_to_view(container.bounds(), None);
+                    let screen = tb_win.convert_rect_to_screen(in_win);
                     Some([screen.origin.x, screen.origin.y, screen.size.width, screen.size.height])
                 }
             } else {
@@ -557,19 +538,17 @@ pub(in crate::window) fn full_screen_top_inset(window: &Window, state: super::fu
             (true, rect)
         }
     };
-    let menu_bar_height = MainThreadMarker::new().map_or(0.0, |mtm| {
-        let app = NSApplication::sharedApplication(mtm);
-        // SAFETY: `mainMenu` returns an `NSMenu` or `nil`; `menuBarHeight` returns `CGFloat`.
-        unsafe {
-            let menu: *mut AnyObject = msg_send![&*app, mainMenu];
-            if menu.is_null() {
-                0.0
-            } else {
-                let h: CGFloat = msg_send![menu, menuBarHeight];
-                h
-            }
-        }
-    });
+    let menu_bar_height = if NSThread::is_main_thread() {
+        // SAFETY: `NSThread::is_main_thread()` verified we are on the AppKit main thread.
+        let app = unsafe { NSApplication::shared_application() };
+        app.main_menu().map_or(0.0, |menu| {
+            // SAFETY: `menu` is a live `NSMenu`; `menuBarHeight` returns `CGFloat`.
+            let h: CGFloat = unsafe { msg_send![menu.as_objc_ptr(), menuBarHeight] };
+            h
+        })
+    } else {
+        0.0
+    };
     super::full_screen::revealed_top_inset(
         state,
         style_mask_full_screen,
@@ -587,12 +566,10 @@ pub(in crate::window) fn full_screen_top_inset(window: &Window, state: super::fu
 /// (`traffic_lights::place`).
 pub fn traffic_lights_right(window: &Window) -> bool {
     let Some(win) = ns_window(window) else { return false };
-    let Some(close) = win.standardWindowButton(NSWindowButton::CloseButton) else { return false };
-    let in_window = close.window().is_some_and(|w| {
-        std::ptr::eq(objc2::rc::Retained::as_ptr(&w), objc2::rc::Retained::as_ptr(&win))
-    });
+    let Some(close) = win.standard_window_button(NSWindowButton::CloseButton) else { return false };
+    let in_window = close.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr()));
     if !in_window { return false; }
-    let r = close.convertRect_toView(close.bounds(), None);
+    let r = close.convert_rect_to_view(close.bounds(), None);
     r.origin.x > win.frame().size.width * 0.5
 }
 
@@ -603,21 +580,19 @@ pub fn traffic_lights_right(window: &Window) -> bool {
 /// hidden buttons.
 pub(in crate::window) fn titlebar_inset(window: &Window, state: super::full_screen::State) -> f32 {
     let Some(win) = ns_window(window) else { return 0.0 };
-    let mask = win.styleMask();
-    let Some(zoom) = win.standardWindowButton(NSWindowButton::ZoomButton) else { return 0.0 };
-    let button_in_window = zoom.window().is_some_and(|w| {
-        std::ptr::eq(objc2::rc::Retained::as_ptr(&w), objc2::rc::Retained::as_ptr(&win))
-    });
+    let mask = win.style_mask();
+    let Some(zoom) = win.standard_window_button(NSWindowButton::ZoomButton) else { return 0.0 };
+    let button_in_window = zoom.window().is_some_and(|w| std::ptr::eq(w.as_ptr(), win.as_ptr()));
     if !super::full_screen::can_read_titlebar_inset(
         state,
         mask.contains(NSWindowStyleMask::FullScreen),
         mask.contains(NSWindowStyleMask::FullSizeContentView),
-        !zoom.isHiddenOrHasHiddenAncestor(),
+        !view_is_hidden_or_has_hidden_ancestor(&zoom),
         button_in_window,
     ) {
         return 0.0;
     }
-    let r = zoom.convertRect_toView(zoom.bounds(), None);
+    let r = zoom.convert_rect_to_view(zoom.bounds(), None);
     if traffic_lights_right(window) {
         return (win.frame().size.width - r.origin.x) as f32;
     }
@@ -630,17 +605,18 @@ pub(in crate::window) fn titlebar_inset(window: &Window, state: super::full_scre
 pub fn native_titlebar_band(window: &Window) -> f32 {
     if is_panel(window) { return 0.0; }
     let Some(win) = ns_window(window) else { return 0.0 };
-    let mask = win.styleMask();
+    let mask = win.style_mask();
     if !mask.contains(NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView) || mask.contains(NSWindowStyleMask::FullScreen) {
         return 0.0;
     }
-    if content_view(window).is_some_and(|v| has_subclass(&v, b"RuneDragRegions_")) { return 0.0; }
-    let content = win.contentLayoutRect();
+    if !window.mouse_down_can_move_window() { return 0.0; }
+    let content = window_content_layout_rect(&win);
     (win.frame().size.height - content.size.height).max(0.0) as f32
 }
 
 pub fn double_click_interval() -> f64 {
-    NSEvent::doubleClickInterval()
+    // SAFETY: `+[NSEvent doubleClickInterval]` returns `NSTimeInterval` (`f64`).
+    unsafe { msg_send![class!(NSEvent), doubleClickInterval] }
 }
 
 /// Resolved macOS titlebar double-click action.
@@ -668,11 +644,11 @@ pub(crate) fn double_click_action(setting: Option<&str>, panel: bool) -> DoubleC
 /// `Window::is_maximized`).
 pub fn is_maximized(window: &Window) -> bool {
     let Some(win) = ns_window(window) else { return false };
-    let mask = win.styleMask();
+    let mask = win.style_mask();
     if !mask.contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Resizable) {
         return false;
     }
-    win.isZoomed()
+    win.is_zoomed()
 }
 
 /// Whether a deferred `-[NSWindow zoom:]` / `performZoom:` callback may still run on the next
@@ -688,15 +664,20 @@ fn defer_ns_window_zoom(win: &Retained<NSWindow>, perform: bool) {
     let weak = Weak::from_retained(win);
     crate::platform::macos::run_later("window zoom", move || {
         let Some(win) = weak.load() else { return };
-        let full_screen = win.styleMask().contains(NSWindowStyleMask::FullScreen);
-        if !should_run_deferred_zoom(win.isVisible(), win.isMiniaturized(), full_screen) { return; }
-        if perform { win.performZoom(None); } else { win.zoom(None); }
+        let full_screen = win.style_mask().contains(NSWindowStyleMask::FullScreen);
+        if !should_run_deferred_zoom(win.is_visible(), win.is_miniaturized(), full_screen) { return; }
+        if perform {
+            // SAFETY: `win` is a live `NSWindow` on the main run loop; `performZoom:` accepts `nil`.
+            unsafe { let (): () = msg_send![win.as_objc_ptr(), performZoom: std::ptr::null::<AnyObject>()]; }
+        } else {
+            win.zoom(None);
+        }
     });
 }
 
 fn defer_zoom_if_resizable(window: &Window) -> bool {
     let Some(win) = ns_window(window) else { return false };
-    let mask = win.styleMask();
+    let mask = win.style_mask();
     if !mask.contains(NSWindowStyleMask::Resizable) { return false; }
     if !mask.contains(NSWindowStyleMask::FullScreen) && window.fullscreen().is_none() {
         defer_ns_window_zoom(&win, false);
@@ -706,8 +687,9 @@ fn defer_zoom_if_resizable(window: &Window) -> bool {
 
 /// System Settings › Desktop & Dock › "Double-click a window's title bar to".
 pub fn titlebar_double_click(window: &Window) {
-    let action = NSUserDefaults::standardUserDefaults().stringForKey(&NSString::from_str("AppleActionOnDoubleClick"));
-    match double_click_action(action.map(|s| s.to_string()).as_deref(), is_panel(window)) {
+    let action = NSUserDefaults::standard_user_defaults()
+        .string_for_key(&NSString::from_str("AppleActionOnDoubleClick"));
+    match double_click_action(action.map(|s| s.to_string_utf8()).as_deref(), is_panel(window)) {
         DoubleClickAction::Minimize => window.set_minimized(true),
         DoubleClickAction::Zoom if !defer_zoom_if_resizable(window) => window.set_maximized(!window.is_maximized()),
         DoubleClickAction::Zoom | DoubleClickAction::None => {}
@@ -730,19 +712,21 @@ pub fn toggle_maximized(window: &Window) {
 /// adopted panels, borderless or non-resizable windows, full-screen windows, windows with a
 /// disabled zoom button, or off the main thread.
 pub fn zoom(window: &Window) -> bool {
-    let Some(_mtm) = MainThreadMarker::new() else { return false };
+    if !NSThread::is_main_thread() { return false; }
     if is_panel(window) {
         return false;
     }
     let Some(win) = ns_window(window) else { return false };
-    let mask = win.styleMask();
-    let zoom_button = win.standardWindowButton(NSWindowButton::ZoomButton);
+    let mask = win.style_mask();
+    let zoom_button = win.standard_window_button(NSWindowButton::ZoomButton);
     let zoom_button_visible = zoom_button
-        .as_ref()
-        .is_some_and(|b| !b.isHiddenOrHasHiddenAncestor());
-    let zoom_button_enabled = zoom_button
-        .as_ref()
-        .is_none_or(|b| b.isEnabled());
+        .as_deref()
+        .is_some_and(|b| !view_is_hidden_or_has_hidden_ancestor(b));
+    let zoom_button_enabled = zoom_button.as_deref().is_none_or(|b| {
+        // SAFETY: `b` is a live `NSButton` on the main thread; `isEnabled` returns `BOOL`.
+        let enabled: BOOL = unsafe { msg_send![b.as_objc_ptr(), isEnabled] };
+        from_objc_bool(enabled)
+    });
     match crate::window::handle::macos_zoom_action(
         false,
         mask.contains(NSWindowStyleMask::Titled),

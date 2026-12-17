@@ -1,6 +1,6 @@
 use std::cell::Cell;
 
-use rune::{Color, Cursor, Cx, Drag, El, Env, Key, KeyEvent, Mods, Runtime, Tx, WheelEvent, col, el, row};
+use rune::{Color, Cursor, Cx, Drag, El, Env, GesturePhase, Key, KeyEvent, MagnifyEvent, Mods, Runtime, Tx, WheelEvent, col, el, row};
 use rune_kit::{ImageZoom, Kit, Preview, SplitPane, Stage, StageZoom, image_zoom};
 
 fn rect_of<S>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
@@ -404,4 +404,77 @@ fn custom_chrome_can_drive_image_zoom_and_stage_zoom_engines_publicly() {
     rt.frame(0.3);
     assert!(!rt.state.zoom.zoomed());
     assert!(approx4(rect_of(&rt, "custom-stage-img"), [32.0, 24.0, 336.0, 252.0]));
+}
+
+#[test]
+fn stage_new_opt_reexport_handles_live_replaced_and_absent_slots() {
+    struct Slot {
+        slot_id: u64,
+        zoom: StageZoom,
+    }
+    struct App {
+        slot: Option<Slot>,
+        fallback: StageZoom,
+        outer_wheel: usize,
+        outer_magnify: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let (expected, zoom) = match &s.slot {
+            Some(slot) => (Some(slot.slot_id), &slot.zoom),
+            None => (None, &s.fallback),
+        };
+        let stage = Stage::new_opt(
+            move |s: &mut App| {
+                let id = expected?;
+                s.slot.as_mut().filter(|st| st.slot_id == id).map(|st| &mut st.zoom)
+            },
+            [1600.0, 1200.0],
+            el().key("opt-stage-picture").fill(Color::WHITE),
+        )
+        .build_auto(zoom, &Kit::neutral(true));
+        col()
+            .w_full()
+            .h_full()
+            .on_wheel(|s: &mut App, _, _| {
+                s.outer_wheel += 1;
+                true
+            })
+            .on_magnify(|s: &mut App, _, _| {
+                s.outer_magnify += 1;
+                true
+            })
+            .child(stage)
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            slot: Some(Slot { slot_id: 1, zoom: StageZoom::new() }),
+            fallback: StageZoom::new(),
+            outer_wheel: 0,
+            outer_magnify: 0,
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.measured_size(), Some([400.0, 300.0]));
+
+    rt.pointer_down(200.0, 150.0);
+    rt.update(|s, _| s.slot = Some(Slot { slot_id: 2, zoom: StageZoom::new() }));
+    rt.pointer_up(200.0, 150.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.slot.as_ref().unwrap().zoom.scale(), 1.0);
+
+    rt.update(|s, _| s.slot = None);
+    rt.frame(1.0 / 60.0);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    rt.wheel_event(WheelEvent::new(0.0, -10.0).at(200.0, 150.0).mods(cmd));
+    rt.magnify_event(MagnifyEvent::new(0.2).at(200.0, 150.0).phase(GesturePhase::Began).wheel(true));
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.3);
+    assert_eq!((rt.state.outer_wheel, rt.state.outer_magnify), (1, 1));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }

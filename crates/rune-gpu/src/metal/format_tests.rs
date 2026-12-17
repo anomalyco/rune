@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-use objc2_metal::{MTLPixelFormat as M, MTLVertexFormat as MV};
-use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F, VertexFormat as V};
+use rune_objc::metal::{MTLPixelFormat as M, MTLVertexFormat as MV};
+use crate::types::{AstcBlock as B, AstcChannel as C, TextureFormat as F, VertexFormat as V};
 
 use super::{try_pixel_format, try_vertex_format};
 use crate::features::{is_mapped_texture_format, is_supported_vertex_format};

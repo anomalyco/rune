@@ -8,12 +8,26 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod context;
 pub mod segment;
+#[cfg(test)]
+mod tests;
 
 use skrifa::raw::{FontRef, TableProvider as _};
 use skrifa::{GlyphId, GlyphId16, MetadataProvider as _, Tag};
 
+pub(crate) use context::ContextRuleSet;
 pub use segment::SegmentPlan;
+
+#[cfg(test)]
+thread_local! {
+    static PAIR_DELTA_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_pair_delta_lookups() -> usize {
+    PAIR_DELTA_LOOKUPS.with(|c| c.replace(0))
+}
 
 pub(crate) const ASCII_START: u8 = 0x20;
 pub(crate) const ASCII_END: u8 = 0x7E;
@@ -61,7 +75,10 @@ pub struct AsciiShapeTable {
     pub(crate) edge_context_unsafe_mask: u128,
     pub(crate) fallback_first_mask: u128,
     pub(crate) fallback_second_mask: u128,
+    pub(super) pair_first_mask: u128,
+    pub(super) pair_second_mask: u128,
     pub(crate) fallback_next_mask: [u128; ASCII_COUNT],
+    pub(crate) context_rules: Option<Box<ContextRuleSet>>,
     kern_first_mask: u128,
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
@@ -70,6 +87,7 @@ pub struct AsciiShapeTable {
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
     normalized_coords: Box<[harfrust::NormalizedCoord]>,
+    pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
 }
 
@@ -98,12 +116,31 @@ impl AsciiShapeTable {
         {
             return true;
         }
-        for pair in bytes.windows(2) {
-            let b0 = pair[0];
-            if b0 >= ASCII_START
-                && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
-            {
-                return false;
+        if (used_mask & self.pair_first_mask) != 0 && (used_mask & self.pair_second_mask) != 0 {
+            for pair in bytes.windows(2) {
+                let b0 = pair[0];
+                if b0 >= ASCII_START
+                    && b0 <= ASCII_END
+                    && pair[1] < 128
+                    && has_byte(self.fallback_next_mask[usize::from(b0 - ASCII_START)], pair[1])
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(ctx) = self.context_rules.as_deref() {
+            let (active, active_in0) = ctx.active_for(used_mask);
+            if active != 0 {
+                for (i, &raw) in bytes.iter().enumerate() {
+                    let b = context::normalize_byte(raw);
+                    if b >= ASCII_START
+                        && b <= ASCII_END
+                        && has_byte(active_in0, b)
+                        && ctx.matches_any_at(bytes, i, active)
+                    {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -120,12 +157,19 @@ impl AsciiShapeTable {
     }
 
     #[inline]
+    pub fn has_any_kerning(&self) -> bool {
+        self.kern_first_mask != 0 && self.kern_second_mask != 0
+    }
+
+    #[inline]
     pub fn has_kerning_for(&self, used_mask: u128) -> bool {
         (used_mask & self.kern_first_mask) != 0 && (used_mask & self.kern_second_mask) != 0
     }
 
     #[inline]
     pub fn pair_delta(&self, b1: u8, b2: u8) -> i32 {
+        #[cfg(test)]
+        PAIR_DELTA_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         if b1 < ASCII_START || b2 < ASCII_START || !has_byte(self.kern_first_mask, b1) {
             return 0;
         }
@@ -138,6 +182,22 @@ impl AsciiShapeTable {
         }
     }
 
+    /// Returns the sorted `(right_bytes, deltas)` CSR row for printable ASCII slot `s1` (`0..95`).
+    #[inline]
+    pub(crate) fn kern_row(&self, s1: usize) -> (&[u8], &[i32]) {
+        if s1 >= ASCII_COUNT || !has_byte(self.kern_first_mask, ASCII_START + s1 as u8) {
+            return (&[], &[]);
+        }
+        let lo = usize::from(self.kern_offsets[s1]);
+        let hi = usize::from(self.kern_offsets[s1 + 1]);
+        (&self.kern_right[lo..hi], &self.kern_delta[lo..hi])
+    }
+
+    #[inline]
+    pub const fn segment_guard(&self) -> u8 {
+        self.segment_guard
+    }
+
     #[inline]
     pub fn normalized_coords(&self) -> &[harfrust::NormalizedCoord] {
         &self.normalized_coords
@@ -148,6 +208,77 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
+            + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
+    }
+
+    /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
+    /// (dropping contextual rules, which are not `Clone`).
+    #[cfg(test)]
+    pub(crate) fn clone_with_overrides(
+        &self,
+        base_overrides: &[(u8, i32)],
+        pair_overrides: &[(u8, u8, i32)],
+    ) -> Self {
+        let mut base_x_advance = self.base_x_advance;
+        for &(b, adv) in base_overrides {
+            if matches!(b, ASCII_START..=ASCII_END) {
+                base_x_advance[usize::from(b - ASCII_START)] = adv;
+            }
+        }
+        let mut deltas = vec![0_i32; ASCII_COUNT * ASCII_COUNT];
+        for s1 in 0..ASCII_COUNT {
+            let (rights, row_deltas) = self.kern_row(s1);
+            for (&b2, &d) in rights.iter().zip(row_deltas) {
+                if matches!(b2, ASCII_START..=ASCII_END) {
+                    deltas[s1 * ASCII_COUNT + usize::from(b2 - ASCII_START)] = d;
+                }
+            }
+        }
+        for &(b1, b2, d) in pair_overrides {
+            if matches!(b1, ASCII_START..=ASCII_END) && matches!(b2, ASCII_START..=ASCII_END) {
+                deltas[usize::from(b1 - ASCII_START) * ASCII_COUNT + usize::from(b2 - ASCII_START)] = d;
+            }
+        }
+        let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
+        let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
+        let mut kern_right = Vec::new();
+        let mut kern_delta = Vec::new();
+        for s1 in 0..ASCII_COUNT {
+            kern_offsets[s1] = u16::try_from(kern_right.len()).expect("kern_right fits u16");
+            let b1 = slot_to_byte(s1);
+            for s2 in 0..ASCII_COUNT {
+                let d = deltas[s1 * ASCII_COUNT + s2];
+                if d != 0 {
+                    let b2 = slot_to_byte(s2);
+                    kern_first_mask |= 1_u128 << b1;
+                    kern_second_mask |= 1_u128 << b2;
+                    kern_right.push(b2);
+                    kern_delta.push(d);
+                }
+            }
+        }
+        kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).expect("kern_right fits u16");
+        Self {
+            eligible_mask: self.eligible_mask,
+            non_ascii_context_unsafe_mask: self.non_ascii_context_unsafe_mask,
+            edge_context_unsafe_mask: self.edge_context_unsafe_mask,
+            fallback_first_mask: self.pair_first_mask,
+            fallback_second_mask: self.pair_second_mask,
+            pair_first_mask: self.pair_first_mask,
+            pair_second_mask: self.pair_second_mask,
+            fallback_next_mask: self.fallback_next_mask,
+            context_rules: None,
+            kern_first_mask,
+            kern_second_mask,
+            glyph_id: self.glyph_id,
+            base_x_advance,
+            kern_offsets,
+            kern_right: kern_right.into_boxed_slice(),
+            kern_delta: kern_delta.into_boxed_slice(),
+            normalized_coords: self.normalized_coords.clone(),
+            segment_guard: self.segment_guard,
+            segment_pad: self.segment_pad,
+        }
     }
 
     /// Probes all 97 ASCII slots through `harfrust` and audits OpenType tables fail-closed.
@@ -296,8 +427,8 @@ fn build_inner(
         return None;
     }
 
-    let mut fallback_first_mask = 0_u128;
-    let mut fallback_second_mask = 0_u128;
+    let mut pair_first_mask = 0_u128;
+    let mut pair_second_mask = 0_u128;
     for s1 in 0..ASCII_COUNT {
         let b1 = slot_to_byte(s1);
         if !has_byte(st.eligible, b1) {
@@ -307,10 +438,16 @@ fn build_inner(
         let m = st.fallback_next_mask[s1] & st.eligible;
         st.fallback_next_mask[s1] = m;
         if m != 0 {
-            fallback_first_mask |= 1_u128 << b1;
-            fallback_second_mask |= m;
+            pair_first_mask |= 1_u128 << b1;
+            pair_second_mask |= m;
         }
     }
+    let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
+    let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
+        .as_deref()
+        .map_or((0, 0), |ctx| (ctx.anchor_mask, ctx.adj_union_mask));
+    let fallback_first_mask = pair_first_mask | ctx_anchor_mask;
+    let fallback_second_mask = pair_second_mask | ctx_adj_union_mask;
 
     let (mut kern_first_mask, mut kern_second_mask) = (0_u128, 0_u128);
     let mut kern_offsets = [0_u16; ASCII_COUNT + 1];
@@ -337,20 +474,26 @@ fn build_inner(
         kern_offsets[ASCII_COUNT] = u16::try_from(kern_right.len()).ok()?;
     }
 
-    let raw_pad = st.max_back.max(st.max_look).max(st.max_input_tail).max(1);
-    let segment_pad = if st.any_skip_non_marks || st.nested_unsafe || raw_pad > MAX_SEGMENT_PAD {
-        0
+    let (segment_guard, segment_pad) = if st.any_skip_non_marks || st.nested_unsafe {
+        (0_u8, 0_u8)
     } else {
-        raw_pad
+        let guard = st.max_back.saturating_add(st.max_look).max(1);
+        let pad = guard
+            .saturating_add(st.max_input_tail.saturating_sub(1))
+            .saturating_add(1);
+        if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
     Some(Box::new(AsciiShapeTable {
         eligible_mask: st.eligible,
-        non_ascii_context_unsafe_mask: st.ctx_unsafe,
-        edge_context_unsafe_mask: st.edge_unsafe,
+        non_ascii_context_unsafe_mask: st.ctx_unsafe & st.eligible,
+        edge_context_unsafe_mask: st.edge_unsafe & st.eligible,
         fallback_first_mask,
         fallback_second_mask,
+        pair_first_mask,
+        pair_second_mask,
         fallback_next_mask: st.fallback_next_mask,
+        context_rules,
         kern_first_mask,
         kern_second_mask,
         glyph_id,
@@ -359,8 +502,52 @@ fn build_inner(
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
         normalized_coords: coords.to_vec().into_boxed_slice(),
+        segment_guard,
         segment_pad,
     }))
+}
+
+/// Minimum element count before reusable ASCII text buffers reserve extra edit headroom.
+pub(in crate::engine) const ASCII_EDIT_HEADROOM_MIN_LEN: usize = 4_096;
+
+/// Exact initial edit headroom reserved on cold large ASCII buffers (`> 4,096` elements).
+pub(in crate::engine) const ASCII_INITIAL_EDIT_HEADROOM: usize = 256;
+
+/// Upper bound on proportional (`12.5%`) burst-growth headroom for sustained large-buffer edits.
+const ASCII_MAX_BURST_HEADROOM: usize = 16_384;
+
+/// Computes bounded optional edit headroom for `needed > ASCII_EDIT_HEADROOM_MIN_LEN`, clamped so
+/// `needed + extra` never exceeds Rust's `isize::MAX`-byte allocation cap when `needed` itself fits.
+#[inline]
+pub(in crate::engine) fn ascii_edit_headroom_extra(cap: usize, needed: usize, elem_size: usize) -> usize {
+    let extra = if cap <= ASCII_EDIT_HEADROOM_MIN_LEN
+        || needed > cap.saturating_add(cap / 8).saturating_add(ASCII_INITIAL_EDIT_HEADROOM)
+    {
+        ASCII_INITIAL_EDIT_HEADROOM
+    } else {
+        (needed / 8).clamp(ASCII_INITIAL_EDIT_HEADROOM, ASCII_MAX_BURST_HEADROOM)
+    };
+    let max_elems = (isize::MAX as usize) / elem_size.max(1);
+    extra.min(max_elems.saturating_sub(needed))
+}
+
+/// Reserves capacity in reusable large-ASCII buffers with bounded edit headroom so interactive
+/// single-byte edits avoid `Vec::reserve`'s `2x` doubling cliff while short text pays `0 B` extra.
+#[inline]
+pub(in crate::engine) fn reserve_ascii_edit_headroom<T>(vec: &mut Vec<T>, additional: usize) {
+    let Some(needed) = vec.len().checked_add(additional) else {
+        vec.reserve(additional);
+        return;
+    };
+    if needed <= vec.capacity() {
+        return;
+    }
+    if needed <= ASCII_EDIT_HEADROOM_MIN_LEN {
+        vec.reserve(additional);
+        return;
+    }
+    let extra = ascii_edit_headroom_extra(vec.capacity(), needed, core::mem::size_of::<T>());
+    vec.reserve_exact(needed.saturating_add(extra).saturating_sub(vec.len()));
 }
 
 #[allow(dead_code)]

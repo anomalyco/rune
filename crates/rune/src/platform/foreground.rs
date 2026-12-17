@@ -37,7 +37,7 @@ pub enum ForegroundRequest {
 pub(crate) const ANY_PROCESS_ID: u32 = {
     #[cfg(target_os = "windows")]
     {
-        windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY
+        rune_win32::Win32::UI::WindowsAndMessaging::ASFW_ANY
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -204,9 +204,9 @@ fn is_capturing() -> bool {
 }
 
 fn headless() -> bool {
-    crate::credentials::headless_runtime_noted()
-        || crate::credentials::any_scoped_headless_active()
-        || crate::tooling::headless_run().is_some()
+    crate::app::headless_run::headless_runtime_noted()
+        || crate::app::headless_run::any_scoped_headless_active()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
         || crate::compose::offscreen_dialogs_suppressed()
 }
@@ -214,7 +214,7 @@ fn headless() -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn platform_allow_foreground(pid: Option<u32>) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+    use rune_win32::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
     let target = resolve_process_id(pid);
     // SAFETY: `AllowSetForegroundWindow` accepts a plain Win32 process ID (or `ASFW_ANY`) by
     // value with no pointers, is thread-safe, and returns a Win32 `BOOL` (`0` on failure).
@@ -229,8 +229,8 @@ fn platform_allow_foreground(_pid: Option<u32>) -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn platform_bring_win32_to_front(raw_hwnd: isize) -> bool {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::Foundation::HWND;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     let hwnd = raw_hwnd as HWND;

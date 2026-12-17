@@ -14,7 +14,7 @@ use super::types::{
     ClipId, DEFAULT_FPS, DEFAULT_MAX_PX_PER_FRAME, DEFAULT_MIN_PX_PER_FRAME,
     DEFAULT_PX_PER_FRAME, DEFAULT_RULER_HEIGHT, DEFAULT_TRIM_HANDLE_PX, Frame, MarkerId,
     RippleScope, SnapConfig, TimelineClip, TimelineDragPreview, TimelineMarker, TimelineTrack,
-    TrackId, format_timecode,
+    TrackId, format_timecode, sanitize_track_height,
 };
 
 /// Optional validation callback invoked on each drag preview before commit.
@@ -46,6 +46,7 @@ pub struct TimelineState {
     pub(super) ripple_mode: bool,
     pub(super) trim_handle_px: f32,
     pub(super) phase: TimelinePhase,
+    pub(super) preview_validated_by_custom: bool,
     pub(super) next_tx_id: u64,
     pub(super) ruler_shape: LiveShape,
     pub(super) lanes_shape: LiveShape,
@@ -101,6 +102,7 @@ impl TimelineState {
             ripple_mode: false,
             trim_handle_px: DEFAULT_TRIM_HANDLE_PX,
             phase: TimelinePhase::Idle,
+            preview_validated_by_custom: false,
             next_tx_id: 1,
             ruler_shape: LiveShape::new(Shape::new()),
             lanes_shape: LiveShape::new(Shape::new()),
@@ -228,7 +230,8 @@ impl TimelineState {
     // -------------------------------------------------------------------------
 
     /// Inserts or replaces a track by its [`TrackId`].
-    pub fn add_track(&mut self, track: TimelineTrack) {
+    pub fn add_track(&mut self, mut track: TimelineTrack) {
+        track.height = sanitize_track_height(track.height);
         if let Some(existing) = self.tracks.iter_mut().find(|t| t.id == track.id) {
             *existing = track;
         } else {
@@ -253,6 +256,7 @@ impl TimelineState {
             }
         });
         self.clamp_scroll_y();
+        self.clear_stale_drag_phase();
         self.sync_live_shapes();
         Some(removed)
     }
@@ -290,8 +294,21 @@ impl TimelineState {
         if self.hovered_clip.as_ref() == Some(id) {
             self.hovered_clip = None;
         }
+        self.clear_stale_drag_phase();
         self.sync_live_shapes();
         Some(removed)
+    }
+
+    fn clear_stale_drag_phase(&mut self) {
+        let stale = matches!(
+            &self.phase,
+            TimelinePhase::DraggingClip { kind, .. } if self.clip(kind.clip_id()).is_none()
+        );
+        if stale {
+            self.phase = TimelinePhase::Idle;
+            self.preview_validated_by_custom = false;
+            self.readout_text.set("");
+        }
     }
 
     /// All committed clips on the timeline.

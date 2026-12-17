@@ -8,8 +8,6 @@
 use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
-use bytemuck::{Pod, Zeroable};
-
 use crate::image::{DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS};
 use crate::tooling::CaptureEncode;
 
@@ -41,7 +39,7 @@ pub(super) fn sanitize_pq_params(sdr_white_nits: f32, peak_nits: f32) -> (f32, f
 
 /// 32-byte uniform block matching `struct HdrEncodeUniforms` in [`WGSL`].
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct HdrEncodeUniforms {
     /// `[sdr_white_nits / 10_000, peak_nits / 10_000, 1.0 / HLG_PEAK_SCALE, 0.0]`.
     pub(super) params: [f32; 4],
@@ -54,6 +52,16 @@ const _: () = {
     assert!(offset_of!(HdrEncodeUniforms, params) == 0);
     assert!(offset_of!(HdrEncodeUniforms, flags) == 16);
 };
+
+impl HdrEncodeUniforms {
+    #[inline]
+    const fn to_words(&self) -> [u32; 8] {
+        [
+            self.params[0].to_bits(), self.params[1].to_bits(), self.params[2].to_bits(), self.params[3].to_bits(),
+            self.flags[0], self.flags[1], self.flags[2], self.flags[3],
+        ]
+    }
+}
 
 impl HdrEncodeUniforms {
     #[inline]
@@ -243,7 +251,8 @@ impl HdrEncodePass {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_effects_metallib();
+        crate::gpu::register_wgsl_compiler();
         let shader = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("hdr capture encode"),
             source: rune_gpu::ShaderSource::Wgsl(WGSL.into()),
@@ -280,7 +289,7 @@ impl HdrEncodePass {
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&data));
+        queue.write_buffer(&uniforms, 0, bytemuck::bytes_of(&data.to_words()));
         Self { layout, pipeline, uniforms }
     }
 

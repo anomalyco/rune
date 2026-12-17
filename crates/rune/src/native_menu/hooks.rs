@@ -37,7 +37,7 @@ struct NativeMenuVtable {
     #[cfg(not(target_arch = "wasm32"))]
     claim: fn(&mut MenuGuard),
     #[cfg(target_os = "windows")]
-    attach_hwnd: fn(&mut MenuGuard, windows_sys::Win32::Foundation::HWND),
+    attach_hwnd: fn(&mut MenuGuard, rune_win32::Win32::Foundation::HWND),
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     attach_window_linux: fn(&mut MenuGuard, &winit::window::Window, crate::runtime::Waker),
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
@@ -63,7 +63,7 @@ struct NativeMenuVtable {
     #[cfg(target_os = "macos")]
     list_window: fn(&winit::window::Window),
     #[cfg(target_os = "macos")]
-    promote_default_menu: fn(&objc2_app_kit::NSApplication),
+    promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
     #[cfg(target_os = "macos")]
     install_standard_menus: fn(bool),
     #[cfg(target_os = "macos")]
@@ -91,6 +91,7 @@ pub(crate) fn register_native_menu() {
 #[cold]
 #[inline(never)]
 fn register_native_menu_cold() {
+    crate::ensure_el_hooks();
     NATIVE_MENU_HOOK.register(NativeMenuVtable {
         attach_hooked: MenuGuard::attach_hooked_impl,
         #[cfg(any(
@@ -189,7 +190,7 @@ pub(super) fn claim(guard: &mut MenuGuard) {
 #[inline]
 pub(super) fn attach_hwnd(
     guard: &mut MenuGuard,
-    hwnd: windows_sys::Win32::Foundation::HWND,
+    hwnd: rune_win32::Win32::Foundation::HWND,
 ) -> bool {
     let Some(h) = NATIVE_MENU_HOOK.get() else {
         return false;
@@ -303,7 +304,7 @@ pub(crate) fn list_window(window: &winit::window::Window) {
 /// visible. No-op when `NATIVE_MENU_HOOK` is unregistered.
 #[cfg(target_os = "macos")]
 #[inline]
-pub(crate) fn promote_default_menu(app: &objc2_app_kit::NSApplication) {
+pub(crate) fn promote_default_menu(app: &rune_objc::app_kit::NSApplication) {
     if let Some(h) = NATIVE_MENU_HOOK.get() {
         (h.promote_default_menu)(app);
     }

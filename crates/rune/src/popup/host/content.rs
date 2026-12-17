@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use crate::el::Shell;
 use crate::input::host_events::WheelInput;
 use crate::runtime::RuntimeCore;
+use crate::time::Instant;
 use crate::{Cx, El, KeyModifierState, Mods, PointerButton, Runtime};
 
 use super::super::actions::{
@@ -13,6 +14,7 @@ use super::super::actions::{
 };
 use super::super::placement::sanitize_scale_factor;
 use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupOutcome, PopupSpec};
+use super::motion::PopupMotionState;
 use super::runtime::{
     PopupKeyDispatch, PopupRuntimeOps, TypedPopupRuntime, configure_child_runtime,
     render_popup_view,
@@ -41,6 +43,7 @@ pub(super) struct PopupContent {
     last_dark: bool,
     last_srgb: bool,
     dirty: ContentDirty,
+    motion: PopupMotionState,
     autofocus_applied: bool,
 }
 
@@ -98,6 +101,7 @@ impl PopupContent {
             last_dark: system_dark,
             last_srgb: srgb_blend,
             dirty: ContentDirty::NeedsRebuild,
+            motion: PopupMotionState::Idle,
             autofocus_applied: false,
         }
     }
@@ -112,11 +116,27 @@ impl PopupContent {
         }
     }
 
-    fn apply_initial_autofocus(&mut self) {
+    fn apply_initial_autofocus(&mut self) -> bool {
         if !self.autofocus_applied && self.inner.focus_autofocus() {
             self.autofocus_applied = true;
-            let _ = self.inner.frame(0.0);
+            let _ = self.inner.frame_after_gap(0.0);
+            true
+        } else {
+            false
         }
+    }
+
+    pub(super) fn motion_is_due(&self, now: Instant) -> bool {
+        self.motion.is_due(now)
+    }
+
+    pub(super) fn next_motion_delay(&self, now: Instant, frame_pending: bool) -> Option<f64> {
+        self.motion.next_delay(now, frame_pending)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn motion_state(&self) -> PopupMotionState {
+        self.motion
     }
 
     pub(super) fn update_state<S: 'static>(&mut self, f: impl FnOnce(&mut S)) -> bool {
@@ -167,6 +187,7 @@ impl PopupContent {
         scale_factor: f32,
         system_dark: bool,
         srgb_blend: bool,
+        now: Instant,
     ) {
         let scale = sanitize_scale_factor(scale_factor);
         let env_changed = self.last_rect != Some(rect)
@@ -174,7 +195,7 @@ impl PopupContent {
             || self.last_dark != system_dark
             || self.last_srgb != srgb_blend;
         if self.dirty == ContentDirty::NeedsRebuild || env_changed {
-            self.step_frame(rect, scale, system_dark, srgb_blend, true);
+            self.step_frame(rect, scale, system_dark, srgb_blend, true, now);
         }
     }
 
@@ -186,9 +207,10 @@ impl PopupContent {
         scale_factor: f32,
         system_dark: bool,
         srgb_blend: bool,
+        now: Instant,
     ) {
         let scale = sanitize_scale_factor(scale_factor);
-        self.step_frame(rect, scale, system_dark, srgb_blend, false);
+        self.step_frame(rect, scale, system_dark, srgb_blend, false, now);
     }
 
     fn step_frame(
@@ -198,6 +220,7 @@ impl PopupContent {
         system_dark: bool,
         srgb_blend: bool,
         force_present: bool,
+        now: Instant,
     ) {
         let size = (rect.width().max(1.0), rect.height().max(1.0));
         let rect_changed = self.last_rect != Some(rect);
@@ -221,8 +244,11 @@ impl PopupContent {
             self.inner.sync_context_rect_scale(rect, scale);
         }
         let before = self.inner.paint_count();
-        let _ = self.inner.frame(0.0);
-        self.apply_initial_autofocus();
+        let gap = self.motion.gap_for_frame(now);
+        let _ = self.inner.frame_after_gap(gap);
+        let _ = self.apply_initial_autofocus();
+        self.motion
+            .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
         let paint_changed = self.inner.paint_count() != before
             || self.inner.core_mut().images.pages.iter().any(|p| p.dirty.is_some());
         self.last_rect = Some(rect);
@@ -241,6 +267,7 @@ impl PopupContent {
         scale_factor: f32,
         system_dark: bool,
         srgb_blend: bool,
+        now: Instant,
     ) {
         let scale = sanitize_scale_factor(scale_factor);
         let size = (rect.width().max(1.0), rect.height().max(1.0));
@@ -259,17 +286,26 @@ impl PopupContent {
         }
         self.inner.set_viewport(size, scale);
 
-        let needs_frame = self.dirty == ContentDirty::NeedsRebuild
-            || rect_changed
-            || scale_changed
-            || dark_changed
-            || srgb_changed
-            || self.inner.has_pending_input();
-        if needs_frame {
+        let env_changed = rect_changed || scale_changed || dark_changed || srgb_changed;
+        let needs_rebuild = self.dirty == ContentDirty::NeedsRebuild || env_changed;
+        let motion_due = self.motion.is_due(now);
+        let needs_frame = needs_rebuild || self.inner.has_pending_input() || motion_due;
+        if needs_rebuild {
             self.inner.sync_context_rect_scale(rect, scale);
-            let _ = self.inner.frame(0.0);
         }
-        self.apply_initial_autofocus();
+        let mut stepped = false;
+        if needs_frame {
+            let gap = self.motion.gap_for_frame(now);
+            let _ = self.inner.frame_after_gap(gap);
+            stepped = true;
+        }
+        if self.apply_initial_autofocus() {
+            stepped = true;
+        }
+        if stepped {
+            self.motion
+                .record_after_frame(now, self.inner.animating(), self.inner.next_wake());
+        }
         self.last_rect = Some(rect);
         self.last_scale = scale;
         self.dirty = ContentDirty::Clean;
@@ -285,6 +321,10 @@ impl PopupContent {
 
     pub(super) fn pointer_leave(&mut self) {
         self.inner.pointer_leave();
+    }
+
+    pub(super) fn cancel_pointer(&mut self) {
+        self.inner.core_mut().cancel_pointer();
     }
 
     pub(super) fn pointer_button(
@@ -566,7 +606,8 @@ impl PopupHost {
         }) else {
             return Err(PopupFallbackReason::ParentPopupNotMapped);
         };
-        match self.present_mapped_surface(id, rect, scale) {
+        let now = self.clock.now();
+        match self.present_mapped_surface(id, rect, scale, now) {
             Ok(
                 PresentOutcome::Presented
                 | PresentOutcome::Deferred
@@ -600,7 +641,9 @@ impl PopupHost {
     pub fn has_retryable_frames(&self) -> bool {
         self.order.iter().any(|id| {
             self.entries.get(id).is_some_and(|e| {
-                e.frame_wait != PendingFrameWait::AwaitingFrameCallback
+                let waiting_on_cb = e.frame_wait == PendingFrameWait::AwaitingFrameCallback
+                    && self.backend.as_ref().is_frame_pending(*id);
+                !waiting_on_cb
                     && (matches!(
                         e.state,
                         super::super::machine::PopupState::PendingCommit { .. }
@@ -608,5 +651,35 @@ impl PopupHost {
                         && e.content.as_deref().is_some_and(PopupContent::is_dirty)))
             })
         })
+    }
+
+    /// Delay in seconds until the earliest mapped popup needs its next animation or timed-wake
+    /// frame, or `None` when all popups are idle, in acquire-miss retry backoff/exhaustion, or
+    /// paced by an in-flight Wayland `wl_surface.frame` callback.
+    pub fn next_motion_delay(&self) -> Option<f64> {
+        let now = self.clock.now();
+        let mut earliest: Option<f64> = None;
+        for &id in &self.order {
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if !entry.state.is_mapped() || entry.frame_wait == PendingFrameWait::AcquireRetry {
+                continue;
+            }
+            let Some(content) = entry.content.as_deref() else {
+                continue;
+            };
+            if content.is_dirty() && !matches!(self.retry, super::super::retry::FrameRetryState::Idle) {
+                continue;
+            }
+            let frame_pending = self.backend.as_ref().is_frame_pending(id);
+            if let Some(delay) = content.next_motion_delay(now, frame_pending) {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(delay),
+                    None => delay,
+                });
+            }
+        }
+        earliest
     }
 }

@@ -603,47 +603,66 @@ fn attach_relocs(
             linking.has_code_reloc_section = true;
             if let Some(base) = code_start {
                 for entry in entries {
-                    let file_off = base + entry.offset as usize;
-                    if let Some(body) = bodies
+                    let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
+                        error_fmt(format_args!(
+                            "`reloc.CODE` {:?} offset {} overflows section start {base}",
+                            entry.ty, entry.offset
+                        ))
+                    })?;
+                    let body = bodies
                         .iter_mut()
                         .find(|b| b.body_range.start <= file_off && file_off < b.body_range.end)
-                    {
-                        let body_offset = file_off - body.body_range.start;
-                        let extent = entry.ty.extent();
-                        if body_offset + extent > body.body_range.len() {
-                            return Err(error_fmt(format_args!(
-                                "`reloc.CODE` {:?} at offset {} (width {extent}) exceeds function body length {}",
-                                entry.ty, entry.offset, body.body_range.len()
-                            )));
-                        }
-                        body.relocs.push(BodyReloc { entry: *entry, body_offset });
+                        .ok_or_else(|| unmapped_reloc("reloc.CODE", entry, "function body"))?;
+                    let body_offset = file_off - body.body_range.start;
+                    let extent = entry.ty.extent();
+                    if body_offset.checked_add(extent).is_none_or(|e| e > body.body_range.len()) {
+                        return Err(error_fmt(format_args!(
+                            "`reloc.CODE` {:?} at offset {} (width {extent}) exceeds function body length {}",
+                            entry.ty, entry.offset, body.body_range.len()
+                        )));
                     }
+                    body.relocs.push(BodyReloc { entry: *entry, body_offset });
                 }
+            } else if let Some(entry) = entries.first() {
+                return Err(unmapped_reloc("reloc.CODE", entry, "function body"));
             }
         } else if name == "reloc.DATA" || data_ord == Some(*target_sec) {
             linking.has_data_reloc_section = true;
             if let Some(base) = data_start {
                 for entry in entries {
-                    let file_off = base + entry.offset as usize;
-                    if let Some(seg) = data_segments
+                    let file_off = base.checked_add(entry.offset as usize).ok_or_else(|| {
+                        error_fmt(format_args!(
+                            "`reloc.DATA` {:?} offset {} overflows section start {base}",
+                            entry.ty, entry.offset
+                        ))
+                    })?;
+                    let seg = data_segments
                         .iter_mut()
                         .find(|s| s.data_start_in_file <= file_off && file_off < s.range.end)
-                    {
-                        let data_offset = file_off - seg.data_start_in_file;
-                        let extent = entry.ty.extent();
-                        if data_offset + extent > seg.data.len() {
-                            return Err(error_fmt(format_args!(
-                                "`reloc.DATA` {:?} at offset {} (width {extent}) exceeds data segment length {}",
-                                entry.ty, entry.offset, seg.data.len()
-                            )));
-                        }
-                        seg.relocs.push(DataReloc { entry: *entry, data_offset });
+                        .ok_or_else(|| {
+                            unmapped_reloc("reloc.DATA", entry, "data segment payload")
+                        })?;
+                    let data_offset = file_off - seg.data_start_in_file;
+                    let extent = entry.ty.extent();
+                    if data_offset.checked_add(extent).is_none_or(|e| e > seg.data.len()) {
+                        return Err(error_fmt(format_args!(
+                            "`reloc.DATA` {:?} at offset {} (width {extent}) exceeds data segment length {}",
+                            entry.ty, entry.offset, seg.data.len()
+                        )));
                     }
+                    seg.relocs.push(DataReloc { entry: *entry, data_offset });
                 }
+            } else if let Some(entry) = entries.first() {
+                return Err(unmapped_reloc("reloc.DATA", entry, "data segment payload"));
             }
         }
     }
     Ok(())
+}
+
+fn unmapped_reloc(section: &str, entry: &RelocationEntry, target: &str) -> CliError {
+    let (ty, off) = (entry.ty, entry.offset);
+    error_fmt(format_args!("`{section}` {ty:?} at offset {off} falls outside any {target}"))
 }
 
 fn collect_symbol_names(

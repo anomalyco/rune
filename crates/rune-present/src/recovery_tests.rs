@@ -391,7 +391,7 @@ fn in_place_content_changes_emit_damage_and_unsupported_reinsert_removes_stale_l
     )
     .with_structural(StructuralOp::UpdateResourceFences {
         id: RetainedLayerId(1),
-        fences: vec![ResourceFence(2)],
+        fences: std::sync::Arc::from([ResourceFence(2)]),
     });
     let f1 = presenter.apply_patch(p_fence, 0.01).unwrap().unwrap();
     assert_eq!(f1.damage.len(), 1);

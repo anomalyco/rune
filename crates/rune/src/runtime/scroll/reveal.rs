@@ -10,42 +10,8 @@ pub(in crate::runtime) use glide::{
     GlideRevealEffect, GlideRevealEvent, GlideRevealState, step_glide_reveal,
 };
 
-/// One `Tx::scroll_into_view`, `Tx::scroll_center` or `Tx::scroll_center_highlight_*` request.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ScrollReveal {
-    pub scope: Option<String>,
-    pub key: String,
-    /// Optional `TextHighlight` key resolved anywhere inside `key`'s subtree.
-    pub highlight: Option<String>,
-    /// Centre the target vertically rather than scroll it just into view.
-    pub center: bool,
-    /// Skip vertical scrolling when the target is already fully visible inside the viewport.
-    pub unless_visible: bool,
-    /// Glide there on the scroll spring rather than jump.
-    pub animated: bool,
-}
+pub(crate) use rune_el::runtime::scroll_reveal::ScrollReveal;
 
-impl ScrollReveal {
-    pub fn into_view(scope: Option<String>, key: String) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: false, unless_visible: false, animated: false }
-    }
-
-    pub fn center(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: false, animated }
-    }
-
-    pub fn center_unless_visible(scope: Option<String>, key: String, animated: bool) -> Self {
-        ScrollReveal { scope, key, highlight: None, center: true, unless_visible: true, animated }
-    }
-
-    pub fn center_highlight(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: false, animated }
-    }
-
-    pub fn center_highlight_unless_visible(scope: Option<String>, row: String, highlight: String, animated: bool) -> Self {
-        ScrollReveal { scope, key: row, highlight: Some(highlight), center: true, unless_visible: true, animated }
-    }
-}
 
 /// Whether virtual list `list_path` matches a scope prefix `scope` from a key path: exact
 /// path, `/`-aligned encoded path suffix, or keyed-ancestor suffix (skipping unkeyed `#n`
@@ -200,6 +166,7 @@ impl RuntimeCore {
     /// animated virtual reveals jump straight to the glide launch point and refine against exact
     /// measured geometry once the glide enters the destination overscan window (`GlideRevealState`).
     pub(in crate::runtime) fn reveal_row(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, instant: bool, released: &[NodeId]) {
+        self.hydrate_virtual_prefixes_for_reveal(app, r);
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         self.resolve_stale_virtuals_for_reveal(app, scope, key);
         let glide = r.animated && !instant && !self.reduced_motion && !self.settled;
@@ -217,23 +184,28 @@ impl RuntimeCore {
                 && (st.offset - start).abs() > 0.5
             {
                 // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
-                let end = st.offset.clamp(0.0, st.max);
+                let end = scroll_offset::clamp_axis_offset(st.offset, st.max);
                 st.drop_slack_away_from_end(end);
                 let reach = scroll_bottom::GLIDE_REACH * viewport;
                 let before = st.offset;
-                st.offset = start.clamp(end - reach, end + reach);
+                st.offset = if !start.is_finite() { end } else if reach.is_finite() && reach > 0.0 { start.clamp(end - reach, end + reach) } else { start };
                 let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
                 st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
                 st.spring = None;
                 st.moved();
                 if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-                if self.virtual_window_changed() {
+                let needs_window = if self.has_unhydrated_virtual_prefix() {
+                    self.virtual_viewport_uncovered()
+                } else {
+                    self.virtual_window_changed()
+                };
+                if needs_window {
                     self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                 }
             }
         } else if let Some(Was { id, .. }) = was {
             let clamped = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
-                let to = st.offset.clamp(0.0, st.max);
+                let to = scroll_offset::clamp_axis_offset(st.offset, st.max);
                 let moved = (to - st.offset).abs() > 1e-6;
                 if moved {
                     st.offset = to;
@@ -245,11 +217,11 @@ impl RuntimeCore {
                 let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
                 vtx.cold_mut().full_virtual_window = true;
                 self.commit_virtual_scroll(app, &vtx);
-                if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
-                    let max = self.scroll_overflow(i).max(0.0);
+                if let Some(&i) = self.tree.node_index.get(&id) {
+                    let max = super::snap::clamp_max(self.scroll_overflow(i));
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.max = max;
-                        st.offset = st.offset.clamp(0.0, max);
+                        st.offset = scroll_offset::clamp_axis_offset(st.offset, max);
                     }
                 }
             }
@@ -325,7 +297,7 @@ impl RuntimeCore {
     fn try_begin_glide_reveal(&mut self, app: &mut dyn AppDriver, r: &ScrollReveal, released: &[NodeId]) -> bool {
         self.materialize_deferred_for_reveal(r.scope.as_deref(), &r.key, r.highlight.as_deref());
         let Some(g) = self.resolve_reveal_geometry(r) else { return false };
-        if !g.estimated || g.viewport <= 0.0 {
+        if !g.estimated || !g.viewport.is_finite() || g.viewport <= 0.0 {
             return false;
         }
         // Keep another viewport's in-flight glide reveal intact: fall back to synchronous placement.
@@ -337,12 +309,12 @@ impl RuntimeCore {
         };
         let reach = scroll_bottom::GLIDE_REACH * g.viewport;
         let est_end = place(r.center, start, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, g.max);
-        if (est_end - start).abs() <= reach || (est_end - start).abs() <= 0.5 {
+        if !start.is_finite() || !est_end.is_finite() || (est_end - start).abs() <= reach || (est_end - start).abs() <= 0.5 {
             return false;
         }
         let detach = g.stick && released.contains(&g.id);
         let detached = released.contains(&g.id);
-        let laid_max = (g.laid_end - g.viewport).max(0.0);
+        let laid_max = super::snap::clamp_max(g.laid_end - g.viewport);
         let laid_to = place(r.center, start, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
         let at_end = !detach && g.stick && (pinned || est_end >= g.max - 0.5) && laid_to >= laid_max - 0.5;
         let launch = start.clamp(est_end - reach, est_end + reach).clamp(0.0, g.max);
@@ -367,32 +339,31 @@ impl RuntimeCore {
             estimated_end: est_end,
         });
         for effect in effects {
-            if let GlideRevealEffect::Launch { estimated_end, detached } = effect
-                && let Some(st) = self.scroll.scrolls.get_mut(&g.id)
-            {
-                st.max = g.max;
-                if !detach { st.let_down = false; }
-                st.snap.clear_axis(false);
-                let before = st.offset;
-                st.drop_slack_away_from_end(estimated_end.min(launch));
-                st.offset = launch;
-                let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
-                st.mode = st.mode.to_glide(
-                    scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v0.unwrap_or(0.0), estimated_end),
-                    aim,
-                );
-                st.spring = None;
-                st.moved();
-                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-            }
+            let GlideRevealEffect::Launch { estimated_end, detached } = effect else { continue };
+            self.interrupt_scroll_coast(Some((g.id, false)));
+            let Some(st) = self.scroll.scrolls.get_mut(&g.id) else { continue };
+            st.max = g.max;
+            if !detach { st.let_down = false; }
+            st.snap.clear_axis(false);
+            let before = st.offset;
+            st.drop_slack_away_from_end(estimated_end.min(launch));
+            st.offset = launch;
+            let aim = if detached { GlideTo::OffsetDetached(estimated_end) } else { GlideTo::Offset(estimated_end) };
+            st.mode = st.mode.to_glide(
+                scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v0.unwrap_or(0.0), estimated_end),
+                aim,
+            );
+            st.spring = None;
+            st.moved();
+            if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
         }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
             if let Some(&i) = self.tree.node_index.get(&g.id) {
-                let max = self.scroll_overflow(i).max(0.0);
+                let max = super::snap::clamp_max(self.scroll_overflow(i));
                 if let Some(st) = self.scroll.scrolls.get_mut(&g.id) {
                     st.max = max;
-                    st.offset = st.offset.clamp(0.0, max);
+                    st.offset = scroll_offset::clamp_axis_offset(st.offset, max);
                     if let ScrollMode::Glide { v, to, direct, .. } = st.mode
                         && let Some(aim) = to.offset()
                         && aim > max
@@ -482,7 +453,7 @@ impl RuntimeCore {
                         if self.virtual_window_changed() {
                             self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
                             if let Some(&i) = self.tree.node_index.get(&id) {
-                                let max = self.scroll_overflow(i).max(0.0);
+                                let max = super::snap::clamp_max(self.scroll_overflow(i));
                                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                                     st.max = max;
                                     st.offset = st.offset.clamp(0.0, max);
@@ -590,7 +561,7 @@ impl RuntimeCore {
         let vis_cover = (cover - top_inset).max(0.0);
         let top_shift = top_inset + vis_cover;
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
-        let max = self.scroll_overflow(s_idx).max(0.0);
+        let max = super::snap::clamp_max(self.scroll_overflow(s_idx));
         Some(RevealGeometry {
             path,
             id,
@@ -617,22 +588,27 @@ impl RuntimeCore {
         let (scope, key, highlight, center) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref(), r.center);
         let Some(g) = self.resolve_reveal_geometry(r) else { return (false, None) };
         let detach = g.stick && released.contains(&g.id);
-        let (was, cur, pinned) = {
+        {
             let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
-            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
             scroll.max = g.max;
             // Only test visibility on the initial mounted placement so an unmounted row temporarily
             // brought into view on pass 0 is still centred on its measured highlight in pass 1.
-            // Check before `scroll.halt()` so an already-visible `unless_visible` reveal never
-            // kills an active momentum coast or glide.
+            // Check before interrupting coast or halting so an already-visible `unless_visible`
+            // reveal never kills an active momentum coast or glide.
             if r.unless_visible && first && !g.estimated {
                 let reveal_to = scroll_edge::reveal(scroll.offset, g.top, g.height, g.vis_viewport, g.margin).clamp(0.0, scroll.max);
                 if (reveal_to - scroll.offset).abs() <= 0.5 {
+                    let was = Some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
                     if detach { scroll.release_pin(); }
                     self.scroll.requests.step(requests::Event::Stop { viewport: &g.path });
                     return (false, was);
                 }
             }
+        }
+        if first { self.interrupt_scroll_coast(Some((g.id, false))); }
+        let (was, cur, pinned) = {
+            let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) else { return (false, None) };
+            let was = first.then_some(Was { id: g.id, offset: scroll.offset, glide: scroll.glide(), viewport: g.viewport });
             if first {
                 if detach { scroll.release_pin(); } else { scroll.halt(); }
                 if !detach { scroll.let_down = false; }
@@ -656,7 +632,7 @@ impl RuntimeCore {
         } else {
             cur
         };
-        let laid_max = (g.laid_end - g.viewport).max(0.0);
+        let laid_max = super::snap::clamp_max(g.laid_end - g.viewport);
         let laid_to = place(center, cur, g.laid_top, g.laid_h, g.vis_viewport, g.margin).clamp(0.0, laid_max);
         let at_end = !detach && g.stick && (pinned || offset >= g.max - 0.5) && laid_to >= laid_max - 0.5;
         let effects = self.scroll.requests.step(requests::Event::Place { first, scope, key, highlight,
@@ -680,15 +656,19 @@ impl RuntimeCore {
                 return (false, was);
             }
         }
-        let window = if first || g.estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
+        let window = if g.estimated || (first && !self.has_unhydrated_virtual_prefix()) {
+            self.virtual_window_changed()
+        } else {
+            self.virtual_viewport_uncovered()
+        };
         if window {
             let mut vtx = Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() };
             if full_window { vtx.cold_mut().full_virtual_window = true; }
             self.commit_virtual_scroll(app, &vtx);
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
-            if let Some(i) = self.tree.nodes.iter().position(|n| n.id == g.id) {
-                let max = self.scroll_overflow(i).max(0.0);
+            if let Some(&i) = self.tree.node_index.get(&g.id) {
+                let max = super::snap::clamp_max(self.scroll_overflow(i));
                 if let Some(scroll) = self.scroll.scrolls.get_mut(&g.id) {
                     scroll.max = max;
                     scroll.drop_slack_away_from_end(scroll.offset);
@@ -704,13 +684,40 @@ impl RuntimeCore {
 impl RuntimeCore {
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
-    pub(super) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
+    pub(in crate::runtime) fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {
         if key.is_empty() || self.commit.virtuals.is_empty() {
             return None;
         }
-        let lists: Vec<(&str, &VirtualList)> = self.tree.nodes.iter()
-            .filter_map(|n| Some((n.path.as_str(), self.commit.virtuals.get(n.path.as_str())?)))
-            .collect();
+        const INLINE: usize = 8;
+        if self.commit.virtuals.len() <= INLINE {
+            let first = self.commit.virtuals.values().next()?;
+            let mut indexed: [(usize, &str, &VirtualList); INLINE] = [(0, "", first); INLINE];
+            let mut len = 0usize;
+            for (path, list) in &self.commit.virtuals {
+                if let Some(idx) = self.tree.find_path(path.as_str(), |_| true) {
+                    indexed[len] = (idx, path.as_str(), list);
+                    len += 1;
+                }
+            }
+            if len == 0 {
+                return None;
+            }
+            indexed[..len].sort_unstable_by_key(|&(idx, _, _)| idx);
+            let mut lists: [(&str, &VirtualList); INLINE] = [("", indexed[0].2); INLINE];
+            for k in 0..len {
+                lists[k] = (indexed[k].1, indexed[k].2);
+            }
+            let (list_idx, row_idx) = resolve_virtual_row_in(&lists[..len], scope, key)?;
+            return Some((lists[list_idx].1, row_idx));
+        }
+        let mut indexed: Vec<(usize, &str, &VirtualList)> = Vec::with_capacity(self.commit.virtuals.len());
+        for (path, list) in &self.commit.virtuals {
+            if let Some(idx) = self.tree.find_path(path.as_str(), |_| true) {
+                indexed.push((idx, path.as_str(), list));
+            }
+        }
+        indexed.sort_unstable_by_key(|&(idx, _, _)| idx);
+        let lists: Vec<(&str, &VirtualList)> = indexed.iter().map(|&(_, p, l)| (p, l)).collect();
         let (list_idx, row_idx) = resolve_virtual_row_in(&lists, scope, key)?;
         Some((lists[list_idx].1, row_idx))
     }

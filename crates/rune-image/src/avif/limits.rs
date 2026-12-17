@@ -206,7 +206,7 @@ fn parse_meta(data: &[u8]) -> Result<Meta<'_>, ImageError> {
                     1 => usize::try_from(read_u32(&mut d)?).map_err(|_| invalid("iinf count overflow"))?,
                     _ => return Err(invalid("unsupported iinf version")),
                 };
-                // Each infe v2/v3 entry is at least 20 bytes; reject inflated counts before avif-parse allocates.
+                // Each infe v2/v3 entry is at least 20 bytes; reject inflated counts before parsing child entries.
                 if count > d.len() / 12 { return Err(invalid("iinf entry count exceeds box size")); }
             }
             b"iloc" => {

@@ -6,6 +6,7 @@ use super::state::{LayerEvent, step_layer};
 use super::{Native, Screen, clip_time, still, vsync};
 use crate::lock::lock;
 use crate::native_surface::{NativeSurface, Orient};
+use crate::video::phases::sanitize_non_neg;
 use crate::video::{Kind, MediaSource, Meta, Shared, VirtualFrameRequest, VirtualPicture, playback_enabled};
 use rune_core::time::Instant;
 use std::sync::Arc;
@@ -187,8 +188,11 @@ pub(in crate::video) fn live_time(shared: &Shared, _: bool) -> Option<f64> {
         return None;
     }
     let clock = native.clock.get()?;
-    let duration = native.facts.map(|f| f.meta.duration).filter(|d| *d > 0.0)?;
-    Some(clock.position(rune_core::time::now()).rem_euclid(duration))
+    let pos = sanitize_non_neg(clock.position(rune_core::time::now()));
+    Some(match native.facts.and_then(|f| f.meta.known_duration()) {
+        Some(duration) => pos.rem_euclid(duration).min(duration),
+        None => pos,
+    })
 }
 
 /// When the frame that draws the clip next should come; None while nothing is due.

@@ -93,12 +93,12 @@ impl CaretFingerprint {
     }
 
     /// Fingerprint for a collapsed `El::caret_browsing(true)` caret.
-    pub(crate) fn for_browse(node: NodeId, byte: usize, affinity: parley::Affinity) -> Self {
+    pub(crate) fn for_browse(node: NodeId, byte: usize, affinity: crate::text::Affinity) -> Self {
         Self {
             node,
             anchor: byte,
             focus: byte,
-            upstream: matches!(affinity, parley::Affinity::Upstream),
+            upstream: matches!(affinity, crate::text::Affinity::Upstream),
             text_len: 0,
             around_hash: 0,
             extra_hash: 0,

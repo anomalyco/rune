@@ -86,10 +86,10 @@ fn inline_and_island_resolve_web_start_and_in_place_canvas_policy() {
         assert!(!hide_host_canvas_for_underlay(WebStart::GpuFirst, embedded));
     }
 
-    // CpuOnly never caps boot DPR and never takes a pending GPU.
+    // CpuOnly uses the permanent CPU cap (never the temporary boot cap) and never takes a pending GPU.
     let reason = CpuReason::for_start(WebStart::CpuOnly);
     assert_eq!(reason, CpuReason::CpuOnly);
-    assert!(!cpu_reason_caps_boot_dpr(reason));
+    assert_eq!(CpuBackingCap::for_reason(reason), CpuBackingCap::Permanent);
     assert!(!can_take_pending_gpu(true, false, WebStart::CpuOnly, WebDrawMode::Cpu(reason), false));
     assert!(!can_take_pending_gpu(false, true, WebStart::CpuOnly, WebDrawMode::Cpu(reason), false));
 }
@@ -263,9 +263,9 @@ fn inline_cpu_only_resize_dpr_partial_dirty_transparent_and_unmount_cycle() {
                  has_strip: &mut bool,
                  buffer: &mut Vec<u8>,
                  target: (u32, u32)| {
-        let cap_boot = cpu_reason_caps_boot_dpr(CpuReason::CpuOnly);
-        assert!(!cap_boot);
-        let backing_scale = cpu_backing_scale_for_size(target, rt.core().env.scale, cap_boot);
+        let cap = CpuBackingCap::for_reason(CpuReason::CpuOnly);
+        assert_eq!(cap, CpuBackingCap::Permanent);
+        let backing_scale = cpu_backing_scale_for_size(target, rt.core().env.scale, cap);
         assert_eq!(backing_scale, rt.core().env.scale);
         let prep = plan_cpu_backing_prep_with_dom(*size, *dom_size, target, *has_strip);
         if prep == CpuBackingPrep::ResizeAndReset {
@@ -284,10 +284,9 @@ fn inline_cpu_only_resize_dpr_partial_dirty_transparent_and_unmount_cycle() {
             .backdrop_filters(core.backdrop_filters())
             .lcd(false);
         let painted = painter.paint(&scene, &mut Target::new(buffer, target.0, target.1)).expect("inline CPU paint");
-        let plan = painter.upload_plan(&painted, target);
-        // Transparent inline canvases skip opaque drawImage self-blits and upload present_rects.
-        let uploads: Vec<_> = plan
-            .present_rects
+        // Web CPU canvases always upload painted.rects directly without canvas self-blits.
+        let uploads: Vec<_> = painted
+            .rects
             .iter()
             .flat_map(|&r| dirty_rect_strip_slices(target.0, target.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
             .collect();

@@ -3,7 +3,7 @@
 //! Run on Windows with:
 //! `cargo test -p rune-gpu --features direct-dx12 --test dx12_backend`
 
-#![cfg(all(target_os = "windows", feature = "direct-dx12"))]
+#![cfg(all(target_os = "windows", not(feature = "test-gpu-noop")))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,14 +29,43 @@ use rune_gpu::dx12::{
     Dx12VertexState, ensure_factory_has_adapter_luid, map_surface_color_space,
     supports_d3d12_placed_suballocation, swapchain_flags,
 };
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D12::{
+use rune_win32::Win32::Foundation::LUID;
+use rune_gpu::win_com::{
     D3D12_RESOURCE_HEAP_TIER_1, D3D12_RESOURCE_HEAP_TIER_2, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_PRESENT, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
 };
-use windows::Win32::Graphics::Dxgi::{
-    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-};
+
+fn render_file(rel: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-render").join(rel))
+        .unwrap_or_else(|e| panic!("read {rel}: {e}"))
+        .replace("\r\n", "\n")
+}
+
+fn assemble_uber_wgsl() -> (String, String, String) {
+    let clip = render_file("src/shaders/clip.wgsl");
+    let shader = render_file("src/shaders/shader.wgsl");
+    let outline = render_file("src/shaders/outline.wgsl");
+    let variant_rs = render_file("src/variant.rs");
+    let classic = format!("{clip}\n{shader}");
+    let glyph_anchor = "        if i.uv.z > 0.0 || rotated {";
+    let outline_branch = "        if i.radii.w > 0.0 {\n            cov = outline_glyph(i, screen);\n        } else if i.radii.x > 0.5 && !(i.uv.z > 0.0 || rotated) {\n            cov = lcd_mask(i, screen);\n        } else if i.uv.z > 0.0 || rotated {";
+    let windfoil = format!("{clip}\n{}\n{outline}", shader.replacen(glyph_anchor, outline_branch, 1));
+    let dual_entry = variant_rs
+        .split_once("pub const DUAL_ENTRY: &str = r#\"")
+        .and_then(|(_, r)| r.split_once("\"#"))
+        .expect("DUAL_ENTRY in variant.rs")
+        .0;
+    let dual_body = windfoil
+        .replacen(
+            "@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {",
+            "fn fs_premul(i: Out) -> vec4<f32> {",
+            1,
+        )
+        .replacen("const OUTLINE_SUBPIXEL: bool = false;", "const OUTLINE_SUBPIXEL: bool = true;", 1);
+    let dual = format!("enable dual_source_blending;\n{dual_body}\n{dual_entry}");
+    (classic, windfoil, dual)
+}
 
 fn dxbc_path(name: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -380,10 +409,21 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
         })
         .expect("create uber root signature");
 
-    let uber_vs_bytes = std::fs::read(dxbc_path("uber.vs.dxbc")).expect("read uber.vs.dxbc");
+    let (classic_wgsl, windfoil_wgsl, dual_wgsl) = assemble_uber_wgsl();
+    let pin = |base: &str, kind: u32| {
+        base.replacen("const PINNED_KIND: f32 = -1.0;", &format!("const PINNED_KIND: f32 = {kind}.0;"), 1)
+    };
+    // Flat-core shaders resolve immediately; full uber archive stays unloaded until registered.
+    let rect_fast_wgsl = render_file("src/shaders/rect_fast.wgsl");
+    assert!(rune_gpu::lookup_builtin_dxbc(&rect_fast_wgsl, "vs").is_some(), "rect_fast:vs in flat core");
+    assert!(rune_gpu::lookup_builtin_dxbc(&rect_fast_wgsl, "fs").is_some(), "rect_fast:fs in flat core");
+    assert!(rune_gpu::lookup_builtin_dxbc(&windfoil_wgsl, "fs").is_none(), "uber:fs stays lazy before register_uber_shader_library");
+    rune_gpu::register_uber_shader_library();
+
+    let uber_vs_bytes = rune_gpu::lookup_builtin_dxbc(&windfoil_wgsl, "vs").expect("lookup uber.vs in uber_dx12.dxbc");
     let uber_vs = device
-        .create_shader_dxbc(Some("uber.vs"), &uber_vs_bytes)
-        .expect("load uber.vs.dxbc");
+        .create_shader_dxbc(Some("uber.vs"), uber_vs_bytes)
+        .expect("load uber.vs from uber_dx12.dxbc");
 
     let vertex_layout = VertexBufferLayout {
         array_stride: 128,
@@ -391,16 +431,25 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
         attributes: &UBER_VERTEX_ATTRS,
     };
 
-    for fs_name in [
-        "uber.fs.dxbc",
-        "uber.fs-k0.dxbc",
-        "uber.fs-k1.dxbc",
-        "uber.fs-k2.dxbc",
-        "uber.fs-k6.dxbc",
-        "uber.fs-k7.dxbc",
-        "uber.fs-k8.dxbc",
+    let pin_k0 = pin(&classic_wgsl, 0);
+    let pin_k1 = pin(&classic_wgsl, 1);
+    let pin_k2 = pin(&windfoil_wgsl, 2);
+    let pin_k6 = pin(&windfoil_wgsl, 6);
+    let pin_k2_atlas = pin(&classic_wgsl, 2);
+    let pin_k7 = pin(&classic_wgsl, 7);
+    let pin_k8 = pin(&classic_wgsl, 8);
+    for (fs_name, wgsl_src) in [
+        ("uber.fs", windfoil_wgsl.as_str()),
+        ("uber.fs-k0", pin_k0.as_str()),
+        ("uber.fs-k1", pin_k1.as_str()),
+        ("uber.fs-k2", pin_k2.as_str()),
+        ("uber.fs-k6", pin_k6.as_str()),
+        ("uber.fs-k2-atlas", pin_k2_atlas.as_str()),
+        ("uber.fs-k7", pin_k7.as_str()),
+        ("uber.fs-k8", pin_k8.as_str()),
     ] {
-        let fs_bytes = std::fs::read(dxbc_path(fs_name)).expect("read fs dxbc");
+        let fs_bytes = rune_gpu::lookup_builtin_dxbc(wgsl_src, "fs")
+            .unwrap_or_else(|| panic!("lookup {fs_name} in uber_dx12.dxbc"));
         let fs_mod = device
             .create_shader_dxbc(Some(fs_name), &fs_bytes)
             .expect("load fs dxbc");
@@ -412,6 +461,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                     module: &uber_vs,
                     entry_point: "vs",
                     buffers: &[Some(vertex_layout.clone())],
+                    constants: &[],
                 },
                 primitive: PrimitiveState {
                     topology: PrimitiveTopology::TriangleStrip,
@@ -432,6 +482,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: ColorWrites::ALL,
                     })],
+                    constants: &[],
                 }),
             })
             .unwrap_or_else(|e| panic!("CreateGraphicsPipelineState failed for {fs_name}: {e}"));
@@ -439,8 +490,8 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
 
     // 2. Verify dual-source blending (`uber.vs-dual.dxbc` + `uber.fs-dual.dxbc`) across 4 concurrent
     //    threads exercising `DX12_PSO_LOCK`!
-    let dual_vs_bytes = Arc::new(std::fs::read(dxbc_path("uber.vs-dual.dxbc")).expect("read dual vs"));
-    let dual_fs_bytes = Arc::new(std::fs::read(dxbc_path("uber.fs-dual.dxbc")).expect("read dual fs"));
+    let dual_vs_bytes = Arc::new(rune_gpu::lookup_builtin_dxbc(&dual_wgsl, "vs").expect("lookup dual vs").to_vec());
+    let dual_fs_bytes = Arc::new(rune_gpu::lookup_builtin_dxbc(&dual_wgsl, "fs").expect("lookup dual fs").to_vec());
     let mut handles = Vec::new();
     for t in 0..4 {
         let dev = device.clone();
@@ -473,6 +524,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         step_mode: VertexStepMode::Instance,
                         attributes: &UBER_VERTEX_ATTRS,
                     })],
+                    constants: &[],
                 },
                 primitive: PrimitiveState {
                     topology: PrimitiveTopology::TriangleStrip,
@@ -488,6 +540,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                         blend: Some(dual_blend),
                         write_mask: ColorWrites::ALL,
                     })],
+                    constants: &[],
                 }),
             })
             .expect("concurrent dual-source PSO creation must succeed")
@@ -539,6 +592,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                 module: &alpha_vs,
                 entry_point: "vs",
                 buffers: &[],
+                constants: &[],
             },
             primitive: PrimitiveState {
                 topology: PrimitiveTopology::TriangleList,
@@ -554,6 +608,7 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
                     blend: None,
                     write_mask: ColorWrites::ALL,
                 })],
+                constants: &[],
             }),
         })
         .expect("create alpha PSO");
@@ -835,7 +890,7 @@ fn concurrent_submits_early_drop_retention_and_upload_slice_pinning() {
             drop(buf);
             dev.poll(PollType::wait_indefinitely()).expect("mt poll");
             rb.map_async(MapMode::Read, 0..256, |r| assert!(r.is_ok()));
-            dev.poll(PollType::Poll).expect("mt poll map");
+            dev.poll(PollType::wait_indefinitely()).expect("mt poll map");
             let view = rb.get_mapped_range(0..256).expect("mt view");
             assert_eq!(&*view, payload.as_slice());
             drop(view);

@@ -1,0 +1,30 @@
+use std::ffi::OsStr;
+use std::path::Path;
+pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
+
+
+#[inline(always)]
+pub fn open_path(_path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    Err(OpenPathError::Unsupported)
+}
+
+#[inline(always)]
+pub fn reveal_path(_path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    Err(OpenPathError::Unsupported)
+}
+
+#[inline(always)]
+pub fn open_paths_with(
+    _application: impl AsRef<OsStr>,
+    _paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<(), OpenPathError> {
+    Err(OpenPathError::Unsupported)
+}
+
+impl crate::runtime::RuntimeCore {
+    #[inline(always)]
+    pub(crate) fn open_paths(&mut self, _requests: Vec<PathRequest>) {}
+
+    #[inline(always)]
+    pub(crate) fn open_paths_with(&mut self, _requests: Vec<OpenWithRequest>) {}
+}

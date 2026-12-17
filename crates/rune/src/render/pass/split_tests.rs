@@ -419,11 +419,7 @@ fn gpu_transparent_swapchain_configured_target_splits_and_blurs_in_whole_frames_
         (readback.read(device), last_copy_for(&renderer, target_format))
     };
 
-    let supports_view_formats = gpu
-        .adapter
-        .get_downlevel_capabilities()
-        .flags
-        .contains(rune_gpu::DownlevelFlags::VIEW_FORMATS);
+    let supports_view_formats = true;
     let mut cases: Vec<(&str, &rune_gpu::SurfaceConfiguration)> = vec![("direct Rgba8Unorm", &cfg_direct)];
     if supports_view_formats {
         cases.push(("sRGB view_formats", &cfg_srgb_view));

@@ -292,6 +292,7 @@ impl RuntimeCore {
     pub fn help_tooltip(&self) -> Option<(&str, [f32; 4])> { self.pointer.help_tooltip() }
 
     /// Whether the currently open tooltip belongs to a secure element or secure container.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn help_tooltip_is_secure(&self) -> bool {
         self.pointer
@@ -305,6 +306,14 @@ impl RuntimeCore {
     pub(in crate::runtime) fn tooltip_waiting(&self) -> bool {
         let fade = if self.reduced_motion { [0.0; 2] } else { self.help_look().fade };
         self.pointer.tooltip_waiting(self.clock, fade)
+    }
+
+    /// Whether a Rune-drawn tooltip is actively fading in or out and needs display-rate frames.
+    #[inline]
+    pub(crate) fn tooltip_fading(&self) -> bool {
+        !self.reduced_motion
+            && !self.pointer.native_help(self.commit.defaults.help.is_some())
+            && self.pointer.tooltip_fading(self.clock, self.help_look().fade)
     }
 
     /// The open and skip delays for `node` (and `link`), honouring `El::help_delay` / `TextHelp::delay` when set.

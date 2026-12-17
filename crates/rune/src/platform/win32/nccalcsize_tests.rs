@@ -1,5 +1,5 @@
-use windows_sys::Win32::Foundation::{LPARAM, RECT};
-use windows_sys::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WINDOWPOS};
+use rune_win32::Win32::Foundation::{LPARAM, RECT};
+use rune_win32::Win32::UI::WindowsAndMessaging::{NCCALCSIZE_PARAMS, WINDOWPOS};
 
 use super::{NcCalcRect, NcCalcSize, valid_rects};
 
@@ -23,7 +23,7 @@ fn params(rgrc: [RECT; 3]) -> NCCALCSIZE_PARAMS {
     }
 }
 
-/// What `DefSubclassProc` does to the buffer: the next procedure derives its own pointer from
+/// What `RuneWndProc` does to the buffer: the next procedure derives its own pointer from
 /// `lParam` and writes the client rect in `rgrc[0]` while the handler's handle stays alive.
 fn forward(lparam: LPARAM, client: RECT) {
     let theirs = std::ptr::with_exposed_provenance_mut::<NCCALCSIZE_PARAMS>(lparam as usize);
@@ -144,7 +144,7 @@ fn valid_rects_without_overlap_copy_nothing() {
     assert_eq!(key(src), [10, 10, 10, 10]);
 }
 
-/// What `DefSubclassProc` does to the `WM_NCCALCSIZE` (`wParam == 0`) buffer: the next procedure
+/// What `RuneWndProc` does to the `WM_NCCALCSIZE` (`wParam == 0`) buffer: the next procedure
 /// derives its own pointer from `lParam` and writes the client rect while the handler's handle
 /// stays alive.
 fn forward_rect(lparam: LPARAM, client: RECT) {

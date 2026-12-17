@@ -91,6 +91,27 @@ impl Gpu {
         }
     }
 
+    /// Evaluates any installed app-level adapter selector strictly OUTSIDE `GPU_INIT` so a user
+    /// callback that calls [`crate::gpu_adapters`] re-entrantly can never deadlock.
+    ///
+    /// Returns `Some(choice)` unconditionally (including `Some(None)` when no selector is
+    /// installed or `WGPU_ADAPTER_NAME` overrides it) so a selector installed concurrently on
+    /// another thread can never execute while `GPU_INIT` is held.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn evaluate_app_selector_unlocked(instance: &rune_gpu::Instance) -> Option<Option<usize>> {
+        if rune_core::env::var("WGPU_ADAPTER_NAME").is_some() {
+            return Some(None);
+        }
+        let Some(selector) = crate::gpu::selector::current() else {
+            return Some(None);
+        };
+        let infos = {
+            let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+            crate::gpu::pick::enumerate_adapter_infos(instance)
+        };
+        Some(selector(&infos))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn try_picked_once(
         instance: rune_gpu::Instance,
@@ -100,6 +121,7 @@ impl Gpu {
         presented: bool,
         hardware_only: bool,
     ) -> Result<Gpu, DisplayDeviceError> {
+        let app_choice = Self::evaluate_app_selector_unlocked(&instance);
         let mut pending = Vec::new();
         let mut report_pick_failure = false;
         let result = {
@@ -111,6 +133,7 @@ impl Gpu {
                 translucent,
                 presented,
                 hardware_only,
+                app_choice,
                 &mut pending,
                 &mut report_pick_failure,
             )
@@ -133,6 +156,7 @@ impl Gpu {
         translucent: bool,
         presented: bool,
         hardware_only: bool,
+        app_choice: Option<Option<usize>>,
         pending: &mut Vec<(rune_core::diagnostic::DiagnosticCode, String)>,
         report_pick_failure: &mut bool,
     ) -> Result<Gpu, DisplayDeviceError> {
@@ -140,7 +164,7 @@ impl Gpu {
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
         #[cfg(feature = "media")] crate::native_surface::release_removed_device();
-        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
+        let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only, app_choice) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
                 return Err(DisplayDeviceError::NoHardwareAdapter(msg));
@@ -351,7 +375,7 @@ impl Gpu {
     }
 
     /// Chooses `wgpu::Limits` for a browser WebGL2 adapter, applying any `set_gpu_limits` modifier.
-    #[cfg_attr(not(any(all(target_arch = "wasm32", feature = "webgl"), test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn webgl2_required_limits_for(adapter_limits: &rune_gpu::Limits, required_features: rune_gpu::Features) -> rune_gpu::Limits {
         let base = rune_gpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
@@ -372,6 +396,7 @@ impl Gpu {
     fn default_optional_features(wanted: rune_gpu::Features) -> rune_gpu::Features {
         // Dual-source blending is for subpixel text (`FontSmoothing::WindfoilRgb`, `ClearType`).
         let features = rune_gpu::Features::TIMESTAMP_QUERY
+            | rune_gpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
             | rune_gpu::Features::DUAL_SOURCE_BLENDING
             | rune_gpu::Features::TEXTURE_COMPRESSION_BC
             | rune_gpu::Features::TEXTURE_COMPRESSION_ASTC
@@ -383,9 +408,6 @@ impl Gpu {
         // Linux Vulkan 1.1+ dmabuf imports for biplanar `NV12` / `P010` video surfaces.
         #[cfg(all(feature = "media", target_os = "linux"))]
         let features = features | rune_gpu::Features::TEXTURE_FORMAT_NV12 | rune_gpu::Features::TEXTURE_FORMAT_P010;
-        // Precompiled uber shaders: a metallib on macOS, DXBC on Windows.
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        let features = features | rune_gpu::Features::PASSTHROUGH_SHADERS;
         #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
         let features = features | rune_gpu::Features::PIPELINE_CACHE;
         features
@@ -423,10 +445,17 @@ impl Gpu {
         instance: &rune_gpu::Instance, surface: Option<&rune_gpu::Surface<'_>>,
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
     ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+        let app_choice = Self::evaluate_app_selector_unlocked(instance);
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "media")] crate::native_surface::release_removed_device();
-        let pick = crate::gpu::pick::pick_quiet(instance, surface, false)
-            .map_err(|message| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
+        let pick = crate::gpu::pick::pick_quiet_with_requirement_and_choice(
+            instance,
+            surface,
+            false,
+            false,
+            app_choice,
+        )
+        .map_err(|err| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message: err.into_message() })?;
         let policy = policy_override.unwrap_or_else(|| pick.policy());
         let compositor = pick.compositor().map(str::to_owned);
         crate::marks::mark("gpu.adapter");

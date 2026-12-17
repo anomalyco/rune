@@ -1,6 +1,8 @@
 //! Action-pass application for text selection drops (same-field, cross-field, OS move completion,
 //! and external OS text drops into editable `text_input` fields).
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::super::click::{SavedEditOverrides, StateOverrideGuard, ViewEditOverrides};
 use super::{RuntimeCore, TextDragDrop};
 use crate::Tx;
@@ -86,7 +88,7 @@ impl RuntimeCore {
             && access(app.states())
                 .is_some_and(|e| before_fp != Some(e.text_fingerprint()))
         {
-            change(app.states(), tx);
+            tx.with_input_cause(crate::InputCause::Drop, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) {
                 edit.mark_edited();
             }

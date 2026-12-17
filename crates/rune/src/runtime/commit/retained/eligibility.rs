@@ -262,12 +262,15 @@ pub(super) fn move_slice_preserving_inputs(
     let start = range.start;
     let len = range.len();
     let new_start = nodes.len();
+    taffy.reuse_slots_iter(
+        old_nodes[start..start + len].iter().map(|n| n.taffy),
+        new_start as u32,
+    );
     let mut has_input = false;
     for (k, old_idx) in range.enumerate() {
         let new_idx = new_start + k;
         old_to_new[old_idx] = new_idx as u32;
         let slot = &mut old_nodes[old_idx];
-        taffy.reuse_slot(slot.taffy, new_idx as u32);
         let old_parent = slot.parent();
         let n = if slot.input.is_some() {
             has_input = true;
@@ -291,7 +294,7 @@ pub(super) fn move_slice_preserving_inputs(
             copy.clear_run_layout();
             copy
         } else {
-            let mut moved = if slot.has_table_overflow() || slot.glide_layout().is_some() {
+            let mut moved = if slot.has_table_overflow() {
                 has_input = true;
                 Node::clone_moved(slot)
             } else {

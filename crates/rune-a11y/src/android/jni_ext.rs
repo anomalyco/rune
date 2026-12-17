@@ -1,4 +1,4 @@
-//! Minimal raw `jni-sys` wrapper for the Android accessibility bridge.
+//! Minimal raw `rune_core::android_ffi` wrapper for the Android accessibility bridge.
 //!
 //! Every JNI call checks and clears pending Java exceptions via `ExceptionCheck` /
 //! `ExceptionClear` so a thrown Java exception never triggers ART CheckJNI aborts on
@@ -13,7 +13,7 @@ use core::marker::PhantomData;
 use core::ptr;
 use std::sync::OnceLock;
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jclass, jfieldID, jfloat, jint, jintArray, jmethodID,
     jobject, jsize, jvalue,
 };

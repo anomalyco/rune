@@ -9,7 +9,6 @@
 //! Previews paint at the end of `RuntimeCore::build()` (after all tree layers and tooltips) without
 //! registering pointer/drop/wheel/help hits, invalidating `PaintKeep`, or mutating the live tree.
 
-use taffy::util::MaybeResolve;
 
 use super::*;
 use crate::app_drag::{ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY, PreviewBuildFn};
@@ -87,8 +86,8 @@ impl std::fmt::Debug for PreparedDragPreview {
 /// `Length` untouched. Returns `(resolved, was_auto)`.
 fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
     if d.is_auto() { return (d, true); }
-    if d.maybe_resolve(None, |_, _| 0.0).is_some() { return (d, false); }
-    if source_dim > 0.0 && let Some(px) = d.maybe_resolve(Some(source_dim), |_, _| 0.0) {
+    if d.maybe_resolve(None).is_some() { return (d, false); }
+    if source_dim > 0.0 && let Some(px) = d.maybe_resolve(Some(source_dim)) {
         return (length(px), false);
     }
     (auto(), true)
@@ -136,7 +135,7 @@ fn clone_visual_node(
             r.retired_size_frac = 0;
             (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
             (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
-            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow) = (None, None, None);
+            (r.motion_overflow, r.hover_within_overflow, r.inset_overflow, r.lang_overflow) = (None, None, None, None);
         }
     }
     let mut node_flags = types::NodeFlags::default();
@@ -182,7 +181,7 @@ fn clone_visual_node(
         vis_flags: old.vis_flags, layout_flags: old.layout_flags,
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::NONE_MOTION,
-        inset_idx: types::NodeTables::ZERO_INSET,
+        inset_idx: types::NodeTables::ZERO_INSET, lang_idx: types::NodeTables::NO_LANG,
     };
     preview_tables.set_node_inset(&mut node, inset);
     node
@@ -319,7 +318,7 @@ impl RuntimeCore {
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
         for _ in 0..3 {
-            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing) { break; }
+            if !inline::measure_auto_line_widgets_mut(&mut taffy, &mut nodes, &tables, &mut self.text, scale, &trailing, None) { break; }
             text_layout::compute_layout_with_trailing(&mut taffy, root_id, solve_room, &nodes, &tables, &mut self.text, scale, &trailing);
         }
 
@@ -501,6 +500,8 @@ impl RuntimeCore {
 
     /// Paints the active in-app drag preview above the entire tree at the current pointer
     /// position, without registering hits or touching `PaintKeep`.
+    #[cold]
+    #[inline(never)]
     pub(super) fn paint_app_drag_preview(&mut self) {
         let Some(active) = crate::app_drag::peek_global() else { self.pointer.app_drag.preview.clear_drawn(); return; };
         let Some((px, py)) = self.app_drag_window_pointer() else { self.pointer.app_drag.preview.clear_drawn(); return; };
@@ -589,6 +590,7 @@ impl RuntimeCore {
             if self.instances.len() < before {
                 self.paint.shift_selection_rect_indices_signed(outer_start + 1, -1);
                 crate::runtime::paint::slots::shift_effect_backdrops_folded(&mut self.paint.effect_backdrops, outer_start);
+                crate::runtime::paint::slots::shift_backdrop_filters_folded(&mut self.paint.backdrop_filters, &self.instances, outer_start);
             }
         }
 
@@ -699,7 +701,7 @@ impl RuntimeCore {
             let (w, h) = ((r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0));
 
             let turn_pivot = pose::turn_pivot(None, n.vis.origin, rect_pt, centre_to, s);
-            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s);
+            let own_turn = resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, None, turn_pivot, sc * s);
             let (node_turn, turn_index) = if pmod.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
@@ -734,7 +736,7 @@ impl RuntimeCore {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
                 mut hit_fade, mut hit_origin, primitive_start, surface_start, own_round, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
-                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
+                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold_buf: Some(&pcold), r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
                 dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, gpu_presence_k: None, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
@@ -747,7 +749,7 @@ impl RuntimeCore {
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
             let (faded_slot, text_start, border_inset) = if painted {
                 self.paint_node_box(primitives::NodePaint {
-                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
+                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: Some(&pcold), r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     baked_stroke_scale: baked_stroke_scales.get(i).copied().unwrap_or(1.0),
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
@@ -765,15 +767,10 @@ impl RuntimeCore {
             if (eff_brightness - 1.0).abs() > 1e-6 { blend::apply_instances_brightness(&mut self.instances[first_instance..], eff_brightness, self.paint.srgb_blend); }
             if let Some(matrix) = eff_color_matrix { blend::apply_instances_color_matrix(&mut self.instances[first_instance..], matrix, self.paint.srgb_blend); }
             let packed_fade = crate::render::pack_fade(fade, fade_origin, clip);
-            for instance in &mut self.instances[first_instance..] {
-                instance.fade = if instance.clip == clip { packed_fade } else { crate::render::pack_fade(fade, fade_origin, instance.clip) };
-            }
+            for inst in &mut self.instances[first_instance..] { inst.fade = if inst.clip == clip { packed_fade } else { crate::render::pack_fade(fade, fade_origin, inst.clip) }; }
             self.clip_text_instances(i, text_start, (r, r_exact), sc, clip, fade, fade_origin);
-            paint_content::clip::apply_node_rounded_clip(
-                &mut self.instances[primitive_start..], &mut self.surfaces[surface_start..],
-                clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)),
-            );
-            if let Some(at) = faded_slot { for instance in &mut self.instances[at..at + 2] { instance.fade = [0; 4]; } }
+            paint_content::clip::apply_node_rounded_clip(&mut self.instances[primitive_start..], &mut self.surfaces[surface_start..], clip, rounded, layer_round, glyphs_clear, text_start.and_then(|ts| ts.checked_sub(primitive_start)));
+            if let Some(at) = faded_slot { for inst in &mut self.instances[at..at + 2] { inst.fade = [0; 4]; } }
             border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             if self.tree.nodes[i].vis.clip.is_some() { clip = self.tree.nodes[i].clip_axes().unwrap_or(crate::el::ClipAxes::Both).intersect(clip, r); }
             let full_clip = intersect(hit_clip, clip);
@@ -783,9 +780,7 @@ impl RuntimeCore {
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units, next_cold.brightness, next_cold.color_matrix, next_cold.smart_invert_exempt) = (rounded, anchor, anchor_to, blur, screen_units, eff_brightness, eff_color_matrix, smart_invert_exempt);
             let clip_id = self.paint.store_inh_clips(if is_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
-            let mod_id = self.paint.store_inh_mod(if is_root { 0 } else { pinh.mod_id }, inh::InhMod {
-                paint_opacity: o, hit_opacity: 0.0, scale: sc, group: 0.0, mark: 0, turn: turn_index,
-            });
+            let mod_id = self.paint.store_inh_mod(if is_root { 0 } else { pinh.mod_id }, inh::InhMod { paint_opacity: o, hit_opacity: 0.0, scale: sc, group: 0.0, mark: 0, turn: turn_index });
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity, dx: pinh.dx, dy: pinh.dy, rigid: pinh.rigid,
                 cold: cold_idx, mod_id, clip_id, scale_motion: ScaleMotion::Still,

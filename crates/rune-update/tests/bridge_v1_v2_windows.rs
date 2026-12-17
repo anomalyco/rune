@@ -19,10 +19,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use rune_update::apply::{WindowsApplyArgs, build_windows_apply_argv};
-use rune_update::model::BuildChannel;
-use rune_update::store::{MemoryUpdateStore, StoreData, UpdateStore};
 use rune_update::windows::bundle::BundleId;
-use rune_update::windows::receipt::{self, APPLY_ERROR_FILE, LEGACY_APPLY_FAILED_FILE, Release};
+use rune_update::windows::receipt::{self, APPLY_ERROR_FILE, LEGACY_APPLY_FAILED_FILE};
+#[cfg(feature = "test-hooks")]
+use rune_update::{model::BuildChannel, store::{MemoryUpdateStore, StoreData, UpdateStore}, windows::receipt::Release};
 
 /// Verbatim strict `v1` Windows `apply.rs` CLI parser: rejects ANY unknown flag before `--`.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -825,7 +825,7 @@ fn v1_to_v2_thin_launcher_auto_infers_companion_dll_and_sweeps_superseded_and_re
 fn v1_sim_visible_window_child() {
     #[allow(unsafe_code)]
     fn show() {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
             CW_USEDEFAULT, CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
             PeekMessageW, SW_SHOWNOACTIVATE, ShowWindow, TranslateMessage, WS_OVERLAPPEDWINDOW,
             WS_VISIBLE,

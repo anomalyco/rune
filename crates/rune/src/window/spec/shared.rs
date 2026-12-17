@@ -62,6 +62,7 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) chrome: Chrome,
     pub(crate) titlebar: Option<Titlebar>,
     pub(crate) color_scheme: ColorScheme,
+    pub(crate) inhibit_shortcuts: bool,
     pub(crate) window_backdrop: WindowBackdrop,
     pub(crate) srgb_blend: Option<bool>,
     pub(crate) font_smoothing: Option<FontSmoothing>,
@@ -73,6 +74,8 @@ pub struct SharedWindowSpec<S: 'static> {
     pub(crate) ambient_period: Option<Option<std::time::Duration>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) unfocused_period: Option<Option<std::time::Duration>>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) rest_after: Option<std::time::Duration>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) prewarm_shaders: Option<Vec<crate::ShaderSpec>>,
     pub(crate) resize_anchor: ResizeAnchor,
@@ -112,6 +115,9 @@ macro_rules! spec_setters {
     };
     (@opt $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident; )*) => {
         $( $(#[$m])* pub fn $fn(mut self, $a: $T) -> Self { self.$f = Some($a); self } )*
+    };
+    (@opt_hook $( $(#[$m:meta])* $fn:ident ($a:ident : $T:ty) => $f:ident ; $hook:path; )*) => {
+        $( $(#[$m])* #[inline] pub fn $fn(mut self, $a: $T) -> Self { $hook(); self.$f = Some($a); self } )*
     };
     (@opt_plain $( $fn:ident : $T:ty ),* $(,)?) => {
         $( pub fn $fn(mut self, value: $T) -> Self { self.$fn = Some(value); self } )*
@@ -181,9 +187,9 @@ impl<S: 'static> SharedWindowSpec<S> {
             windows_window: WindowsWindowOptions::default(), linux_window: LinuxWindowOptions::default(),
             resize_edges: ResizeEdges::Auto,
             transient: TransientSpec::default(), chrome: Chrome::DEFAULT, titlebar: None,
-            color_scheme: ColorScheme::System, window_backdrop: WindowBackdrop::None,
+            color_scheme: ColorScheme::System, inhibit_shortcuts: false, window_backdrop: WindowBackdrop::None,
             srgb_blend: None, font_smoothing: None, vsync: None, present_mode: None, ambient_period: None,
-            unfocused_period: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
+            unfocused_period: None, rest_after: None, prewarm_shaders: None, resize_anchor: ResizeAnchor::TopLeft, aspect_ratio: None,
             fit_content_height: false, open_inactive: false, keep_running: false,
             on_created: None, on_ready: None, on_frame_encoded: None, on_frame_presented: None,
             on_frame_drawn: None, on_frame_stage: None, on_frame_observation: None, compositor: None,
@@ -228,6 +234,8 @@ impl<S: 'static> SharedWindowSpec<S> {
         chrome(chrome: Chrome) => chrome;
         /// Overrides the light/dark appearance for this window.
         color_scheme(scheme: ColorScheme) => color_scheme;
+        /// Deliver system keyboard shortcuts to this window while focused, like [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+        inhibit_shortcuts(inhibit: bool) => inhibit_shortcuts;
         /// Sets the whole-window system backdrop material for this window.
         window_backdrop(backdrop: WindowBackdrop) => window_backdrop;
         /// Sets the anchor kept fixed during programmatic resizes.
@@ -243,23 +251,33 @@ impl<S: 'static> SharedWindowSpec<S> {
         srgb_blend(enabled: bool) => srgb_blend;
         /// Overrides font smoothing for this window (defaults to the primary app's setting).
         font_smoothing(mode: FontSmoothing) => font_smoothing;
+        /// How long this shared window stays idle after presenting a frame before giving back
+        /// unused renderer and runtime caches (defaults to the primary app's
+        /// [`App::rest_after`](crate::App::rest_after), which defaults to `2 s`).
+        rest_after(after: std::time::Duration) => rest_after;
 
         /// Locks the content aspect ratio during user and programmatic resizes.
         aspect_ratio(ratio: (f32, f32)) => aspect_ratio;
         /// Optional per-frame poll callback for this window. Returning `true` rebuilds every window
         /// sharing `S`.
         poll(f: fn(&mut S, f64, &mut Tx) -> bool) => poll;
+    }
+
+    spec_setters! { @opt_hook
         /// Handles keys not consumed by the focused control in this window.
-        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key;
+        on_key(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key; rune_render::layers::register_layer_effects;
         /// Intercepts keys before the focused control in this window.
-        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture;
+        on_key_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_capture; rune_render::layers::register_layer_effects;
         /// Observes or intercepts key releases in this window before element dispatch, regardless of
         /// active modal scope.
-        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture;
+        on_key_up_capture(f: fn(&mut S, &KeyEvent, &mut Tx) -> bool) => on_key_up_capture; rune_render::layers::register_layer_effects;
         /// Runs on focus transitions of this window.
-        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus;
+        on_focus(f: fn(&mut S, bool, &mut Tx)) => on_focus; rune_render::layers::register_layer_effects;
         /// Runs when modifier keys change while this window has focus.
-        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods;
+        on_mods(f: fn(&mut S, Mods, &mut Tx)) => on_mods; rune_render::layers::register_layer_effects;
+    }
+
+    spec_setters! { @opt
         /// Runs when this window becomes visible or hidden/occluded.
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
         /// Runs when the host's network reachability or path properties change, like [`App::on_network_change`].
@@ -277,11 +295,14 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
-    spec_setters! { @opt
+    spec_setters! { @opt_hook
         /// Handles predictive back gesture events in this window, like [`App::on_back_gesture`](crate::App::on_back_gesture).
-        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture;
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => on_back_gesture; rune_render::layers::register_layer_effects;
         /// Intercepts user-initiated close requests on this window.
-        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request;
+        on_close_request(f: fn(&mut S, &mut Tx) -> CloseResponse) => on_close_request; rune_render::layers::register_layer_effects;
+    }
+
+    spec_setters! { @opt
         /// Runs once with the failure reason when initial native creation fails and the host finishes,
         /// immediately before [`Self::on_close`]. [`Self::on_ready`] never runs.
         on_open_failed(f: fn(&mut S, &str, &mut Tx)) => on_open_failed;
@@ -344,7 +365,7 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// [`AppHandle::open_shared_window`](crate::AppHandle::open_shared_window). On `wasm32`,
     /// shared native windows are unsupported.
     pub fn compositor(mut self, compositor: impl crate::compose::Compositor<S> + Send) -> Self {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.compositor = Some(Box::new(compositor));
         self
     }
@@ -405,7 +426,9 @@ impl<S: 'static> SharedWindowSpec<S> {
     /// `WindowOptions::launcher_panel()`), preserving prior `resize_edges` and `transient_for` /
     /// `modal` settings unless `options` sets them explicitly.
     pub fn options(mut self, options: WindowOptions) -> Self {
-        options.apply_to(&mut self.options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient);
+        if let Some(after) = options.apply_to(&mut self.options, &mut self.macos_window, &mut self.windows_window, &mut self.linux_window, &mut self.resize_edges, &mut self.transient) {
+            self.rest_after = Some(after);
+        }
         self.placement.override_from_options(&self.options);
         self
     }
@@ -478,5 +501,38 @@ impl<S: 'static> SharedWindowSpec<S> {
     pub(crate) fn take_compositor(&mut self) -> Option<Box<dyn crate::compose::Compositor<S>>> {
         let comp: Box<dyn crate::compose::Compositor<S>> = self.compositor.take()?;
         Some(comp)
+    }
+}
+
+type SharedWindowPayload = (Box<dyn std::any::Any>, WindowHandle);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_shared_window_request<S: 'static>(
+    spec: SharedWindowSpec<S>,
+    handle: WindowHandle,
+) -> crate::el::SharedWindowRequest {
+    let payload: SharedWindowPayload = (Box::new(spec), handle);
+    crate::el::SharedWindowRequest::from_any(Box::new(payload))
+}
+
+pub(crate) fn take_shared_window_request(
+    req: &crate::el::SharedWindowRequest,
+) -> Option<(Box<dyn std::any::Any>, WindowHandle)> {
+    req.take_any()?.downcast::<SharedWindowPayload>().ok().map(|payload| *payload)
+}
+
+impl<S: 'static> crate::el::SharedWindowOpen for SharedWindowSpec<S> {
+    type Handle = WindowHandle;
+
+    fn into_shared_window_open(self) -> (WindowHandle, Option<crate::el::SharedWindowRequest>) {
+        let handle = WindowHandle::new(&self.key);
+        #[cfg(not(target_arch = "wasm32"))]
+        let request = Some(new_shared_window_request(self, handle.clone()));
+        #[cfg(target_arch = "wasm32")]
+        let request = {
+            let _ = self;
+            None
+        };
+        (handle, request)
     }
 }

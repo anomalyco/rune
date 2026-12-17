@@ -1,4 +1,3 @@
-use proptest::prelude::*;
 use rune_ref::{Frame, NO_CLIP, Scene, generate};
 
 fn render(s: &Scene) -> Frame {
@@ -8,12 +7,22 @@ fn render(s: &Scene) -> Frame {
     f
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 128,
-        failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::Direct("tests/reference.proptest-regressions"))),
-        ..ProptestConfig::default() })]
-    #[test]
-    fn metamorphic(records in prop::collection::vec(any::<[u8;32]>(), 0..8)) {
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[test]
+fn metamorphic() {
+    for seed in 0u64..128 {
+        let mut state = seed ^ 0x7265_665f_6d65_7461;
+        let len = next_u64(&mut state) as usize % 8;
+        let records: Vec<[u8; 32]> = (0..len)
+            .map(|_| std::array::from_fn(|_| next_u64(&mut state) as u8))
+            .collect();
         let scene = generate::scene(&records);
         let original = render(&scene);
         let mut shifted = scene.clone();
@@ -23,7 +32,7 @@ proptest! {
         for y in 0..scene.height as usize {
             let a = &original.rgba[y * scene.width as usize * 4..(y+1) * scene.width as usize * 4];
             let start = ((y + 6) * shifted.width as usize + 4) * 4;
-            prop_assert_eq!(a, &actual.rgba[start..start+a.len()]);
+            assert_eq!(a, &actual.rgba[start..start+a.len()], "seed {seed}");
         }
         // Transparent primitives preserve both bytes and provenance.
         let mut transparent = scene.clone();
@@ -33,15 +42,15 @@ proptest! {
             transparent.primitives.push(p);
         }
         let actual = render(&transparent);
-        prop_assert_eq!(&original.rgba, &actual.rgba);
-        prop_assert_eq!(&original.owners, &actual.owners);
+        assert_eq!(&original.rgba, &actual.rgba, "seed {seed}");
+        assert_eq!(&original.owners, &actual.owners, "seed {seed}");
 
         // Full viewport clip equals no clip at all pixel centers, including edges.
         let mut full = scene.clone();
         for p in &mut full.primitives { p.clip = NO_CLIP; p.fade = [0.0;4]; }
         let unclipped = render(&full);
         for p in &mut full.primitives { p.clip = [0.0,0.0,64.0,64.0]; }
-        prop_assert_eq!(unclipped.rgba, render(&full).rgba);
+        assert_eq!(unclipped.rgba, render(&full).rgba, "seed {seed}");
 
         // Two independently generated groups separated by hard clips cannot interact.
         let mut disjoint = scene.clone();
@@ -54,7 +63,7 @@ proptest! {
         }
         let a = render(&disjoint);
         disjoint.primitives.rotate_left(left_count);
-        prop_assert_eq!(a.rgba, render(&disjoint).rgba);
+        assert_eq!(a.rgba, render(&disjoint).rgba, "seed {seed}");
     }
 }
 
@@ -76,8 +85,23 @@ fn provenance_and_diff_name_the_source() {
 
 #[test]
 fn canonical_hashes() {
-    let expected: Vec<(u64, String)> =
-        serde_json::from_str(include_str!("../goldens.json")).unwrap();
+    let doc = rune_json::parse(include_str!("../goldens.json")).unwrap();
+    let expected: Vec<(u64, String)> = doc
+        .root()
+        .iter_array()
+        .expect("goldens.json must be an array")
+        .map(|entry| {
+            let mut pair = entry.iter_array().expect("golden entry must be an array");
+            let seed = pair.next().and_then(|n| n.as_u64()).expect("golden seed");
+            let hash = pair
+                .next()
+                .and_then(|n| n.as_str())
+                .expect("golden hash")
+                .to_owned();
+            assert!(pair.next().is_none(), "unexpected trailing golden field");
+            (seed, hash)
+        })
+        .collect();
     assert!(!expected.is_empty(), "canonical hashes must be recorded");
     for (seed, hash) in expected {
         assert_eq!(

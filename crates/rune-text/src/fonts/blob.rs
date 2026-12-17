@@ -2,16 +2,14 @@
 //!
 //! `FontBlob` is a 24-byte `Arc`-backed byte slice with a monotonic non-zero 64-bit ID. It supports
 //! zero-copy static slices (`&'static [u8]`), owned `Vec<u8>`, shared `Arc<[u8]>`, and OS
-//! memory-mapped backings (`system_fonts::mmap`), and bridges to `parley::fontique::Blob<u8>` by
-//! sharing the exact same `Arc` and ID with zero byte copies.
+//! and OS memory-mapped backings (`system_fonts::mmap`) with zero byte copies.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Start above `1 << 62` so first-party `FontBlob` IDs are always non-zero and can never collide
-/// with `linebender_resource_handle::Blob::new` IDs (which start at `0`) during the Parley bridge.
+/// Monotonic non-zero `FontBlob` ID counter.
 static NEXT_BLOB_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
 
 #[inline]
@@ -46,8 +44,7 @@ impl FontBlob {
 
     /// Reconstructs a `FontBlob` from an existing backing `Arc` and non-zero identifier.
     ///
-    /// First-party blobs allocate monotonic IDs in `[1 << 62, u64::MAX]` so they never collide
-    /// with `linebender_resource_handle::Blob` IDs. Passing `id == 0` allocates a fresh monotonic
+    /// Passing `id == 0` allocates a fresh monotonic
     /// ID so `FontBlob::id()` is always non-zero.
     #[inline]
     pub fn from_raw_parts(data: Arc<dyn AsRef<[u8]> + Send + Sync>, id: u64) -> Self {
@@ -105,28 +102,6 @@ impl FontBlob {
         Arc::strong_count(&self.data)
     }
 
-    /// Creates a `parley::fontique::Blob<u8>` sharing the exact same backing `Arc` and ID with
-    /// zero byte copies.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub(crate) fn to_fontique(&self) -> parley::fontique::Blob<u8> {
-        parley::fontique::Blob::from_raw_parts(Arc::clone(&self.data), self.id)
-    }
-
-    /// Converts into a `parley::fontique::Blob<u8>` sharing the exact same backing `Arc` and ID
-    /// with zero byte copies.
-    #[inline]
-    pub(crate) fn into_fontique(self) -> parley::fontique::Blob<u8> {
-        parley::fontique::Blob::from_raw_parts(self.data, self.id)
-    }
-
-    /// Wraps a `parley::fontique::Blob<u8>` sharing the exact same backing `Arc` and non-zero ID
-    /// with zero byte copies (auto-allocating a fresh ID if the incoming blob carried `id == 0`).
-    #[inline]
-    pub(crate) fn from_fontique(blob: parley::fontique::Blob<u8>) -> Self {
-        let (data, id) = blob.into_raw_parts();
-        Self::from_raw_parts(data, id)
-    }
 }
 
 impl AsRef<[u8]> for FontBlob {
@@ -182,39 +157,14 @@ impl From<&'static [u8]> for FontBlob {
     }
 }
 
-impl From<FontBlob> for parley::fontique::Blob<u8> {
-    #[inline]
-    fn from(blob: FontBlob) -> Self {
-        blob.into_fontique()
-    }
-}
 
-impl From<parley::fontique::Blob<u8>> for FontBlob {
-    #[inline]
-    fn from(blob: parley::fontique::Blob<u8>) -> Self {
-        Self::from_fontique(blob)
-    }
-}
-
-/// Zero-overhead read adapter implemented for both [`FontBlob`] and `parley::fontique::Blob<u8>`
-/// during the Parley shaping bridge.
+/// Zero-overhead read adapter for font byte handles.
 pub(crate) trait BlobBytes {
     fn blob_id(&self) -> u64;
     fn blob_bytes(&self) -> &[u8];
 }
 
 impl BlobBytes for FontBlob {
-    #[inline]
-    fn blob_id(&self) -> u64 {
-        self.id()
-    }
-    #[inline]
-    fn blob_bytes(&self) -> &[u8] {
-        self.data()
-    }
-}
-
-impl BlobBytes for parley::fontique::Blob<u8> {
     #[inline]
     fn blob_id(&self) -> u64 {
         self.id()

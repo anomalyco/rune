@@ -73,6 +73,23 @@ impl Imported {
 /// platform mapping or pooled copy slot reserved; when obtained through Rune's compositor
 /// (`Frame::surface_texture`, `Renderer::surface_texture`, or [`SurfaceRenderer::surface_texture`]),
 /// Rune also retains pooled slots until the frame's GPU submission completes.
+/// Non-owning weak token identifying an [`ImportedSurface`]'s backing frame without retaining its
+/// GPU texture handles.
+#[derive(Clone)]
+pub(crate) struct ImportedToken(std::sync::Weak<Imported>);
+
+impl ImportedToken {
+    #[inline]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, surface: &ImportedSurface) -> bool {
+        self.0.strong_count() > 0 && std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&surface.imported))
+    }
+}
+
 #[derive(Clone)]
 pub struct ImportedSurface {
     pub(super) imported: Arc<Imported>,
@@ -200,6 +217,25 @@ impl ImportedSurface {
     /// Changes on every push, clear, or mirror toggle even if a producer reuses `frame_id`.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Whether the underlying textures belong to a bounded pool or decoder ring that may be
+    /// returned again (as opposed to a one-shot exported frame).
+    #[inline]
+    pub(crate) fn is_reusable(&self) -> bool {
+        self.imported.reusable
+    }
+
+    /// Logical texel byte footprint across the active plane(s) and their mip chain.
+    #[inline]
+    pub(crate) fn logical_bytes(&self) -> u64 {
+        self.imported.logical_plane_bytes().0
+    }
+
+    /// Returns a non-owning token matching this exact imported frame while it remains alive.
+    #[inline]
+    pub(crate) fn weak_token(&self) -> ImportedToken {
+        ImportedToken(Arc::downgrade(&self.imported))
     }
 
     /// Whether the underlying frame carried a [`ProducerFence`].

@@ -153,16 +153,16 @@ mod raw {
 
     use super::HotLibraryError;
 
-    /// Intentionally wraps `libloading::Library` in `ManuallyDrop` so loaded hot-reload `cdylib`
+    /// Intentionally wraps `rune_unix::Library` in `ManuallyDrop` so loaded hot-reload `cdylib`
     /// generations stay mapped for the process lifetime and are never `dlclose`d while closures,
     /// vtables, or `&'static str`s from previous generations may remain live.
-    pub(super) struct RawLibrary(ManuallyDrop<libloading::Library>);
+    pub(super) struct RawLibrary(ManuallyDrop<rune_unix::Library>);
 
     impl RawLibrary {
         pub(super) unsafe fn open(path: &Path) -> Result<Self, HotLibraryError> {
             // SAFETY: caller upholds `HotLibrary::load_*` safety contract for `path`; the module
             // stays pinned in `ManuallyDrop` for the process lifetime.
-            let lib = unsafe { libloading::Library::new(path) }.map_err(|err| {
+            let lib = unsafe { rune_unix::Library::open(path) }.map_err(|err| {
                 HotLibraryError::LoadFailed {
                     path: path.to_path_buf(),
                     detail: err.to_string(),
@@ -175,22 +175,11 @@ mod raw {
             let c_name = CString::new(name).map_err(|_| HotLibraryError::InvalidSymbol {
                 symbol: name.to_owned(),
             })?;
-            // SAFETY: `self.0` is pinned for the process lifetime and `c_name` is NUL-terminated.
-            let sym =
-                unsafe { self.0.get::<*const ()>(c_name.as_bytes_with_nul()) }.map_err(|err| {
-                    HotLibraryError::SymbolNotFound {
-                        symbol: name.to_owned(),
-                        detail: err.to_string(),
-                    }
-                })?;
-            let ptr = *sym;
-            if ptr.is_null() {
-                return Err(HotLibraryError::SymbolNotFound {
-                    symbol: name.to_owned(),
-                    detail: "resolved symbol address was null".to_owned(),
-                });
-            }
-            Ok(ptr)
+            let ptr = self.0.get_raw(&c_name).map_err(|err| HotLibraryError::SymbolNotFound {
+                symbol: name.to_owned(),
+                detail: err.to_string(),
+            })?;
+            Ok(ptr.as_ptr().cast_const().cast::<()>())
         }
     }
 }
@@ -273,8 +262,8 @@ mod raw {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{GetLastError, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use rune_win32::Win32::Foundation::{GetLastError, HMODULE};
+    use rune_win32::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
     use super::HotLibraryError;
 

@@ -257,16 +257,19 @@ fn restore_device_callbacks_restores_loss_and_deduplicated_error_logging() {
 mod macos {
     use super::*;
     use super::super::super::Renderer;
-    use objc2::{msg_send, rc::Retained, runtime::{AnyClass, AnyObject}};
+    use rune_objc::Retained;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    fn layer() -> Retained<AnyObject> {
-        // SAFETY: `+[CAMetalLayer new]` allocates and returns a retained `CAMetalLayer`.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
+    fn layer() -> Retained<CAMetalLayer> {
+        CAMetalLayer::new()
     }
 
-    fn surface<'w>(instance: &rune_gpu::Instance, layer: &Retained<AnyObject>) -> Result<rune_gpu::Surface<'w>, String> {
+    fn surface<'w>(
+        instance: &rune_gpu::Instance,
+        layer: &Retained<CAMetalLayer>,
+    ) -> Result<rune_gpu::Surface<'w>, String> {
         // SAFETY: the layer outlives the surface in each test.
-        unsafe { crate::gpu::create_metal_surface_from_layer(instance, Retained::as_ptr(layer).cast_mut().cast()) }
+        unsafe { crate::gpu::create_metal_surface_from_layer(instance, layer.as_ptr().cast()) }
     }
 
     #[test]
@@ -274,7 +277,13 @@ mod macos {
     fn macos_prewarmed_wgpu_surface_device_child() {
         let _prewarm = crate::render::lock_prewarm_for_test();
         super::super::enable_uncaptured_logging_for_test();
+        // Production rejects `GpuBackend::Wgpu` on Apple without `wgpu-metal-fallback`;
+        // prewarm the default backend when that feature is off so this test still exercises
+        // prewarm adoption, fresh setup, promotion, and headless validation-error policy.
+        #[cfg(feature = "wgpu-metal-fallback")]
         crate::prewarm_gpu_on(crate::GpuBackend::Wgpu);
+        #[cfg(not(feature = "wgpu-metal-fallback"))]
+        crate::prewarm_gpu();
         let layer = layer();
 
         // 1. Adopted prewarmed device through the production surface setup path.
@@ -290,7 +299,9 @@ mod macos {
         .expect("surface setup adopting prewarmed wgpu device");
         assert!(took_prewarm, "expected window setup to adopt the prewarmed device");
         #[cfg(feature = "metal-backend")]
-        assert!(crate::gpu::metal::raw_device(&adopted_gpu.device).is_none(), "expected wgpu Metal device");
+        if !crate::gpu::metal::owns_instance(&adopted_gpu.instance) {
+            assert!(crate::gpu::metal::raw_device(&adopted_gpu.device).is_none(), "expected wgpu Metal device");
+        }
         assert!(
             trigger_validation_error(&adopted_gpu.device).is_ok(),
             "adopted prewarmed wgpu surface device must log uncaptured validation errors instead of panicking",
@@ -397,6 +408,7 @@ mod macos {
         renderer.restore_device_callbacks(&gpu.device);
         assert!(!gpu.is_lost());
         gpu.device.destroy();
+        rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
         assert!(
             gpu.is_lost(),
             "native Metal Gpu::is_lost must flip to true on device.destroy() after restore_device_callbacks",

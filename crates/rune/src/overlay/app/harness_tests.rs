@@ -19,11 +19,11 @@ use crate::el::Tx;
 use crate::overlay::frame::{self, OverlayRenderArgs};
 use crate::overlay::requests::Update;
 use crate::overlay::{
-    Availability, OverlayCore, OverlayHandle, Shared, input, lifetime, pointer_inject, presence,
+    Availability, OverlayCore, OverlayHandle, Shared, lifetime, pointer_inject, presence,
 };
 use crate::runtime::{AppDriver, Runtime, RuntimeCore, Waker};
 use crate::time::Instant;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 use crate::window::DriverBridge;
 
 pub(in crate::overlay) struct Overlay<T: 'static> {
@@ -161,6 +161,8 @@ impl<T: 'static> Overlay<T> {
         fn hide();
         fn hide_for_suspend();
         fn file_dialog_due() -> bool;
+        fn open_popup();
+        fn apply_window_focus(focused: bool);
         fn open_file_dialog() -> bool;
         fn refuse_hidden_file_dialog() -> bool;
         fn ready(showing: bool);
@@ -336,19 +338,7 @@ impl<T: 'static> Overlay<T> {
     }
 
     pub(in crate::overlay) fn touch_event(&mut self, touch: &winit::event::Touch) {
-        with_app!(self, |core, app| {
-            let app: &mut dyn OverlayApp = &mut app;
-            app.touch(touch);
-            core.take_titlebar_action(app);
-            core.begin_drag_out(app.rt_mut());
-            if matches!(
-                touch.phase,
-                winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
-            ) {
-                core.position_owner.step(input::PositionEvent::LeftReleased);
-            }
-            core.dirty = true;
-        });
+        with_app!(self, |core, app| core.handle_touch(&mut app, touch));
     }
 
     pub(in crate::overlay) fn apply_wake(&mut self, woken: bool, updates: Vec<Update<T>>) {

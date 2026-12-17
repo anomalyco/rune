@@ -55,22 +55,6 @@ pub(super) fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
         .ok();
 }
 
-pub(in crate::paragraphs) fn clear_dirty_scratch() {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = Vec::new();
-            }
-        })
-        .ok();
-}
 
 const OUTSIDE_NEAR_PROBE: usize = 64;
 const OUTSIDE_EXACT_SCAN_MAX: usize = 512;
@@ -199,6 +183,7 @@ pub(super) fn can_splice_waiting_old_mid(
 pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) spec: &'a TextInput<'b>,
     pub(super) scale: f32,
+    pub(super) max_width: Option<f32>,
     pub(super) whole: u64,
     pub(super) cache_key: u64,
     pub(super) style_key: u64,
@@ -225,6 +210,116 @@ pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) any_tail_rebroken: bool,
     pub(super) still_waiting: bool,
     pub(super) next_waiting: Option<usize>,
+    pub(super) new_mid_has_fw: bool,
+    pub(super) allow_fw: bool,
+    pub(super) wrap_edit: (usize, usize, usize),
+    pub(super) epoch_start: u64,
+    pub(super) stamped_epoch: u64,
+    pub(super) family_features_hash: u64,
+}
+
+/// Computes exact `(old_bytes, old_count, new_bytes, new_count, ambiguous)` for replacing
+/// `old_mid` with `new_mid` when `outside_blank_addr` is a blank `Rc<BrokenParagraph>` pointer
+/// proven to survive immediately outside `old_mid` (`head_len - 1` or `tail_start`).
+///
+/// Any `Rc<BrokenParagraph>` present in both `prev` and `next` (either matching
+/// `outside_blank_addr` or retained verbatim across `old_mid` and `new_mid`) contributes `(0, 0)`
+/// net delta regardless of `Rc::strong_count`, keeping `Enter` / `Backspace` on shared blanks
+/// strictly O(1) without scanning `paragraphs`.
+pub(super) fn mid_shaped_cost_delta(
+    old_mid: &[Paragraph],
+    new_mid: &[Paragraph],
+    outside_blank_addr: Option<usize>,
+) -> (usize, usize, usize, usize, bool) {
+    let (mut old_bytes, mut old_count) = (0usize, 0usize);
+    let (mut new_bytes, mut new_count) = (0usize, 0usize);
+    if old_mid.len() <= 16 && new_mid.len() <= 16 {
+        for old_p in old_mid {
+            if !old_p.is_shaped() { continue; }
+            if old_p.extra.is_some() { return (0, 0, 0, 0, true); }
+            if Rc::strong_count(&old_p.layout) == 1 {
+                old_bytes += old_p.byte_len();
+                old_count += 1;
+                continue;
+            }
+            let addr = Rc::as_ptr(&old_p.layout).addr();
+            let persistent = outside_blank_addr == Some(addr)
+                || new_mid.iter().any(|np| np.is_shaped() && Rc::as_ptr(&np.layout).addr() == addr && np.byte_len() == old_p.byte_len());
+            if !persistent { return (0, 0, 0, 0, true); }
+        }
+        for (idx, np) in new_mid.iter().enumerate() {
+            if !np.is_shaped() { continue; }
+            if np.extra.is_some() { return (0, 0, 0, 0, true); }
+            if Rc::strong_count(&np.layout) == 1 {
+                new_bytes += np.byte_len();
+                new_count += 1;
+                continue;
+            }
+            let addr = Rc::as_ptr(&np.layout).addr();
+            let persistent = outside_blank_addr == Some(addr)
+                || old_mid.iter().any(|op| op.is_shaped() && Rc::as_ptr(&op.layout).addr() == addr && op.byte_len() == np.byte_len());
+            if persistent || new_mid[..idx].iter().any(|p| p.is_shaped() && Rc::as_ptr(&p.layout).addr() == addr) {
+                continue;
+            }
+            let k_in_new = new_mid[idx..].iter().filter(|q| q.is_shaped() && Rc::as_ptr(&q.layout).addr() == addr).count();
+            if Rc::strong_count(&np.layout) == k_in_new {
+                new_bytes += np.byte_len();
+                new_count += 1;
+            } else {
+                return (0, 0, 0, 0, true);
+            }
+        }
+        return (old_bytes, old_count, new_bytes, new_count, false);
+    }
+
+    // Large replacement path (`> 16` records): strictly O(|old_mid| + |new_mid|) via linear `FxHashMap`s.
+    let mut new_shared: rune_core::fx::FxHashMap<usize, (usize, usize, usize)> = rune_core::fx::FxHashMap::default();
+    let mut old_shared: rune_core::fx::FxHashMap<usize, usize> = rune_core::fx::FxHashMap::default();
+    for np in new_mid {
+        if !np.is_shaped() { continue; }
+        if np.extra.is_some() { return (0, 0, 0, 0, true); }
+        let sc = Rc::strong_count(&np.layout);
+        if sc == 1 {
+            new_bytes += np.byte_len();
+            new_count += 1;
+        } else {
+            let addr = Rc::as_ptr(&np.layout).addr();
+            let blen = np.byte_len();
+            let entry = new_shared.entry(addr).or_insert((0, blen, sc));
+            if entry.1 != blen { return (0, 0, 0, 0, true); }
+            entry.0 += 1;
+        }
+    }
+    for old_p in old_mid {
+        if !old_p.is_shaped() { continue; }
+        if old_p.extra.is_some() { return (0, 0, 0, 0, true); }
+        if Rc::strong_count(&old_p.layout) == 1 {
+            old_bytes += old_p.byte_len();
+            old_count += 1;
+        } else {
+            let addr = Rc::as_ptr(&old_p.layout).addr();
+            let blen = old_p.byte_len();
+            let persistent = outside_blank_addr == Some(addr)
+                || new_shared.get(&addr).is_some_and(|&(_, nb, _)| nb == blen);
+            if !persistent || *old_shared.entry(addr).or_insert(blen) != blen {
+                return (0, 0, 0, 0, true);
+            }
+        }
+    }
+    for (&addr, &(k_in_new, blen, sc)) in &new_shared {
+        let persistent = outside_blank_addr == Some(addr)
+            || old_shared.get(&addr).is_some_and(|&ob| ob == blen);
+        if persistent {
+            continue;
+        }
+        if sc == k_in_new {
+            new_bytes += blen;
+            new_count += 1;
+        } else {
+            return (0, 0, 0, 0, true);
+        }
+    }
+    (old_bytes, old_count, new_bytes, new_count, false)
 }
 
 #[inline]
@@ -264,6 +359,7 @@ pub(super) fn finish_spliced_lazy(
     prev_lazy_rc: Option<Rc<Lazy>>,
     verified_lazy_content: Option<lazy::LazyContent>,
     probe_ascii: Option<Rc<AsciiLine>>,
+    wrap_stage: lazy::WrapStage,
 ) -> Option<Rc<Lazy>> {
     let content = ctx.spec.content;
     let can_o1_cost = !ctx.mid_has_blank && !ctx.any_tail_rebroken && content.len() <= u32::MAX as usize;
@@ -312,6 +408,9 @@ pub(super) fn finish_spliced_lazy(
             lz_mut.cache_key = ctx.cache_key;
             lz_mut.cost_stats = next_cost_stats;
             lz_mut.waiting_stats = next_waiting_stats;
+            lz_mut.has_fixed_wrap_runs |= ctx.new_mid_has_fw;
+            let prev_wc = lz_mut.wrap_cache.take();
+            lz_mut.wrap_cache = lazy::finish_spliced_wrap_cache(prev_wc, &lz_mut.ascii, ctx.spec, ctx.scale, ctx.max_width, ctx.style_key, ctx.allow_fw && ctx.layout_spans.is_empty(), ctx.old_len, ctx.wrap_edit, ctx.epoch_start, ctx.stamped_epoch, ctx.family_features_hash, wrap_stage);
             return Some(lz);
         }
         let ascii = probe_ascii.expect("Settled -> Lazy splice requires probe_ascii");
@@ -329,6 +428,7 @@ pub(super) fn finish_spliced_lazy(
         let spans = keyed.spans.clone().unwrap_or_else(|| {
             if ctx.layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(ctx.layout_spans) }
         });
+        let wrap_cache = lazy::finish_spliced_wrap_cache(None, &ascii, ctx.spec, ctx.scale, ctx.max_width, ctx.style_key, ctx.allow_fw && ctx.layout_spans.is_empty(), ctx.old_len, ctx.wrap_edit, ctx.epoch_start, ctx.stamped_epoch, ctx.family_features_hash, wrap_stage);
         return Some(Rc::new(Lazy {
             content: lazy_content,
             spans,
@@ -343,9 +443,11 @@ pub(super) fn finish_spliced_lazy(
             element_features: Box::from(ctx.spec.element_features),
             mono_tab_columns: ctx.spec.mono_tab_columns,
             byte_order: ctx.spec.is_byte_order(),
+            has_fixed_wrap_runs: ctx.new_mid_has_fw,
             ascii,
             cost_stats: next_cost_stats,
             waiting_stats: next_waiting_stats,
+            wrap_cache,
         }));
     }
 

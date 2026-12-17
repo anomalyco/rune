@@ -118,6 +118,8 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
 }
 
 /// Emits outer box-shadows (authored, retreating, and active sticky) for node `n`.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::paint) fn push_node_outer_shadows(
     out: &mut Vec<Instance>,
@@ -160,6 +162,8 @@ pub(in crate::runtime::paint) fn push_node_outer_shadows(
 }
 
 /// Emits inset box-shadows (authored, retreating, and active sticky) for node `n`.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime::paint) fn push_node_inset_shadows(
     out: &mut Vec<Instance>,

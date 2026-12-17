@@ -8,19 +8,18 @@ description = "Cross-platform clipboard, drag-and-drop payload codecs, and bound
 [features]
 default = ["png", "x11"]
 # Rust PNG decoding/encoding codecs directly via `png` and `rune-image/png` (zero `image` crate
-# or arboard image/macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
+# or macOS `tiff` codec dependency). Off, `ClipboardImage::from_rgba` and
 # `DragImage::from_rgba` encode with the dependency-free stored-block PNG writer while PNG decode
 # paths and `ClipboardImage::to_rgba` are omitted.
-png = ["rune-image/png", "dep:png"]
-# Linux and the BSDs: X11 clipboard (`x11rb` and `arboard`). Off, the clipboard and primary
-# selection fallback go through Wayland (`ext_data_control_v1` / `zwlr_data_control_v1`)
-# without linking any X library. No effect on other platforms.
-x11 = ["dep:x11rb", "dep:arboard"]
+png = ["rune-image/png", "dep:rune-codecs"]
+# Linux and the BSDs: native X11 clipboard and primary selection (`rune-core/x11`). Off, the clipboard
+# and primary selection fallback go through Wayland (`ext_data_control_v1` /
+# `zwlr_data_control_v1`) without linking any X library. No effect on other platforms.
+x11 = ["rune-core/x11"]
 
 [dependencies]
-png = { workspace = true, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
 rune-core = { workspace = true }
-rune-edit = { workspace = true }
 rune-image = { workspace = true }
 zeroize = { workspace = true }
 
@@ -34,30 +33,19 @@ wasm-bindgen-futures = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-core-foundation = { workspace = true, features = ["std", "CFCGTypes", "CFData", "CFDictionary", "CFNumber", "CFString", "objc2"] }
-objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSObject", "NSOperation", "NSRange", "NSString", "NSURL", "NSValue", "block2", "objc2-core-foundation"] }
-objc2-app-kit = { workspace = true, features = ["std", "bitflags", "block2", "objc2-core-foundation", "NSApplication", "NSAttributedString", "NSBitmapImageRep", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSView", "NSWindow"] }
+rune-objc = { workspace = true, features = ["app-kit", "foundation"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-block2 = { workspace = true }
-objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "block2", "NSArray", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSNotification", "NSObject", "NSOperation", "NSString", "NSURL", "NSValue"] }
+rune-objc = { workspace = true, features = ["foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
-windows-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+rune-win32 = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-arboard = { version = "3.6", default-features = false, optional = true }
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", optional = true, features = ["xfixes", "allow-unsafe-code", "dl-libxcb"] }
+rune-core = { workspace = true, features = ["wayland"] }
 
 [dev-dependencies]
+rune-edit = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

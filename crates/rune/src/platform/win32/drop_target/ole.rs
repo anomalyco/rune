@@ -21,33 +21,42 @@ pub(crate) fn run_com_drop_guarded<E>(f: impl FnOnce() -> Result<(), E>) -> (Opt
 #[cfg(target_os = "windows")]
 mod win {
     use std::path::PathBuf;
+    use std::ptr;
     use std::sync::OnceLock;
 
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::Com::{
-        DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    use rune_core::com::ole::IDataObject;
+    use rune_core::com::{ComPtr, ComResult, HResult};
+    use rune_win32::Win32::Foundation::GlobalFree;
+    use rune_win32::Win32::System::Com::{
+        DVASPECT_CONTENT, FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
     };
-    use windows::Win32::System::Ole::{
+    use rune_win32::Win32::System::DataExchange::RegisterClipboardFormatW;
+    use rune_win32::Win32::System::Memory::{
+        GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use rune_win32::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
-        ReleaseStgMedium,
     };
-    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
-    use windows::Win32::UI::Shell::{
+    use rune_win32::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+    use rune_win32::Win32::UI::Shell::{
         CFSTR_DROPDESCRIPTION, DROPDESCRIPTION, DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_LABEL,
         DROPIMAGE_LINK, DROPIMAGE_MOVE, DROPIMAGE_NONE, DROPIMAGE_WARNING, DROPIMAGETYPE,
+        DragQueryFileW, HDROP,
     };
 
     use crate::drag_out::{DragOperation, DragOperations};
     use crate::el::{DropDescription, DropDescriptionKind, DropFeedback};
+    use crate::platform::win32::win_com::OleMediumGuard;
+    use crate::platform::win32::win_com::shell::{data_get_data, data_set_data};
 
     use super::run_com_drop_guarded;
     use super::super::session::{self, resolve_effect_bits};
 
     const _: () = {
-        assert!(DROPEFFECT_NONE.0 == session::EFFECT_NONE);
-        assert!(DROPEFFECT_COPY.0 == session::EFFECT_COPY);
-        assert!(DROPEFFECT_MOVE.0 == session::EFFECT_MOVE);
-        assert!(DROPEFFECT_LINK.0 == session::EFFECT_LINK);
+        assert!(DROPEFFECT_NONE == session::EFFECT_NONE);
+        assert!(DROPEFFECT_COPY == session::EFFECT_COPY);
+        assert!(DROPEFFECT_MOVE == session::EFFECT_MOVE);
+        assert!(DROPEFFECT_LINK == session::EFFECT_LINK);
     };
 
     /// Win32 OLE `MK_ALT` modifier flag (`oleidl.h`).
@@ -56,29 +65,29 @@ mod win {
     /// Converts OLE `grfKeyState` (`MK_SHIFT`, `MK_CONTROL`, `MK_ALT`) into Rune's `Mods`.
     /// On Windows `cmd` mirrors `ctrl` per `Mods`'s cross-platform convention.
     pub(in crate::platform::win32::drop_target) fn mods_from_key_state(keys: MODIFIERKEYS_FLAGS) -> crate::Mods {
-        let ctrl = keys.0 & MK_CONTROL.0 != 0;
-        crate::Mods { shift: keys.0 & MK_SHIFT.0 != 0, cmd: ctrl, alt: keys.0 & MK_ALT != 0, ctrl, logo: false }
+        let ctrl = keys & MK_CONTROL != 0;
+        crate::Mods { shift: keys & MK_SHIFT != 0, cmd: ctrl, alt: keys & MK_ALT != 0, ctrl, logo: false }
     }
 
     pub(in crate::platform::win32::drop_target) fn operations_from_effect(effect: DROPEFFECT) -> DragOperations {
         let mut ops = DragOperations::NONE;
-        if effect.0 & DROPEFFECT_COPY.0 != 0 { ops = ops.with(DragOperation::Copy); }
-        if effect.0 & DROPEFFECT_MOVE.0 != 0 { ops = ops.with(DragOperation::Move); }
-        if effect.0 & DROPEFFECT_LINK.0 != 0 { ops = ops.with(DragOperation::Link); }
+        if effect & DROPEFFECT_COPY != 0 { ops = ops.with(DragOperation::Copy); }
+        if effect & DROPEFFECT_MOVE != 0 { ops = ops.with(DragOperation::Move); }
+        if effect & DROPEFFECT_LINK != 0 { ops = ops.with(DragOperation::Link); }
         ops
     }
 
     pub(in crate::platform::win32::drop_target) fn operation_from_effect(effect: DROPEFFECT) -> Option<DragOperation> {
-        if effect.0 & DROPEFFECT_COPY.0 != 0 { Some(DragOperation::Copy) }
-        else if effect.0 & DROPEFFECT_MOVE.0 != 0 { Some(DragOperation::Move) }
-        else if effect.0 & DROPEFFECT_LINK.0 != 0 { Some(DragOperation::Link) }
+        if effect & DROPEFFECT_COPY != 0 { Some(DragOperation::Copy) }
+        else if effect & DROPEFFECT_MOVE != 0 { Some(DragOperation::Move) }
+        else if effect & DROPEFFECT_LINK != 0 { Some(DragOperation::Link) }
         else { None }
     }
 
     pub(in crate::platform::win32::drop_target) fn resolve_effect(
         has_files: bool, allowed: DROPEFFECT, feedback: Option<&DropFeedback>,
     ) -> DROPEFFECT {
-        DROPEFFECT(resolve_effect_bits(has_files, allowed.0, feedback))
+        resolve_effect_bits(has_files, allowed, feedback)
     }
 
     pub(in crate::platform::win32::drop_target) fn read_allowed(out: *mut DROPEFFECT) -> DROPEFFECT {
@@ -92,11 +101,14 @@ mod win {
     }
 
     pub(in crate::platform::win32::drop_target) fn guard_com(
-        out: *mut DROPEFFECT, f: impl FnOnce() -> windows::core::Result<()>,
-    ) -> windows::core::Result<()> {
+        out: *mut DROPEFFECT, f: impl FnOnce() -> ComResult<()>,
+    ) -> HResult {
         let (fallback, res) = run_com_drop_guarded(f);
-        if let Some(bits) = fallback { write_effect(out, DROPEFFECT(bits)); }
-        res
+        if let Some(bits) = fallback { write_effect(out, bits); }
+        match res {
+            Ok(()) => HResult::S_OK,
+            Err(e) => e,
+        }
     }
 
     fn drop_image_type(kind: DropDescriptionKind) -> DROPIMAGETYPE {
@@ -107,6 +119,7 @@ mod win {
             DropDescriptionKind::Link => DROPIMAGE_LINK,
             DropDescriptionKind::Label => DROPIMAGE_LABEL,
             DropDescriptionKind::Warning => DROPIMAGE_WARNING,
+            _ => DROPIMAGE_NONE,
         }
     }
 
@@ -140,9 +153,7 @@ mod win {
     pub(in crate::platform::win32::drop_target) fn drop_description_format() -> u16 {
         static FORMAT: OnceLock<u16> = OnceLock::new();
         // SAFETY: `CFSTR_DROPDESCRIPTION` is a static NUL-terminated UTF-16 string ("DropDescription").
-        *FORMAT.get_or_init(|| unsafe {
-            windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION.as_ptr()) as u16
-        })
+        *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(CFSTR_DROPDESCRIPTION) as u16 })
     }
 
     pub(in crate::platform::win32::drop_target) fn build_drop_description(desc: Option<&DropDescription>) -> DROPDESCRIPTION {
@@ -162,34 +173,32 @@ mod win {
     }
 
     fn hglobal_format(cf: u16) -> FORMATETC {
-        FORMATETC { cfFormat: cf, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+        FORMATETC { cfFormat: cf, ptd: ptr::null_mut(), dwAspect: DVASPECT_CONTENT, lindex: -1, tymed: TYMED_HGLOBAL as u32 }
     }
 
     /// Writes (or clears with `DROPIMAGE_INVALID`) `CFSTR_DROPDESCRIPTION` on `data`. Returns
     /// `true` if `data.SetData` accepted it; frees the HGLOBAL on failure.
     pub(in crate::platform::win32::drop_target) fn write_drop_description(
-        data: &IDataObject, desc: Option<&DropDescription>,
+        data: &ComPtr<IDataObject>, desc: Option<&DropDescription>,
     ) -> bool {
         let fmt = drop_description_format();
         if fmt == 0 { return false; }
         let raw = build_drop_description(desc);
-        use windows_sys::Win32::Foundation::GlobalFree;
-        use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock};
         // SAFETY: allocates a movable HGLOBAL holding `DROPDESCRIPTION`, populates it while locked,
         // and transfers ownership to `data.SetData` with `fRelease = true` (freeing on error).
         unsafe {
             let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, std::mem::size_of::<DROPDESCRIPTION>());
             if h.is_null() { return false; }
-            let ptr = GlobalLock(h);
-            if ptr.is_null() { GlobalFree(h); return false; }
-            std::ptr::write(ptr.cast::<DROPDESCRIPTION>(), raw);
+            let locked = GlobalLock(h);
+            if locked.is_null() { GlobalFree(h); return false; }
+            ptr::write(locked.cast::<DROPDESCRIPTION>(), raw);
             GlobalUnlock(h);
             let stg = STGMEDIUM {
-                tymed: TYMED_HGLOBAL.0 as u32,
-                u: STGMEDIUM_0 { hGlobal: HGLOBAL(h) },
-                pUnkForRelease: std::mem::ManuallyDrop::new(None),
+                tymed: TYMED_HGLOBAL as u32,
+                u: STGMEDIUM_0 { hGlobal: h },
+                pUnkForRelease: ptr::null_mut(),
             };
-            if data.SetData(&hglobal_format(fmt), &stg, true).is_err() {
+            if data_set_data(data, &hglobal_format(fmt), &stg, true).is_err() {
                 GlobalFree(h);
                 return false;
             }
@@ -198,23 +207,24 @@ mod win {
     }
 
     /// Extracts shell file list (`CF_HDROP`) paths from `data`.
-    pub(in crate::platform::win32::drop_target) fn hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
+    pub(in crate::platform::win32::drop_target) fn hdrop_paths(data: &ComPtr<IDataObject>) -> Vec<PathBuf> {
         // SAFETY: a `CF_HDROP` medium holds an HDROP in its HGLOBAL, read and released here.
         unsafe {
-            let Ok(mut medium) = data.GetData(&hglobal_format(CF_HDROP.0)) else { return Vec::new() };
-            use windows_sys::Win32::UI::Shell::DragQueryFileW;
-            let drop = medium.u.hGlobal.0 as windows_sys::Win32::UI::Shell::HDROP;
-            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
+            let Ok(medium) = data_get_data(data, &hglobal_format(CF_HDROP)) else { return Vec::new() };
+            let medium = OleMediumGuard(medium);
+            if medium.0.tymed != TYMED_HGLOBAL as u32 { return Vec::new(); }
+            let drop_h = medium.0.u.hGlobal as HDROP;
+            if drop_h.is_null() { return Vec::new(); }
+            let count = DragQueryFileW(drop_h, u32::MAX, ptr::null_mut(), 0);
             let mut out = Vec::with_capacity((count as usize).min(1024));
             let mut buf = Vec::new();
             for i in 0..count {
-                let len = DragQueryFileW(drop, i, std::ptr::null_mut(), 0) as usize;
+                let len = DragQueryFileW(drop_h, i, ptr::null_mut(), 0) as usize;
                 buf.resize(len + 1, 0);
-                if DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize == len {
+                if DragQueryFileW(drop_h, i, buf.as_mut_ptr(), buf.len() as u32) as usize == len {
                     out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
                 }
             }
-            ReleaseStgMedium(&mut medium);
             out
         }
     }

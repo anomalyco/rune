@@ -107,7 +107,7 @@ fn link_hit_candidates<'a>(
         let x_off = piece.x as f64;
         let y_off = piece.y as f64;
         let plain = piece.layout.inline_boxes().next().is_none();
-        let justified = piece.layout.alignment() == Some(parley::Alignment::Justify);
+        let justified = piece.layout.alignment() == crate::text::Alignment::Justify;
         let line_count = piece.layout.len();
         let has_para_newline = !piece.is_whole() && piece.index + 1 < para_count;
         for line_ix in piece.line_range() {
@@ -134,8 +134,7 @@ fn link_hit_candidates<'a>(
                 if crate::text::is_hidden_size(run.font_size()) {
                     continue;
                 }
-                let mut cx = x_off + (m.inline_min_coord
-                    + run.visual_clusters().next().and_then(|c| c.visual_offset()).unwrap_or(m.offset)) as f64;
+                let mut cx = x_off + run.offset() as f64;
                 for cl in run.visual_clusters() {
                     let adv = cl.advance() as f64;
                     if adv > 0.0 && near_x(cx, cx + adv) {
@@ -146,7 +145,7 @@ fn link_hit_candidates<'a>(
             }
             if !plain {
                 for item in line.items() {
-                    if let parley::PositionedLayoutItem::InlineBox(ib) = item
+                    if let crate::text::PositionedItem::InlineBox(ib) = item
                         && ib.width > 0.0
                         && near_x(x_off + ib.x as f64, x_off + (ib.x + ib.width) as f64)
                     {
@@ -164,9 +163,9 @@ fn link_hit_candidates<'a>(
                     }
                 }
             }
-            if line.break_reason() == parley::BreakReason::Explicit && lr.end > lr.start {
+            if line.break_reason() == crate::text::BreakReason::Explicit && lr.end > lr.start {
                 let nl_byte = lr.end - 1;
-                if let Some((nl_ws, nl_rtl)) = parley::Cluster::from_byte_index(piece.layout, nl_byte).map(|c| {
+                if let Some((nl_ws, nl_rtl)) = piece.layout.cluster_at_byte(nl_byte).map(|c| {
                     let run = c.run();
                     let fm = run.font_metrics();
                     ((fm.ascent as f64 + fm.descent as f64) * 0.25, c.is_rtl())
@@ -284,7 +283,7 @@ impl RuntimeCore {
             #[cfg(test)]
             SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
             for bb in flow.inline_range_boxes((a as usize).min(len), (b as usize).min(len)) {
-                out.push((k, [ox + bb.x0 as f32 / px, oy + bb.y0 as f32 / px, ox + bb.x1 as f32 / px, oy + bb.y1 as f32 / px]));
+                out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
             }
             super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
         }
@@ -318,7 +317,7 @@ impl RuntimeCore {
             #[cfg(test)]
             SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
             for (bb, _) in flow.range_boxes((a as usize).min(len), (b as usize).min(len), false) {
-                out.push((k, [ox + bb.x0 as f32 / px, oy + bb.y0 as f32 / px, ox + bb.x1 as f32 / px, oy + bb.y1 as f32 / px]));
+                out.push((k, [ox + bb.x0 / px, oy + bb.y0 / px, ox + bb.x1 / px, oy + bb.y1 / px]));
             }
             super::highlights::push_replaced_inline_boxes(n, spec, flow, (a as usize).min(len), (b as usize).min(len), ox, oy, px, k, &mut out);
         }
@@ -728,9 +727,6 @@ impl RuntimeCore {
             let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
             let Some(at) = elements.iter().position(|e| e.path == n.path) else { continue };
             let text = elements[at].clone();
-            elements[at].focusable = false;
-            elements[at].focused = false;
-            elements[at].focus_visible = false;
             let (hovered, pressed, _) = self.link_states(i);
             let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
             let boxes = self.link_boxes(i, self.drawn_box(i));
@@ -738,6 +734,14 @@ impl RuntimeCore {
             let union = |k: usize, bs: &[(usize, [f32; 4])]| bs.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
                 Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
             });
+            let link_holds_focus = focused
+                .filter(|&k| k < spec.cold.links.len())
+                .is_some_and(|k| union(k, &boxes).is_some());
+            if n.input.is_none() { elements[at].focusable = false; }
+            if n.input.is_none() || link_holds_focus {
+                elements[at].focused = false;
+                elements[at].focus_visible = false;
+            }
             for (k, l) in spec.cold.links.iter().enumerate() {
                 let Some(r) = union(k, &boxes) else { continue };
                 let t = union(k, &targets).unwrap_or(r);
@@ -777,6 +781,7 @@ impl RuntimeCore {
                     press: if pressed == Some(k) { 1.0 } else { 0.0 },
                     parent: Some(i),
                     caret: None,
+                    edit_range: None,
                     preedit_range: None,
                     single_line_scroll: 0.0,
                     selected: None,

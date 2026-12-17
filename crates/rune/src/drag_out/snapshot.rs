@@ -30,7 +30,7 @@ pub(crate) fn snapshot(gpu: &crate::render::Gpu, renderer: &crate::render::Rende
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &view, clear);
     readback.copy_from_origin(&mut enc, &texture, rune_gpu::Origin3d { x, y, z: 0 });
-    gpu.queue.submit([enc.finish()]);
+    renderer.submit(&gpu.queue, enc);
     readback.buffer().slice(..).map_async(rune_gpu::MapMode::Read, |_| {});
     rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::wait_indefinitely()).ok()?;
     let mut rgba = readback.try_take_mapped()?;

@@ -10,10 +10,10 @@ use crate::CliError;
 use crate::args::{Command, parse_bool_flag, split_flag, usage_fmt, value_or_next};
 
 use super::args::{
-    InspectActionArgs, InspectActionTarget, InspectCallArgs, InspectCaptureSaveArgs,
-    InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs, InspectJsonSource,
-    InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs, InspectWaitArgs,
-    InspectWindowsArgs,
+    InspectA11yAuditArgs, InspectActionArgs, InspectActionTarget, InspectCallArgs,
+    InspectCaptureSaveArgs, InspectClockArgs, InspectCommand, InspectHelloArgs, InspectInputArgs,
+    InspectJsonSource, InspectMcpArgs, InspectSnapArgs, InspectTreeArgs, InspectTreeDiffArgs,
+    InspectWaitArgs, InspectWindowsArgs,
 };
 
 use flags::{
@@ -75,6 +75,7 @@ pub fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
         }),
         "tree" => parse_tree(tail, pre_socket, pre_compact),
         "tree-diff" => parse_tree_diff(tail, pre_socket, pre_compact),
+        "a11y-audit" => parse_a11y_audit(tail, pre_socket, pre_compact),
         "action" => parse_action(tail, pre_socket, pre_compact),
         "input" => parse_input(tail, pre_socket, pre_compact),
         "snap" => parse_snap(tail, pre_socket, pre_compact),
@@ -83,7 +84,7 @@ pub fn parse_inspect(args: &[String]) -> Result<Command, CliError> {
         "clock" => parse_clock(tail, pre_socket, pre_compact),
         "call" => parse_call(tail, pre_socket, pre_compact),
         other => Err(usage_fmt(format_args!(
-            "unknown `rune inspect` subcommand '{other}'; expected: mcp, hello, windows, tree, tree-diff, action, input, snap, capture-save, wait, clock, call"
+            "unknown `rune inspect` subcommand '{other}'; expected: mcp, hello, windows, tree, tree-diff, a11y-audit, action, input, snap, capture-save, wait, clock, call"
         ))),
     }
 }
@@ -152,6 +153,78 @@ fn parse_tree_diff(tail: &[String], socket: Option<PathBuf>, compact: bool) -> R
         socket: common.require_socket("tree-diff")?,
         window: common.window,
         since_revision,
+        allow_keys,
+        compact: common.compact,
+    })))
+}
+
+const VALID_A11Y_AUDIT_RULES: &[&str] = &[
+    "unnamed-control",
+    "focus-role-mismatch",
+    "small-target",
+    "unnamed-image",
+    "label-in-name-mismatch",
+    "duplicate-sibling-name",
+    "low-text-contrast",
+];
+
+fn push_audit_rules(out: &mut Vec<String>, flag: &str, raw: &str) -> Result<(), CliError> {
+    let before = out.len();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !VALID_A11Y_AUDIT_RULES.contains(&part) {
+            return Err(usage_fmt(format_args!(
+                "invalid {flag} '{part}'; expected one of: {}",
+                VALID_A11Y_AUDIT_RULES.join(", ")
+            )));
+        }
+        out.push(part.to_owned());
+    }
+    if out.len() == before {
+        return Err(usage_fmt(format_args!("{flag} requires at least one rule name")));
+    }
+    Ok(())
+}
+
+fn parse_a11y_audit(tail: &[String], socket: Option<PathBuf>, compact: bool) -> Result<Command, CliError> {
+    let mut common = CommonFlags::new(socket, compact);
+    let mut contrast = false;
+    let mut min_target_size: Option<f32> = None;
+    let mut disable = Vec::new();
+    let mut allow_keys = Vec::new();
+    if parse_loop(tail, &mut common, FlagSpec::WINDOW, |a, i, flag, inline| {
+        match flag {
+            "--contrast" => {
+                reject_inline("--contrast", inline)?;
+                contrast = true;
+            }
+            "--min-target" | "--min-target-size" => {
+                let raw = value_or_next(a, i, flag, inline)?;
+                let val = raw.parse::<f32>().map_err(|_| {
+                    invalid_value(flag, raw, "expected finite non-negative number in points")
+                })?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err(invalid_value(
+                        flag,
+                        raw,
+                        "expected finite non-negative number in points",
+                    ));
+                }
+                min_target_size = Some(val);
+            }
+            "--disable" => push_audit_rules(&mut disable, flag, value_or_next(a, i, flag, inline)?)?,
+            "--allow-key" => push_allow_keys(&mut allow_keys, value_or_next(a, i, flag, inline)?)?,
+            other => return Err(unknown_arg("a11y-audit", other)),
+        }
+        Ok(())
+    })? {
+        return Ok(help_inspect());
+    }
+    Ok(Command::Inspect(InspectCommand::A11yAudit(InspectA11yAuditArgs {
+        socket: common.require_socket("a11y-audit")?,
+        window: common.window,
+        contrast,
+        min_target_size,
+        disable,
         allow_keys,
         compact: common.compact,
     })))

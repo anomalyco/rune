@@ -3,6 +3,9 @@
 
 pub mod audio;
 pub mod clock;
+mod dxbc_archive;
+#[cfg(test)]
+mod dxbc_archive_tests;
 pub mod frame;
 pub mod grade;
 mod lock;
@@ -12,6 +15,8 @@ pub mod remote;
 pub mod thumbnail;
 pub mod video;
 pub mod voice;
+#[cfg(all(target_os = "windows", feature = "windows-media"))]
+pub(crate) mod win_com;
 #[cfg(all(test, not(all(target_os = "windows", feature = "windows-media"))))]
 #[path = "video/windows/state.rs"]
 #[allow(dead_code)]

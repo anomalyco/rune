@@ -3,7 +3,6 @@
 
 use std::mem::size_of;
 
-use bytemuck::{Pod, Zeroable};
 use rune::render::{CLIP_WGSL, Instance, Offscreen};
 use rune::wgpu;
 
@@ -21,11 +20,21 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
 ];
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy)]
 struct BandedGlobals {
     viewport: [f32; 2],
     pad: [f32; 2],
     flags: [f32; 4],
+}
+
+impl BandedGlobals {
+    #[inline]
+    const fn to_floats(&self) -> [f32; 8] {
+        [
+            self.viewport[0], self.viewport[1], self.pad[0], self.pad[1],
+            self.flags[0], self.flags[1], self.flags[2], self.flags[3],
+        ]
+    }
 }
 
 /// Standalone offscreen pipeline for `banded.wgsl` + `rune::render::CLIP_WGSL`.
@@ -156,7 +165,7 @@ impl BandedPipeline {
             flags: [f32::from(u8::from(srgb_blend)), f32::from(u8::from(byte_source)), fade_stops[0], fade_stops[1]],
         };
         let proj = [0.0f32; 4];
-        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals.to_floats()));
         queue.write_buffer(&self.proj_buf, 0, bytemuck::bytes_of(&proj));
 
         let inst_buf = if instances.is_empty() {

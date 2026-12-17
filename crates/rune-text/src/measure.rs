@@ -20,18 +20,20 @@ use super::{TextMeasurer, TextSystem};
 #[cfg(test)]
 use super::{RichLayoutOptions, Span};
 
+pub(crate) mod cache;
 pub(crate) mod ink;
 mod middle;
+mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
 pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
+pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;
 pub use widths::{
     MeasuredLineMetrics, advance, content_widths, content_widths_styled, content_widths_with, measure,
     measure_byte_x_with, measure_byte_x_with_measurer, measure_inline, measure_inline_with,
-    measure_line_heights_with, measure_line_metrics, measure_line_metrics_styled,
-    measure_line_metrics_with, measure_lines,
+    measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
     measure_lines_styled, measure_lines_with, measure_styled, measure_with,
 };
 use rune_core::tok::TextStyle;
@@ -117,17 +119,26 @@ thread_local! {
     static THREAD_FONTS: RefCell<Option<Fonts>> = const { RefCell::new(None) };
     /// The text system of the window or overlay whose setup or view is running on this thread (`lend`), if any.
     static LENT: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
+    /// Recycled empty placeholder swapped into `text` during `lend` (allocated at most once per
+    /// thread so steady-state `lend` does 0 allocations and 0 `SHAPER_GAUGE_LOCK` acquisitions).
+    static LENT_DUMMY: RefCell<Option<TextSystem>> = const { RefCell::new(None) };
 }
 
 /// Drops this thread's fallback measurement `TextSystem` (when one was created) at rest.
 /// The underlying font collection stays `Arc`-shared in `SharedDefaultFonts`, so a subsequent
 /// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
+    cache::clear_cache();
     let dropped = MEASURER
         .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()
         .flatten();
     drop(dropped);
+    let dummy = LENT_DUMMY
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(dummy);
 }
 
 /// Runs `f` (a window's or overlay's `setup` or view) with [`measure`] and the rest using
@@ -146,11 +157,19 @@ pub fn lend<R>(text: &mut TextSystem, f: impl FnOnce() -> R) -> R {
             let previous = self.previous.take();
             let returned = LENT.with_borrow_mut(|slot| std::mem::replace(slot, previous));
             if let Some(lent) = returned {
-                *self.dest = lent;
+                let dummy = std::mem::replace(self.dest, lent);
+                let _res = LENT_DUMMY.try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() && slot.is_none() {
+                        *slot = Some(dummy);
+                    }
+                });
             }
         }
     }
-    let previous = LENT.with_borrow_mut(|slot| slot.replace(std::mem::replace(text, TextSystem::empty())));
+    let dummy = LENT_DUMMY
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(TextSystem::empty);
+    let previous = LENT.with_borrow_mut(|slot| slot.replace(std::mem::replace(text, dummy)));
     let _restore = Restore { dest: text, previous };
     f()
 }

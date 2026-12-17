@@ -121,6 +121,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             explicit_width: None,
             active_line: None,
             wrap_width: None,
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,
@@ -140,6 +141,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             explicit_width: None,
             active_line: Some(1),
             wrap_width: None,
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,
@@ -161,6 +163,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             explicit_width: Some(88.0),
             active_line: None,
             wrap_width: None,
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,
@@ -179,6 +182,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
                 explicit_width: Some(bad),
                 active_line: None,
                 wrap_width: None,
+                wrap_pending: false,
                 wrap_anywhere: false,
                 line_starts: None,
                 format_numbers: true,
@@ -198,6 +202,7 @@ fn gutter_plan_first_line_digits_and_explicit_width_behave_safely() {
             explicit_width: None,
             active_line: None,
             wrap_width: None,
+            wrap_pending: false,
             wrap_anywhere: false,
             line_starts: None,
             format_numbers: true,
@@ -781,4 +786,122 @@ fn code_view_and_standalone_gutter_stay_ltr_isolated_under_rtl_root() {
     );
     let g_border = gutter_border_widths(&rtl_g_snap, rg);
     assert!(g_border[1] > 0.0 && g_border[3] == 0.0, "standalone gutter divider must stay on right: {g_border:?}");
+}
+
+#[test]
+fn code_view_unwrapped_by_line_preserves_layout_selection_and_folds() {
+    struct S {
+        src: String,
+        by_line: bool,
+        folds: Vec<FoldRange>,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        col().w(220.0).child(
+            CodeView::new(&s.src)
+                .width(Some(220.0))
+                .wrap(false)
+                .by_line(s.by_line)
+                .folds(&s.folds)
+                .build(&k)
+                .key("cv"),
+        )
+    }
+
+    let long_line = format!("    let wide = \"{}\";", "0123456789".repeat(8));
+    let src = format!("fn main() {{\n{long_line}\n    let tail = 2;\n}}");
+
+    let mut plain_rt = Runtime::new(
+        S { src: src.clone(), by_line: false, folds: Vec::new() },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let mut by_line_rt = Runtime::new(
+        S { src: src.clone(), by_line: true, folds: Vec::new() },
+        view,
+        (260.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let plain_snap = plain_rt.frame_snapshot(0.0).snapshot;
+    let by_line_snap = by_line_rt.frame_snapshot(0.0).snapshot;
+
+    assert!(find(&by_line_rt, "scroll-x").is_some(), "unwrapped CodeView keeps scroll-x with by_line(true)");
+    let plain_rect = find(&plain_rt, "code").expect("plain code").rect;
+    let by_line_rect = find(&by_line_rt, "code").expect("by_line code").rect;
+    assert!(by_line_rect[2] > 220.0, "unwrapped by_line code must stay single-line wider than 220pt: {by_line_rect:?}");
+    assert!((by_line_rect[2] - plain_rect[2]).abs() < 1.0, "width drift: plain={plain_rect:?} by_line={by_line_rect:?}");
+    assert!((by_line_rect[3] - plain_rect[3]).abs() < 1.0, "height drift: plain={plain_rect:?} by_line={by_line_rect:?}");
+
+    for (idx, expected) in [(0, "fn main() {"), (1, long_line.as_str()), (2, "    let tail = 2;"), (3, "}")] {
+        let (plain_vis, _) = visual_line_text_and_x(&plain_snap, "code", idx);
+        let (bl_vis, _) = visual_line_text_and_x(&by_line_snap, "code", idx);
+        assert_eq!(plain_vis, expected);
+        assert_eq!(bl_vis, expected, "unwrapped by_line line {idx} mismatch");
+    }
+
+    // Selection + copy yields the full source text without ANSI/gutter contamination.
+    let clipboard = rune::clipboard::memory();
+    by_line_rt.use_clipboard(&clipboard);
+    let code_path = find(&by_line_rt, "code").expect("code path").path;
+    by_line_rt.update(move |_, tx| tx.select_all_text(code_path.clone()));
+    by_line_rt.frame(1.0 / 60.0);
+    press_command(&mut by_line_rt, 'c');
+    assert_eq!(clipboard.text().map(|t| t.to_string()).as_deref(), Some(src.as_str()));
+
+    // Collapsing lines 1..=2 updates gutter numbers, rendered visual lines, and text height cleanly.
+    let line_px = Kit::neutral(true).ty.mono.line_px();
+    by_line_rt.update(|s, tx| {
+        s.folds = vec![FoldRange::collapsed(0, 2)];
+        tx.instant();
+    });
+    let folded_snap = by_line_rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert_eq!(find_text(&by_line_rt, "gutter-numbers"), "1\n4");
+    let folded_rect = find(&by_line_rt, "code").expect("folded code").rect;
+    assert!(
+        ((by_line_rect[3] - folded_rect[3]) - 2.0 * line_px).abs() < 1.0,
+        "collapsing 2 lines must reduce height by ~2*line_px: before={by_line_rect:?} after={folded_rect:?}"
+    );
+    assert_eq!(visual_line_text_and_x(&folded_snap, "code", 0).0, "fn main() {");
+    assert_eq!(visual_line_text_and_x(&folded_snap, "code", 1).0, "}");
+}
+
+#[test]
+fn code_view_shared_renders_identically_to_borrowed() {
+    use std::rc::Rc;
+
+    const SRC: &str = "fn greet() {\n    println!(\"hello\");\n}\n";
+    let shared: Rc<str> = Rc::from(SRC);
+
+    fn build_borrowed(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::new(SRC).line_numbers(true).build(&k)
+    }
+    fn build_shared(src: &Rc<str>, _: &mut Cx<Rc<str>>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::shared(Rc::clone(src)).line_numbers(true).build(&k)
+    }
+    fn build_static(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        CodeView::from_static(SRC).line_numbers(true).build(&k)
+    }
+
+    let mut rt_a = Runtime::new((), build_borrowed, (360.0, 140.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new(shared, build_shared, (360.0, 140.0), Env::new(true, 1.0));
+    let mut rt_c = Runtime::new((), build_static, (360.0, 140.0), Env::new(true, 1.0));
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+    rt_c.frame(0.0);
+
+    let a_code = find(&rt_a, "code").expect("borrowed code element");
+    let b_code = find(&rt_b, "code").expect("shared code element");
+    let c_code = find(&rt_c, "code").expect("static code element");
+    assert_eq!(a_code.rect, b_code.rect);
+    assert_eq!(a_code.rect, c_code.rect);
+    let a_gutter = find(&rt_a, "gutter-numbers").expect("borrowed gutter");
+    let b_gutter = find(&rt_b, "gutter-numbers").expect("shared gutter");
+    let c_gutter = find(&rt_c, "gutter-numbers").expect("static gutter");
+    assert_eq!(a_gutter.rect, b_gutter.rect);
+    assert_eq!(a_gutter.rect, c_gutter.rect);
 }

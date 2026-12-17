@@ -11,7 +11,7 @@ use crate::overlay::{
 };
 use crate::runtime::{Env, Runtime};
 use crate::text::TextSystem;
-use crate::tooling::AppSpec;
+use crate::app::AppSpec;
 
 /// App-wide runtime defaults inherited by overlays unless overridden on `OverlaySpec`.
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +194,7 @@ pub(super) fn build_parts<T: 'static>(
         animate_reveal,
         suspend_during_file_dialog,
         release_after,
+        rest_after,
         renderer,
         pointer_edge,
         sizing,
@@ -272,6 +273,7 @@ pub(super) fn build_parts<T: 'static>(
         suspend_during_file_dialog,
         release_after,
     );
+    core.rest_after = rest_after;
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
     core.wide_color_blend = wide_color_blend;

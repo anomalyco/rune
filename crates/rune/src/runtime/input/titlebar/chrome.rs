@@ -119,11 +119,11 @@ impl RuntimeCore {
     /// What a run without a window reports and draws for `App::titlebar` on this platform, as
     /// its window would at rest: `Cx::titlebar_inset`, `Cx::chrome_insets` and the caption
     /// buttons. Returns the frame the headless traffic-light checks see.
-    pub(crate) fn headless_chrome(&mut self, chrome: crate::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool) -> crate::Chrome {
+    pub(crate) fn headless_chrome(&mut self, chrome: crate::app::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool) -> crate::app::Chrome {
         self.headless_chrome_with(chrome, titlebar, borderless, crate::labels::rtl())
     }
 
-    pub(super) fn headless_chrome_with(&mut self, chrome: crate::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool, rtl: bool) -> crate::Chrome {
+    pub(super) fn headless_chrome_with(&mut self, chrome: crate::app::Chrome, titlebar: Option<crate::Titlebar>, borderless: bool, rtl: bool) -> crate::app::Chrome {
         let titlebar = titlebar.filter(|_| !borderless);
         self.host.titlebar.headless = titlebar.map(|t| (chrome, t));
         let titlebar = titlebar.map(|t| self.host.titlebar.set.over(t));
@@ -132,10 +132,10 @@ impl RuntimeCore {
         // every platform, so `App::titlebar` (and `Cx::set_titlebar` / `Cx::titlebar_height`)
         // resolves through `Titlebar::mac_chrome` everywhere.
         let chrome = if borderless {
-            crate::Chrome { full_size_content: false, traffic_lights: None, ..chrome }
+            crate::app::Chrome { full_size_content: false, traffic_lights: None, ..chrome }
         } else {
             match titlebar {
-                Some(t) if !t.has_controls() => crate::Chrome { full_size_content: false, traffic_lights: None, drag_regions: true },
+                Some(t) if !t.has_controls() => crate::app::Chrome { full_size_content: false, traffic_lights: None, drag_regions: true },
                 Some(t) => t.mac_chrome(chrome),
                 None => chrome,
             }
@@ -189,7 +189,7 @@ impl RuntimeCore {
     /// The resolved macOS chrome last computed by `headless_chrome`, updated whenever the view
     /// changes its titlebar (`Cx::set_titlebar`, `Cx::titlebar_height`).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn headless_chrome_current(&self) -> crate::Chrome {
+    pub(crate) fn headless_chrome_current(&self) -> crate::app::Chrome {
         self.host.titlebar.headless_chrome
     }
 

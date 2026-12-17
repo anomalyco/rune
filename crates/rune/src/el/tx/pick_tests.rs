@@ -657,27 +657,13 @@ fn read_scroll_offset_snapshots_exact_pos_descendants_rtl_and_erased() {
         });
     });
 
-    let expected_v = ScrollPos {
-        offset: [0.0, 125.0],
-        max: [0.0, 400.0],
-        viewport: [200.0, 100.0],
-        drawn: [200.0, 100.0],
-        direction: Direction::Ltr,
-        source: ScrollSource::None,
-    };
+    let expected_v = ScrollPos::from_parts([0.0, 125.0], [0.0, 400.0], [200.0, 100.0], [200.0, 100.0], Direction::Ltr, ScrollSource::None);
     assert_eq!(rt.state.vpos, Some(expected_v));
     assert_eq!(rt.state.desc_pos, Some(expected_v));
     assert_eq!(rt.state.erased_pos, Some(expected_v));
     assert_eq!(
         rt.state.hpos,
-        Some(ScrollPos {
-            offset: [90.0, 0.0],
-            max: [300.0, 0.0],
-            viewport: [160.0, 80.0],
-            drawn: [160.0, 80.0],
-            direction: Direction::Rtl,
-            source: ScrollSource::None,
-        })
+        Some(ScrollPos::from_parts([90.0, 0.0], [300.0, 0.0], [160.0, 80.0], [160.0, 80.0], Direction::Rtl, ScrollSource::None))
     );
     assert!(!wrong_typed.get(), "typed read_scroll_offset skips mismatched state type");
     assert!(wrong_erased.get(), "erased cast returns None for mismatched state type");
@@ -853,14 +839,7 @@ fn read_scroll_offset_does_not_block_pose_only_scrolling() {
     assert!(!stale, "live_only read_scroll_offset in update_if(false) must not dirty commit");
     assert_eq!(
         rt.state.pos,
-        Some(ScrollPos {
-            offset: [0.0, 30.0],
-            max: [0.0, 240.0],
-            viewport: [120.0, 120.0],
-            drawn: [120.0, 120.0],
-            direction: Direction::Ltr,
-            source: ScrollSource::None,
-        })
+        Some(ScrollPos::from_parts([0.0, 30.0], [0.0, 240.0], [120.0, 120.0], [120.0, 120.0], Direction::Ltr, ScrollSource::None))
     );
     rt.wheel_event(
         WheelEvent::new(0.0, -24.0).at(60.0, 60.0).phase(GesturePhase::Moved).precise(true).notch(false),
@@ -981,6 +960,6 @@ fn auto_grow_lifts_on_scroll_offset_without_allocating_handlers_when_absent() {
     });
     assert_eq!(
         rt.state.snap,
-        Some(ScrollPos { source: ScrollSource::None, ..last }),
+        Some({ let mut _v = last; _v.source = ScrollSource::None; _v }),
     );
 }

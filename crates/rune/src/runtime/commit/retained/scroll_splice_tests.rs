@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rune_taffy::prelude::{CompactStyle, Position, Style};
+use rune_layout::prelude::{CompactStyle, Position, Style};
 
 use crate::present::{ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec};
 use crate::{

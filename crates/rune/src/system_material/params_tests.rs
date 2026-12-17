@@ -626,14 +626,13 @@ mod macos_live {
     use super::*;
     use crate::system_material::CONTENT_LAYER_Z_POSITION;
     use crate::system_material::macos::{MaskCache, Materials};
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2_app_kit::{NSImageResizingMode, NSVisualEffectMaterial};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use rune_objc::app_kit::{NSImageResizingMode, NSVisualEffectMaterial};
+    #[cfg(feature = "macos-backdrop")]
+    use rune_objc::{BOOL, from_objc_bool};
+    use rune_objc::{AnyObject, CGPoint, CGRect, CGSize, NO, Retained, YES, lookup_class, msg_send};
 
     fn make_offwindow_view_and_layer() -> (Retained<AnyObject>, Retained<AnyObject>) {
-        let ns_view = AnyClass::get(c"NSView").expect("AppKit NSView");
+        let ns_view = lookup_class(c"NSView").expect("AppKit NSView");
         // SAFETY: creates an off-window NSView in memory without creating an NSWindow.
         let view: Retained<AnyObject> = unsafe {
             let alloc: *mut AnyObject = msg_send![ns_view, alloc];
@@ -644,19 +643,20 @@ mod macos_live {
                     size: CGSize { width: 240.0, height: 140.0 },
                 }
             ];
-            let view = Retained::from_raw(raw).expect("NSView init");
-            let _: () = msg_send![&*view, setWantsLayer: true];
+            let view = Retained::from_retained(raw).expect("NSView init");
+            let (): () = msg_send![&view, setWantsLayer: YES];
             view
         };
-        let ca_layer = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+        let ca_layer = lookup_class(c"CALayer").expect("QuartzCore CALayer");
         // SAFETY: creates a plain CALayer and attaches it to `view`'s backing layer.
         let cpu_layer: Retained<AnyObject> = unsafe {
-            let layer: Retained<AnyObject> = msg_send![ca_layer, new];
-            let root: *mut AnyObject = msg_send![&*view, layer];
+            let raw: *mut AnyObject = msg_send![ca_layer, new];
+            let layer = Retained::from_retained(raw).expect("CALayer new");
+            let root: *mut AnyObject = msg_send![&view, layer];
             let root = root.as_ref().expect("content view layer");
-            let _: () = msg_send![&*layer, setOpaque: Bool::NO];
-            let _: () = msg_send![&*layer, setZPosition: CONTENT_LAYER_Z_POSITION];
-            let _: () = msg_send![root, addSublayer: &*layer];
+            let (): () = msg_send![&layer, setOpaque: NO];
+            let (): () = msg_send![&layer, setZPosition: CONTENT_LAYER_Z_POSITION];
+            let (): () = msg_send![root, addSublayer: layer.as_ptr()];
             layer
         };
         (view, cpu_layer)
@@ -703,16 +703,16 @@ mod macos_live {
         let ix2 = cache.get(kx).expect("cached x mask image");
         assert!(cache.has_color_space());
         assert!(std::ptr::eq(&*ix1, &*ix2), "repeat key returns cached NSImage");
-        assert_eq!(ix1.resizingMode(), NSImageResizingMode(0));
-        assert!(ix1.capInsets().left > 0.0 && ix1.capInsets().top == 0.0);
+        assert_eq!(ix1.resizing_mode(), NSImageResizingMode(0));
+        assert!(ix1.cap_insets().left > 0.0 && ix1.cap_insets().top == 0.0);
 
         let iy = cache.get(ky).expect("y mask image");
-        assert_eq!(iy.resizingMode(), NSImageResizingMode(0));
-        assert!(iy.capInsets().top > 0.0 && iy.capInsets().left == 0.0);
+        assert_eq!(iy.resizing_mode(), NSImageResizingMode(0));
+        assert!(iy.cap_insets().top > 0.0 && iy.cap_insets().left == 0.0);
 
         let i2d = cache.get(k2d).expect("2d mask image");
-        assert_eq!(i2d.resizingMode(), NSImageResizingMode(0));
-        assert!(i2d.capInsets().left > 0.0);
+        assert_eq!(i2d.resizing_mode(), NSImageResizingMode(0));
+        assert!(i2d.cap_insets().left > 0.0);
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.total_bytes(), 4096 + 4096 + 65536);
 
@@ -731,7 +731,7 @@ mod macos_live {
     }
 
     fn macos_visual_effect_updates_material_and_mask_in_place_preserving_corners_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Legacy);
@@ -834,7 +834,7 @@ mod macos_live {
     }
 
     fn macos_glass_slot_ignores_visual_effect_material_and_fade_safely_body(
-        _mtm: objc2::MainThreadMarker,
+        _mtm: crate::testing::MainThreadMarker,
     ) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
@@ -878,7 +878,7 @@ mod macos_live {
         crate::testing::on_main();
     }
 
-    fn macos_backdrop_material_live_and_fallback_body(_mtm: objc2::MainThreadMarker) {
+    fn macos_backdrop_material_live_and_fallback_body(_mtm: crate::testing::MainThreadMarker) {
         let (view, layer) = make_offwindow_view_and_layer();
         let mut materials = Materials::new_with_mode(Mode::Synced);
         assert!(materials.update_cpu_for_view(true, true, &view, &layer));
@@ -934,9 +934,10 @@ mod macos_live {
                     let l0 = l0.as_ref().expect("lower CABackdropLayer");
                     let l1: *mut AnyObject = msg_send![v1, layer];
                     let l1 = l1.as_ref().expect("upper CABackdropLayer");
-                    let backdrop_cls = AnyClass::get(c"CABackdropLayer").expect("CABackdropLayer");
-                    let is_backdrop: Bool = msg_send![l0, isKindOfClass: backdrop_cls];
-                    assert!(is_backdrop.as_bool(), "Backdrop slot must host CABackdropLayer");
+                    let backdrop_cls = lookup_class(c"CABackdropLayer").expect("CABackdropLayer");
+                    let is_backdrop: BOOL =
+                        msg_send![l0, isKindOfClass: std::ptr::from_ref(backdrop_cls)];
+                    assert!(from_objc_bool(is_backdrop), "Backdrop slot must host CABackdropLayer");
                     let filters: *mut AnyObject = msg_send![l0, filters];
                     let filter_count: usize =
                         msg_send![filters.as_ref().expect("CAFilter array"), count];

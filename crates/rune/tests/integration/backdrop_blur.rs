@@ -13,7 +13,7 @@ fn pixels<S: 'static>(gpu: &Gpu, rt: &mut Runtime<S>, size: (u32, u32)) -> Vec<u
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 
@@ -134,7 +134,7 @@ fn more_than_four_bars_all_blur() {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0, 0.0, 0.0, 1.0]);
         target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
+        renderer.submit(&gpu.queue, encoder);
         target.read(&gpu.device)
     };
     // Warm the renderer with two blurs first, then grow past MAX_BACKDROP_BLURS on the next frame
@@ -463,7 +463,7 @@ fn pixels_with<S: 'static>(
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.draw(&mut encoder, &target.view, clear);
     target.copy(&mut encoder);
-    gpu.queue.submit([encoder.finish()]);
+    renderer.submit(&gpu.queue, encoder);
     target.read(&gpu.device)
 }
 

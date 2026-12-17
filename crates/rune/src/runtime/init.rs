@@ -3,16 +3,35 @@ use super::*;
 
 impl RuntimeCore {
     pub(super) fn new(viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
-        crate::frame::profile::install_text_hook();
-        crate::tooling::perf_warn::warm();
+        Self::new_inner(viewport, env, text, false)
+    }
+
+    /// Creates an isolated scratch runtime for idle-time input warmup: sets `wall_start` so
+    /// time-based input paths match live hosts, omits global media `headless_reset()`, and
+    /// leaves `HeadlessForegroundLease` unarmed.
+    #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+    pub(in crate::runtime) fn new_scratch(viewport: (f32, f32), env: Env, text: TextSystem) -> Self {
+        Self::new_inner(viewport, env, text, true)
+    }
+
+    fn new_inner(viewport: (f32, f32), env: Env, text: TextSystem, scratch: bool) -> Self {
+        crate::ensure_el_hooks();
+        if !scratch {
+            crate::frame::profile::install_text_hook();
+            crate::runtime::tooling_hooks::perf_warn_warm();
+            #[cfg(feature = "media")]
+            {
+                crate::recorder::headless_reset();
+                crate::video::headless_reset();
+            }
+        }
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
-        #[cfg(feature = "media")]
-        {
-            crate::recorder::headless_reset();
-            crate::video::headless_reset();
-        }
         let host = window_requests::HostState::new(viewport, &env);
+        let mut edit = caret::TextInputState::new();
+        if scratch {
+            edit.set_preserve_shared_input_pool(true);
+        }
         RuntimeCore {
             env,
             viewport,
@@ -38,14 +57,14 @@ impl RuntimeCore {
             pointer: capture::PointerState::new(),
             kbd: focus_machine::KeyboardState::new(),
             commit: commit::CommitState::new(),
-            edit: caret::TextInputState::new(),
+            edit,
             frame: timer_wake::FrameState::new(),
             host,
             ime_area: None,
             copy_request: None,
             shell_request: None,
             quit_consent: None,
-            wall_start: None,
+            wall_start: scratch.then(crate::time::now),
             events: Vec::new(),
             stats: FrameStats::default(),
             ambient: None,

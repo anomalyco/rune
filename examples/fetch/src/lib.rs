@@ -36,8 +36,8 @@ fn request_error(message: std::fmt::Arguments<'_>) -> String {
 }
 
 fn format_json(raw: &str) -> Result<String, String> {
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| request_error(format_args!("Invalid JSON: {e}")))?;
-    serde_json::to_string_pretty(&value).map_err(|e| request_error(format_args!("Format error: {e}")))
+    let doc = rune_json::parse(raw).map_err(|e| request_error(format_args!("Invalid JSON: {e}")))?;
+    rune_json::node_to_string_pretty(doc.root()).map_err(|e| request_error(format_args!("Format error: {e}")))
 }
 
 #[cfg(target_arch = "wasm32")]

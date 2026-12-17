@@ -7,7 +7,7 @@ impl RuntimeCore {
     pub(crate) fn now_clock(&self) -> f64 {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return now; }
-        self.wall_start.map_or(self.clock, |t| t.elapsed().as_secs_f64())
+        self.wall_start.map_or(self.clock, |t| crate::time::turn_now().saturating_duration_since(t).as_secs_f64())
     }
 
     /// Clock seconds stamped on memo entries as they go cold for age expiry on
@@ -110,6 +110,7 @@ impl RuntimeCore {
     /// glyphs pack cleanly onto page 0 without allocating flat CPU page shadows.
     fn purge_stale_scale_masks(&mut self) {
         self.paint.fast.invalidate_idle();
+        self.paint.text_rows.clear();
         self.paint.text_quads.clear();
         self.paint.gradient_glyphs.clear();
         if self.text.has_masks() {
@@ -194,8 +195,11 @@ impl RuntimeCore {
             }
         } else if !focused {
             // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
-            // have left stale held modifiers, keys, or composition: clear them without re-firing
-            // `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            // have left stale held pointers, modifiers, keys, or composition: clear them without
+            // re-firing `App::on_focus(false)` or `Action::WindowFocus(false)`.
+            if self.has_active_pointer_interaction() || self.any_button_down() {
+                self.cancel_pointer();
+            }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
@@ -335,7 +339,7 @@ impl RuntimeCore {
     }
 
     /// Host time on the logical clock.
-    pub(in crate::runtime) fn wall_clock(&self) -> Option<f64> {
+    pub(crate) fn wall_clock(&self) -> Option<f64> {
         #[cfg(test)]
         if let Some(now) = self.frame.test_clock_now() { return Some(now); }
         self.wall_start.map(|t0| t0.elapsed().as_secs_f64())
@@ -402,6 +406,7 @@ impl RuntimeCore {
     }
 
     /// Includes wakes queued by handlers that have not yet been scheduled on the clock.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_pending_wakes(&self) -> bool {
         self.frame.pending.has_arming_wakes() || self.wake_deadline().is_some()
     }

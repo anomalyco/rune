@@ -15,7 +15,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use windows_sys::Win32::Graphics::Dwm::{
+use rune_win32::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
 
@@ -293,19 +293,19 @@ fn activate(window: &winit::window::Window) {
 
 /// Brings `hwnd` to the foreground and gives it the focus when this process may take the
 /// foreground, and otherwise leaves it where it is (see `activate`). False when it may not.
-pub(super) fn take_foreground(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+pub(super) fn take_foreground(hwnd: rune_win32::Win32::Foundation::HWND) -> bool {
     // SAFETY: plain calls on this process's id and a window this thread owns.
     unsafe {
-        if windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows_sys::Win32::System::Threading::GetCurrentProcessId()) == 0 { return false; }
-        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        if rune_win32::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(rune_win32::Win32::System::Threading::GetCurrentProcessId()) == 0 { return false; }
+        rune_win32::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
     }
     true
 }
 
 /// Whether this is the launch's first activation and the launch asked for none (see `activate`).
 fn launch_asks_no_activation() -> bool {
-    use windows_sys::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE};
+    use rune_win32::Win32::System::Threading::{GetStartupInfoW, STARTF_USESHOWWINDOW, STARTUPINFOW};
+    use rune_win32::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNA, SW_SHOWNOACTIVATE};
     static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
     if !FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) { return false; }
     // SAFETY: GetStartupInfoW fills the struct whose size it's given.

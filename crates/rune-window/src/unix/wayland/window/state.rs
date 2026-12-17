@@ -1,25 +1,25 @@
 //! Wayland window handle (`wl_surface` + `xdg_surface` + `xdg_toplevel`) and [`PlatformWindow`].
 
 
-use wayland_client::backend::ObjectId;
-use wayland_client::protocol::wl_compositor::WlCompositor;
-use wayland_client::protocol::wl_output::WlOutput;
-use wayland_client::protocol::wl_pointer::WlPointer;
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_shm::WlShm;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Proxy, QueueHandle};
-use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
-use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
-use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
-use wayland_protocols::xdg::shell::client::xdg_surface::XdgSurface;
-use wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel;
-use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use rune_core::linux_wayland::backend::ObjectId;
+use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+use rune_core::linux_wayland::protocol::wl_output::WlOutput;
+use rune_core::linux_wayland::protocol::wl_pointer::WlPointer;
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_shm::WlShm;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Proxy, QueueHandle};
+use rune_core::linux_wayland::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::ZwpConfinedPointerV1;
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::ZwpPointerConstraintsV1;
+use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1;
+use rune_core::linux_wayland::xdg::shell::client::xdg_surface::XdgSurface;
+use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::XdgToplevel;
+use rune_core::linux_wayland::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
 
 use crate::cursor::Cursor;
 use crate::dpi::{LogicalPosition, LogicalSize};
@@ -31,7 +31,9 @@ use super::super::state::WaylandState;
 
 use super::configure::{
     ActiveTouches, ConfigureOutcome, ConfirmedConfigure, PendingConfigure, XdgDecorationMode,
-    evaluate_configure, opaque_region_rects,
+    XdgSizeConstraintOp, XdgSizeConstraints, clamp_u32_to_xdg_i32, clamp_xdg_extent,
+    commit_pending_configure, opaque_region_rects, plan_xdg_size_constraint_ops,
+    resolve_resize_bounds, resolve_xdg_size_constraints, xdg_window_geometry,
 };
 
 /// Snapshot of an entered pointer's identity and latest serials needed by window requests.
@@ -62,8 +64,11 @@ pub(crate) struct WaylandWindowState {
     pub(crate) toplevel_icon: Option<ToplevelIcon>,
 
     pub(crate) size: LogicalSize<u32>,
+    pub(crate) floating_size: LogicalSize<u32>,
     pub(crate) min_inner_size: Option<LogicalSize<u32>>,
     pub(crate) max_inner_size: Option<LogicalSize<u32>>,
+    /// Last normalized `(min, max)` pair marshalled to `xdg_toplevel`.
+    pub(crate) sent_size_constraints: Option<XdgSizeConstraints>,
     pub(crate) scale_factor: f64,
     pub(crate) preferred_buffer_scale: Option<i32>,
     pub(crate) has_fractional_scale: bool,
@@ -80,6 +85,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) initial_configure_done: bool,
     pub(crate) pending_configure: PendingConfigure,
     pub(crate) last_configure: Option<ConfirmedConfigure>,
+    pub(crate) configured_resize_size: (Option<u32>, Option<u32>),
 
     pub(crate) focused_seats: Vec<ObjectId>,
     pub(crate) entered_pointers: Vec<WindowPointerRef>,
@@ -96,6 +102,7 @@ pub(crate) struct WaylandWindowState {
     pub(crate) ime_purpose: ImePurpose,
     pub(crate) ime_cursor_area: Option<(LogicalPosition<i32>, LogicalSize<i32>)>,
     pub(crate) ime_config_dirty: bool,
+    pub(crate) ime_reset_pending: bool,
     pub(crate) ime_cursor_dirty: bool,
 }
 
@@ -180,8 +187,8 @@ impl WaylandWindowState {
         }
         let region = self.compositor.create_region(&self.qh, ());
         let (rects, count) = opaque_region_rects(
-            self.size.width as i32,
-            self.size.height as i32,
+            clamp_u32_to_xdg_i32(self.size.width),
+            clamp_u32_to_xdg_i32(self.size.height),
             self.effective_corner_radius(),
         );
         for &(x, y, w, h) in &rects[..count] {
@@ -191,70 +198,83 @@ impl WaylandWindowState {
         region.destroy();
     }
 
-    pub(crate) fn apply_size_constraints(&self) {
-        let (min_w, min_h) = if self.resizable {
-            self.min_inner_size.map_or((1, 1), |s| (s.width.max(1) as i32, s.height.max(1) as i32))
-        } else {
-            (self.size.width as i32, self.size.height as i32)
-        };
-        let (max_w, max_h) = if self.resizable {
-            self.max_inner_size.map_or((0, 0), |s| (s.width as i32, s.height as i32))
-        } else {
-            (self.size.width as i32, self.size.height as i32)
-        };
-        self.xdg_toplevel.set_min_size(min_w, min_h);
-        self.xdg_toplevel.set_max_size(max_w, max_h);
+    pub(crate) fn resolved_size_constraints(&self) -> XdgSizeConstraints {
+        resolve_xdg_size_constraints(
+            self.resizable,
+            self.size,
+            self.min_inner_size,
+            self.max_inner_size,
+        )
+    }
+
+    pub(crate) fn apply_size_constraints(&mut self) {
+        self.sent_size_constraints = None;
+        self.sync_size_constraints();
+    }
+
+    pub(crate) fn sync_size_constraints(&mut self) -> bool {
+        let (next, changed) = self.apply_size_constraints_from(self.sent_size_constraints);
+        self.sent_size_constraints = Some(next);
+        changed
+    }
+
+    pub(crate) fn apply_size_constraints_from(
+        &self,
+        prev: Option<XdgSizeConstraints>,
+    ) -> (XdgSizeConstraints, bool) {
+        let next = self.resolved_size_constraints();
+        let (ops, count) = plan_xdg_size_constraint_ops(prev, next);
+        for &op in &ops[..count] {
+            match op {
+                XdgSizeConstraintOp::Min(w, h) => self.xdg_toplevel.set_min_size(w, h),
+                XdgSizeConstraintOp::Max(w, h) => self.xdg_toplevel.set_max_size(w, h),
+            }
+        }
+        (next, count > 0)
+    }
+
+    pub(crate) fn apply_window_geometry(&self) {
+        let w = clamp_u32_to_xdg_i32(self.size.width);
+        let h = clamp_u32_to_xdg_i32(self.size.height);
+        if let Some((x, y, w, h)) = xdg_window_geometry(self.initial_configure_done, 0, 0, w, h) {
+            self.xdg_surface.set_window_geometry(x, y, w, h);
+        }
     }
 
     pub(crate) fn apply_viewport(&self) {
         if let Some(vp) = self.viewport.as_ref() {
-            vp.set_destination(self.size.width.max(1) as i32, self.size.height.max(1) as i32);
+            vp.set_destination(
+                clamp_xdg_extent(self.size.width) as i32,
+                clamp_xdg_extent(self.size.height) as i32,
+            );
         } else if self.wl_surface.version() >= 3 {
             self.wl_surface.set_buffer_scale(self.scale_factor.round().max(1.0) as i32);
         }
     }
 
     pub(crate) fn apply_configure(&mut self) -> ConfigureOutcome {
-        let pending = self.pending_configure;
-        let next = ConfirmedConfigure {
-            states: pending.states,
-            decoration_mode: pending.decoration_mode,
-            capabilities: pending.capabilities,
-            has_capabilities: pending.has_capabilities,
-        };
-        let mut target_w = pending.new_size.0.unwrap_or(self.size.width).max(1);
-        let mut target_h = pending.new_size.1.unwrap_or(self.size.height).max(1);
-        if let Some((bw, bh)) = pending.suggested_bounds {
-            if pending.new_size.0.is_none() && bw > 0 {
-                target_w = target_w.min(bw);
-            }
-            if pending.new_size.1.is_none() && bh > 0 {
-                target_h = target_h.min(bh);
-            }
-        }
-        if let Some(min) = self.min_inner_size {
-            target_w = target_w.max(min.width);
-            target_h = target_h.max(min.height);
-        }
-        if let Some(max) = self.max_inner_size {
-            if max.width > 0 {
-                target_w = target_w.min(max.width);
-            }
-            if max.height > 0 {
-                target_h = target_h.min(max.height);
-            }
-        }
-        let target_size = LogicalSize::new(target_w.max(1), target_h.max(1));
-        let outcome = evaluate_configure(
+        let incoming_size = self.pending_configure.new_size;
+        let (next, target_size, outcome) = commit_pending_configure(
             self.xdg_toplevel.version(),
+            &mut self.pending_configure,
             self.last_configure,
-            next,
+            self.resizable,
             self.size,
-            target_size,
+            self.floating_size,
+            self.min_inner_size,
+            self.max_inner_size,
         );
+        self.configured_resize_size =
+            resolve_resize_bounds(next.states, incoming_size, self.configured_resize_size);
         self.last_configure = Some(next);
         self.size = target_size;
-        self.xdg_surface.set_window_geometry(0, 0, target_size.width as i32, target_size.height as i32);
+        if next.is_floating() {
+            self.floating_size = target_size;
+        }
+        if outcome.resync_size_constraints {
+            self.sync_size_constraints();
+        }
+        self.apply_window_geometry();
         self.apply_viewport();
         self.reload_opaque_region();
         outcome
@@ -272,7 +292,7 @@ impl WaylandWindowState {
                     (Some(ti), Some(xdg))
                 }
                 Err(err) => {
-                    log::warn!("Wayland set_window_icon failed: {err}");
+                    crate::diag_log!(warn, "Wayland set_window_icon failed: {err}");
                     return;
                 }
             },

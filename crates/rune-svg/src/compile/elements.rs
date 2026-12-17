@@ -1,7 +1,8 @@
 //! Element dispatch, shape/marker/pattern enqueueing, and sub-SVG scheduling for `CompileEngine`.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
+use crate::filter::parse::PendingFeImage;
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::path_stroke::PathBuf;
 use crate::xml::{
@@ -262,12 +263,30 @@ impl CompileEngine {
                 }
             }
             "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" => {
+                if tag.as_ref() == "path" && style.marker_mid.is_some() {
+                    if let Some(d_str) = self.docs[doc_idx].doc.attr(node, "d") {
+                        // Charge worst-case arc-to-cubic vertex amplification (4 cubics per arc)
+                        // so packed-arc `marker-mid` floods cannot bypass MAX_SVG_RESOURCE_REFS.
+                        let arc_cmds = d_str.bytes().filter(|&b| b == b'a' || b == b'A').count();
+                        if arc_cmds > 0 {
+                            budget.charge_resource_ref(arc_cmds.saturating_mul(3))?;
+                        }
+                    }
+                }
                 if let Some(path) =
                     build_shape(&self.docs[doc_idx].doc, node, &tag, vp, style.font_size)
                 {
-                    self.emit_shape_nonrecursive(
-                        doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
-                    )?;
+                    if tag.as_ref() == "line" {
+                        let mut line_style = style.clone();
+                        line_style.fill = crate::css::color::PaintValue::None;
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &line_style, &local, sub_depth, budget,
+                        )?;
+                    } else {
+                        self.emit_shape_nonrecursive(
+                            doc_idx, path, ctm, vp, &style, &local, sub_depth, budget,
+                        )?;
+                    }
                 }
             }
             "image" => {
@@ -375,6 +394,7 @@ impl CompileEngine {
                     &self.docs[doc_idx].doc,
                     &self.docs[doc_idx].defs,
                     node,
+                    sub_depth,
                     budget,
                 )?;
                 #[cfg(feature = "text")]
@@ -424,13 +444,13 @@ impl CompileEngine {
         let (fill_paint, fill_pat) = resolve_paint_nonrecursive(
             &style.fill,
             doc_idx,
-            &self.docs[doc_idx],
+            &mut self.docs[doc_idx],
             bbox,
             style.color,
             vp,
             style.font_size,
             budget,
-            &mut self.guard,
+            &self.guard,
         )?;
         let fill = fill_paint.map(|paint| FillStyle {
             paint,
@@ -441,13 +461,13 @@ impl CompileEngine {
             resolve_paint_nonrecursive(
                 &style.stroke,
                 doc_idx,
-                &self.docs[doc_idx],
+                &mut self.docs[doc_idx],
                 bbox,
                 style.color,
                 vp,
                 style.font_size,
                 budget,
-                &mut self.guard,
+                &self.guard,
             )?
         } else {
             (None, None)
@@ -488,7 +508,7 @@ impl CompileEngine {
                     continue;
                 }
                 budget.charge_resource_ref(1)?;
-                if let Some((mtf, clip)) = marker_transform(
+                if let Some((mtf, clip, marker_vp)) = marker_transform(
                     &self.docs[doc_idx].doc,
                     mnode,
                     pl,
@@ -496,16 +516,17 @@ impl CompileEngine {
                     vp,
                     style.font_size,
                 ) {
-                    scheduled.push((mnode, concat_tf(ctm, mtf), clip));
+                    let clip = clip.map(|(rect, vp_tf)| (rect, concat_tf(ctm, vp_tf)));
+                    scheduled.push((mnode, concat_tf(ctm, mtf), clip, marker_vp));
                 }
             }
-            for (mnode, full_tf, clip) in scheduled.into_iter().rev() {
+            for (mnode, full_tf, clip, marker_vp) in scheduled.into_iter().rev() {
                 self.tasks.push(WalkTask::StartMarker {
                     doc_idx,
                     marker_node: mnode,
                     ctm: full_tf,
                     clip,
-                    vp,
+                    vp: marker_vp,
                     color: style.color,
                     sub_depth,
                 });
@@ -536,24 +557,25 @@ impl CompileEngine {
                 object_bbox: bbox,
             });
 
-            // Enqueue pattern sub-scene compilation iteratively (guard was already entered).
+            // Defer pattern sub-scene entry until task pop so sibling guards stay strictly LIFO.
             for (is_stroke, pat_opt) in [(true, stroke_pat), (false, fill_pat)] {
                 if let Some(pat) = pat_opt {
-                    self.enqueue_pattern(sink_idx, cmd_idx, is_stroke, doc_idx, pat, sub_depth);
+                    self.tasks.push(WalkTask::StartPattern {
+                        target_sink_idx: sink_idx,
+                        cmd_idx,
+                        is_stroke,
+                        doc_idx,
+                        pat,
+                        sub_depth,
+                    });
                 }
-            }
-        } else {
-            if fill_pat.is_some() {
-                self.guard.exit();
-            }
-            if stroke_pat.is_some() {
-                self.guard.exit();
             }
         }
         Ok(())
     }
 
-    fn enqueue_pattern(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_pattern(
         &mut self,
         target_sink_idx: usize,
         cmd_idx: usize,
@@ -561,8 +583,11 @@ impl CompileEngine {
         doc_idx: usize,
         pat: PendingPattern,
         sub_depth: usize,
-    ) {
-        let _ = pat.pattern_node;
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        if !self.guard.enter(doc_idx, pat.pattern_node, budget)? {
+            return Ok(());
+        }
         self.sinks.push(CmdSink::new());
         let saved_anc = std::mem::replace(
             &mut self.ancestors,
@@ -594,5 +619,85 @@ impl CompileEngine {
                 is_use_root: false,
             });
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_fe_image(
+        &mut self,
+        target_sink_idx: usize,
+        push_cmd_idx: usize,
+        doc_idx: usize,
+        vp: [f32; 2],
+        current_color: [u8; 4],
+        sub_depth: usize,
+        pending: PendingFeImage,
+        options: &SvgOptions,
+        budget: &mut CompileBudget,
+    ) -> Result<(), SvgError> {
+        match pending {
+            PendingFeImage::ElementRef { prim_idx, target } => {
+                if !self.guard.enter(doc_idx, target, budget)? {
+                    return Ok(());
+                }
+                self.sinks.push(CmdSink::new());
+                let saved_anc = std::mem::replace(
+                    &mut self.ancestors,
+                    ancestor_chain(&self.docs[doc_idx].doc, target),
+                );
+                self.ancestors.pop();
+                let saved_use = std::mem::take(&mut self.use_cycle);
+                self.tasks.push(WalkTask::RestoreContext {
+                    ancestors: saved_anc,
+                    use_cycle: saved_use,
+                });
+                self.tasks.push(WalkTask::FinishFeImage {
+                    target_sink_idx,
+                    push_cmd_idx,
+                    prim_idx,
+                    pop_guard: true,
+                });
+                self.tasks.push(WalkTask::Enter {
+                    doc_idx,
+                    node: target,
+                    ctm: Transform::IDENTITY,
+                    vp,
+                    style: InheritedStyle::root(current_color),
+                    parent_local: None,
+                    xml_depth: 1,
+                    sub_depth,
+                    use_target: None,
+                    is_use_root: true,
+                });
+            }
+            PendingFeImage::SubSvg { prim_idx, bytes } => {
+                let (sub_doc, _intrinsic, sub_vb_tf, sub_vp) = parse_sub_svg_doc(&bytes, budget)?;
+                let new_doc_idx = self.docs.len();
+                let sub_root = sub_doc.doc.root;
+                self.docs.push(sub_doc);
+                self.sinks.push(CmdSink::new());
+                let saved_anc = std::mem::replace(&mut self.ancestors, vec![sub_root]);
+                let saved_use = std::mem::take(&mut self.use_cycle);
+                self.tasks.push(WalkTask::RestoreContext {
+                    ancestors: saved_anc,
+                    use_cycle: saved_use,
+                });
+                self.tasks.push(WalkTask::FinishFeImage {
+                    target_sink_idx,
+                    push_cmd_idx,
+                    prim_idx,
+                    pop_guard: false,
+                });
+                self.enqueue_doc_root_children(
+                    new_doc_idx,
+                    sub_vb_tf,
+                    sub_vp,
+                    sub_depth + 1,
+                    options,
+                    budget,
+                )?;
+            }
+        }
+        Ok(())
     }
 }

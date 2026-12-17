@@ -16,12 +16,7 @@ use crate::audio::wasapi::ComGuard;
 use crate::audio::{AudioInputConfig, AudioInputStream};
 use rune_core::machine::Attempt;
 use std::ffi::{CStr, c_int, c_void};
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Media::MediaFoundation::{
+use crate::win_com::mf::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
@@ -29,10 +24,15 @@ use windows::Win32::Media::MediaFoundation::{
     MF_TRANSCODE_CONTAINERTYPE, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio,
     MFTranscodeContainerType_MPEG4,
 };
-use windows::Win32::System::LibraryLoader::{
+use crate::win_com::{DxWrapper, HResult, hr_message, wide_nul, wide_os_nul};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use rune_win32::Win32::Foundation::HMODULE;
+use rune_win32::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LoadLibraryExW,
 };
-use windows::core::{HRESULT, HSTRING, Interface, PCSTR, PCWSTR};
+use rune_win32::core::PCWSTR;
 
 pub(super) const IS_SUPPORTED: bool = true;
 pub(crate) use pcm::Session;
@@ -137,13 +137,13 @@ fn open_windows_session(
 // Media Foundation Sink Writer (M4A / AAC)
 // ============================================================================
 
-type MfStartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
-type MfCreateAttributesFn = unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT;
-type MfCreateMediaTypeFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
-type MfCreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
-type MfCreateSampleFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+type MfStartupFn = unsafe extern "system" fn(u32, u32) -> HResult;
+type MfCreateAttributesFn = unsafe extern "system" fn(*mut *mut c_void, u32) -> HResult;
+type MfCreateMediaTypeFn = unsafe extern "system" fn(*mut *mut c_void) -> HResult;
+type MfCreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> HResult;
+type MfCreateSampleFn = unsafe extern "system" fn(*mut *mut c_void) -> HResult;
 type MfCreateSinkWriterFromUrlFn =
-    unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT;
+    unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, *mut *mut c_void) -> HResult;
 
 struct SinkWriterApi {
     create_attributes: MfCreateAttributesFn,
@@ -161,7 +161,7 @@ static SINK_WRITER_API: OnceLock<Result<SinkWriterApi, String>> = OnceLock::new(
 /// `F` must match the exact ABI signature of the exported symbol `name`.
 unsafe fn lookup_symbol<F: Copy>(module: HMODULE, name: &CStr) -> Option<F> {
     // SAFETY: `module` is a live process-cached HMODULE and `name` is NUL-terminated.
-    let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }?;
+    let proc = unsafe { GetProcAddress(module, name.as_ptr().cast()) }?;
     debug_assert_eq!(size_of::<F>(), size_of_val(&proc));
     // SAFETY: caller guarantees `F` matches the symbol's signature.
     Some(unsafe { std::mem::transmute_copy(&proc) })
@@ -192,9 +192,11 @@ impl SinkWriterApi {
                 create_sink_writer: lookup_symbol(rw, c"MFCreateSinkWriterFromURL")
                     .ok_or_else(missing)?,
             };
+            // Held process-wide in `SINK_WRITER_API`'s `OnceLock` with no matching `MFShutdown`
+            // so process teardown never deadlocks under loader lock during DLL unload.
             startup(MF_VERSION, 0)
                 .ok()
-                .map_err(|e| format!("Media Foundation didn't start: {}", e.message()))?;
+                .map_err(|e| format!("Media Foundation didn't start: {}", hr_message(e)))?;
             Ok(api)
         }
     }
@@ -205,8 +207,9 @@ impl SinkWriterApi {
         unsafe {
             (self.create_attributes)(&mut raw, initial_size)
                 .ok()
-                .map_err(|e| format!("couldn't create Media Foundation attributes: {}", e.message()))?;
-            Ok(IMFAttributes::from_raw(raw))
+                .map_err(|e| format!("couldn't create Media Foundation attributes: {}", hr_message(e)))?;
+            IMFAttributes::from_raw_opt(raw)
+                .ok_or_else(|| "Media Foundation returned null attributes".to_string())
         }
     }
 
@@ -216,8 +219,9 @@ impl SinkWriterApi {
         unsafe {
             (self.create_media_type)(&mut raw)
                 .ok()
-                .map_err(|e| format!("couldn't create Media Foundation media type: {}", e.message()))?;
-            Ok(IMFMediaType::from_raw(raw))
+                .map_err(|e| format!("couldn't create Media Foundation media type: {}", hr_message(e)))?;
+            IMFMediaType::from_raw_opt(raw)
+                .ok_or_else(|| "Media Foundation returned null media type".to_string())
         }
     }
 
@@ -227,8 +231,9 @@ impl SinkWriterApi {
         unsafe {
             (self.create_memory_buffer)(max_len, &mut raw)
                 .ok()
-                .map_err(|e| format!("couldn't allocate Media Foundation buffer: {}", e.message()))?;
-            Ok(IMFMediaBuffer::from_raw(raw))
+                .map_err(|e| format!("couldn't allocate Media Foundation buffer: {}", hr_message(e)))?;
+            IMFMediaBuffer::from_raw_opt(raw)
+                .ok_or_else(|| "Media Foundation returned null buffer".to_string())
         }
     }
 
@@ -238,8 +243,9 @@ impl SinkWriterApi {
         unsafe {
             (self.create_sample)(&mut raw)
                 .ok()
-                .map_err(|e| format!("couldn't create Media Foundation sample: {}", e.message()))?;
-            Ok(IMFSample::from_raw(raw))
+                .map_err(|e| format!("couldn't create Media Foundation sample: {}", hr_message(e)))?;
+            IMFSample::from_raw_opt(raw)
+                .ok_or_else(|| "Media Foundation returned null sample".to_string())
         }
     }
 }
@@ -267,23 +273,24 @@ impl MfAacSink {
         unsafe {
             attrs
                 .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
-                .map_err(|e| format!("couldn't configure MP4 container: {}", e.message()))?;
+                .map_err(|e| format!("couldn't configure MP4 container: {}", hr_message(e)))?;
         }
 
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide = wide_os_nul(path.as_os_str());
         let mut writer_raw = std::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated UTF-16, `attrs` is valid, and `MFCreateSinkWriterFromURL`
         // returns one owned `IMFSinkWriter` pointer in `writer_raw` on success.
         let writer = unsafe {
             (api.create_sink_writer)(
-                PCWSTR(wide.as_ptr()),
+                wide.as_ptr(),
                 std::ptr::null_mut(),
                 attrs.as_raw(),
                 &mut writer_raw,
             )
             .ok()
-            .map_err(|e| format!("couldn't create {}: {}", path.display(), e.message()))?;
-            IMFSinkWriter::from_raw(writer_raw)
+            .map_err(|e| format!("couldn't create {}: {}", path.display(), hr_message(e)))?;
+            IMFSinkWriter::from_raw_opt(writer_raw)
+                .ok_or_else(|| format!("couldn't create {}: null sink writer", path.display()))?
         };
 
         let out_type = api.media_type()?;
@@ -299,12 +306,12 @@ impl MfAacSink {
                 .and_then(|()| out_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes_per_sec))
                 .and_then(|()| out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0))
                 .and_then(|()| out_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29))
-                .map_err(|e| format!("couldn't configure AAC output type: {}", e.message()))?;
+                .map_err(|e| format!("couldn't configure AAC output type: {}", hr_message(e)))?;
         }
 
         // SAFETY: `writer` and `out_type` are valid COM objects on this COM-initialized thread.
         let stream_index = unsafe { writer.AddStream(&out_type) }
-            .map_err(|e| format!("couldn't add AAC stream to sink writer: {}", e.message()))?;
+            .map_err(|e| format!("couldn't add AAC stream to sink writer: {}", hr_message(e)))?;
 
         let in_type = api.media_type()?;
         let block_align = u32::from(channels) * 2;
@@ -319,13 +326,13 @@ impl MfAacSink {
                 .and_then(|()| in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(channels)))
                 .and_then(|()| in_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align))
                 .and_then(|()| in_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, pcm_byte_rate))
-                .map_err(|e| format!("couldn't configure PCM input type: {}", e.message()))?;
+                .map_err(|e| format!("couldn't configure PCM input type: {}", hr_message(e)))?;
             writer
                 .SetInputMediaType(stream_index, &in_type, None::<&IMFAttributes>)
-                .map_err(|e| format!("couldn't set PCM input type on sink writer: {}", e.message()))?;
+                .map_err(|e| format!("couldn't set PCM input type on sink writer: {}", hr_message(e)))?;
             writer
                 .BeginWriting()
-                .map_err(|e| format!("couldn't begin writing AAC recording: {}", e.message()))?;
+                .map_err(|e| format!("couldn't begin writing AAC recording: {}", hr_message(e)))?;
         }
 
         Ok(Self {
@@ -365,7 +372,7 @@ impl AudioSink for MfAacSink {
         unsafe {
             buffer
                 .Lock(&mut dst, Some(&mut max_len), None)
-                .map_err(|e| format!("couldn't lock Media Foundation buffer: {}", e.message()))?;
+                .map_err(|e| format!("couldn't lock Media Foundation buffer: {}", hr_message(e)))?;
             if dst.is_null() || max_len < byte_len {
                 buffer.Unlock().ok();
                 return Err("Media Foundation returned an undersized audio buffer".into());
@@ -373,10 +380,10 @@ impl AudioSink for MfAacSink {
             std::ptr::copy_nonoverlapping(self.pcm_bytes.as_ptr(), dst, self.pcm_bytes.len());
             buffer
                 .Unlock()
-                .map_err(|e| format!("couldn't unlock Media Foundation buffer: {}", e.message()))?;
+                .map_err(|e| format!("couldn't unlock Media Foundation buffer: {}", hr_message(e)))?;
             buffer
                 .SetCurrentLength(byte_len)
-                .map_err(|e| format!("couldn't set Media Foundation buffer length: {}", e.message()))?;
+                .map_err(|e| format!("couldn't set Media Foundation buffer length: {}", hr_message(e)))?;
         }
 
         let sample = self.api.sample()?;
@@ -390,7 +397,7 @@ impl AudioSink for MfAacSink {
                 .and_then(|()| sample.SetSampleTime(pts_hns))
                 .and_then(|()| sample.SetSampleDuration(dur_hns))
                 .and_then(|()| self.writer.WriteSample(self.stream_index, &sample))
-                .map_err(|e| format!("couldn't write AAC audio sample: {}", e.message()))?;
+                .map_err(|e| format!("couldn't write AAC audio sample: {}", hr_message(e)))?;
         }
         self.frames_written += frames as u64;
         Ok(())
@@ -400,7 +407,7 @@ impl AudioSink for MfAacSink {
         // SAFETY: `self.writer` is live and `BeginWriting` succeeded; `Finalize` flushes the AAC
         // encoder and writes the MP4 `moov` atom.
         unsafe { self.writer.Finalize() }
-            .map_err(|e| format!("couldn't finalize AAC recording: {}", e.message()))
+            .map_err(|e| format!("couldn't finalize AAC recording: {}", hr_message(e)))
     }
 }
 
@@ -425,13 +432,19 @@ fn win_opus_fns() -> Result<OpusFns, String> {
     WIN_OPUS_FNS
         .get_or_init(|| {
             for dll in ["opus.dll", "libopus-0.dll"] {
+                let wide = wide_nul(dll);
                 // SAFETY: Loads an optional runtime Opus DLL using safe default search directories
                 // (never the current working directory). Kept loaded for process lifetime.
-                let Ok(module) = (unsafe {
-                    LoadLibraryExW(&HSTRING::from(dll), None, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
-                }) else {
-                    continue;
+                let module = unsafe {
+                    LoadLibraryExW(
+                        wide.as_ptr(),
+                        std::ptr::null_mut(),
+                        LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                    )
                 };
+                if module.is_null() {
+                    continue;
+                }
                 // SAFETY: Symbol signatures match `<opus/opus.h>` C ABI.
                 unsafe {
                     if let (Some(create), Some(encode_float), Some(destroy)) = (

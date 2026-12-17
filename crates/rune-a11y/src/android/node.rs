@@ -8,9 +8,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(all(target_os = "android", feature = "android"))]
-use jni_sys::{jint, jobject, jvalue};
+use rune_core::android_ffi::{jint, jobject, jvalue};
 
-use crate::filter::common_filter as filter;
+use super::util::android_filter as filter;
 #[cfg(all(target_os = "android", feature = "android"))]
 use crate::roles::Live;
 use crate::roles::{Action, Role, Toggled};
@@ -196,7 +196,6 @@ impl NodeWrapper<'_> {
                     "android.widget.Button"
                 }
             }
-            Role::PdfActionableHighlight => "android.widget.Button",
             Role::CheckBox => "android.widget.CheckBox",
             Role::RadioButton => "android.widget.RadioButton",
             Role::RadioGroup => "android.widget.RadioGroup",
@@ -243,15 +242,97 @@ impl NodeWrapper<'_> {
     }
 
     #[cfg(all(target_os = "android", feature = "android"))]
-    pub(crate) fn populate_node_info(
+    pub(crate) fn snapshot_node_info(&self, id_map: &mut NodeIdMap) -> NodeInfoSnapshot {
+        let child_ids = self
+            .0
+            .filtered_children(filter)
+            .map(|child| id_map.get_or_create_java_id(&child))
+            .collect();
+        let parent = self.0.filtered_parent(&filter).map(|p| {
+            if p.is_root() {
+                None
+            } else {
+                Some(id_map.get_or_create_java_id(&p))
+            }
+        });
+        let bounds = self.0.bounding_box().map(|rect| (rect, self.bounds_in_parent()));
+        let can_focus = self.is_focusable() && !self.0.is_focused();
+        let live_region = match self.0.live() {
+            Live::Off => LIVE_REGION_NONE,
+            Live::Polite => LIVE_REGION_POLITE,
+            Live::Assertive => LIVE_REGION_ASSERTIVE,
+        };
+        NodeInfoSnapshot {
+            child_ids,
+            parent,
+            bounds,
+            checkable: self.is_checkable(),
+            checked: self.is_checked(),
+            bool_props: [
+                self.is_editable(),
+                self.is_enabled(),
+                self.is_focusable(),
+                self.is_focused(),
+                self.is_password(),
+                self.is_scrollable(),
+                self.is_selected(),
+                true,
+            ],
+            content_description: self.content_description(),
+            text: self.text(),
+            text_selection: self.text_selection(),
+            url: self.url().map(str::to_owned),
+            class_name: self.class_name(),
+            add_click: self.0.is_clickable(&filter) || (can_focus && !self.is_range_control()),
+            add_focus: can_focus,
+            supports_text_navigation: self.supports_text_navigation(),
+            scroll_backward: self.0.supports_action(Action::ScrollLeft, &filter)
+                || self.0.supports_action(Action::ScrollUp, &filter)
+                || self.0.supports_decrement(&filter),
+            scroll_forward: self.0.supports_action(Action::ScrollRight, &filter)
+                || self.0.supports_action(Action::ScrollDown, &filter)
+                || self.0.supports_increment(&filter),
+            range: self.range(),
+            supports_set_progress: self.supports_set_progress(),
+            live_region,
+        }
+    }
+}
+
+/// Owned snapshot of all `AccessibilityNodeInfo` properties extracted under the tree read lock
+/// so JNI calls in `Adapter::create_accessibility_node_info` run completely lock-free.
+#[cfg(all(target_os = "android", feature = "android"))]
+pub(crate) struct NodeInfoSnapshot {
+    child_ids: Vec<i32>,
+    parent: Option<Option<i32>>,
+    bounds: Option<(crate::geometry::Rect, Option<[i32; 4]>)>,
+    checkable: bool,
+    checked: bool,
+    bool_props: [bool; 8],
+    content_description: Option<String>,
+    text: Option<String>,
+    text_selection: Option<(usize, usize)>,
+    url: Option<String>,
+    class_name: &'static str,
+    add_click: bool,
+    add_focus: bool,
+    supports_text_navigation: bool,
+    scroll_backward: bool,
+    scroll_forward: bool,
+    range: Option<Range>,
+    supports_set_progress: bool,
+    live_region: jint,
+}
+
+#[cfg(all(target_os = "android", feature = "android"))]
+impl NodeInfoSnapshot {
+    pub(crate) fn populate_jni(
         &self,
         jni: Jni<'_>,
         host: jobject,
-        id_map: &mut NodeIdMap,
         node_info: jobject,
     ) -> bool {
-        for child in self.0.filtered_children(filter) {
-            let child_id = id_map.get_or_create_java_id(&child);
+        for &child_id in &self.child_ids {
             if !jni.call_void(
                 node_info,
                 c"addChild",
@@ -261,29 +342,27 @@ impl NodeWrapper<'_> {
                 return false;
             }
         }
-        if let Some(parent) = self.0.filtered_parent(&filter) {
-            let ok = if parent.is_root() {
-                jni.call_void(
+        if let Some(parent) = self.parent {
+            let ok = match parent {
+                None => jni.call_void(
                     node_info,
                     c"setParent",
                     c"(Landroid/view/View;)V",
                     &[jvalue { l: host }],
-                )
-            } else {
-                let parent_id = id_map.get_or_create_java_id(&parent);
-                jni.call_void(
+                ),
+                Some(parent_id) => jni.call_void(
                     node_info,
                     c"setParent",
                     c"(Landroid/view/View;I)V",
                     &[jvalue { l: host }, jvalue { i: parent_id }],
-                )
+                ),
             };
             if !ok {
                 return false;
             }
         }
 
-        if let Some(rect) = self.0.bounding_box() {
+        if let Some((rect, bounds_in_parent)) = self.bounds {
             let Some(location) = jni.new_int_array(2) else {
                 return false;
             };
@@ -304,7 +383,7 @@ impl NodeWrapper<'_> {
             let Some(rect_cls) = jni.find_class(c"android/graphics/Rect") else {
                 return false;
             };
-            if let Some([pl, pt, pr, pb]) = self.bounds_in_parent() {
+            if let Some([pl, pt, pr, pb]) = bounds_in_parent {
                 let Some(parent_rect) = jni.new_object(
                     rect_cls.raw(),
                     c"(IIII)V",
@@ -348,7 +427,7 @@ impl NodeWrapper<'_> {
             }
         }
 
-        if self.is_checkable() {
+        if self.checkable {
             if !jni.call_void(
                 node_info,
                 c"setCheckable",
@@ -358,29 +437,29 @@ impl NodeWrapper<'_> {
                 node_info,
                 c"setChecked",
                 c"(Z)V",
-                &[jvalue { z: jbool(self.is_checked()) }],
+                &[jvalue { z: jbool(self.checked) }],
             ) {
                 return false;
             }
         }
-        let bool_props: [(&core::ffi::CStr, bool); 8] = [
-            (c"setEditable", self.is_editable()),
-            (c"setEnabled", self.is_enabled()),
-            (c"setFocusable", self.is_focusable()),
-            (c"setFocused", self.is_focused()),
-            (c"setPassword", self.is_password()),
-            (c"setScrollable", self.is_scrollable()),
-            (c"setSelected", self.is_selected()),
-            (c"setVisibleToUser", true),
+        let bool_methods: [&core::ffi::CStr; 8] = [
+            c"setEditable",
+            c"setEnabled",
+            c"setFocusable",
+            c"setFocused",
+            c"setPassword",
+            c"setScrollable",
+            c"setSelected",
+            c"setVisibleToUser",
         ];
-        for (method, value) in bool_props {
+        for (method, value) in bool_methods.into_iter().zip(self.bool_props) {
             if !jni.call_void(node_info, method, c"(Z)V", &[jvalue { z: jbool(value) }]) {
                 return false;
             }
         }
 
-        if let Some(desc) = self.content_description() {
-            let Some(jdesc) = jni.new_utf16_string(&desc) else {
+        if let Some(desc) = &self.content_description {
+            let Some(jdesc) = jni.new_utf16_string(desc) else {
                 return false;
             };
             if !jni.call_void(
@@ -392,8 +471,8 @@ impl NodeWrapper<'_> {
                 return false;
             }
         }
-        if let Some(text) = self.text() {
-            let Some(jtext) = jni.new_utf16_string(&text) else {
+        if let Some(text) = &self.text {
+            let Some(jtext) = jni.new_utf16_string(text) else {
                 return false;
             };
             if !jni.call_void(
@@ -405,7 +484,7 @@ impl NodeWrapper<'_> {
                 return false;
             }
         }
-        if let Some((start, end)) = self.text_selection() {
+        if let Some((start, end)) = self.text_selection {
             let s = start.min(i32::MAX as usize) as jint;
             let e = end.min(i32::MAX as usize) as jint;
             if !jni.call_void(
@@ -418,7 +497,7 @@ impl NodeWrapper<'_> {
             }
         }
 
-        if let Some(url) = self.url() {
+        if let Some(url) = &self.url {
             let Some(extras) = jni.call_obj(node_info, c"getExtras", c"()Landroid/os/Bundle;", &[])
             else {
                 return false;
@@ -441,7 +520,7 @@ impl NodeWrapper<'_> {
             }
         }
 
-        let Some(cls_name) = jni.new_utf16_string(self.class_name()) else {
+        let Some(cls_name) = jni.new_utf16_string(self.class_name) else {
             return false;
         };
         if !jni.call_void(
@@ -453,18 +532,13 @@ impl NodeWrapper<'_> {
             return false;
         }
 
-        let can_focus = self.is_focusable() && !self.0.is_focused();
-        // Without a click action, TalkBack handles a double-tap on a range control by tapping
-        // its center, which allows jumping a slider to the midpoint.
-        if (self.0.is_clickable(&filter) || (can_focus && !self.is_range_control()))
-            && !add_action(jni, node_info, ACTION_CLICK)
-        {
+        if self.add_click && !add_action(jni, node_info, ACTION_CLICK) {
             return false;
         }
-        if can_focus && !add_action(jni, node_info, ACTION_FOCUS) {
+        if self.add_focus && !add_action(jni, node_info, ACTION_FOCUS) {
             return false;
         }
-        if self.supports_text_navigation() {
+        if self.supports_text_navigation {
             if !add_action(jni, node_info, ACTION_SET_SELECTION)
                 || !add_action(jni, node_info, ACTION_NEXT_AT_MOVEMENT_GRANULARITY)
                 || !add_action(jni, node_info, ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY)
@@ -484,22 +558,14 @@ impl NodeWrapper<'_> {
                 return false;
             }
         }
-        if (self.0.supports_action(Action::ScrollLeft, &filter)
-            || self.0.supports_action(Action::ScrollUp, &filter)
-            || self.0.supports_decrement(&filter))
-            && !add_action(jni, node_info, ACTION_SCROLL_BACKWARD)
-        {
+        if self.scroll_backward && !add_action(jni, node_info, ACTION_SCROLL_BACKWARD) {
             return false;
         }
-        if (self.0.supports_action(Action::ScrollRight, &filter)
-            || self.0.supports_action(Action::ScrollDown, &filter)
-            || self.0.supports_increment(&filter))
-            && !add_action(jni, node_info, ACTION_SCROLL_FORWARD)
-        {
+        if self.scroll_forward && !add_action(jni, node_info, ACTION_SCROLL_FORWARD) {
             return false;
         }
 
-        if let Some(range) = self.range() {
+        if let Some(range) = self.range {
             let Some(range_info) = range_to_java(jni, range) else {
                 return false;
             };
@@ -512,7 +578,7 @@ impl NodeWrapper<'_> {
                 return false;
             }
         }
-        if self.supports_set_progress() {
+        if self.supports_set_progress {
             let Some(action_cls) =
                 jni.find_class(c"android/view/accessibility/AccessibilityNodeInfo$AccessibilityAction")
             else {
@@ -537,11 +603,11 @@ impl NodeWrapper<'_> {
             }
         }
 
-        let live = match self.0.live() {
-            Live::Off => LIVE_REGION_NONE,
-            Live::Polite => LIVE_REGION_POLITE,
-            Live::Assertive => LIVE_REGION_ASSERTIVE,
-        };
-        jni.call_void(node_info, c"setLiveRegion", c"(I)V", &[jvalue { i: live }])
+        jni.call_void(
+            node_info,
+            c"setLiveRegion",
+            c"(I)V",
+            &[jvalue { i: self.live_region }],
+        )
     }
 }

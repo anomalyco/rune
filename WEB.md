@@ -107,6 +107,41 @@ import { bootRune } from './loader.js';
 await bootRune();
 ```
 
+### Browser baseline and unsupported browsers
+
+Before probing `navigator.gpu` or fetching any JS/Wasm bundle, `bootRune()` calls
+`checkWasmSupport()` to verify `WebAssembly` availability, confirm that an 8-byte minimal module
+validates and instantiates, and validate minimal probes for each required WebAssembly feature.
+
+- **Default feature baseline:** `mutable-globals`, `sign-ext`, `nontrapping-float-to-int`,
+  `multivalue`, `bulk-memory`, and `reference-types` (matching Chrome/Edge 96+, Firefox 79+, and
+  Safari/iOS Safari 15.0+). `scripts/web-build.sh` also scans each pre-`wasm-bindgen` `.wasm`
+  `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
+  `relaxed-simd`, `tail-call`, `exception-handling`, `atomics` → `threads`, and
+  `wide-arithmetic`), recording the merged list in `assets.json` (`wasm_features`) and stamping
+  it into `loader.js`.
+- **Content Security Policy:** Sites serving a CSP header must include `script-src
+  'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
+  `reason: 'csp-blocked'` with `unsupported: ['wasm-unsafe-eval']` without downloading the app.
+- **Handling unsupported browsers:** Pass `onUnsupported(unsupported, result)` to render fallback
+  UI instead of throwing (add `throwOnUnsupported: true` to still reject with `WasmUnsupportedError`),
+  or call `checkWasmSupport()` directly:
+
+```js
+import { bootRune, checkWasmSupport } from './loader.js';
+
+const support = await checkWasmSupport();
+if (!support.supported) {
+    console.warn(support.reason, support.unsupported);
+}
+
+await bootRune({
+    onUnsupported(missing, result) {
+        document.querySelector('#status').textContent = result.error.message;
+    },
+});
+```
+
 ## Code splitting and lazy loading (`--split`)
 
 Large features that are not needed on the first frame (inspectors, settings dialogs, charting or
@@ -612,7 +647,7 @@ corrupt downloads log once and latch without retry-looping.
 ### ICU and Unicode data in the wasm build
 
 Rune's `wasm32` text pipeline links the following compiled Unicode data crates unconditionally
-(via `rune-text` and `parley_engine`; they cannot be feature-gated off because layout, bidi,
+(via first-party `rune-text`; they cannot be feature-gated off because layout, bidi,
 script fallback, emoji routing, and line breaking depend on them):
 
 - **`icu_properties` (`compiled_data` / `icu_properties_data`)**: `BidiClass`
@@ -623,10 +658,10 @@ script fallback, emoji routing, and line breaking depend on them):
 - **`icu_segmenter` (`compiled_data` / `icu_segmenter_data`, rule tables only)**: UAX #14
   line-break and UAX #29 non-complex-script word-break rule tables. The ~3.8 MB of ICU4X
   complex-script dictionaries (Chinese, Japanese, Thai, Lao, Khmer, and Burmese word and line
-  dictionaries enabled by `parley/complex-scripts` on Linux) are **not** linked on `wasm32`;
+  dictionaries enabled by `rune-text/segmenter-dictionaries`) are **not** linked on `wasm32`;
   Rune delegates those scripts to the browser's `Intl.Segmenter` instead.
-- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)** and **`parley_data` (`baked`)**:
-  Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
+- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)**:
+  Unicode normalization tables used by `rune-text`'s first-party shaper and bidi analyzer.
 
 Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
 raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`, or individually `embedded-sans` / `embedded-inter` and `embedded-mono`) and

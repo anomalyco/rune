@@ -2,9 +2,9 @@
 
 use super::Backend;
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct Backends: u32 {
         const NOOP = 1 << Backend::Noop as u32;
         const VULKAN = 1 << Backend::Vulkan as u32;
@@ -59,9 +59,9 @@ impl Backends {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct InstanceFlags: u32 {
         const DEBUG = 1 << 0;
         const VALIDATION = 1 << 1;
@@ -108,7 +108,7 @@ impl InstanceFlags {
     #[must_use]
     pub fn with_env(mut self) -> Self {
         fn env(key: &str) -> Option<bool> {
-            rune_core::env::var(key).map(|s| s != "0")
+            rune_core::env::var(key).and_then(|s| parse_env_bool(&s))
         }
         if let Some(bit) = env("WGPU_VALIDATION") {
             self.set(Self::VALIDATION, bit);
@@ -135,9 +135,24 @@ impl InstanceFlags {
     }
 }
 
-bitflags::bitflags! {
+/// Parses an environment boolean override: empty/whitespace returns `None`,
+/// `0`/`false`/`off`/`no` (ASCII case-insensitive) return `Some(false)`, and any other
+/// non-empty value returns `Some(true)`.
+pub(crate) fn parse_env_bool(val: &str) -> Option<bool> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let falsy = trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no");
+    Some(!falsy)
+}
+
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct BufferUsages: u32 {
         const MAP_READ = 1 << 0;
         const MAP_WRITE = 1 << 1;
@@ -149,13 +164,11 @@ bitflags::bitflags! {
         const STORAGE = 1 << 7;
         const INDIRECT = 1 << 8;
         const QUERY_RESOLVE = 1 << 9;
-        const BLAS_INPUT = 1 << 10;
-        const TLAS_INPUT = 1 << 11;
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct BufferUses: u16 {
         const MAP_READ = 1 << 0;
         const MAP_WRITE = 1 << 1;
@@ -190,9 +203,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureUsages: u32 {
         const COPY_SRC = 1 << 0;
         const COPY_DST = 1 << 1;
@@ -204,8 +217,8 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureUses: u16 {
         const UNINITIALIZED = 1 << 0;
         const PRESENT = 1 << 1;
@@ -236,9 +249,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct TextureChannel: u16 {
         const RED = 1 << 0;
         const GREEN = 1 << 1;
@@ -258,9 +271,9 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct TextureFormatFeatureFlags: u32 {
         const FILTERABLE = 1 << 0;
         const MULTISAMPLE_X2 = 1 << 1;
@@ -298,27 +311,21 @@ impl TextureFormatFeatureFlags {
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct ShaderStages: u32 {
         const NONE = 0;
         const VERTEX = 1 << 0;
         const FRAGMENT = 1 << 1;
         const COMPUTE = 1 << 2;
         const VERTEX_FRAGMENT = Self::VERTEX.bits() | Self::FRAGMENT.bits();
-        const TASK = 1 << 3;
-        const MESH = 1 << 4;
-        const RAY_GENERATION = 1 << 5;
-        const ANY_HIT = 1 << 6;
-        const CLOSEST_HIT = 1 << 7;
-        const MISS = 1 << 8;
     }
 }
 
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct ColorWrites: u32 {
         const RED = 1 << 0;
         const GREEN = 1 << 1;
@@ -335,60 +342,9 @@ impl Default for ColorWrites {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct DownlevelFlags: u32 {
-        const COMPUTE_SHADERS = 1 << 0;
-        const FRAGMENT_WRITABLE_STORAGE = 1 << 1;
-        const INDIRECT_EXECUTION = 1 << 2;
-        const BASE_VERTEX = 1 << 3;
-        const READ_ONLY_DEPTH_STENCIL = 1 << 4;
-        const NON_POWER_OF_TWO_MIPMAPPED_TEXTURES = 1 << 5;
-        const CUBE_ARRAY_TEXTURES = 1 << 6;
-        const COMPARISON_SAMPLERS = 1 << 7;
-        const INDEPENDENT_BLEND = 1 << 8;
-        const VERTEX_STORAGE = 1 << 9;
-        const ANISOTROPIC_FILTERING = 1 << 10;
-        const FRAGMENT_STORAGE = 1 << 11;
-        const MULTISAMPLED_SHADING = 1 << 12;
-        const DEPTH_TEXTURE_AND_BUFFER_COPIES = 1 << 13;
-        const WEBGPU_TEXTURE_FORMAT_SUPPORT = 1 << 14;
-        const BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED = 1 << 15;
-        const UNRESTRICTED_INDEX_BUFFER = 1 << 16;
-        const FULL_DRAW_INDEX_UINT32 = 1 << 17;
-        const DEPTH_BIAS_CLAMP = 1 << 18;
-        const VIEW_FORMATS = 1 << 19;
-        const UNRESTRICTED_EXTERNAL_TEXTURE_COPIES = 1 << 20;
-        const SURFACE_VIEW_FORMATS = 1 << 21;
-        const NONBLOCKING_QUERY_RESOLVE = 1 << 22;
-        const SHADER_F16_IN_F32 = 1 << 23;
-        const MSL2_1 = 1 << 24;
-        const TEXTURE_COMPRESSION = 1 << 25;
-    }
-}
-
-impl DownlevelFlags {
-    #[must_use]
-    pub const fn compliant() -> Self {
-        Self::from_bits_truncate(Self::all().bits() & !Self::ANISOTROPIC_FILTERING.bits())
-    }
-}
-
-bitflags::bitflags! {
+rune_alloc::bitflags! {
     #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-    pub struct PipelineStatisticsTypes: u8 {
-        const VERTEX_SHADER_INVOCATIONS = 1 << 0;
-        const CLIPPER_INVOCATIONS = 1 << 1;
-        const CLIPPER_PRIMITIVES_OUT = 1 << 2;
-        const FRAGMENT_SHADER_INVOCATIONS = 1 << 3;
-        const COMPUTE_SHADER_INVOCATIONS = 1 << 4;
-    }
-}
-
-bitflags::bitflags! {
-    #[repr(transparent)]
-    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    #[derive(Copy, Clone, PartialEq, Eq, Hash)]
     pub struct SurfaceColorSpaces: u32 {
         const SRGB = 1 << 0;
         const EXTENDED_SRGB_LINEAR = 1 << 1;
@@ -400,33 +356,78 @@ bitflags::bitflags! {
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct AccelerationStructureFlags: u8 {
-        const ALLOW_UPDATE = 1 << 0;
-        const ALLOW_COMPACTION = 1 << 1;
-        const PREFER_FAST_TRACE = 1 << 2;
-        const PREFER_FAST_BUILD = 1 << 3;
-        const LOW_MEMORY = 1 << 4;
-        const USE_TRANSFORM = 1 << 5;
-        const ALLOW_RAY_HIT_VERTEX_RETURN = 1 << 6;
-    }
-}
-
-bitflags::bitflags! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct AccelerationStructureGeometryFlags: u8 {
-        const OPAQUE = 1 << 0;
-        const NO_DUPLICATE_ANY_HIT_INVOCATION = 1 << 1;
-    }
-}
-
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
+rune_alloc::bitflags! {
+    #[derive(Clone, Copy, PartialEq, PartialOrd, Ord, Eq, Hash)]
     pub struct WgslLanguageFeatures: u32 {
+        #[allow(non_upper_case_globals)]
         const ReadOnlyAndReadWriteStorageTextures = 1 << 0;
+        #[allow(non_upper_case_globals)]
         const Packed4x8IntegerDotProduct = 1 << 1;
+        #[allow(non_upper_case_globals)]
         const UnrestrictedPointerParameters = 1 << 2;
+        #[allow(non_upper_case_globals)]
         const PointerCompositeAccess = 1 << 3;
     }
 }
+
+/// Formats a bitmask body matching `bitflags` 2's `Debug` output (`A | B`, `A | 0x80`, or `0x0`).
+pub(super) fn fmt_flags_body(
+    f: &mut core::fmt::Formatter<'_>,
+    raw: u64,
+    iter: impl Iterator<Item = (&'static str, u64)>,
+) -> core::fmt::Result {
+    let mut written = false;
+    let mut remaining = raw;
+    for (flag, bits) in iter {
+        if written {
+            f.write_str(" | ")?;
+        }
+        f.write_str(flag)?;
+        remaining &= !bits;
+        written = true;
+    }
+    if !written || remaining != 0 {
+        if written {
+            f.write_str(" | ")?;
+        }
+        write!(f, "{remaining:#x}")?;
+    }
+    Ok(())
+}
+
+macro_rules! impl_flags_debug {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl core::fmt::Debug for $ty {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    struct Body($ty);
+                    impl core::fmt::Debug for Body {
+                        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                            fmt_flags_body(
+                                f,
+                                u64::from(self.0.bits()),
+                                self.0.iter_names().map(|(n, b)| (n, u64::from(b.bits()))),
+                            )
+                        }
+                    }
+                    f.debug_tuple(stringify!($ty)).field(&Body(*self)).finish()
+                }
+            }
+        )+
+    };
+}
+
+impl_flags_debug!(
+    Backends,
+    InstanceFlags,
+    BufferUsages,
+    BufferUses,
+    TextureUsages,
+    TextureUses,
+    TextureChannel,
+    TextureFormatFeatureFlags,
+    ShaderStages,
+    ColorWrites,
+    SurfaceColorSpaces,
+    WgslLanguageFeatures,
+);

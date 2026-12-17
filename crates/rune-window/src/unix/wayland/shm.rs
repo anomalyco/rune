@@ -8,13 +8,44 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wayland_client::QueueHandle;
-use wayland_client::protocol::wl_buffer::WlBuffer;
-use wayland_client::protocol::wl_shm::{Format, WlShm};
+use rune_core::linux_wayland::QueueHandle;
+use rune_core::linux_wayland::protocol::wl_buffer::WlBuffer;
+use rune_core::linux_wayland::protocol::wl_shm::{Format, WlShm};
 
 use super::state::WaylandState;
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Validates positive 32bpp SHM dimensions against `wl_shm.create_pool`'s signed `i32` pool
+/// size limit and verifies `src_len` covers `width * height * 4` bytes.
+///
+/// Returns `(stride, pool_size, byte_len)`.
+pub(crate) fn checked_shm_layout(
+    width: i32,
+    height: i32,
+    src_len: usize,
+) -> io::Result<(i32, i32, usize)> {
+    if width <= 0 || height <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "non-positive shm buffer dimensions",
+        ));
+    }
+    let stride = width
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm stride overflow"))?;
+    let pool_size = stride
+        .checked_mul(height)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm pool size overflow"))?;
+    let byte_len = pool_size as usize;
+    if src_len < byte_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "shm source slice shorter than width * height * 4",
+        ));
+    }
+    Ok((stride, pool_size, byte_len))
+}
 
 /// Owned `wl_buffer` backed by an anonymous `wl_shm_pool` allocation.
 #[derive(Debug)]
@@ -31,21 +62,8 @@ impl ShmBuffer {
         height: i32,
         argb_bytes: &[u8],
     ) -> io::Result<Self> {
-        if width <= 0 || height <= 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero shm buffer dimensions"));
-        }
-        let stride = width
-            .checked_mul(4)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm stride overflow"))?;
-        let byte_len = (stride as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm size overflow"))?;
-        if argb_bytes.len() < byte_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shm source slice shorter than width * height * 4",
-            ));
-        }
+        let (stride, pool_size, byte_len) = checked_shm_layout(width, height, argb_bytes.len())?;
+        let src = &argb_bytes[..byte_len];
 
         let fd = create_shm_fd(byte_len)?;
         // SAFETY: `fd` is an open, `byte_len`-sized anonymous shared-memory file descriptor.
@@ -62,13 +80,13 @@ impl ShmBuffer {
         if map_ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `map_ptr` points to `byte_len` writable bytes; `argb_bytes` has `>= byte_len`.
+        // SAFETY: `map_ptr` points to `byte_len` writable bytes; `src` has exact length `byte_len`.
         unsafe {
-            ptr::copy_nonoverlapping(argb_bytes.as_ptr(), map_ptr.cast::<u8>(), byte_len);
+            ptr::copy_nonoverlapping(src.as_ptr(), map_ptr.cast::<u8>(), byte_len);
             libc::munmap(map_ptr, byte_len);
         }
 
-        let pool = shm.create_pool(fd.as_fd(), byte_len as i32, qh, ());
+        let pool = shm.create_pool(fd.as_fd(), pool_size, qh, ());
         let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, ());
         // Per `wl_shm_pool.destroy`, destroying the pool immediately leaves `wl_buffer` valid.
         pool.destroy();
@@ -83,8 +101,9 @@ impl ShmBuffer {
         height: i32,
         rgba: &[u8],
     ) -> io::Result<Self> {
-        let mut argb = vec![0u8; rgba.len()];
-        rgba_to_premultiplied_argb8888(rgba, &mut argb);
+        let (_, _, byte_len) = checked_shm_layout(width, height, rgba.len())?;
+        let mut argb = vec![0u8; byte_len];
+        rgba_to_premultiplied_argb8888(&rgba[..byte_len], &mut argb);
         Self::new_argb8888(shm, qh, width, height, &argb)
     }
 

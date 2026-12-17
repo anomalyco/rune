@@ -14,6 +14,7 @@ fn item_summary(menu: &crate::PopupMenu) -> Vec<(&str, &str, bool)> {
             PopupEntry::Item(i) => (i.id(), i.title(), i.is_enabled()),
             PopupEntry::Separator => ("---", "", false),
             PopupEntry::Submenu { title, .. } => ("submenu", title.as_str(), true),
+            _ => unreachable!("unexpected PopupEntry variant"),
         })
         .collect()
 }
@@ -292,7 +293,7 @@ fn runtime_image_menu_copy_save_address_linked_and_overrides() {
     rt.frame(0.0);
     let copied = clip.content().unwrap().image().cloned().expect("copied PNG");
     assert_eq!(copied.size(), (4, 3));
-    assert_eq!(::image::load_from_memory_with_format(copied.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw(), rgba);
+    assert_eq!(crate::tooling::test_png::load_from_memory(copied.png()).unwrap().into_raw(), rgba);
     assert!(!rt.frame(1.0 / 60.0), "idle after copy-image");
 
     // 2. Copy Image Address writes the validated URL to clipboard.
@@ -630,5 +631,5 @@ fn save_path_active_descendant_64mp_limit_and_linux_popup_fallback() {
     fb.frame(0.0);
     let copied = clip.content().unwrap().image().cloned().expect("copied PNG via fallback");
     assert_eq!(copied.size(), (4, 3));
-    assert_eq!(::image::load_from_memory_with_format(copied.png(), ::image::ImageFormat::Png).unwrap().into_rgba8().into_raw(), rgba);
+    assert_eq!(crate::tooling::test_png::load_from_memory(copied.png()).unwrap().into_raw(), rgba);
 }

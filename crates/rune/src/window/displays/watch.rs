@@ -197,8 +197,9 @@ impl DisplayWatch {
         {
             let _ = proxy;
             if crate::window::is_wayland(event_loop) {
-                if let Ok(display) = winit::raw_window_handle::HasDisplayHandle::display_handle(event_loop)
-                    && let Some(watch) = crate::platform::wayland::output::OutputWatch::new(display.as_raw())
+                use winit::platform::wayland::ActiveEventLoopExtWayland;
+                if let Some(display_ptr) = event_loop.wayland_display_ptr().map(|p| p.as_ptr() as usize)
+                    && let Some(watch) = crate::platform::wayland::output::OutputWatch::new(display_ptr)
                 {
                     let first_read = super::read_from_wayland_watch(event_loop, &watch);
                     self.platform = PlatformWatch::Wayland(watch);
@@ -291,20 +292,14 @@ impl DisplayWatch {
         self.seed_from_first_read(initial, first_read);
     }
 
-    /// Whether a Wayland output watch is live and needs winit's `wake_on_wayland_read` enabled.
+    /// Output topology updates arrive directly on `rune-window`'s primary Wayland queue, so
+    /// `OutputWatch` never needs to arm `wake_on_wayland_read` at rest.
     pub(crate) fn needs_wayland_wake(&self) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        return matches!(self.platform, PlatformWatch::Wayland(_));
-        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         false
     }
 
-    /// Syscall-free check whether the Wayland output watch already has unread events queued.
+    /// Output topology updates arrive directly on `rune-window`'s primary Wayland queue.
     pub(crate) fn has_pending_wayland_events(&self) -> bool {
-        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        if let PlatformWatch::Wayland(watch) = &self.platform {
-            return watch.has_pending_events();
-        }
         false
     }
 
@@ -314,7 +309,7 @@ impl DisplayWatch {
         if self.hooks.is_empty() {
             #[cfg(all(target_os = "linux", x11))]
             if !crate::window::is_wayland(event_loop)
-                && crate::desktop_pointer::has_active_subscribers()
+                && crate::window::shell_hooks::desktop_pointer_has_active_subscribers()
             {
                 let current = super::read(event_loop);
                 super::remember(&current);
@@ -326,9 +321,10 @@ impl DisplayWatch {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         match &mut self.platform {
             PlatformWatch::Wayland(watch) => {
-                watch.dispatch_pending();
-                let current = super::read_from_wayland_watch(event_loop, watch);
-                self.apply_snapshot(current);
+                if watch.take_changed() {
+                    let current = super::read_from_wayland_watch(event_loop, watch);
+                    self.apply_snapshot(current);
+                }
             }
             PlatformWatch::X11 => {
                 let current = super::read(event_loop);
@@ -410,7 +406,7 @@ impl DisplayWatch {
     }
 
     #[cfg(all(test, target_os = "windows"))]
-    pub(crate) fn test_win32_hwnd(&self) -> Option<windows_sys::Win32::Foundation::HWND> {
+    pub(crate) fn test_win32_hwnd(&self) -> Option<rune_win32::Win32::Foundation::HWND> {
         match &self.platform {
             PlatformWatch::Win32(watch) => Some(watch.hwnd()),
             PlatformWatch::None => None,

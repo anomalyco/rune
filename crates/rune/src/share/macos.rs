@@ -11,66 +11,175 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ptr::NonNull;
+use std::ffi::{CStr, c_void};
+use std::mem;
+use std::ptr::{self, NonNull};
+use std::sync::OnceLock;
 
-use block2::RcBlock;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventType, NSSharingService, NSSharingServicePicker,
-    NSSharingServicePickerDelegate, NSWindow,
+use rune_objc::app_kit::{
+    NSEvent, NSEventMask, NSEventType, NSSharingService, NSSharingServicePicker, NSWindow,
 };
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSMutableArray, NSObjectProtocol, NSRectEdge, NSString, NSURL};
+use rune_objc::foundation::{NSMutableArray, NSRectEdge, NSThread, NSURL};
+use rune_objc::runtime::objc_getProtocol;
+use rune_objc::{
+    AnyObject, CGPoint, CGRect, CGSize, Class, Imp, NSString, RcBlock, Retained, Sel, class,
+    ivar_ptr_mut, msg_send, msg_send_super, register_once, sel,
+};
 
 use super::{Reply, Shown};
 
 const ESCAPE: u16 = 53;
+const REPLY_IVAR: &CStr = c"_reply";
 
-define_class!(
-    // SAFETY: `NSObject` has no subclassing requirements, and the class has no `Drop`.
-    #[unsafe(super(NSObject))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "RuneSharePickerDelegate"]
-    #[ivars = RefCell<Option<Reply>>]
-    struct Delegate;
+type DelegateState = RefCell<Option<Reply>>;
 
-    // SAFETY: `Delegate` inherits from `NSObject`, which implements `NSObjectProtocol`.
-    unsafe impl NSObjectProtocol for Delegate {}
+/// Borrows the boxed `DelegateState` stored in `RuneSharePickerDelegate`'s `_reply` ivar.
+///
+/// # Safety
+///
+/// `this` must be a live `RuneSharePickerDelegate` instance on the main thread whose `_reply`
+/// slot is null or holds a pointer created by `Box::into_raw(Box::new(DelegateState))`.
+unsafe fn delegate_state<'a>(this: *mut AnyObject) -> Option<&'a DelegateState> {
+    // SAFETY: `_reply` is declared as a `*mut c_void` ivar on `RuneSharePickerDelegate`.
+    let slot = unsafe { ivar_ptr_mut::<*mut c_void>(this, REPLY_IVAR) }?;
+    // SAFETY: `slot` points inside live `this`; dereference is bounded by `'a` on the main thread.
+    let raw = unsafe { ptr::read(slot) };
+    // SAFETY: Non-null `raw` was produced by `Box::into_raw` and lives until `delegate_dealloc`.
+    unsafe { raw.cast::<DelegateState>().as_ref() }
+}
 
-    // SAFETY: `Delegate` is `MainThreadOnly`; AppKit invokes this delegate method on the main
-    // thread and the signature matches `NSSharingServicePickerDelegate`.
-    unsafe impl NSSharingServicePickerDelegate for Delegate {
-        #[unsafe(method(sharingServicePicker:didChooseSharingService:))]
-        fn chose(&self, _picker: &NSSharingServicePicker, service: Option<&NSSharingService>) {
-            self.answer(service.map(|service| service.title().to_string()));
-        }
+fn answer(this: *mut AnyObject, title: Option<String>) {
+    // SAFETY: Invoked on the main thread from a live `RuneSharePickerDelegate`.
+    let reply = unsafe { delegate_state(this) }.and_then(|cell| cell.borrow_mut().take());
+    if let Some(reply) = reply {
+        reply.send(Ok(title));
     }
-);
+    let answered = this.addr();
+    crate::platform::macos::run_later("share picker", move || {
+        SHOWING.with(|showing| {
+            showing.borrow_mut().retain(|s| s.delegate.as_ptr().addr() != answered);
+        });
+        unwatch_if_idle();
+    });
+}
+
+unsafe extern "C-unwind" fn delegate_chose(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    _picker: *mut NSSharingServicePicker,
+    service: *mut NSSharingService,
+) {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: AppKit passes null or a live `NSSharingService` for this delegate callback.
+        let title = unsafe { service.as_ref() }.map(|s| s.title().to_string_utf8());
+        answer(this, title);
+    }));
+    if caught.is_err() {
+        eprintln!("rune: share picker delegate panicked");
+    }
+}
+
+unsafe extern "C-unwind" fn delegate_dealloc(this: *mut AnyObject, _cmd: Sel) {
+    // SAFETY: `this` is being deallocated; clear `_reply` before dropping the boxed state and
+    // forwarding to `-[NSObject dealloc]`.
+    unsafe {
+        if let Some(slot) = ivar_ptr_mut::<*mut c_void>(this, REPLY_IVAR) {
+            let raw = ptr::replace(slot, ptr::null_mut());
+            if !raw.is_null() {
+                drop(Box::from_raw(raw.cast::<DelegateState>()));
+            }
+        }
+        let (): () = msg_send_super![this, class!(NSObject), dealloc];
+    }
+}
+
+fn delegate_class() -> &'static Class {
+    static CLS: OnceLock<&'static Class> = OnceLock::new();
+    register_once(&CLS, class!(NSObject), c"RuneSharePickerDelegate", |builder| {
+        // SAFETY: `^v` matches the opaque `*mut c_void` pointer stored in `_reply`.
+        assert!(unsafe { builder.add_ivar::<*mut c_void>(REPLY_IVAR, c"^v") });
+        // SAFETY: `delegate_chose` matches `void (*)(id, SEL, id, id)`.
+        let chose_imp = unsafe {
+            mem::transmute::<
+                unsafe extern "C-unwind" fn(
+                    *mut AnyObject,
+                    Sel,
+                    *mut NSSharingServicePicker,
+                    *mut NSSharingService,
+                ),
+                Imp,
+            >(delegate_chose)
+        };
+        // SAFETY: `delegate_dealloc` matches `void (*)(id, SEL)`.
+        let dealloc_imp = unsafe {
+            mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(
+                delegate_dealloc,
+            )
+        };
+        // SAFETY: Selector encodings match the registered function pointers.
+        unsafe {
+            let _ = builder.add_method(
+                sel!(sharingServicePicker:didChooseSharingService:),
+                chose_imp,
+                c"v@:@@",
+            );
+            let _ = builder.add_method(sel!(dealloc), dealloc_imp, c"v@:");
+        }
+        // SAFETY: `objc_getProtocol` accepts a NUL-terminated ASCII protocol name.
+        let proto = unsafe { objc_getProtocol(c"NSSharingServicePickerDelegate".as_ptr()) };
+        // SAFETY: Non-null protocol pointer is a process-global descriptor.
+        if let Some(proto) = unsafe { proto.as_ref() } {
+            let _ = builder.add_protocol(proto);
+        }
+    })
+}
+
+#[derive(Clone)]
+struct Delegate(Retained<AnyObject>);
 
 impl Delegate {
-    fn answer(&self, title: Option<String>) {
-        let reply = self.ivars().borrow_mut().take();
-        if let Some(reply) = reply {
-            reply.send(Ok(title));
+    fn new(reply: Reply) -> Self {
+        let cls = delegate_class();
+        // SAFETY: `RuneSharePickerDelegate` subclasses `NSObject`; `alloc`/`init` returns `+1`.
+        let obj = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            let raw: *mut AnyObject = msg_send![alloc, init];
+            Retained::from_retained(raw)
         }
-        let answered: *const Delegate = self;
-        crate::platform::macos::run_later("share picker", move || {
-            SHOWING.with(|showing| showing.borrow_mut().retain(|s| !std::ptr::eq(&*s.delegate, answered)));
-            unwatch_if_idle();
-        });
+        .expect("RuneSharePickerDelegate init returned nil");
+        let boxed = Box::into_raw(Box::new(RefCell::new(Some(reply)))).cast::<c_void>();
+        // SAFETY: `_reply` is zero-initialized on `alloc` and released in `delegate_dealloc`.
+        unsafe {
+            let slot = ivar_ptr_mut::<*mut c_void>(obj.as_ptr(), REPLY_IVAR)
+                .expect("missing _reply ivar");
+            ptr::write(slot, boxed);
+        }
+        Self(obj)
+    }
+
+    fn as_ptr(&self) -> *mut AnyObject {
+        self.0.as_ptr()
+    }
+
+    fn as_any_object(&self) -> &AnyObject {
+        &self.0
+    }
+
+    fn take_reply(&self) -> Option<Reply> {
+        // SAFETY: `self.0` is a live `RuneSharePickerDelegate` on the main thread.
+        unsafe { delegate_state(self.0.as_ptr()) }.and_then(|cell| cell.borrow_mut().take())
     }
 
     fn open(&self) -> bool {
-        self.ivars().borrow().is_some()
+        // SAFETY: `self.0` is a live `RuneSharePickerDelegate` on the main thread.
+        unsafe { delegate_state(self.0.as_ptr()) }.is_some_and(|cell| cell.borrow().is_some())
     }
 }
 
 #[derive(Clone)]
 struct Showing {
     picker: Retained<NSSharingServicePicker>,
-    delegate: Retained<Delegate>,
+    delegate: Delegate,
     host: Retained<NSWindow>,
 }
 
@@ -88,17 +197,17 @@ fn watch_escape() {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: AppKit passes a live key `NSEvent` on the main thread for this callback.
             let ev = unsafe { event.as_ref() };
-            let kind = ev.r#type();
-            let code = ev.keyCode();
+            let kind = ev.event_type();
+            let code = ev.key_code();
             let is_down = kind == NSEventType::KeyDown;
             if code != ESCAPE || !(is_down || kind == NSEventType::KeyUp) {
                 return event.as_ptr();
             }
-            let repeat = is_down && ev.isARepeat();
-            let Some(mtm) = MainThreadMarker::new() else {
+            let repeat = is_down && ev.is_a_repeat();
+            if !NSThread::is_main_thread() {
                 return event.as_ptr();
-            };
-            let Some(window) = ev.window(mtm) else {
+            }
+            let Some(window) = ev.window() else {
                 return event.as_ptr();
             };
             if escape(window, is_down, repeat) {
@@ -114,12 +223,8 @@ fn watch_escape() {
     });
     // SAFETY: `handler` returns either the live incoming `event` pointer or null; AppKit copies
     // the block and `unwatch_if_idle` removes the returned token.
-    let token = unsafe {
-        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-            NSEventMask::KeyDown | NSEventMask::KeyUp,
-            &handler,
-        )
-    };
+    let token =
+        unsafe { NSEvent::add_local_monitor(NSEventMask::KeyDown | NSEventMask::KeyUp, &handler) };
     MONITOR.with(|m| *m.borrow_mut() = token);
 }
 
@@ -131,14 +236,18 @@ fn unwatch_if_idle() {
     let token = MONITOR.with(|m| m.borrow_mut().take());
     if let Some(token) = token {
         // SAFETY: the token came from `addLocalMonitorForEventsMatchingMask:handler:`.
-        unsafe { NSEvent::removeMonitor(&token) };
+        unsafe { NSEvent::remove_monitor(&token) };
     }
 }
 
 /// Takes out the pickers showing `sharing`'s shares and drops their replies, so they answer
 /// nothing more, then closes them a run-loop pass later.
 pub(crate) fn forget(sharing: &super::Sharing) {
-    let ours = |s: &Showing| s.delegate.ivars().borrow().as_ref().is_some_and(|r| r.of(sharing));
+    let ours = |s: &Showing| {
+        // SAFETY: `s.delegate` is a live `RuneSharePickerDelegate` on the main thread.
+        unsafe { delegate_state(s.delegate.as_ptr()) }
+            .is_some_and(|cell| cell.borrow().as_ref().is_some_and(|r| r.of(sharing)))
+    };
     let gone: Vec<Showing> = SHOWING.with(|showing| {
         let mut showing = showing.borrow_mut();
         let (gone, kept) = std::mem::take(&mut *showing).into_iter().partition(ours);
@@ -149,17 +258,14 @@ pub(crate) fn forget(sharing: &super::Sharing) {
         return;
     }
     for s in &gone {
-        let old = s.delegate.ivars().borrow_mut().take();
-        drop(old);
+        drop(s.delegate.take_reply());
     }
     crate::platform::macos::run_later("share picker", move || {
         for Showing { picker, .. } in gone {
-            // `-[NSSharingServicePicker close]` requires macOS 13+.
-            if picker.respondsToSelector(sel!(close)) {
-                picker.close();
-            }
+            // `NSSharingServicePicker::close` checks `respondsToSelector:` for macOS 13+.
+            let _ = picker.close();
         }
-        ESCAPED.with(|escaped| escaped.borrow_mut().retain(|w| w.isVisible()));
+        ESCAPED.with(|escaped| escaped.borrow_mut().retain(|w| w.is_visible()));
         unwatch_if_idle();
     });
 }
@@ -192,10 +298,8 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
         return false;
     }
     for Showing { picker, .. } in open {
-        // `-[NSSharingServicePicker close]` requires macOS 13+.
-        if picker.respondsToSelector(sel!(close)) {
-            picker.close();
-        }
+        // `NSSharingServicePicker::close` checks `respondsToSelector:` for macOS 13+.
+        let _ = picker.close();
     }
     ESCAPED.with(|escaped| escaped.borrow_mut().push(window));
     true
@@ -205,20 +309,21 @@ fn escape(window: Retained<NSWindow>, pressed: bool, repeat: bool) -> bool {
 /// hidden or closed by then answers `None`.
 pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
     let Shown { share, anchor, reply } = shown;
-    let (Some(mtm), Some(view)) = (MainThreadMarker::new(), crate::platform::macos::content_view(window)) else {
+    let view = if NSThread::is_main_thread() {
+        crate::platform::macos::content_view(window)
+    } else {
+        None
+    };
+    let Some(view) = view else {
         reply.send(Err(super::ShareError::Failed("the window has no view to show the picker in".into())));
         return;
     };
     crate::platform::macos::run_later("share picker", move || {
-        let Some(host) = view.window().filter(|w| w.isVisible()) else {
+        let Some(host) = view.window().filter(|w| w.is_visible()) else {
             reply.send(Ok(None));
             return;
         };
-        // SAFETY: `init` is `NSObject`'s designated initializer, sent to an allocated `Delegate`
-        // whose ivars are set.
-        let delegate: Retained<Delegate> = unsafe {
-            msg_send![super(mtm.alloc::<Delegate>().set_ivars(RefCell::new(Some(reply)))), init]
-        };
+        let delegate = Delegate::new(reply);
         let text = [share.title.as_deref(), share.text.as_deref()]
             .into_iter()
             .flatten()
@@ -229,30 +334,31 @@ pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
         let ns_url = share
             .url
             .as_deref()
-            .and_then(|url| NSURL::URLWithString(&NSString::from_str(url)));
+            .and_then(|url| NSURL::with_string(&NSString::from_str(url)));
         let ns_files: Vec<Retained<NSURL>> = share
             .files
             .iter()
             .filter_map(|f| f.to_str())
-            .map(|file| NSURL::fileURLWithPath(&NSString::from_str(file)))
+            .map(|file| NSURL::file_url_with_path(&NSString::from_str(file)))
             .collect();
         let cap = usize::from(ns_text.is_some()) + usize::from(ns_url.is_some()) + ns_files.len();
-        let items = NSMutableArray::<AnyObject>::arrayWithCapacity(cap);
+        let items = NSMutableArray::with_capacity(cap);
         if let Some(ref item) = ns_text {
-            items.addObject(item);
+            // SAFETY: `NSString` is toll-free bridged to a live Objective-C `NSString` instance.
+            items.add_object(unsafe { &*item.as_objc_ptr() });
         }
         if let Some(ref item) = ns_url {
-            items.addObject(item);
+            items.add_object(item.as_any_object());
         }
         for item in &ns_files {
-            items.addObject(item);
+            items.add_object(item.as_any_object());
         }
         // SAFETY: every element in `items` is an `NSString` or `NSURL`, both conforming to
         // `NSPasteboardWriting` as required by `-[NSSharingServicePicker initWithItems:]`.
-        let picker = unsafe {
-            NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items)
-        };
-        picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        let picker = unsafe { NSSharingServicePicker::with_items(&items) };
+        // SAFETY: `delegate` conforms to `NSSharingServicePickerDelegate` and is kept alive by
+        // `SHOWING` alongside `picker`.
+        unsafe { picker.set_delegate(Some(delegate.as_any_object())) };
         SHOWING.with(|showing| {
             showing.borrow_mut().push(Showing {
                 picker: picker.clone(),
@@ -262,12 +368,12 @@ pub(crate) fn show(shown: Shown, window: &winit::window::Window) {
         });
         watch_escape();
         let bounds = view.bounds();
-        let flipped = view.isFlipped();
+        let flipped = view.is_flipped();
         let [x, y, w, h] = anchor
             .unwrap_or([bounds.size.width as f32 / 2.0, bounds.size.height as f32 / 2.0, 0.0, 0.0])
             .map(f64::from);
         let y = if flipped { y } else { bounds.size.height - y - h };
         let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w.max(1.0), h.max(1.0)));
-        picker.showRelativeToRect_ofView_preferredEdge(rect, &view, NSRectEdge::MinY);
+        picker.show_relative_to_rect(rect, &view, NSRectEdge::MinY);
     });
 }

@@ -58,10 +58,6 @@ impl TrackId {
         self.index as usize
     }
 
-    pub(crate) fn set_index(&mut self, index: u32) {
-        self.index = index;
-    }
-
     #[cfg(test)]
     pub(crate) const fn generation_raw(self) -> u32 {
         self.generation.get()
@@ -136,9 +132,22 @@ struct Meta {
 pub struct Fx(u64);
 impl Hasher for Fx {
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.add(b as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
         }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_ne_bytes(tail));
+        }
+        self.add(bytes.len() as u64);
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64)
     }
     fn write_u16(&mut self, i: u16) {
         self.add(i as u64)
@@ -210,6 +219,10 @@ pub struct AnimationStore {
     /// clears it wherever a track's timing or pose changes.
     t_held: Vec<bool>,
     track_free: Vec<u32>,
+    /// Minimum generation assigned to newly pushed or relocated track slots; bumped past all seen
+    /// generations whenever compaction discards dead slots. Wraps `u32::MAX -> 1` to keep
+    /// `NonZeroU32` valid (avoiding `0` rather than guaranteeing infinite ABA prevention).
+    min_generation: NonZeroU32,
 
     /// Index 0 stands for the store's own clock and is never read.
     clocks: Vec<SubClock>,
@@ -267,6 +280,7 @@ impl AnimationStore {
             t_clock: Vec::new(),
             t_held: Vec::new(),
             track_free: Vec::new(),
+            min_generation: NonZeroU32::MIN,
             clocks: Vec::new(),
             clock_free: Vec::new(),
             node_clock: FxMap::default(),
@@ -334,9 +348,18 @@ impl AnimationStore {
     }
 
     /// Sets the frame's target presentation time. Apply this frame's commits after this, then `tick`.
+    ///
+    /// Non-finite timestamps (`NaN`, `±inf`) are ignored so they cannot poison the store or active
+    /// sub-clocks.
     pub fn set_time(&mut self, t: f64) {
+        if !t.is_finite() {
+            return;
+        }
         let dt = t - self.now;
         self.now = t;
+        if self.node_clock.is_empty() {
+            return;
+        }
         for c in self.clocks.iter_mut().skip(1).filter(|c| c.nodes > 0 && c.scale != 0.0) {
             c.time += dt * c.scale as f64;
         }

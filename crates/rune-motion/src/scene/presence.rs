@@ -109,15 +109,18 @@ impl Scene {
                 if ride_trailing {
                     node.set_ride_trailing(true);
                 }
+                let birth = self.alloc_birth();
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.nodes[i as usize] = node;
                         self.rests[i as usize] = REST_ZERO;
+                        self.node_births[i as usize] = birth;
                         i
                     }
                     None => {
                         self.nodes.push(node);
                         self.rests.push(REST_ZERO);
+                        self.node_births.push(birth);
                         (self.nodes.len() - 1) as u32
                     }
                 };
@@ -166,7 +169,8 @@ impl Scene {
         }
         self.order_dirty = true;
         self.mark_dirty(i as usize);
-        if self.store.has(id, prop::PRESENCE) {
+        self.bind_existing_store_tracks(i as usize);
+        if self.node_track(i as usize, prop::PRESENCE.id).is_some() {
             self.track_set(i as usize, prop::PRESENCE, 1.0);
         }
         i
@@ -352,15 +356,18 @@ impl Scene {
             origin: Vec2::ZERO,
             last: LastPose::NONE,
         };
+        let birth = self.alloc_birth();
         let i = match self.free.pop() {
             Some(i) => {
                 self.nodes[i as usize] = node;
                 self.rests[i as usize] = REST_ZERO;
+                self.node_births[i as usize] = birth;
                 i
             }
             None => {
                 self.nodes.push(node);
                 self.rests.push(REST_ZERO);
+                self.node_births.push(birth);
                 (self.nodes.len() - 1) as u32
             }
         };
@@ -382,6 +389,7 @@ impl Scene {
         self.index.insert(id.0, i);
         self.order_dirty = true;
         self.mark_dirty(i as usize);
+        self.bind_existing_store_tracks(i as usize);
         self.apply(i as usize, acts);
     }
 

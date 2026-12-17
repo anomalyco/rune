@@ -193,27 +193,14 @@ fn sync_resize_guard_preserves_transactions_needed_by_other_owners() {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 #[test]
 fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_resize() {
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool};
-    use objc2::msg_send;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    // SAFETY: `CAMetalLayer` is a standard QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe {
-        msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new]
-    };
-    let read_tx = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `presentsWithTransaction` returns `BOOL`.
-        unsafe {
-            let b: Bool = msg_send![layer, presentsWithTransaction];
-            b.as_bool()
-        }
-    };
+    let layer = CAMetalLayer::new();
 
     struct MetalLayerHost<'a> {
-        layer: &'a AnyObject,
+        layer: &'a CAMetalLayer,
         busy: bool,
         flag: PresentFlag,
     }
@@ -222,19 +209,24 @@ fn macos_metal_layer_presents_with_transaction_toggles_and_restores_across_sync_
         fn set_sync_resize_busy(&mut self, busy: bool) { self.busy = busy; }
         fn set_sync_resize_transaction(&mut self, on: bool) {
             if let Some(write) = self.flag.sync_resize(on) {
-                // SAFETY: `self.layer` is a live `CAMetalLayer` owned by this test.
-                unsafe { let _: () = msg_send![self.layer, setPresentsWithTransaction: Bool::new(write)]; }
+                self.layer.set_presents_with_transaction(write);
             }
         }
     }
 
     let mut host = MetalLayerHost { layer: &layer, busy: false, flag: PresentFlag::default() };
-    assert!(!read_tx(&layer));
+    assert!(!layer.presents_with_transaction());
     {
         let guard = SyncResizeGuard::enter(&mut host).expect("enter");
-        assert!(read_tx(guard.host.layer), "CAMetalLayer.presentsWithTransaction must be YES during zoom draw");
+        assert!(
+            guard.host.layer.presents_with_transaction(),
+            "CAMetalLayer.presentsWithTransaction must be YES during zoom draw",
+        );
     }
-    assert!(!read_tx(&layer), "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw");
+    assert!(
+        !layer.presents_with_transaction(),
+        "CAMetalLayer.presentsWithTransaction must return to NO after zoom draw",
+    );
 }
 
 #[test]
@@ -503,4 +495,78 @@ fn noop_scale_factor_changed_preserves_damage_and_real_change_resets() {
     damage.note_whole(size, clear, 1, GlyphAtlas::default(), [0.0; 2]);
     assert!(reset_damage_if_scale_changed(&mut damage, true, (800.0, 500.0), (800.0, 500.0), 2.0, 2.0));
     assert!(!damage.current(size, clear, 1), "surface resize must reset Damage");
+}
+
+#[test]
+fn pending_surface_resize_coalesces_bursts_round_trips_and_zero_size_before_acquire() {
+    use crate::window::host::draw::{AcquirePrep, prepare_window_acquire};
+    use crate::window::surface::configure::{PendingSurfaceResize, should_defer_surface_configure};
+
+    const MAX_DIM: u32 = 16_384;
+    let a = (800, 600);
+    let b = (920, 660);
+    let c = (1080, 740);
+
+    for defer in [false, true] {
+        for has_surface in [false, true] {
+            for has_gpu in [false, true] {
+                assert_eq!(
+                    should_defer_surface_configure(defer, has_surface, has_gpu),
+                    defer && has_surface && has_gpu,
+                );
+            }
+        }
+    }
+
+    let mut configured = a;
+    let mut pending = PendingSurfaceResize::default();
+
+    // A -> B -> C while gated: coalesces to a single Reconfigure(C) when acquire runs.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), b);
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(pending.is_pending());
+    assert_eq!(pending.effective(configured), c);
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Reconfigure(c.0, c.1),
+    );
+    configured = c;
+    pending.clear();
+    assert!(!pending.is_pending());
+
+    // Round-trip C -> B -> C before acquire: 0 reconfigures, pending cleared, still reports changed.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert!(pending.is_pending());
+    assert_eq!(pending.stage(configured, c), (true, c));
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), None);
+
+    // Stale staged B when live inner_size already reverted to C: 0 reconfigures, take() reports Some(B)
+    // so prepare_surface_for_acquire reconciles the runtime viewport back to C.
+    assert_eq!(pending.stage(configured, b), (true, b));
+    assert_eq!(
+        prepare_window_acquire(false, c, configured, true, MAX_DIM),
+        AcquirePrep::Ready,
+    );
+    assert_eq!(pending.take(), Some(b));
+    assert!(!pending.is_pending());
+
+    // Zero-size minimize after staging clears pending state and skips acquire with 0 reconfigures.
+    assert_eq!(pending.stage(configured, a), (true, a));
+    pending.clear();
+    assert!(!pending.is_pending());
+    assert_eq!(
+        prepare_window_acquire(false, (0, 0), configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
+    );
+    assert_eq!(
+        prepare_window_acquire(true, a, configured, true, MAX_DIM),
+        AcquirePrep::SkipOccluded,
+    );
 }

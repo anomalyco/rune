@@ -161,7 +161,7 @@ impl Measurement<'_> {
         if kept_valid {
             *any_kept = true;
             if has_inline {
-                inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
+                inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
             }
             return true;
         }
@@ -176,7 +176,7 @@ impl Measurement<'_> {
                 relayout::lay_out_live_text(text, &mut nodes[i], self.tables, w, scale);
                 nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
                 if has_inline {
-                    inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
+                    inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(nodes, i);
                     }
@@ -188,6 +188,7 @@ impl Measurement<'_> {
                 epoch_bumped = true;
             }
         } else {
+            crate::runtime::motion::tracks::record_departing_glide(self.departing_glides, &nodes[i]);
             text_layout::release_non_paragraph_layout(&mut nodes[i]);
         }
         relayout::lay_out_text(text, &mut nodes[i], self.tables, w, scale);
@@ -195,7 +196,7 @@ impl Measurement<'_> {
             nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
         }
         if has_inline {
-            inline::place_inline_children(taffy, text, nodes, self.tables, i, scale);
+            inline::place_inline_children_with_glides(taffy, text, nodes, self.tables, i, scale, self.departing_glides);
             if reflow_relaid {
                 inline::bump_inline_descendant_epochs(nodes, i);
             }

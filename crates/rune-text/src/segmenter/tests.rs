@@ -213,6 +213,24 @@ fn word_ends_cross_platform_tailoring() {
 }
 
 #[test]
+fn word_ends_public_reexport_matches_module_path() {
+    let text = "can't foo.bar 1.5 1,000.50 a:b";
+    let via_root = crate::word_ends(text);
+    let via_mod = crate::segmenter::word_ends(text);
+    assert_eq!(via_root, via_mod);
+    assert_eq!(
+        slices(text, &via_root),
+        vec!["can't", " ", "foo", ".", "bar", " ", "1.5", " ", "1,000.50", " ", "a", ":", "b"]
+    );
+    assert!(crate::word_ends("").is_empty());
+    assert!(crate::segmenter::word_ends("").is_empty());
+    assert_eq!(
+        slices("hello world", &crate::segmenter::words("hello world")),
+        vec!["hello", " ", "world"]
+    );
+}
+
+#[test]
 fn mixed_script_digits_preserve_wb8_boundaries() {
     let mut calls = 0usize;
     for sample in ["1๑2", "1๑๒2", "a1๑2b", "1.๑", "a\u{0E31}b", "1\u{0E31}2"] {
@@ -504,7 +522,7 @@ fn win32_lang_load_table_defers_warm_until_first_frame_presented() {
     assert_eq!(table.encounter(ComplexLang::Ja), LangLoadEffect::UseIcu);
 }
 
-#[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+#[cfg(target_os = "windows")]
 mod win32_live {
     use super::*;
     use std::time::Duration;
@@ -691,24 +709,31 @@ mod win32_live {
                     dict_out.contains(&genitive_start) && dict_out.contains(&genitive_end),
                     "Burmese dictionary_words must preserve word boundaries around U+104F ({genitive_start}, {genitive_end}): {dict_out:?}",
                 );
-                let mut analyzer = parley_engine::Analyzer::new();
-                let mut analysis = parley_engine::Analysis::new();
-                analyzer.analyze(text, &parley_engine::AnalysisOptions::default(), &mut analysis);
-                let parley_words: Vec<usize> = text
+                let mut analyzer = crate::engine::Analyzer::default();
+                let mut analysis = crate::engine::Analysis::default();
+                analyzer.analyze(
+                    text,
+                    crate::engine::BaseDirection::Auto,
+                    crate::engine::AnalysisMode::default(),
+                    crate::engine::LineBreakConfig::default(),
+                    &[],
+                    &mut analysis,
+                );
+                let engine_words: Vec<usize> = text
                     .char_indices()
-                    .zip(analysis.char_info())
+                    .zip(analysis.info.iter())
                     .filter_map(|((byte, _), info)| info.is_word_boundary().then_some(byte))
                     .collect();
                 assert!(
-                    parley_words.contains(&genitive_start) && parley_words.contains(&genitive_end),
-                    "Parley word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {parley_words:?}",
+                    engine_words.contains(&genitive_start) && engine_words.contains(&genitive_end),
+                    "Engine word navigation must preserve Burmese boundaries around U+104F ({genitive_start}, {genitive_end}): {engine_words:?}",
                 );
             }
         }
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (lang, label, text) in [
@@ -729,7 +754,7 @@ mod win32_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );
@@ -755,9 +780,10 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read crates/rune-text/Cargo.toml");
     assert!(
-        manifest.contains(r#"segmenter-dictionaries = ["parley/complex-scripts"]"#),
-        "segmenter-dictionaries must remain opt-in and forward parley/complex-scripts"
+        manifest.contains("segmenter-dictionaries = []"),
+        "segmenter-dictionaries must remain opt-in without parley"
     );
+    assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
     let win_section = manifest
         .split(r#"[target.'cfg(target_os = "windows")'.dependencies]"#)
         .nth(1)
@@ -765,7 +791,7 @@ fn manifest_omits_windows_baked_line_dictionaries_by_default() {
         .expect("windows target dependency table");
     assert!(
         !win_section.contains("line-dictionaries"),
-        "default Windows build must delegate SEA line breaks to icu.dll instead of linking parley_engine/line-dictionaries"
+        "default Windows build must delegate SEA line breaks to icu.dll instead of linking baked line dictionaries"
     );
 }
 
@@ -847,7 +873,6 @@ mod macos_live {
         }
     }
 
-    #[cfg(not(feature = "segmenter-dictionaries"))]
     #[test]
     fn dictionary_words_filters_uax14_no_break_cases() {
         let mut out = Vec::new();
@@ -877,7 +902,7 @@ mod macos_live {
     }
 
     #[test]
-    fn parley_wraps_spaceless_sea_paragraphs_at_narrow_width() {
+    fn engine_wraps_spaceless_sea_paragraphs_at_narrow_width() {
         let mut ts = crate::TextSystem::default();
         let style = rune_core::tok::TextStyle::new(15.0, 400.0).lh(22.0);
         for (label, text) in [
@@ -894,7 +919,7 @@ mod macos_live {
                 style,
                 1.0,
                 Some(60.0),
-                parley::Alignment::Start,
+                crate::Alignment::Start,
                 false,
                 true,
             );

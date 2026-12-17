@@ -85,14 +85,10 @@ fn mac_session_active_and_inactive_map_independently_of_wake_state() {
 fn mac_power_watch_observes_session_notifications_and_removes_on_drop() {
     use std::sync::{Arc, Mutex};
 
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::NSString;
+    use rune_objc::foundation::NSNotificationCenter;
+    use rune_objc::{NSString, autoreleasepool};
 
-    let center_cls = AnyClass::get(c"NSNotificationCenter").expect("NSNotificationCenter class");
-    // SAFETY: `NSNotificationCenter` is a Foundation class whose `+new` returns a fresh retained instance.
-    let center: Retained<AnyObject> = unsafe { msg_send![center_cls, new] };
+    let center = autoreleasepool(NSNotificationCenter::new);
     let events: Arc<Mutex<Vec<PowerEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let events_cb = events.clone();
 
@@ -104,16 +100,12 @@ fn mac_power_watch_observes_session_notifications_and_removes_on_drop() {
     .expect("create macOS power watch on test notification center");
 
     let post = |name: &str| {
-        let ns_name = NSString::from_str(name);
-        // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; posting with a
-        // null sender delivers synchronously to observers registered with `queue: nil`.
-        unsafe {
-            let _: () = msg_send![
-                &*center,
-                postNotificationName: &*ns_name,
-                object: std::ptr::null::<AnyObject>()
-            ];
-        }
+        autoreleasepool(|| {
+            let ns_name = NSString::from_str(name);
+            // SAFETY: `center` is a live `NSNotificationCenter` owned by this test; posting with a
+            // null sender delivers synchronously to observers registered with `queue: nil`.
+            unsafe { center.post_notification_name(&ns_name, None, None) };
+        });
     };
 
     post("NSWorkspaceSessionDidResignActiveNotification");
@@ -201,7 +193,7 @@ fn linux_logind_prepare_for_sleep_and_locked_hint_map_cleanly() {
 #[allow(unsafe_code)]
 fn win32_power_watch_receives_power_broadcast_and_session_lock_messages() {
     use std::sync::{Arc, Mutex};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
         SendMessageW, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
     };
 

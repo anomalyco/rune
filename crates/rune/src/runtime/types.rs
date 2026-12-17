@@ -80,6 +80,8 @@ pub(crate) struct Node {
     pub(super) inset_idx: u8,
     /// Bit-packed layout-axis metadata captured from Taffy's `CompactStyle` (`NodeLayoutFlags`).
     pub(super) layout_flags: NodeLayoutFlags,
+    /// Per-tree table index for inherited `El::lang` (`0` = none, `255` = `NodeRare::lang_overflow`).
+    pub(super) lang_idx: u8,
 }
 
 // Keep `Node` packed at 136 bytes on 64-bit (down from 144 B via thin 8 B `NodePath`, saving

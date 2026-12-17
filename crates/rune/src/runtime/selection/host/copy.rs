@@ -453,18 +453,3 @@ impl RuntimeCore {
             .map_or(ep.byte_offset(), |i| clamp_byte(self.content_of(i), ep.byte_offset()))
     }
 }
-
-impl VirtualSelectionEndpoint {
-    pub(super) fn with_byte_offset_ref(
-        &self,
-        byte_offset: usize,
-        row_index: usize,
-    ) -> crate::runtime::selectable::VirtualDocumentEndpoint {
-        crate::runtime::selectable::VirtualDocumentEndpoint::new(
-            row_index,
-            self.row_key().to_owned(),
-            self.child_path().to_owned(),
-            byte_offset,
-        )
-    }
-}

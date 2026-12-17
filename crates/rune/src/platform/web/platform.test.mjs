@@ -1135,6 +1135,8 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
         assert.equal(props.get('outline'), 'none');
         assert.equal(props.get('user-select'), 'none');
         assert.equal(props.get('-webkit-user-select'), 'none');
+        assert.equal(props.get('-webkit-touch-callout'), 'none');
+        assert.equal(props.get('-webkit-tap-highlight-color'), 'transparent');
         assert.equal(canvas.getBoundingClientRect().height, 560);
         assert.equal(attributes.has('width'), false, 'probe must not leave width attribute behind');
         assert.equal(attributes.has('height'), false, 'probe must not leave height attribute behind');
@@ -3091,4 +3093,186 @@ test('visualViewportScale reads live finite positive scale and defaults to 1', (
 
     win.visualViewport = null;
     assert.equal(platform.visualViewportScale(), 1);
+});
+
+test('scheduleIdleTask pairs requestIdleCallback(timeout: 200) with a 250 ms backstop and cancels its twin', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+    let seenIdleTimeout = null;
+    let seenTimerDelay = null;
+
+    globalThis.requestIdleCallback = (fn, opts) => {
+        seenIdleTimeout = opts?.timeout ?? null;
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn, delay) => {
+        seenTimerDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        // Case 1: requestIdleCallback fires first -> cancels backstop timer and runs cb once.
+        let calls = 0;
+        const cancel1 = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenIdleTimeout, 200);
+        assert.equal(seenTimerDelay, 250);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        const [[idleId1, idleFn]] = idleCallbacks.entries();
+        const [[, backstopFn]] = timers.entries();
+        idleCallbacks.delete(idleId1);
+        idleFn();
+        assert.equal(calls, 1);
+        assert.equal(clearedTimers, 1, 'requestIdleCallback firing must cancel its setTimeout backstop');
+        assert.equal(clearedIdle, 0, 'requestIdleCallback firing does not call cancelIdleCallback on itself');
+        assert.equal(timers.size, 0);
+        // Even if the twin fired anyway or cancel() is called after, cb never runs twice.
+        backstopFn();
+        cancel1();
+        assert.equal(calls, 1);
+
+        // Case 2: backstop setTimeout fires first -> cancels requestIdleCallback and runs cb once.
+        let calls2 = 0;
+        platform.scheduleIdleTask(() => { calls2 += 1; }, 200, 50);
+        const [[, idleFn2]] = idleCallbacks.entries();
+        const [[timerId2, backstopFn2]] = timers.entries();
+        timers.delete(timerId2);
+        backstopFn2();
+        assert.equal(calls2, 1);
+        assert.equal(clearedIdle, 1, 'setTimeout backstop firing must cancel its requestIdleCallback twin');
+        assert.equal(clearedTimers, 1, 'setTimeout backstop firing does not call clearTimeout on itself');
+        assert.equal(idleCallbacks.size, 0);
+        idleFn2();
+        assert.equal(calls2, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
+});
+
+test('scheduleIdleTask falls back to setTimeout(fallbackMs) when requestIdleCallback is absent (Safari)', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const timers = new Map();
+    let nextTimerId = 1;
+    let seenDelay = null;
+
+    delete globalThis.requestIdleCallback;
+    globalThis.setTimeout = (fn, delay) => {
+        seenDelay = delay;
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        timers.delete(id);
+    };
+
+    try {
+        let calls = 0;
+        const cancel = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(seenDelay, 50);
+        assert.equal(timers.size, 1);
+
+        const [fn] = timers.values();
+        fn();
+        assert.equal(calls, 1);
+        cancel();
+        fn();
+        assert.equal(calls, 1);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+    }
+});
+
+test('scheduleIdleTask cancel and disposeAllIdleTasks are idempotent and prevent invocation', () => {
+    const origRic = Object.getOwnPropertyDescriptor(globalThis, 'requestIdleCallback');
+    const origCancelRic = Object.getOwnPropertyDescriptor(globalThis, 'cancelIdleCallback');
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const idleCallbacks = new Map();
+    const timers = new Map();
+    let nextIdleId = 1;
+    let nextTimerId = 1;
+    let clearedIdle = 0;
+    let clearedTimers = 0;
+
+    globalThis.requestIdleCallback = (fn) => {
+        const id = nextIdleId++;
+        idleCallbacks.set(id, fn);
+        return id;
+    };
+    globalThis.cancelIdleCallback = (id) => {
+        if (idleCallbacks.delete(id)) clearedIdle += 1;
+    };
+    globalThis.setTimeout = (fn) => {
+        const id = nextTimerId++;
+        timers.set(id, fn);
+        return id;
+    };
+    globalThis.clearTimeout = (id) => {
+        if (timers.delete(id)) clearedTimers += 1;
+    };
+
+    try {
+        let calls = 0;
+        const cancelA = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        const cancelB = platform.scheduleIdleTask(() => { calls += 1; }, 200, 50);
+        assert.equal(idleCallbacks.size, 2);
+        assert.equal(timers.size, 2);
+
+        // Explicit cancel on task A is idempotent.
+        cancelA();
+        cancelA();
+        assert.equal(clearedIdle, 1);
+        assert.equal(clearedTimers, 1);
+        assert.equal(idleCallbacks.size, 1);
+        assert.equal(timers.size, 1);
+
+        // disposeAllIdleTasks cancels remaining task B and is idempotent.
+        platform.disposeAllIdleTasks();
+        platform.disposeAllIdleTasks();
+        cancelB();
+        assert.equal(clearedIdle, 2);
+        assert.equal(clearedTimers, 2);
+        assert.equal(idleCallbacks.size, 0);
+        assert.equal(timers.size, 0);
+        assert.equal(calls, 0);
+    } finally {
+        platform.disposeAllIdleTasks();
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        if (origRic) Object.defineProperty(globalThis, 'requestIdleCallback', origRic);
+        else delete globalThis.requestIdleCallback;
+        if (origCancelRic) Object.defineProperty(globalThis, 'cancelIdleCallback', origCancelRic);
+        else delete globalThis.cancelIdleCallback;
+    }
 });

@@ -27,8 +27,9 @@ pub(crate) struct EffectWarmHooks {
     pub(crate) harvest_warmed_mask: fn(&mut Renderer) -> Option<layers::mask::MaskPipelines>,
     pub(crate) harvest_warmed_scroll_fade_blur:
         fn(&mut Renderer) -> Option<layers::scroll_fade_blur::ScrollFadeBlurPipelines>,
-    pub(crate) try_harvest_warmed_blur_atlas: fn(&mut Renderer, &rune_gpu::Device) -> bool,
     pub(crate) drop_active: fn(&mut EffectWarm),
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) run_worker_for_cache: fn(super::WarmJob, bool),
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -58,8 +59,9 @@ fn register_effect_warm_cold() {
         harvest_warmed_affine: Renderer::harvest_warmed_affine_impl,
         harvest_warmed_mask: Renderer::harvest_warmed_mask_impl,
         harvest_warmed_scroll_fade_blur: Renderer::harvest_warmed_scroll_fade_blur_impl,
-        try_harvest_warmed_blur_atlas: Renderer::try_harvest_warmed_blur_atlas_impl,
         drop_active: EffectWarm::drop_active_impl,
+        #[cfg(any(target_os = "android", test))]
+        run_worker_for_cache: super::worker::run_worker,
     };
     #[cfg(target_arch = "wasm32")]
     let hooks = EffectWarmHooks;
@@ -76,21 +78,45 @@ pub fn register_for_effects(effects: PrewarmEffects) {
     if effects.contains(PrewarmEffects::BACKDROP_BLUR) {
         crate::backdrop_blur::register_backdrop_blur();
     }
-    if !effects.without(PrewarmEffects::BACKDROP_BLUR).is_empty() {
-        crate::layers::register_layer_effects();
+    let layer = effects.without(PrewarmEffects::BACKDROP_BLUR);
+    if !layer.is_empty() {
+        let shader_layer = layer
+            .without(PrewarmEffects::ISOLATION)
+            .without(PrewarmEffects::PLUS_LIGHTER);
+        if shader_layer.is_empty() {
+            crate::layers::register_layer_isolation();
+        } else {
+            crate::layers::register_layer_effects();
+        }
     }
 }
 
-/// Returns the registered effect-warm hooks, or `None` if no prewarm entrypoint has run.
+/// Returns the registered effect-warm hooks, lazily initializing them when
+/// `rune_core::render_used::effect_warm_used` is latched, or `None` if no prewarm entrypoint has
+/// run.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 pub(crate) fn get() -> Option<&'static EffectWarmHooks> {
-    EFFECT_WARM_HOOK.get()
+    if let Some(h) = EFFECT_WARM_HOOK.get() {
+        return Some(h);
+    }
+    if rune_core::render_used::effect_warm_used() {
+        register_effect_warm_cold();
+        return EFFECT_WARM_HOOK.get();
+    }
+    None
 }
 
 #[inline]
 pub(crate) fn is_registered() -> bool {
-    EFFECT_WARM_HOOK.get().is_some()
+    if EFFECT_WARM_HOOK.get().is_some() {
+        return true;
+    }
+    if rune_core::render_used::effect_warm_used() {
+        register_effect_warm_cold();
+        return EFFECT_WARM_HOOK.get().is_some();
+    }
+    false
 }
 
 impl crate::Renderer {
@@ -118,6 +144,10 @@ pub fn effect_warm_registered() -> bool {
 impl Renderer {
     pub fn warm_effects(&mut self, device: &rune_gpu::Device) {
         if self.is_host_lost_or_terminal_failed() {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if self.defer_effects_for_android_windfoil(device) {
             return;
         }
         self.warm_element_shaders(device);
@@ -175,7 +205,9 @@ impl Renderer {
 
     #[inline]
     pub(crate) fn try_harvest_warmed_blur_atlas(&mut self, device: &rune_gpu::Device) -> bool {
-        get().is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
+        is_registered()
+            && layers::hooks::shader_effects()
+                .is_some_and(|h| (h.try_harvest_warmed_blur_atlas)(self, device))
     }
 
     #[inline]

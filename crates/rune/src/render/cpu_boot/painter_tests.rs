@@ -1,5 +1,5 @@
 use super::super::{CpuPainter, Scene, Target, paint};
-use super::propagate_blur_damage;
+use super::propagate_backdrop_damage as propagate_blur_damage;
 use crate::pixels::ImageAtlas;
 use super::super::bin::{Bins, TILE_H, TILE_W};
 use crate::render::{Instance, KIND_BACKDROP_BLUR, KIND_RECT, NO_CLIP};
@@ -445,14 +445,7 @@ fn cpu_painter_reading_released_gpu_only_image_triggers_reload_and_repaints() {
     }));
 
     // Encode a solid 16x16 opaque RGBA PNG ([200, 40, 60, 255]).
-    let mut png_bytes = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut writer = enc.write_header().expect("png header");
-        writer.write_image_data(&[200u8, 40, 60, 255].repeat(16 * 16)).expect("png data");
-    }
+    let png_bytes = crate::tooling::test_png::encode_solid_rgba(16, 16, [200, 40, 60, 255]);
 
     let img = cache.load_with_limits(
         png_bytes,

@@ -14,7 +14,7 @@
 //!   `EndPage` / `EndDoc` printing rasterized pages at the printer's native DPI with margin-aware
 //!   aspect-preserving scaling; `ShellExecuteW` with the `"print"` verb for raw PDF and HTML.
 //! - **Linux**: XDG Desktop Portal `org.freedesktop.portal.Print` (`PreparePrint` + `Print`
-//!   passing a PDF file descriptor over `zbus` when the `dbus` feature is enabled) with clean
+//!   passing a PDF file descriptor over `rune-dbus` when the `dbus` feature is enabled) with clean
 //!   `lp` / `lpr` CLI fallback.
 //! - **Web (`wasm32`)**: Renders PDF blobs, HTML documents, or RGBA pages with ` @page ` size and
 //!   margin CSS in a hidden `<iframe>` and invokes `window.print()` cleanly.
@@ -708,7 +708,7 @@ pub fn encode_pages_to_pdf(
 fn headless() -> bool {
     cfg!(test)
         || crate::credentials::headless_runtime_noted()
-        || crate::tooling::headless_run().is_some()
+        || crate::app::headless_run().is_some()
         || crate::is_headless()
 }
 

@@ -4,23 +4,26 @@
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
 // see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-//! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `zeno::{Point, Cap, Join}`
+//! Skia-matched path stroker (`SkStroke.cpp`) operating directly on `crate::geom::{Point, Cap, Join}`
 //! and writing into caller-supplied [`PathBuf`] scratch buffers.
 
 mod curves;
 mod reduce;
 
-use zeno::{Cap, Join, Point, Transform};
+use crate::geom::{Cap, Join, Point, Transform};
 
 use super::conic::Conic;
 use super::geom::{
     PathDirection, SCALAR_NEARLY_ZERO, SCALAR_ROOT_2_OVER_2, is_nearly_zero,
-    pt_equals_within_tolerance, pt_neg, pt_rotate_ccw, pt_rotate_cw, pt_scale, pt_set_length,
-    pt_set_normalize,
+    pt_equals_within_tolerance, pt_is_finite, pt_neg, pt_rotate_ccw, pt_rotate_cw, pt_scale,
+    pt_set_length, pt_set_normalize,
 };
-use super::{PathBuf, PathBuilder, Segment, SegmentsIter};
+use super::{MAX_RES_SCALE, MIN_RES_SCALE, PathBuf, PathBuilder, Segment, SegmentsIter};
 
-/// Stroke style parameters using `zeno::{Cap, Join}` directly.
+/// Upper bound on finite stroke width to avoid `f32` overflow in offset and join geometry.
+pub(super) const MAX_STROKE_WIDTH: f32 = 1e12;
+
+/// Stroke style parameters using `crate::geom::{Cap, Join}` directly.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Stroke {
     pub width: f32,
@@ -37,6 +40,34 @@ impl Default for Stroke {
             cap: Cap::Butt,
             join: Join::Miter,
         }
+    }
+}
+
+impl Stroke {
+    #[inline]
+    pub fn new(width: f32) -> Self {
+        Self {
+            width,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn cap(&mut self, cap: Cap) -> &mut Self {
+        self.cap = cap;
+        self
+    }
+
+    #[inline]
+    pub fn join(&mut self, join: Join) -> &mut Self {
+        self.join = join;
+        self
+    }
+
+    #[inline]
+    pub fn miter_limit(&mut self, miter_limit: f32) -> &mut Self {
+        self.miter_limit = miter_limit;
+        self
     }
 }
 
@@ -78,6 +109,7 @@ pub struct PathStroker {
     first_outer_pt: Point,
     first_outer_pt_index_in_contour: usize,
     segment_count: i32,
+    first_is_line: bool,
     prev_is_line: bool,
 
     cap: Cap,
@@ -116,6 +148,7 @@ impl PathStroker {
             first_outer_pt: Point::ZERO,
             first_outer_pt_index_in_contour: 0,
             segment_count: -1,
+            first_is_line: false,
             prev_is_line: false,
             cap: Cap::Butt,
             join: Join::Miter,
@@ -134,6 +167,14 @@ impl PathStroker {
         self.inner.clear();
         self.outer.clear();
         self.cusper.clear();
+    }
+
+    /// Total heap bytes currently retained across internal scratch builders.
+    pub fn heap_bytes(&self) -> usize {
+        self.inner
+            .heap_bytes()
+            .saturating_add(self.outer.heap_bytes())
+            .saturating_add(self.cusper.heap_bytes())
     }
 
     /// Shrinks oversized internal scratch builders back to a steady-state cap.
@@ -157,7 +198,7 @@ impl PathStroker {
     }
 
     /// Strokes `path` directly into `out`, reusing `self` and `out` buffer capacities.
-    /// Returns `false` if width is non-positive/non-finite or the stroked outline is empty/invalid.
+    /// Returns `false` if width is out of range/non-finite or the stroked outline is empty/invalid.
     pub fn stroke_into(
         &mut self,
         path: &PathBuf,
@@ -165,15 +206,27 @@ impl PathStroker {
         res_scale: f32,
         out: &mut PathBuf,
     ) -> bool {
-        if !stroke.width.is_finite() || stroke.width <= 0.0 {
+        let width = stroke.width;
+        let radius = width * 0.5;
+        if !width.is_finite()
+            || width <= 0.0
+            || width > MAX_STROKE_WIDTH
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !res_scale.is_finite()
+            || res_scale <= 0.0
+            || !path.points.iter().copied().all(pt_is_finite)
+            || !path.weights.iter().all(|w| w.is_finite())
+        {
             out.clear();
             return false;
         }
+        let res_scale = res_scale.clamp(MIN_RES_SCALE, MAX_RES_SCALE);
 
         let mut line_join = stroke.join;
         let mut inv_miter_limit = 0.0;
         if line_join == Join::Miter {
-            if stroke.miter_limit <= 1.0 {
+            if !stroke.miter_limit.is_finite() || stroke.miter_limit <= 1.0 {
                 line_join = Join::Bevel;
             } else {
                 inv_miter_limit = 1.0 / stroke.miter_limit;
@@ -191,7 +244,7 @@ impl PathStroker {
         self.outer.conic_tolerance = conic_tol;
         self.cusper.conic_tolerance = conic_tol;
 
-        self.radius = stroke.width * 0.5;
+        self.radius = radius;
         self.inv_miter_limit = inv_miter_limit;
 
         self.first_normal = Point::ZERO;
@@ -203,6 +256,7 @@ impl PathStroker {
         self.first_outer_pt = Point::ZERO;
         self.first_outer_pt_index_in_contour = 0;
         self.segment_count = -1;
+        self.first_is_line = false;
         self.prev_is_line = false;
 
         self.cap = stroke.cap;
@@ -212,7 +266,7 @@ impl PathStroker {
         self.inner.reserve(path.verbs.len(), path.points.len());
         self.outer.clear();
         self.outer
-            .reserve(path.verbs.len() * 3, path.points.len() * 3);
+            .reserve(path.verbs.len().saturating_mul(3), path.points.len().saturating_mul(3));
         self.cusper.clear();
 
         self.stroke_type = StrokeType::Outer;
@@ -220,46 +274,31 @@ impl PathStroker {
         self.found_tangents = false;
         self.join_completed = false;
 
-        let mut last_segment_is_line = false;
         let mut iter = path.segments();
         iter.set_auto_close(true);
         while let Some(segment) = iter.next() {
             match segment {
                 Segment::MoveTo(p) => self.move_to(p),
-                Segment::LineTo(p) => {
-                    self.line_to(p, Some(&iter));
-                    last_segment_is_line = true;
-                }
-                Segment::QuadTo(p1, p2) => {
-                    self.quad_to(p1, p2);
-                    last_segment_is_line = false;
-                }
-                Segment::CubicTo(p1, p2, p3) => {
-                    self.cubic_to(p1, p2, p3);
-                    last_segment_is_line = false;
-                }
-                Segment::ConicTo(p1, p2, w) => {
-                    self.conic_to(p1, p2, w);
-                    last_segment_is_line = false;
-                }
+                Segment::LineTo(p) => self.line_to(p, Some(&iter)),
+                Segment::QuadTo(p1, p2) => self.quad_to(p1, p2, Some(&iter)),
+                Segment::CubicTo(p1, p2, p3) => self.cubic_to(p1, p2, p3, Some(&iter)),
+                Segment::ConicTo(p1, p2, w) => self.conic_to(p1, p2, w, Some(&iter)),
                 Segment::Close => {
                     if stroke.cap != Cap::Butt {
                         if self.has_only_move_to() {
                             self.line_to(self.first_pt, None);
-                            last_segment_is_line = true;
                             continue;
                         }
                         if self.is_current_contour_empty() {
-                            last_segment_is_line = true;
                             continue;
                         }
                     }
-                    self.finish_contour(true, last_segment_is_line);
+                    self.finish_contour(true);
                 }
             }
         }
 
-        self.finish_contour(false, last_segment_is_line);
+        self.finish_contour(false);
         self.outer.finish_into(out)
     }
 
@@ -272,11 +311,13 @@ impl PathStroker {
 
     fn move_to(&mut self, p: Point) {
         if self.segment_count > 0 {
-            self.finish_contour(false, false);
+            self.finish_contour(false);
         }
         self.segment_count = 0;
         self.first_pt = p;
         self.prev_pt = p;
+        self.first_is_line = false;
+        self.prev_is_line = false;
         self.join_completed = false;
     }
 
@@ -302,16 +343,17 @@ impl PathStroker {
         self.post_join_to(p, normal, unit_normal);
     }
 
-    fn finish_contour(&mut self, close: bool, curr_is_line: bool) {
+    fn finish_contour(&mut self, close: bool) {
         if self.segment_count > 0 {
             if close {
-                let (prev_u, prev_pt, first_u, rad, inv_ml, prev_l, join) = (
+                let (prev_u, prev_pt, first_u, rad, inv_ml, prev_l, first_l, join) = (
                     self.prev_unit_normal,
                     self.prev_pt,
                     self.first_unit_normal,
                     self.radius,
                     self.inv_miter_limit,
                     self.prev_is_line,
+                    self.first_is_line,
                     self.join,
                 );
                 apply_join(
@@ -322,7 +364,7 @@ impl PathStroker {
                     rad,
                     inv_ml,
                     prev_l,
-                    curr_is_line,
+                    first_l,
                     self.builders(),
                 );
                 self.outer.close();
@@ -333,7 +375,7 @@ impl PathStroker {
                 self.outer.close();
             } else {
                 let pt = self.inner.last_point().unwrap_or(Point::ZERO);
-                let other_end = curr_is_line.then_some(&self.inner);
+                let other_end = self.prev_is_line.then_some(&self.inner);
                 apply_cap(
                     self.cap,
                     self.prev_pt,
@@ -344,7 +386,7 @@ impl PathStroker {
                 );
                 self.outer.reverse_path_to(&self.inner);
 
-                let other_start = self.prev_is_line.then_some(&self.inner);
+                let other_start = self.first_is_line.then_some(&self.inner);
                 apply_cap(
                     self.cap,
                     self.first_pt,
@@ -398,6 +440,7 @@ impl PathStroker {
             self.first_normal = *normal;
             self.first_unit_normal = *unit_normal;
             self.first_outer_pt = Point::new(prev_x + normal.x, prev_y + normal.y);
+            self.first_is_line = curr_is_line;
 
             self.outer
                 .move_to(self.first_outer_pt.x, self.first_outer_pt.y);

@@ -93,6 +93,7 @@ pub(in crate::window::host) fn submit_and_present_window(
         let _submit = StageGuard::enter(FrameStage::Submit);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
+    renderer.sync_confirmed_tiled_residency(&mut host.app.rt_mut().text.atlas);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
     // either `Terminal` or `Recover`.
@@ -160,18 +161,16 @@ pub(in crate::window::host) fn submit_and_present_window(
     if !gpu.forces_whole_frames()
         && !l.compositor_forces_whole_present()
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
-        // SAFETY: only names the rectangles the next present changed.
-        && let Some(hal) = unsafe { surface.as_hal::<rune_gpu::hal::api::Dx12>() }
     {
         if let Some([left, top, right, bottom]) = coalesce_dx12_present_rects(rects.as_slice()) {
-            hal.set_present_rects(&[windows::Win32::Foundation::RECT {
+            surface.set_present_rects(&[rune_win32::Win32::Foundation::RECT {
                 left,
                 top,
                 right,
                 bottom,
             }]);
         } else {
-            let mut buf = [windows::Win32::Foundation::RECT {
+            let mut buf = [rune_win32::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
                 right: 0,
@@ -179,14 +178,14 @@ pub(in crate::window::host) fn submit_and_present_window(
             }; crate::render::MAX_RECTS];
             let count = rects.len().min(buf.len());
             for (d, &[left, top, right, bottom]) in buf.iter_mut().zip(rects.as_slice()) {
-                *d = windows::Win32::Foundation::RECT {
+                *d = rune_win32::Win32::Foundation::RECT {
                     left,
                     top,
                     right,
                     bottom,
                 };
             }
-            hal.set_present_rects(&buf[..count]);
+            surface.set_present_rects(&buf[..count]);
         }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

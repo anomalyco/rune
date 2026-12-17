@@ -40,6 +40,7 @@ pub(crate) static ANDROID_LANGUAGES_TEST_LOCK: std::sync::Mutex<()> = std::sync:
 /// }
 /// ```
 pub fn system_languages() -> Vec<String> {
+    crate::ensure_el_hooks();
     platform()
 }
 
@@ -93,7 +94,7 @@ pub(crate) use rune_core::languages::posix_languages;
 /// when queried during app startup), matching `text_scale.rs`'s registry-first pattern.
 #[cfg(target_os = "windows")]
 fn windows_profile_languages() -> Option<Vec<String>> {
-    let key = windows_registry::CURRENT_USER
+    let key = rune_core::win_reg::CURRENT_USER
         .open(r"Control Panel\International\User Profile")
         .ok()?;
     let langs = normalize(key.get_multi_string("Languages").ok()?);
@@ -137,16 +138,21 @@ fn platform() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
 fn platform() -> Vec<String> {
-    use objc2::rc::autoreleasepool;
-    use objc2_foundation::NSLocale;
+    use rune_objc::foundation::NSLocale;
+    use rune_objc::{NSString, autoreleasepool};
 
-    autoreleasepool(|_| {
-        let langs = NSLocale::preferredLanguages();
+    autoreleasepool(|| {
+        let langs = NSLocale::preferred_languages();
         let mut out = Vec::new();
         for i in 0..langs.count() {
-            let tag = langs.objectAtIndex(i).to_string();
-            push_tag(&mut out, &tag);
+            if let Some(item) = langs.object_at_index(i) {
+                // SAFETY: `NSLocale.preferredLanguages` is `NSArray<NSString *>`, so every entry
+                // is a valid non-null `NSString *` kept alive by `item`.
+                let tag = unsafe { NSString::read_ptr(item.as_ptr()) };
+                push_tag(&mut out, &tag);
+            }
         }
         out
     })

@@ -1,10 +1,8 @@
 //! Rune's owned accessibility tree, semantic data model, text and long-text navigation,
-//! and native macOS `NSAccessibility`, Linux AT-SPI2, and Android `AccessibilityNodeProvider` bridges.
+//! and native macOS `NSAccessibility`, Windows UI Automation, Linux AT-SPI2, and Android `AccessibilityNodeProvider` bridges.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(feature = "accesskit-compat")]
-pub mod ak_compat;
 #[cfg(all(target_os = "android", feature = "android"))]
 pub mod android;
 #[cfg(all(test, not(all(target_os = "android", feature = "android"))))]
@@ -26,6 +24,8 @@ mod model;
 mod roles;
 pub mod text;
 mod tree;
+#[cfg(all(target_os = "windows", feature = "windows"))]
+pub mod windows;
 
 pub use filter::FilterResult;
 pub use filter::common_filter;
@@ -51,7 +51,6 @@ pub use roles::ActionRequest;
 pub use roles::ActivationHandler;
 pub use roles::AriaCurrent;
 pub use roles::AutoComplete;
-pub use roles::Color;
 pub use roles::CustomAction;
 pub use roles::DeactivationHandler;
 pub use roles::HasPopup;
@@ -63,16 +62,17 @@ pub use roles::Role;
 pub use roles::ScrollHint;
 pub use roles::ScrollUnit;
 pub use roles::SortDirection;
-pub use roles::TextAlign;
-pub use roles::TextDecoration;
-pub use roles::TextDecorationStyle;
 pub use roles::TextDirection;
 pub use roles::TextPosition;
 pub use roles::TextSelection;
 pub use roles::Toggled;
-pub use roles::VerticalOffset;
 pub use tree::A11yTree;
 pub use tree::BridgeChangeHandler;
 pub use tree::ChangeFlags;
+pub use tree::DetachMode;
+pub use tree::NoopChangeHandler;
 pub use tree::NodeEntry;
 pub use tree::NodeRef;
+pub use tree::SharedA11yTree;
+pub use tree::TreeTx;
+pub use tree::UpsertOutcome;

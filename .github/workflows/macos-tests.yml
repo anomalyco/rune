@@ -1,25 +1,27 @@
 name: macOS tests
 
-# On a schedule and on request, never per pull request or per push (the owner's decision,
-# 2026-11-12): the test job takes over an hour on a Mac runner, Mac runners are scarce and shared
-# across the organisation, and changes merge straight after their pull request, so a run per
-# change (twice: the pull request, then the push to dev) was mostly cancelled or ignored. Every six
-# hours, `changes` (a Linux job) starts the Mac job only when dev is on a commit no run has tested
-# to the end yet; workflow_dispatch always tests. The Rust file-size check that also ran here
-# runs per pull request in file-size.yml.
+# Scheduled (2-hourly, SHA-gated) and manual sharded nextest runs on macOS.
+# Four parallel feature-consistent shards with CARGO_BUILD_JOBS=6 (safe once rune and rune-kit*
+# compile at opt-level=0 in [profile.test]) run every foundation, rune/macos_harness, kit/web-app,
+# tool, and doc test without cancelling in-flight runs.
 on:
   schedule:
-    - cron: "41 */6 * * *"
+    - cron: "0 */2 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
   actions: read
 
-# One run per branch at a time: a newer run on the same branch cancels an older one still testing.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: 6
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_TEST_STRIP: debuginfo
 
 jobs:
   changes:
@@ -35,10 +37,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          # The commit the last run that finished its tests (green or red) tested: rerunning the
-          # same commit tells nothing new. A cancelled run doesn't count.
+          # Only skip on schedule when a prior run on dev succeeded at this SHA (failed runs retry
+          # on the next 2-hourly tick); workflow_dispatch intentionally bypasses SHA dedup so manual re-runs always execute.
           last=$(gh api "repos/$REPO/actions/workflows/macos-tests.yml/runs?branch=dev&per_page=50" \
-            --jq "[.workflow_runs[] | select(.id != $RUN_ID and (.conclusion == \"success\" or .conclusion == \"failure\"))][0].head_sha // empty" || true)
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID and .conclusion == \"success\")][0].head_sha // empty" || true)
           if [ "$EVENT" = schedule ] && [ "$last" = "$SHA" ]; then
             echo "test=false" >> "$GITHUB_OUTPUT"
             echo "dev is still at ${SHA:0:9}, which the last run tested." >> "$GITHUB_STEP_SUMMARY"
@@ -46,35 +48,118 @@ jobs:
             echo "test=true" >> "$GITHUB_OUTPUT"
           fi
 
-  test:
+  macos-foundation:
+    name: macOS — Shard 1 (foundation)
     needs: changes
     if: needs.changes.outputs.test == 'true'
     runs-on: blacksmith-6vcpu-macos-latest
-    timeout-minutes: 90
-    env:
-      # One job per core: serial builds ran past the timeout with no cache, so no cache was ever saved.
-      CARGO_BUILD_JOBS: 3
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_PROFILE_TEST_STRIP: debuginfo
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: macos-shard-1-foundation
           cache-on-failure: true
-      # Keep the shader freshness, pipeline, rendering, font and menu tests enabled.
+      - name: Run foundation crate tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render
+          -p rune-edit -p rune-gpu -p rune-image -p rune-media -p rune-speech
+          -p rune-spell -p rune-text -p rune-transfer -p rune-el -p rune-window -p rune-a11y
+          -p rune-svg -p rune-motion -p rune-fx -p rune-knobs -p procwatch
+          -p rune-perf -p rune-perf-monitor -p rune-layout -p rune-staging -p rune-light
+          -p rune-justify -p rune-highlights -p rune-theme-opencode -p rune-register
+          -p rune-alloc -p rune-audio -p rune-avif-parse -p rune-base64 -p rune-brotli
+          -p rune-codecs -p rune-deflate -p rune-exr -p rune-font -p rune-fs-watch
+          -p rune-http -p rune-hunspell -p rune-jpeg -p rune-json -p rune-libm
+          -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
+          -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
+          -p rune-zstd -p rune-unix
+          --features rune-perf-monitor/ui
+      - name: Run rune-objc tests (all features)
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --profile ci --no-fail-fast -p rune-objc --all-features
+
+  macos-rune-core:
+    name: macOS — Shard 2 (rune-core-suite)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    env:
+      # At opt-level=0, `rune --lib` test __text hits 644.5 MiB, exceeding Xcode ld-prime's +/-128 MiB arm64_b26
+      # reach; opt-level="s" below shrinks it ~3-4x while avoiding the rustc 1.99.1 aarch64 opt-level=1 PartialEq
+      # miscompile (Cargo.toml:258). Cap parallel jobs at 4 to bound rustc RSS on 6-vCPU runners.
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-shard-2-rune-core
+          cache-on-failure: true
+      # Keep shader freshness, pipeline, rendering, font, menu, and macos_harness tests enabled.
       # Timestamp query tests self-skip when the virtual Metal adapter lacks TIMESTAMP_QUERY.
-      - run: >-
-          cargo test -p rune -p rune-core -p rune-paint -p rune-present -p rune-preview -p rune-render -p rune-edit -p rune-gpu -p rune-image -p rune-media -p rune-speech -p rune-spell -p rune-text -p rune-transfer -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit
-          --features rune/speech,rune/test-gpu-counters,rune-gpu/test-gpu-counters,rune-kit/markdown,rune-kit/mermaid --no-fail-fast
-      # Kept outside the main invocation above so rune-ref (`libm/force-soft-floats`, `serde/derive`)
-      # and rune-i18n (`icu_provider/sync`) do not alter the core feature set.
-      - run: cargo test -p rune-ref
-      - run: cargo test -p rune-i18n
-      - run: cargo test -p rune-perf-monitor --features ui --lib --no-fail-fast
-      - run: cargo test -p rune-cli --all-targets --no-fail-fast
-      - run: cargo test -p rune-psychoscript --all-features --no-fail-fast
-      - run: cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
-      - run: cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
-      - run: cargo test -p psychoscript-panel --no-fail-fast
-      - run: cargo test --locked -p rune-update --all-features --no-fail-fast
+      # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      - name: Run unified rune unit, integration, motion stability, and macos_harness tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          --config 'profile.test.package.rune.opt-level="s"'
+          -p rune
+          --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+
+  macos-kit-and-web-apps:
+    name: macOS — Shard 3 (kit-and-web-apps)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-shard-3-kit-web
+          cache-on-failure: true
+      - name: Run rune-kit, rune-headless, rune-mermaid, rune-www, and kit-gallery tests
+        run: >-
+          cargo nextest run --profile ci --no-fail-fast
+          -p rune-headless -p rune-mermaid -p rune-kit-core -p rune-kit -p rune-www -p kit-gallery
+          --features rune-kit/markdown,rune-kit/mermaid
+
+  macos-tools-and-matrix:
+    name: macOS — Shard 4 (tools-and-matrix)
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
+    runs-on: blacksmith-6vcpu-macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-shard-4-tools-matrix
+          cache-on-failure: true
+      # Kept outside the main shard so rune-ref (libm/force-soft-floats, serde/derive)
+      # and rune-i18n (icu_provider/sync) do not alter the core feature set.
+      - name: Run CLI, updater, ref, i18n, and psychoscript tests
+        run: |
+          cargo nextest run --profile ci --no-fail-fast -p rune-cli --all-targets
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-update --all-features
+          cargo nextest run --profile ci --no-fail-fast -p rune-ref
+          cargo nextest run --profile ci --no-fail-fast -p rune-i18n
+          cargo nextest run --profile ci --no-fail-fast -p rune-psychoscript --all-features
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features runtime,serde
+          cargo nextest run --profile ci --no-fail-fast --locked -p rune-psychoscript --no-default-features --features compiler
+          cargo nextest run --profile ci --no-fail-fast -p psychoscript-panel
+      - name: Run doc tests
+        run: |
+          # Cargo's explicit `--doc` overrides `[lib] doctest = false` in `crates/rune-el/Cargo.toml`.
+          # `rune-el`'s moved `rune` doc examples reference the top-level `rune` facade crate (which
+          # cannot be added as a dependency without a cycle); exclude it until a follow-up converts them.
+          args=()
+          while IFS= read -r pkg; do
+            args+=(-p "$pkg")
+          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); dm=set(m["workspace_default_members"]); print("\n".join(sorted(p["name"] for p in m["packages"] if p["id"] in dm and p["name"] != "rune-el")))')
+          cargo test --doc --no-fail-fast "${args[@]}"

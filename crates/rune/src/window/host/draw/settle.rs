@@ -228,6 +228,8 @@ impl WindowFrame<'_> {
                 .map(gpu_telemetry::WindowGpuTelemetry::damage_snapshot),
             pacing_snap,
         );
+        let present_tx = self.host.retained_present_translation(self.state.encoded_present_frame_id);
+        self.host.frame_reports.set_present_meta(self.state.encoded_present_frame_id, self.state.drawable, present_tx);
         let report_started = self.state.report_started.unwrap_or(now);
         let frame_seq = self.host.frame_reports.drawn_with_present(
             self.state.encoded,
@@ -274,9 +276,9 @@ impl WindowFrame<'_> {
             self.host.after_presented.rearm_drawable(seq);
         }
         let after_ids = if self.state.hidden {
-            Vec::new()
+            crate::frame::after_presented::InlineU64s::new()
         } else {
-            self.host.app.rt_mut().take_after_presented()
+            self.host.app.rt_mut().take_after_presented_inline()
         };
         if !after_ids.is_empty() {
             let wait = {
@@ -315,12 +317,12 @@ impl WindowFrame<'_> {
                     crate::frame::after_presented::WaitKind::NextTurn { ready: false }
                 }
             };
-            self.host.record_window_presented(after_ids, Some(wait));
+            self.host.record_window_presented_inline(after_ids, Some(wait));
         }
         if let (Some(frame_seq), Some(drawable_seq)) = (frame_seq, drawable) {
             #[cfg(target_os = "macos")]
             {
-                let mut comps = Vec::new();
+                let mut comps = self.host.after_presented.take_outcomes_scratch();
                 self.host.frame_presented.push_and_drain_with(
                     drawable_seq,
                     frame_seq,
@@ -329,6 +331,7 @@ impl WindowFrame<'_> {
                     },
                 );
                 self.host.apply_drawable_after_presented(&comps);
+                self.host.after_presented.recycle_outcomes_scratch(comps);
             }
             #[cfg(target_os = "windows")]
             self.host
@@ -426,15 +429,12 @@ impl WindowFrame<'_> {
         if !self.state.hidden {
             #[cfg(target_os = "macos")]
             rest::note_active_frame_at(now);
-            let _ = rest::step(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() });
+            let _ = rest::step_with_delay(&mut self.host.rest, RestEvent::Drew { now, low: rest::low_memory() }, self.host.rest_after);
         }
-        #[cfg(target_os = "macos")]
-        let gesture_active = self.host.app.rt().wheel_gesture_active();
-        #[cfg(not(target_os = "macos"))]
-        let gesture_active = false;
+        let gesture_active = self.gesture_keeps_pacing_active(submitted);
         #[cfg(target_os = "macos")]
         {
-            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), gesture_active);
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active());
             let ext = window_moving || surfaces_advanced
                 || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
             let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);
@@ -469,6 +469,8 @@ impl WindowFrame<'_> {
             self.host.latch_post_frame_requests(frame_time);
         }
         self.host.apply_post_frame_cold_trim();
+        #[cfg(target_os = "macos")]
+        self.host.maybe_grant_metal_pose_lease(self.state.corners, self.state.transactional, self.state.live_resize);
     }
 
     #[cfg(target_os = "macos")]
@@ -495,8 +497,8 @@ impl WindowFrame<'_> {
     }
 }
 
-/// True when phased trackpad gestures, smooth mouse-wheel/momentum coasting, or direct unphased
-/// mouse-wheel scrolling is active so `DrawableCountPolicy` promotes immediately to 3 drawables.
+/// True when an active input gesture (trackpad scroll or pointer drag), scroll coasting, or
+/// unphased wheel scrolling should promote `DrawableCountPolicy` immediately to 3 drawables.
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 #[inline]
 pub(super) fn scroll_promotes_drawables(rt: &RuntimeCore, gesture_active: bool) -> bool {
@@ -577,6 +579,7 @@ impl Host {
     /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
     /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
     fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
+        self.revoke_metal_pose_lease();
         let latency = latency.clamp(1, 2);
         let Some(l) = self.win.as_mut() else { return true };
         if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
@@ -636,7 +639,15 @@ impl Host {
     fn finish_macos_demote(&mut self, demote_to: Option<u32>, needs_retire: bool, can_demote: bool) {
         let Some(mut policy) = self.win.as_ref().map(|l| l.native.launch_drawables) else { return };
         finish_demote_step(&mut policy, demote_to, needs_retire, can_demote, |op| match op {
-            DemoteOp::ApplyLatency(latency) => self.try_apply_frame_latency(latency),
+            DemoteOp::ApplyLatency(latency) => {
+                let applied = self.try_apply_frame_latency(latency);
+                if applied && latency == 1 && self.rest == crate::window::Rest::Idle
+                    && let Some(l) = self.win.as_mut()
+                {
+                    l.native.demote_expose.arm(crate::time::now());
+                }
+                applied
+            }
             DemoteOp::RetireNowIsIdle => {
                 if let Some((gpu, _)) = self.gpu.as_ref() {
                     self.retire.retire_now(gpu, crate::time::now());
@@ -687,6 +698,7 @@ impl Host {
     /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
     /// fully occluded, releasing back-buffer IOSurfaces until `restore_hidden_drawable()` runs.
     pub(in crate::window) fn shrink_macos_unseen_drawable(&mut self) {
+        self.revoke_metal_pose_lease();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };
@@ -710,7 +722,10 @@ impl Host {
 
 /// Polls any in-flight non-blocking GPU subtree captures and requests a redraw once any complete.
 pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
-    if host.subtree_readbacks.is_empty() {
+    // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+    if (!cfg!(feature = "hot") && !crate::el::used::subtree_capture_used())
+        || host.subtree_readbacks.is_empty()
+    {
         return false;
     }
     let device = host.gpu.as_ref().map(|(g, _)| &g.device);
@@ -726,6 +741,10 @@ pub(in crate::window) fn poll_subtree_captures(host: &mut Host) -> bool {
 /// Submits any pending `Tx::capture_subtree` requests against the live GPU device/renderer without
 /// blocking the UI thread, waking the host via `WakeEvent::App` when readback completes.
 pub(in crate::window) fn submit_gpu_subtree_captures(host: &mut Host) {
+    // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+    if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
+        return;
+    }
     let _ = poll_subtree_captures(host);
     if !host.app.rt().has_pending_subtree_captures() {
         return;

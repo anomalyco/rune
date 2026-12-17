@@ -56,20 +56,7 @@ fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(
     }
 }
 
-/// CPU heap residency snapshot for [`Atlas`] mask pages and its [`crate::outline::OutlineStore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AtlasCpuResidency {
-    /// Total allocated CPU heap capacity across glyph mask pages and outline texels.
-    pub allocated_bytes: u64,
-    /// Bytes actively holding live shelf rows and outline texels (`used_bytes <= allocated_bytes`).
-    pub used_bytes: u64,
-    /// Bytes retained for live glyphs and device-loss recovery.
-    pub pinned_bytes: u64,
-    /// Excess post-eviction capacity immediately reclaimable by [`Atlas::trim_unused`].
-    pub evictable_bytes: u64,
-    /// Number of non-empty CPU backing buffers (mask pages + outline texel buffer).
-    pub allocations: u32,
-}
+pub use rune_paint::atlas::AtlasCpuResidency;
 
 fn page_cpu_residency(
     data: &[u8],

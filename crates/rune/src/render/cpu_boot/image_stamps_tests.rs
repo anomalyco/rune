@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bytemuck::Zeroable;
+use rune_core::fx::FxHashMap;
 
 use super::image_stamps::{CropKey, ImageStamps, MAX_CACHED_CROPS};
 use super::{CpuPainter, Image, Scene, Target};
@@ -540,7 +541,7 @@ fn parallel_miss_map_is_capped_and_soft_trim_and_give_back_drop_stale_crops() {
     let burst_slot = images.place(&burst_px, [64.0, 64.0]).expect("place burst image");
     let burst_scene = Scene::new(&[], &atlas, &images, (w, h), clear);
     let stamps = ImageStamps::default();
-    let misses: Mutex<HashMap<CropKey, u64>> = Mutex::new(HashMap::new());
+    let misses: Mutex<FxHashMap<CropKey, u64>> = Mutex::new(FxHashMap::default());
     for k in 0..(MAX_CACHED_CROPS + 64) {
         let x = burst_slot.rect[0] as f32 + (k % 60) as f32;
         let y = burst_slot.rect[1] as f32 + ((k / 60) % 60) as f32;

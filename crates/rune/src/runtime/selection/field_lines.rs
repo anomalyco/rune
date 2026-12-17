@@ -2,22 +2,8 @@
 //! app can align a gutter, per-line notes or rules with the field's own lines.
 use super::*;
 
-/// One visual line of a `text_input`, as [`Runtime::text_line`] and
-/// [`Tx::text_line`](crate::Tx::text_line) read it from the last layout. Bytes index the
-/// field's [`TextEdit`](crate::TextEdit) text.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct TextLine {
-    /// The line's box `[x, y, w, h]` in window points at its laid-out place, after scrolling:
-    /// `y` and `h` are the line's, `x` and `w` span the field's laid-out text.
-    pub rect: [f32; 4],
-    /// The line's first byte.
-    pub start: usize,
-    /// The previous visual line's first byte; `None` on the first line.
-    pub prev: Option<usize>,
-    /// The next visual line's first byte; `None` on the last line.
-    pub next: Option<usize>,
-}
+pub use rune_el::runtime::field_lines::TextLine;
+
 
 /// Whether the visual line starting at display byte `start` begins a model line. A line that
 /// starts inside a drawn replacement (a pill, or the IME preedit) continues the one above, so
@@ -40,7 +26,117 @@ fn step(flow: TextFlow<'_>, len: usize, start: usize, down: bool) -> Option<usiz
     (if down { b > start } else { b < start }).then_some(b)
 }
 
+/// Maps an unturned window-point caret line `[x, y, w, h]` through `turn` (preserving the exact
+/// rotated horizontal midpoint `x` so `text_offset_on_edge_line` inverts it losslessly).
+fn transform_caret_rect(rect: [f32; 4], turn: Option<Turn>, s: f32) -> Option<[f32; 4]> {
+    let Some(t) = turn else { return Some(rect) };
+    if t.is_singular() || !(s.is_finite() && s > 0.0) { return None; }
+    let [h00, h01, h02, h10, h11, h12, h20, h21, h22] = t.hom;
+    let map = |x: f32, y: f32| -> Option<[f32; 2]> {
+        let (px, py) = (x * s, y * s);
+        let w = h20 * px + h21 * py + h22;
+        if !(w.is_finite() && w > 1e-6) { return None; }
+        let (wx, wy) = ((h00 * px + h01 * py + h02) / (w * s), (h10 * px + h11 * py + h12) / (w * s));
+        (wx.is_finite() && wy.is_finite()).then_some([wx, wy])
+    };
+    let [ux, uy, w_pt, h_pt] = rect;
+    let [wx, wy] = map(ux, uy + h_pt * 0.5)?;
+    let [_, wy0] = map(ux, uy)?;
+    let [_, wy1] = map(ux, uy + h_pt)?;
+    let out_h = (wy1 - wy0).abs().max(1.0);
+    Some([wx, wy - out_h * 0.5, w_pt, out_h])
+}
+
 impl RuntimeCore {
+    /// Caret line `[x, y, w, h]` in window points for text field `i` at `display_caret` /
+    /// `affinity` (focused or not, including non-empty selections), applying presented scale and
+    /// rotation transforms when present.
+    pub(in crate::runtime) fn input_caret_rect_for(
+        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
+    ) -> Option<[f32; 4]> {
+        self.input_caret_rect_with(nodes, i, inp, spec, display_caret, affinity, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn input_caret_rect_with(
+        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+        spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
+        prefer_drawn: bool,
+    ) -> Option<[f32; 4]> {
+        let style = inp.caret_style;
+        let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+        let half = crate::runtime::paint::helpers::caret_center_offset_px(style, width_pt);
+        let s = self.env.scale;
+        let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice())
+            && self.tree.built
+            && self.paint.drawn.len() == self.tree.nodes.len();
+        let turn = applied.then(|| self.turn_of(i)).flatten();
+        let z = if applied {
+            self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
+        } else {
+            1.0
+        };
+        let drawn_box = applied
+            .then(|| {
+                if turn.is_some()
+                    && let Some(&(b, _)) = self.paint.unturned_drawn.get(i)
+                {
+                    Some(b)
+                } else {
+                    self.paint
+                        .drawn
+                        .get(i)
+                        .copied()
+                        .filter(|r| r[2] > 0.0 || r[3] > 0.0)
+                        .map(|r| {
+                            let r = self.offset_xywh_for_presented(i, r);
+                            [r[0], r[1], r[0] + r[2], r[1] + r[3]]
+                        })
+                }
+            })
+            .flatten();
+        if let Some(g) = inp.geometry.as_deref() {
+            let content = spec.display_str(Some(inp));
+            let [x, y, h] = crate::el::TextGeometryLine::caret_with_affinity(g, content, display_caret, affinity)
+                .map(|(_, c)| c)
+                .or_else(|| crate::el::TextGeometryLine::caret(g, content, display_caret))?;
+            let lx = if half > 0.0 { (x - half).max(0.0) } else { x };
+            if let Some(b) = drawn_box {
+                return transform_caret_rect([b[0] + lx * z, b[1] + y * z, width_pt, h * z], turn, s);
+            }
+            let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+            return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
+        }
+        let laid = nodes[i].text_layout()?;
+        let redacted = spec.redacted
+            || if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
+                self.tree.node_is_secure(i)
+            } else {
+                types::TreeState::node_is_secure_in(nodes, i)
+            };
+        let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, display_caret, affinity, width_pt * s);
+        let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
+        let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
+        if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
+            let flow = laid.view();
+            let ins = self.tree.tables.node_inset(&nodes[i]);
+            let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
+            if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
+                let prev = self.edit.single_line_scroll(&nodes[i].path);
+                if inp.edit.focused {
+                    let cw = (b[2] - b[0] - (ins[0] + ins[2]) * z).max(0.0);
+                    ox -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (cw / z) * s) * z / s;
+                } else if self.input_shows_selection(i) {
+                    ox -= prev * z;
+                }
+            }
+            return transform_caret_rect([ox + lx * z, oy + (bb.y0 / s) * z, width_pt, h * z], turn, s);
+        }
+        let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
+        Some([x + lx, y + bb.y0 / s, width_pt, h])
+    }
+
     /// The visual line holding byte `byte` of the text field named `key` (a key or key path, as
     /// [`Runtime::find`] resolves it), focused or not, from the last layout. `None` when `key`
     /// is missing, exiting, not a text field, or secure. While an IME composes, the visual lines
@@ -77,26 +173,21 @@ impl RuntimeCore {
         }
         let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
         let line_px = spec.style.line_px();
-        let (top_y0, _) = flow.line_bounds(start, parley::Affinity::Downstream);
-        let (bot_y0, bot_y1) = flow.line_bounds(last, parley::Affinity::Downstream);
+        let (top_y0, _) = flow.line_bounds(start, crate::text::Affinity::Downstream);
+        let (bot_y0, bot_y1) = flow.line_bounds(last, crate::text::Affinity::Downstream);
         let y0 = top_y0 / s;
         let y1 = if bot_y1 > bot_y0 { bot_y1 / s } else { bot_y0 / s + line_px };
         // Line starts take a display boundary's leading model byte, so a concealed range at the
         // line's start reports the line's own first byte and not the bytes it hides.
         let model = |d: usize| map.display_to_model_start(d).min(e.text.len());
-        Some(TextLine {
-            rect: [x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)],
-            start: model(start),
-            prev: prev.map(model),
-            next: next.map(model),
-        })
+        Some(TextLine::from_parts([x, y + y0, text_width(flow.full_width()) / s, (y1 - y0).max(0.0)], model(start), prev.map(model), next.map(model)))
     }
 
     fn input_caret_display_index(
         inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec,
         live: Option<&crate::edit::TextEdit>,
-    ) -> (usize, parley::Affinity) {
+    ) -> (usize, crate::text::Affinity) {
         let e = live.unwrap_or(&inp.edit);
         let content = spec.display_str(Some(inp));
         let raw = if let Some(live) = live {
@@ -113,7 +204,7 @@ impl RuntimeCore {
         } else {
             caret_index(&inp.edit, content)
         };
-        (content.floor_char_boundary(raw), crate::text::affinity_to_parley(e.affinity))
+        (content.floor_char_boundary(raw), e.affinity)
     }
 
     fn node_input_visual(
@@ -141,17 +232,20 @@ impl RuntimeCore {
         } else {
             crate::el::InputVisualSource::Layout(n.text_layout().cloned()?)
         };
+        let caret_rect = self.input_caret_rect_with(&self.tree.nodes, i, inp, spec, caret, affinity, true);
         Some(crate::el::InputVisualSnapshot {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),
             source,
             caret,
             affinity,
+            caret_rect,
         })
     }
 
     /// Snapshot of the currently focused mounted non-secure text field for synchronous
-    /// `Tx::input_visual_line` and `Tx::input_at_visual_edge` queries during key dispatch.
+    /// `Tx::input_visual_line`, `Tx::input_at_visual_edge`, and `Tx::input_caret` queries during
+    /// key dispatch.
     pub(in crate::runtime) fn focused_input_visual_for(
         &self,
         live: Option<&crate::edit::TextEdit>,
@@ -175,6 +269,15 @@ impl RuntimeCore {
     pub fn input_at_visual_edge(&self, key: &str, top: bool) -> Option<bool> {
         let i = self.live_named(None, key)?;
         Some(self.node_input_visual(i, None)?.at_visual_edge(top))
+    }
+
+    /// Caret line `[x, y, w, h]` in window points of the text field named `key` (focused or not,
+    /// including non-empty selections at the active focus byte), matching [`Cx::caret`](crate::Cx::caret).
+    /// Returns `None` when `key` is empty, missing, exiting, unmounted, not a text field, secure,
+    /// or not yet laid out.
+    pub fn input_caret(&self, key: &str) -> Option<[f32; 4]> {
+        let i = self.live_named(None, key)?;
+        self.node_input_visual(i, None)?.caret_rect
     }
 }
 
@@ -335,11 +438,11 @@ impl RuntimeCore {
         // caret/hit queries on the blank line below the break land on the right row.
         if content.ends_with('\n') && out.last().is_none_or(|l| !l.range.is_empty()) {
             let end = content.len();
-            let bb = flow.caret(end, parley::Affinity::Downstream, 0.0);
-            let x = (ox + (bb.x0 as f32 / s) * z) * zoom;
-            let y = (oy + (bb.y0 as f32 / s) * z) * zoom;
+            let bb = flow.caret(end, crate::text::Affinity::Downstream, 0.0);
+            let x = (ox + (bb.x0 / s) * z) * zoom;
+            let y = (oy + (bb.y0 / s) * z) * zoom;
             let h = if bb.y1 > bb.y0 {
-                ((bb.y1 - bb.y0) as f32 / s) * z * zoom
+                ((bb.y1 - bb.y0) / s) * z * zoom
             } else {
                 spec.style.line_px() * z * zoom
             };
@@ -395,7 +498,7 @@ pub(super) fn geometry_hit(
     content: &str,
     gx: f32,
     gy: f32,
-) -> Option<(usize, parley::Affinity, Option<usize>)> {
+) -> Option<(usize, crate::text::Affinity, Option<usize>)> {
     if lines.is_empty() || !gx.is_finite() || !gy.is_finite() {
         return None;
     }
@@ -461,9 +564,9 @@ pub(super) fn geometry_hit(
         None
     };
     let side = if best_k + 1 == n && line.range.end < content.len() && !slice.ends_with('\n') {
-        parley::Affinity::Upstream
+        crate::text::Affinity::Upstream
     } else {
-        parley::Affinity::Downstream
+        crate::text::Affinity::Downstream
     };
     Some((stops[best_k], side, before))
 }
@@ -580,5 +683,13 @@ pub(in crate::runtime) fn resolve_input_hit(
 }
 
 #[cfg(test)]
+#[path = "deferred_line_tests.rs"]
+mod deferred_line_tests;
+
+#[cfg(test)]
 #[path = "input_visual_line_tests.rs"]
 mod input_visual_line_tests;
+
+#[cfg(test)]
+#[path = "input_caret_motion_tests.rs"]
+mod input_caret_motion_tests;

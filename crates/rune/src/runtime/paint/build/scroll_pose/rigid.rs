@@ -336,18 +336,40 @@ impl RuntimeCore {
             } else {
                 let (mut y_driven, mut reflow_only_y, mut hold_corr_y, target_y_end) =
                     self.scroll_rigid_motion_y(i, st, stuck_y);
+                let mut nested_target = None;
+                let mut independent = false;
                 if reflow_only_y && pcold.rigid_gliding[1] {
-                    let owners = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
-                        .map(|p| &self.tree.nodes[p])
-                        .filter(|p| p.scroll.is_some() || p.growth.is_some())
-                        .map(|p| p.id);
+                    // Accumulate only the row movement below the track we borrow.
+                    // A growth stack can own that track without an outer scroll.
+                    let mut dy = 0.0;
+                    let mut child = i;
+                    let owners = std::iter::from_fn(|| {
+                        let node = &self.tree.nodes[child];
+                        if node.above.is_some() { return None; }
+                        let parent = node.parent()?;
+                        dy += if self.paint.row_dy_exact.is_empty() {
+                            f64::from(self.paint.row_dy_at(child))
+                        } else { self.paint.row_dy_exact_at(child) };
+                        child = parent;
+                        Some(self.tree.nodes[parent].id)
+                    });
                     let local_phase = drawn_y.is_some_and(|d| (d * f64::from(s)).fract() != 0.0)
                         || next_cold.snap_phase != pcold.snap_phase;
-                    if local_phase && let Some((moving, held)) = self.paint.pixel_snap.nested_motion_y(owners, raw[1]) {
+                    if let Some((moving, held, remaining)) = self.paint.pixel_snap.nested_motion_y(id, owners, raw[1], local_phase) {
                         // The child may still need to settle when the owner lands exactly,
                         // or already be at rest while the owner is settling.
                         y_driven = moving;
                         hold_corr_y = held;
+                        // The owner's remaining travel is in device pixels. Remove
+                        // transient row offsets before rounding the child's rest.
+                        if held {
+                            let travel = f64::from(remaining.unwrap_or(0.0)) / f64::from(s);
+                            nested_target = Some(quantize_rigid_y(
+                                next_rigid[1], next_cold.scroll_rigid_err + travel - dy,
+                                next_cold.snap_phase, next_cold.snap_phase_err, s,
+                            ));
+                        }
+                        independent = true;
                         reflow_only_y = !moving;
                         next_cold.rigid_gliding[1] = false;
                         next_cold.rigid_corr[1] = 0.0;
@@ -386,7 +408,7 @@ impl RuntimeCore {
                         None
                     }
                 } else {
-                    None
+                    nested_target
                 };
                 if rest_held_target_y {
                     self.paint.pixel_snap.rest_rigid_y(id, raw);
@@ -467,6 +489,7 @@ impl RuntimeCore {
                     [None, target_raw_y],
                     !fingers_held,
                 );
+                self.paint.pixel_snap.set_independent_y(id, independent);
                 scroll_snapped_y = self.paint.pixel_snap.snapped_y_this_frame(id);
                 for a in 0..2 {
                     if gliding[a] {

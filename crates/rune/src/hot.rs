@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 mod library;
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 mod slot;
+#[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+mod ws;
 
 #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
 pub use library::{
@@ -215,36 +217,44 @@ fn hub() -> &'static Hub {
 
 #[allow(unsafe_code)]
 fn connect(hub: &'static Hub) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = hub;
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    if library::connect_cdylib_listener(hub) {
-        return;
-    }
-    // dioxus-devtools reads the same variables and connects silently, or not at all.
-    let var = rune_core::env::var;
-    let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
-        .and_then(|(ip, port)| Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?)))
-    else {
-        eprintln!("rune-hot: DIOXUS_DEVSERVER_IP/PORT are unset; edits will not patch (use scripts/rune-dev)");
-        return;
-    };
-    if let Err(error) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-        eprintln!("rune-hot: no devserver at {addr} ({error}); edits will not patch");
-        return;
-    }
-    let pid = std::process::id();
-    dioxus_devtools::connect(move |msg| {
-        if let dioxus_devtools::DevserverMsg::HotReload(msg) = msg
-            && let Some(table) = msg.jump_table
-            && msg.for_pid == Some(pid)
-        {
+    {
+        if library::connect_cdylib_listener(hub) {
+            return;
+        }
+        let var = rune_core::env::var;
+        let Some(addr) = var("DIOXUS_DEVSERVER_IP").zip(var("DIOXUS_DEVSERVER_PORT"))
+            .and_then(|(ip, port)| Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?)))
+        else {
+            eprintln!("rune-hot: DIOXUS_DEVSERVER_IP/PORT are unset; edits will not patch (use scripts/rune-dev)");
+            return;
+        };
+        if !addr.ip().is_loopback() {
+            eprintln!("rune-hot: refusing non-loopback devserver address {addr}; edits will not patch");
+            return;
+        }
+        let stream = match std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("rune-hot: no devserver at {addr} ({error}); edits will not patch");
+                return;
+            }
+        };
+        let build_id = var("DIOXUS_BUILD_ID").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let pid = std::process::id();
+        ws::spawn_devserver_listener(stream, addr, subsecond::aslr_reference(), build_id, pid, move |table| {
             let lib = table.lib.clone();
             // SAFETY: rune-dev's guard admits only edits that keep every type, static and
             // signature; the patch was linked against this binary's ASLR reference.
             if let Err(error) = unsafe { subsecond::apply_patch(table) } {
                 eprintln!("rune-hot: patch {} did not load: {error}", lib.display());
             }
-        }
-    });
+        });
+    }
 }
 
 pub(crate) struct Session {
@@ -290,12 +300,9 @@ impl Drop for Session {
     fn drop(&mut self) { self.hub.wakers.lock().unwrap().retain(|(id, _)| *id != self.id); }
 }
 
-/// Writes `bytes` to `path` through a temporary file, so a reader sees all of it or none.
+/// Writes `bytes` to `path` through a unique sibling temporary file, so a reader sees all of it or none.
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(temp, path)
+    rune_core::fs::write_atomic_nosync(path, bytes)
 }
 
 /// Publishes one snapshot's PNG and the JSON tree beside it, through a temporary PNG so a
@@ -306,12 +313,13 @@ fn publish_snapshot(png: &Path, pixels: &[u8], tree: &Value, (w, h): (u32, u32))
     if let Some(parent) = temp.parent() { std::fs::create_dir_all(parent).map_err(|e| path_error(parent, &e))?; }
     #[cfg(feature = "png")]
     {
-        let file = std::fs::File::create(&temp).map_err(|e| path_error(&temp, &e))?;
-        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fastest);
-        encoder.write_header().map_err(|e| path_error(&temp, &e))?.write_image_data(pixels).map_err(|e| path_error(&temp, &e))?;
+        let opts = rune_codecs::png::EncodeOptions {
+            compression: 1,
+            ..rune_codecs::png::EncodeOptions::default()
+        };
+        let bytes = rune_codecs::png::encode_rgba8_with_options(w, h, pixels, &opts)
+            .map_err(|e| path_error(&temp, &e))?;
+        std::fs::write(&temp, bytes).map_err(|e| path_error(&temp, &e))?;
     }
     #[cfg(not(feature = "png"))]
     {
@@ -449,7 +457,7 @@ fn headless_core(
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             renderer.draw(&mut enc, &target.view, core.clear_color_for([w as f32, h as f32]));
             target.copy(&mut enc);
-            gpu.queue.submit([enc.finish()]);
+            renderer.submit(&gpu.queue, enc);
             let pixels = target.read(&gpu.device);
             let pixels_ns = crate::time::system_now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
             let mut tree = tree_json_core(core, core.clock);

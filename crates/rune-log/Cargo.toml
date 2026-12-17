@@ -1,0 +1,27 @@
+[package]
+name = "rune-log"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, #![no_std] logging facade with atomic level filtering and compile-time stripping."
+
+[features]
+default = ["std"]
+std = []
+max_level_off = []
+max_level_error = []
+max_level_warn = []
+max_level_info = []
+max_level_debug = []
+max_level_trace = []
+release_max_level_off = []
+release_max_level_error = []
+release_max_level_warn = []
+release_max_level_info = []
+release_max_level_debug = []
+release_max_level_trace = []
+
+[dependencies]
+
+[lints]
+workspace = true

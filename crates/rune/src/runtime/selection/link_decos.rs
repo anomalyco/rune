@@ -10,7 +10,7 @@ use deco_index::{BgIndex, UnderlineIndex, apply_bg_single};
 use line_metrics::{LineMetricsCache, collect_shifted_baselines, dominant_baseline, scan_line_metrics};
 
 /// Line boxes of bytes `start..end` in layout device px, with each box's line index.
-pub(super) fn boxes(layout: &Layout<Ink>, len: usize, start: u32, end: u32) -> Vec<(parley::BoundingBox, usize)> {
+pub(super) fn boxes(layout: &BrokenParagraph, len: usize, start: u32, end: u32) -> Vec<(crate::text::BoundingBox, usize)> {
     let (a, b) = ((start as usize).min(len), (end as usize).min(len));
     crate::text::range_boxes(layout, a, b, false)
 }
@@ -25,6 +25,7 @@ impl LinkFx {
         self.0.iter().find(|(a, b, p, _, _)| byte >= *a && byte < *b && p.color.is_some()).and_then(|(_, _, p, _, _)| p.color)
     }
 
+    #[cfg_attr(not(any(feature = "headless", feature = "devtools", feature = "tooling", test)), allow(dead_code))]
     pub(in crate::runtime) fn has_underline(&self, byte: u32) -> bool {
         self.0.iter().any(|(a, b, p, _, _)| byte >= *a && byte < *b && p.underline.is_some_and(|c| c.a > 0.0))
     }
@@ -42,11 +43,11 @@ impl LinkFx {
 
     /// Backgrounds and underlines (device px, layout top-left at `origin`).
     #[allow(dead_code)]
-    pub(in crate::runtime) fn decos(&self, layout: &Layout<Ink>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    pub(in crate::runtime) fn decos(&self, layout: &BrokenParagraph, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         self.decos_in_lines(layout, 0..layout.len(), len, s, origin, out);
     }
 
-    fn decos_in_lines(&self, layout: &Layout<Ink>, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
+    fn decos_in_lines(&self, layout: &BrokenParagraph, lines: std::ops::Range<usize>, len: usize, s: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>) {
         if lines.is_empty() {
             return;
         }
@@ -73,8 +74,8 @@ impl LinkFx {
 
         for (a, b, p, bg_pad, has_rings, bs) in link_boxes {
             for (bi, &(bb, line)) in bs.iter().enumerate() {
-                let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
-                let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
+                let (bx0, bx1) = (bb.x0, bb.x1);
+                let (x0, w) = (origin[0] + bx0, bb.x1 - bb.x0);
                 let l = layout.get(line);
                 let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
                 let multi_frag = (bi > 0 && bs[bi - 1].1 == line) || (bi + 1 < bs.len() && bs[bi + 1].1 == line);
@@ -90,7 +91,7 @@ impl LinkFx {
                 };
                 let bytes = (byte, fs, fe);
                 if p.bg.is_some() || p.ring.is_some() {
-                    let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
+                    let (mut y0, mut y1) = ((origin[1] + bb.y0).round(), (origin[1] + bb.y1).round());
                     if let Some(l) = &l {
                         let span_y = match line_metrics.as_mut() {
                             Some(cache) => cache.metrics(l, line, a, b, (bx0, bx1)),
@@ -147,7 +148,7 @@ impl LinkFx {
                         count_link_line_end_visits(l);
                         crate::text::line_end(l)
                     });
-                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0 as f32, bb.x1 as f32);
+                    let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0, bb.x1);
                     let w = x1 - x0;
                     let found = match ul_index.as_ref() {
                         Some(index) => index.find(out, x0, y, w),
@@ -347,8 +348,8 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn count_link_line_end_visits(line: &parley::Line<'_, Ink>) {
-    let runs = line.items().filter(|it| matches!(it, parley::PositionedLayoutItem::GlyphRun(_))).count();
+fn count_link_line_end_visits(line: &crate::text::LineView<'_>) {
+    let runs = line.items().filter(|it| matches!(it, crate::text::PositionedItem::GlyphRun(_))).count();
     LINK_LINE_END_ITEM_VISITS.with(|c| c.set(c.get() + runs));
 }
 

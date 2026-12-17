@@ -29,13 +29,27 @@ pub(crate) struct PreparedIcon {
     pub width: u32,
     pub height: u32,
     pub argb8888: Vec<u8>,
+    /// Integer `wl_surface.set_buffer_scale` fallback used when no `wp_viewport` is attached.
     pub buffer_scale: i32,
-    /// Optional logical destination size for `wp_viewport.set_destination` when fractional
-    /// scaling or explicit `DragImage::size` does not divide evenly into an integer
-    /// `buffer_scale`. Always `None` unless `prepare_icon_with_viewport` was called with
-    /// `has_viewporter: true`.
+    /// Clamped logical destination size in surface coordinates (`1..=MAX_ICON_DIM`).
+    pub logical_size: (i32, i32),
+    /// Optional logical destination size for `wp_viewport.set_destination` when the buffer's
+    /// natural size at `buffer_scale` does not match the requested logical dimensions. Always
+    /// `None` unless `prepare_icon_with_viewport` was called with `has_viewporter: true`.
     pub viewport_size: Option<(i32, i32)>,
     pub offset: (i32, i32),
+}
+
+impl PreparedIcon {
+    /// Logical destination to apply via `wp_viewport.set_destination` on a surface whose
+    /// `wl_compositor` version is `compositor_version`. Falls back to `logical_size` on legacy
+    /// `wl_compositor` v1..=2 where `wl_surface.set_buffer_scale` (v3+) cannot represent
+    /// `buffer_scale > 1`.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))), allow(dead_code))]
+    pub(crate) fn viewport_destination(&self, compositor_version: u32) -> Option<(i32, i32)> {
+        self.viewport_size
+            .or_else(|| (compositor_version < 3 && self.buffer_scale > 1).then_some(self.logical_size))
+    }
 }
 
 /// Maps a logical `(dx, dy)` hotspot offset to `wl_surface.offset` on v5+ or
@@ -75,6 +89,7 @@ pub(crate) fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes `image` and computes its premultiplied ARGB8888 buffer, scale, and hotspot offset.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_icon(
     image: &DragImage,
     rect: [f32; 4],
@@ -82,6 +97,15 @@ pub(crate) fn prepare_icon(
     window_scale: f32,
 ) -> Option<PreparedIcon> {
     prepare_icon_with_viewport(image, rect, press, window_scale, false)
+}
+
+/// Negates and rounds a finite hotspot coordinate in `f64`, clamping into
+/// `[i32::MIN + 1, i32::MAX]` so extreme values such as `i32::MIN as f32` never overflow on
+/// unary negation. Returns `None` for non-finite inputs.
+#[cfg(feature = "png")]
+pub(super) fn negate_hotspot_coord(v: f64) -> Option<i32> {
+    v.is_finite()
+        .then(|| (-v).round().clamp(f64::from(i32::MIN + 1), f64::from(i32::MAX)) as i32)
 }
 
 /// Like [`prepare_icon`], additionally using `wp_viewport.set_destination` when
@@ -96,6 +120,14 @@ pub(crate) fn prepare_icon_with_viewport(
 ) -> Option<PreparedIcon> {
     #[cfg(feature = "png")]
     {
+        if !press.0.is_finite() || !press.1.is_finite() {
+            return None;
+        }
+        if let Some((w, h)) = image.points()
+            && (!w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0)
+        {
+            return None;
+        }
         let decoded = crate::image::png_rgba8(image.png_data()).ok()?;
         let (width, height) = decoded.dimensions();
         if width == 0 || height == 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
@@ -113,22 +145,41 @@ pub(crate) fn prepare_icon_with_viewport(
         };
         let natural_points = (width as f32 / eff_scale, height as f32 / eff_scale);
         let frame = image.frame(rect, press, natural_points);
+        if !frame[0].is_finite()
+            || !frame[1].is_finite()
+            || !frame[2].is_finite()
+            || !frame[3].is_finite()
+            || frame[2] <= 0.0
+            || frame[3] <= 0.0
+        {
+            return None;
+        }
         let dst_w = frame[2].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
         let dst_h = frame[3].round().clamp(1.0, MAX_ICON_DIM as f32) as i32;
         let needs_viewport = has_viewporter
-            && (int_scale <= 1 || (window_scale - int_scale as f32).abs() > 0.01)
-            && (dst_w as u32 != width || dst_h as u32 != height);
-        let (buffer_scale, viewport_size) = if needs_viewport {
-            (1, Some((dst_w, dst_h)))
-        } else {
-            (int_scale, None)
-        };
-        let (hx, hy) = match image.hotspot_point() {
-            Some((x, y)) => (x.round() as i32, y.round() as i32),
-            None => ((press.0 - frame[0]).round() as i32, (press.1 - frame[1]).round() as i32),
+            && (width != (dst_w as u32).saturating_mul(int_scale as u32)
+                || height != (dst_h as u32).saturating_mul(int_scale as u32));
+        let buffer_scale = int_scale;
+        let viewport_size = needs_viewport.then_some((dst_w, dst_h));
+        let offset = match image.hotspot_point() {
+            Some((x, y)) => {
+                (negate_hotspot_coord(f64::from(x))?, negate_hotspot_coord(f64::from(y))?)
+            }
+            None => (
+                negate_hotspot_coord(f64::from(press.0) - f64::from(frame[0]))?,
+                negate_hotspot_coord(f64::from(press.1) - f64::from(frame[1]))?,
+            ),
         };
         let argb8888 = rgba_to_premultiplied_argb8888(decoded.as_raw());
-        Some(PreparedIcon { width, height, argb8888, buffer_scale, viewport_size, offset: (-hx, -hy) })
+        Some(PreparedIcon {
+            width,
+            height,
+            argb8888,
+            buffer_scale,
+            logical_size: (dst_w, dst_h),
+            viewport_size,
+            offset,
+        })
     }
     #[cfg(not(feature = "png"))]
     {
@@ -141,15 +192,15 @@ pub(crate) fn prepare_icon_with_viewport(
 pub(crate) mod shm {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
-    use wayland_client::QueueHandle;
-    use wayland_client::protocol::wl_buffer::WlBuffer;
-    use wayland_client::protocol::wl_compositor::WlCompositor;
-    use wayland_client::protocol::wl_shm::{Format, WlShm};
-    use wayland_client::protocol::wl_shm_pool::WlShmPool;
-    use wayland_client::protocol::wl_surface::WlSurface;
-    use wayland_client::{Dispatch, Proxy};
-    use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
-    use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+    use rune_core::linux_wayland::QueueHandle;
+    use rune_core::linux_wayland::protocol::wl_buffer::WlBuffer;
+    use rune_core::linux_wayland::protocol::wl_compositor::WlCompositor;
+    use rune_core::linux_wayland::protocol::wl_shm::{Format, WlShm};
+    use rune_core::linux_wayland::protocol::wl_shm_pool::WlShmPool;
+    use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+    use rune_core::linux_wayland::{Dispatch, Proxy};
+    use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+    use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
     use super::PreparedIcon;
 
@@ -214,23 +265,9 @@ pub(crate) mod shm {
         Some(fd)
     }
 
-    /// Uploads `icon` into a `wl_shm` buffer and commits a `wl_surface` ready for
-    /// `wl_data_device.start_drag`.
-    pub(crate) fn build_icon_surface<D>(
-        compositor: &WlCompositor,
-        shm: &WlShm,
-        qh: &QueueHandle<D>,
-        icon: &PreparedIcon,
-    ) -> Option<DragIconSurface>
-    where
-        D: Dispatch<WlSurface, ()> + Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
-    {
-        build_icon_surface_core(compositor, shm, qh, icon, (), |_| None)
-    }
-
     /// Uploads `icon` into a `wl_shm` buffer on a `wl_surface` tagged with `surface_udata`,
     /// applying `wp_viewport.set_destination` when `viewporter` and `icon.viewport_size` are
-    /// present so fractional-scale icons display at exact logical dimensions.
+    /// present so fractional scales and explicit logical sizes display at exact dimensions.
     pub(crate) fn build_icon_surface_with_viewport<D, U>(
         compositor: &WlCompositor,
         shm: &WlShm,
@@ -247,26 +284,6 @@ pub(crate) mod shm {
             + 'static,
         U: Send + Sync + 'static,
     {
-        build_icon_surface_core(compositor, shm, qh, icon, surface_udata, |surface| {
-            let (vp_mgr, (dst_w, dst_h)) = (viewporter?, icon.viewport_size?);
-            let vp = vp_mgr.get_viewport(surface, qh, ());
-            vp.set_destination(dst_w, dst_h);
-            Some(vp)
-        })
-    }
-
-    fn build_icon_surface_core<D, U>(
-        compositor: &WlCompositor,
-        shm: &WlShm,
-        qh: &QueueHandle<D>,
-        icon: &PreparedIcon,
-        surface_udata: U,
-        attach_viewport: impl FnOnce(&WlSurface) -> Option<WpViewport>,
-    ) -> Option<DragIconSurface>
-    where
-        D: Dispatch<WlSurface, U> + Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
-        U: Send + Sync + 'static,
-    {
         let fd = create_shm_fd(&icon.argb8888)?;
         let byte_len = i32::try_from(icon.argb8888.len()).ok()?;
         let width = i32::try_from(icon.width).ok()?;
@@ -275,7 +292,15 @@ pub(crate) mod shm {
         let pool = shm.create_pool(fd.as_fd(), byte_len, qh, ());
         let buffer = pool.create_buffer(0, width, height, stride, Format::Argb8888, qh, ());
         let surface = compositor.create_surface(qh, surface_udata);
-        let viewport = attach_viewport(&surface);
+        let effective_viewport_size = icon.viewport_destination(surface.version());
+        let viewport = viewporter
+            .zip(effective_viewport_size)
+            .filter(|&(_, (dst_w, dst_h))| dst_w > 0 && dst_h > 0)
+            .map(|(vp_mgr, (dst_w, dst_h))| {
+                let vp = vp_mgr.get_viewport(&surface, qh, ());
+                vp.set_destination(dst_w, dst_h);
+                vp
+            });
         if viewport.is_none() && icon.buffer_scale > 1 && surface.version() >= 3 {
             surface.set_buffer_scale(icon.buffer_scale);
         }
@@ -292,6 +317,10 @@ pub(crate) mod shm {
         }
         if surface.version() >= 4 {
             surface.damage_buffer(0, 0, width, height);
+        } else if viewport.is_some()
+            && let Some((dst_w, dst_h)) = effective_viewport_size
+        {
+            surface.damage(0, 0, dst_w, dst_h);
         } else {
             surface.damage(0, 0, width, height);
         }

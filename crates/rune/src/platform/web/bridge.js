@@ -15,7 +15,9 @@ const GESTURE_PHASE_BEGAN = 0;
 const GESTURE_PHASE_CHANGED = 1;
 const GESTURE_PHASE_ENDED = 2;
 const GESTURE_INACTIVITY_MS = 1500;
-// Matches `KeyPlatform::from_browser_platform` (`crates/rune-edit/src/keys.rs`): prefers
+// Zero-extends signed 32-bit DOM PointerEvent.pointerId (matching Rust `raw as u32 as u64`).
+const normalizePointerId = (rawId) => (typeof rawId === 'number' && Number.isFinite(rawId) ? (rawId >>> 0) : Number.NaN);
+// Matches `KeyPlatform::from_browser_platform` (`crates/rune-core/src/keys.rs`): prefers
 // `navigator.userAgentData.platform` (skipping empty or case-insensitive "unknown"), falling back
 // to `navigator.platform`.
 export function isMac(nav = globalThis.navigator) {
@@ -359,13 +361,16 @@ function clipboardFiles(data) {
 // Note: active single-line email/numeric inputs stay `type="text"` (with `inputMode="email|numeric|decimal"`
 // and `autocomplete`) because WHATWG HTML disallows `selectionStart`/`setSelectionRange` on
 // `type="email"` and `type="number"`, while `search`, `url`, `tel`, and `password` support them.
+// HTML `<input type="url">` disables autocapitalization and autocorrection regardless of explicit
+// attributes, so non-secure URL inputs that explicitly enable either use `type="text"` with
+// `inputMode="url"` to preserve the URL keyboard.
 function applyEnterKeyHint(field, mode, secure, hint) {
     const effectiveHint = hint || (!secure && mode === 'search' ? 'search' : '');
     if (effectiveHint) field.setAttribute('enterkeyhint', effectiveHint);
     else field.removeAttribute('enterkeyhint');
 }
 
-function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '') {
+function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = '', autocapitalize = '', autocorrect = '') {
     const mode = inputMode || 'text';
     const af = autofill || '';
     const hint = enterKeyHint || '';
@@ -381,21 +386,27 @@ function applyInputSemantics(field, inputMode, autofill, secure, enterKeyHint = 
         return;
     }
     if (field.tagName === 'INPUT') {
+        const enableUrlAssist = (!!autocapitalize && autocapitalize !== 'none' && autocapitalize !== 'off')
+            || autocorrect === 'on';
+        const isUrl = mode !== 'search' && (mode === 'url' || af === 'url');
         const nextType = mode === 'search' ? 'search'
-            : (mode === 'url' || af === 'url') ? 'url'
+            : isUrl ? (enableUrlAssist ? 'text' : 'url')
             : (mode === 'tel' || af === 'tel') ? 'tel'
             : 'text';
+        if (isUrl && enableUrlAssist) field.inputMode = 'url';
         if (field.type !== nextType) field.type = nextType;
         const name = af && af !== 'off' ? af : (mode !== 'text' && mode !== 'none' ? mode : '');
         if (name) { field.name = name; field.setAttribute('name', name); }
         else { field.name = ''; field.removeAttribute('name'); }
     }
-    const noCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
-    const autoCap = noCorrect || mode === 'search'
+    const heuristicNoCorrect = NO_AUTOCORRECT_MODES.has(mode) || NO_AUTOCORRECT_AUTOFILL.has(af);
+    const heuristicAutoCap = heuristicNoCorrect || mode === 'search'
         ? 'none'
         : WORDS_AUTOCAP_AUTOFILL.has(af)
         ? 'words'
         : 'sentences';
+    const autoCap = autocapitalize || heuristicAutoCap;
+    const noCorrect = autocorrect === 'off' ? true : autocorrect === 'on' ? false : heuristicNoCorrect;
     field.setAttribute('autocapitalize', autoCap);
     field.setAttribute('autocorrect', noCorrect ? 'off' : 'on');
     field.spellcheck = !noCorrect;
@@ -473,6 +484,8 @@ const FAST_HOVER = 7;
 const FAST_SCROLL = 8;
 const FAST_TOUCH_HANDLE_DRAG = 9;
 const FAST_TOUCH_HOLD_CONFIRM = 10;
+const DEFAULT_TEXT_INPUT_LABEL = 'Text input';
+const DEFAULT_PASSWORD_INPUT_LABEL = 'Password input';
 
 export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 'data-testid', automation = false, clickThroughEmpty = false, preserveHostFocus = false, fastCallback = null) {
     const instanceId = nextBridgeId++;
@@ -486,18 +499,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     form.setAttribute('autocomplete', 'on');
     form.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;margin:0;padding:0;border:0;overflow:visible;pointer-events:none;';
     const textarea = document.createElement('textarea');
-    textarea.setAttribute('aria-label', 'Text input');
+    textarea.setAttribute('aria-label', DEFAULT_TEXT_INPUT_LABEL);
     textarea.setAttribute('autocapitalize', 'sentences');
     // It is 1 px wide: wrapped, its every character would be a line to a screen reader reading by
     // line. Unwrapped, a line is what a line break ends.
     textarea.wrap = 'off';
     const input = document.createElement('input');
     input.type = 'text';
-    input.setAttribute('aria-label', 'Text input');
+    input.setAttribute('aria-label', DEFAULT_TEXT_INPUT_LABEL);
     input.setAttribute('autocapitalize', 'sentences');
     const password = document.createElement('input');
     password.type = 'password';
-    password.setAttribute('aria-label', 'Password input');
+    password.setAttribute('aria-label', DEFAULT_PASSWORD_INPUT_LABEL);
     password.autocomplete = 'current-password';
     password.setAttribute('autocomplete', 'current-password');
     password.setAttribute('autocorrect', 'off');
@@ -540,12 +553,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
-        inputMode: 'text', enterKeyHint: '', autofill: '', peerKey: '', peerSecure: false,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+        inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
+        inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
         fullScreen: false,
         touchRing: new Float64Array(MAX_TOUCH_TIMESTAMPS * TOUCH_SAMPLE_STRIDE), touchHead: 0, touchLen: 0, pointerMoveTelemetry: [], lastPointerTelemetry: null, wheelMetaQueue: [], touchHoldConfirm: null, activeTouchId: null, activeTouchIds: new Set(), activePointerIds: new Set(), a11yTouchId: null,
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
@@ -666,8 +680,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const writePointerTelemetry = (buf, off, item, fallback) => {
         const pt = item.pointerType || fallback.pointerType || 'mouse';
         const kind = pt === 'touch' ? 1 : pt === 'pen' ? 2 : 0;
-        const rawId = typeof item.pointerId === 'number' ? item.pointerId : fallback.pointerId;
-        const id = typeof rawId === 'number' && Number.isFinite(rawId) && rawId >= 0 ? rawId : 0;
+        const hasItemId = typeof item.pointerId === 'number' && Number.isFinite(item.pointerId);
+        const hasFallbackId = typeof fallback.pointerId === 'number' && Number.isFinite(fallback.pointerId);
+        const rawId = hasItemId && !(item !== fallback && item.pointerId === 0 && hasFallbackId) ? item.pointerId : fallback.pointerId;
+        const normId = normalizePointerId(rawId);
+        const id = Number.isFinite(normId) ? normId : 0;
         if (kind === 0) {
             buf[off] = 0;
             buf[off + 1] = id;
@@ -720,8 +737,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const base = slot * TOUCH_SAMPLE_STRIDE;
         const ring = h.touchRing;
         writePointerTelemetry(ring, base, item, fallback);
-        ring[base + 10] = typeof fallback.pointerId === 'number' ? fallback.pointerId : Number.NaN;
-        ring[base + 11] = typeof item.timeStamp === 'number' ? item.timeStamp : Number.NaN;
+        ring[base + 10] = normalizePointerId(fallback.pointerId);
+        const rawTs = item !== fallback && !(item.timeStamp > 0) ? fallback.timeStamp : item.timeStamp;
+        ring[base + 11] = typeof rawTs === 'number' ? rawTs : Number.NaN;
         ring[base + 12] = phase;
     };
     const recordTouchTimestamp = (phase, event) => {
@@ -932,12 +950,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (ownsTarget(event.target) && event.button === 1 && h.autoscroll) {
             h.middleDownInAutoscroll = true;
         }
-        if (event.pointerType === 'touch' && typeof event.pointerId === 'number') {
-            h.activeTouchIds.add(event.pointerId);
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(event.pointerId) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.add(touchPid);
             stepGesture({ kind: 'touch_down' });
         }
-        if (event.target === canvas && event.pointerType === 'touch' && h.activeTouchId === null) {
-            h.activeTouchId = event.pointerId;
+        if (event.target === canvas && Number.isFinite(touchPid) && h.activeTouchId === null) {
+            h.activeTouchId = touchPid;
         }
         recordTouchTimestamp(TOUCH_PHASE_DOWN, event);
     }, { capture: true, passive: true });
@@ -1041,6 +1060,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         reconcileFocus(false);
     };
     listen(document, 'focusin', event => {
+        if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
         const target = rawTarget(event);
         if (h.preserveHostFocus && target && !ownsTarget(target) && !isMenuTarget(h, target) && !target?.hasAttribute?.('data-rune-clipboard')) {
             h.priorHostFocus = null;
@@ -1080,9 +1100,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (event.target !== canvas) forwardPointerToCanvas(h, event.type, event);
         }
         const hadActivePointer = typeof pid === 'number' && h.activePointerIds.delete(pid);
-        if (event.pointerType === 'touch' && typeof pid === 'number') {
-            h.activeTouchIds.delete(pid);
-            if (pid === h.activeTouchId) h.activeTouchId = null;
+        const touchPid = event.pointerType === 'touch' ? normalizePointerId(pid) : Number.NaN;
+        if (Number.isFinite(touchPid)) {
+            h.activeTouchIds.delete(touchPid);
+            if (touchPid === h.activeTouchId) h.activeTouchId = null;
         }
         // Fallback if a page listener stops propagation before window bubble phase runs;
         // tagged with this press's generation and cancelled on bubblePointerEnd or a new press.
@@ -1130,8 +1151,8 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         h.ctClientY = NaN;
         updateClickThrough(h, false);
     };
-    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); });
-    listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); });
+    listen(window, 'blur', () => { h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession(); noteNativeViewIframeFocus(h); releaseKeyboardLock(h, 'inactive'); });
+    listen(window, 'focus', () => { if (h.key && h.domFocused && !isFieldFocused(h)) scheduleReconcile(false); reconcileKeyboardLock(h); });
     listen(document, 'visibilitychange', () => {
         if (document.hidden) {
             h.modBits = 0; h.activeTouchId = null; h.activeTouchIds.clear(); h.activePointerIds.clear(); h.a11yTouchId = null; h.a11yPointers.clear(); h.forwardedClick = null; h.pendingLinkDrag = null; h.pendingFieldBlur = false; h.realignExhausted = false; stepGesture({ kind: 'cancel' }); resetAutoscrollState(h); clearAllPointerEndTimers(); h.pressedPointers.clear(); applyKeyboardShift(h); disarmLink(h); disarmMenu(h); resetClickThroughSession();
@@ -1182,7 +1203,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (active === h.fullScreen) return;
         h.fullScreen = active;
         send({ kind: 'fullscreen', active });
+        reconcileKeyboardLock(h);
     };
+    listen(document, 'focusout', () => { if (h.inhibitShortcutsWanted) queueMicrotask(() => { if (!h.disposed) reconcileKeyboardLock(h); }); });
     listen(document, 'fullscreenchange', onFullScreenChange);
     listen(document, 'webkitfullscreenchange', onFullScreenChange);
     if (isHandleFullScreen(h)) {
@@ -1319,11 +1342,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 h.compositionJustEnded = false;
                 h.compositionGen += 1;
                 h.appImePending = false;
+                h.appImePreedit = isAppImeField(textField) ? '' : null;
                 h.appImeJustEnded = false;
             }
         });
         listen(textField, 'compositionupdate', event => {
             if (isAppImeField(textField)) {
+                if (!h.composing) h.appImePreedit = '';
                 h.composing = true;
                 h.composition = event.data ?? '';
                 h.appImePending = true;
@@ -1384,6 +1409,46 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     if (h.compositionGen === endGen) h.compositionJustEnded = false;
                 });
             }
+        });
+        listen(textField, 'compositioncancel', () => {
+            if (isAppImeField(textField)) {
+                const was = h.composing || h.appImePreedit !== null;
+                h.composing = false;
+                h.composition = '';
+                h.appImePending = false;
+                h.compositionGen += 1;
+                textField.value = '';
+                if (was) {
+                    h.appImeJustEnded = true;
+                    queueMicrotask(() => { h.appImeJustEnded = false; });
+                    emitAppImePreedit('', 0, 0);
+                }
+                return;
+            }
+            if (!h.key || h.field !== textField) {
+                if (h.field === textField) {
+                    h.composing = false; h.composition = '';
+                    h.compositionPending = false; h.compositionJustEnded = false; h.compositionGen += 1;
+                }
+                if (!h.key) textField.value = '';
+                return;
+            }
+            const was = h.composing;
+            h.composing = false;
+            h.composition = '';
+            h.compositionPending = false;
+            h.compositionJustEnded = false;
+            h.compositionGen += 1;
+            if (!was) return;
+            if (textField.value !== h.domValue) textField.value = h.domValue;
+            reselect(h);
+            const [rawStart, rawEnd, dir] = h.selection ?? [h.domValue.length, h.domValue.length, 'forward'];
+            const start = domToRaw(rawStart, h.crlfs);
+            const end = domToRaw(rawEnd, h.crlfs);
+            const backward = dir === 'backward';
+            send({ kind: 'preedit', key: h.key, base: h.base, expected: h.value,
+                start, end, text: '', anchor: backward ? end : start, focus: backward ? start : end });
+            send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
             if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
@@ -2318,7 +2383,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             && (event.pointerType === 'touch' || event.pointerType === undefined || event.pointerType === '');
         if (touchOrigin) {
             event.preventDefault();
-            const id = typeof event.pointerId === 'number' && event.pointerId > 0 ? event.pointerId : h.activeTouchId;
+            const rawId = event.pointerId;
+            const evId = normalizePointerId(rawId);
+            const useEventId = Number.isFinite(evId) && ((rawId !== 0 && rawId !== -1) || h.activeTouchIds.has(evId));
+            const id = useEventId ? evId : normalizePointerId(h.activeTouchId);
             send({ kind: 'touch_hold', id });
             return;
         }
@@ -2334,8 +2402,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     }
     listen(document, 'visibilitychange', () => {
         if (h.disposed) return;
-        if (document.visibilityState === 'visible' && h.keepAwakeWanted) {
-            requestWakeLock(h);
+        if (document.visibilityState === 'visible') {
+            if (h.keepAwakeWanted) requestWakeLock(h);
+            reconcileKeyboardLock(h);
+        } else {
+            releaseKeyboardLock(h, 'inactive');
         }
     });
     if (ctEnabled) {
@@ -2602,7 +2673,7 @@ export function sync(
     h, key, text, base, anchor, focus, secure,
     singleLine = false, inputMode = 'text', autofill = '',
     peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
-    appIme = false, enterKeyHint = '',
+    appIme = false, enterKeyHint = '', autocapitalize = '', autocorrect = '',
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
@@ -2621,9 +2692,11 @@ export function sync(
     const mode = wantAppIme ? 'text' : (inputMode || 'text');
     const af = wantAppIme ? '' : (autofill || '');
     const hint = wantAppIme ? '' : (enterKeyHint || '');
+    const autoCap = wantAppIme ? '' : (autocapitalize || '');
+    const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
-    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af;
+    h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
     h.password.value = '';
@@ -2687,7 +2760,7 @@ export function sync(
         h.setAppImeEnabled?.(false);
         const mirrorField = activeAutoTextbox(h, key);
         parkHiddenFields(h);
-        applyEnterKeyHint(mirrorField, mode, secure, hint);
+        applyInputSemantics(mirrorField, mode, af, secure, hint, autoCap, autoCorr);
         h.selection = null;
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
@@ -2702,7 +2775,8 @@ export function sync(
         } else if (h.field.getAttribute(h.testIdAttr) !== null) {
             h.field.removeAttribute(h.testIdAttr);
         }
-        applyInputSemantics(h.field, mode, af, secure, hint);
+        applyInputSemantics(h.field, mode, af, secure, hint, autoCap, autoCorr);
+        h.inputMode = h.field.inputMode;
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
             h.input.value = '';
@@ -2724,7 +2798,7 @@ export function sync(
         if (editing && active !== h.field) activate(h);
         else if (active === h.canvas && !h.pendingFieldBlur) focusInput(h);
         else {
-            h.field.inputMode = mode;
+            h.field.inputMode = h.inputMode;
             if (active === h.field) h.domFocused = true;
             reselect(h);
         }
@@ -2958,11 +3032,13 @@ export function syncRuneFocus(h, focused) {
     h.runeFocused = next;
     if (h.tabExiting && !next) {
         h.priorHostFocus = null;
+        if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
         return;
     }
     if (was && !next && !h.key && !h.appIme && typeof h.menu?.done !== 'function' && activeElementIn(h) === h.canvas) {
         releaseHostFocus(h, h.canvas);
     }
+    if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
 }
 
 function clickThroughPointHits(h, clientX, clientY) {
@@ -3090,6 +3166,121 @@ export function syncKeepAwake(h, enabled) {
         return;
     }
     requestWakeLock(h);
+}
+
+let keyboardLockOwner = null;
+let keyboardLockEpoch = 0;
+
+function isHandleKeyboardFocused(h) {
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return false;
+    if (!h.embedded && !h.page) return true;
+    const active = activeElementIn(h);
+    if (!active) return false;
+    return active === h.canvas
+        || active === h.textarea
+        || active === h.input
+        || active === h.password
+        || !!h.a11y?.contains?.(active)
+        || !!h.focusContainer?.contains?.(active);
+}
+
+function reportShortcutsInhibitStatus(h, status) {
+    if (h.shortcutsInhibitStatus === status) return;
+    h.shortcutsInhibitStatus = status;
+    if (!h.disposed && typeof h.send === 'function') {
+        h.send({ kind: 'shortcuts_inhibit', status });
+    }
+}
+
+function releaseKeyboardLock(h, reportStatus = 'inactive') {
+    h.shortcutsLockGen++;
+    h.shortcutsLockPending = false;
+    if (h.shortcutsLocked) {
+        h.shortcutsLocked = false;
+        if (keyboardLockOwner === h) {
+            keyboardLockOwner = null;
+            keyboardLockEpoch++;
+            try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+        }
+    } else if (keyboardLockOwner === h) {
+        keyboardLockOwner = null;
+        keyboardLockEpoch++;
+    }
+    reportShortcutsInhibitStatus(h, reportStatus);
+}
+
+function reconcileKeyboardLock(h) {
+    if (h.disposed || !h.inhibitShortcutsWanted) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    const kb = globalThis.navigator?.keyboard;
+    if (!kb || typeof kb.lock !== 'function') {
+        releaseKeyboardLock(h, 'unsupported');
+        return;
+    }
+    const visible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
+    if (!isHandleKeyboardFocused(h) || !visible || !isHandleFullScreen(h)) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    if (h.shortcutsLocked || h.shortcutsLockPending) return;
+    const gen = ++h.shortcutsLockGen;
+    const epoch = ++keyboardLockEpoch;
+    keyboardLockOwner = h;
+    h.shortcutsLockPending = true;
+    let req;
+    try {
+        req = Promise.resolve(kb.lock());
+    } catch {
+        h.shortcutsLockPending = false;
+        if (keyboardLockOwner === h && keyboardLockEpoch === epoch) keyboardLockOwner = null;
+        reportShortcutsInhibitStatus(h, 'inactive');
+        return;
+    }
+    req.then(
+        () => {
+            const stillVisible = typeof document.visibilityState === 'string' ? document.visibilityState === 'visible' : !document.hidden;
+            const isCurrentOwner = keyboardLockOwner === h && keyboardLockEpoch === epoch;
+            const newerOwnerActive = keyboardLockOwner !== null && !isCurrentOwner;
+            if (h.shortcutsLockGen !== gen || h.disposed || !h.inhibitShortcutsWanted || !isHandleKeyboardFocused(h) || !stillVisible || !isHandleFullScreen(h) || !isCurrentOwner) {
+                if (!newerOwnerActive) {
+                    keyboardLockOwner = null;
+                    keyboardLockEpoch++;
+                    try { globalThis.navigator?.keyboard?.unlock?.(); } catch {}
+                }
+                if (h.shortcutsLockGen === gen) {
+                    h.shortcutsLockPending = false;
+                    h.shortcutsLocked = false;
+                    reportShortcutsInhibitStatus(h, 'inactive');
+                }
+                return;
+            }
+            h.shortcutsLockPending = false;
+            h.shortcutsLocked = true;
+            reportShortcutsInhibitStatus(h, 'active');
+        },
+        () => {
+            if (keyboardLockOwner === h && keyboardLockEpoch === epoch) keyboardLockOwner = null;
+            if (h.shortcutsLockGen === gen) {
+                h.shortcutsLockPending = false;
+                h.shortcutsLocked = false;
+                reportShortcutsInhibitStatus(h, 'inactive');
+            }
+        },
+    );
+}
+
+// Requests or releases the Keyboard Lock API (`navigator.keyboard.lock()`) while this handle is
+// focused and in fullscreen, releasing immediately on blur, fullscreen exit, hide, disable, or destroy.
+export function syncInhibitShortcuts(h, enabled) {
+    const want = !!enabled && !h.disposed;
+    h.inhibitShortcutsWanted = want;
+    if (!want) {
+        releaseKeyboardLock(h, 'inactive');
+        return;
+    }
+    reconcileKeyboardLock(h);
 }
 
 // Upgrades an already-active plain pointer lock to `{ unadjustedMovement: true }` in place
@@ -3974,6 +4165,9 @@ function forwardPointerToCanvas(h, type, src) {
     const forwarded = typeof PointerEvent === 'function'
         ? new PointerEvent(type, init)
         : Object.assign({ type, timeStamp: src.timeStamp ?? performance.now(), defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    if (typeof src.timeStamp === 'number' && Number.isFinite(src.timeStamp) && forwarded.timeStamp !== src.timeStamp) {
+        Object.defineProperty(forwarded, 'timeStamp', { value: src.timeStamp });
+    }
     const ox = init.clientX - r.left;
     const oy = init.clientY - r.top;
     if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
@@ -4231,7 +4425,13 @@ function runs(h, el, item) {
             if (pos) {
                 const span = document.createElement('span');
                 span.textContent = run.t;
+                if (run.lg !== undefined) span.setAttribute('lang', run.lg);
                 span.style.cssText = `${posCss}color:transparent;`;
+                el.append(span);
+            } else if (run.lg !== undefined) {
+                const span = document.createElement('span');
+                span.textContent = run.t;
+                span.setAttribute('lang', run.lg);
                 el.append(span);
             } else {
                 el.append(document.createTextNode(run.t));
@@ -4244,6 +4444,7 @@ function runs(h, el, item) {
         if (h.preserveHostFocus && !h.page) a.tabIndex = -1;
         a.textContent = run.t;
         if (run.d) a.setAttribute('aria-description', run.d);
+        if (run.lg !== undefined) a.setAttribute('lang', run.lg);
         a.style.cssText = `${posCss}color:transparent;text-decoration:none;pointer-events:${(h.page || h.automation) && !item.dis ? 'auto' : 'none'};`;
         if (item.dis) {
             a.setAttribute('role', 'link');
@@ -4380,7 +4581,7 @@ function ensureA11yNode(h, item, tag, key) {
             el.addEventListener('click', ev => {
                 ev.preventDefault();
                 if (consumeForwardedClick(h, el)) return;
-                if (el.getAttribute('aria-disabled') === 'true') return;
+                if (el.getAttribute('aria-disabled') === 'true' && (!el._disabledPressable || el._a11yAction)) return;
                 if (el._a11yAction) h.send({ kind: 'a11y_custom', path: el._a11yPath, id: el._a11yAction });
                 else h.send({ kind: 'a11y_press', path: el._a11yPath });
             });
@@ -4614,6 +4815,11 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (item.k !== 'scroll_x' && el.getAttribute('dir') !== null) {
         el.removeAttribute('dir');
     }
+    if (item.lg !== undefined) {
+        if (el.getAttribute('lang') !== item.lg) el.setAttribute('lang', item.lg);
+    } else if (el.getAttribute('lang') !== null) {
+        el.removeAttribute('lang');
+    }
     if (item.x === true || item.x === false) {
         const v = String(item.x);
         if (el.getAttribute('aria-expanded') !== v) el.setAttribute('aria-expanded', v);
@@ -4629,6 +4835,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         }
     }
     if (tag === 'button') {
+        el._disabledPressable = !!item.dp;
         if (item.ca) {
             el.tabIndex = -1;
             if (el.getAttribute('data-rune-a11y-action') !== item.ca) el.setAttribute('data-rune-a11y-action', item.ca);
@@ -4727,7 +4934,31 @@ function applyA11yItem(h, el, item, tag, origin) {
     return container;
 }
 
+function setFieldLabel(h, field, explicitLabel, fallbackLabel) {
+    const usesFallback = !explicitLabel;
+    field.setAttribute('aria-label', usesFallback ? fallbackLabel : explicitLabel);
+    if (field === h.textarea) h.textareaUsesFallback = usesFallback;
+    else if (field === h.input) h.inputUsesFallback = usesFallback;
+    else if (field === h.password) h.passwordUsesFallback = usesFallback;
+}
+
+function applyFieldLabelDefaults(h, fl) {
+    if (!Array.isArray(fl) || fl.length < 2) return;
+    const nextText = typeof fl[0] === 'string' && fl[0] ? fl[0] : DEFAULT_TEXT_INPUT_LABEL;
+    const nextPassword = typeof fl[1] === 'string' && fl[1] ? fl[1] : DEFAULT_PASSWORD_INPUT_LABEL;
+    if (nextText !== h.textInputLabel) {
+        h.textInputLabel = nextText;
+        if (h.textareaUsesFallback) h.textarea.setAttribute('aria-label', nextText);
+        if (h.inputUsesFallback) h.input.setAttribute('aria-label', nextText);
+    }
+    if (nextPassword !== h.passwordInputLabel) {
+        h.passwordInputLabel = nextPassword;
+        if (h.passwordUsesFallback) h.password.setAttribute('aria-label', nextPassword);
+    }
+}
+
 function syncA11yPatch(h, patch) {
+    if (Array.isArray(patch.fl)) applyFieldLabelDefaults(h, patch.fl);
     if (patch.dir !== undefined) {
         if (patch.dir) {
             if (h.a11y.getAttribute('dir') !== patch.dir) h.a11y.setAttribute('dir', patch.dir);
@@ -4786,6 +5017,15 @@ function syncAutoTextboxHandoff(h) {
     const active = document.activeElement;
     const onHidden = active === h.textarea || active === h.input || active === h.password;
     parkHiddenFields(h);
+    applyInputSemantics(
+        mirrorField,
+        h.inputMode,
+        h.autofill,
+        h.field === h.password || !!mirrorField._secure,
+        h.enterKeyHint,
+        h.autocapitalize,
+        h.autocorrect,
+    );
     if (onHidden) {
         const prev = h.syncing;
         h.syncing = true;
@@ -4999,8 +5239,8 @@ function syncFocusWrappers(h, f) {
     }
 }
 
-function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
-    field.setAttribute('aria-label', (f && f.t) || defaultLabel);
+function syncFieldA11y(h, field, f, defaultLabel) {
+    setFieldLabel(h, field, f && f.t ? f.t : '', defaultLabel);
     const attrs = [
         ['aria-description', f?.d || undefined],
         ['aria-roledescription', f?.rd || undefined],
@@ -5013,7 +5253,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
         ['aria-current', f?.cu || undefined],
         ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
-        [testIdAttr, f?.ti || undefined],
+        [h.testIdAttr, f?.ti || undefined],
     ];
     for (const [name, value] of attrs) {
         if (value === undefined) field.removeAttribute(name);
@@ -5024,6 +5264,7 @@ function syncFieldA11y(field, f, defaultLabel, testIdAttr) {
 export function focusA11y(h, json) {
     if (h.disposed || h.page) return;
     const f = json ? JSON.parse(json) : null;
+    if (f && Array.isArray(f.fl)) applyFieldLabelDefaults(h, f.fl);
     if (!h.focusProxies) {
         const container = document.createElement('div');
         container.id = `rune-focus-container-${h.instanceId}`;
@@ -5084,9 +5325,9 @@ export function focusA11y(h, json) {
         h.focusOwner = null;
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
-        syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-        syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
-        syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+        syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+        syncFieldA11y(h, h.input, null, h.textInputLabel);
+        syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         clearMirrorSelection(h);
         return;
     }
@@ -5104,17 +5345,17 @@ export function focusA11y(h, json) {
         syncFocusWrappers(h, null);
         for (const p of h.focusProxies) clearFocusProxy(p);
         if (h.automation && activeAutoTextbox(h)) {
-            syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+            syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+            syncFieldA11y(h, h.input, null, h.textInputLabel);
+            syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         } else if (f.sec) {
-            syncFieldA11y(h.password, f, 'Password input', h.testIdAttr);
-            syncFieldA11y(h.textarea, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.input, null, 'Text input', h.testIdAttr);
+            syncFieldA11y(h, h.password, f, h.passwordInputLabel);
+            syncFieldA11y(h, h.textarea, null, h.textInputLabel);
+            syncFieldA11y(h, h.input, null, h.textInputLabel);
         } else {
-            syncFieldA11y(activeText, f, 'Text input', h.testIdAttr);
-            syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
-            syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
+            syncFieldA11y(h, activeText, f, h.textInputLabel);
+            syncFieldA11y(h, activeText === h.input ? h.textarea : h.input, null, h.textInputLabel);
+            syncFieldA11y(h, h.password, null, h.passwordInputLabel);
         }
         clearMirrorSelection(h);
         return;
@@ -5131,10 +5372,10 @@ export function focusA11y(h, json) {
         setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
-    syncFieldA11y(h.password, null, 'Password input', h.testIdAttr);
-    syncFieldA11y(activeText === h.input ? h.textarea : h.input, null, 'Text input', h.testIdAttr);
+    syncFieldA11y(h, h.password, null, h.passwordInputLabel);
+    syncFieldA11y(h, activeText === h.input ? h.textarea : h.input, null, h.textInputLabel);
     activeText.removeAttribute('aria-keyshortcuts');
-    activeText.setAttribute('aria-label', fieldOwns && f.f ? f.f : 'Text input');
+    setFieldLabel(h, activeText, fieldOwns && f.f ? f.f : '', h.textInputLabel);
     if (f.fti) {
         if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
     } else if (activeText.getAttribute(h.testIdAttr) !== null) {
@@ -5265,6 +5506,7 @@ export function takeTouchTimestamp(h, id, phase = TOUCH_PHASE_ANY) {
 // steal a subsequent contact's samples when `pointerId` is reused), draining only stale `move`
 // samples belonging to the same contact.
 export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
+    const wantId = normalizePointerId(id);
     const len = h.touchLen;
     const ring = h.touchRing;
     const head = h.touchHead;
@@ -5273,7 +5515,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
     let match = -1;
     for (let k = 0; k < len; k++) {
         const base = ((head + k) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-        if (ring[base + 10] !== id) continue;
+        if (ring[base + 10] !== wantId) continue;
         const entryPhase = ring[base + 12];
         if (wantPhase === TOUCH_PHASE_ANY || entryPhase === wantPhase) {
             match = k;
@@ -5295,7 +5537,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
             let stopDrain = false;
             for (let read = 0; read < len; read++) {
                 const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
-                const sameId = ring[src + 10] === id;
+                const sameId = ring[src + 10] === wantId;
                 const entryPhase = ring[src + 12];
                 if (sameId && !stopDrain) {
                     if (entryPhase === TOUCH_PHASE_MOVE) continue;
@@ -5325,7 +5567,7 @@ export function takeTouchTelemetry(h, id, out, phase = TOUCH_PHASE_ANY) {
         for (let read = 0; read < len; read++) {
             const src = ((head + read) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
             const drop = read === match
-                || (read < match && ring[src + 10] === id && ring[src + 12] === TOUCH_PHASE_MOVE);
+                || (read < match && ring[src + 10] === wantId && ring[src + 12] === TOUCH_PHASE_MOVE);
             if (drop) continue;
             if (write !== read) {
                 const dst = ((head + write) & TOUCH_RING_MASK) * TOUCH_SAMPLE_STRIDE;
@@ -5641,6 +5883,7 @@ export function syncPage(h, height, focused) {
     // The clipper is as tall as the page, so the band's overscan past the document's end is
     // clipped instead of making the page scrollable past its foot.
     if (h.band && h.band.style.height !== `${height}px`) h.band.style.height = `${height}px`;
+    if (h.inhibitShortcutsWanted) reconcileKeyboardLock(h);
 }
 
 function ensureWebImagesLayer(h) {
@@ -6835,6 +7078,7 @@ export async function writePickedFile(id, bytes) {
 }
 export function destroy(h) {
     syncKeepAwake(h, false);
+    syncInhibitShortcuts(h, false);
     h.cancelFilePicker?.();
     exitPointerLock(h);
     closeMenu(h, false);
@@ -6893,7 +7137,7 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yByPath.clear();
     h.mirrorSel = false;

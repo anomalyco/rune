@@ -2,15 +2,15 @@
 
 use std::rc::Rc;
 
-use parley::layout::Affinity;
-use parley::{Alignment, Layout};
+use crate::Affinity;
+use crate::{Alignment, BrokenParagraph};
 use rune_core::color::Color;
 use rune_core::tok::TextStyle;
 
 use super::*;
 use crate::paragraphs::keying;
 use crate::paragraphs::types::{ParagraphLayout, TextLayout};
-use crate::{Flow, Ink, TextDir, TextFlow, TextInput, TextSystem};
+use crate::{Flow, TextDir, TextFlow, TextInput, TextSystem};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../../rune/assets/Inter-SemiBold.ttf");
@@ -28,21 +28,8 @@ fn plain_para_input<'a>(content: &'a str, style: TextStyle) -> TextInput<'a> {
     }
 }
 
-fn dummy_paragraph(empty: &Rc<Layout<Ink>>) -> Paragraph {
-    Paragraph {
-        key: 0,
-        layout: Rc::clone(empty),
-        extra: None,
-        start: 0,
-        end: 0,
-        y: 0.0,
-        y_frac: 0.0,
-        height: 0.0,
-        widths: [0.0, 0.0],
-        lines: 1,
-        line_offset: 0,
-        flags: Paragraph::pack_flags(Flow::Ltr, false, false),
-    }
+fn dummy_paragraph(empty: &Rc<BrokenParagraph>) -> Paragraph {
+    Paragraph::waiting_record(0, 0, 0.0, 0.0, 0.0, 0, None, Rc::clone(empty), 1, 0, Flow::Ltr, false)
 }
 
 fn expected_large_cap(len: usize, additional: usize) -> usize {
@@ -97,7 +84,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
     assert_eq!(inc.height.to_bits(), cold.height.to_bits(), "{label}: height");
     assert_eq!(inc.width.to_bits(), cold.width.to_bits(), "{label}: width");
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits(), "{label}: full_width");
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "{label}: para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "{label}: para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "{label}: para {i} y_frac");
@@ -111,7 +98,7 @@ fn assert_layouts_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label
 
 #[test]
 fn reserve_paragraph_growth_below_at_and_above_pool_cap() {
-    let empty = Rc::new(Layout::<Ink>::default());
+    let empty = Rc::new(BrokenParagraph::default());
 
     // Below `PARAGRAPH_POOL_MAX_CAP`: uses standard geometric doubling (`Vec::reserve`).
     let mut small = Vec::with_capacity(128);
@@ -236,7 +223,7 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     let style = TextStyle::new(14.0, 400.0);
     let scale = 1.0;
     let max_w = Some(600.0);
-    let model = 7505_01u64;
+    let model = 750_501_u64;
 
     // Build a 5,000-line unique ASCII doc and settle it completely.
     let mut doc = String::with_capacity(5_001 * 11 + 650);
@@ -292,11 +279,10 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     let held_snapshot = Rc::clone(&pl_5001);
     let snap_ptr = held_snapshot.paragraphs.as_ptr();
     let snap_height = held_snapshot.height.to_bits();
-    let snap_mid = (
-        held_snapshot.paragraphs[100].start,
-        held_snapshot.paragraphs[100].end,
-        held_snapshot.paragraphs[100].y.to_bits(),
-    );
+    let snap_mid = {
+        let p100 = held_snapshot.paragraph(100).unwrap();
+        (p100.start, p100.end, p100.y.to_bits())
+    };
 
     let mut cur = pl_5001;
     let mut prev_cap = cur.paragraphs.capacity();
@@ -356,11 +342,10 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     assert_eq!(held_snapshot.paragraphs.as_ptr(), snap_ptr);
     assert_eq!(held_snapshot.height.to_bits(), snap_height);
     assert_eq!(
-        (
-            held_snapshot.paragraphs[100].start,
-            held_snapshot.paragraphs[100].end,
-            held_snapshot.paragraphs[100].y.to_bits(),
-        ),
+        {
+            let p100 = held_snapshot.paragraph(100).unwrap();
+            (p100.start, p100.end, p100.y.to_bits())
+        },
         snap_mid
     );
 
@@ -386,8 +371,8 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
     for idx in [0, 99, 100, 101, 749, 750, 1_399, 5_650] {
         inc_quads.clear();
         cold_quads.clear();
-        let a = &cur.paragraphs[idx];
-        let b = &cold.paragraphs[idx];
+        let a = cur.paragraph(idx).unwrap();
+        let b = cold.paragraph(idx).unwrap();
         ts.glyphs_for_layout(&a.layout, scale, [0.0, a.y], true, &mut inc_quads);
         cold_ts.glyphs_for_layout(&b.layout, scale, [0.0, b.y], true, &mut cold_quads);
         assert_eq!(inc_quads.len(), cold_quads.len(), "para {idx} glyph count");
@@ -409,8 +394,8 @@ fn owned_splice_caps_large_settled_doc_growth_with_cold_parity() {
         );
     }
 
-    let sel_start = cur.paragraphs[98].start_byte();
-    let sel_end = cur.paragraphs[106].end_byte();
+    let sel_start = cur.paragraph(98).unwrap().start_byte();
+    let sel_end = cur.paragraph(106).unwrap().end_byte();
     let inc_sel = inc_view.range_boxes(sel_start, sel_end, false);
     let cold_sel = cold_view.range_boxes(sel_start, sel_end, false);
     assert_eq!(inc_sel.len(), cold_sel.len(), "selection box count");
@@ -476,8 +461,7 @@ fn fill_paragraphs_in_place_caps_large_lazy_split_run_capacity() {
     assert_eq!(pl_exact.paragraphs.capacity(), len_before);
 
     let run_y = pl_exact
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.is_run())
         .expect("unsplit run must remain")
         .y;
@@ -615,7 +599,7 @@ fn trim_idle_paragraph_layout_preserves_identities_blocks_external_readers_and_m
     let scale = 2.0;
     let max_w = Some(600.0);
     let mut ts = local_text_system();
-    let (doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 7528_01);
+    let (doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 752_801);
     ts.end_commit();
 
     let cap_before = pl.paragraphs.capacity();
@@ -708,7 +692,7 @@ fn trim_idle_paragraph_layout_handles_detached_mounted_and_unpinned_rest() {
 
     // 1. Detached mounted entry: evicted from cache while still held by a node.
     let mut ts = local_text_system();
-    let (_doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 7528_02);
+    let (_doc, mut pl) = build_oversized_shrunk_layout(&mut ts, style, scale, max_w, 752_802);
     ts.end_commit();
     ts.paragraphs.clear();
 
@@ -747,7 +731,7 @@ fn trim_idle_paragraph_layout_handles_detached_mounted_and_unpinned_rest() {
 
     // 2. Unpinned cache-only entry surviving `TextSystem::rest()` (`TrimMode::IdleRest`).
     let mut ts_unpinned = local_text_system();
-    let (doc2, pl2) = build_oversized_shrunk_layout(&mut ts_unpinned, style, scale, max_w, 7528_03);
+    let (doc2, pl2) = build_oversized_shrunk_layout(&mut ts_unpinned, style, scale, max_w, 752_803);
     ts_unpinned.end_commit();
     let ptr2 = Rc::as_ptr(&pl2);
     let cap2_before = pl2.paragraphs.capacity();

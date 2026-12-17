@@ -1,4 +1,4 @@
-//! Direct native X11 backend (`x11rb` + optional `libloading` Xlib XIM, zero `x11-dl` / `calloop`).
+//! Direct native X11 backend (`rune_core::linux_x11` + optional `rune-unix` Xlib XIM, zero `x11-dl` / `calloop`).
 
 pub(crate) mod atoms;
 pub(crate) mod connection;
@@ -9,6 +9,7 @@ pub(crate) mod events;
 pub(crate) mod hints;
 pub(crate) mod input;
 pub(crate) mod monitor;
+pub(crate) mod ops;
 pub(crate) mod sync_counter;
 pub(crate) mod window;
 pub(crate) mod xim;
@@ -22,7 +23,7 @@ use std::sync::Arc;
 
 use raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, XcbDisplayHandle};
 
-use crate::backend::PlatformDisplayHandle;
+use crate::backend::DisplayBackend;
 use crate::window::WindowId;
 
 use self::connection::XConnection;
@@ -34,6 +35,7 @@ pub(crate) const fn make_window_id(xwindow: u32) -> WindowId {
 }
 
 /// Reference-counted X11 display handle keeping [`XConnection`] alive.
+#[derive(Clone)]
 pub(crate) struct X11OwnedDisplay {
     pub(crate) xconn: Arc<XConnection>,
 }
@@ -44,7 +46,7 @@ impl X11OwnedDisplay {
     }
 }
 
-impl PlatformDisplayHandle for X11OwnedDisplay {
+impl DisplayBackend for X11OwnedDisplay {
     #[allow(unsafe_code)]
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         let ptr = NonNull::new(self.xconn.xcb().get_raw_xcb_connection());
@@ -54,3 +56,6 @@ impl PlatformDisplayHandle for X11OwnedDisplay {
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 }
+
+#[cfg(test)]
+mod tests;

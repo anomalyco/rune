@@ -9,10 +9,7 @@ use crate::long_text::{
     byte_at_point as long_byte_at_point, content_key as long_content_key,
     drawn_state as long_drawn_state, long_text, spelling_run_at as long_spelling_run_at,
 };
-use crate::roles::{
-    Action, ActionData, ActionRequest, Color, TextAlign, TextDecorationStyle, TextPosition,
-    TextSelection,
-};
+use crate::roles::{Action, ActionData, ActionRequest, TextPosition, TextSelection};
 use crate::text::{TextPosition as TreeTextPosition, TextRange};
 use crate::tree::{A11yTree, NodeRef};
 
@@ -23,34 +20,11 @@ use super::wire::{
 };
 use super::wrapper::NodeWrapper;
 
-const TEXT_ATTRIBUTE_NAMES: [&str; 11] = [
-    "family-name", "size", "weight", "style", "strikethrough", "underline",
-    "bg-color", "fg-color", "language", "justification", "invalid",
-];
-
-fn color_to_string(c: Color) -> String { format!("{},{},{}", c.red, c.green, c.blue) }
+const TEXT_ATTRIBUTE_NAMES: [&str; 2] = ["language", "invalid"];
 
 fn text_attribute_by_name(node: &NodeRef<'_>, name: &str) -> Option<String> {
     match name {
-        "family-name" => node.font_family().map(String::from),
-        "size" => node.font_size().map(|v| v.to_string()),
-        "weight" => node.font_weight().map(|v| v.to_string()),
-        "style" => node.is_italic().then(|| "italic".into()),
-        "strikethrough" => node.strikethrough().map(|_| "true".into()),
-        "underline" => node.underline().map(|d| {
-            match d.style { TextDecorationStyle::Double => "double", _ => "single" }.into()
-        }),
-        "bg-color" => node.background_color().map(color_to_string),
-        "fg-color" => node.foreground_color().map(color_to_string),
         "language" => node.language().map(String::from),
-        "justification" => node.text_align().map(|a| {
-            match a {
-                TextAlign::Left => "left",
-                TextAlign::Center => "center",
-                TextAlign::Right => "right",
-                TextAlign::Justify => "fill",
-            }.into()
-        }),
         "invalid" => node.data().is_spelling_error().then(|| "spelling".into()),
         _ => None,
     }
@@ -262,7 +236,7 @@ impl PlatformNode {
             };
             if let Some(bounds) = bounds {
                 let wb = context.read_root_window_bounds();
-                let origin = wb.accesskit_point_to_atspi_point(bounds.origin(), Some(node), coord_type);
+                let origin = wb.tree_point_to_atspi_point(bounds.origin(), Some(node), coord_type);
                 Ok(bounds.with_origin(origin).into())
             } else {
                 Ok(AtspiRect::INVALID)
@@ -273,7 +247,7 @@ impl PlatformNode {
     pub(crate) fn offset_at_point(&self, x: i32, y: i32, coord_type: CoordType) -> Result<i32> {
         self.resolve_for_text_with_context(|node, _, context| {
             let wb = context.read_root_window_bounds();
-            let pt = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let pt = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let pt = node.transform().inverse() * pt;
             if let Some((text, _)) = long_text(&node) {
                 return match long_byte_at_point(&node, text, pt, false) {
@@ -381,7 +355,7 @@ impl PlatformNode {
             };
             if let Some(rect) = rect {
                 let wb = context.read_root_window_bounds();
-                let origin = wb.accesskit_point_to_atspi_point(rect.origin(), Some(node), coord_type);
+                let origin = wb.tree_point_to_atspi_point(rect.origin(), Some(node), coord_type);
                 Ok(rect.with_origin(origin).into())
             } else {
                 Ok(AtspiRect::INVALID)
@@ -428,13 +402,14 @@ impl PlatformNode {
             let end = pos.forward_to_format_end();
             let (mut run_start, mut run_end, cur) = (start.to_global_usv_index(), end.to_global_usv_index(), pos.to_global_usv_index());
             let want_spelling = pos.inner_node().data().is_spelling_error();
+            let want_lang = pos.inner_node().language();
             let mut fmt_range = pos.to_degenerate_range();
             fmt_range.set_start(start);
             fmt_range.set_end(end);
             let (mut at, mut past_cur) = (run_start, false);
             fmt_range.traverse_text::<_, ()>(|run_node, slice| {
                 let next = at + slice.chars().count();
-                let matches = run_node.data().is_spelling_error() == want_spelling;
+                let matches = run_node.data().is_spelling_error() == want_spelling && run_node.language() == want_lang;
                 if !past_cur {
                     if next <= cur {
                         if !matches { run_start = next; }
@@ -492,7 +467,7 @@ impl PlatformNode {
     ) -> Result<bool> {
         self.resolve_for_text_with_context(|node, tree, context| {
             let wb = context.read_root_window_bounds();
-            let target_point = wb.atspi_point_to_accesskit_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
+            let target_point = wb.atspi_point_to_tree_point(Point::new(f64::from(x), f64::from(y)), Some(node), coord_type);
             let rect = if let Some((text, _)) = long_text(&node) {
                 long_byte_range_from_offsets(text, start_offset, end_offset, long_content_key(&node))
                     .and_then(|(a, b)| long_bounding_boxes(&node, text, a, b).into_iter().reduce(|a, b| a.union(b)))

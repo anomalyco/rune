@@ -1,0 +1,1 @@
+- Add Windows `SwapMode::InPlace` child-entry fallback, one-shot `txf.sys` probing with per-operation KTM latching, cold Restart Manager + ToolHelp32 holder diagnostics, `InPlace`-capable rollback and interrupted-swap repair, and bounded `.ready-*` cleanup in `rune-update`.

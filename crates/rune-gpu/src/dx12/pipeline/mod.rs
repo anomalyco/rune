@@ -18,11 +18,11 @@ pub use pso::{
 
 use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use windows::Win32::Graphics::Direct3D12::*;
+use crate::win_com::d3d12::*;
 
-use crate::dx12::device::{CommandSignatures, D3d12Lib};
+use crate::dx12::device::D3d12Lib;
 use crate::dx12::shader::RootSignatureBindings;
 use crate::dx12::{Dx12Error, map_shader_visibility, set_debug_name};
 use crate::types;
@@ -53,10 +53,10 @@ pub struct Dx12PipelineLayout {
     pub raw: ID3D12RootSignature,
     pub immediates_root: Option<(u32, u32)>,
     pub bind_groups: [Option<BindGroupRootInfo>; MAX_BIND_GROUPS],
+    pub(crate) group_layouts: [Option<Arc<[types::BindGroupLayoutEntry]>>; MAX_BIND_GROUPS],
     pub sampler_heap_root: Option<u32>,
     pub special_constants_root: u32,
     pub bindings: RootSignatureBindings,
-    indirect_sigs: Arc<OnceLock<CommandSignatures>>,
 }
 
 fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE> {
@@ -75,8 +75,7 @@ fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE
             ty: types::BufferBindingType::Storage { read_only: true },
             ..
         }
-        | types::BindingType::Texture { .. }
-        | types::BindingType::AccelerationStructure { .. } => Some(D3D12_DESCRIPTOR_RANGE_TYPE_SRV),
+        | types::BindingType::Texture { .. } => Some(D3D12_DESCRIPTOR_RANGE_TYPE_SRV),
         types::BindingType::Buffer {
             ty: types::BufferBindingType::Storage { read_only: false },
             ..
@@ -147,6 +146,8 @@ impl Dx12PipelineLayout {
         }
         let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE> = Vec::with_capacity(total_ranges);
         let mut bind_groups = [None; MAX_BIND_GROUPS];
+        let mut group_layouts: [Option<Arc<[types::BindGroupLayoutEntry]>>; MAX_BIND_GROUPS] =
+            core::array::from_fn(|_| None);
 
         // 2. Bind groups 0..4 in exact wgpu/Naga HLSL register-cursor order.
         for (group_idx, opt_bgl) in desc.bind_group_layouts.iter().enumerate().take(MAX_BIND_GROUPS)
@@ -162,6 +163,9 @@ impl Dx12PipelineLayout {
                 match entry.ty {
                     types::BindingType::Sampler(_) => {
                         vis_static |= types::ShaderStages::all();
+                        bindings
+                            .resource_map
+                            .push(((group_idx as u32, entry.binding), (0, sampler_count)));
                         sampler_count += entry.count.map_or(1, NonZeroU32::get);
                     }
                     types::BindingType::Buffer {
@@ -320,6 +324,7 @@ impl Dx12PipelineLayout {
                 dynamic_uniform_count,
                 dynamic_storage_offsets_root,
             });
+            group_layouts[group_idx] = Some(Arc::clone(&bgl.sig));
         }
 
         // 3. Global 2048+2048 sampler descriptor table (s0..s2047 & s2048..s4095).
@@ -390,28 +395,10 @@ impl Dx12PipelineLayout {
             raw,
             immediates_root,
             bind_groups,
+            group_layouts,
             sampler_heap_root,
             special_constants_root,
             bindings,
-            indirect_sigs: Arc::new(OnceLock::new()),
         })
-    }
-
-    /// Lazily constructs indirect command signatures that also populate this layout's 3-dword
-    /// `SpecialConstants` root parameter (`D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT` + draw/dispatch).
-    pub(crate) fn indirect_command_signatures_with_specials(
-        &self,
-        device: &ID3D12Device,
-    ) -> Result<&CommandSignatures, Dx12Error> {
-        if let Some(sigs) = self.indirect_sigs.get() {
-            return Ok(sigs);
-        }
-        let built = CommandSignatures::create_with_special_constants(
-            device,
-            &self.raw,
-            self.special_constants_root,
-        )?;
-        drop(self.indirect_sigs.set(built));
-        Ok(self.indirect_sigs.get().expect("initialized above"))
     }
 }

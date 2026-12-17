@@ -11,7 +11,8 @@ use std::rc::Rc;
 
 use rune::{El, LayoutHandler, Live, ScrollPos};
 
-use super::ghost::{GhostOptions, PendingGhost, clamp_ghost_window_pos};
+use super::confinement::ActionMask;
+use super::ghost::{GhostAnchor, GhostOptions, PendingGhost, clamp_ghost_window_pos_with_grab};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
 
@@ -37,12 +38,15 @@ struct SnapshotCache {
     layout: SortableLayout,
     /// Per-group, per-item effective `allow_drop_onto` flags aligned with `layout.groups`.
     drop_onto: Vec<Vec<bool>>,
+    /// Per-group `SortableGroup::locked` flags aligned with `layout.groups`.
+    group_locked: Vec<bool>,
 }
 
 pub(crate) struct MeasuredGroup {
     pub id: Option<String>,
     pub label: String,
     pub collapsed: bool,
+    pub locked: bool,
     pub header_rect: Option<Live<[f32; 4]>>,
     pub body_rect: Live<[f32; 4]>,
     pub items: Vec<MeasuredItem>,
@@ -56,6 +60,7 @@ pub(crate) struct SortableMeasure {
     ghost_rect: Live<[f32; 4]>,
     ghost_offset: Live<[f32; 2]>,
     ghost_raw_pos: Cell<Option<[f32; 2]>>,
+    ghost_drag_geom: Cell<Option<([f32; 2], [f32; 2])>>,
     ghost_locked_x: Cell<Option<f32>>,
     ghost_fallback_size: Cell<[f32; 2]>,
     ghost_last_clamped_size: Cell<[f32; 2]>,
@@ -73,6 +78,11 @@ pub(crate) struct SortableMeasure {
     builtin_host_attached: Cell<bool>,
     host_uses_list_rect: Cell<bool>,
     host_is_scrolled: Cell<bool>,
+    cross_group: Cell<bool>,
+    can_move_actions: RefCell<Option<ActionMask>>,
+    can_move_built: RefCell<ActionMask>,
+    can_move_rebuilt_from_sync: Cell<bool>,
+    can_move_probe_gen: Cell<u64>,
     groups: RefCell<Vec<MeasuredGroup>>,
     /// Plain-data mirror of `groups` and per-item drop-onto flags kept between pointer events.
     /// Its `id`/`label` strings and `Vec` capacities are built once per view build, then only the
@@ -127,6 +137,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         ghost_rect: Live::new([0.0; 4]),
         ghost_offset: Live::new([0.0; 2]),
         ghost_raw_pos: Cell::new(None),
+        ghost_drag_geom: Cell::new(None),
         ghost_locked_x: Cell::new(None),
         ghost_fallback_size: Cell::new([0.0; 2]),
         ghost_last_clamped_size: Cell::new([0.0; 2]),
@@ -144,6 +155,11 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         builtin_host_attached: Cell::new(false),
         host_uses_list_rect: Cell::new(false),
         host_is_scrolled: Cell::new(false),
+        cross_group: Cell::new(true),
+        can_move_actions: RefCell::new(None),
+        can_move_built: RefCell::new(HashMap::new()),
+        can_move_rebuilt_from_sync: Cell::new(false),
+        can_move_probe_gen: Cell::new(0),
         groups: RefCell::new(Vec::new()),
         cache: RefCell::new(SnapshotCache::default()),
         virtual_state: VirtualMeasure::new(),
@@ -221,6 +237,46 @@ impl SortableMeasure {
         rect_has_size(r).then_some(r)
     }
 
+    /// Configures whether items may move across groups in this list.
+    pub(crate) fn set_cross_group(&self, allow: bool) {
+        self.cross_group.set(allow);
+    }
+
+    pub(crate) fn clear_can_move_actions(&self) {
+        self.can_move_actions.borrow_mut().take();
+        self.can_move_built.borrow_mut().clear();
+        self.can_move_rebuilt_from_sync.set(false);
+    }
+
+    pub(crate) fn cached_can_move_action(&self, group_id: Option<&str>, item_id: &str) -> Option<(bool, bool)> {
+        let guard = self.can_move_actions.borrow();
+        let map = guard.as_ref()?;
+        map.iter().find_map(|((g, id), &flags)| (g.as_deref() == group_id && id == item_id).then_some(flags))
+    }
+
+    pub(crate) fn record_built_can_move_actions(&self, built: ActionMask) {
+        *self.can_move_built.borrow_mut() = built;
+    }
+
+    pub(crate) fn apply_synced_can_move_actions(&self, next: ActionMask) -> bool {
+        let changed = *self.can_move_built.borrow() != next;
+        *self.can_move_actions.borrow_mut() = Some(next);
+        if changed {
+            self.can_move_rebuilt_from_sync.set(true);
+        }
+        changed
+    }
+
+    pub(crate) fn take_can_move_rebuilt_from_sync(&self) -> bool {
+        self.can_move_rebuilt_from_sync.replace(false)
+    }
+
+    pub(crate) fn next_can_move_probe_gen(&self) -> u64 {
+        let next = self.can_move_probe_gen.get().wrapping_add(1);
+        self.can_move_probe_gen.set(next);
+        next
+    }
+
     /// Configures ghost positioning options (horizontal axis lock and viewport clamping).
     pub(crate) fn set_ghost_options(&self, opts: GhostOptions) {
         self.ghost_options.set(opts);
@@ -283,7 +339,7 @@ impl SortableMeasure {
         }
     }
 
-    fn clamp_bounds_rect(&self) -> Option<[f32; 4]> {
+    pub(crate) fn clamp_bounds_rect(&self) -> Option<[f32; 4]> {
         if self.has_viewport.get() {
             let vr = self.viewport_rect.get();
             if rect_has_size(vr) {
@@ -327,7 +383,11 @@ impl SortableMeasure {
             self.ghost_last_clamp_bounds.set(None);
             [0.0, 0.0]
         };
-        let [gx, gy] = clamp_ghost_window_pos(raw, locked_x, clamp_bounds, ghost_size, opts);
+        let (ptr, grab) = match self.ghost_drag_geom.get() {
+            Some((p, g)) => (Some(p), Some(g)),
+            None => (None, None),
+        };
+        let [gx, gy] = clamp_ghost_window_pos_with_grab(raw, ptr, grab, locked_x, clamp_bounds, ghost_size, opts);
         let host = self.effective_host_rect();
         self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
     }
@@ -430,6 +490,7 @@ impl SortableMeasure {
         self.scroll_resync_pending.set(false);
         self.last_list_drawn_rect.set(None);
         self.ghost_raw_pos.set(None);
+        self.ghost_drag_geom.set(None);
         self.ghost_locked_x.set(None);
         self.ghost_rect.set([0.0; 4]);
         self.ghost_fallback_size.set([0.0; 2]);
@@ -451,19 +512,23 @@ impl SortableMeasure {
     /// Updates [`Self::ghost_offset`] from a window-space `[x, y]` top-left position (and optional
     /// column-locked `x` origin), keeping the floating ghost glued to the pointer even during
     /// same-frame auto-scroll steps while honouring opt-in axis lock and viewport clamping.
-    pub(crate) fn update_ghost_offset(&self, ghost_window_pos: Option<[f32; 2]>, locked_x: Option<f32>) {
-        let Some([gx, gy]) = ghost_window_pos else {
+    pub(crate) fn update_ghost_offset(&self, anchor: Option<GhostAnchor>) {
+        let Some(anchor) = anchor else {
             self.ghost_raw_pos.set(None);
+            self.ghost_drag_geom.set(None);
             self.ghost_locked_x.set(None);
             return;
         };
+        let [gx, gy] = anchor.raw;
         if !gx.is_finite() || !gy.is_finite() {
             self.ghost_raw_pos.set(None);
+            self.ghost_drag_geom.set(None);
             self.ghost_locked_x.set(None);
             return;
         }
-        let lx = locked_x.filter(|x| x.is_finite());
+        let lx = anchor.locked_x.filter(|x| x.is_finite());
         self.ghost_raw_pos.set(Some([gx, gy]));
+        self.ghost_drag_geom.set(Some((anchor.pointer, anchor.grab_offset)));
         self.ghost_locked_x.set(lx);
         let (adj_x, adj_y) = self.scroll_compensation();
         self.apply_ghost_offset([gx, gy], lx, adj_x, adj_y);
@@ -528,8 +593,8 @@ impl SortableMeasure {
             }
         }
 
-        let SnapshotCache { layout, drop_onto } = &mut *cache;
-        rebuild_layout(&mut layout.groups, drop_onto, &next);
+        let SnapshotCache { layout, drop_onto, group_locked } = &mut *cache;
+        rebuild_layout(&mut layout.groups, drop_onto, group_locked, &next);
         *self.groups.borrow_mut() = next;
     }
 
@@ -557,6 +622,15 @@ impl SortableMeasure {
         &self,
         f: impl FnOnce(&SortableLayout, &[Vec<bool>]) -> R,
     ) -> R {
+        self.with_confinement_snapshot(|layout, drop_onto, _, _| f(layout, drop_onto))
+    }
+
+    /// Like [`Self::with_drag_snapshot`], also lending the list's `cross_group` flag and per-group
+    /// `SortableGroup::locked` flags from the latest view build.
+    pub(crate) fn with_confinement_snapshot<R>(
+        &self,
+        f: impl FnOnce(&SortableLayout, &[Vec<bool>], bool, &[bool]) -> R,
+    ) -> R {
         let mut cache = self.cache.borrow_mut();
         self.refresh_rects(&mut cache.layout);
 
@@ -565,7 +639,7 @@ impl SortableMeasure {
         cache.layout.viewport_rect = (self.has_viewport.get() && vr[3] > 0.0).then_some(vr);
         cache.layout.scroll_offset = pos.offset[1];
         cache.layout.max_scroll = pos.max[1];
-        f(&cache.layout, &cache.drop_onto)
+        f(&cache.layout, &cache.drop_onto, self.cross_group.get(), &cache.group_locked)
     }
 
     /// Updates the cached vertical scroll offset immediately after an auto-scroll step, before
@@ -614,8 +688,11 @@ impl SortableMeasure {
 fn rebuild_layout(
     out: &mut Vec<SortableGroupLayout>,
     drop_onto: &mut Vec<Vec<bool>>,
+    group_locked: &mut Vec<bool>,
     next: &[MeasuredGroup],
 ) {
+    group_locked.clear();
+    group_locked.extend(next.iter().map(|g| g.locked));
     for (idx, measured) in next.iter().enumerate() {
         if idx >= drop_onto.len() {
             drop_onto.push(measured.items.iter().map(|it| it.allow_drop_onto).collect());

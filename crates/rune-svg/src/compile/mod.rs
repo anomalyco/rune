@@ -1,5 +1,6 @@
 //! SVG compilation IR (`CompiledSvg`, `DrawCmd`, `IconPlan`) and top-level entry points.
 
+pub mod canvas;
 pub(crate) mod defs;
 pub(crate) mod elements;
 pub(crate) mod image;
@@ -9,7 +10,9 @@ pub(crate) mod shapes;
 pub(crate) mod style;
 pub(crate) mod walk;
 
-use zeno::{Cap, Join, Transform};
+use rune_core::HashSet as FxHashSet;
+
+use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::{BlendMode, Pixmap};
@@ -66,12 +69,13 @@ pub(crate) struct StrokeStyle {
     pub(crate) non_scaling: bool,
 }
 
-/// One shape inside a `<clipPath>`.
+/// One shape inside a `<clipPath>` (optionally intersected with its own nested `clip-path`).
 #[derive(Clone, Debug)]
 pub(crate) struct ClipShape {
     pub(crate) path: PathBuf,
     pub(crate) ctm: Transform,
     pub(crate) rule: Rule,
+    pub(crate) child_clip: Option<Box<ClipPlan>>,
 }
 
 /// Compiled `<clipPath>` (potentially chained to an outer `<clipPath>`).
@@ -85,6 +89,30 @@ pub(crate) struct ClipPlan {
     pub(crate) parent_clip: Option<Box<ClipPlan>>,
 }
 
+impl Drop for ClipPlan {
+    fn drop(&mut self) {
+        let mut stack: Vec<Box<ClipPlan>> = Vec::new();
+        if let Some(p) = self.parent_clip.take() {
+            stack.push(p);
+        }
+        for sh in &mut self.shapes {
+            if let Some(c) = sh.child_clip.take() {
+                stack.push(c);
+            }
+        }
+        while let Some(mut plan) = stack.pop() {
+            if let Some(p) = plan.parent_clip.take() {
+                stack.push(p);
+            }
+            for sh in &mut plan.shapes {
+                if let Some(c) = sh.child_clip.take() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+}
+
 /// Compiled `<mask>` sub-scene.
 #[derive(Clone, Debug)]
 pub(crate) struct MaskPlan {
@@ -94,6 +122,15 @@ pub(crate) struct MaskPlan {
     pub(crate) owner_ctm: Transform,
     pub(crate) cmds: Vec<DrawCmd>,
     pub(crate) parent_mask: Option<Box<MaskPlan>>,
+}
+
+impl Drop for MaskPlan {
+    fn drop(&mut self) {
+        let mut cur = self.parent_mask.take();
+        while let Some(mut next) = cur {
+            cur = next.parent_mask.take();
+        }
+    }
 }
 
 /// Filter color interpolation space.
@@ -301,7 +338,8 @@ impl CompiledSvg {
             return Err(SvgError::new("invalid icon viewBox"));
         }
         let mut budget = opts.budget.clone();
-        let doc = XmlDoc::parse_fragment(body, &mut budget)?;
+        let mut doc = XmlDoc::parse_fragment(body, &mut budget)?;
+        doc.unwrap_single_svg_root();
         let vb = ViewBox {
             x: vx,
             y: vy,
@@ -342,6 +380,184 @@ impl CompiledSvg {
     #[inline]
     pub fn intrinsic_size(&self) -> [f32; 2] {
         self.intrinsic
+    }
+
+    /// Approximate Rust-heap footprint of this compiled SVG (iteratively accounting for all owned
+    /// paths, paint servers, gradient stops, recursive clip/mask chains, filters, and embedded
+    /// rasters so bounded multi-size caches cannot undercount).
+    pub fn estimated_bytes(&self) -> usize {
+        fn path_bytes(path: &PathBuf) -> usize {
+            path.verbs
+                .capacity()
+                .saturating_add(path.points.capacity().saturating_mul(std::mem::size_of::<[f32; 2]>()))
+        }
+        fn filter_input_bytes(inp: &FilterInput) -> usize {
+            match inp {
+                FilterInput::Named(s) => s.len(),
+                FilterInput::SourceGraphic | FilterInput::SourceAlpha | FilterInput::Previous => 0,
+            }
+        }
+        fn paint_bytes<'a>(
+            paint: &'a Paint,
+            cmd_stack: &mut Vec<&'a [DrawCmd]>,
+            seen_stops: &mut FxHashSet<usize>,
+        ) -> usize {
+            match paint {
+                Paint::CurrentColor | Paint::Solid(_) => 0,
+                Paint::Gradient(grad) => {
+                    let stops: &[defs::GradientStop] = match grad {
+                        defs::GradientDef::Linear(g) => &g.stops,
+                        defs::GradientDef::Radial(g) => &g.stops,
+                    };
+                    if seen_stops.insert(stops.as_ptr().addr()) {
+                        stops.len().saturating_mul(std::mem::size_of::<defs::GradientStop>())
+                    } else {
+                        0
+                    }
+                }
+                Paint::Pattern(pat) => {
+                    cmd_stack.push(&pat.cmds);
+                    std::mem::size_of::<PatternPlan>()
+                        .saturating_add(pat.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()))
+                }
+            }
+        }
+        fn clip_bytes(root: &ClipPlan) -> usize {
+            let mut total = 0usize;
+            let mut stack: Vec<&ClipPlan> = vec![root];
+            while let Some(plan) = stack.pop() {
+                total = total
+                    .saturating_add(std::mem::size_of::<ClipPlan>())
+                    .saturating_add(plan.shapes.capacity().saturating_mul(std::mem::size_of::<ClipShape>()));
+                for sh in &plan.shapes {
+                    total = total.saturating_add(path_bytes(&sh.path));
+                    if let Some(child) = sh.child_clip.as_deref() {
+                        stack.push(child);
+                    }
+                }
+                if let Some(parent) = plan.parent_clip.as_deref() {
+                    stack.push(parent);
+                }
+            }
+            total
+        }
+        fn mask_bytes<'a>(root: &'a MaskPlan, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+            let mut total = 0usize;
+            let mut cur = Some(root);
+            while let Some(m) = cur {
+                total = total
+                    .saturating_add(std::mem::size_of::<MaskPlan>())
+                    .saturating_add(m.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
+                cmd_stack.push(&m.cmds);
+                cur = m.parent_mask.as_deref();
+            }
+            total
+        }
+        fn filter_bytes<'a>(plan: &'a FilterPlan, cmd_stack: &mut Vec<&'a [DrawCmd]>) -> usize {
+            let mut total = std::mem::size_of::<FilterPlan>()
+                .saturating_add(plan.prims.capacity().saturating_mul(std::mem::size_of::<FilterPrim>()));
+            for prim in &plan.prims {
+                if let Some(res) = prim.result.as_deref() {
+                    total = total.saturating_add(res.len());
+                }
+                match &prim.kind {
+                    FilterPrimKind::GaussianBlur { input, .. }
+                    | FilterPrimKind::DropShadow { input, .. }
+                    | FilterPrimKind::Offset { input, .. }
+                    | FilterPrimKind::ColorMatrix { input, .. } => {
+                        total = total.saturating_add(filter_input_bytes(input));
+                    }
+                    FilterPrimKind::Blend { in1, in2, .. }
+                    | FilterPrimKind::Composite { in1, in2, .. } => {
+                        total = total
+                            .saturating_add(filter_input_bytes(in1))
+                            .saturating_add(filter_input_bytes(in2));
+                    }
+                    FilterPrimKind::Merge { inputs } => {
+                        total = total.saturating_add(
+                            inputs.capacity().saturating_mul(std::mem::size_of::<FilterInput>()),
+                        );
+                        for inp in inputs {
+                            total = total.saturating_add(filter_input_bytes(inp));
+                        }
+                    }
+                    FilterPrimKind::Image { pixmap, cmds } => {
+                        if let Some(pm) = pixmap {
+                            total = total.saturating_add(pm.data().len());
+                        }
+                        if !cmds.is_empty() {
+                            total = total.saturating_add(
+                                cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()),
+                            );
+                            cmd_stack.push(cmds);
+                        }
+                    }
+                    FilterPrimKind::Flood { .. } => {}
+                }
+            }
+            total
+        }
+
+        let mut total = std::mem::size_of::<Self>()
+            .saturating_add(self.cmds.capacity().saturating_mul(std::mem::size_of::<DrawCmd>()));
+        let mut cmd_stack: Vec<&[DrawCmd]> = vec![&self.cmds];
+        let mut seen_stops: FxHashSet<usize> = FxHashSet::default();
+        while let Some(slice) = cmd_stack.pop() {
+            for cmd in slice {
+                match cmd {
+                    DrawCmd::DrawPath { path, fill, stroke, .. } => {
+                        total = total.saturating_add(path_bytes(path));
+                        if let Some(f) = fill {
+                            total = total.saturating_add(paint_bytes(&f.paint, &mut cmd_stack, &mut seen_stops));
+                        }
+                        if let Some(s) = stroke {
+                            total = total
+                                .saturating_add(s.dasharray.capacity().saturating_mul(std::mem::size_of::<f32>()))
+                                .saturating_add(paint_bytes(&s.paint, &mut cmd_stack, &mut seen_stops));
+                        }
+                    }
+                    DrawCmd::DrawImage { pixmap, .. } => {
+                        total = total.saturating_add(pixmap.data().len());
+                    }
+                    DrawCmd::PushLayer { clip, mask, filter, .. } => {
+                        if let Some(c) = clip.as_deref() {
+                            total = total.saturating_add(clip_bytes(c));
+                        }
+                        if let Some(m) = mask.as_deref() {
+                            total = total.saturating_add(mask_bytes(m, &mut cmd_stack));
+                        }
+                        if let Some(f) = filter.as_deref() {
+                            total = total.saturating_add(filter_bytes(f, &mut cmd_stack));
+                        }
+                    }
+                    DrawCmd::PopLayer => {}
+                }
+            }
+        }
+        total
+    }
+
+    /// Returns `true` if any stroked path in this document has a device-space stroke width
+    /// `<= 1.0 + 1.0 / 256.0` pixels at uniform render `scale`.
+    pub fn has_hairline(&self, scale: f32) -> bool {
+        self.cmds.iter().any(|cmd| {
+            if let DrawCmd::DrawPath {
+                ctm,
+                stroke: Some(st),
+                ..
+            } = cmd
+            {
+                let device = if st.non_scaling {
+                    st.width
+                } else {
+                    let det = (ctm.xx * ctm.yy - ctm.xy * ctm.yx).abs().sqrt();
+                    st.width * scale * det
+                };
+                device <= 1.0 + 1.0 / 256.0
+            } else {
+                false
+            }
+        })
     }
 
     /// Rasterizes this compiled document using parameterized [`RenderOptions`] into a premultiplied [`Pixmap`].
@@ -450,6 +666,14 @@ impl IconPlan {
             stroke_scale,
         })?;
         Ok(rgba)
+    }
+
+    /// Exports this icon plan as flat Canvas 2D draw operations for browser `Path2D` rendering.
+    ///
+    /// Returns `None` when the icon produces no visible draw ops, uses an unsupported feature, or
+    /// exceeds the cumulative expanded gradient-stop export cap.
+    pub fn to_canvas_ops(&self) -> Option<canvas::CanvasIconPlan> {
+        canvas::build_canvas_icon_plan(self)
     }
 }
 

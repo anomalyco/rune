@@ -520,7 +520,7 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
             (
                 m.text.cached_layout_count(),
                 m.calls,
-                m.text.shapes.values().all(|k| m.text.layouts.contains_key(k)),
+                m.text.shape_index.values().all(|k| m.text.layouts.contains_key(k)),
             )
         });
         assert_eq!(calls_after, 256);

@@ -1,4 +1,7 @@
 //! Keyboard, IME, focused-field editing and clipboard paste routing.
+
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use super::*;
 mod focused;
 mod scroll;
@@ -232,9 +235,7 @@ impl RuntimeCore {
         use input::KeyOutcome::Handled;
         let physical_key = one.physical_key;
         if self.element_key(app, ev, one, layer_scope) { return Handled; }
-        one.physical_key = None;
         if self.default_button_key(app, ev, one, layer_scope) { return Handled; }
-        one.physical_key = physical_key;
         if self.playground_nav(app, ev, one) { return Handled; }
         if self.focused_input().is_some() {
             self.edit.input_click.clear_last();
@@ -261,7 +262,7 @@ impl RuntimeCore {
             return Handled;
         }
         if !ext_mod {
-            match self.focus_key(app, ev, shown, layer_scope, one) {
+            match self.focus_key(app, ev, shown, layer_scope, physical_key, one) {
                 focus::FocusKeyOutcome::Local => {
                     return if !self.commit.dirty && !one.cold().is_some_and(|c| c.non_reveal_frame_work()) {
                         input::KeyOutcome::Local
@@ -288,7 +289,7 @@ impl RuntimeCore {
             if cmd == 'c' { one.local_only = true; }
             return Handled;
         }
-        if self.try_focused_key_edit(app, ev, commands, read_only, key_platform, ext_mod, one) {
+        if one.with_physical_key(physical_key, |one| self.try_focused_key_edit(app, ev, commands, read_only, key_platform, ext_mod, one)) {
             return Handled;
         }
         if self.focused_input().is_none() && self.caret_browse_key(app, ev, one) {
@@ -369,7 +370,7 @@ impl RuntimeCore {
             })
         {
             let layout = self.focused_layout();
-            return self.with_focused(app, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
+            return self.with_focused(app, crate::InputCause::Typed, |e| e.key_in_on(ev, layout.as_ref().map(TextLayout::view), key_platform), one);
         }
         false
     }
@@ -424,9 +425,12 @@ impl RuntimeCore {
                 one.live_only();
                 return true;
             }
+            let single_line = self.focused_input().is_some_and(|i| i.single_line);
+            let cause = self.edit.key_cause_override.unwrap_or_else(|| focused::key_input_cause(ev, key_platform, single_line));
             let layout = self.focused_layout();
             if self.with_focused(
                 app,
+                cause,
                 |e| {
                     let view = layout.as_ref().map(TextLayout::view);
                     if read_only { e.key_in_read_only_on(ev, view, key_platform) } else { e.key_in_on(ev, view, key_platform) }
@@ -485,7 +489,7 @@ impl RuntimeCore {
             field_accepted = true;
             edit.paste(content.text())
         };
-        let pasted = !self.focused_input_read_only() && self.with_focused_state(app, into_field, one);
+        let pasted = !self.focused_input_read_only() && self.with_focused_state(app, crate::InputCause::Paste, into_field, one);
         (pasted, field_accepted)
     }
 
@@ -503,7 +507,8 @@ impl RuntimeCore {
             std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                 .any(|k| self.tree.nodes[k].is_secure())
         });
-        self.with_focused_state(app, |mut state, access, tx| {
+        let cause = if cut { crate::InputCause::Cut } else { crate::InputCause::Other };
+        self.with_focused_state(app, cause, |mut state, access, tx| {
             let (secure, has_selection) = {
                 let Some(edit) = access(state.reborrow()) else { return EditOutcome::default(); };
                 edit.sync_invariants();
@@ -612,7 +617,7 @@ impl RuntimeCore {
         let line_h = layout
             .and_then(|l| {
                 let flow = l.view();
-                let (_, total) = flow.visual_line(0, crate::text::parley::Affinity::Downstream);
+                let (_, total) = flow.visual_line(0, crate::text::Affinity::Downstream);
                 let h = flow.height() / self.env.scale.max(1.0);
                 (total > 0 && h.is_finite() && h > 0.0).then_some(h / total as f32)
             })
@@ -643,9 +648,9 @@ impl RuntimeCore {
         let layout = self.focused_layout();
         let page_lines = self.focused_page_lines(layout.as_ref());
         let mut kill = std::mem::take(&mut self.edit.kill_buffer);
-        let ok = self.with_focused(
+        let ok = self.with_focused_resolved(
             app,
-            |e| e.apply_commands(cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
+            |e| focused::apply_commands_with_cause(e, cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
             one,
         );
         self.edit.kill_buffer = kill;
@@ -657,25 +662,32 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
+    pub(crate) fn with_focused(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(&mut crate::edit::TextEdit) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), false, tx)
+        self.with_focused_state_dyn(app, &mut |state, access, _| (access(state).map_or_else(EditOutcome::default, f.take().expect("focused edit runs once")), cause), false, tx)
+    }
+
+    #[inline]
+    fn with_focused_resolved(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(&mut crate::edit::TextEdit) -> (EditOutcome, crate::InputCause), tx: &mut Tx) -> bool {
+        let mut f = Some(f);
+        self.with_focused_state_dyn(app, &mut |state, access, _| access(state).map_or_else(|| (EditOutcome::default(), crate::InputCause::Other), f.take().expect("focused edit runs once")), false, tx)
     }
 
     /// [`Self::with_focused`] for an edit that needs the app state (an app's paste hook).
     #[inline]
-    pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
+    pub(in crate::runtime) fn with_focused_state(&mut self, app: &mut dyn AppDriver, cause: crate::InputCause, f: impl FnOnce(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome, tx: &mut Tx) -> bool {
         let mut f = Some(f);
-        self.with_focused_state_dyn(app, &mut |state, access, tx| f.take().expect("focused edit runs once")(state, access, tx), true, tx)
+        self.with_focused_state_dyn(app, &mut |state, access, tx| (f.take().expect("focused edit runs once")(state, access, tx), cause), true, tx)
     }
 
     pub(in crate::runtime) fn with_focused_state_dyn_impl(
         &mut self,
         app: &mut dyn AppDriver,
-        f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> EditOutcome,
+        f: &mut dyn FnMut(crate::states::States<'_>, &crate::el::EditFn, &mut Tx) -> (EditOutcome, crate::InputCause),
         app_closure: bool,
         tx: &mut Tx,
     ) -> bool {
+        let submit_key = tx.physical_key.take();
         if self.focused_input_disabled() { return false; }
         if self.kbd.focus.path().is_none() { return false; }
         let Some((access, submit, change, selection_change, animate_layout, single_line, secure, revealed_override, line_home_end_override, overrides)) =
@@ -710,7 +722,7 @@ impl RuntimeCore {
         self.edit.input_click.clear_last();
         let guard = crate::runtime::selection::click::StateOverrideGuard::new(app, &access, saved_overrides);
         let prev_commit = tx.commit;
-        let mut out = f(guard.app.states(), guard.access, tx);
+        let (mut out, cause) = f(guard.app.states(), guard.access, tx);
         drop(guard);
         // Submit and Escape's blur act once per press; held keys still type, move and delete.
         if tx.key_repeat { out.submit = false; out.blur = false; }
@@ -727,7 +739,7 @@ impl RuntimeCore {
                 }
             })
         {
-            change(app.states(), tx);
+            tx.with_input_cause(cause, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
         }
         let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
@@ -756,11 +768,11 @@ impl RuntimeCore {
         {
             log_event!(self, "submit {}", self.kbd.focus.path().unwrap_or_default());
             tx.commit = tx.commit.animated();
-            sub(app.states(), tx);
+            tx.with_physical_key(submit_key, |tx| sub(app.states(), tx));
         } else if out.submit {
             // A field with nothing to submit passes Return to the default button, as in a sheet.
             let layer_scope = self.active_key_layer().filter(|&l| self.focus_inside_layer(l));
-            delegated_default = self.press_default_button_in(app, tx, layer_scope);
+            delegated_default = tx.with_physical_key(submit_key, |tx| self.press_default_button_in(app, tx, layer_scope));
             if !delegated_default && layer_scope.is_some() {
                 tx.commit = prev_commit;
                 return false;

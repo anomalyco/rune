@@ -1,10 +1,13 @@
 //! AppKit native window tabbing (`NSWindow.tabbingIdentifier`, `NSWindow.tabbingMode`, and
 //! `NSWindowTabGroup` actions: `addTabbedWindow:ordered:`, `mergeAllWindows:`, `toggleTabBar:`).
 
-use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2_app_kit::{NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode};
-use objc2_foundation::NSString;
+use rune_objc::app_kit::{
+    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+};
+use rune_objc::foundation::NSThread;
+use rune_objc::{
+    AnyObject, BOOL, NSString, Retained, autoreleasepool, class, from_objc_bool, msg_send,
+};
 
 use crate::MacTabbingMode;
 use crate::window::spec::{TabbingEligibility, can_add_tabbed_window};
@@ -47,41 +50,67 @@ pub(super) trait TabbingTarget {
     fn toggle_tab_bar(&self);
 }
 
+#[allow(unsafe_code)]
 impl TabbingTarget for NSWindow {
     fn is_panel(&self) -> bool {
-        super::is_panel_object(self)
+        // SAFETY: `self` is a live `NSWindow`; `isKindOfClass:` returns `BOOL`.
+        let ok: BOOL = unsafe { msg_send![self, isKindOfClass: class!(NSPanel)] };
+        from_objc_bool(ok)
     }
 
     fn is_titled(&self) -> bool {
-        self.styleMask().contains(NSWindowStyleMask::Titled)
+        self.style_mask().contains(NSWindowStyleMask::Titled)
     }
 
     fn tabbing_mode(&self) -> NSWindowTabbingMode {
-        self.tabbingMode()
+        // SAFETY: `self` is a live `NSWindow`; `tabbingMode` returns `NSWindowTabbingMode`.
+        unsafe { msg_send![self, tabbingMode] }
     }
 
     fn set_tabbing_mode(&self, mode: NSWindowTabbingMode) {
-        self.setTabbingMode(mode);
+        self.set_tabbing_mode(mode);
     }
 
     fn tabbing_identifier(&self) -> String {
-        self.tabbingIdentifier().to_string()
+        autoreleasepool(|| {
+            // SAFETY: `self` is a live `NSWindow`; `tabbingIdentifier` returns an `NSString *`.
+            let raw: *const AnyObject = unsafe { msg_send![self, tabbingIdentifier] };
+            if raw.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `raw` is a non-null `NSString *` kept alive by the autorelease pool.
+                unsafe { NSString::read_ptr(raw) }
+            }
+        })
     }
 
     fn set_tabbing_identifier(&self, identifier: &NSString) {
-        self.setTabbingIdentifier(identifier);
+        self.set_tabbing_identifier(identifier);
     }
 
     fn add_tabbed_window_above(&self, other: &Self) {
-        self.addTabbedWindow_ordered(other, NSWindowOrderingMode::Above);
+        // SAFETY: Both `self` and `other` are live `NSWindow`s on the main thread.
+        unsafe {
+            let _: () = msg_send![
+                self,
+                addTabbedWindow: other.as_ptr(),
+                ordered: NSWindowOrderingMode::Above
+            ];
+        }
     }
 
     fn merge_all_windows(&self) {
-        self.mergeAllWindows(None);
+        // SAFETY: `self` is a live `NSWindow` on the main thread; `sender` is nullable.
+        unsafe {
+            let _: () = msg_send![self, mergeAllWindows: std::ptr::null::<AnyObject>()];
+        }
     }
 
     fn toggle_tab_bar(&self) {
-        self.toggleTabBar(None);
+        // SAFETY: `self` is a live `NSWindow` on the main thread; `sender` is nullable.
+        unsafe {
+            let _: () = msg_send![self, toggleTabBar: std::ptr::null::<AnyObject>()];
+        }
     }
 }
 
@@ -159,15 +188,19 @@ pub(crate) fn apply_options(window: &NSWindow, options: &crate::MacWindowOptions
 
 /// Reads `NSWindow.tabbingIdentifier` on the main thread for an ordinary macOS window.
 pub(crate) fn tabbing_identifier(window: &winit::window::Window) -> Option<String> {
-    let _mtm = MainThreadMarker::new()?;
-    let ns = super::ns_window(window)?;
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let ns = super::geometry::rune_ns_window(window)?;
     read_identifier_from(&*ns)
 }
 
 /// Reads `NSWindow.tabbingMode` on the main thread for an ordinary macOS window.
 pub(crate) fn tabbing_mode(window: &winit::window::Window) -> Option<MacTabbingMode> {
-    let _mtm = MainThreadMarker::new()?;
-    let ns = super::ns_window(window)?;
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    let ns = super::geometry::rune_ns_window(window)?;
     read_mode_from(&*ns)
 }
 
@@ -176,8 +209,12 @@ pub(crate) fn add_tabbed_window(
     host: &winit::window::Window,
     other: &winit::window::Window,
 ) -> bool {
-    let Some(_mtm) = MainThreadMarker::new() else { return false };
-    let (Some(host_ns), Some(other_ns)) = (super::ns_window(host), super::ns_window(other)) else {
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    let (Some(host_ns), Some(other_ns)) =
+        (super::geometry::rune_ns_window(host), super::geometry::rune_ns_window(other))
+    else {
         return false;
     };
     let same = std::ptr::eq(Retained::as_ptr(&host_ns), Retained::as_ptr(&other_ns));
@@ -187,14 +224,18 @@ pub(crate) fn add_tabbed_window(
 /// Merges all open windows sharing `window`'s `tabbingIdentifier` into one tab group
 /// (`-[NSWindow mergeAllWindows:]`).
 pub(crate) fn merge_all_windows(window: &winit::window::Window) -> bool {
-    let Some(_mtm) = MainThreadMarker::new() else { return false };
-    let Some(ns) = super::ns_window(window) else { return false };
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    let Some(ns) = super::geometry::rune_ns_window(window) else { return false };
     merge_all_windows_on(&*ns)
 }
 
 /// Shows or hides the native macOS tab bar for `window` (`-[NSWindow toggleTabBar:]`).
 pub(crate) fn toggle_tab_bar(window: &winit::window::Window) -> bool {
-    let Some(_mtm) = MainThreadMarker::new() else { return false };
-    let Some(ns) = super::ns_window(window) else { return false };
+    if !NSThread::is_main_thread() {
+        return false;
+    }
+    let Some(ns) = super::geometry::rune_ns_window(window) else { return false };
     toggle_tab_bar_on(&*ns)
 }

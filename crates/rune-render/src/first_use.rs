@@ -83,7 +83,7 @@ impl Renderer {
     #[cfg(target_os = "windows")]
     #[doc(hidden)]
     pub fn make_rect_fast(&self, device: &rune_gpu::Device) {
-        let shader = super::dxbc::Shaders::from_wgsl(device, Some("rect fast"), super::uber_wgsl::RECT_FAST);
+        let shader = super::dxbc::Shaders::from_flat_wgsl(device, Some("rect fast"), super::uber_wgsl::RECT_FAST);
         drop(Self::pipeline_with(
             device,
             &self.layout,

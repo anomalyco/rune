@@ -2,11 +2,15 @@
 //! goldens. Bounds are in window points, transforms applied; names follow AccessKit's rules
 //! (a label, a label's value, or a button's text inside).
 
-use rune_a11y::{Action, Node, NodeId, Role, Toggled, TreeUpdate};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
+use rune_a11y::{Action, NodeId, Toggled, TreeUpdate};
+use rune_a11y::{Node, Role};
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 use serde_json::{Value, json};
 
 use crate::runtime::{HashMap, HashSet};
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(super) const ACTIONS: [(Action, &str); 17] = [
     (Action::Click, "click"), (Action::Focus, "focus"), (Action::ShowContextMenu, "context-menu"),
     (Action::CustomAction, "custom-action"),
@@ -17,8 +21,10 @@ pub(super) const ACTIONS: [(Action, &str); 17] = [
     (Action::SetScrollOffset, "set-scroll-offset"),
 ];
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn r1(v: f64) -> f64 { (v * 10.0).round() / 10.0 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 struct Tree<'a> {
     nodes: HashMap<u64, &'a Node>,
     focus: NodeId,
@@ -30,6 +36,7 @@ struct Tree<'a> {
 }
 
 /// `update` (a whole tree) as nested JSON from its root.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
     json_inner(update, runs, None)
 }
@@ -37,10 +44,12 @@ pub(crate) fn json(update: &TreeUpdate, runs: bool) -> Value {
 /// `update` as nested JSON for inspect/trace output, stripping sensitive text fields
 /// (`name`, `value`, `description`, `placeholder`, `url`, `selection`, `chars`) on every node
 /// in `secure` and its descendants while leaving live OS screen-reader trees untouched.
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 pub(crate) fn json_redacted(update: &TreeUpdate, runs: bool, secure: &HashSet<u64>) -> Value {
     json_inner(update, runs, Some(secure))
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn json_inner(update: &TreeUpdate, runs: bool, secure: Option<&HashSet<u64>>) -> Value {
     let nodes = update.nodes.iter().map(|(id, n)| (id.0, n)).collect();
     let tree = Tree { nodes, focus: update.focus, runs, secure };
@@ -48,10 +57,12 @@ fn json_inner(update: &TreeUpdate, runs: bool, secure: Option<&HashSet<u64>>) ->
     tree.node(root, [0.0, 0.0], true, false).unwrap_or(Value::Null)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 fn super_root(update: &TreeUpdate) -> NodeId {
     update.nodes.first().map_or(NodeId(1), |(id, _)| *id)
 }
 
+#[cfg(any(feature = "json", target_arch = "wasm32", test))]
 impl Tree<'_> {
     #[inline]
     fn is_secure(&self, id: NodeId) -> bool {
@@ -75,6 +86,7 @@ impl Tree<'_> {
             if n.role() != Role::Label && let Some(value) = n.value() { v["value"] = value.into(); }
             if let Some(d) = n.description() { v["description"] = d.into(); }
             if let Some(p) = n.placeholder() { v["placeholder"] = p.into(); }
+            if let Some(lang) = n.language().filter(|s| !s.is_empty()) { v["language"] = lang.into(); }
         }
         if n.numeric_value().is_some()
             || n.min_numeric_value().is_some()
@@ -253,33 +265,59 @@ impl Tree<'_> {
 
     /// The name a reader hears.
     fn name(&self, n: &Node) -> Option<String> {
-        if let Some(l) = n.label() { return Some(l.to_owned()); }
-        if n.role() == Role::Label { return n.value().map(str::to_owned); }
-        if !super::roles::named_by_accesskit(n.role()) { return None; }
-        let mut out = String::new();
-        let mut count = 0usize;
-        self.descendant_labels(n, &mut out, &mut count);
-        (count > 0).then_some(out)
+        computed_name(&self.nodes, n, self.secure)
     }
+}
 
-    fn descendant_labels(&self, n: &Node, out: &mut String, count: &mut usize) {
-        for c in n.children() {
-            if self.is_secure(*c) { continue; }
-            let Some(c) = self.nodes.get(&c.0) else { continue };
-            match c.role() {
-                Role::Label => if let Some(v) = c.value() {
-                    if *count > 0 { out.push(' '); }
-                    out.push_str(v);
-                    *count += 1;
-                },
-                Role::Image => if let Some(l) = c.label() {
-                    if *count > 0 { out.push(' '); }
-                    out.push_str(l);
-                    *count += 1;
-                },
-                Role::GenericContainer => self.descendant_labels(c, out, count),
-                _ => {}
-            }
+/// The accessible name a reader hears for `n`: explicit `label`, a `Label`'s `value`, or the
+/// visible descendant text/image labels for roles named by the AccessKit bridge.
+pub(super) fn computed_name(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+) -> Option<String> {
+    if let Some(l) = n.label() { return Some(l.to_owned()); }
+    if n.role() == Role::Label { return n.value().map(str::to_owned); }
+    if !super::roles::named_by_bridge(n.role()) { return None; }
+    visible_descendant_text(nodes, n, secure)
+}
+
+/// Concatenated visible descendant `Label` values and `Image` labels under `n`, traversing
+/// `GenericContainer` wrappers and skipping any node in `secure`.
+pub(super) fn visible_descendant_text(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    collect_descendant_labels(nodes, n, secure, &mut out, &mut count);
+    (count > 0).then_some(out)
+}
+
+fn collect_descendant_labels(
+    nodes: &HashMap<u64, &Node>,
+    n: &Node,
+    secure: Option<&HashSet<u64>>,
+    out: &mut String,
+    count: &mut usize,
+) {
+    for c in n.children() {
+        if secure.is_some_and(|s| s.contains(&c.0)) { continue; }
+        let Some(c) = nodes.get(&c.0) else { continue };
+        match c.role() {
+            Role::Label => if let Some(v) = c.value() {
+                if *count > 0 { out.push(' '); }
+                out.push_str(v);
+                *count += 1;
+            },
+            Role::Image => if let Some(l) = c.label() {
+                if *count > 0 { out.push(' '); }
+                out.push_str(l);
+                *count += 1;
+            },
+            Role::GenericContainer => collect_descendant_labels(nodes, c, secure, out, count),
+            _ => {}
         }
     }
 }

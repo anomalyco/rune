@@ -1,7 +1,7 @@
 //! Hysteresis and empty-atlas shrink passes for glyph atlas GPU pages.
 
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
-use super::Atlas;
+use super::GlyphAtlas;
 use super::{ATLAS_SIZE, ATLAS_START_ROWS, GPU_ATLAS_COPY_ON_SHRINK, Renderer, variant};
 
 impl Renderer {
@@ -18,21 +18,22 @@ impl Renderer {
         let Some(staging) = self.uploads.staging.clone() else { return false };
         let Some(device) = self.live_device_for_trim() else { return false };
         let shared_textures = rune_gpu::uses_shared_textures(&device);
-        if !GPU_ATLAS_COPY_ON_SHRINK && !shared_textures {
+        let allow_gpu_copy = GPU_ATLAS_COPY_ON_SHRINK && self.allow_atlas_t2t_copy;
+        if !allow_gpu_copy && !shared_textures {
             return false;
         }
-        let filled = self.uber.outlines().is_some();
         let mut rebind_page0 = false;
         let mut page_replaced = false;
         let mut copied = false;
 
         if let Some(&used0) = self.uploads.atlas_used_rows.first() {
             let target0 = used0.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            let can_gpu_copy = self.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
+            let can_gpu_copy = self.allow_atlas_t2t_copy
+                && self.atlas.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
             if self.atlas.height() >= target0.saturating_mul(4) && (can_gpu_copy || shared_textures) {
                 self.submit_fills();
                 if can_gpu_copy || used0 == 0 || rune_gpu::is_shared_texture_idle(&self.atlas) {
-                    let shrunk = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target0));
+                    let shrunk = rune_staging::OwnedTexture::from(self.new_atlas_texture(&device, target0));
                     if used0 == 0 {
                         self.atlas = shrunk;
                         self.uploads.set_atlas_page_state(0, (0, 0));
@@ -48,7 +49,8 @@ impl Renderer {
         for index in 0..self.atlas_pages.len() {
             let Some(&used) = self.uploads.atlas_used_rows.get(index + 1) else { continue };
             let target = used.next_power_of_two().clamp(ATLAS_START_ROWS, ATLAS_SIZE);
-            let can_gpu_copy = self.atlas_pages[index].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
+            let can_gpu_copy = self.allow_atlas_t2t_copy
+                && self.atlas_pages[index].0.usage().contains(rune_gpu::TextureUsages::COPY_SRC);
             if self.atlas_pages[index].0.height() >= target.saturating_mul(4)
                 && (can_gpu_copy || shared_textures)
             {
@@ -57,7 +59,7 @@ impl Renderer {
                     || used == 0
                     || rune_gpu::is_shared_texture_idle(&self.atlas_pages[index].0)
                 {
-                    let texture = rune_staging::OwnedTexture::from(Self::atlas_texture(&device, filled, target));
+                    let texture = rune_staging::OwnedTexture::from(self.new_atlas_texture(&device, target));
                     let ok = used == 0
                         || staging.try_copy_texture_rows(&self.atlas_pages[index].0, &texture, used);
                     if ok {
@@ -113,8 +115,8 @@ impl Renderer {
     /// pending fills (such as after `RuntimeCore::release_hidden` on `wasm32` tab hide).
     /// Preserves `uploads.atlas_resets` so the next `prepare` still observes the atlas reset.
     #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
-    pub fn shrink_empty_glyph_atlas(&mut self, atlas: &Atlas) -> bool {
-        if atlas.page_rows(0) != 0 || !atlas.pages.is_empty() || atlas.has_pending_fills() {
+    pub fn shrink_empty_glyph_atlas(&mut self, atlas: &dyn GlyphAtlas) -> bool {
+        if atlas.page_rows(0) != 0 || atlas.overflow_page_count() != 0 || atlas.has_pending_fills() {
             return false;
         }
         let atlas_reset = self.uploads.atlas_resets != atlas.resets();
@@ -131,7 +133,6 @@ impl Renderer {
         let Some(device) = self.live_device_for_trim() else {
             return false;
         };
-        let filled = self.uber.outlines().is_some();
         self.submit_fills();
         // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
         // `pose.glyph_binds` can never retain a dropped overflow page texture.
@@ -146,7 +147,7 @@ impl Renderer {
             }
         }
         if shrink_page0 {
-            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS).into();
+            self.atlas = self.new_atlas_texture(&device, ATLAS_START_ROWS).into();
             self.uploads.atlas_external_rows.clear();
             self.rebind_all(&device);
             self.rebind_spare_targets_for_shrink(&device);

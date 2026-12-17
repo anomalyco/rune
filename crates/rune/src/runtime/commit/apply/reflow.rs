@@ -50,7 +50,7 @@ impl RuntimeCore {
         // A full-width rule can sit between adjacent rows.
         if source + 1 == row && !nodes[source].has_text() { source = aligned(source)?; }
 
-        let path = &mut self.commit.memo.path_scratch;
+        let path = &mut self.commit.memo_reuse.path_scratch;
         path.clear();
         path.push_str(nodes[source].path.as_str());
         element_path::push_segment(path, Some(key), 0);
@@ -112,7 +112,7 @@ impl RuntimeCore {
         self.scene.store_mut().mark_reflow(node.id, prop::FRAME);
     }
 
-    pub(super) fn track_reflow_text(&mut self, nodes: &[Node], i: usize, old: Option<usize>, reflowing: bool, was: Option<MRect>) {
+    pub(super) fn track_reflow_text(&mut self, nodes: &[Node], i: usize, old: Option<usize>, reflowing: bool, was: Option<MRect>, departing_glides: &tracks::DepartingGlides) {
         let n = &nodes[i];
         let Some(spec) = n.text_spec().filter(|s| s.wrap) else { return };
         if !self.scene.store().is_animating(n.id, prop::FRAME) { return; }
@@ -136,7 +136,7 @@ impl RuntimeCore {
             self.motion.reflow_widths.insert(n.id, state);
         }
         if n.vis.glide_wrap || incoming {
-            self.motion.track_wrap(n, old, frame, self.env.scale, incoming);
+            self.motion.track_wrap(n, old, frame, self.env.scale, incoming, departing_glides);
             if joined && !incoming && self.motion.wrap_glides.contains_key(&n.id) {
                 self.motion.reflow_widths.insert(n.id, state);
             }

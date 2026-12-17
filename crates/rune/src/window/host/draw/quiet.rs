@@ -294,6 +294,11 @@ pub(super) fn settle_unchanged_core(
 }
 
 impl WindowFrame<'_> {
+    /// Skips an untouched `DisplayTick` when an armed `PoseOnly` or idle compositor frame has no work.
+    pub(super) fn try_skip_idle_armed_pose_tick(&mut self, lg: crate::window::surface::LoopGate, urgent: bool, comp_own: bool, srgb_ok: bool, vclock: bool) -> bool {
+        self.try_skip_idle_gesture_display_tick(lg, urgent, comp_own, srgb_ok, vclock)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn select_quiet_or_draw(
         &mut self,
@@ -528,7 +533,7 @@ impl WindowFrame<'_> {
         if !l.surface_ok || surface.swap == 0 || !self.may_skip_native_present(l) {
             return false;
         }
-        #[cfg(x11)]
+        #[cfg(any(x11, target_os = "windows"))]
         if l.has_pending_surface_resize() {
             return false;
         }
@@ -596,16 +601,16 @@ impl WindowFrame<'_> {
         let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
         gpu_telemetry::drain_display_link_gate_skips(self.host);
         gpu_telemetry::drain_macos_present_time_if_observed(self.host);
+        let quiet_tick = self.state.quiet_tick.is_active();
+        let gesture_active = quiet_tick && self.gesture_keeps_pacing_active(now);
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.from_display_tick {
             l.redraw_step(RedrawEvent::DrewOutsidePaint);
         }
-        let quiet_tick = self.state.quiet_tick.is_active();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if quiet_tick { l.unclaim_pacing(); }
         let (next_tick, surface_swap) = (l.next_tick(now).filter(|_| !self.state.hidden), l.swap_generation());
-        let gesture_active = quiet_tick && self.host.app.rt().wheel_gesture_active();
         let (action, settled_idle) = settle_unchanged_core(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
             window_moving, next_tick, gesture_active, trace_frames, self.state.hidden,
@@ -637,11 +642,12 @@ impl WindowFrame<'_> {
                 false
             }
         };
-        #[cfg(not(target_os = "macos"))]
-        let _ = settled_idle;
-        #[cfg(target_os = "macos")]
         if settled_idle {
+            #[cfg(target_os = "macos")]
             self.settle_drawable_count_idle();
+            if let Some((_, renderer)) = self.host.gpu.as_mut() {
+                renderer.core.trim_unused_surfaces();
+            }
         }
         if let Some(l) = self.host.win.as_ref() {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));

@@ -147,7 +147,7 @@ fn system_dll_cache_releases_lock_across_load_and_frees_racing_duplicate() {
 
 #[cfg(target_os = "windows")]
 mod win32 {
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use crate::win_com::DXGI_FORMAT_B8G8R8A8_UNORM;
 
     use super::super::{
         create_d3d11_device_for_luid, create_shared_fence, create_shared_render_target,
@@ -168,9 +168,9 @@ mod win32 {
 
     #[test]
     fn shared_fence_and_render_target_round_trip_on_adapter() {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::DX12;
-        let instance = wgpu::Instance::new(desc);
+        let mut desc = crate::InstanceDescriptor::new_without_display_handle();
+        desc.backends = crate::Backends::DX12;
+        let instance = crate::Instance::new(desc);
         let pick = match crate::pick::pick(&instance, None, false) {
             Ok(pick) => pick,
             Err(err) => {
@@ -181,7 +181,7 @@ mod win32 {
             }
         };
         let (device, _queue) =
-            rune_core::task::block_on(pick.adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            rune_core::task::block_on(pick.adapter.request_device(&crate::DeviceDescriptor::default()))
                 .expect("d3d12 device");
         let (d3d12, luid) = d3d12_device_luid(&device).expect("d3d12 device and luid");
         let d3d11 = create_d3d11_device_for_luid(luid, false, false).expect("d3d11 device");

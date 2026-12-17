@@ -1,4 +1,4 @@
-use parley::layout::Affinity;
+use crate::Affinity;
 use rune_core::color::Color;
 
 use super::*;
@@ -37,7 +37,7 @@ fn by_line_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> T
         redacted: false, masked_display: false,
         by_line: true,
         by_paragraph: true,
-        dir: TextDir::Fixed(Flow::Ltr),
+        dir: TextDir::Fixed(Flow::Ltr), language: None,
     }
 }
 
@@ -104,9 +104,8 @@ fn assert_flows_identical(
         "paragraph count"
     );
     for (i, (gp, wp)) in got_pl
-        .paragraphs
-        .iter()
-        .zip(want_pl.paragraphs.iter())
+        .resolved_paragraphs()
+        .zip(want_pl.resolved_paragraphs())
         .enumerate()
     {
         assert_eq!(

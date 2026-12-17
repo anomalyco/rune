@@ -253,7 +253,7 @@ fn sound_with_a_lot_to_catch_up_on_never_holds_the_pictures_back() {
 /// went back, the duration and the seconds a picture lasts.
 fn land_at_the_duration() -> (Vec<f64>, u32, f64, f64) {
     // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
     let lib = mf::library().unwrap();
     let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
@@ -292,7 +292,7 @@ fn a_seek_to_a_real_clips_duration_lands_on_its_last_picture() {
 #[test]
 fn a_real_clips_sound_reads_a_second_ahead_of_its_pictures_stream_by_stream() {
     // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::enter();
     // 60 pictures a second with AAC sound.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let lib = mf::library().unwrap();
@@ -320,7 +320,7 @@ fn a_real_clips_sound_reads_a_second_ahead_of_its_pictures_stream_by_stream() {
 #[test]
 fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let job = Job {
         source: MediaSource::File(path),
@@ -342,7 +342,7 @@ fn a_muted_clip_keeps_its_audio_stream_selected_and_with_no_sound_output() {
     assert!(d.audio.is_open(), "muted clip deselected its audio stream");
     // SAFETY: plain selection query on this thread's reader.
     let selected = unsafe { d.reader.raw().GetStreamSelection(audio) }.unwrap();
-    assert!(selected.as_bool(), "Media Foundation audio stream was deselected while muted");
+    assert!(selected, "Media Foundation audio stream was deselected while muted");
 }
 
 #[test]
@@ -434,7 +434,7 @@ fn layer_due_follows_nudged_clock_at_same_rate_and_stops_on_pause_or_rate_change
 #[test]
 fn a_real_clip_unmuted_mid_clip_reads_audio_at_playback_position_without_seeking_video() {
     // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let lib = mf::library().unwrap();
     let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
@@ -483,7 +483,7 @@ fn a_real_clip_unmuted_mid_clip_reads_audio_at_playback_position_without_seeking
 #[test]
 fn a_real_clip_keyframe_seek_lands_on_the_first_decoded_frame_without_skipping_forward() {
     // SAFETY: COM on this test's thread for the reader; left initialised, as the thread may open more.
-    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok();
+    let _com = ComGuard::enter();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/rune.mp4");
     let lib = mf::library().unwrap();
     let source = lib.resolve(&mf::Target::from_source(&MediaSource::File(path)).unwrap()).unwrap();
@@ -603,8 +603,7 @@ fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
                 steps[id].store(st, Ordering::Release);
                 last_ms[id].store(started.elapsed().as_millis() as u64, Ordering::Release);
             };
-            // SAFETY: MTA COM for this worker thread; matched on exit after all COM objects drop.
-            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            let _com = ComGuard::enter();
             let result = (|| -> Result<(), String> {
                 mark(1, 0);
                 let lib = mf::library()?;
@@ -639,10 +638,7 @@ fn parallel_cpu_readers_seeking_repeatedly_complete_within_timeout() {
                 drop(opened);
                 Ok(())
             })();
-            if com {
-                // SAFETY: matches `CoInitializeEx` above after `opened` dropped.
-                unsafe { CoUninitialize() };
-            }
+            drop(_com);
             mark(7, steps[id].load(Ordering::Acquire) + 1);
             // The receiver may have already timed out and dropped.
             tx.send((id, result)).ok();

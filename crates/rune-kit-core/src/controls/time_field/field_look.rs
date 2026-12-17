@@ -23,7 +23,7 @@ macro_rules! field_look_setters {
         text_style(style: TextStyle) style = Some(style)); };
     (@height) => { field_look_setters!(@set
         /// Overrides the box height in points (clamped to at least one point).
-        height(points: f32) height = Some(points.max(1.0))); };
+        height(points: f32) height = crate::controls::finite_pos(points)); };
     (@width) => { field_look_setters!(@set
         /// Width in points; pass `None` to fill the parent (such as a [`crate::Field`]).
         width(width: Option<f32>) width = width); };

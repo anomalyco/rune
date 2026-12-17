@@ -284,7 +284,7 @@ fn settled_splice_ime_preedit_and_commit_large_doc_zero_scans() {
     let doc_pre2 = splice_str(&doc0, edit_at, edit_at, "に");
     let doc_commit = splice_str(&doc0, edit_at, edit_at, "日");
 
-    let model = 7605_001u64;
+    let model = 7_605_001_u64;
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
     let h_pre1 = keying::fx_hash_bytes(doc_pre1.as_bytes());
     let h_pre2 = keying::fx_hash_bytes(doc_pre2.as_bytes());
@@ -352,7 +352,7 @@ fn waiting_to_settled_splice_transition_seeds_cost_units_in_o1() {
     assert_eq!(waiting_indices.len(), 1, "expected exactly one remaining waiting paragraph");
     let w_idx = waiting_indices[0];
     assert_eq!(pl.paragraphs[w_idx].lines, 1, "remaining waiting paragraph must be single-line");
-    let w_end = pl.paragraphs[w_idx].end_byte();
+    let w_end = pl.paragraph(w_idx).unwrap().end_byte();
 
     let doc1 = splice_str(&doc0, w_end, w_end, " settled");
     let _ = types::take_cache_cost_scans();
@@ -468,7 +468,7 @@ fn settled_splice_fallback_soundness_blanks_shared_cow_fractional_and_slru_gauge
     let cpl0 = settle(&mut ts_cow, cpl0_raw);
     let snap = cpl0.clone();
     let snap_cost = snap.cache_cost_parts_uncounted().0;
-    let snap_p40 = (snap.paragraphs[40].start, snap.paragraphs[40].end, snap.paragraphs[40].y.to_bits());
+    let snap_p40 = { let p40 = snap.paragraph(40).unwrap(); (p40.start, p40.end, p40.y.to_bits()) };
     let cdoc1 = splice_str(&cdoc0, cranges[20].0 + 4, cranges[20].0 + 4, "A");
     let cpl1 = relayout_owned(&mut ts_cow, &editor_input(&cdoc1, &[], style), scale, max_w, cpl0, "cow-edit-1");
     assert_o1_cost_exact(&cpl1, "cow-edit-1");
@@ -479,7 +479,7 @@ fn settled_splice_fallback_soundness_blanks_shared_cow_fractional_and_slru_gauge
     assert_eq!(cpl2.cache_cost_fast(), cold_settled(&cdoc2, style, scale, max_w).cache_cost(), "cow-edit-2 cold parity");
     assert_eq!(snap.cache_cost_parts_uncounted().0, snap_cost, "held snapshot cost must stay immutable");
     assert_eq!(
-        (snap.paragraphs[40].start, snap.paragraphs[40].end, snap.paragraphs[40].y.to_bits()),
+        { let p40 = snap.paragraph(40).unwrap(); (p40.start, p40.end, p40.y.to_bits()) },
         snap_p40,
         "held snapshot paragraph geometry must stay immutable",
     );

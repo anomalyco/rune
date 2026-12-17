@@ -4,12 +4,12 @@
 // Derived from Skia and `tiny-skia-path` under the BSD-3-Clause license;
 // see `crates/rune-svg/LICENSE-BSD-3-CLAUSE`.
 
-//! Scalar helpers, safe normalized float wrappers, and `zeno::{Point, Transform}` math matching
+//! Scalar helpers, safe normalized float wrappers, and `crate::geom::{Point, Transform}` math matching
 //! Skia's conventions.
 
 use std::cmp::Ordering;
 
-use zeno::{Point, Transform};
+use crate::geom::{Point, Transform};
 
 pub use super::bezier::{
     chop_cubic_at2, chop_quad_at, eval_cubic_pos_at, eval_cubic_tangent_at, eval_quad_at,

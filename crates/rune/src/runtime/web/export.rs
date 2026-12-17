@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use taffy::style::{CompactLength, Display, Position, Style};
 
 use super::*;
 use crate::a11y::roles;
@@ -31,9 +30,7 @@ pub(crate) use snapshot::{BODY_MARK, CSS_MARK};
 pub(crate) use snapshot::static_html_snapshot_hook_registered;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test))]
 pub(crate) use snapshot::fill_template;
-pub(crate) use snapshot::{
-    StaticHtmlReadFn, dispatch_static_html_snapshot, register_static_html_snapshot,
-};
+pub(crate) use snapshot::{StaticHtmlReadFn, dispatch_static_html_snapshot};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +132,7 @@ impl RuntimeCore {
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn export_stage_nodes(&self) -> Vec<ExportNode> {
         self.export_subtree_with_options(self.app_root(), true, None, 0)
             .expect("unbounded export cannot exceed byte limit")
@@ -166,14 +164,14 @@ impl RuntimeCore {
     /// Whether inert node `i` is an in-flow element that occupies space in the exported frame.
     fn inert_spacer_occupies_flow(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        let style = self.commit.layout.style(n.taffy).to_style();
-        if matches!(style.display, Display::None)
-            || matches!(style.position, Position::Absolute | Position::Fixed)
+        let style = self.commit.layout.style(n.taffy);
+        if matches!(style.display(), Display::None)
+            || matches!(style.position(), Position::Absolute | Position::Fixed)
         {
             return false;
         }
         let [x0, y0, x1, y1] = n.target;
-        (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(&style)
+        (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(style.margin())
     }
 
     /// Whether inert subtree `i..end` is a layout-only spacer occupying in-flow flex/grid space
@@ -488,7 +486,7 @@ impl RuntimeCore {
         if !n.a11y.hidden && let Some(rd) = self.a11y_role_description(i) {
             let implicit_role = !matches!(tag, "div" | "span");
             if !implicit_role && !has_aria_role {
-                let extra_role = if n.role() == "group" && n.a11y.explicit_group {
+                let extra_role = if n.role() == "group" && n.explicit_group() {
                     Some("group")
                 } else if n.role() == "button" {
                     Some("button")
@@ -626,12 +624,12 @@ fn positive_len(raw: CompactLength) -> bool {
         && raw.value() > 0.0
 }
 
-fn has_positive_margin(style: &Style) -> bool {
+fn has_positive_margin(margin: Rect<LengthPercentageAuto>) -> bool {
     [
-        style.margin.left.into_raw(),
-        style.margin.right.into_raw(),
-        style.margin.top.into_raw(),
-        style.margin.bottom.into_raw(),
+        margin.left.into_raw(),
+        margin.right.into_raw(),
+        margin.top.into_raw(),
+        margin.bottom.into_raw(),
     ]
     .into_iter()
     .any(positive_len)
@@ -643,7 +641,7 @@ fn is_layout_only_node(n: &Node) -> bool {
         && n.text().is_none()
         && n.native_view.is_none()
         && matches!(n.role(), "group" | "none" | "presentation")
-        && !n.a11y.explicit_group
+        && !n.explicit_group()
         && n.label.as_deref().is_none_or(|s| s.trim().is_empty())
         && n.a11y.more.as_deref().is_none_or(|m| m.href.is_none())
         && n.vis.cold.get().is_none_or(|c| {

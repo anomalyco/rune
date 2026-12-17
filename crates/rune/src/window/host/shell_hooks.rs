@@ -1,0 +1,311 @@
+//! Lazy `OnceLock` hook table decoupling `crate::window` from desktop-shell lifecycle modules.
+//!
+//! Desktop window modules (`event_loop`, `handler/lifecycle`, `app_events/exit`, `displays/watch`,
+//! `handle`, `startup`, `cpu_first/frame_host/setup`, `host/create`, and `host/lifecycle/close`)
+//! call through [`WindowShellHooks`] instead of calling `tray`, `handoff`, `desktop_pointer`,
+//! `power::PowerWatch`, `open_url::instance`, `taskbar`, or
+//! `system_material::windows::set_policy_waker` directly. While `window` and those shell modules
+//! live in the same crate, the first call lazily invokes
+//! `crate::open_url::instance::ensure_window_shell_hooks()`; once `rune-shell` splits out above
+//! `rune-host`, the shell crate calls [`register`] directly (or leaves the table unregistered for
+//! lean builds).
+//!
+//! Placed under `window/host/` (desktop-only, keeping `wasm32`, `android`, and `ios` untouched and
+//! keeping `crates/rune/src/window/` at its 40-file breadth ceiling) and mounted as
+//! `crate::window::shell_hooks`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::{Arc, OnceLock};
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use crate::window::taskbar_types::Taskbar;
+use crate::window::{AnyHost, WakeEvent};
+use winit::event_loop::EventLoopProxy;
+
+/// Type-erased event-loop power and session-lock watcher backed by `crate::power::PowerWatch`.
+#[cfg(feature = "desktop-shell")]
+pub(crate) trait PowerWatcher {
+    fn sync(&mut self, hosts: &[Option<Box<dyn AnyHost>>], proxy: &EventLoopProxy<WakeEvent>);
+    fn shutdown(&mut self);
+}
+
+/// Owned slot holding the lazily-constructed platform power watcher inside `Windows`.
+#[derive(Default)]
+pub(crate) struct PowerWatch {
+    #[cfg(feature = "desktop-shell")]
+    inner: Option<Box<dyn PowerWatcher>>,
+}
+
+impl PowerWatch {
+    /// Starts the platform watcher once any live host registers `App::on_power`, or tears it down
+    /// when no live host remains that listens for power events.
+    pub(crate) fn sync(
+        &mut self,
+        hosts: &[Option<Box<dyn AnyHost>>],
+        proxy: &EventLoopProxy<WakeEvent>,
+    ) {
+        #[cfg(feature = "desktop-shell")]
+        {
+            let inner = match self.inner.as_mut() {
+                Some(inner) => inner,
+                None => {
+                    if !hosts
+                        .iter()
+                        .flatten()
+                        .any(|h| !h.finished() && h.has_power_hook())
+                    {
+                        return;
+                    }
+                    let Some(hooks) = get() else {
+                        return;
+                    };
+                    self.inner.insert((hooks.new_power_watch)())
+                }
+            };
+            inner.sync(hosts, proxy);
+        }
+        #[cfg(not(feature = "desktop-shell"))]
+        let _ = (hosts, proxy);
+    }
+
+    /// Tears down the platform watcher before the event loop closes.
+    pub(crate) fn shutdown(&mut self) {
+        #[cfg(feature = "desktop-shell")]
+        if let Some(inner) = self.inner.as_mut() {
+            inner.shutdown();
+        }
+    }
+}
+
+/// Guard holding the native desktop event loop's active pointer-observation lifetime.
+///
+/// Dropping this guard invokes [`desktop_pointer_shutdown`] so OS monitors and hook threads always
+/// tear down on normal exit, early error return, or panic unwind.
+#[must_use = "hold DesktopPointerRunningGuard for the duration of EventLoop::run_app"]
+pub(crate) struct DesktopPointerRunningGuard;
+
+impl Drop for DesktopPointerRunningGuard {
+    fn drop(&mut self) {
+        desktop_pointer_shutdown();
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(crate) type RelaunchCallback = Box<dyn Fn() -> bool + Send + 'static>;
+
+/// Non-generic callbacks supplied by desktop-shell modules (or a future `rune-shell` crate).
+pub(crate) struct WindowShellHooks {
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) tray_remove_all: fn(),
+
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) handoff_drain_prev_pid_asn: fn(),
+
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) desktop_pointer_enter_running: fn(bool, Arc<dyn Fn() -> bool + Send + Sync>),
+
+    // Reserved for `window/handler.rs` (outside this prep PR's file fence) so the full
+    // `desktop_pointer` lifecycle hook surface is registered together.
+    #[cfg(feature = "desktop-shell")]
+    #[allow(dead_code)]
+    pub(crate) desktop_pointer_drain: fn(),
+
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) desktop_pointer_shutdown: fn(),
+
+    #[cfg(all(feature = "desktop-shell", target_os = "linux", x11))]
+    pub(crate) desktop_pointer_has_active_subscribers: fn() -> bool,
+
+    #[cfg(feature = "desktop-shell")]
+    pub(crate) new_power_watch: fn() -> Box<dyn PowerWatcher>,
+
+    pub(crate) instance_start_dbus: fn(bool),
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(crate) instance_on_relaunch: fn(RelaunchCallback),
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(crate) instance_launches_waiting: fn() -> bool,
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(crate) instance_served: fn(),
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(crate) instance_exited: fn(),
+
+    #[cfg(all(
+        feature = "desktop-shell",
+        any(target_os = "windows", target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) taskbar_apply_to_window: fn(&winit::window::Window, Taskbar),
+
+    #[cfg(all(
+        feature = "desktop-shell",
+        any(target_os = "macos", target_os = "linux")
+    ))]
+    pub(crate) taskbar_remove_window: fn(&winit::window::Window),
+
+    #[cfg(all(feature = "desktop-shell", target_os = "linux"))]
+    pub(crate) taskbar_register_window_app_id: fn(u64, &str),
+
+    #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+    pub(crate) system_material_set_policy_waker: fn(crate::Waker),
+}
+
+static HOOKS: OnceLock<WindowShellHooks> = OnceLock::new();
+
+/// Registers the window shell callback table. The first registration wins.
+pub(crate) fn register(hooks: WindowShellHooks) {
+    HOOKS.get_or_init(|| hooks);
+}
+
+#[inline]
+fn get() -> Option<&'static WindowShellHooks> {
+    if let Some(hooks) = HOOKS.get() {
+        return Some(hooks);
+    }
+    register_default()
+}
+
+#[cold]
+#[inline(never)]
+fn register_default() -> Option<&'static WindowShellHooks> {
+    crate::open_url::instance::ensure_window_shell_hooks();
+    HOOKS.get()
+}
+
+#[inline]
+pub(crate) fn tray_remove_all() {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.tray_remove_all)();
+    }
+}
+
+#[inline]
+pub(crate) fn handoff_drain_prev_pid_asn() {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.handoff_drain_prev_pid_asn)();
+    }
+}
+
+#[inline]
+pub(crate) fn desktop_pointer_enter_running(
+    wayland_loop: bool,
+    send_wake: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> DesktopPointerRunningGuard {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.desktop_pointer_enter_running)(wayland_loop, send_wake);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = (wayland_loop, send_wake);
+    DesktopPointerRunningGuard
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn desktop_pointer_drain() {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.desktop_pointer_drain)();
+    }
+}
+
+#[inline]
+pub(crate) fn desktop_pointer_shutdown() {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.desktop_pointer_shutdown)();
+    }
+}
+
+#[cfg(all(target_os = "linux", x11))]
+#[inline]
+pub(crate) fn desktop_pointer_has_active_subscribers() -> bool {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        return (hooks.desktop_pointer_has_active_subscribers)();
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn instance_start_dbus(enabled: bool) {
+    if let Some(hooks) = get() {
+        (hooks.instance_start_dbus)(enabled);
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[inline]
+pub(crate) fn instance_on_relaunch(relaunch: impl Fn() -> bool + Send + 'static) {
+    if let Some(hooks) = get() {
+        (hooks.instance_on_relaunch)(Box::new(relaunch));
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[inline]
+pub(crate) fn instance_launches_waiting() -> bool {
+    get().is_some_and(|hooks| (hooks.instance_launches_waiting)())
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[inline]
+pub(crate) fn instance_served() {
+    if let Some(hooks) = get() {
+        (hooks.instance_served)();
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[inline]
+pub(crate) fn instance_exited() {
+    if let Some(hooks) = get() {
+        (hooks.instance_exited)();
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+#[inline]
+pub(crate) fn taskbar_apply_to_window(window: &winit::window::Window, state: Taskbar) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.taskbar_apply_to_window)(window, state);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = (window, state);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[inline]
+pub(crate) fn taskbar_remove_window(window: &winit::window::Window) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.taskbar_remove_window)(window);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = window;
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn taskbar_register_window_app_id(window_id: u64, app_id: &str) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(hooks) = get() {
+        (hooks.taskbar_register_window_app_id)(window_id, app_id);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = (window_id, app_id);
+}
+
+#[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+#[inline]
+pub(crate) fn system_material_set_policy_waker(waker: crate::Waker) {
+    if let Some(hooks) = get() {
+        (hooks.system_material_set_policy_waker)(waker);
+    }
+}

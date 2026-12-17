@@ -31,13 +31,14 @@ pub(in crate::runtime) enum WebWheelClaim {
 pub(crate) struct ScrollTables {
     /// Each node's sticky shift `[dx, dy]` this frame (points), while `has_sticky`.
     pub(in crate::runtime) stuck: Vec<[f32; 2]>,
+    pub(in crate::runtime) sticky_nodes: super::sticky::StickyIndex,
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
     pub(in crate::runtime) sticky_frame: crate::runtime::paint::inh::StickyFrameTable,
-    /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
-    /// with the paint clip top the header keeps.
-    pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
+    /// Containers whose scrolled children fade beside/below stuck siblings (`ScrollFade::below_sticky`),
+    /// with the pre-band paint clip edges those stuck children keep.
+    pub(in crate::runtime) sticky_bands: Vec<super::edge::StickyBand>,
     /// Actual section height lost when a fold retargets shut, keyed by (fold, section).
     pub(in crate::runtime) fold_sections: HashMap<(NodeId, NodeId), f32>,
     pub(crate) scrolls: HashMap<NodeId, ScrollState>,
@@ -70,6 +71,8 @@ pub(crate) struct ScrollTables {
     /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
     /// storing `(viewport_id, stop_offset)` for pre-paint virtual mount & re-anchoring.
     pub(in crate::runtime) stop_reanchor: Vec<(NodeId, f64)>,
+    /// Outer-frame ID (`FrameState::last_outer_frame_id`) stamped on any scroll motion or landing.
+    pub(in crate::runtime) scroll_motion_frame: u64,
 }
 
 impl ScrollTables {
@@ -79,6 +82,7 @@ impl ScrollTables {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             stuck: Vec::new(),
+            sticky_nodes: Default::default(),
             sticky_frame: crate::runtime::paint::inh::StickyFrameTable::new(),
             sticky_bands: Vec::new(),
             fold_sections: HashMap::default(),
@@ -95,6 +99,7 @@ impl ScrollTables {
             web_wheel_claim: None,
             snap_scratch: Default::default(),
             stop_reanchor: Vec::new(),
+            scroll_motion_frame: 0,
         }
     }
 
@@ -644,15 +649,11 @@ impl RuntimeCore {
             tx.cold_mut().scroll_to.extend(pending_reveals);
         }
         let snaps = tx.commit.snaps();
-        let Some(cold) = tx.cold.as_deref_mut().filter(|cold| cold.scrolls()) else {
-            // No request: only the caret to follow, if that.
-            if follow {
-                self.drop_caret_scroll_holds();
-                self.step_scroll(0.0);
-                self.follow_caret(app);
-            }
+        if !tx.cold().is_some_and(|cold| cold.scrolls()) {
+            self.finish_caret_scroll(app, follow, None);
             return;
-        };
+        }
+        let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         let destination = !cold.scroll_bottom.is_empty() || !cold.scroll_pages.is_empty() || !cold.scroll_offsets.is_empty() || !cold.scroll_flings.is_empty();
         if !cold.scroll_stops.is_empty() { self.stop_scrolls(std::mem::take(&mut cold.scroll_stops)); }
         let released = if cold.scroll_releases.is_empty() {
@@ -661,16 +662,18 @@ impl RuntimeCore {
             let keys = std::mem::take(&mut cold.scroll_releases);
             self.release_stick_bottoms(&keys)
         };
-        if cold.scroll_to.is_empty() && !destination && !follow { return; }
+        if cold.scroll_to.is_empty() && !destination && !follow && self.edit.reflow_caret.is_none() { return; }
         if destination || cold.scroll_to.iter().any(|r| !r.unless_visible) {
             self.drop_scroll_holds();
         } else if follow {
             self.drop_caret_scroll_holds();
         }
-        for r in cold.scroll_to.drain(..) { self.reveal_row(app, &r, snaps, &released); }
-        if !destination && !follow { return; }
-        self.step_scroll(0.0);
-        if follow { self.follow_caret(app); }
+        let reveals = std::mem::take(&mut cold.scroll_to);
+        if !reveals.is_empty() && self.edit.reflow_caret.is_some() { self.note_reflow_scroll_reveals(&reveals); }
+        for r in reveals { self.reveal_row(app, &r, snaps, &released); }
+        if !destination && !follow && self.edit.reflow_caret.is_none() { return; }
+        self.finish_caret_scroll(app, follow, Some(&*tx));
+        let cold = tx.cold.as_deref_mut().expect("scrolls checked");
         if snaps {
             for (_, animated) in &mut cold.scroll_bottom { *animated = false; }
             for r in &mut cold.scroll_offsets { r.glide = None; }

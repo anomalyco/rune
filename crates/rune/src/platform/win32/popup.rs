@@ -25,7 +25,7 @@ mod win32_tests;
 use std::rc::Rc;
 
 use rune_core::fx::FxHashMap;
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 
 use crate::WindowHandle;
 use crate::machine::Effects;

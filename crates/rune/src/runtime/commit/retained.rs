@@ -126,6 +126,7 @@ impl Measurement<'_> {
         let mut extra_edr_read = false;
         let mut extra_shader_reads = Vec::new();
         let mut extra_network_read = false;
+        let mut extra_shortcuts_inhibit_read = false;
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -190,6 +191,7 @@ impl Measurement<'_> {
                         cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
                     }
                     extra_network_read |= child_cx.network_status_read.get();
+                    extra_shortcuts_inhibit_read |= child_cx.shortcuts_inhibit_status_read.get();
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -227,7 +229,7 @@ impl Measurement<'_> {
         if let Some(reason) = fallback {
             let (memo, _) = memo_guard.finish();
             drop(view_time);
-            *self.memo = memo;
+            self.restore_memo(memo);
             self.retained.note_fallback(reason);
             return SpliceOutcome::Fallback;
         }
@@ -279,7 +281,7 @@ impl Measurement<'_> {
             if let Err(reason) = win_res {
                 let (memo, _) = memo_guard.finish();
                 drop(view_time);
-                *self.memo = memo;
+                self.restore_memo(memo);
                 if let Some(cp) = self.splice_undo.take() {
                     cp.rollback_measurement(&mut self);
                 }
@@ -290,18 +292,19 @@ impl Measurement<'_> {
 
         let (memo, replayed) = memo_guard.finish();
         drop(view_time);
-        *self.memo = memo;
+        self.restore_memo(memo);
         self.caret_read |= extra_caret_read || replayed.caret;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
         for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= extra_network_read || replayed.network_status;
+        self.shortcuts_inhibit_status_read |= extra_shortcuts_inhibit_read || replayed.shortcuts_inhibit_status;
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
 
-        let mut on_spine = std::mem::take(&mut self.memo.remount_spine);
+        let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
         on_spine.resize(old_len, false);
         for plan in &plans {
@@ -329,13 +332,13 @@ impl Measurement<'_> {
         let mut nodes = std::mem::take(self.spare_nodes);
         nodes.clear();
         types::reserve_quarter_octave(&mut nodes, old_len.max(32));
-        let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+        let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
         reused.clear();
-        let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+        let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
         path_buf.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo.remount_old_to_new);
+        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
         old_to_new.clear();
         old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
@@ -523,16 +526,16 @@ impl Measurement<'_> {
         }
 
         on_spine.clear();
-        self.memo.remount_spine = on_spine;
+        self.memo_reuse.remount_spine = on_spine;
         old_to_new.clear();
-        self.memo.remount_old_to_new = old_to_new;
+        self.memo_reuse.remount_old_to_new = old_to_new;
         path_buf.clear();
-        self.memo.path_scratch = path_buf;
+        self.memo_reuse.path_scratch = path_buf;
 
         taffy.finish_flatten();
         if let Some(reason) = post_flatten_blocker {
             mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -541,8 +544,8 @@ impl Measurement<'_> {
             *self.spare_nodes = nodes;
             pending.clear();
             reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             *self.layout = taffy;
             if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
@@ -604,7 +607,10 @@ impl Measurement<'_> {
                     && arr_close(self.nodes[oi].target, nodes[ni].target)
             });
         }
-        if bounds_ok && (!self.virtuals.is_empty() || !self.virtual_items.is_empty()) {
+        if crate::el::used::USED_VIRTUAL.load(std::sync::atomic::Ordering::Relaxed)
+            && bounds_ok
+            && (!self.virtuals.is_empty() || !self.virtual_items.is_empty())
+        {
             let in_dirty = |p: &str| plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
             let dirty_retry = any_dirty_virtual
                 && self.measure_virtuals_matching(&nodes, tx.commit.pins_bottom(), Some(tx), in_dirty);
@@ -618,7 +624,7 @@ impl Measurement<'_> {
             if can_subtree {
                 mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
             }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
             self.node_index.rebuild(self.nodes.len());
             for (i, n) in self.nodes.iter().enumerate() {
                 self.node_index.insert(n.id, i);
@@ -627,8 +633,8 @@ impl Measurement<'_> {
             *self.spare_nodes = nodes;
             pending.clear();
             reused.clear();
-            self.memo.pending_scratch = pending;
-            self.memo.reused_scratch = reused;
+            self.memo_reuse.pending_scratch = pending;
+            self.memo_reuse.reused_scratch = reused;
             *self.layout = layout;
             if let Some(cp) = self.splice_undo.take() {
                 cp.rollback_measurement(&mut self);
@@ -676,6 +682,7 @@ impl Measurement<'_> {
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
+            shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: None,
             view_wall_wake: None,
             app_drag_read: None,

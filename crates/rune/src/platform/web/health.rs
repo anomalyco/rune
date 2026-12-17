@@ -12,6 +12,8 @@ use crate::gpu::health::{ErrorLog, Note};
 extern "C" {
     #[wasm_bindgen(js_name = hasNavigatorGpu)]
     fn has_navigator_gpu_js() -> bool;
+    #[wasm_bindgen(js_name = isChromiumBrowser)]
+    fn is_chromium_browser_js(nav: &JsValue) -> bool;
     #[wasm_bindgen(js_name = gpuSummary)]
     fn gpu_summary(device: &JsValue) -> String;
     #[wasm_bindgen(js_name = isSoftwareDevice)]
@@ -67,6 +69,12 @@ extern "C" {
 /// Whether `navigator.gpu` is exposed on this page.
 pub(super) fn has_navigator_gpu() -> bool {
     has_navigator_gpu_js()
+}
+
+/// Whether the current browser runs Blink/Chromium (and therefore uses Chromium's multi-buffer
+/// `WebGPUSwapBufferProvider` pool).
+pub(super) fn is_chromium_browser() -> bool {
+    is_chromium_browser_js(&JsValue::UNDEFINED)
 }
 
 /// The JS `GPUDevice` under `device`; none on WebGL2.
@@ -169,6 +177,27 @@ pub(super) async fn probe_webgpu_canvas(
     Ok(super::web_math::WebGpuCanvasProfile { format_override, allow_copy_usage })
 }
 
+/// Extracts the captured error string from a settled `popScopes()` promise, suppressing
+/// `OperationError` / `AbortError` rejections raised when the `GPUDevice` is lost or destroyed
+/// so `device.lost` recovery runs instead of misfiring `Loss::SwapchainError`.
+fn pop_scope_outcome(outcome: Result<JsValue, JsValue>) -> Option<String> {
+    match outcome {
+        Ok(value) => value.as_string(),
+        Err(err) => {
+            let name = err
+                .is_object()
+                .then(|| js_sys::Reflect::get(&err, &JsValue::from_str("name")).ok())
+                .flatten()
+                .and_then(|v| v.as_string());
+            if matches!(name.as_deref(), Some("OperationError" | "AbortError")) {
+                None
+            } else {
+                Some(format!("{err:?}"))
+            }
+        }
+    }
+}
+
 /// Validation, out-of-memory and internal error scopes on the JS device.
 pub(crate) struct Scopes<'d>(&'d JsValue);
 
@@ -184,11 +213,7 @@ impl<'d> Scopes<'d> {
     pub(crate) fn pop(self, answer: impl FnOnce(Option<String>) + 'static) {
         let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(self.0));
         wasm_bindgen_futures::spawn_local(async move {
-            let error = match caught.await {
-                Ok(value) => value.as_string(),
-                Err(e) => Some(format!("{e:?}")),
-            };
-            answer(error);
+            answer(pop_scope_outcome(caught.await));
         });
     }
 }
@@ -199,11 +224,7 @@ pub(crate) fn push_owned_scopes(device: &rune_gpu::Device) -> Option<rune_render
     Some(rune_render::WebScopes::new(move |answer| {
         let caught = wasm_bindgen_futures::JsFuture::from(pop_scopes(&js));
         wasm_bindgen_futures::spawn_local(async move {
-            let error = match caught.await {
-                Ok(value) => value.as_string(),
-                Err(e) => Some(format!("{e:?}")),
-            };
-            answer(error);
+            answer(pop_scope_outcome(caught.await));
         });
     }))
 }

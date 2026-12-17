@@ -4,10 +4,10 @@
 use rune::{Color, LineCap, Shape};
 
 use super::annotation::{sample_ellipse_norm, visible_annotations_for_frame};
-use super::math::media_to_screen;
+use super::math::{clamp_camera, media_to_screen};
 use super::types::{
-    AnnotationKind, AnnotationStroke, GhostConfig, MediaRect, MediaSlot, NormPoint, ViewerCamera,
-    ViewerLayout, ViewerMode, WipeOrientation,
+    AnnotationKind, AnnotationStroke, DEFAULT_STROKE_WIDTH, GhostConfig, MediaRect, MediaSlot,
+    NormPoint, ViewerCamera, ViewerLayout, ViewerMode, WipeOrientation,
 };
 use crate::Kit;
 use crate::timeline::Frame;
@@ -101,7 +101,8 @@ pub(crate) fn build_annotation_shape(mut buf: Shape, input: &AnnotationPaintInpu
         return buf;
     }
     let local_stage = MediaRect::new(0.0, 0.0, sw, sh);
-    let media_height_px = sh * input.camera.zoom.max(1.0);
+    let camera = clamp_camera(input.camera, 1.0, f32::MAX);
+    let media_height_px = sh * camera.zoom;
 
     let visible = visible_annotations_for_frame(input.annotations, input.current_frame, input.ghost);
     for (stroke, vis) in visible {
@@ -109,26 +110,26 @@ pub(crate) fn build_annotation_shape(mut buf: Shape, input: &AnnotationPaintInpu
             continue;
         }
         let base_color = vis.tint.unwrap_or(stroke.color);
-        let alpha = (stroke.color.a * stroke.opacity * vis.opacity_scale).clamp(0.0, 1.0);
+        let alpha = sanitize_stroke_alpha(stroke.color.a, stroke.opacity, vis.opacity_scale);
         if alpha <= 0.002 {
             continue;
         }
         let color = base_color.alpha(alpha);
-        let width_px = (stroke.stroke_width * media_height_px).max(1.0);
-        buf = paint_stroke_kind(buf, &stroke.kind, local_stage, input.camera, width_px, color);
+        let width_px = sanitize_stroke_width_px(stroke.stroke_width, media_height_px, sh);
+        buf = paint_stroke_kind(buf, &stroke.kind, local_stage, camera, width_px, color);
     }
 
     if let Some(active) = input.active_stroke
         && input.filter.matches(active.slot)
     {
-        let alpha = (active.color.a * active.opacity).clamp(0.0, 1.0);
+        let alpha = sanitize_stroke_alpha(active.color.a, active.opacity, 1.0);
         if alpha > 0.002 {
-            let width_px = (active.stroke_width * media_height_px).max(1.0);
+            let width_px = sanitize_stroke_width_px(active.stroke_width, media_height_px, sh);
             buf = paint_stroke_kind(
                 buf,
                 &active.kind,
                 local_stage,
-                input.camera,
+                camera,
                 width_px,
                 active.color.alpha(alpha),
             );
@@ -144,6 +145,25 @@ pub(crate) fn build_annotation_shape(mut buf: Shape, input: &AnnotationPaintInpu
     }
 
     buf
+}
+
+#[inline]
+fn sanitize_stroke_alpha(color_a: f32, opacity: f32, scale: f32) -> f32 {
+    let a = if color_a.is_finite() { color_a.clamp(0.0, 1.0) } else { 0.0 };
+    let op = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
+    let sc = if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 0.0 };
+    a * op * sc
+}
+
+#[inline]
+fn sanitize_stroke_width_px(stroke_width: f32, media_height_px: f32, stage_height: f32) -> f32 {
+    let norm = if stroke_width.is_finite() {
+        stroke_width.max(0.0005)
+    } else {
+        DEFAULT_STROKE_WIDTH
+    };
+    let raw = norm * media_height_px;
+    if raw.is_finite() { raw.max(1.0) } else { (DEFAULT_STROKE_WIDTH * stage_height).max(1.0) }
 }
 
 fn paint_stroke_kind(

@@ -3,6 +3,8 @@
 use super::*;
 use crate::frame::stage::{FrameStage, StageGuard};
 
+mod cold;
+
 #[inline]
 fn stage_if(on: bool, stage: FrameStage) -> StageGuard {
     if on { StageGuard::enter(stage) } else { StageGuard::default() }
@@ -37,26 +39,7 @@ impl RuntimeCore {
             .begin_frame_telemetry(crate::frame::stage::obs_active());
         #[cfg(feature = "hot")]
         if self.frame.hot_changed() {
-            #[cfg(not(target_arch = "wasm32"))]
-            let restart_required =
-                app.poll_hot_slot_in_frame() == super::driver::HotSlotPoll::RestartRequired;
-            #[cfg(target_arch = "wasm32")]
-            let restart_required = false;
-            if !restart_required {
-                if app.has_hot_setup() {
-                    // Re-run `setup` through the patch table so theme, font, and state setup
-                    // edits take effect before the patched view commits.
-                    let ((), setup) = crate::with_scene_setup(|| {
-                        crate::text::lend(&mut self.text, || app.run_hot_setup())
-                    });
-                    self.frame.merge_scene_setup(setup);
-                    self.follow_font_families();
-                }
-                // Replace handler trait objects before queued input can call an old vtable.
-                // A regular commit preserves keyed nodes, scrolls and spring velocities.
-                self.commit.clear_memo();
-                self.commit(app, &Tx::default());
-            }
+            self.apply_hot_reload_in_frame_cold(app);
         }
         let mut tx = std::mem::take(&mut self.frame.pending);
         let mut ran = false;
@@ -99,17 +82,7 @@ impl RuntimeCore {
         if let Some((deadline, animation_time)) = self.motion.loop_wake()
             && !self.animating
         {
-            if check_t.is_none() {
-                // Native shells cap dt after idle. Advance the sleeping part of the
-                // delay before new handlers retarget, without double-stepping manual time.
-                let elapsed =
-                    animation_time - (deadline - self.clock).max(0.0) * self.time_scale as f64;
-                self.t += (elapsed - self.t - (catch_up + dt) * self.time_scale as f64).max(0.0);
-                self.scene.set_time(self.t);
-            }
-            if self.clock >= deadline {
-                self.motion.clear_loop_wake();
-            }
+            self.apply_loop_wake_catchup_cold(deadline, animation_time, check_t.is_none(), catch_up, dt);
         }
         // Bring old tracks, growth and scroll to this frame's time before a poll or update
         // retargets them. Presenting waits for `step_motion`, so the frame is sampled and
@@ -163,42 +136,24 @@ impl RuntimeCore {
         if self.frame.drain_due_wakes(due) {
             self.commit.dirty = true;
         }
-        let mut input_timers = stage_if(
-            due_repeat || due_arena || due_touch || due_keymap || due_paste
-                || self.pointer.hover_delays.waiting()
-                || self.edit.selectable.edge.running()
-                || self.scroll.drag_edge.active()
-                || self.pointer.autoscroll_active()
-                || self.edit.spell_watch.is_some(),
-            FrameStage::Input,
-        );
-        self.fire_hover_delays();
-        self.fire_press_repeat();
-        self.fire_edge_scroll();
-        self.fire_drag_edge_scroll();
-        self.fire_autoscroll();
-        self.fire_gesture_arena_clock(app);
-        // Defer touch-hold firing until queued `on_touch` contacts resolve in `run_action_queue`
-        // so a declined second finger cancels finger 1's pending hold instead of racing past it.
         let deferred_touch_hold = self.has_queued_raw_touch();
-        if !deferred_touch_hold {
-            self.fire_touch_press_delay();
-            self.fire_touch_hold(app);
-        }
-        self.fire_mouse_long_press();
-        self.fire_keymap_timeout();
-        self.fire_paste_timeout();
-        // Marks are paint's (`paint::content`), and this frame paints: a pause that ends or words
-        // the checker brought back show without the view running again.
-        let (wake, spell_marked) =
-            hooks::spell_pause_tick(&mut self.edit.spell_watch, self.clock);
-        if let Some(at) = wake
-            && let Some(delay) = Tx::wake_delay(at, self.clock)
-        {
-            self.schedule_wakes([delay]);
-        }
-        input_timers.end();
+        let any_input_timer = due_repeat
+            || due_arena
+            || due_touch
+            || due_keymap
+            || due_paste
+            || self.pointer.hover_delays.waiting()
+            || self.edit.selectable.edge.running()
+            || self.scroll.drag_edge.active()
+            || self.pointer.autoscroll_active()
+            || self.edit.spell_watch.is_some();
+        let spell_marked = if any_input_timer {
+            self.fire_frame_input_timers_cold(app, deferred_touch_hold)
+        } else {
+            false
+        };
         self.frame.set_poll_capped(false);
+        self.frame.visible_rows_followups = 0;
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
             self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);
@@ -228,7 +183,8 @@ impl RuntimeCore {
                 || !self.pointer.drag_ends.borrow().is_empty()
                 || deferred_touch_hold
                 || tx.cold().is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
-                || self.edit.selection_basis_changed(self.commit.commits),
+                || (hooks::selection_registered()
+                    && self.edit.selection_basis_changed(self.commit.commits)),
             FrameStage::Input,
         );
         let ended: Vec<_> = self.pointer.drag_ends.borrow_mut().drain(..).collect();
@@ -237,12 +193,13 @@ impl RuntimeCore {
             ended,
             &mut self.pointer.drags_open,
         );
-        let queue = self.hold_files(queue, ran || self.commit.dirty);
+        let mut queue = self.hold_files(queue, ran || self.commit.dirty);
         // Something besides a checked live-only event wants this frame's commit, so a change
         // it makes isn't the live-only handler's.
         #[cfg(debug_assertions)]
         let mut ran_other = ran;
         let mut handler_ran = false;
+        let cancel_seq = self.pointer.cancel_pointer_seq;
         let mut drag_cancelled = self.flush_cancel_pointer(
             app,
             &mut tx,
@@ -253,6 +210,13 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             &mut ran_other,
         );
+        if self.pointer.cancel_pointer_seq != cancel_seq {
+            let mut unended = self.pointer.cancelled_gesture_owners.take();
+            queue.retain_mut(|a| match a {
+                Action::Gesture(chain, g) => g.retain_after_cancel(chain, unended.as_deref_mut()),
+                _ => true,
+            });
+        }
         // A host settle (an uncover, a restore, a shown window) lands the tree the frame began
         // with, before this frame's input runs. The input's own commit below then animates, so
         // a dialog the first press closes still plays its exit.
@@ -280,54 +244,18 @@ impl RuntimeCore {
             &mut ran_other,
         );
         if deferred_touch_hold {
-            self.fire_touch_press_delay();
-            self.fire_touch_hold(app);
-            if !self.frame.queue.is_empty() {
-                let hold_queue = std::mem::take(&mut self.frame.queue);
-                self.run_action_queue(
-                    app,
-                    hold_queue,
-                    &mut tx,
-                    &mut ran,
-                    &mut ran_shared,
-                    &mut ran_layout,
-                    &mut why,
-                    &mut pointer_hover,
-                    &mut handler_ran,
-                    &mut drag_cancelled,
-                    #[cfg(debug_assertions)]
-                    &mut ran_other,
-                );
-            }
+            self.run_deferred_touch_hold_cold(
+                app, &mut tx, &mut ran, &mut ran_shared, &mut ran_layout, &mut why,
+                &mut pointer_hover, &mut handler_ran, &mut drag_cancelled,
+                #[cfg(debug_assertions)] &mut ran_other,
+            );
         }
         // Once a frame, however often a drag moved the selection, and in time for this commit.
-        for action in self.selection_changes(app) {
-            #[cfg(debug_assertions)]
-            let checks = self.frame.live_checks();
-            let res = self.run_action(app, action, None, None, &mut tx);
-            #[cfg(debug_assertions)]
-            let non_live = res.ran && checks == self.frame.live_checks();
-            #[cfg(not(debug_assertions))]
-            let non_live = res.ran;
-            #[cfg(debug_assertions)]
-            {
-                ran_other |= non_live;
-            }
-            handler_ran |= non_live;
-            ran_shared |= res.shared;
-            if res.ran {
-                ran = true;
-                why |= CommitWhy::DIRTY;
-            }
-            self.flush_cancel_pointer(
-                app,
-                &mut tx,
-                &mut ran,
-                &mut ran_shared,
-                &mut why,
-                &mut handler_ran,
-                #[cfg(debug_assertions)]
-                &mut ran_other,
+        let sel_changes = self.selection_changes(app);
+        if !sel_changes.is_empty() {
+            self.run_selection_changes_cold(
+                app, sel_changes, &mut tx, &mut ran, &mut ran_shared, &mut why, &mut handler_ran,
+                #[cfg(debug_assertions)] &mut ran_other,
             );
         }
         input_stage.end();
@@ -352,60 +280,11 @@ impl RuntimeCore {
         // A handler asked for a menu: the hover it takes ends in this commit, not a frame later.
         // An open in-window fallback menu takes clicks on its items, so it keeps the pointer.
         if !self.host.popup_fallback.is_active() && !self.host.popups.is_empty() {
-            let mut popup_input = StageGuard::enter(FrameStage::Input);
-            if self.release_pointer_for_popup() {
-                let mut popup_handler_ran = false;
-                for queued in std::mem::take(&mut self.frame.queue) {
-                    if !matches!(
-                        queued.action,
-                        Action::HoverChange(..) | Action::PressingChange(..) | Action::LinkHover(..)
-                    ) {
-                        self.frame.queue.push_queued(queued);
-                        continue;
-                    }
-                    #[cfg(debug_assertions)]
-                    let checks = self.frame.live_checks();
-                    let res = self.run_action(
-                        app,
-                        queued.action,
-                        queued.press_activation,
-                        queued.mods_snapshot,
-                        &mut tx,
-                    );
-                    #[cfg(debug_assertions)]
-                    let non_live = res.ran && checks == self.frame.live_checks();
-                    #[cfg(not(debug_assertions))]
-                    let non_live = res.ran;
-                    #[cfg(debug_assertions)]
-                    {
-                        ran_other |= non_live;
-                    }
-                    popup_handler_ran |= non_live;
-                    ran_shared |= res.shared;
-                    if res.ran {
-                        ran = true;
-                        why |= if queued.input { CommitWhy::INPUT } else { CommitWhy::DIRTY };
-                    }
-                }
-                popup_input.end();
-                if !self.frame.poll_capped() && ((app.has_poll() && (popup_handler_ran || tx.request_poll)) || cold_follow(&tx)) {
-                    self.poll_follow_ups_staged(
-                        app,
-                        &mut tx,
-                        &mut ran,
-                        &mut ran_shared,
-                        &mut ran_layout,
-                        &mut why,
-                        &mut pointer_hover,
-                        &mut popup_handler_ran,
-                        &mut frame_had_input,
-                        #[cfg(debug_assertions)]
-                        &mut ran_other,
-                    );
-                }
-                end_of_frame.extend_from(&mut tx);
-                self.latch_requests(app, &mut tx);
-            }
+            self.release_pointer_for_popup_cold(
+                app, &mut tx, &mut end_of_frame, &mut ran, &mut ran_shared, &mut ran_layout,
+                &mut why, &mut pointer_hover, &mut frame_had_input,
+                #[cfg(debug_assertions)] &mut ran_other,
+            );
         }
         self.release_files();
         self.schedule_tx_wakes(&mut tx);
@@ -604,20 +483,8 @@ impl RuntimeCore {
             self.commit
                 .watch_frame(view_commits0, scrolling, instant_scroll.as_deref());
         }
-        if let Some(request) = tx.take_cold(|cold| &mut cold.select) {
-            let from_change = tx.take_cold(|cold| &mut cold.select_from_change);
-            self.edit.selectable.unfroze_dirty = false;
-            self.apply_select_request(app, request, from_change);
-            if self.take_unfroze_dirty() {
-                self.commit_for(
-                    app,
-                    &Tx {
-                        preserve_scroll_slack: true,
-                        ..Tx::default()
-                    },
-                    CommitWhy::DIRTY,
-                );
-            }
+        if tx.cold().is_some_and(|c| c.select.is_some()) {
+            self.apply_tx_select_cold(app, &mut tx);
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
@@ -656,13 +523,9 @@ impl RuntimeCore {
         if live_size.needs_virtual_commit {
             self.commit_virtual_scroll(app, &Tx::default());
         }
-        if let Some(trace) = tx.take_cold(|cold| &mut cold.trace) {
-            for event in trace.events {
-                self.trace_event(event);
-            }
-            for (name, kind, value) in trace.channels {
-                self.trace_channel(name, kind, value);
-            }
+        if live_size.relaid_out { self.restore_reflow_caret(app, None); }
+        if tx.cold().is_some_and(|c| c.trace.is_some()) {
+            self.emit_tx_trace_cold(&mut tx);
         }
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let instant_scroll = tx.commit.snaps() || self.settled;
@@ -727,6 +590,7 @@ impl RuntimeCore {
             paint_misses,
         );
         let filling = self.virtual_filling();
+        let retiring_text = self.text.has_retired_paragraphs();
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
@@ -734,11 +598,14 @@ impl RuntimeCore {
             self.motion.set_anim_sources(0);
             self.motion.set_non_text_fill_animating(false);
         }
+        if retiring_text {
+            self.motion.add_anim_sources(AnimSource::TEXT_FILL);
+        }
         if filling {
             self.motion.add_anim_sources(AnimSource::VIRTUAL_FILL);
             self.motion.or_non_text_fill_animating(true);
         }
-        self.animating = (animating && self.time_scale > 0.0) || filling;
+        self.animating = (animating && self.time_scale > 0.0) || filling || retiring_text;
         self.finish_keep_frame_telemetry(
             self.commit.commits != commits0,
             self.commit.retained.stats.splices != retained_splices0,
@@ -747,45 +614,15 @@ impl RuntimeCore {
         );
         #[cfg(debug_assertions)]
         if !self.paint.is_snapshot() {
-            let clear = self.clear_color();
-            let opaque = !self.surfaces.is_empty()
-                || !self.paint.materials().is_empty()
-                || self.paint.videos_active()
-                || self.paint.animated_icons()
-                || self.paint.shader_clocks_active()
-                || self.paint.has_active_retained_layers();
-            let title = self.host.window_title.current();
-            self.frame.idle_frame_ends(
-                self.clock,
-                self.animating,
-                clear,
-                self.viewport,
-                self.env.scale,
-                self.paint.srgb_blend(),
-                self.transparent,
-                self.images.copies,
-                &self.instances,
-                opaque,
-                title,
-            );
+            self.finish_idle_frame_debug_cold();
         }
-        if crate::tooling::interaction::on() {
+        if crate::runtime::tooling_hooks::interaction_on() {
             let _commit = stage_if(self.commit.commits != commits0, FrameStage::Commit);
             self.interaction_built();
         }
         self.fulfill_headless_subtree_captures();
-        if !end_of_frame.open_urls.is_empty() {
-            self.open_urls(end_of_frame.open_urls);
-        }
-        if !end_of_frame.open_paths.is_empty() {
-            self.open_paths(end_of_frame.open_paths);
-        }
-        if !end_of_frame.look_ups.is_empty() {
-            self.queue_look_ups(end_of_frame.look_ups);
-        }
-        if !end_of_frame.haptics.is_empty() {
-            let now = self.clock;
-            self.host.haptics.push_at(end_of_frame.haptics, now);
+        if !end_of_frame.is_empty() {
+            self.deliver_end_of_frame_requests_cold(end_of_frame);
         }
         self.pointer.hover_hold_frame_ends();
         self.animating

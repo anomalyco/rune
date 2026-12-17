@@ -2,8 +2,6 @@
 //! all Linux/BSD builds, both default and `wayland_only`), or, on compositors without them
 //! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
-#[cfg(any(x11, test))]
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -83,47 +81,12 @@ pub(super) fn pump_clipboard() {
     }
 }
 
-/// Packed external `wl_data_device.selection` state observed when Rune's `wl_data_device` does
-/// not own the selection: bit 0 is `has_offer`, upper 63 bits hold a monotonic generation.
-#[cfg(any(x11, test))]
-static EXTERNAL_SELECTION: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(any(x11, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ExternalSelection {
-    pub(super) generation: u64,
-    pub(super) has_offer: bool,
-}
-
-#[cfg(any(x11, test))]
-impl ExternalSelection {
-    fn unpack(packed: u64) -> Self {
-        Self { generation: packed >> 1, has_offer: (packed & 1) != 0 }
-    }
-}
-
-/// Called by `platform::wayland::drop`'s `wl_data_device.selection` handler whenever the
+/// Hook invoked by `platform::wayland::drop`'s `wl_data_device.selection` handler when the
 /// compositor delivers a selection event while Rune's `wl_data_device` does not own the
-/// selection. Advances the external-selection generation and wakes the clipboard worker only if it
-/// is already running (never spawning a thread).
+/// selection. Native X11 ownership now tracks `SelectionClear` events directly, so this is a
+/// no-op retained for host compatibility.
 #[doc(hidden)]
-pub fn notify_external_selection(_has_offer: bool) {
-    #[cfg(any(x11, test))]
-    {
-        EXTERNAL_SELECTION
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next_gen = (cur >> 1).wrapping_add(1);
-                Some((next_gen << 1) | u64::from(_has_offer))
-            })
-            .ok();
-        super::native::send_if_running(super::Request::Wake);
-    }
-}
-
-#[cfg(any(x11, test))]
-pub(super) fn external_selection() -> ExternalSelection {
-    ExternalSelection::unpack(EXTERNAL_SELECTION.load(Ordering::Acquire))
-}
+pub fn notify_external_selection(_has_offer: bool) {}
 
 /// Live Wayland data-control clipboard backend supporting `ext_data_control_v1` and
 /// `zwlr_data_control_v1` with lazy MIME serving and immediate `cancelled` notices.
@@ -150,7 +113,7 @@ impl DataControlBoard {
     /// Whether this board routes through a window's `wl_data_device` rather than a Wayland
     /// data-control connection (compositors without `ext_data_control_v1` / `zwlr_data_control_v1`,
     /// such as GNOME).
-    #[cfg(any(x11, test))]
+    #[cfg(any(feature = "x11", test))]
     pub(super) fn is_window_device(&self) -> bool {
         self.worker.is_none()
     }
@@ -220,9 +183,9 @@ impl DataControlBoard {
                 Arc<SelectionOwnership>,
                 Arc<StopSignal>,
             ) -> Option<(
-                wayland_client::Connection,
-                wayland_client::globals::GlobalList,
-                wayland_client::EventQueue<wire::WlState>,
+                rune_core::linux_wayland::Connection,
+                rune_core::linux_wayland::globals::GlobalList,
+                rune_core::linux_wayland::EventQueue<wire::WlState>,
                 wire::WlState,
             )> + Send
             + 'static,
@@ -271,18 +234,13 @@ impl DataControlBoard {
         })
     }
 
-    #[cfg(x11)]
-    pub(super) fn read_clipboard_format_once(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        wire::read_format_once(SelectionKind::Clipboard, mime, max_bytes)
-    }
-
     #[cfg(test)]
-    pub(super) fn open_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+    pub(super) fn open_with_connection(conn: rune_core::linux_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| wire::connect_data_control_on(conn, ownership, wake))
     }
 
     #[cfg(test)]
-    pub(super) fn open_primary_with_connection(conn: wayland_client::Connection) -> Option<Self> {
+    pub(super) fn open_primary_with_connection(conn: rune_core::linux_wayland::Connection) -> Option<Self> {
         Self::open_with(move |ownership, wake| {
             wire::connect_data_control_on(conn, ownership, wake)
                 .filter(|(_, _, _, state)| state.supports_primary_selection())

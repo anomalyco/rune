@@ -23,7 +23,7 @@ three desktops.
 | GPU | Native Apple Metal backend (`metal-backend`, `objc2-metal` via `wgpu::custom`) by default on macOS; `wgpu` on Windows, Linux, web, Android, and by default on iOS | Hand-written Vulkan/D3D12 |
 | Renderer | Single instanced 128-byte uber-quad SDF pass + R8 glyph atlas + GPU outline text (`Windfoil`, `Slug`, `Lcd`); inline soft-edge clips; `vello_gpu` sparse strips for complex vector art remain **Target** | Compute Vello, Skia |
 | Look | Brand-free semantic token core + `rune-kit` + external theme crates (`themes/opencode`); optional Apple `NSGlassEffectView` / Windows Mica / Wayland blur underlays | Framework-baked brand |
-| Text | Parley + HarfRust + skrifa + fontique with two-tier shape/rewrap cache; `FontSmoothing::On` (CoreGraphics pipeline port) on macOS/Mac web, `WindfoilChromium` elsewhere | CoreText-only, cosmic-text |
+| Text | First-party `rune-text` engine + HarfRust + skrifa with two-tier shape/rewrap cache; `FontSmoothing::On` (CoreGraphics pipeline port) on macOS/Mac web, `WindfoilChromium` elsewhere | CoreText-only, cosmic-text |
 | Text editing / IME | **Built:** `TextEdit` (`rune-edit`: rich marks, blocks, pills, multi-caret, undo) + native IME bridges (macOS, Windows, Wayland, Android `InputConnection`, iOS `UITextInput` + selection handles/edit menu, web `<textarea>`). **Target:** rope/`sum_tree` backing, iOS magnifying loupe UI, and Writing Tools | Unpatched `winit` IME, hidden native fields |
 | Layout | Taffy (flex, grid, block) over `rune-taffy::LayoutStore` plus `virtual_rows` virtualization | Custom flexbox solver, SwiftUI proposals |
 | State | Plain Rust `S`, keyed retained `El` tree, queued `&mut S` handlers, `Live<T>` bindings, explicit `rune::machine` state machines | Signals, `Rc<RefCell>` entities, immediate mode |
@@ -97,8 +97,12 @@ UI stacks ([01](research/01-gpui-zed-warp.md), [02](research/02-rust-ui-ecosyste
 Today commit, layout, default motion sampling, paint, and GPU submission run on one UI thread
 while tasks, `Latest<T>`, image decoding, media pipelines, and GPU prewarming run on background
 pools, and three narrower paths offload to workers: Android Vulkan submit/present, plain macOS
-wgpu overlay submit/present, and opt-in `El::retained_layer` sampling on `ThreadedPresenter`
-(see [`ARCHITECTURE.md`](ARCHITECTURE.md)). Splitting the general presented tree onto a dedicated
+wgpu overlay submit/present, opt-in `El::retained_layer` sampling on `ThreadedPresenter`, and on
+macOS direct Metal an opt-in single-direct-layer `PoseOnly` presentation lease
+(`RetainedLayerSpec::with_independent_present`) that keeps one opaque moving direct layer
+acquiring, encoding, and presenting while the app thread is busy (bounded to 16 pending reports
+with confirmed-only hit-testing and lock-free revocation; see [`ARCHITECTURE.md`](ARCHITECTURE.md)).
+Splitting the general presented tree onto a dedicated
 display-link render thread over a serializable command channel remains **Target**
 ([06](research/06-reactivity-animation.md)):
 
@@ -123,7 +127,7 @@ display-link render thread over a serializable command channel remains **Target*
 - **4.4 Native backdrop sync:** `El::system_material` syncs macOS `NSGlassEffectView` /
   `NSVisualEffectView` frames in the drawable's `CATransaction` ([26](research/26-system-material-sync.md)),
   alongside Windows 11 Mica/Acrylic and Wayland blur.
-- **4.5 Text:** Parley + HarfRust + skrifa + fontique ([05](research/05-text-ime-a11y-layout.md),
+- **4.5 Text:** First-party `rune-text` engine + HarfRust + skrifa ([05](research/05-text-ime-a11y-layout.md),
   [23](research/23-text-quality.md), [28](research/28-resize-rewrap.md), [32](research/32-engine-plan.md)).
   Scale-animating text renders straight from GPU outlines in Windfoil/Slug modes.
 - **4.6 Text editing & IME:** `crates/rune-edit` (`TextEdit`) owns rich inline `Mark`s, atomic
@@ -229,4 +233,4 @@ Reserved-hardware wall-clock gates remain **Target**:
 | **M5** Web (`wasm32`) | WebGPU + WebGL2 canvas host, DOM a11y mirror, sliding `<textarea>` IME, `CpuFirst`, static `--html` export ([`WEB.md`](WEB.md)) | **Built** |
 | **M6** iOS | UIKit `RuneView` shell (`platform/ios`, `ios/RuneView`, [`IOS.md`](IOS.md)), `LayerHost` `CAMetalLayer`, precompiled iOS `.metallib`, `UITextInput` + selection handles/edit menu, VoiceOver, clipboard/haptics built; magnifying loupe UI, Writing Tools, and split-process dev mode **Target** | **In progress** |
 | **M7** Android | Native `RuneView` JNI host, touch/IME/clipboard, APK tooling and CI ([`ANDROID.md`](ANDROID.md)) | **Built** |
-| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |
+| **M8** Render thread & inspector | Dedicated render thread over serializable command channel (§3; opt-in macOS direct-Metal single-direct-layer `PoseOnly` presentation lease built), rope `TextEdit`, CI perf/fuzz gates (`--inspect-socket` built in tooling builds) | **Target** |

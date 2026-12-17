@@ -248,10 +248,28 @@ pub(super) fn line_is_hard_end(text: Text<'_>, end: usize) -> bool {
     end > 0 && text.0.as_bytes().get(end - 1) == Some(&b'\n')
 }
 
+#[inline]
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.x0.is_finite()
+        && rect.y0.is_finite()
+        && rect.x1.is_finite()
+        && rect.y1.is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+}
+
+fn transform_finite_rect(node: &NodeRef<'_>, rect: Rect) -> Option<Rect> {
+    if !rect_is_finite(rect) {
+        return None;
+    }
+    let transformed = node.transform().transform_rect_bbox(rect);
+    rect_is_finite(transformed).then_some(transformed)
+}
+
 fn caret_x_in_line(line: &NodeRef<'_>, rel_byte: usize, trailing_edge: bool) -> f64 {
     let data = line.data();
     let rtl = line_is_rtl(line);
-    let w = data.bounds().map_or(0.0, |r| r.width());
+    let w = data.bounds().map(|r| r.width()).filter(|w| w.is_finite()).unwrap_or(0.0);
     if trailing_edge {
         return if rtl { 0.0 } else { w };
     }
@@ -264,26 +282,43 @@ fn caret_x_in_line(line: &NodeRef<'_>, rel_byte: usize, trailing_edge: bool) -> 
     let mut seen = 0usize;
     for (k, &len) in lengths.iter().enumerate() {
         let next = seen + usize::from(len);
-        if rel_byte < next || (rel_byte == seen && len == 0) {
-            let x0 = f64::from(positions[k]);
-            let x1 = x0 + f64::from(widths[k]);
-            let cluster_rtl = if k + 1 < lengths.len() && widths[k] > 0.0 && widths[k + 1] > 0.0 {
-                positions[k + 1] < positions[k]
-            } else if k > 0 && widths[k] > 0.0 && widths[k - 1] > 0.0 {
-                positions[k] < positions[k - 1]
-            } else {
-                rtl
-            };
-            return if cluster_rtl { x1 } else { x0 };
-        }
+        let matched = rel_byte < next || (rel_byte == seen && len == 0);
         seen = next;
+        if !matched {
+            continue;
+        }
+        let pos = positions[k];
+        let width = widths[k];
+        if !pos.is_finite() || !width.is_finite() {
+            continue;
+        }
+        let x0 = f64::from(pos);
+        let x1 = x0 + f64::from(width);
+        let cluster_rtl = if k + 1 < lengths.len()
+            && width > 0.0
+            && widths[k + 1].is_finite()
+            && widths[k + 1] > 0.0
+            && positions[k + 1].is_finite()
+        {
+            positions[k + 1] < pos
+        } else if k > 0
+            && width > 0.0
+            && widths[k - 1].is_finite()
+            && widths[k - 1] > 0.0
+            && positions[k - 1].is_finite()
+        {
+            pos < positions[k - 1]
+        } else {
+            rtl
+        };
+        return if cluster_rtl { x1 } else { x0 };
     }
-    if rtl { 0.0 } else { w }
+    if (rel_byte == 0) != rtl { 0.0 } else { w }
 }
 
 fn span_x_in_line(line: &NodeRef<'_>, rel_start: usize, rel_end: usize) -> (f64, f64) {
     let data = line.data();
-    let w = data.bounds().map_or(0.0, |r| r.width());
+    let w = data.bounds().map(|r| r.width()).filter(|w| w.is_finite()).unwrap_or(0.0);
     let lengths = data.character_lengths();
     let positions = data.character_positions().unwrap_or(&[]);
     let widths = data.character_widths().unwrap_or(&[]);
@@ -296,10 +331,14 @@ fn span_x_in_line(line: &NodeRef<'_>, rel_start: usize, rel_end: usize) -> (f64,
     for (k, &len) in lengths.iter().enumerate() {
         let next = seen + usize::from(len);
         if next > rel_start && seen < rel_end {
-            let x0 = f64::from(positions[k]);
-            let x1 = x0 + f64::from(widths[k]).max(0.0);
-            min_x = min_x.min(x0);
-            max_x = max_x.max(x1);
+            let pos = positions[k];
+            let width = widths[k];
+            if pos.is_finite() && width.is_finite() {
+                let x0 = f64::from(pos);
+                let x1 = x0 + f64::from(width).max(0.0);
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+            }
         }
         seen = next;
     }
@@ -328,13 +367,13 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
                     && !continues_next(drawn, k)
                     && !line_is_hard_end(text, d.end)
             })
-            && let Some(mut rect) = d.node.data().bounds()
+            && let Some(mut rect) = d.node.data().bounds().filter(|&r| rect_is_finite(r))
         {
             let x = caret_x_in_line(&d.node, a - d.start, true);
             let left = rect.x0 + x;
             rect.x0 = left;
             rect.x1 = left;
-            return vec![d.node.transform().transform_rect_bbox(rect)];
+            return transform_finite_rect(&d.node, rect).into_iter().collect();
         }
         let hit = drawn.iter().enumerate().find(|&(k, d)| {
             (d.start <= a && a < d.end)
@@ -346,14 +385,14 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
         let Some((_, d)) = hit else {
             return Vec::new();
         };
-        let Some(mut rect) = d.node.data().bounds() else {
+        let Some(mut rect) = d.node.data().bounds().filter(|&r| rect_is_finite(r)) else {
             return Vec::new();
         };
         let x = caret_x_in_line(&d.node, a.saturating_sub(d.start), false);
         let left = rect.x0 + x;
         rect.x0 = left;
         rect.x1 = left;
-        return vec![d.node.transform().transform_rect_bbox(rect)];
+        return transform_finite_rect(&d.node, rect).into_iter().collect();
     }
     let mut out = Vec::new();
     for d in drawn {
@@ -362,7 +401,7 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
         if ov_start >= ov_end {
             continue;
         }
-        let Some(mut rect) = d.node.data().bounds() else {
+        let Some(mut rect) = d.node.data().bounds().filter(|&r| rect_is_finite(r)) else {
             continue;
         };
         if ov_start > d.start || ov_end < d.end {
@@ -371,17 +410,22 @@ pub fn bounding_boxes(node: &NodeRef<'_>, text: Text<'_>, a: usize, b: usize) ->
             rect.x0 = orig_left + x0;
             rect.x1 = orig_left + x1;
         }
-        out.push(d.node.transform().transform_rect_bbox(rect));
+        if let Some(transformed) = transform_finite_rect(&d.node, rect) {
+            out.push(transformed);
+        }
     }
     out
 }
 
 /// Byte offset in `text` at `point` (in `node`'s local coordinate space).
 pub fn byte_at_point(node: &NodeRef<'_>, text: Text<'_>, point: Point, for_char: bool) -> Option<usize> {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return None;
+    }
     let drawn = drawn_lines(node, text);
     let d = drawn.iter().min_by(|a, b| {
         let dist = |ln: &DrawnLine<'_>| match ln.node.data().bounds() {
-            Some(r) => {
+            Some(r) if rect_is_finite(r) => {
                 let dy = if point.y < r.y0 {
                     r.y0 - point.y
                 } else if point.y > r.y1 {
@@ -398,13 +442,13 @@ pub fn byte_at_point(node: &NodeRef<'_>, text: Text<'_>, point: Point, for_char:
                 };
                 (dy, dx)
             }
-            None => (f64::INFINITY, f64::INFINITY),
+            _ => (f64::INFINITY, f64::INFINITY),
         };
         let (ya, xa) = dist(a);
         let (yb, xb) = dist(b);
         ya.total_cmp(&yb).then_with(|| xa.total_cmp(&xb))
     })?;
-    let bounds = d.node.data().bounds()?;
+    let bounds = d.node.data().bounds().filter(|&r| rect_is_finite(r))?;
     let rel_x = (point.x - bounds.x0) as f32;
     let data = d.node.data();
     let rtl = line_is_rtl(&d.node);
@@ -420,12 +464,14 @@ pub fn byte_at_point(node: &NodeRef<'_>, text: Text<'_>, point: Point, for_char:
     for k in 0..lengths.len() {
         let w = widths[k];
         let x0 = positions[k];
-        let x1 = x0 + w;
-        if w > 0.0 {
-            min_x = min_x.min(x0);
-            max_x = max_x.max(x1);
-            if rel_x >= x0 && rel_x < x1 {
-                return Some(text.clamp(d.start + byte_off));
+        if w.is_finite() && x0.is_finite() && w > 0.0 {
+            let x1 = x0 + w;
+            if x1.is_finite() {
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                if rel_x >= x0 && rel_x < x1 {
+                    return Some(text.clamp(d.start + byte_off));
+                }
             }
         }
         byte_off += usize::from(lengths[k]);

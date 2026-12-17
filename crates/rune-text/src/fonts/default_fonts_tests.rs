@@ -1,5 +1,5 @@
 use crate::*;
-use parley::PositionedLayoutItem;
+use crate::PositionedItem;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
@@ -77,7 +77,7 @@ fn web_fonts_shape_like_the_native_ones() {
                 let layout = ts.layout_rich(text, &[], style, 2.0, None);
                 for line in layout.lines() {
                     for item in line.items() {
-                        if let PositionedLayoutItem::GlyphRun(run) = item {
+                        if let PositionedItem::GlyphRun(run) = item {
                             out.extend(run.glyphs().map(|g| (g.id, g.x.to_bits(), g.advance.to_bits())));
                         }
                     }
@@ -649,7 +649,7 @@ mod crate_local_assets {
                 "PACKED_NATIVE_INTER[{i}] must match assets/{rel}.deflate byte-for-byte",
             );
             let mut direct = Vec::new();
-            let consumed = rune_core::deflate::inflate_raw_stream(packed, 0, &mut direct, 1_048_576)
+            let consumed = rune_deflate::inflate_raw_stream(packed, 0, &mut direct, 1_048_576)
                 .expect("pre-packed Inter deflate stream must inflate cleanly");
             assert_eq!(
                 consumed,
@@ -773,20 +773,20 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let text_cargo = fs::read_to_string(manifest_dir.join("Cargo.toml")).expect("read rune-text Cargo.toml");
         assert!(
-            text_cargo.contains(r#"embedded-fonts = ["embedded-sans", "embedded-mono"]"#),
-            "rune-text embedded-fonts must enable both embedded-sans and embedded-mono",
+            text_cargo.contains(r#"embedded-fonts = ["text-full", "embedded-sans", "embedded-mono"]"#),
+            "rune-text embedded-fonts must enable text-full, embedded-sans, and embedded-mono",
         );
         assert!(
-            text_cargo.contains("embedded-sans = []"),
-            "rune-text must declare embedded-sans = []",
+            text_cargo.contains(r#"embedded-sans = ["text-full", "dep:rune-deflate"]"#),
+            "rune-text must declare embedded-sans = [\"text-full\", \"dep:rune-deflate\"]",
         );
         assert!(
             text_cargo.contains(r#"embedded-inter = ["embedded-sans"]"#),
             "rune-text must declare embedded-inter alias for embedded-sans",
         );
         assert!(
-            text_cargo.contains("embedded-mono = []"),
-            "rune-text must declare embedded-mono = []",
+            text_cargo.contains(r#"embedded-mono = ["text-full"]"#),
+            "rune-text must declare embedded-mono = [\"text-full\"]",
         );
         assert!(
             text_cargo.lines().any(|l| l.starts_with("default = ") && l.contains(r#""embedded-fonts""#)),
@@ -804,20 +804,20 @@ const MISSING: &[u8] = include_bytes!("../../assets/DoesNotExist.ttf");
         if rune_dir.join("Cargo.toml").is_file() {
             let rune_cargo = fs::read_to_string(rune_dir.join("Cargo.toml")).expect("read rune Cargo.toml");
             assert!(
-                rune_cargo.contains(r#"embedded-fonts = ["embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]"#),
-                "rune embedded-fonts must forward embedded-sans, embedded-mono, and rune-text/embedded-fonts",
+                rune_cargo.contains(r#"embedded-fonts = ["text-full", "embedded-sans", "embedded-mono", "rune-text/embedded-fonts"]"#),
+                "rune embedded-fonts must forward text-full, embedded-sans, embedded-mono, and rune-text/embedded-fonts",
             );
             assert!(
-                rune_cargo.contains(r#"embedded-sans = ["rune-text/embedded-sans"]"#),
-                "rune embedded-sans must forward rune-text/embedded-sans",
+                rune_cargo.contains(r#"embedded-sans = ["text-full", "rune-text/embedded-sans"]"#),
+                "rune embedded-sans must forward text-full and rune-text/embedded-sans",
             );
             assert!(
                 rune_cargo.contains(r#"embedded-inter = ["embedded-sans"]"#),
                 "rune must declare embedded-inter alias for embedded-sans",
             );
             assert!(
-                rune_cargo.contains(r#"embedded-mono = ["rune-text/embedded-mono"]"#),
-                "rune embedded-mono must forward rune-text/embedded-mono",
+                rune_cargo.contains(r#"embedded-mono = ["text-full", "rune-text/embedded-mono"]"#),
+                "rune embedded-mono must forward text-full and rune-text/embedded-mono",
             );
             assert!(
                 rune_cargo.lines().any(|l| l.starts_with("default = ") && l.contains(r#""embedded-fonts""#)),

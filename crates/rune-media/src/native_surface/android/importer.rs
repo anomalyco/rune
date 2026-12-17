@@ -10,7 +10,6 @@ use crate::native_surface::fence;
 use crate::native_surface::pipeline::completion::{OnRead, ReadWorker};
 use std::sync::Arc;
 use std::time::Duration;
-use rune_gpu::hal::api::Vulkan;
 
 mod pools;
 mod submit;
@@ -47,11 +46,11 @@ pub(crate) struct Importer {
     external_queue_family: ExternalQueueFamily,
     caps: ImportCapabilities,
     pending_copy: Option<rune_gpu::CommandEncoder>,
-    pending_copy_sources: Vec<(rune_gpu::Texture, ash::vk::Image)>,
-    unique_copy_images: Vec<ash::vk::Image>,
+    pending_copy_sources: Vec<(rune_gpu::Texture, rune_gpu::vk::Image)>,
+    unique_copy_images: Vec<rune_gpu::vk::Image>,
     pending_blit_cbs: Vec<rune_gpu::CommandBuffer>,
     pending_batch: Vec<PendingFrame>,
-    pending_wait_sems: Vec<ash::vk::Semaphore>,
+    pending_wait_sems: Vec<rune_gpu::vk::Semaphore>,
     has_submitted: bool,
 }
 
@@ -78,10 +77,9 @@ impl Importer {
                     .into(),
             );
         }
-        // SAFETY: read-only query of Vulkan queue family index on live device.
-        let queue_family_index = unsafe { device.as_hal::<Vulkan>() }
-            .ok_or("AHardwareBuffer import needs wgpu's Vulkan backend")?
-            .queue_family_index();
+        let queue_family_index = device
+            .try_graphics_queue_family()
+            .ok_or("AHardwareBuffer import needs Rune's Vulkan backend")?;
         let external_queue_family =
             ExternalQueueFamily::from_extension_support(caps.queue_family_foreign);
         let reads = ReadWorker::spawn_device("rune-ahb-read", device.clone(), READ_TIMEOUT)

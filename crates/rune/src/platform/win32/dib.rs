@@ -27,9 +27,9 @@ use super::layered;
 use crate::platform::win32_layered as layered;
 
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Graphics::Gdi::{
+use rune_win32::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BitBlt, CombineRgn, CreateCompatibleDC, CreateDIBSection,
     CreateRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HBITMAP, HDC, HGDIOBJ,
     HRGN, RGN_ERROR, RGN_OR, RGBQUAD, ReleaseDC, SRCCOPY, SelectClipRgn, SelectObject, SetRectRgn,
@@ -76,6 +76,58 @@ pub(crate) const fn cpu_dib_capacity(size: (u32, u32), display: (u32, u32)) -> (
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) const fn exceeds_dib_limit(size: (u32, u32)) -> bool {
     size.0 > layered::MAX_LAYERED_DIM || size.1 > layered::MAX_LAYERED_DIM
+}
+
+/// Visits one byte offset on each 4 KiB page intersecting the top-left `row_bytes` × `rows`
+/// region of a top-down buffer starting at `base_addr` with row pitch `stride`, in strictly
+/// ascending order and at most once per page.
+///
+/// Clamps `row_bytes` to `stride`, skips zero-area regions and unused trailing padding pages
+/// outside the visible width, and stops cleanly if arithmetic would overflow `usize`. Every
+/// yielded offset `at` satisfies `at / stride < rows` and `at % stride < row_bytes.min(stride)`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn for_each_visible_page(
+    base_addr: usize,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    mut visit: impl FnMut(usize),
+) {
+    let width = row_bytes.min(stride);
+    if width == 0 || rows == 0 {
+        return;
+    }
+    let base_mod = base_addr & 4095;
+    if width == stride {
+        let Some(total) = rows.checked_mul(stride) else {
+            return;
+        };
+        let Some(end) = base_mod.checked_add(total - 1) else {
+            return;
+        };
+        visit(0);
+        for page in 1..=(end >> 12) {
+            visit((page << 12) - base_mod);
+        }
+        return;
+    }
+    let mut next_page: usize = 0;
+    for y in 0..rows {
+        let Some(row_start) = y.checked_mul(stride) else {
+            return;
+        };
+        let Some(first_virt) = base_mod.checked_add(row_start) else {
+            return;
+        };
+        let Some(last_virt) = first_virt.checked_add(width - 1) else {
+            return;
+        };
+        let last_page = last_virt >> 12;
+        for page in (first_virt >> 12).max(next_page)..=last_page {
+            visit(row_start.max((page << 12).saturating_sub(base_mod)));
+        }
+        next_page = last_page.saturating_add(1);
+    }
 }
 
 /// RAII guard for a window client DC acquired via `GetDC`, released via `ReleaseDC` on drop.
@@ -466,21 +518,23 @@ impl Dib {
         }
     }
 
-    /// Writes every page of the first `rows` rows once, so the first frame's paint doesn't take a
+    /// Writes every 4 KiB page intersecting the top-left `size` pixels once, skipping unused
+    /// trailing padding pages outside the visible width, so the first frame's paint doesn't take a
     /// fault per 4 KiB. Meant for a worker while the frame is laid out (`Prefault`).
-    fn touch(&self, rows: u32) {
-        let len = self.stride() * rows.min(self.height) as usize;
-        let mut at = 0;
-        while at < len {
-            // SAFETY: inside the section; a volatile write of the byte already there.
+    fn touch(&self, size: (u32, u32)) {
+        let row_bytes = size.0.min(self.width) as usize * 4;
+        let rows = size.1.min(self.height) as usize;
+        for_each_visible_page(self.bits.addr(), self.stride(), row_bytes, rows, |at| {
+            // SAFETY: `for_each_visible_page` yields `at` inside `rows` × `row_bytes`, clamped to
+            // `self.height` × `self.width * 4` (the mapped section); a volatile write of the byte
+            // already there faults in the page without altering its value.
             unsafe {
                 std::ptr::write_volatile(
                     self.bits.add(at),
                     std::ptr::read_volatile(self.bits.add(at)),
                 )
             };
-            at += 4096;
-        }
+        });
     }
 
     /// Executes a precomputed [`damage::BlitPlan`] onto `hwnd` in at most one atomic `BitBlt`.
@@ -615,10 +669,10 @@ pub(crate) struct Prefault(Option<std::thread::JoinHandle<Dib>>);
 
 #[cfg(target_os = "windows")]
 impl Prefault {
-    /// Touches the first `rows` rows, the ones the first frame paints.
-    pub(crate) fn start(dib: Dib, rows: u32) -> Prefault {
+    /// Touches the pages covering the top-left `size` pixels, the ones the first frame paints.
+    pub(crate) fn start(dib: Dib, size: (u32, u32)) -> Prefault {
         let worker = std::thread::Builder::new().name("rune-dib-touch".into()).spawn(move || {
-            dib.touch(rows);
+            dib.touch(size);
             dib
         });
         if let Err(error) = &worker {

@@ -130,7 +130,7 @@ fn a_blur_alone_pools_a_copy_of_its_region_not_of_the_window() {
         let mut encoder = device.create_command_encoder(&Default::default());
         renderer.draw(&mut encoder, &target.view, [0.0; 4]);
         target.copy(&mut encoder);
-        queue.submit([encoder.finish()]);
+        renderer.submit(queue, encoder);
         target.read(device)
     };
     let pixels = frame(&mut renderer, [480.0, 600.0, 64.0, 32.0]);
@@ -778,6 +778,7 @@ fn visible_idle_give_back_releases_backdrop_and_pyramid_textures_and_tracks_6mip
 #[test]
 fn fully_occluded_root_backdrop_blur_skips_allocation_and_recreates_when_uncovered() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    rune_render::backdrop_blur::register_backdrop_blur();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));

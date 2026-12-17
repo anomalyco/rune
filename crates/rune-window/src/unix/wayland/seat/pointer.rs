@@ -1,28 +1,29 @@
 //! Wayland `wl_pointer` (v1..=9 with `AxisValue120`), relative pointer, and pointer constraints.
 
-use wayland_client::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
-use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
-use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
+use rune_core::linux_wayland::protocol::wl_pointer::{self, Axis, ButtonState, WlPointer};
+use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_confined_pointer_v1::{
     self, ZwpConfinedPointerV1,
 };
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{
     self, ZwpLockedPointerV1,
 };
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{
     self, ZwpPointerConstraintsV1,
 };
-use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
+use rune_core::linux_wayland::wp::pointer_warp::v1::client::wp_pointer_warp_v1::{
     self, WpPointerWarpV1,
 };
-use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
+use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::{
     self, ZwpRelativePointerManagerV1,
 };
-use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
+use rune_core::linux_wayland::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{
     self, ZwpRelativePointerV1,
 };
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
 
 use crate::dpi::LogicalPosition;
 use crate::event::{DeviceEvent, DeviceEvents, ElementState, MouseButton, TouchPhase, WindowEvent};
@@ -46,6 +47,7 @@ pub(crate) struct PointerState {
     pub(crate) pointer: WlPointer,
     pub(crate) shape_device: Option<WpCursorShapeDeviceV1>,
     pub(crate) cursor_surface: Option<WlSurface>,
+    pub(crate) cursor_viewport: Option<WpViewport>,
     pub(crate) cursor_buffer: Option<ShmBuffer>,
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) surface: Option<WindowId>,
@@ -62,12 +64,14 @@ impl PointerState {
         pointer: WlPointer,
         shape_device: Option<WpCursorShapeDeviceV1>,
         cursor_surface: Option<WlSurface>,
+        cursor_viewport: Option<WpViewport>,
         relative_pointer: Option<ZwpRelativePointerV1>,
     ) -> Self {
         Self {
             pointer,
             shape_device,
             cursor_surface,
+            cursor_viewport,
             cursor_buffer: None,
             relative_pointer,
             surface: None,
@@ -80,12 +84,24 @@ impl PointerState {
         }
     }
 
+    pub(crate) fn clear_surface_focus(&mut self) -> Option<WindowId> {
+        let prev = self.surface.take();
+        self.latest_enter_serial = None;
+        self.scroll_phase = TouchPhase::Ended;
+        self.pending_axis = PendingAxisFrame::default();
+        self.has_pending_axis = false;
+        prev
+    }
+
     pub(crate) fn destroy(mut self) {
         if let Some(rel) = self.relative_pointer.take() {
             rel.destroy();
         }
         if let Some(shape) = self.shape_device.take() {
             shape.destroy();
+        }
+        if let Some(vp) = self.cursor_viewport.take() {
+            vp.destroy();
         }
         self.cursor_buffer = None;
         if let Some(surf) = self.cursor_surface.take() {
@@ -95,6 +111,16 @@ impl PointerState {
             self.pointer.release();
         }
     }
+}
+
+/// Returns whether a `wl_pointer.leave` for `leaving` should clear the pointer's current surface.
+#[inline]
+pub(crate) fn should_clear_pointer_surface(
+    current: Option<WindowId>,
+    leaving: WindowId,
+    current_still_open: bool,
+) -> bool {
+    current.is_some_and(|id| id == leaving || !current_still_open)
 }
 
 fn wayland_button_to_mouse(button: u32) -> MouseButton {
@@ -108,7 +134,7 @@ fn wayland_button_to_mouse(button: u32) -> MouseButton {
     }
 }
 
-fn flush_axis_frame(state: &mut WaylandState, seat_id: &wayland_client::backend::ObjectId) {
+fn flush_axis_frame(state: &mut WaylandState, seat_id: &rune_core::linux_wayland::backend::ObjectId) {
     let Some(seat) = state.seats.get_mut(seat_id) else {
         return;
     };
@@ -147,17 +173,19 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
         qh: &QueueHandle<Self>,
     ) {
         let seat_id = data.seat.id();
+        let seat_global = state.seats.get(&seat_id).map(|s| s.global_name);
         let framed = proxy.version() >= 5;
 
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_enter(seat_name, surface.id().protocol_id());
+                }
                 let window_id = make_window_id(&surface);
                 let Some(win) = state.windows.get(&window_id).cloned() else {
                     if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
                     {
-                        ptr.surface = None;
-                        ptr.latest_enter_serial = None;
-                        ptr.scroll_phase = TouchPhase::Ended;
+                        ptr.clear_surface_focus();
                     }
                     return;
                 };
@@ -186,13 +214,14 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                         &ptr.pointer,
                         ptr.shape_device.as_ref(),
                         ptr.cursor_surface.as_ref(),
+                        ptr.cursor_viewport.as_ref(),
                         &mut ptr.cursor_buffer,
                         state.shm.as_ref(),
                         qh,
                         serial,
                         &cursor,
                         visible,
-                        scale.ceil() as i32,
+                        scale,
                     );
                 }
                 state.events_sink.push_window_event(
@@ -208,20 +237,36 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Leave { surface, .. } => {
-                let window_id = make_window_id(&surface);
-                if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
-                    ptr.surface = None;
-                    ptr.latest_enter_serial = None;
-                    ptr.scroll_phase = TouchPhase::Ended;
-                    ptr.pending_axis = PendingAxisFrame::default();
-                    ptr.has_pending_axis = false;
+                if let Some(seat_name) = seat_global {
+                    state.serial_tracker.lock().unwrap().on_pointer_leave(seat_name, surface.id().protocol_id());
                 }
+                let window_id = make_window_id(&surface);
+                let cleared = if let Some(ptr) =
+                    state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut())
+                {
+                    let current_still_open =
+                        ptr.surface.is_some_and(|id| state.windows.contains_key(&id));
+                    if should_clear_pointer_surface(ptr.surface, window_id, current_still_open) {
+                        ptr.clear_surface_focus()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if let Some(win) = state.windows.get(&window_id) {
-                    win.lock().unwrap().pointer_left(proxy);
-                    state.events_sink.push_window_event(
-                        WindowEvent::CursorLeft { device_id: WAYLAND_DEVICE_ID },
-                        window_id,
-                    );
+                    let was_entered = {
+                        let mut st = win.lock().unwrap();
+                        let before = st.entered_pointers.len();
+                        st.pointer_left(proxy);
+                        st.entered_pointers.len() != before
+                    };
+                    if was_entered || cleared == Some(window_id) {
+                        state.events_sink.push_window_event(
+                            WindowEvent::CursorLeft { device_id: WAYLAND_DEVICE_ID },
+                            window_id,
+                        );
+                    }
                 }
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
@@ -249,6 +294,10 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
                 );
             }
             wl_pointer::Event::Button { serial, button, state: WEnum::Value(btn_state), .. } => {
+                if let Some(seat_name) = seat_global {
+                    let pressed = matches!(btn_state, ButtonState::Pressed);
+                    state.serial_tracker.lock().unwrap().on_pointer_button(seat_name, serial, pressed);
+                }
                 let window_id = state
                     .seats
                     .get_mut(&seat_id)
@@ -282,8 +331,8 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
             wl_pointer::Event::Axis { axis: WEnum::Value(axis), value, .. } => {
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     match axis {
-                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.absolute += value,
-                        Axis::VerticalScroll => ptr.pending_axis.vertical.absolute += value,
+                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.add_absolute(value),
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.add_absolute(value),
                         _ => {}
                     }
                     ptr.has_pending_axis = true;
@@ -311,8 +360,10 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
             wl_pointer::Event::AxisDiscrete { axis: WEnum::Value(axis), discrete } => {
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     match axis {
-                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.discrete += discrete,
-                        Axis::VerticalScroll => ptr.pending_axis.vertical.discrete += discrete,
+                        Axis::HorizontalScroll => {
+                            ptr.pending_axis.horizontal.add_discrete(discrete);
+                        }
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.add_discrete(discrete),
                         _ => {}
                     }
                     ptr.has_pending_axis = true;
@@ -321,8 +372,10 @@ impl Dispatch<WlPointer, PointerData> for WaylandState {
             wl_pointer::Event::AxisValue120 { axis: WEnum::Value(axis), value120 } => {
                 if let Some(ptr) = state.seats.get_mut(&seat_id).and_then(|s| s.pointer.as_mut()) {
                     match axis {
-                        Axis::HorizontalScroll => ptr.pending_axis.horizontal.value120 += value120,
-                        Axis::VerticalScroll => ptr.pending_axis.vertical.value120 += value120,
+                        Axis::HorizontalScroll => {
+                            ptr.pending_axis.horizontal.add_value120(value120);
+                        }
+                        Axis::VerticalScroll => ptr.pending_axis.vertical.add_value120(value120),
                         _ => {}
                     }
                     ptr.has_pending_axis = true;

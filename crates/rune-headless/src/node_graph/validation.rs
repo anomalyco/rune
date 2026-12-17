@@ -84,10 +84,12 @@ pub fn has_cycle(nodes: &[GraphNode], edges: &[GraphEdge]) -> bool {
 
 /// Validates a candidate connection between `a` and `b` against `nodes`, `edges`, and `rules`.
 ///
-/// Endpoints may be passed in either order (`output -> input` or `input -> output`, matching
-/// users dragging a wire from either end); on success, returns the normalized
-/// [`ConnectionRequest`] with `from` guaranteed to be an [`PortDirection::Output`] and `to`
-/// guaranteed to be a [`PortDirection::Input`].
+/// Rejects same-node self-loops with [`ConnectionError::SelfLoop`]; use
+/// [`validate_connection_with_self_loops`] to opt into self-loops independently of
+/// [`ConnectionRules::allow_cycles`]. Endpoints may be passed in either order (`output -> input` or
+/// `input -> output`, matching users dragging a wire from either end); on success, returns the
+/// normalized [`ConnectionRequest`] with `from` guaranteed to be an [`PortDirection::Output`] and
+/// `to` guaranteed to be a [`PortDirection::Input`].
 pub fn validate_connection(
     nodes: &[GraphNode],
     edges: &[GraphEdge],
@@ -95,9 +97,25 @@ pub fn validate_connection(
     b: &PortEndpoint,
     rules: ConnectionRules,
 ) -> Result<ConnectionRequest, ConnectionError> {
+    validate_connection_with_self_loops(nodes, edges, a, b, rules, false)
+}
+
+/// Like [`validate_connection`], allowing same-node self-loops when `allow_self_loops` is `true`
+/// independently of [`ConnectionRules::allow_cycles`].
+///
+/// Multi-node cycles are still rejected when `rules.allow_cycles` is `false`, and
+/// [`would_create_cycle`] / [`has_cycle`] continue to report `true` for 1-cycles.
+pub fn validate_connection_with_self_loops(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    a: &PortEndpoint,
+    b: &PortEndpoint,
+    rules: ConnectionRules,
+    allow_self_loops: bool,
+) -> Result<ConnectionRequest, ConnectionError> {
     let port_a = port_of(nodes, a)?;
     let port_b = port_of(nodes, b)?;
-    if a.node == b.node {
+    if a.node == b.node && !allow_self_loops {
         return Err(ConnectionError::SelfLoop);
     }
     if port_a.direction == port_b.direction {
@@ -122,7 +140,10 @@ pub fn validate_connection(
             return Err(ConnectionError::PortFull { endpoint: endpoint.clone(), limit });
         }
     }
-    if !rules.allow_cycles && would_create_cycle(edges, &from_ep.node, &to_ep.node) {
+    if from_ep.node != to_ep.node
+        && !rules.allow_cycles
+        && would_create_cycle(edges, &from_ep.node, &to_ep.node)
+    {
         return Err(ConnectionError::WouldCreateCycle);
     }
     Ok(ConnectionRequest { from: from_ep.clone(), to: to_ep.clone() })

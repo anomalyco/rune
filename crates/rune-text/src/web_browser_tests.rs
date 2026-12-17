@@ -32,7 +32,7 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         text_manifest.lines().any(|l| {
             l.trim_start().starts_with(
-                r#"web-browser = ["rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#,
+                r#"web-browser = ["text-full", "rune-image/web-browser", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "rune-svg/svg"]"#,
             )
         }),
         "feature `web-browser` must gate optional browser deps in crates/rune-text/Cargo.toml"
@@ -55,16 +55,15 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
             "wasm32 dependency `{dep}` must be optional: {line}"
         );
     }
-    for non_optional in ["brotli-decompressor = {", "parley_engine = {"] {
-        let line = browser_section
-            .lines()
-            .find(|l| l.trim_start().starts_with(non_optional))
-            .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
-        assert!(
-            !line.contains("optional = true"),
-            "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
-        );
-    }
+    let non_optional = "rune-brotli = {";
+    let line = browser_section
+        .lines()
+        .find(|l| l.trim_start().starts_with(non_optional))
+        .unwrap_or_else(|| panic!("missing non-optional wasm32 dependency `{non_optional}`"));
+    assert!(
+        !line.contains("optional = true"),
+        "wasm32 dependency `{non_optional}` must remain non-optional: {line}"
+    );
 
     let rune_manifest =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../rune/Cargo.toml"))
@@ -80,8 +79,8 @@ fn web_browser_feature_gates_rune_text_and_rune_manifests() {
     assert!(
         rune_manifest
             .lines()
-            .any(|l| l.trim_start().starts_with(r#"web-browser = ["rune-image/web-browser", "rune-text/web-browser"]"#)),
-        "feature `web-browser` must forward to rune-image and rune-text in crates/rune/Cargo.toml"
+            .any(|l| l.trim_start().starts_with(r#"web-browser = ["text-full", "rune-image/web-browser", "rune-text/web-browser"]"#)),
+        "feature `web-browser` must forward to text-full, rune-image, and rune-text in crates/rune/Cargo.toml"
     );
 }
 

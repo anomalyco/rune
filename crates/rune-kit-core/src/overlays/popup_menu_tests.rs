@@ -386,3 +386,251 @@ fn from_popup_menu_auto_unmounts_on_blur_and_deferred_pick_without_clearing_stat
     assert!(!has_item(&rt, "pm-item-copy"), "modal Menu::from_popup_menu unmounts on deferred pick");
     assert_eq!(rt.state.picks, [None, Some("copy".into())]);
 }
+
+#[test]
+fn in_window_field_menu_keeps_text_input_selection_across_submenu_escape_copy_and_cut() {
+    use rune::{Color, PaintCommand, SelectionStyle, TextEdit};
+    use crate::TextInput;
+
+    const ACTIVE: Color = Color { r: 0.14, g: 0.44, b: 0.90, a: 1.0 };
+    const INACTIVE: Color = Color { r: 0.56, g: 0.56, b: 0.56, a: 1.0 };
+
+    struct FieldApp {
+        edit: TextEdit,
+        popup: Option<PopupMenuRequest>,
+        custom_picks: usize,
+    }
+
+    fn field_view(s: &FieldApp, cx: &mut Cx<FieldApp>) -> El {
+        let k = Kit::neutral(cx.system_dark());
+        let mut layer = Vec::new();
+        let body = col().key("body").w_full().h_full().padding(16.0).child(
+            TextInput::new(&s.edit)
+                .width(Some(240.0))
+                .selection_style(
+                    SelectionStyle::new(ACTIVE)
+                        .ink(Color::WHITE)
+                        .inactive(INACTIVE, Some(Color::BLACK)),
+                )
+                .on_edit(|s: &mut FieldApp| &mut s.edit)
+                .field_menu(
+                    |_: &mut FieldApp, _, menu: PopupMenu| {
+                        menu.separator().submenu(
+                            "More",
+                            PopupMenu::new().item(PopupItem::new("app:mark", "Mark")),
+                        )
+                    },
+                    |s: &mut FieldApp, id, _, _| {
+                        if id == "app:mark" {
+                            s.custom_picks += 1;
+                        }
+                    },
+                )
+                .build(&k)
+                .key("field"),
+        );
+        if let Some(req) = &s.popup {
+            let _ = Menu::from_popup_menu("pm", req, |s: &mut FieldApp, picked, tx: &mut Tx| {
+                s.popup = None;
+                tx.resolve_popup_menu(picked);
+            })
+            .build(&k, &mut layer);
+        }
+        root(body, layer)
+    }
+
+    let sel_fills = |rt: &mut rune::Runtime<FieldApp>| -> Vec<([f32; 4], Color)> {
+        rt.frame_snapshot(0.0)
+            .snapshot
+            .commands
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                PaintCommand::Fill { role: "selection", shape, color, .. } => Some((shape.rect, color)),
+                _ => None,
+            })
+            .collect()
+    };
+    let caret_count = |rt: &mut rune::Runtime<FieldApp>| -> usize {
+        rt.frame_snapshot(0.0)
+            .snapshot
+            .commands
+            .iter()
+            .filter(|cmd| matches!(cmd, PaintCommand::Caret { .. }))
+            .count()
+    };
+    let approx_c = |a: Color, b: Color| {
+        (a.r - b.r).abs() < 1e-3 && (a.g - b.g).abs() < 1e-3 && (a.b - b.b).abs() < 1e-3
+    };
+    let right_click_sel = |rt: &mut rune::Runtime<FieldApp>, r: [f32; 4]| {
+        let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+    };
+    let click_key = |rt: &mut rune::Runtime<FieldApp>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    };
+
+    let board = rune::clipboard::memory();
+    let mut rt = App::new(AppSpec::new(
+        "kit-field-menu-selection",
+        (460.0, 320.0),
+        || FieldApp { edit: TextEdit::new("hello world"), popup: None, custom_picks: 0 },
+        field_view,
+    ))
+    .in_window_popup_menus(true)
+    .on_popup_menu(|s: &mut FieldApp, req: PopupMenuRequest, _| s.popup = Some(req))
+    .headless_runtime((460.0, 320.0), Env::new(true, 1.0));
+    rt.use_clipboard(&board);
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    // Focus TextInput and select "hello" (0..5).
+    let tb = rt.elements().into_iter().find(|e| e.role == "textbox").expect("textbox");
+    rt.pointer_down(tb.rect[0] + 6.0, tb.rect[1] + tb.rect[3] * 0.5);
+    rt.pointer_up(tb.rect[0] + 6.0, tb.rect[1] + tb.rect[3] * 0.5);
+    rt.frame(0.0);
+    rt.update(|s, _| s.edit.set_selection(0, 5));
+    rt.frame(0.0);
+    let active_fills = sel_fills(&mut rt);
+    assert_eq!(active_fills.len(), 1);
+    assert!(approx_c(active_fills[0].1, ACTIVE));
+    let sel_rect = active_fills[0].0;
+
+    // 1. Right-click inside selection opens in-window Menu::from_popup_menu while keeping selection.
+    right_click_sel(&mut rt, sel_rect);
+    assert!(rt.state.popup.is_some());
+    assert!(!rt.state.edit.focused, "in-window menu takes focus");
+    let open_fills = sel_fills(&mut rt);
+    assert_eq!(open_fills.len(), 1, "selection remains visible while field menu is open");
+    assert!(approx_c(open_fills[0].1, INACTIVE), "selection paints with inactive pair");
+    assert_eq!(caret_count(&mut rt), 0, "no caret while menu is open");
+
+    // 2. Opening and focusing the anchored submenu still keeps the field's selection visible.
+    let sub_key = rt
+        .elements()
+        .into_iter()
+        .find_map(|e| e.key.filter(|k| k.starts_with("pm-sub-")))
+        .expect("More submenu trigger");
+    click_key(&mut rt, &sub_key);
+    assert!(rt.find("pm-item-app:mark").is_some(), "submenu item mounted");
+    rt.update(|_, tx| tx.focus("pm-item-app:mark", true));
+    rt.frame(0.0);
+    let sub_fills = sel_fills(&mut rt);
+    assert_eq!(sub_fills.len(), 1, "selection remains visible while submenu holds focus");
+    assert!(approx_c(sub_fills[0].1, INACTIVE));
+    assert_eq!(caret_count(&mut rt), 0);
+
+    // 3. Escape closes submenu/menu and returns focus to TextInput with active selection.
+    for _ in 0..2 {
+        if rt.state.popup.is_none() {
+            break;
+        }
+        rt.key(KeyEvent::from(Key::Escape));
+        rt.frame(0.0);
+    }
+    assert!(rt.state.popup.is_none());
+    assert!(rt.state.edit.focused);
+    assert_eq!(rt.state.edit.range(), (0, 5));
+    assert!(approx_c(sel_fills(&mut rt)[0].1, ACTIVE));
+
+    // 4. Right-click -> Copy copies "hello" and returns focus with selection intact.
+    right_click_sel(&mut rt, sel_rect);
+    click_key(&mut rt, "pm-item-copy");
+    assert!(rt.state.popup.is_none());
+    assert!(rt.state.edit.focused);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("hello"));
+    assert_eq!(rt.state.edit.text, "hello world");
+    assert_eq!(rt.state.edit.range(), (0, 5));
+
+    // 5. Right-click -> Cut removes "hello", copies it, and clears the selection fill.
+    right_click_sel(&mut rt, sel_rect);
+    click_key(&mut rt, "pm-item-cut");
+    assert!(rt.state.popup.is_none());
+    assert!(rt.state.edit.focused);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("hello"));
+    assert_eq!(rt.state.edit.text, " world");
+    assert!(sel_fills(&mut rt).is_empty());
+}
+
+#[test]
+fn from_popup_menu_nested_submenu_reclick_stays_open_and_a11y_click_focuses() {
+    use rune::a11y::Action;
+
+    let menu = PopupMenu::new()
+        .submenu(
+            "Share",
+            PopupMenu::new()
+                .submenu("More", PopupMenu::new().item(PopupItem::new("fax", "Fax")))
+                .item(PopupItem::new("mail", "Mail")),
+        )
+        .submenu("Export", PopupMenu::new().item(PopupItem::new("pdf", "PDF")));
+
+    let mut rt = App::new(AppSpec::new("kit-popup-submenu-reclick", (640.0, 360.0), Demo::default, view))
+        .in_window_popup_menus(true)
+        .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+        .headless_runtime((640.0, 360.0), Env::new(true, 1.0));
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    rt.frame(0.0);
+
+    let tick = |rt: &mut rune::Runtime<Demo>| {
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+    };
+    let click = |rt: &mut rune::Runtime<Demo>, key: &str| {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing `{key}`"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        tick(rt);
+    };
+    let mounted = |rt: &rune::Runtime<Demo>, key: &str| {
+        rt.elements().into_iter().any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    };
+    let focused = |rt: &rune::Runtime<Demo>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+    };
+
+    rt.update(move |_, tx| {
+        tx.popup_menu(menu.clone(), (24.0, 24.0), |s: &mut Demo, p, _| s.picks.push(p.map(str::to_owned)));
+    });
+    tick(&mut rt);
+
+    click(&mut rt, "pm-sub-0");
+    assert!(mounted(&rt, "pm-sub-0-0"));
+    click(&mut rt, "pm-sub-0-0");
+    assert!(mounted(&rt, "pm-item-fax"));
+
+    // Re-clicking open nested or parent submenu rows keeps them open.
+    click(&mut rt, "pm-sub-0-0");
+    assert!(mounted(&rt, "pm-item-fax"), "re-clicking nested submenu must keep it open");
+    click(&mut rt, "pm-sub-0");
+    assert!(mounted(&rt, "pm-sub-0-0") && mounted(&rt, "pm-item-fax"));
+
+    // Clicking a sibling submenu closes the previous branch and opens the sibling.
+    click(&mut rt, "pm-sub-1");
+    assert!(mounted(&rt, "pm-item-pdf") && !mounted(&rt, "pm-sub-0-0"));
+
+    // Park pointer outside menus and exercise assistive Action::Click focus routing.
+    rt.pointer_move(620.0, 340.0);
+    tick(&mut rt);
+    assert!(rt.accessibility_action("pm-sub-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(mounted(&rt, "pm-sub-0-0") && !mounted(&rt, "pm-item-pdf"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-sub-0-0"));
+
+    assert!(rt.accessibility_action("pm-sub-0-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(mounted(&rt, "pm-item-fax"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-item-fax"));
+
+    assert!(rt.accessibility_action("pm-sub-0-0", Action::Click, None));
+    tick(&mut rt);
+    assert!(!mounted(&rt, "pm-item-fax") && mounted(&rt, "pm-sub-0-0"));
+    assert_eq!(focused(&rt).as_deref(), Some("pm-sub-0-0"));
+    assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
+}

@@ -725,7 +725,7 @@ impl RuntimeCore {
         let rect_k = |r: [f32; 4]| { let [x, y] = at_k([r[0], r[1]]); [x, y, r[2] * k, r[3] * k] };
         let words_fb: Arc<str> = Arc::from(self.text.resolved_family(look.font.family).as_deref().unwrap_or(self.text.families().0));
         let key_fb: Arc<str> = Arc::from(self.text.resolved_family(key.font.family).as_deref().unwrap_or(self.text.families().0));
-        let emit_text = |rec: &mut SnapshotRecorder, layout: &std::rc::Rc<parley::Layout<Ink>>, text: &Arc<str>, line_base: usize, origin: [f32; 2], style: crate::TextStyle, fb: &Arc<str>, ink: Color| {
+        let emit_text = |rec: &mut SnapshotRecorder, layout: &std::rc::Rc<crate::text::BrokenParagraph>, text: &Arc<str>, line_base: usize, origin: [f32; 2], style: crate::TextStyle, fb: &Arc<str>, ink: Color| {
             let fam = crate::text::resolved_family_of(&TextLayout::Single(layout.clone())).map(Arc::<str>::from).unwrap_or_else(|| fb.clone());
             let start = rec.commands.len();
             emit_layout_runs(
@@ -775,9 +775,9 @@ impl RuntimeCore {
                         let (exact, drawn, icon_o) = (*size * s, *size * s * k, (key.ink.a * alpha).clamp(0.0, 1.0));
                         if exact > 1e-4 && drawn > 1e-4 && icon_o > 0.0005 {
                             let pos = at_k([cap[0] + ((cap[2] - exact) * 0.5).round(), cap[1] + ((cap[3] - exact) * 0.5).round()]);
-                            let kind = crate::runtime::hooks::icon_kind(&mut self.text, *icon);
+                            let kind = crate::runtime::hooks::icon_kind(&mut self.text, icon);
                             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                                emit_snapshot_inline_icon(rec, None, *icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
+                                emit_snapshot_inline_icon(rec, None, icon, kind, [pos[0], pos[1], drawn, drawn], Color { a: 1.0, ..key.ink }, icon_o, inv_s);
                             }
                         }
                     }

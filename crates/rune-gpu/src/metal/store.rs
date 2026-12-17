@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
-use objc2_metal::MTLResource;
 use rune_core::sync::Mutex;
 
 use super::Shared;
@@ -286,7 +284,7 @@ impl Store {
                 if let Some(current) = &slots.current
                     && let Some(label) = current.raw.label()
                 {
-                    fresh.raw.setLabel(Some(&label));
+                    fresh.raw.set_label(Some(&label));
                 }
                 (Arc::new(fresh), u64::MAX)
             }
@@ -314,7 +312,8 @@ impl Store {
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
         let evicted = if slots.spares.len() > SPARES { slots.spares.pop_front() } else { None };
-        slots.last_swap = Some(Instant::now());
+        #[allow(clippy::disallowed_methods)]
+        { slots.last_swap = Some(Instant::now()); }
         let register = !slots.registered;
         if register { slots.registered = true; }
         slots.write(offset, data);
@@ -368,7 +367,7 @@ impl Store {
         // each spare had `Arc::strong_count == 1` (zero in-flight command buffers), so
         // `BufferRaw::drop` marks it `MTLPurgeableState::Empty` right before `objc_release`.
         if !dropped.is_empty() {
-            objc2::rc::autoreleasepool(|_| drop(dropped));
+            rune_objc::autoreleasepool(|| drop(dropped));
         }
         keep_registered
     }
@@ -406,6 +405,7 @@ impl Shared {
     /// Drops idle spares on tracked buffer stores once `SPARE_IDLE_COOLDOWN` has elapsed since
     /// their last swap, or immediately when `force_idle` is true. Fast-paths with one atomic load
     /// when no store holds spares.
+    #[allow(clippy::disallowed_methods)]
     pub(super) fn trim_spares(&self, force_idle: bool) {
         self.trim_spares_at(Instant::now(), force_idle);
     }

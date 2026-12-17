@@ -1,5 +1,5 @@
 //! Bounded recycle pools for captured retained-layer buffers (`Arc<Vec<Instance>>`, mark buffers,
-//! hit-target lists, and commit hit-region scratch) on [`PresentBridge`].
+//! hit-target lists, and commit/composite scratch) on [`PresentBridge`].
 //!
 //! Retired buffers from displaced or evicted [`RetainedLayerContent`] entries are reclaimed when
 //! uniquely owned (`Arc::get_mut`) within both an entry cap (`MAX_POOLED_BUFFERS`) and a total
@@ -9,12 +9,13 @@
 
 use std::sync::Arc;
 
+use rune_core::fx::FxHashMap;
 use rune_motion::NodeId;
 use rune_paint::Instance;
-use rune_core::fx::FxHashMap;
 
-use super::{FallbackPose, PresentBridge};
 use super::commit::FallbackEntry;
+use super::latch::used;
+use super::{FallbackPose, PresentBridge};
 use crate::content::{
     MAX_OVERLAY_OCCLUDERS, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
 };
@@ -48,16 +49,304 @@ pub(super) fn fill_hit_regions(targets: &[RetainedTargetBinding], out: &mut Vec<
     );
 }
 
-/// Bounded per-bridge pool of retired capture buffers plus reusable commit hit-region scratch.
+/// Uniform interface for poolable vector containers (`Vec<T>` and uniquely-owned `Arc<Vec<T>>`).
+trait PooledBuf: Sized {
+    fn capacity(&self) -> usize;
+    fn cap_bytes(&self) -> usize;
+    /// Clears contents if uniquely owned and eligible for pooling; returns `false` if shared.
+    fn clear_for_pool(&mut self) -> bool;
+    /// Clears contents and reserves `min_cap` if uniquely owned; returns `false` if shared.
+    fn reset_with_cap(&mut self, min_cap: usize) -> bool;
+    fn empty() -> Self;
+    fn with_cap(min_cap: usize) -> Self;
+}
+
+impl<T> PooledBuf for Vec<T> {
+    #[inline]
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+    #[inline]
+    fn cap_bytes(&self) -> usize {
+        Vec::capacity(self).saturating_mul(core::mem::size_of::<T>())
+    }
+    #[inline]
+    fn clear_for_pool(&mut self) -> bool {
+        self.clear();
+        true
+    }
+    #[inline]
+    fn reset_with_cap(&mut self, min_cap: usize) -> bool {
+        self.clear();
+        self.reserve(min_cap);
+        true
+    }
+    #[inline]
+    fn empty() -> Self {
+        Vec::new()
+    }
+    #[inline]
+    fn with_cap(min_cap: usize) -> Self {
+        Vec::with_capacity(min_cap)
+    }
+}
+
+impl<T> PooledBuf for Arc<Vec<T>> {
+    #[inline]
+    fn capacity(&self) -> usize {
+        Vec::capacity(self)
+    }
+    #[inline]
+    fn cap_bytes(&self) -> usize {
+        Vec::capacity(self).saturating_mul(core::mem::size_of::<T>())
+    }
+    #[inline]
+    fn clear_for_pool(&mut self) -> bool {
+        if let Some(vec) = Arc::get_mut(self) {
+            vec.clear();
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn reset_with_cap(&mut self, min_cap: usize) -> bool {
+        if let Some(vec) = Arc::get_mut(self) {
+            vec.clear();
+            vec.reserve(min_cap);
+            true
+        } else {
+            false
+        }
+    }
+    #[inline]
+    fn empty() -> Self {
+        Arc::new(Vec::new())
+    }
+    #[inline]
+    fn with_cap(min_cap: usize) -> Self {
+        Arc::new(Vec::with_capacity(min_cap))
+    }
+}
+
+/// Bounded best-fit recycle pool for one [`PooledBuf`] container type.
+struct BufferPool<B>(Vec<B>);
+
+impl<B> Default for BufferPool<B> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<B: PooledBuf> BufferPool<B> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.0 = Vec::new();
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.0.iter().map(PooledBuf::cap_bytes).sum()
+    }
+
+    #[inline]
+    fn largest_entry(&self) -> Option<(usize, usize)> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.cap_bytes()))
+            .max_by_key(|&(_, bytes)| bytes)
+    }
+
+    #[inline]
+    fn evict_at(&mut self, idx: usize) {
+        self.0.swap_remove(idx);
+    }
+
+    /// Ensures a slot is free for an incoming buffer with `cap`, evicting the smallest pooled
+    /// entry only when `cap` is strictly larger.
+    fn prepare_slot(&mut self, cap: usize) -> bool {
+        if self.0.len() < MAX_POOLED_BUFFERS {
+            return true;
+        }
+        let Some((min_idx, min_cap)) = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, b.capacity()))
+            .min_by_key(|&(_, c)| c)
+        else {
+            return false;
+        };
+        if cap <= min_cap {
+            return false;
+        }
+        self.0.swap_remove(min_idx);
+        true
+    }
+
+    #[inline]
+    fn push(&mut self, buf: B) {
+        self.0.push(buf);
+    }
+
+    /// Pops the best-fitting pooled buffer (smallest `>= min_cap` within `4×`, else largest
+    /// `<= 4×`), or allocates a fresh one when none fits.
+    fn take(&mut self, min_cap: usize) -> B {
+        if min_cap == 0 {
+            return B::empty();
+        }
+        let max_cap = min_cap.saturating_mul(4).max(MAX_OVERCAP_FLOOR);
+        let best = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                let c = b.capacity();
+                c >= min_cap && c <= max_cap
+            })
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.capacity() <= max_cap)
+                    .max_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)
+            });
+        if let Some(idx) = best {
+            let mut buf = self.0.swap_remove(idx);
+            if buf.reset_with_cap(min_cap) {
+                return buf;
+            }
+        }
+        B::with_cap(min_cap)
+    }
+}
+
+impl<T> BufferPool<Vec<T>> {
+    /// Pops a warm pooled vector when final length is not yet known at capture close.
+    fn take_warm(&mut self, cap_ceiling: usize) -> Vec<T> {
+        let Some((idx, _)) = self
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (i, v.capacity()))
+            .min_by_key(|&(_, c)| c)
+        else {
+            return Vec::new();
+        };
+        let mut vec = self.0.swap_remove(idx);
+        vec.clear();
+        if vec.capacity() > cap_ceiling {
+            vec.shrink_to(cap_ceiling);
+        }
+        vec
+    }
+}
+
+#[derive(Default)]
+struct RecyclePools {
+    instances: BufferPool<Arc<Vec<Instance>>>,
+    marks: BufferPool<Arc<Vec<u32>>>,
+    targets: BufferPool<Vec<RetainedTargetBinding>>,
+    wheel_targets: BufferPool<Vec<WheelTarget>>,
+    help_targets: BufferPool<Vec<HelpTarget>>,
+    overlay_local_rects: BufferPool<Vec<PresentRect>>,
+    overlay_occluders: BufferPool<Vec<PresentRect>>,
+}
+
+impl RecyclePools {
+    fn recycle<B: PooledBuf>(&mut self, mut buf: B, select: fn(&mut Self) -> &mut BufferPool<B>) {
+        if !buf.clear_for_pool() {
+            return;
+        }
+        let bytes = buf.cap_bytes();
+        if bytes == 0 || bytes > MAX_POOL_BYTES {
+            return;
+        }
+        let cap = buf.capacity();
+        if !select(self).prepare_slot(cap) {
+            return;
+        }
+        if self.evict_to_fit(bytes) {
+            select(self).push(buf);
+        }
+    }
+
+    fn evict_to_fit(&mut self, needed_bytes: usize) -> bool {
+        if needed_bytes > MAX_POOL_BYTES {
+            return false;
+        }
+        while self.total_bytes().saturating_add(needed_bytes) > MAX_POOL_BYTES {
+            if !self.evict_largest() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn evict_largest(&mut self) -> bool {
+        let candidates = [
+            self.instances.largest_entry().map(|(i, b)| (0u8, i, b)),
+            self.marks.largest_entry().map(|(i, b)| (1u8, i, b)),
+            self.targets.largest_entry().map(|(i, b)| (2u8, i, b)),
+            self.wheel_targets.largest_entry().map(|(i, b)| (3u8, i, b)),
+            self.help_targets.largest_entry().map(|(i, b)| (4u8, i, b)),
+            self.overlay_local_rects
+                .largest_entry()
+                .map(|(i, b)| (5u8, i, b)),
+            self.overlay_occluders
+                .largest_entry()
+                .map(|(i, b)| (6u8, i, b)),
+        ];
+        let Some((which, idx, _)) = candidates.into_iter().flatten().max_by_key(|&(_, _, b)| b)
+        else {
+            return false;
+        };
+        match which {
+            0 => self.instances.evict_at(idx),
+            1 => self.marks.evict_at(idx),
+            2 => self.targets.evict_at(idx),
+            3 => self.wheel_targets.evict_at(idx),
+            4 => self.help_targets.evict_at(idx),
+            5 => self.overlay_local_rects.evict_at(idx),
+            _ => self.overlay_occluders.evict_at(idx),
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.instances.clear();
+        self.marks.clear();
+        self.targets.clear();
+        self.wheel_targets.clear();
+        self.help_targets.clear();
+        self.overlay_local_rects.clear();
+        self.overlay_occluders.clear();
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.instances.total_bytes()
+            + self.marks.total_bytes()
+            + self.targets.total_bytes()
+            + self.wheel_targets.total_bytes()
+            + self.help_targets.total_bytes()
+            + self.overlay_local_rects.total_bytes()
+            + self.overlay_occluders.total_bytes()
+    }
+}
+
+/// Bounded per-bridge pool of retired capture buffers plus reusable commit & composite scratch.
 #[derive(Default)]
 pub(super) struct CaptureBufferPool {
-    free_instance_arcs: Vec<Arc<Vec<Instance>>>,
-    free_mark_arcs: Vec<Arc<Vec<u32>>>,
-    free_targets: Vec<Vec<RetainedTargetBinding>>,
-    free_wheel_targets: Vec<Vec<WheelTarget>>,
-    free_help_targets: Vec<Vec<HelpTarget>>,
-    free_overlay_local_rects: Vec<Vec<PresentRect>>,
-    free_overlay_occluders: Vec<Vec<PresentRect>>,
+    pools: RecyclePools,
     pub(super) scratch_hit_regions: Vec<HitRegion>,
     pub(super) scratch_eligible: Vec<(RetainedLayerSpec, RetainedLayerContent)>,
     pub(super) scratch_fallbacks: Vec<FallbackEntry>,
@@ -66,6 +355,8 @@ pub(super) struct CaptureBufferPool {
     pub(super) scratch_gone: Vec<RetainedLayerId>,
     pub(super) scratch_handled_removed: Vec<RetainedLayerId>,
     pub(super) scratch_fallback_poses: FxHashMap<RetainedLayerId, FallbackPose>,
+    pub(super) scratch_composite_plan: Vec<(usize, usize, usize)>,
+    pub(super) scratch_content_index: FxHashMap<RetainedLayerId, usize>,
 }
 
 impl CaptureBufferPool {
@@ -79,324 +370,24 @@ impl CaptureBufferPool {
             wheel_targets,
             help_targets,
             overlay_local_rects,
-            overlay_occluders,
+            mut overlay_occluders,
             ..
         } = content;
-        self.recycle_instance_arc(instances);
+        self.pools.recycle(instances, |p| &mut p.instances);
         if let Some(m) = marks {
-            self.recycle_mark_arc(m);
+            self.pools.recycle(m, |p| &mut p.marks);
         }
-        self.recycle_targets(targets);
-        self.recycle_wheel_targets(wheel_targets);
-        self.recycle_help_targets(help_targets);
-        self.recycle_overlay_local_rects(overlay_local_rects);
-        self.recycle_overlay_occluders(overlay_occluders);
-    }
-
-    fn recycle_instance_arc(&mut self, mut arc: Arc<Vec<Instance>>) {
-        let Some(vec) = Arc::get_mut(&mut arc) else {
-            return;
-        };
-        let bytes = vec.capacity().saturating_mul(core::mem::size_of::<Instance>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
+        self.pools.recycle(targets, |p| &mut p.targets);
+        self.pools.recycle(wheel_targets, |p| &mut p.wheel_targets);
+        self.pools.recycle(help_targets, |p| &mut p.help_targets);
+        self.pools
+            .recycle(overlay_local_rects, |p| &mut p.overlay_local_rects);
+        if overlay_occluders.capacity() > MAX_OVERLAY_OCCLUDERS {
+            overlay_occluders.clear();
+            overlay_occluders.shrink_to(MAX_OVERLAY_OCCLUDERS);
         }
-        vec.clear();
-        let cap = vec.capacity();
-        if self.free_instance_arcs.len() >= MAX_POOLED_BUFFERS {
-            let Some((min_idx, min_cap)) = self
-                .free_instance_arcs
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (i, a.capacity()))
-                .min_by_key(|&(_, c)| c)
-            else {
-                return;
-            };
-            if cap <= min_cap {
-                return;
-            }
-            self.free_instance_arcs.swap_remove(min_idx);
-        }
-        if self.evict_to_fit(bytes) {
-            self.free_instance_arcs.push(arc);
-        }
-    }
-
-    fn recycle_mark_arc(&mut self, mut arc: Arc<Vec<u32>>) {
-        let Some(vec) = Arc::get_mut(&mut arc) else {
-            return;
-        };
-        let bytes = vec.capacity().saturating_mul(core::mem::size_of::<u32>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        vec.clear();
-        let cap = vec.capacity();
-        if self.free_mark_arcs.len() >= MAX_POOLED_BUFFERS {
-            let Some((min_idx, min_cap)) = self
-                .free_mark_arcs
-                .iter()
-                .enumerate()
-                .map(|(i, a)| (i, a.capacity()))
-                .min_by_key(|&(_, c)| c)
-            else {
-                return;
-            };
-            if cap <= min_cap {
-                return;
-            }
-            self.free_mark_arcs.swap_remove(min_idx);
-        }
-        if self.evict_to_fit(bytes) {
-            self.free_mark_arcs.push(arc);
-        }
-    }
-
-    fn recycle_targets(&mut self, vec: Vec<RetainedTargetBinding>) {
-        let bytes = vec
-            .capacity()
-            .saturating_mul(core::mem::size_of::<RetainedTargetBinding>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        if Self::prepare_vec_slot(&mut self.free_targets, vec.capacity()) && self.evict_to_fit(bytes)
-        {
-            let mut v = vec;
-            v.clear();
-            self.free_targets.push(v);
-        }
-    }
-
-    fn recycle_wheel_targets(&mut self, vec: Vec<WheelTarget>) {
-        let bytes = vec
-            .capacity()
-            .saturating_mul(core::mem::size_of::<WheelTarget>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        if Self::prepare_vec_slot(&mut self.free_wheel_targets, vec.capacity())
-            && self.evict_to_fit(bytes)
-        {
-            let mut v = vec;
-            v.clear();
-            self.free_wheel_targets.push(v);
-        }
-    }
-
-    fn recycle_help_targets(&mut self, vec: Vec<HelpTarget>) {
-        let bytes = vec
-            .capacity()
-            .saturating_mul(core::mem::size_of::<HelpTarget>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        if Self::prepare_vec_slot(&mut self.free_help_targets, vec.capacity())
-            && self.evict_to_fit(bytes)
-        {
-            let mut v = vec;
-            v.clear();
-            self.free_help_targets.push(v);
-        }
-    }
-
-    fn recycle_overlay_local_rects(&mut self, vec: Vec<PresentRect>) {
-        let bytes = vec
-            .capacity()
-            .saturating_mul(core::mem::size_of::<PresentRect>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        if Self::prepare_vec_slot(&mut self.free_overlay_local_rects, vec.capacity())
-            && self.evict_to_fit(bytes)
-        {
-            let mut v = vec;
-            v.clear();
-            self.free_overlay_local_rects.push(v);
-        }
-    }
-
-    fn recycle_overlay_occluders(&mut self, mut vec: Vec<PresentRect>) {
-        if vec.capacity() > MAX_OVERLAY_OCCLUDERS {
-            vec.clear();
-            vec.shrink_to(MAX_OVERLAY_OCCLUDERS);
-        }
-        let bytes = vec
-            .capacity()
-            .saturating_mul(core::mem::size_of::<PresentRect>());
-        if bytes == 0 || bytes > MAX_POOL_BYTES {
-            return;
-        }
-        if Self::prepare_vec_slot(&mut self.free_overlay_occluders, vec.capacity())
-            && self.evict_to_fit(bytes)
-        {
-            vec.clear();
-            self.free_overlay_occluders.push(vec);
-        }
-    }
-
-    fn prepare_vec_slot<T>(pool: &mut Vec<Vec<T>>, cap: usize) -> bool {
-        if pool.len() < MAX_POOLED_BUFFERS {
-            return true;
-        }
-        let Some((min_idx, min_cap)) = pool
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, v.capacity()))
-            .min_by_key(|&(_, c)| c)
-        else {
-            return false;
-        };
-        if cap <= min_cap {
-            return false;
-        }
-        pool.swap_remove(min_idx);
-        true
-    }
-
-    /// Evicts the largest-byte pooled entries until `needed_bytes` fits within `MAX_POOL_BYTES`.
-    fn evict_to_fit(&mut self, needed_bytes: usize) -> bool {
-        if needed_bytes > MAX_POOL_BYTES {
-            return false;
-        }
-        while self.pooled_bytes().saturating_add(needed_bytes) > MAX_POOL_BYTES {
-            if !self.evict_largest_pooled() {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn evict_largest_pooled(&mut self) -> bool {
-        fn max_arc<T>(pool: &[Arc<Vec<T>>]) -> Option<(usize, usize)> {
-            pool.iter()
-                .enumerate()
-                .map(|(i, a)| (i, a.capacity().saturating_mul(core::mem::size_of::<T>())))
-                .max_by_key(|&(_, b)| b)
-        }
-        fn max_vec<T>(pool: &[Vec<T>]) -> Option<(usize, usize)> {
-            pool.iter()
-                .enumerate()
-                .map(|(i, v)| (i, v.capacity().saturating_mul(core::mem::size_of::<T>())))
-                .max_by_key(|&(_, b)| b)
-        }
-        let candidates = [
-            max_arc(&self.free_instance_arcs).map(|(i, b)| (0u8, i, b)),
-            max_arc(&self.free_mark_arcs).map(|(i, b)| (1u8, i, b)),
-            max_vec(&self.free_targets).map(|(i, b)| (2u8, i, b)),
-            max_vec(&self.free_wheel_targets).map(|(i, b)| (3u8, i, b)),
-            max_vec(&self.free_help_targets).map(|(i, b)| (4u8, i, b)),
-            max_vec(&self.free_overlay_local_rects).map(|(i, b)| (5u8, i, b)),
-            max_vec(&self.free_overlay_occluders).map(|(i, b)| (6u8, i, b)),
-        ];
-        let Some((which, idx, _)) = candidates.into_iter().flatten().max_by_key(|&(_, _, b)| b)
-        else {
-            return false;
-        };
-        match which {
-            0 => {
-                self.free_instance_arcs.swap_remove(idx);
-            }
-            1 => {
-                self.free_mark_arcs.swap_remove(idx);
-            }
-            2 => {
-                self.free_targets.swap_remove(idx);
-            }
-            3 => {
-                self.free_wheel_targets.swap_remove(idx);
-            }
-            4 => {
-                self.free_help_targets.swap_remove(idx);
-            }
-            5 => {
-                self.free_overlay_local_rects.swap_remove(idx);
-            }
-            _ => {
-                self.free_overlay_occluders.swap_remove(idx);
-            }
-        }
-        true
-    }
-
-    fn take_arc<T>(pool: &mut Vec<Arc<Vec<T>>>, min_cap: usize) -> Arc<Vec<T>> {
-        if min_cap == 0 {
-            return Arc::new(Vec::new());
-        }
-        let max_cap = min_cap.saturating_mul(4).max(MAX_OVERCAP_FLOOR);
-        let best = pool
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                let c = a.capacity();
-                c >= min_cap && c <= max_cap
-            })
-            .min_by_key(|(_, a)| a.capacity())
-            .map(|(i, _)| i)
-            .or_else(|| {
-                pool.iter()
-                    .enumerate()
-                    .filter(|(_, a)| a.capacity() <= max_cap)
-                    .max_by_key(|(_, a)| a.capacity())
-                    .map(|(i, _)| i)
-            });
-        if let Some(idx) = best {
-            let mut arc = pool.swap_remove(idx);
-            if let Some(vec) = Arc::get_mut(&mut arc) {
-                vec.clear();
-                vec.reserve(min_cap);
-                return arc;
-            }
-        }
-        Arc::new(Vec::with_capacity(min_cap))
-    }
-
-    fn take_vec<T>(pool: &mut Vec<Vec<T>>, min_cap: usize) -> Vec<T> {
-        if min_cap == 0 {
-            return Vec::new();
-        }
-        let max_cap = min_cap.saturating_mul(4).max(MAX_OVERCAP_FLOOR);
-        let best = pool
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                let c = v.capacity();
-                c >= min_cap && c <= max_cap
-            })
-            .min_by_key(|(_, v)| v.capacity())
-            .map(|(i, _)| i)
-            .or_else(|| {
-                pool.iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.capacity() <= max_cap)
-                    .max_by_key(|(_, v)| v.capacity())
-                    .map(|(i, _)| i)
-            });
-        if let Some(idx) = best {
-            let mut vec = pool.swap_remove(idx);
-            vec.clear();
-            vec.reserve(min_cap);
-            return vec;
-        }
-        Vec::with_capacity(min_cap)
-    }
-
-    /// Pops a warm pooled vector when final length is not yet known at capture close.
-    fn take_warm_vec<T>(pool: &mut Vec<Vec<T>>, cap_ceiling: usize) -> Vec<T> {
-        let Some((idx, _)) = pool
-            .iter()
-            .enumerate()
-            .map(|(i, v)| (i, v.capacity()))
-            .min_by_key(|&(_, c)| c)
-        else {
-            return Vec::new();
-        };
-        let mut vec = pool.swap_remove(idx);
-        vec.clear();
-        if vec.capacity() > cap_ceiling {
-            vec.shrink_to(cap_ceiling);
-        }
-        vec
+        self.pools
+            .recycle(overlay_occluders, |p| &mut p.overlay_occluders);
     }
 
     pub(super) fn fill_hit_regions_scratch(&mut self, targets: &[RetainedTargetBinding]) {
@@ -405,13 +396,7 @@ impl CaptureBufferPool {
 
     /// Drops every pooled buffer and scratch allocation (called on `rest()` and `shutdown()`).
     pub(super) fn clear(&mut self) {
-        self.free_instance_arcs = Vec::new();
-        self.free_mark_arcs = Vec::new();
-        self.free_targets = Vec::new();
-        self.free_wheel_targets = Vec::new();
-        self.free_help_targets = Vec::new();
-        self.free_overlay_local_rects = Vec::new();
-        self.free_overlay_occluders = Vec::new();
+        self.pools.clear();
         self.scratch_hit_regions = Vec::new();
         self.scratch_eligible = Vec::new();
         self.scratch_fallbacks = Vec::new();
@@ -420,55 +405,46 @@ impl CaptureBufferPool {
         self.scratch_gone = Vec::new();
         self.scratch_handled_removed = Vec::new();
         self.scratch_fallback_poses = FxHashMap::default();
-    }
-
-    fn pooled_bytes(&self) -> usize {
-        fn arc_bytes<T>(pool: &[Arc<Vec<T>>]) -> usize {
-            pool.iter()
-                .map(|a| a.capacity().saturating_mul(core::mem::size_of::<T>()))
-                .sum()
-        }
-        fn vec_bytes<T>(pool: &[Vec<T>]) -> usize {
-            pool.iter()
-                .map(|v| v.capacity().saturating_mul(core::mem::size_of::<T>()))
-                .sum()
-        }
-        arc_bytes(&self.free_instance_arcs)
-            + arc_bytes(&self.free_mark_arcs)
-            + vec_bytes(&self.free_targets)
-            + vec_bytes(&self.free_wheel_targets)
-            + vec_bytes(&self.free_help_targets)
-            + vec_bytes(&self.free_overlay_local_rects)
-            + vec_bytes(&self.free_overlay_occluders)
+        self.scratch_composite_plan = Vec::new();
+        self.scratch_content_index = FxHashMap::default();
     }
 
     /// Approximate Rust heap bytes retained across all pooled capture buffers and commit scratch.
     pub(super) fn approx_heap_bytes(&self) -> usize {
+        use core::mem::size_of;
         let id_scratch = self
             .scratch_next_order
             .capacity()
             .saturating_add(self.scratch_live_ids.capacity())
             .saturating_add(self.scratch_gone.capacity())
             .saturating_add(self.scratch_handled_removed.capacity())
-            .saturating_mul(core::mem::size_of::<RetainedLayerId>());
-        self.pooled_bytes()
+            .saturating_mul(size_of::<RetainedLayerId>());
+        self.pools.total_bytes()
             + self
                 .scratch_hit_regions
                 .capacity()
-                .saturating_mul(core::mem::size_of::<HitRegion>())
+                .saturating_mul(size_of::<HitRegion>())
             + self
                 .scratch_eligible
                 .capacity()
-                .saturating_mul(core::mem::size_of::<(RetainedLayerSpec, RetainedLayerContent)>())
+                .saturating_mul(size_of::<(RetainedLayerSpec, RetainedLayerContent)>())
             + self
                 .scratch_fallbacks
                 .capacity()
-                .saturating_mul(core::mem::size_of::<FallbackEntry>())
+                .saturating_mul(size_of::<FallbackEntry>())
             + id_scratch
             + self
                 .scratch_fallback_poses
                 .capacity()
-                .saturating_mul(core::mem::size_of::<(RetainedLayerId, FallbackPose)>())
+                .saturating_mul(size_of::<(RetainedLayerId, FallbackPose)>())
+            + self
+                .scratch_composite_plan
+                .capacity()
+                .saturating_mul(size_of::<(usize, usize, usize)>())
+            + self
+                .scratch_content_index
+                .capacity()
+                .saturating_mul(size_of::<(RetainedLayerId, usize)>())
     }
 }
 
@@ -477,53 +453,119 @@ impl PresentBridge {
     /// capacity for at least `min_cap` instances (short-circuits to empty when `min_cap == 0`).
     #[inline]
     pub fn take_pooled_instance_arc(&mut self, min_cap: usize) -> Arc<Vec<Instance>> {
-        CaptureBufferPool::take_arc(&mut self.capture_pool.free_instance_arcs, min_cap)
+        if !used() {
+            return Arc::new(Vec::new());
+        }
+        self.take_pooled_instance_arc_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_instance_arc_cold(&mut self, min_cap: usize) -> Arc<Vec<Instance>> {
+        self.capture_pool.pools.instances.take(min_cap)
     }
 
     /// Pops a recycled uniquely-owned `Arc<Vec<u32>>` mark buffer (or allocates a fresh one) with
     /// capacity for at least `min_cap` marks (short-circuits to empty when `min_cap == 0`).
     #[inline]
     pub fn take_pooled_mark_arc(&mut self, min_cap: usize) -> Arc<Vec<u32>> {
-        CaptureBufferPool::take_arc(&mut self.capture_pool.free_mark_arcs, min_cap)
+        if !used() {
+            return Arc::new(Vec::new());
+        }
+        self.take_pooled_mark_arc_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_mark_arc_cold(&mut self, min_cap: usize) -> Arc<Vec<u32>> {
+        self.capture_pool.pools.marks.take(min_cap)
     }
 
     /// Pops a recycled `RetainedTargetBinding` vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_targets(&mut self, min_cap: usize) -> Vec<RetainedTargetBinding> {
-        CaptureBufferPool::take_vec(&mut self.capture_pool.free_targets, min_cap)
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_targets_cold(&mut self, min_cap: usize) -> Vec<RetainedTargetBinding> {
+        self.capture_pool.pools.targets.take(min_cap)
     }
 
     /// Pops a recycled wheel-target vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_wheel_targets(&mut self, min_cap: usize) -> Vec<WheelTarget> {
-        CaptureBufferPool::take_vec(&mut self.capture_pool.free_wheel_targets, min_cap)
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_wheel_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_wheel_targets_cold(&mut self, min_cap: usize) -> Vec<WheelTarget> {
+        self.capture_pool.pools.wheel_targets.take(min_cap)
     }
 
     /// Pops a recycled help-target vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_help_targets(&mut self, min_cap: usize) -> Vec<HelpTarget> {
-        CaptureBufferPool::take_vec(&mut self.capture_pool.free_help_targets, min_cap)
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_help_targets_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_help_targets_cold(&mut self, min_cap: usize) -> Vec<HelpTarget> {
+        self.capture_pool.pools.help_targets.take(min_cap)
     }
 
     /// Pops a recycled local `.hit()` overlay vector with capacity for at least `min_cap` entries.
     #[inline]
     pub fn take_pooled_overlay_local_rects(&mut self, min_cap: usize) -> Vec<PresentRect> {
-        CaptureBufferPool::take_vec(&mut self.capture_pool.free_overlay_local_rects, min_cap)
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_overlay_local_rects_cold(min_cap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_overlay_local_rects_cold(&mut self, min_cap: usize) -> Vec<PresentRect> {
+        self.capture_pool.pools.overlay_local_rects.take(min_cap)
     }
 
     /// Pops a warm higher-z overlay occluder vector (bounded to `MAX_OVERLAY_OCCLUDERS`).
     #[inline]
     pub fn take_pooled_overlay_occluders(&mut self) -> Vec<PresentRect> {
-        CaptureBufferPool::take_warm_vec(
-            &mut self.capture_pool.free_overlay_occluders,
-            MAX_OVERLAY_OCCLUDERS,
-        )
+        if !used() {
+            return Vec::new();
+        }
+        self.take_pooled_overlay_occluders_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_pooled_overlay_occluders_cold(&mut self) -> Vec<PresentRect> {
+        self.capture_pool
+            .pools
+            .overlay_occluders
+            .take_warm(MAX_OVERLAY_OCCLUDERS)
     }
 
     /// Number of recycled `Arc<Vec<Instance>>` buffers currently waiting in the bridge pool.
     #[doc(hidden)]
     #[inline]
     pub fn pooled_instance_arc_count(&self) -> usize {
-        self.capture_pool.free_instance_arcs.len()
+        if !used() {
+            return 0;
+        }
+        self.capture_pool.pools.instances.len()
     }
 }

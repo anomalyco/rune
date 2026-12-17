@@ -206,14 +206,16 @@ impl FfiSystemChrome {
 mod native {
     use std::ffi::CStr;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::ptr;
     use std::sync::OnceLock;
 
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
-    use objc2::{msg_send, sel};
+    use rune_objc::{
+        AnyObject, BOOL, Class, NO, Retained, Sel, from_objc_bool, ivar_ptr_mut, lookup_class,
+        msg_send, msg_send_super, objc_bool, sel,
+    };
 
     use crate::SystemChrome;
-    use crate::platform::ios::host::objc::rune_subclass;
+    use crate::platform::ios::host::objc::{add_method, has_ivar, responds_to, rune_subclass};
 
     use super::{
         OrientationRefresh, UI_INTERFACE_ORIENTATION_MASK_ALL_BUT_UPSIDE_DOWN,
@@ -224,61 +226,69 @@ mod native {
     const CHROME_IVAR: &CStr = c"_runeSystemChrome";
 
     unsafe fn read_chrome(obj: &AnyObject) -> SystemChrome {
-        let Some(ivar) = obj.class().instance_variable(CHROME_IVAR) else {
+        // SAFETY: `_runeSystemChrome` is registered as `u16` on `RuneIosViewController`.
+        let Some(slot) = (unsafe { ivar_ptr_mut::<u16>(ptr::from_ref(obj).cast_mut(), CHROME_IVAR) })
+        else {
             return SystemChrome::default();
         };
-        // SAFETY: `_runeSystemChrome` is registered as `u16` on `RuneIosViewController`.
-        let raw: u16 = unsafe { ivar.load_ptr::<u16>(obj).read() };
-        SystemChrome::from_packed_u16(raw)
+        // SAFETY: `slot` points to the initialized `u16` ivar on `obj`.
+        SystemChrome::from_packed_u16(unsafe { slot.read() })
     }
 
     unsafe fn write_chrome(obj: &AnyObject, chrome: SystemChrome) {
-        if let Some(ivar) = obj.class().instance_variable(CHROME_IVAR) {
-            // SAFETY: `_runeSystemChrome` is registered as `u16` on `RuneIosViewController`.
-            unsafe { ivar.load_ptr::<u16>(obj).write(chrome.to_packed_u16()) };
+        // SAFETY: `_runeSystemChrome` is registered as `u16` on `RuneIosViewController`.
+        if let Some(slot) = unsafe { ivar_ptr_mut::<u16>(ptr::from_ref(obj).cast_mut(), CHROME_IVAR) } {
+            // SAFETY: `slot` points to the `u16` ivar on `obj`.
+            unsafe { slot.write(chrome.to_packed_u16()) };
         }
     }
 
-    fn view_controller_class() -> &'static AnyClass {
-        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    fn view_controller_class() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
         rune_subclass(
             &CLASS,
             c"RuneIosViewController",
             c"UIViewController",
             |builder| {
-                builder.add_ivar::<u16>(CHROME_IVAR);
-                // SAFETY: all selector encodings and signatures match UIKit's `UIViewController`
-                // Objective-C ABI contracts.
+                // SAFETY: all ivar/method encodings and signatures match UIKit's `UIViewController`.
                 unsafe {
-                    builder.add_method(
+                    builder.add_ivar::<u16>(CHROME_IVAR, c"S");
+                    add_method!(
+                        builder,
                         sel!(supportedInterfaceOrientations),
-                        vc_supported_orientations as extern "C" fn(*mut AnyObject, Sel) -> usize,
+                        c"Q@:",
+                        vc_supported_orientations => extern "C-unwind" fn(*mut AnyObject, Sel) -> usize
                     );
-                    builder.add_method(
+                    add_method!(
+                        builder,
                         sel!(prefersStatusBarHidden),
-                        vc_prefers_status_bar_hidden as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                        c"B@:",
+                        vc_prefers_status_bar_hidden => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL
                     );
-                    builder.add_method(
+                    add_method!(
+                        builder,
                         sel!(preferredStatusBarStyle),
-                        vc_preferred_status_bar_style
-                            as extern "C" fn(*mut AnyObject, Sel) -> isize,
+                        c"q@:",
+                        vc_preferred_status_bar_style => extern "C-unwind" fn(*mut AnyObject, Sel) -> isize
                     );
-                    builder.add_method(
+                    add_method!(
+                        builder,
                         sel!(prefersHomeIndicatorAutoHidden),
-                        vc_prefers_home_indicator_auto_hidden
-                            as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+                        c"B@:",
+                        vc_prefers_home_indicator_auto_hidden => extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL
                     );
-                    builder.add_method(
+                    add_method!(
+                        builder,
                         sel!(preferredScreenEdgesDeferringSystemGestures),
-                        vc_preferred_screen_edges_deferring_system_gestures
-                            as extern "C" fn(*mut AnyObject, Sel) -> usize,
+                        c"Q@:",
+                        vc_preferred_screen_edges_deferring_system_gestures => extern "C-unwind" fn(*mut AnyObject, Sel) -> usize
                     );
                 }
             },
         )
     }
 
-    extern "C" fn vc_supported_orientations(this: *mut AnyObject, _cmd: Sel) -> usize {
+    extern "C-unwind" fn vc_supported_orientations(this: *mut AnyObject, _cmd: Sel) -> usize {
         catch_unwind(AssertUnwindSafe(|| {
             if this.is_null() {
                 return UI_INTERFACE_ORIENTATION_MASK_ALL_BUT_UPSIDE_DOWN;
@@ -288,10 +298,10 @@ mod native {
             if let Some(mask) = orientation_mask(chrome.orientations) {
                 return mask;
             }
-            if let Some(superclass) = AnyClass::get(c"UIViewController") {
+            if let Some(superclass) = lookup_class(c"UIViewController") {
                 // SAFETY: forwards to `UIViewController`'s default orientation mask on main thread.
                 return unsafe {
-                    msg_send![super(&*this, superclass), supportedInterfaceOrientations]
+                    msg_send_super![this, superclass, supportedInterfaceOrientations]
                 };
             }
             UI_INTERFACE_ORIENTATION_MASK_ALL_BUT_UPSIDE_DOWN
@@ -299,18 +309,18 @@ mod native {
         .unwrap_or(UI_INTERFACE_ORIENTATION_MASK_ALL_BUT_UPSIDE_DOWN)
     }
 
-    extern "C" fn vc_prefers_status_bar_hidden(this: *mut AnyObject, _cmd: Sel) -> Bool {
+    extern "C-unwind" fn vc_prefers_status_bar_hidden(this: *mut AnyObject, _cmd: Sel) -> BOOL {
         catch_unwind(AssertUnwindSafe(|| {
             if this.is_null() {
-                return Bool::NO;
+                return NO;
             }
             // SAFETY: `this` is a live `RuneIosViewController` on UIKit's main thread.
-            Bool::new(unsafe { read_chrome(&*this) }.status_bar_hidden)
+            objc_bool(unsafe { read_chrome(&*this) }.status_bar_hidden)
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn vc_preferred_status_bar_style(this: *mut AnyObject, _cmd: Sel) -> isize {
+    extern "C-unwind" fn vc_preferred_status_bar_style(this: *mut AnyObject, _cmd: Sel) -> isize {
         catch_unwind(AssertUnwindSafe(|| {
             if this.is_null() {
                 return UI_STATUS_BAR_STYLE_DEFAULT;
@@ -321,18 +331,21 @@ mod native {
         .unwrap_or(UI_STATUS_BAR_STYLE_DEFAULT)
     }
 
-    extern "C" fn vc_prefers_home_indicator_auto_hidden(this: *mut AnyObject, _cmd: Sel) -> Bool {
+    extern "C-unwind" fn vc_prefers_home_indicator_auto_hidden(
+        this: *mut AnyObject,
+        _cmd: Sel,
+    ) -> BOOL {
         catch_unwind(AssertUnwindSafe(|| {
             if this.is_null() {
-                return Bool::NO;
+                return NO;
             }
             // SAFETY: `this` is a live `RuneIosViewController` on UIKit's main thread.
-            Bool::new(unsafe { read_chrome(&*this) }.home_indicator_auto_hidden)
+            objc_bool(unsafe { read_chrome(&*this) }.home_indicator_auto_hidden)
         }))
-        .unwrap_or(Bool::NO)
+        .unwrap_or(NO)
     }
 
-    extern "C" fn vc_preferred_screen_edges_deferring_system_gestures(
+    extern "C-unwind" fn vc_preferred_screen_edges_deferring_system_gestures(
         this: *mut AnyObject,
         _cmd: Sel,
     ) -> usize {
@@ -349,14 +362,14 @@ mod native {
     /// Walks the `UIResponder` chain from `view` to its hosting `UIViewController`, falling back
     /// to `view.window.rootViewController` without advancing into presented modal controllers.
     unsafe fn owning_view_controller(view: &AnyObject) -> Option<Retained<AnyObject>> {
-        let vc_cls = AnyClass::get(c"UIViewController")?;
+        let vc_cls = lookup_class(c"UIViewController")?;
         // SAFETY: responder-chain and window queries run on UIKit's main thread.
         unsafe {
             let mut responder: *mut AnyObject = msg_send![view, nextResponder];
             while !responder.is_null() {
-                let is_vc: Bool = msg_send![responder, isKindOfClass: vc_cls];
-                if is_vc.as_bool() {
-                    return Retained::retain(responder);
+                let is_vc: BOOL = msg_send![responder, isKindOfClass: ptr::from_ref(vc_cls)];
+                if from_objc_bool(is_vc) {
+                    return Retained::retain_raw(responder);
                 }
                 responder = msg_send![responder, nextResponder];
             }
@@ -364,7 +377,7 @@ mod native {
             if !window.is_null() {
                 let root: *mut AnyObject = msg_send![window, rootViewController];
                 if !root.is_null() {
-                    return Retained::retain(root);
+                    return Retained::retain_raw(root);
                 }
             }
         }
@@ -379,9 +392,9 @@ mod native {
         // SAFETY: allocates a +1 owned `RuneIosViewController` on UIKit's main thread.
         let raw: *mut AnyObject = unsafe { msg_send![cls, new] };
         // SAFETY: `raw` is null or a +1 owned instance returned by `+new`.
-        let vc = unsafe { Retained::from_raw(raw) }?;
+        let vc = unsafe { Retained::from_retained(raw) }?;
         // SAFETY: `vc` is a freshly allocated `RuneIosViewController`.
-        unsafe { write_chrome(&*vc, initial) };
+        unsafe { write_chrome(&vc, initial) };
         Some(vc)
     }
 
@@ -398,15 +411,15 @@ mod native {
         let Some(vc) = (unsafe { owning_view_controller(view) }) else {
             return;
         };
-        if vc.class().instance_variable(CHROME_IVAR).is_some() {
+        if has_ivar(&vc, CHROME_IVAR) {
             // SAFETY: `vc` is a strongly retained `RuneIosViewController` on the main thread.
-            let prev = unsafe { read_chrome(&*vc) };
+            let prev = unsafe { read_chrome(&vc) };
             // SAFETY: `respondsToSelector:` is safe on any live `UIViewController` on main thread.
-            let supports_ios16: bool = unsafe {
-                msg_send![
-                    &*vc,
-                    respondsToSelector: sel!(setNeedsUpdateOfSupportedInterfaceOrientations)
-                ]
+            let supports_ios16 = unsafe {
+                responds_to(
+                    vc.as_ptr(),
+                    sel!(setNeedsUpdateOfSupportedInterfaceOrientations),
+                )
             };
             let plan = plan_update(prev, next, supports_ios16);
             if !plan.any() {
@@ -442,15 +455,15 @@ mod native {
                     }
                 }
                 OrientationRefresh::Legacy => {
-                    if let Some(vc_cls) = AnyClass::get(c"UIViewController") {
+                    if let Some(vc_cls) = lookup_class(c"UIViewController") {
                         // SAFETY: legacy orientation refresh class method for iOS < 16.
-                        let has_legacy: bool = unsafe {
+                        let has_legacy: BOOL = unsafe {
                             msg_send![
                                 vc_cls,
                                 respondsToSelector: sel!(attemptRotationToDeviceOrientation)
                             ]
                         };
-                        if has_legacy {
+                        if from_objc_bool(has_legacy) {
                             // SAFETY: verified via `respondsToSelector:` on main thread.
                             unsafe {
                                 let () = msg_send![vc_cls, attemptRotationToDeviceOrientation];
@@ -463,8 +476,7 @@ mod native {
         }
         // Embedded host (such as Swift `RuneViewController`): notify via `@objc` hook if present.
         // SAFETY: `vc` is a strongly retained `UIViewController` on the main thread.
-        let has_hook: bool =
-            unsafe { msg_send![&*vc, respondsToSelector: sel!(runeSystemChromeDidChange)] };
+        let has_hook = unsafe { responds_to(vc.as_ptr(), sel!(runeSystemChromeDidChange)) };
         if has_hook {
             // SAFETY: verified via `respondsToSelector:` on the main thread.
             unsafe {

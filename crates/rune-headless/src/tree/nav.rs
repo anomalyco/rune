@@ -89,6 +89,7 @@ pub fn decode_tree_key(
     if len == 0 || !allows_list_mods(m) {
         return TreeNavAction::Ignored;
     }
+    let cursor = cursor.filter(|&r| r < len);
     if let Some(action) = NavPolicy::list(multi).space_activates().decode(ev, page) {
         return match action {
             NavAction::SelectAll => TreeNavAction::SelectAll,
@@ -127,7 +128,7 @@ pub fn decode_tree_key(
             let st = node_at(r);
             if st.is_branch && st.expanded {
                 TreeNavAction::Collapse { row: r }
-            } else if let Some(parent_row) = st.parent_row {
+            } else if let Some(parent_row) = st.parent_row.filter(|&r| r < len) {
                 TreeNavAction::Move { row: parent_row, extend: false }
             } else {
                 TreeNavAction::Consume

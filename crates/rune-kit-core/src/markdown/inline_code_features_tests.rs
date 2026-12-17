@@ -1,8 +1,8 @@
 //! Tests that Markdown inline code spans in paragraphs, headings, lists, block quotes, and table
 //! cells isolate from prose OpenType features while honouring explicit `code_block_font` features.
 
-use rune::text::parley::PositionedLayoutItem;
-use rune::text::{Ink, RichLayoutOptions, TextSystem};
+use rune::text::{BrokenParagraph, PositionedItem};
+use rune::text::{RichLayoutOptions, TextSystem};
 use rune::{Cx, Env, PaintCommand, Runtime};
 
 use super::*;
@@ -10,11 +10,11 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn glyph_ids_in(layout: &rune::text::parley::Layout<Ink>, range: Range<usize>) -> Vec<u32> {
+fn glyph_ids_in(layout: &BrokenParagraph, range: Range<usize>) -> Vec<u32> {
     let mut ids = Vec::new();
     for line in layout.lines() {
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(gr) = item else { continue };
+            let PositionedItem::GlyphRun(gr) = item else { continue };
             let run = gr.run();
             let r = run.text_range();
             if r.start < range.end && range.start < r.end {
@@ -35,7 +35,7 @@ fn shape_inline(
     renderer: &Renderer<'_>,
     inl: &Inline,
     font: TextStyle,
-) -> (String, Rc<rune::text::parley::Layout<Ink>>) {
+) -> (String, Rc<BrokenParagraph>) {
     let (resolved, code_ranges) = renderer.resolve_links_with_code(inl);
     let shortcuts = renderer.shortcut_hits(&resolved);
     let link_pills = renderer.resolve_link_pills(&resolved);
@@ -62,7 +62,7 @@ fn collect_inlines<'a>(
     for b in blocks {
         match b {
             Block::Heading(lvl, inl) => {
-                out.push(("heading", inl, s.headings[(*lvl as usize).clamp(1, 4) - 1]));
+                out.push(("heading", inl, s.headings[(*lvl as usize).clamp(1, 6) - 1]));
             }
             Block::Para(inl) => out.push(("para", inl, s.body)),
             Block::List { items, .. } => {

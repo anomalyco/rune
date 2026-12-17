@@ -107,6 +107,7 @@ fn wm_state_rebuilds_reading_view_and_memos_only_on_change_and_clears_for_staged
             DecorationMode::Unknown => 10.0,
             DecorationMode::Server => 20.0,
             DecorationMode::Client => 30.0,
+            _ => 10.0,
         };
         let edges_w = match edges {
             None => 10.0,

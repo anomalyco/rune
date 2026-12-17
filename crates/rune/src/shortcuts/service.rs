@@ -42,6 +42,8 @@ struct ShortcutsHooks {
     connect: Connect,
     system_owner: fn(&super::Shortcut) -> Option<String>,
     release: fn(&mut Engine),
+    #[cfg(target_os = "linux")]
+    cancel_pending: fn(),
 }
 
 static SHORTCUTS_HOOK: crate::runtime::hooks::HookSlot<ShortcutsHooks> =
@@ -60,16 +62,26 @@ pub(crate) fn register_shortcuts() {
 #[cold]
 #[inline(never)]
 fn register_shortcuts_cold() {
+    crate::ensure_el_hooks();
+    rune_render::layers::register_layer_effects();
     SHORTCUTS_HOOK.register(ShortcutsHooks {
         connect: super::backend,
         system_owner: super::system_owner,
         release: Engine::release,
+        #[cfg(target_os = "linux")]
+        cancel_pending,
     });
 }
 
 #[cfg(test)]
 pub(crate) fn shortcuts_hook_registered() -> bool {
     SHORTCUTS_HOOK.get().is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_pending() {
+    #[cfg(all(feature = "desktop-shell", feature = "dbus"))]
+    super::wayland::cancel_all();
 }
 
 fn connect_via_hook(wayland: bool, sink: Sink) -> Result<NativeBackend, ShortcutError> {
@@ -292,7 +304,12 @@ struct Closing {
 
 impl Guard {
     pub(crate) fn attach<S: 'static>(shared: &Arc<Shared<S>>, wake: Waker, headless: bool, wayland: bool) -> Self {
-        Self::install(shared, wake, headless, wayland, connect_via_hook).route(shared)
+        let attaching = Self::install(shared, wake, headless, wayland, connect_via_hook);
+        #[cfg(target_os = "linux")]
+        if !headless && wayland {
+            return attaching.route_deferred(shared);
+        }
+        attaching.route(shared)
     }
 
     #[cfg(test)]
@@ -415,7 +432,14 @@ impl Guard {
                 // slot would hold its engine.
                 closing.ended = self.control.hosts.load(Ordering::Relaxed);
                 if let Some(h) = SHORTCUTS_HOOK.get() {
-                    (h.release)(&mut own.engine.lock().unwrap());
+                    let mut engine = match own.engine.try_lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            (h.cancel_pending)();
+                            own.engine.lock().unwrap()
+                        }
+                    };
+                    (h.release)(&mut engine);
                 }
             }
         }
@@ -437,6 +461,23 @@ impl Attaching {
         let guard = self.route_core(cleanup);
         if SHORTCUTS_HOOK.get().is_some() {
             shared.shortcuts.register_pending();
+        }
+        guard
+    }
+
+    /// Defers startup registration onto a short-lived worker thread on Linux Wayland so the
+    /// `GlobalShortcuts` portal consent dialog never stalls the event-loop thread.
+    #[cfg(target_os = "linux")]
+    fn route_deferred<S: 'static>(self, shared: &Arc<Shared<S>>) -> Guard {
+        let handlers = shared.shortcuts.handlers.clone();
+        let cleanup = Box::new(move |ended: u64| handlers.lock().unwrap().retain(|_, (stamp, _)| stamp.load(Ordering::Relaxed) > ended));
+        let guard = self.route_core(cleanup);
+        if SHORTCUTS_HOOK.get().is_some() && shared.shortcuts.has_pending() {
+            let shared = Arc::clone(shared);
+            std::thread::Builder::new()
+                .name("rune-shortcuts-init".into())
+                .spawn(move || shared.shortcuts.register_pending())
+                .ok();
         }
         guard
     }

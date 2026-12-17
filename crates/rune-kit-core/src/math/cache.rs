@@ -4,11 +4,9 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::Arc;
-
 use rune::Color;
 
-use super::{BorrowedMathKey, MathKey, MathKeyRef, MathStatus, RenderedMath};
+use super::{BorrowedMathKey, MathKey, MathKeyRef, MathSrcKey, MathSrcRef, MathStatus, RenderedMath};
 
 /// Rust-heap breakdown gauge for math rendering: cached RGBA bitmaps, live native `wasmi`
 /// sandbox bytes (compiled module + guest linear memory), and the inflated KaTeX font pack.
@@ -106,7 +104,7 @@ pub(super) struct MathCache {
     pub(super) entries: HashMap<MathKey, Cached>,
     /// Every entry by the tick it was last touched at, least recently used first.
     order: Lru<MathKey>,
-    pub(super) rendered_srcs: HashMap<Arc<str>, usize>,
+    pub(super) rendered_srcs: HashMap<MathSrcKey, usize>,
     total_bytes: usize,
     /// The latest commit a view drew math in.
     pub(super) commit: u64,
@@ -157,15 +155,22 @@ impl MathCache {
         c.tick = self.order.move_to(c.tick, || (*key).clone());
     }
 
+    #[inline]
+    pub(super) fn is_rendered_styled(&self, src: &str, display: bool) -> bool {
+        let lookup = (src, display);
+        self.rendered_srcs.contains_key(&lookup as &dyn MathSrcRef)
+    }
+
     fn take_entry(&mut self, key: &MathKey) -> Option<RenderedMath> {
         let c = self.entries.remove(key)?;
         let _ = self.order.remove(c.tick);
         if let CacheEntry::Ready(r) = c.entry {
             self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
-            if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
+            let lookup = (key.src.as_ref(), key.display);
+            if let Some(count) = self.rendered_srcs.get_mut(&lookup as &dyn MathSrcRef) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
-                    self.rendered_srcs.remove(&key.src);
+                    self.rendered_srcs.remove(&lookup as &dyn MathSrcRef);
                 }
             }
             return Some(r);
@@ -202,7 +207,7 @@ impl MathCache {
         }
         if let CacheEntry::Ready(ref r) = entry {
             self.total_bytes = self.total_bytes.saturating_add(r.byte_len);
-            *self.rendered_srcs.entry(key.src.clone()).or_insert(0) += 1;
+            *self.rendered_srcs.entry(key.src_key()).or_insert(0) += 1;
         }
         let tick = self.order.push(key.clone());
         self.entries.insert(key.clone(), Cached { entry, used, tick });
@@ -226,10 +231,11 @@ impl MathCache {
             let _ = order.remove(v.tick);
             if let CacheEntry::Ready(r) = std::mem::replace(&mut v.entry, CacheEntry::Failed) {
                 *total_bytes = total_bytes.saturating_sub(r.byte_len);
-                if let Some(count) = rendered_srcs.get_mut(&k.src) {
+                let lookup = (k.src.as_ref(), k.display);
+                if let Some(count) = rendered_srcs.get_mut(&lookup as &dyn MathSrcRef) {
                     *count = count.saturating_sub(1);
                     if *count == 0 {
-                        rendered_srcs.remove(&k.src);
+                        rendered_srcs.remove(&lookup as &dyn MathSrcRef);
                     }
                 }
                 dropped.push(r);
@@ -280,12 +286,12 @@ impl MathCache {
     }
 }
 
-/// The finish count each source last finished at, bounded in sources and bytes, the oldest
-/// finish dropped first.
+/// The finish count each `(source, display)` pair last finished at, bounded in entries and bytes,
+/// the oldest finish dropped first.
 pub(super) struct Finished {
-    by_src: HashMap<Arc<str>, u64>,
+    by_src: HashMap<MathSrcKey, u64>,
     /// Sources by the count they last finished at, oldest first.
-    order: Lru<Arc<str>>,
+    order: Lru<MathSrcKey>,
     /// Renders finished so far.
     count: u64,
     /// The newest count dropped: a source no longer listed reads as it, so a row that waited on
@@ -307,22 +313,23 @@ impl Finished {
         Finished { by_src: HashMap::new(), order: Lru::new(), count: 0, floor: 0, bytes: 0, max_entries, max_bytes }
     }
 
-    /// The count `src` last finished at, or the floor when it isn't listed.
-    pub(super) fn get(&self, src: &str) -> u64 {
-        self.by_src.get(src).copied().unwrap_or(self.floor)
+    /// The count `(src, display)` last finished at, or the floor when it isn't listed.
+    pub(super) fn get(&self, src: &str, display: bool) -> u64 {
+        let lookup = (src, display);
+        self.by_src.get(&lookup as &dyn MathSrcRef).copied().unwrap_or(self.floor)
     }
 
-    /// `src` finished: it gets the next count, and the oldest go past the bounds.
-    pub(super) fn record(&mut self, src: Arc<str>) {
+    /// `key` finished: it gets the next count, and the oldest go past the bounds.
+    pub(super) fn record(&mut self, key: MathSrcKey) {
         self.count += 1;
         let n = self.count;
-        match self.by_src.insert(src.clone(), n) {
+        match self.by_src.insert(key.clone(), n) {
             Some(old) => {
-                self.order.move_to(old, || src);
+                self.order.move_to(old, || key);
             }
             None => {
-                self.bytes += src.len() + FINISHED_OVERHEAD;
-                self.order.push(src);
+                self.bytes += key.src.len() + FINISHED_OVERHEAD;
+                self.order.push(key);
             }
         }
         while self.order.len() > 1 && (self.by_src.len() > self.max_entries || self.bytes > self.max_bytes) {
@@ -331,31 +338,42 @@ impl Finished {
         }
     }
 
-    /// Keeps only the sources `keep` says to.
-    pub(super) fn retain(&mut self, keep: impl Fn(&Arc<str>) -> bool) {
+    /// Advances the finish floor past every prior count and clears per-source entries so rows that
+    /// saw a deferred `Pending` miss while resting re-poll on resume without moving settled rows.
+    pub(super) fn bump_all(&mut self) {
+        self.count += 1;
+        self.floor = self.count;
+        self.by_src.clear();
+        self.order.order.clear();
+        self.order.tick = self.count;
+        self.bytes = 0;
+    }
+
+    /// Keeps only the `(src, display)` keys `keep` says to.
+    pub(super) fn retain(&mut self, keep: impl Fn(&MathSrcKey) -> bool) {
         let Finished { by_src, order, floor, bytes, .. } = self;
-        order.order.retain(|&at, src| {
-            if keep(src) {
+        order.order.retain(|&at, sk| {
+            if keep(sk) {
                 return true;
             }
-            by_src.remove(src);
-            *bytes = bytes.saturating_sub(src.len() + FINISHED_OVERHEAD);
+            by_src.remove(sk);
+            *bytes = bytes.saturating_sub(sk.src.len() + FINISHED_OVERHEAD);
             *floor = (*floor).max(at);
             false
         });
     }
 
-    fn drop_src(&mut self, at: u64, src: &Arc<str>) {
-        self.by_src.remove(src);
-        self.bytes = self.bytes.saturating_sub(src.len() + FINISHED_OVERHEAD);
+    fn drop_src(&mut self, at: u64, key: &MathSrcKey) {
+        self.by_src.remove(key);
+        self.bytes = self.bytes.saturating_sub(key.src.len() + FINISHED_OVERHEAD);
         self.floor = self.floor.max(at);
     }
 
-    /// Brings each waiting source's count up to date; true when any moved.
-    pub(super) fn advance(&self, waiting: &mut [(Arc<str>, u64)]) -> bool {
+    /// Brings each waiting `(src, display)` key's count up to date; true when any moved.
+    pub(super) fn advance(&self, waiting: &mut [(MathSrcKey, u64)]) -> bool {
         let mut moved = false;
-        for (src, at) in waiting {
-            let now = self.get(src);
+        for (sk, at) in waiting {
+            let now = self.get(&sk.src, sk.display);
             if now != *at {
                 *at = now;
                 moved = true;
@@ -375,10 +393,10 @@ impl Finished {
     }
 }
 
-/// A row's sources that were still rendering when it last built, each with the finish count it had
-/// then, and how many times one of them has finished since rows began.
+/// A row's `(src, display)` keys that were still rendering when it last built, each with the
+/// finish count it had then, and how many times one of them has finished since rows began.
 struct Row {
-    waiting: Vec<(Arc<str>, u64)>,
+    waiting: Vec<(MathSrcKey, u64)>,
     version: u64,
     tick: u64,
 }
@@ -404,7 +422,7 @@ impl Rows {
     }
 
     /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
-    pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(Arc<str>, u64)>) {
+    pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>) {
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
             row.waiting = waiting;
             row.tick = self.order.move_to(row.tick, || (runtime_id, Rc::from(key)));
@@ -433,7 +451,7 @@ impl Rows {
         &mut self,
         runtime_id: u64,
         key: &str,
-        advance: impl FnOnce(&mut [(Arc<str>, u64)]) -> bool,
+        advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool,
     ) -> u64 {
         let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else {
             return 0;

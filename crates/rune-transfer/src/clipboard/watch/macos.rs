@@ -71,5 +71,5 @@ impl Drop for MacClipboardWatch {
 }
 
 fn poll_pasteboard_revision() -> Option<u64> {
-    objc2::rc::autoreleasepool(|_| crate::clipboard::native::revision())
+    rune_objc::autoreleasepool(crate::clipboard::native::revision)
 }

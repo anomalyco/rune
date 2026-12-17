@@ -290,3 +290,215 @@ fn live_inspect_resize_clamps_bounds_handles_lazy_anchor_and_os_rounding() {
     assert_eq!(inspect.resize_from, Some((500.0, 400.0)));
     assert_eq!(rt.core().window_viewport(), (MAX_RESIZE_DIMENSION, 1.0));
 }
+
+#[test]
+fn live_inspect_async_clipboard_settlement_redraw_touch_and_offscreen_wait() {
+    use super::super::PendingKind;
+    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
+    use super::{fallback_instant_for_state, mark_inspect_surface_dirty};
+    use crate::tooling::inspect_socket::protocol::WaitCondition;
+    use crate::window::surface::{LoopFrame, TimerFrame, TouchKind};
+
+    let mut rt = Runtime::new(
+        Option::<Vec<u8>>::None,
+        |_: &Option<Vec<u8>>, _: &mut Cx<Option<Vec<u8>>>| crate::el().key("root").w_full().h_full(),
+        (320.0, 200.0),
+        Env { scale: 1.0, system_dark: false },
+    );
+    rt.frame(0.0);
+
+    // Live desktop windows start with no memory clipboard so OS clipboard reads stay intact.
+    assert!(!rt.core().has_memory_clipboard());
+    assert!(!rt.core().has_pending_clipboard());
+    assert!(PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+
+    // Queue an async clipboard format read without a memory clipboard (simulating OS worker I/O).
+    rt.update(|_, tx| {
+        tx.read_clipboard_format("application/x-live", |s: &mut Option<Vec<u8>>, data, _| {
+            *s = data;
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().has_pending_clipboard());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(!PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+    assert!(PendingKind::Wait.is_settled(rt.core()));
+
+    // Mirror Host::is_inspect_idle(): idle wait must not match while clipboard work is pending.
+    let idle_cond = WaitCondition { idle: true, ..Default::default() };
+    let simulated_host_idle = !rt.core().has_pending_clipboard()
+        && !rt.core().has_pending_input()
+        && !rt.core().stale();
+    assert!(!simulated_host_idle);
+    assert!(!idle_cond.matches(rt.core(), 1, simulated_host_idle));
+
+    // Draining outbound requests to the OS worker keeps the pending callback active until settled.
+    let reqs = rt.take_clipboard_read_requests();
+    assert_eq!(reqs.len(), 1);
+    assert!(rt.core().has_pending_clipboard());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+
+    // Delivering the reply queues the callback for the next frame; InputAck stays parked until drawn.
+    assert!(rt.complete_clipboard_format_read(reqs[0].id, Some(b"live-bytes".to_vec())));
+    assert!(rt.core().has_pending_clipboard());
+    assert!(rt.core().has_pending_input());
+    assert!(!PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+
+    // Next frame executes the callback and clears pending clipboard/input/stale state.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.as_deref(), Some(&b"live-bytes"[..]));
+    assert!(!rt.core().has_pending_clipboard());
+    assert!(!rt.core().has_pending_input());
+    assert!(!rt.core().stale());
+    assert!(PendingKind::InputAck { dispatched: 1, touched_keys: Vec::new() }.is_settled(rt.core()));
+    assert!(PendingKind::ActionAck { action: "click", revision: 1 }.is_settled(rt.core()));
+    assert!(idle_cond.matches(rt.core(), 2, true));
+
+    // Live inspector redraws must clear quiet timer state and mark LoopFrame touched.
+    let mut timer_frame = TimerFrame::default();
+    timer_frame.asked_quiet_app();
+    let mut loop_frame = LoopFrame::default();
+    assert!(loop_frame.is_untouched());
+    mark_inspect_surface_dirty(&mut timer_frame, &mut loop_frame);
+    assert!(!timer_frame.take_quiet(), "inspector redraw must clear quiet timer state");
+    assert_eq!(loop_frame.take_touch(), TouchKind::Other);
+
+    // Offscreen Wait fallback arms for non-frame waits (e.g. idle/key/text) whenever offscreen is available.
+    let now = crate::time::now();
+    assert!(idle_cond.frame.is_none());
+    assert_eq!(fallback_instant_for_state(false, true, now), None);
+    assert_eq!(fallback_instant_for_state(true, true, now), Some(now));
+    assert_eq!(
+        fallback_instant_for_state(true, false, now),
+        now.checked_add(OFFSCREEN_FALLBACK_DELAY),
+    );
+}
+
+#[test]
+fn live_inspect_offscreen_fallback_advances_or_disarms_without_busy_loop() {
+    use super::super::offscreen::OFFSCREEN_FALLBACK_DELAY;
+    use super::{fallback_instant_for_state, next_offscreen_fallback_at};
+
+    let t0 = crate::time::now();
+    // An occluded window arms an immediate first fallback attempt at `t0`.
+    let mut fallback_at = fallback_instant_for_state(true, true, t0);
+    assert_eq!(fallback_at, Some(t0));
+
+    // When a due fallback attempt fails while offscreen rendering is still available (e.g. 0x0
+    // transient size), `fallback_at` must advance strictly into the future instead of staying
+    // expired at `t0` in a busy loop.
+    fallback_at = next_offscreen_fallback_at(true, t0);
+    let t1 = fallback_at.expect("still-available offscreen backs off by OFFSCREEN_FALLBACK_DELAY");
+    assert_eq!(t1, t0 + OFFSCREEN_FALLBACK_DELAY);
+    assert!(t1 > t0, "backoff instant must be strictly after now");
+
+    // Repeated due attempts keep advancing strictly forward, never sticking at `<= now`.
+    let t2 = next_offscreen_fallback_at(true, t1).expect("second backoff instant");
+    assert_eq!(t2, t1 + OFFSCREEN_FALLBACK_DELAY);
+    assert!(t2 > t1);
+
+    // When offscreen rendering becomes unavailable (e.g. GPU lost or released), `fallback_at`
+    // disarms completely to `None` so the event loop sleeps until the wait's own deadline.
+    assert_eq!(next_offscreen_fallback_at(false, t2), None);
+}
+
+#[test]
+fn live_inspect_resize_applies_immediate_wayland_surface_and_clamped_viewport() {
+    use super::plan_live_inspect_resize;
+    use crate::window::host::stepping::apply_immediate_resize;
+    use crate::window::surface::CPU_MAX_SURFACE_DIM;
+
+    // Pure anchor and clamping behavior of `plan_live_inspect_resize`.
+    let mut resize_from = None;
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (0.0, 0.0), 1.0, CPU_MAX_SURFACE_DIM), (800.0, 600.0));
+    assert_eq!(resize_from, Some((800.0, 600.0)));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (200.0, 100.0), 1.0, CPU_MAX_SURFACE_DIM), (1000.0, 700.0));
+    assert_eq!(plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (f32::NAN, -1000.0), 1.0, CPU_MAX_SURFACE_DIM), (800.0, 1.0));
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut resize_from, (MAX_RESIZE_DIMENSION + 500.0, 0.0), 1.0, CPU_MAX_SURFACE_DIM),
+        (MAX_RESIZE_DIMENSION, 600.0)
+    );
+    resize_from = None;
+    assert_eq!(plan_live_inspect_resize((1000.0, 700.0), &mut resize_from, (50.0, -25.0), 1.0, CPU_MAX_SURFACE_DIM), (1050.0, 675.0));
+    assert_eq!(resize_from, Some((1000.0, 700.0)));
+
+    // Synchronous Wayland commit (`Some(phys)`) at 1.25x updates drawable and viewport together.
+    let mut rt = new_runtime((1000.0, 700.0), 1.25);
+    let mut surface = (1250u32, 875u32);
+    let mut frame_move = None;
+    let mut anchor = Some((1000.0, 700.0));
+    let target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-100.0, -99.0), 1.25, CPU_MAX_SURFACE_DIM);
+    assert_eq!(target, (900.0, 601.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // When Wayland rejects/clamps a resize (e.g. tiled/maximized returning unchanged `phys`),
+    // both surface and viewport stay at the committed size rather than drifting to `target`.
+    let clamped_target = plan_live_inspect_resize(rt.core().window_viewport(), &mut anchor, (-300.0, -200.0), 1.25, CPU_MAX_SURFACE_DIM);
+    assert_eq!(clamped_target, (700.0, 500.0));
+    let changed = apply_immediate_resize(rt.core_mut(), &mut frame_move, (1125, 751), 1.25, |next| {
+        let resized = surface != next;
+        surface = next;
+        (resized, surface)
+    });
+    assert!(!changed);
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (900.0, 600.8));
+
+    // Asynchronous platforms (`None`) still fall back to updating `rt` directly without touching `surface`.
+    let mut requested = None;
+    apply_live_inspect_resize(rt.core_mut(), &mut anchor, (-300.0, -200.0), |t| requested = Some(t));
+    assert_eq!(requested, Some((700.0, 500.0)));
+    assert_eq!(surface, (1125, 751));
+    assert_eq!(rt.core().window_viewport(), (700.0, 500.0));
+}
+
+#[test]
+fn plan_live_inspect_resize_clamps_to_physical_surface_limit_across_scales() {
+    use super::plan_live_inspect_resize;
+
+    let mut anchor = None;
+    // 2.0x HiDPI: floor(16_384 / 2.0) = 8_192 (8_192 * 2.0 = 16_384 <= 16_384).
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 2.0, 16_384),
+        (8_192.0, 8_192.0)
+    );
+    // 1.5x fractional: floor(16_384 / 1.5) = 10_922 (round(10_922 * 1.5) = 16_383 <= 16_384).
+    let scaled_15 =
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 1.5, 16_384);
+    assert_eq!(scaled_15, (10_922.0, 10_922.0));
+    assert!((f64::from(scaled_15.0) * 1.5).round() <= 16_384.0);
+    // Smaller GPU texture limit (8_192) clamps proportionally.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 1.5, 8_192),
+        (5_461.0, 5_461.0)
+    );
+    // Sub-1.0 scale and larger GPU limit still stay capped at MAX_RESIZE_DIMENSION.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (40_000.0, 40_000.0), 0.5, 16_384),
+        (MAX_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION)
+    );
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (40_000.0, 40_000.0), 1.0, 32_768),
+        (MAX_RESIZE_DIMENSION, MAX_RESIZE_DIMENSION)
+    );
+    // Non-positive and non-finite scales fall back to 1.0 without panicking.
+    for bad_scale in [0.0, -2.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 0.0), bad_scale, 8_192),
+            (8_192.0, 600.0)
+        );
+    }
+    // Huge scale where floor(max_physical / scale) < 1 clamps safely to 1.0.
+    assert_eq!(
+        plan_live_inspect_resize((800.0, 600.0), &mut anchor, (20_000.0, 20_000.0), 32_768.0, 16_384),
+        (1.0, 1.0)
+    );
+}

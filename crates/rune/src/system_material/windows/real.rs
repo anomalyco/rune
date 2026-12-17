@@ -8,11 +8,13 @@ mod composition;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::UI::Composition::{CompositionBackdropBrush, Compositor};
+use rune_core::com::{ComPtr, HResult};
 #[cfg(test)]
-use windows::UI::Composition::CompositionEffectBrush;
-use windows::core::{HRESULT, Interface};
+use crate::platform::win32::win_com::composition::ICompositionEffectBrush;
+use crate::platform::win32::win_com::composition::{
+    ICompositionBackdropBrush, ICompositor, IDispatcherQueueController, close_closable,
+    create_host_backdrop_brush, has_dispatcher_queue_for_current_thread, new_compositor,
+};
 
 #[cfg(test)]
 use super::acrylic::{self, AcrylicRecipe};
@@ -36,7 +38,7 @@ const DQTYPE_THREAD_CURRENT: i32 = 2;
 const DQTAT_COM_NONE: i32 = 0;
 
 thread_local! {
-    static DISPATCHER_QUEUE: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+    static DISPATCHER_QUEUE: RefCell<Option<ComPtr<IDispatcherQueueController>>> = const { RefCell::new(None) };
 }
 
 /// Ensures the current UI thread has a `DispatcherQueue`, loading `CoreMessaging.dll` from
@@ -46,13 +48,13 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
         return Ok(());
     }
     // Reuse an existing thread DispatcherQueue if the host app already created one.
-    if DispatcherQueue::GetForCurrentThread().is_ok() {
+    if has_dispatcher_queue_for_current_thread() {
         return Ok(());
     }
     type CreateDqc = unsafe extern "system" fn(
         DispatcherQueueOptions,
         *mut *mut std::ffi::c_void,
-    ) -> HRESULT;
+    ) -> HResult;
     static CREATE_DQC: OnceLock<Result<CreateDqc, &'static str>> = OnceLock::new();
     let create = (*CREATE_DQC.get_or_init(|| {
         // SAFETY: `CoreMessaging.dll` stays loaded in the process-wide cache and
@@ -62,7 +64,7 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
             if lib.is_null() {
                 return Err("CoreMessaging.dll did not load from System32");
             }
-            let Some(proc_addr) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(proc_addr) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"CreateDispatcherQueueController".as_ptr().cast(),
             ) else {
@@ -82,10 +84,9 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
         create(options, &mut raw)
             .ok()
             .map_err(|e| format!("CreateDispatcherQueueController: {e}"))?;
-        if raw.is_null() {
+        let Some(controller) = ComPtr::<IDispatcherQueueController>::from_raw(raw) else {
             return Err("CreateDispatcherQueueController returned null".into());
-        }
-        let controller = DispatcherQueueController::from_raw(raw);
+        };
         DISPATCHER_QUEUE.with(|cell| *cell.borrow_mut() = Some(controller));
         Ok(())
     }
@@ -94,8 +95,8 @@ fn ensure_dispatcher_queue() -> Result<(), String> {
 /// Queries `DwmIsCompositionEnabled` (`dwmapi.h`). Synchronous, requires no COM init, and
 /// returns `Ok(false)` or an `HRESULT` error on Session 0 / headless runners without DWM.
 fn dwm_composition_enabled() -> Result<bool, String> {
-    use windows_sys::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
-    use windows_sys::core::BOOL;
+    use rune_win32::Win32::Graphics::Dwm::DwmIsCompositionEnabled;
+    use rune_win32::core::BOOL;
     let mut enabled: BOOL = 0;
     // SAFETY: `DwmIsCompositionEnabled` writes one Win32 `BOOL` and never blocks.
     let hr = unsafe { DwmIsCompositionEnabled(&raw mut enabled) };
@@ -109,8 +110,8 @@ fn dwm_composition_enabled() -> Result<bool, String> {
 struct RealProbeSeam;
 
 impl HostProbeSeam for RealProbeSeam {
-    type Compositor = Compositor;
-    type BackdropBrush = CompositionBackdropBrush;
+    type Compositor = ComPtr<ICompositor>;
+    type BackdropBrush = ComPtr<ICompositionBackdropBrush>;
 
     fn windows_build(&mut self) -> Option<u32> {
         crate::platform::win32::dark_mode::windows_build()
@@ -125,30 +126,29 @@ impl HostProbeSeam for RealProbeSeam {
     }
 
     fn create_compositor(&mut self) -> Result<Self::Compositor, String> {
-        Compositor::new().map_err(|e| format!("Compositor::new: {e}"))
+        new_compositor().map_err(|e| format!("Compositor::new: {e}"))
     }
 
     fn create_host_backdrop_brush(
         &mut self,
         compositor: &Self::Compositor,
     ) -> Result<Self::BackdropBrush, String> {
-        compositor
-            .CreateHostBackdropBrush()
+        create_host_backdrop_brush(compositor)
             .map_err(|e| format!("CreateHostBackdropBrush: {e}"))
     }
 
     fn close_backdrop_brush(&mut self, brush: Self::BackdropBrush) {
-        brush.Close().ok();
+        close_closable(&brush).ok();
     }
 
     fn close_compositor(&mut self, compositor: Self::Compositor) {
-        compositor.Close().ok();
+        close_closable(&compositor).ok();
     }
 }
 
 #[cfg(test)]
 impl probe::AcrylicFactorySeam for RealProbeSeam {
-    type EffectBrush = CompositionEffectBrush;
+    type EffectBrush = ComPtr<ICompositionEffectBrush>;
 
     fn create_acrylic_brush(
         &mut self,
@@ -160,7 +160,7 @@ impl probe::AcrylicFactorySeam for RealProbeSeam {
     }
 
     fn close_effect_brush(&mut self, brush: Self::EffectBrush) {
-        brush.Close().ok();
+        close_closable(&brush).ok();
     }
 }
 
@@ -177,9 +177,9 @@ pub(super) fn probe_host() -> HostAvailability {
 
 /// Sets `DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enabled, 4)`.
 fn set_dwm_host_backdrop(hwnd: isize, enabled: bool) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::HWND as SysHwnd;
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
-    use windows_sys::core::BOOL;
+    use rune_win32::Win32::Foundation::HWND as SysHwnd;
+    use rune_win32::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
+    use rune_win32::core::BOOL;
     let value: BOOL = i32::from(enabled);
     // SAFETY: `hwnd` is a live top-level window owned by this thread; `value` is a 4-byte
     // Win32 `BOOL` matching documented `DWMWA_USE_HOSTBACKDROPBRUSH` (Windows 11 Build 22000+).

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use rune::{Cx, El, Env, Runtime, TextStyle, el};
 
 use super::compact::{VisualRowCounts, choose_block_lines};
+use super::measure::height_bits;
 use super::{
     CachedLineMetrics, WRAP_ROWS_BUDGET, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
     take_measured_logical_lines, wrap_rows_scratch_slot,
@@ -414,6 +415,7 @@ fn tier_crossing_multicaret_concurrent_editors_secure_and_rest_trim() {
                 explicit_width: None,
                 active_line: Some(10),
                 wrap_width: None,
+                wrap_pending: false,
                 wrap_anywhere: false,
                 line_starts: None,
                 format_numbers: true,
@@ -499,6 +501,7 @@ fn gutter_plan_uniform_fast_path_matches_general_path_across_digit_boundaries() 
                     explicit_width: None,
                     active_line: Some(active_line),
                     wrap_width: None,
+                    wrap_pending: false,
                     wrap_anywhere: false,
                     line_starts: None,
                     format_numbers: true,
@@ -646,10 +649,10 @@ fn oracle_from_measure_line_metrics(
     let mut counts: HashMap<u32, usize> = HashMap::new();
     for &h in &first_hs {
         if h.is_finite() && h > 0.0 {
-            *counts.entry(h.to_bits()).or_insert(0) += 1;
+            *counts.entry(height_bits(h)).or_insert(0) += 1;
         }
     }
-    let fb = line_px.to_bits();
+    let fb = height_bits(line_px);
     let default_h = counts
         .into_iter()
         .max_by(|&(ba, ca), &(bb, cb)| ca.cmp(&cb).then_with(|| (ba == fb).cmp(&(bb == fb))).then_with(|| bb.cmp(&ba)))
@@ -659,7 +662,7 @@ fn oracle_from_measure_line_metrics(
     for i in 0..line_count {
         let vis = rows_vec[i];
         let expected_lh = (f64::from(vis) * f64::from(default_h)) as f32;
-        if (line_hs[i] - expected_lh).abs() > 1e-4 || (first_hs[i] - default_h).abs() > 1e-4 {
+        if height_bits(line_hs[i]) != height_bits(expected_lh) || height_bits(first_hs[i]) != height_bits(default_h) {
             overrides.push((i as u32, line_hs[i], first_hs[i]));
         }
     }

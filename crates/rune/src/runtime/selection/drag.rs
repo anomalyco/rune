@@ -3,6 +3,8 @@
 //! text field, handing off to OS `drag_out` (`DragItem::text`) when leaving the window, and
 //! inserting external text drags at the hovered caret offset.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 mod apply;
 
 use super::click::{hit, unit_at};
@@ -15,7 +17,7 @@ use super::*;
 pub(in crate::runtime) struct DropCaret {
     pub(in crate::runtime) path: String,
     pub(in crate::runtime) byte: usize,
-    pub(in crate::runtime) side: parley::Affinity,
+    pub(in crate::runtime) side: crate::text::Affinity,
 }
 
 /// Boxed payload for [`Action::TextDrag`]: commits an in-window text selection drop on the next
@@ -94,7 +96,7 @@ impl TextDragState {
 
     /// Returns `(byte, affinity)` if `path` currently shows a live drop-caret.
     #[inline]
-    pub(in crate::runtime) fn drop_caret_for(&self, path: &str) -> Option<(usize, parley::Affinity)> {
+    pub(in crate::runtime) fn drop_caret_for(&self, path: &str) -> Option<(usize, crate::text::Affinity)> {
         let caret = self.drop_caret()?;
         (caret.path == path).then_some((caret.byte, caret.side))
     }
@@ -224,7 +226,7 @@ impl RuntimeCore {
         }
         let (px, py) = (tx * s, ty * s);
         let inside = flow.range_boxes(da, db, true).into_iter().any(|(bb, _)| {
-            px >= bb.x0 as f32 && px <= bb.x1 as f32 && py >= bb.y0 as f32 && py <= bb.y1 as f32
+            px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1
         });
         inside.then_some((a, b))
     }
@@ -270,7 +272,7 @@ impl RuntimeCore {
         ji: usize,
         x: f32,
         y: f32,
-    ) -> Option<(usize, parley::Affinity)> {
+    ) -> Option<(usize, crate::text::Affinity)> {
         self.fill_text_near_node(ji);
         let n = self.tree.nodes.get(ji)?;
         let inp = n.input.as_deref()?;

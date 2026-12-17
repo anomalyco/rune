@@ -16,18 +16,8 @@ impl RuntimeCore {
     ///
     /// Returns `true` when the delta was admitted into the presenter for a pose-only GPU frame, or
     /// `false` when declined (with exact [`PoseRejectReason`] recorded in [`PoseTelemetry`]).
-    #[inline]
-    pub(in crate::runtime) fn route_wheel_to_retained_pose(
-        &mut self,
-        viewport_id: NodeId,
-        new_offset: Vec2,
-        residual_delta: Vec2,
-        moved: bool,
-    ) -> bool {
-        self.route_wheel_to_retained_pose_checked(viewport_id, new_offset, residual_delta, moved)
-            .is_ok()
-    }
-
+    #[cold]
+    #[inline(never)]
     pub(super) fn route_wheel_to_retained_pose_checked(
         &mut self,
         viewport_id: NodeId,
@@ -170,8 +160,8 @@ impl RuntimeCore {
 
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
     /// retained pose layer exists so telemetry accounts for every wheel frame.
-    #[inline]
-    pub(in crate::runtime) fn note_wheel_rejected_for_pose(&mut self, reason: PoseRejectReason) {
+    #[cold] #[inline(never)]
+    pub(super) fn note_wheel_rejected_for_pose_impl(&mut self, reason: PoseRejectReason) {
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
@@ -187,7 +177,7 @@ impl RuntimeCore {
     /// Routes an instant single-viewport vertical programmatic scroll (`Tx::scroll_to_y`) through
     /// `PropertyUpdate::ScrollDelta` when the armed `VirtualWindowCertificate` covers `new_offset`
     /// with no structural view/layout mutations, or lazily requests auto-pose arming when unarmed.
-    pub(in crate::runtime) fn route_programmatic_scroll_to_retained_pose(
+    #[cold] #[inline(never)] pub(super) fn route_programmatic_scroll_to_retained_pose_impl(
         &mut self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -228,7 +218,7 @@ impl RuntimeCore {
             && self.is_auto_pose_virtual_viewport(vi)
         {
             self.note_lazy_pose_arm_viewport(Some(viewport_id));
-            let bridge = self.ensure_present_bridge(false);
+            let bridge = self.ensure_present_bridge_inner(false);
             if bridge.consecutive_zero_pose_arms() < PresentBridge::MAX_ZERO_YIELD_REARMS {
                 bridge.request_lazy_pose_arm();
             }
@@ -240,14 +230,14 @@ impl RuntimeCore {
     /// scroll request moves a viewport outside the in-certificate `PoseOnly` path.
     #[inline]
     pub(in crate::runtime) fn invalidate_pose_for_programmatic_scroll(&mut self) {
-        if self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
+        if rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
             self.invalidate_pose_on_route(PoseRejectReason::UnrelatedDirtyOrCommit, None, Vec2::ZERO, false);
         }
     }
 
     /// Schedules a trailing full-frame hover refresh (and passive HUD shape flush when any
     /// passive versioned shape was deferred across `PoseOnly`) when a pose-only scroll burst ends.
-    pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
+    #[cold] #[inline(never)] pub(super) fn finish_retained_pose_wheel_burst_impl(&mut self) {
         let gesture_done = !self.has_active_pose_scroll_gesture();
         let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
             b.set_pending_pose_wheel(false);
@@ -343,7 +333,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
-    pub(in crate::runtime) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
+    #[cold] #[inline(never)] pub(super) fn viewport_allows_pose_only_scroll_impl(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -358,25 +348,7 @@ impl RuntimeCore {
 
     /// Checks whether the runtime has zero unrelated pending work so a `PoseOnly` frame may run
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
-        self.can_pose_only_frame_with_options(false, false)
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[inline]
-    pub(crate) fn can_pose_only_frame_ignoring_poll(&self) -> bool {
-        self.can_pose_only_frame_with_options(false, true).is_ok()
-    }
-
-    /// Like [`Self::can_pose_only_frame`], also admitting a single armed touch-coasting fling
-    /// (`TouchScroll::Coasting` with `AnimSource::SCROLL` only) for hosts stepping coast via
-    /// [`Self::step_retained_pose_only_with_coast`].
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
-    pub(crate) fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
-        self.can_pose_only_frame_with_options(true, false)
-    }
-
+    #[cold] #[inline(never)]
     pub(super) fn can_pose_only_frame_with_options(
         &self,
         allow_touch_coast: bool,
@@ -401,7 +373,8 @@ impl RuntimeCore {
         } else {
             false
         };
-        let bridge_ready = bridge.can_take_pose_only_frame();
+        let bridge_ready =
+            bridge.can_take_pose_only_frame() && !self.bridge_ready_is_deferred_touch_pan(bridge);
         let coast_pose = if allow_touch_coast && touch_coasting && !wheel_pose && !bridge_ready {
             if !bridge.has_base_stream() || bridge.contents.len() != 1 {
                 return Err(PoseRejectReason::NoArmedLayer);
@@ -417,9 +390,9 @@ impl RuntimeCore {
         if touch_coasting && !coast_pose {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if !bridge_ready && !coast_pose && !wheel_pose {
-            return Err(PoseRejectReason::NoArmedLayer);
-        }
+        let quiet_present_pose = !bridge_ready && self.has_pending_after_presented()
+            && bridge.armed_pose_layer().is_some() && bridge.has_base_stream() && bridge.contents.len() == 1;
+        if !bridge_ready && !coast_pose && !wheel_pose && !quiet_present_pose { return Err(PoseRejectReason::NoArmedLayer); }
         if let Some(armed) = bridge.armed_pose_layer() {
             self.verify_armed_virtual_window_live_for_slide(armed, None)?;
         }
@@ -483,35 +456,26 @@ impl RuntimeCore {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         let chrome_fade = self.only_armed_chrome_opacity_tracks_active();
+        let deferred_fill = (bridge.has_pending_pose_wheel() || wheel_pose || coast_pose)
+            && self.armed_scrollport_sole_virtual_fill();
         let allowed = self.pose_frame_allowed_anim_sources(now_clock)
-            | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 };
+            | if chrome_fade { crate::runtime::AnimSource::TRACKS } else { 0 }
+            | if deferred_fill { crate::runtime::AnimSource::VIRTUAL_FILL } else { 0 };
         let sources = self.motion.anim_sources();
         if (sources & !allowed) != 0 {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
-        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose && !chrome_fade {
-            let only_exempt_paced = sources != 0
-                && self.paced_loops_exempt_for_pose_frame(now_clock)
+        if self.animating && !bridge.is_animating() && !coast_pose && !wheel_pose && !chrome_fade && !deferred_fill {
+            let only_exempt_paced = sources != 0 && self.paced_loops_exempt_for_pose_frame(now_clock)
                 && (sources & !super::wheel_pose::PACED_LOOP_ANIM_SOURCES) == 0;
-            if !only_exempt_paced {
-                return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
-            }
+            if !only_exempt_paced { return Err(PoseRejectReason::UnrelatedDirtyOrCommit); }
         }
         Ok(())
     }
 
     /// Executes one zero-rebuild, zero-CPU-splice pose-only runtime step, latching exactly one
     /// [`crate::present::PresentedFrame`] and returning its validated [`PosePlan`].
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn step_retained_pose_only(
-        &mut self,
-        target_size_px: [u32; 2],
-        atlas_epoch: u64,
-        binding_epoch: u64,
-    ) -> Result<PosePlan, PoseRejectReason> {
-        self.step_retained_pose_only_with_dt(None, target_size_px, atlas_epoch, binding_epoch)
-    }
-
+    #[cold] #[inline(never)]
     pub(super) fn step_retained_pose_only_with_dt(
         &mut self,
         explicit_dt_s: Option<f64>,
@@ -630,6 +594,7 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId> {
+        if !rune_core::render_used::retained_layer_used() { return None; }
         self.paint.present.as_deref().and_then(|b| {
             b.pending_pose_plan()
                 .map(|p| p.encoded_frame_id)
@@ -640,6 +605,7 @@ impl RuntimeCore {
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
     pub(crate) fn present_pose_telemetry(&self) -> PoseTelemetry {
+        if !rune_core::render_used::retained_layer_used() { return PoseTelemetry::default(); }
         self.paint.present.as_deref().map_or_else(PoseTelemetry::default, PresentBridge::pose_telemetry)
     }
 
@@ -681,7 +647,7 @@ impl RuntimeCore {
     /// Advances presenter motion after `step_motion` without rebuilding `view()` or re-running
     /// `build()` when `idle_paint` skipped the full paint pass (unless a text flight or in-app
     /// drag preview must paint above the composed stream).
-    pub(in crate::runtime) fn step_retained_present_after_motion(&mut self) -> bool {
+    #[cold] #[inline(never)] pub(super) fn step_retained_present_after_motion_impl(&mut self) -> bool {
         let Some(mut bridge) = self.paint.present.take() else {
             return false;
         };
@@ -714,8 +680,8 @@ impl RuntimeCore {
 
     /// Re-composites the latest `PresentedFrame` straight into `self.instances` when the native
     /// host pulls a fresher background frame right before GPU upload.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
+    #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn sync_retained_present_for_upload_impl(&mut self) -> bool {
         if self.has_post_composite_overlays()
             || self.commit.relayout
             || self.paint.pixel_snap.easing()
@@ -746,24 +712,15 @@ impl RuntimeCore {
         false
     }
 
-    /// Whether the window has live retained layers and therefore requests platform scanout
-    /// confirmation (`false` with zero cost on ordinary windows).
-    #[cfg(any(
-        test,
-        target_os = "windows",
-        all(unix, not(target_os = "ios"), not(target_os = "android"))
-    ))]
+    /// Whether the window has live retained layers and requests platform scanout confirmation.
+    #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline]
-    pub(crate) fn wants_present_feedback(&self) -> bool {
-        self.paint.has_active_retained_layers()
-    }
+    pub(crate) fn wants_present_feedback(&self) -> bool { self.paint.has_active_retained_layers() }
 
     /// Whether any submitted retained frame is still awaiting a platform scanout timestamp.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn has_pending_present_confirmations(&self) -> bool {
-        self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations)
-    }
+    pub(crate) fn has_pending_present_confirmations(&self) -> bool { rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations) }
 
     /// Whether any eligible retained layer is currently live.
     #[inline]
@@ -774,27 +731,28 @@ impl RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_busy_retained_layers(&self) -> bool {
-        self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active()
+        rune_core::render_used::retained_layer_used() && (self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active())
     }
 
     /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_uncomposited_retained_frame(&self) -> bool {
-        self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
+        rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
     }
 
     /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active `PoseOnly` `WheelEase` glide.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_animating(&self) -> bool {
-        self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active()
+        rune_core::render_used::retained_layer_used() && (self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active())
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
+        if !rune_core::render_used::retained_layer_used() { return None; }
         self.paint.present.as_deref().and_then(PresentBridge::next_wake_deadline)
     }
 }

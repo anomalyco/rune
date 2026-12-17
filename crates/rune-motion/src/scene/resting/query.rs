@@ -115,7 +115,7 @@ impl Scene {
                     rest_x64: rx,
                     rest_y64: ry,
                     moving,
-                    anc_parent_intent: an.last.parent_intent_bits(),
+                    anc_parent_intent: an.last.cascaded_intent_bits(),
                 })
             }
             Some(SlotRef::Resting(pr)) => self.resting_world_pose_chain(r as u32, pr as u32),
@@ -130,6 +130,7 @@ impl Scene {
         let mut len = 1usize;
         let mut overflow: Vec<u32> = Vec::new();
         let mut cur = first_parent;
+        let mut intent_broken = false;
         let active_anc = loop {
             if len < stack.len() {
                 stack[len] = cur;
@@ -137,6 +138,7 @@ impl Scene {
             } else {
                 overflow.push(cur);
             }
+            intent_broken |= !nodes[cur as usize].ancestor_presented();
             match decode_slot(nodes[cur as usize].parent) {
                 None => break None,
                 Some(SlotRef::Active(ap)) => break Some(ap),
@@ -151,14 +153,8 @@ impl Scene {
                     return None;
                 }
                 let ar = &self.rests[ap];
-                (
-                    ar.origin_x,
-                    ar.origin_y,
-                    ar.rest_x,
-                    ar.rest_y,
-                    ar.moving,
-                    an.last.parent_intent_bits(),
-                )
+                let anc_intent = if intent_broken { 0 } else { an.last.cascaded_intent_bits() };
+                (ar.origin_x, ar.origin_y, ar.rest_x, ar.rest_y, ar.moving, anc_intent)
             }
         };
         if anc_moving {
@@ -209,23 +205,24 @@ impl Scene {
         })
     }
 
-    pub(in crate::scene) fn presented_resting(&self, r: usize) -> Option<Presented> {
-        let pose = self.resting_world_pose(r)?;
-        let rn = &self.resting.nodes[r];
+    #[inline]
+    fn build_presented_resting(
+        &self,
+        rn: &RestingNode,
+        parent: Option<NodeId>,
+        origin_x64: f64,
+        origin_y64: f64,
+        anc_parent_intent: u32,
+    ) -> Presented {
         let disp = rn.display_frame();
-        let shown = Rect::new(pose.origin_x64 as f32, pose.origin_y64 as f32, disp.w, disp.h);
+        let shown = Rect::new(origin_x64 as f32, origin_y64 as f32, disp.w, disp.h);
         let (radius, fill) = self.visuals.get(rn.visual, rn.id);
-        let parent = match decode_slot(rn.parent) {
-            None => None,
-            Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
-            Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
-        };
-        let fl = if rn.ancestor_presented() || pose.anc_parent_intent != 0 {
-            flags::ANCESTOR_ANIMATED | (pose.anc_parent_intent << 16)
+        let fl = if rn.ancestor_presented() {
+            flags::ANCESTOR_ANIMATED | (anc_parent_intent << 16)
         } else {
             flags::ANIMATED
         };
-        Some(Presented {
+        Presented {
             node: rn.id,
             parent,
             rect: snap_rect(shown, self.presented_scale),
@@ -244,7 +241,67 @@ impl Scene {
             in_flow: true,
             flags: fl,
             draw: 1.0,
-        })
+        }
+    }
+
+    pub(in crate::scene) fn presented_resting(&self, r: usize) -> Option<Presented> {
+        let pose = self.resting_world_pose(r)?;
+        let rn = &self.resting.nodes[r];
+        let parent = match decode_slot(rn.parent) {
+            None => None,
+            Some(SlotRef::Active(ap)) => Some(self.nodes[ap].id),
+            Some(SlotRef::Resting(pr)) => Some(self.resting.nodes[pr].id),
+        };
+        Some(self.build_presented_resting(rn, parent, pose.origin_x64, pose.origin_y64, pose.anc_parent_intent))
+    }
+
+    /// Whether every live node in this scene currently resides in the lazy resting tier (zero
+    /// promoted active `Scene::nodes`).
+    #[inline]
+    pub fn is_all_resting(&self) -> bool {
+        self.nodes.len() == self.free.len()
+    }
+
+    /// Whether `id` currently resides in the lazy resting tier (zero active tracks, transforms,
+    /// blur, or presence animations).
+    #[inline]
+    pub fn is_resting(&self, id: NodeId) -> bool {
+        matches!(self.slot_ref(id), Some(SlotRef::Resting(_)))
+    }
+
+    /// Top-down `O(1)` resting [`Presented`] lookup given the parent node's exact unquantized
+    /// root-space `f64` origin `[origin_x64, origin_y64]`.
+    ///
+    /// Returns `Some((presented, [origin_x64, origin_y64]))` when `id` is a presented resting
+    /// node whose scene parent is root (`None`) or another resting node; returns `None` when `id`
+    /// is promoted active, unpresented, or has an active parent (caller falls back to
+    /// [`Self::presented`]). Callers must only pass `parent_origin_f64` accumulated from an
+    /// all-resting ancestor chain so `f64` addition order and `anc_parent_intent == 0` match
+    /// [`Self::presented`] bit-for-bit.
+    #[inline]
+    pub fn presented_resting_with_parent_origin(
+        &self,
+        id: NodeId,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2])> {
+        let SlotRef::Resting(r) = self.slot_ref(id)? else {
+            return None;
+        };
+        let rn = &self.resting.nodes[r];
+        if !self.resting.is_presented(rn) {
+            return None;
+        }
+        let (parent, ox64, oy64) = match decode_slot(rn.parent) {
+            None => (None, 0.0 + f64::from(rn.frame.x), 0.0 + f64::from(rn.frame.y)),
+            Some(SlotRef::Resting(pr)) => (
+                Some(self.resting.nodes[pr].id),
+                parent_origin_f64[0] + f64::from(rn.frame.x),
+                parent_origin_f64[1] + f64::from(rn.frame.y),
+            ),
+            Some(SlotRef::Active(_)) => return None,
+        };
+        let presented = self.build_presented_resting(rn, parent, ox64, oy64, 0);
+        Some((presented, [ox64, oy64]))
     }
 
     #[inline]
@@ -338,3 +395,7 @@ impl Scene {
                 .is_some_and(|b| lanes(&b)[..T::LANES] == lanes(&value)[..T::LANES])
     }
 }
+
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod resting_query_tests;

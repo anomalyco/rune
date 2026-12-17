@@ -1,5 +1,7 @@
 //! Opt-in GPU pass times: `LightRenderer::set_timing` and `LightRenderer::read_timings`.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 impl LightRenderer {

@@ -42,9 +42,9 @@ use crate::runtime::Runtime;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use crate::runtime::{AppDriver, RuntimeCore};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-use crate::tooling::Args;
+use crate::app::Args;
 #[cfg(test)]
-use crate::tooling::Chrome;
+use crate::app::Chrome;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use crate::windows::WindowSpec;
 use crate::windows::{AnyWindowSpec, Display};
@@ -56,7 +56,7 @@ mod app_events;
 mod backdrop;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) mod chrome;
-mod color_scheme;
+pub(crate) mod color_scheme;
 pub(crate) mod cpu_first;
 #[cfg(all(
     any(debug_assertions, test),
@@ -144,7 +144,7 @@ pub(crate) use event_loop::run_windows;
 pub(crate) use file_drop::{DROP_SAMPLE, FileDrop, FileStep};
 pub use handle::{Attention, WindowHandle};
 pub use keyboard_dispatch::KeyboardDispatch;
-#[cfg(target_os = "macos")]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use keyboard_dispatch::should_redraw_after_polled_keys;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use keyboard_dispatch::step_immediate_input_core;
@@ -172,7 +172,16 @@ pub(crate) use keys::typed_text;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use keys::web_key_base_str;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-pub(crate) use keys::{consumed_mods, key_base, map_key_event, map_mods, platform_text};
+pub(crate) use keys::{
+    consumed_mods_for_key, key_base_from, key_without_modifiers_ref, map_key_event_with_mods,
+    map_mods, platform_text,
+};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[allow(unused_imports)]
+pub(crate) use keys::map_key_event;
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+#[allow(unused_imports)]
+pub(crate) use keys::key_base;
 pub use pointer_dispatch::PointerDispatch;
 pub use resize_sync::ResizeSync;
 #[cfg(target_os = "windows")]
@@ -191,13 +200,18 @@ pub(crate) use state::rest;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use state::{FrameHoldEffect, FrameHoldEvent, FrameHoldState, HoldFacts};
 pub(crate) use state::{Rest, RestEffect, RestEvent};
-pub(crate) use state::{Life, Minimize, MinimizeEvent, Sight};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+pub(crate) use state::{Life, Sight};
+pub(crate) use state::{Minimize, MinimizeEvent};
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use surface::COPY_SRC_IDLE_FRAMES;
 pub use surface::{WideColorBlend, WideColorDepth};
 pub use system_chrome::{Orientations, ScreenEdges, StatusBarStyle, SystemChrome};
 #[cfg(all(test, target_os = "linux", feature = "test-gpu-noop"))]
 use surface::acquire;
+#[cfg(any(x11, test))]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use surface::{PendingSurfaceResize, should_defer_surface_configure};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use surface::configure_then;
 #[cfg_attr(
@@ -306,7 +320,7 @@ use surface::{SurfaceRetries, composing};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn frame_presented() {
     if crate::marks::presented() {
-        #[cfg(all(target_os = "windows", not(feature = "segmenter-dictionaries")))]
+        #[cfg(target_os = "windows")]
         crate::platform::win32::segmenter::first_frame_presented();
     }
 }
@@ -343,6 +357,16 @@ pub(crate) use helpers::screen_origin_for;
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(crate) use wake::ParkedGpuInfo;
 pub(crate) use wake::{WakeEvent, WakeGate};
+
+#[path = "types/desktop_pointer_types.rs"]
+pub(crate) mod desktop_pointer_types;
+#[path = "types/taskbar_types.rs"]
+pub(crate) mod taskbar_types;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[path = "host/shell_hooks.rs"]
+pub(crate) mod shell_hooks;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) use host::tooling_hooks;
 
 #[cfg(test)]
 mod dispatch_env_tests;

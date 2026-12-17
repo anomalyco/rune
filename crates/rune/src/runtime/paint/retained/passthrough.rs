@@ -279,7 +279,7 @@ impl RuntimeCore {
             Some(reason) => (detected, reason),
             None => close_memo.unwrap_or((LayerTraits::SUPPORTED_2D, FallbackReason::StickyOverlap)),
         };
-        let bridge = self.ensure_present_bridge(false);
+        let bridge = self.ensure_present_bridge_inner(false);
         bridge.frame_captures.push(CapturedLayer::Fallback {
             id: spec.id,
             traits,
@@ -700,7 +700,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(in crate::runtime) fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
-        self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)
+        rune_core::render_used::retained_layer_used().then(|| self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)).flatten()
     }
 
     #[inline]

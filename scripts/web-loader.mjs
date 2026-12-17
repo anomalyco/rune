@@ -7,8 +7,215 @@ export const FALLBACK_STORAGE_KEY = 'rune:gpu-fallback-webgl';
 export const FALLBACK_ATTEMPTED_KEY = 'rune:gpu-fallback-webgl-attempted';
 export const FORCE_WEBGL_GLOBAL = '__runeForceWebGL';
 export const WEBGPU_READY_GLOBAL = '__runeWebGpuReady';
+export const SPLIT_FALLBACK_STAGES = Object.freeze(['init', 'shader', 'handover_timeout', 'device_lost']);
 
 const BUILD_VERSIONS = null;
+const BUILD_WASM_FEATURES = null;
+
+export const DEFAULT_WASM_FEATURES = Object.freeze([
+    'mutable-globals',
+    'sign-ext',
+    'nontrapping-float-to-int',
+    'multivalue',
+    'bulk-memory',
+    'reference-types',
+]);
+
+export const MVP_WASM_BYTES = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+
+function wasmModule(...body) {
+    return new Uint8Array([...MVP_WASM_BYTES, ...body]);
+}
+
+export const WASM_FEATURE_PROBES = Object.freeze({
+    // (global (export "a") (mut i32) (i32.const 0))
+    'mutable-globals': wasmModule(
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x00, 0x0b,
+        0x07, 0x05, 0x01, 0x01, 0x61, 0x03, 0x00,
+    ),
+    // (func (result i32) i32.const 0 i32.extend8_s)
+    'sign-ext': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x07, 0x01, 0x05, 0x00, 0x41, 0x00, 0xc0, 0x0b,
+    ),
+    // (func (param f32) (result i32) local.get 0 i32.trunc_sat_f32_s)
+    'nontrapping-float-to-int': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7d, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0xfc, 0x00, 0x0b,
+    ),
+    // (func (result i32 i32) i32.const 0 i32.const 0)
+    'multivalue': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x00, 0x02, 0x7f, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00, 0x41, 0x00, 0x0b,
+    ),
+    // (memory 1) (func i32.const 0 i32.const 0 i32.const 0 memory.fill)
+    'bulk-memory': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x0b, 0x00, 0x0b,
+    ),
+    // (func (result externref) ref.null extern)
+    'reference-types': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x6f,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0xd0, 0x6f, 0x0b,
+    ),
+    // (global i32 (i32.add (i32.const 1) (i32.const 2)))
+    'extended-const': wasmModule(
+        0x06, 0x09, 0x01, 0x7f, 0x00, 0x41, 0x01, 0x41, 0x02, 0x6a, 0x0b,
+    ),
+    // (func (result v128) i32.const 0 i8x16.splat)
+    'simd128': wasmModule(
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x08, 0x01, 0x06, 0x00, 0x41, 0x00, 0xfd, 0x0f, 0x0b,
+    ),
+    // (func (param v128) (result v128) local.get 0 i32x4.relaxed_trunc_f32x4_s)
+    'relaxed-simd': wasmModule(
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7b, 0x01, 0x7b,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0xfd, 0x81, 0x02, 0x0b,
+    ),
+    // (func return_call 0)
+    'tail-call': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x12, 0x00, 0x0b,
+    ),
+    // (tag) (func try_table (catch_all 0) end)
+    'exception-handling': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0d, 0x03, 0x01, 0x00, 0x00,
+        0x0a, 0x0a, 0x01, 0x08, 0x00, 0x1f, 0x40, 0x01, 0x02, 0x00, 0x0b, 0x0b,
+    ),
+    // (memory 1 1 shared)
+    'threads': wasmModule(
+        0x05, 0x04, 0x01, 0x03, 0x01, 0x01,
+    ),
+    // (func i64.const 0 i64.const 0 i64.mul_wide_u drop drop)
+    'wide-arithmetic': wasmModule(
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x42, 0x00, 0x42, 0x00, 0xfc, 0x16, 0x1a, 0x1a, 0x0b,
+    ),
+});
+
+const REQUIRED_WASM_APIS = Object.freeze(['validate', 'compile', 'instantiate']);
+const CSP_WASM_ERROR_RE = /content security policy|wasm-unsafe-eval|wasm-eval|unsafe-eval|\bcsp\b/i;
+
+function formatWasmUnsupportedMessage(reason, unsupported) {
+    switch (reason) {
+        case 'no-webassembly':
+            return 'WebAssembly is not supported in this browser.';
+        case 'incomplete-webassembly':
+            return `WebAssembly is incomplete in this browser (missing: ${unsupported.join(', ')}).`;
+        case 'invalid-mvp':
+            return 'WebAssembly failed minimal module validation in this browser.';
+        case 'csp-blocked':
+            return "WebAssembly compilation is blocked by Content Security Policy (allow 'wasm-unsafe-eval' in script-src).";
+        case 'compile-blocked':
+            return 'WebAssembly compilation is blocked in this browser.';
+        case 'missing-features':
+            return `Browser is missing required WebAssembly features: ${unsupported.join(', ')}.`;
+        default:
+            return `WebAssembly is not supported (${reason}).`;
+    }
+}
+
+export class WasmUnsupportedError extends Error {
+    constructor(reason, unsupported = [], options = {}) {
+        const list = Object.freeze([...unsupported]);
+        const message = options.message ?? formatWasmUnsupportedMessage(reason, list);
+        super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+        this.name = 'WasmUnsupportedError';
+        this.code = 'WASM_UNSUPPORTED';
+        this.reason = reason;
+        this.unsupported = list;
+        if (options.cause !== undefined && this.cause === undefined) {
+            this.cause = options.cause;
+        }
+    }
+}
+
+function resolveWebAssembly(options) {
+    if (Object.prototype.hasOwnProperty.call(options, 'webAssembly')) {
+        return options.webAssembly;
+    }
+    try {
+        return globalThis.WebAssembly;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Checks that WebAssembly is present, exposes `validate`/`compile`/`instantiate`, permits
+ * compiling and instantiating a minimal 8-byte module (detecting CSP `wasm-unsafe-eval` blocks),
+ * and validates every required WebAssembly feature probe before fetching any app binary.
+ */
+export async function checkWasmSupport(options = {}) {
+    const wasm = resolveWebAssembly(options);
+    const features = options.wasmFeatures ?? BUILD_WASM_FEATURES ?? DEFAULT_WASM_FEATURES;
+
+    if (!wasm || typeof wasm !== 'object') {
+        return { supported: false, reason: 'no-webassembly', unsupported: Object.freeze(['webassembly']) };
+    }
+
+    const missingApis = [];
+    for (const api of REQUIRED_WASM_APIS) {
+        if (typeof wasm[api] !== 'function') {
+            missingApis.push(`WebAssembly.${api}`);
+        }
+    }
+    if (missingApis.length > 0) {
+        return { supported: false, reason: 'incomplete-webassembly', unsupported: Object.freeze(missingApis) };
+    }
+
+    try {
+        if (wasm.validate(MVP_WASM_BYTES) !== true) {
+            return { supported: false, reason: 'invalid-mvp', unsupported: Object.freeze(['webassembly']) };
+        }
+    } catch (cause) {
+        return { supported: false, reason: 'invalid-mvp', unsupported: Object.freeze(['webassembly']), error: cause };
+    }
+
+    try {
+        await wasm.instantiate(MVP_WASM_BYTES);
+    } catch (cause) {
+        const isCsp = CSP_WASM_ERROR_RE.test(String(cause?.message ?? cause));
+        return isCsp
+            ? { supported: false, reason: 'csp-blocked', unsupported: Object.freeze(['wasm-unsafe-eval']), error: cause }
+            : { supported: false, reason: 'compile-blocked', unsupported: Object.freeze(['webassembly']), error: cause };
+    }
+
+    const unsupported = [];
+    for (const feature of features) {
+        const probe = Object.prototype.hasOwnProperty.call(WASM_FEATURE_PROBES, feature)
+            ? WASM_FEATURE_PROBES[feature]
+            : null;
+        if (!probe) {
+            unsupported.push(feature);
+            continue;
+        }
+        try {
+            if (wasm.validate(probe) !== true) {
+                unsupported.push(feature);
+            }
+        } catch {
+            unsupported.push(feature);
+        }
+    }
+    if (unsupported.length > 0) {
+        return { supported: false, reason: 'missing-features', unsupported: Object.freeze(unsupported) };
+    }
+
+    return { supported: true, reason: 'ok', unsupported: Object.freeze([]) };
+}
 
 function safeSessionStorage(storage) {
     if (storage !== undefined) return storage;
@@ -135,35 +342,48 @@ export async function selectGpuVariant(options = {}) {
     }
 }
 
+function versionSuffix(version) {
+    return version !== undefined && version !== null && version !== ''
+        ? `?v=${encodeURIComponent(String(version))}`
+        : '';
+}
+
 /**
- * Returns the JS module and wasm binary paths for a chosen variant.
+ * Returns the JS module and wasm binary paths (plus split manifest and chunk loader paths for
+ * split builds) for a chosen variant.
  */
-export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUILD_VERSIONS } = {}) {
+export function variantPaths(variant, { baseUrl = '.', cacheBust, versions = BUILD_VERSIONS, split = false } = {}) {
     const base = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
     const key = variant === 'webgl' ? 'webgl' : 'webgpu';
     const stem = key === 'webgl' ? 'app-webgl' : 'app';
     const hasCacheBust = cacheBust !== undefined && cacheBust !== null && cacheBust !== '';
-    const entry = !hasCacheBust && versions && typeof versions === 'object' ? versions[key] : null;
+    const versionEntry = versions && typeof versions === 'object' ? versions[key] : null;
+    const entry = !hasCacheBust ? versionEntry : null;
+    const isSplit = Boolean(split || versionEntry?.manifest);
     const jsVersion = hasCacheBust ? cacheBust : entry?.js;
     const wasmVersion = hasCacheBust ? cacheBust : entry?.wasm;
-    const jsSuffix = jsVersion !== undefined && jsVersion !== null && jsVersion !== ''
-        ? `?v=${encodeURIComponent(String(jsVersion))}`
-        : '';
-    const wasmSuffix = wasmVersion !== undefined && wasmVersion !== null && wasmVersion !== ''
-        ? `?v=${encodeURIComponent(String(wasmVersion))}`
-        : '';
-    return {
+    const out = {
         variant: key,
-        js: `${base}/${stem}.js${jsSuffix}`,
-        wasm: `${base}/${stem}_bg.wasm${wasmSuffix}`,
+        js: `${base}/${stem}.js${versionSuffix(jsVersion)}`,
+        wasm: `${base}/${stem}_bg.wasm${versionSuffix(wasmVersion)}`,
     };
+    if (isSplit) {
+        const manifestFile = key === 'webgl' ? 'split-manifest-webgl.json' : 'split-manifest.json';
+        const manifestVersion = hasCacheBust ? cacheBust : entry?.manifest;
+        const chunkLoaderVersion = hasCacheBust
+            ? cacheBust
+            : (entry?.chunkLoader ?? (!hasCacheBust && versions && typeof versions === 'object' ? versions.chunkLoader : null));
+        out.manifest = `${base}/${manifestFile}${versionSuffix(manifestVersion)}`;
+        out.chunkLoader = `${base}/chunk-loader.js${versionSuffix(chunkLoaderVersion)}`;
+    }
+    return out;
 }
 
 /**
- * Listens for a bubbling `runegpufallback` event at the `init` stage and performs a one-shot
- * reload into the WebGL2 variant so a page whose WebGPU adapter was rejected at startup
- * (for example a software adapter or device-creation failure) can recover onto hardware WebGL2
- * without risking a reload loop.
+ * Listens for a bubbling `runegpufallback` event at configured stage(s) (default `['init']`, or
+ * `SPLIT_FALLBACK_STAGES` for split builds) and performs a one-shot reload into the WebGL2
+ * variant so a page whose WebGPU adapter/device fails can recover onto hardware WebGL2 without
+ * risking a reload loop.
  */
 export function attachInitFallbackReload(options = {}) {
     const target = options.eventTarget !== undefined
@@ -171,12 +391,13 @@ export function attachInitFallbackReload(options = {}) {
         : (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
     const loc = options.location !== undefined ? options.location : globalThis.location;
     const storage = safeSessionStorage(options.storage);
+    const stages = Array.isArray(options.stages) && options.stages.length > 0 ? options.stages : ['init'];
     if (!target || typeof target.addEventListener !== 'function') {
         return () => {};
     }
 
     const onFallback = (event) => {
-        if (event?.detail?.stage !== 'init') return;
+        if (!stages.includes(event?.detail?.stage)) return;
         if (!storage || typeof loc?.reload !== 'function') return;
         try {
             if (storage.getItem(FALLBACK_ATTEMPTED_KEY) === '1') return;
@@ -205,23 +426,97 @@ async function loadVariant(variant, options) {
     applyRendererHint(variant, options);
     const paths = variantPaths(variant, options);
     const importModule = options.importModule ?? ((specifier) => import(specifier));
+
+    if (paths.manifest && paths.chunkLoader) {
+        const chunkLoaderMod = await importModule(paths.chunkLoader);
+        const createSplitLoader = chunkLoaderMod?.createSplitLoader;
+        if (typeof createSplitLoader !== 'function') {
+            throw new Error(`Rune split loader ${paths.chunkLoader} did not export createSplitLoader`);
+        }
+        const splitOpts = {
+            ...(options.splitLoaderOptions ?? {}),
+            ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+            ...(options.crypto !== undefined ? { crypto: options.crypto } : {}),
+            ...(options.global !== undefined ? { global: options.global } : {}),
+            ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
+            ...(options.cacheBust !== undefined ? { cacheBust: options.cacheBust } : {}),
+            ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+            ...(options.extraMainImports !== undefined ? { extraMainImports: options.extraMainImports } : {}),
+            ...(options.extraImports !== undefined ? { extraImports: options.extraImports } : {}),
+            ...(options.verifyChunk !== undefined ? { verifyChunk: options.verifyChunk } : {}),
+            manifestUrl: resolveWasmUrl(paths.manifest),
+        };
+        const splitLoader = createSplitLoader(splitOpts);
+        try {
+            const [mod, mainModule] = await Promise.all([
+                importModule(paths.js),
+                splitLoader.compileMain(resolveWasmUrl(paths.wasm)),
+                splitLoader.getManifest(),
+            ]);
+            const init = mod?.default;
+            if (typeof init !== 'function') {
+                throw new Error(`Rune variant ${paths.js} did not export a default init function`);
+            }
+            const mainExports = await init({ module_or_path: mainModule });
+            splitLoader.bindMain(mainExports, { mainModule });
+            return { paths, splitLoader };
+        } catch (error) {
+            try {
+                splitLoader.destroy?.();
+            } catch {
+                // Preserve the primary boot error.
+            }
+            throw error;
+        }
+    }
+
     const mod = await importModule(paths.js);
     const init = mod?.default;
     if (typeof init !== 'function') {
         throw new Error(`Rune variant ${paths.js} did not export a default init function`);
     }
     await (paths.wasm.includes('?v=') ? init({ module_or_path: resolveWasmUrl(paths.wasm) }) : init());
-    return paths;
+    return { paths, splitLoader: null };
 }
 
 /**
- * Selects and boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build
- * (`app-webgl.js`). In the WebGPU happy path, the WebGL2 bundle is never fetched. If loading
- * or initializing the auto-selected WebGPU build throws, gracefully falls back to WebGL2.
+ * Verifies WebAssembly support and required features via `checkWasmSupport`, then selects and
+ * boots either the slim WebGPU build (`app.js`) or the WebGL2 fallback build (`app-webgl.js`),
+ * composing with `chunk-loader.js` on split builds. When WebAssembly is unsupported, no GPU probe,
+ * storage read, listener, reload, or module/wasm fetch runs: `onUnsupported(unsupported, result)`
+ * is awaited if provided (returning `result` unless `throwOnUnsupported === true`), otherwise a
+ * `WasmUnsupportedError` is thrown. In the WebGPU happy path, the WebGL2 bundle is never fetched.
+ * On non-split builds, WebGPU init errors fall back to WebGL2 in-page; on split builds, fallback
+ * always goes through a one-shot `sessionStorage` reload so page globals and wasm tables never
+ * mix across variants.
  */
 export async function bootRune(options = {}) {
+    const wasmSupport = await checkWasmSupport(options);
+    if (!wasmSupport.supported) {
+        const error = new WasmUnsupportedError(wasmSupport.reason, wasmSupport.unsupported, {
+            cause: wasmSupport.error,
+        });
+        const result = {
+            supported: false,
+            variant: null,
+            reason: wasmSupport.reason,
+            unsupported: wasmSupport.unsupported,
+            error,
+            paths: null,
+        };
+        if (typeof options.onUnsupported === 'function') {
+            await options.onUnsupported(wasmSupport.unsupported, result);
+            if (options.throwOnUnsupported === true) {
+                throw error;
+            }
+            return result;
+        }
+        throw error;
+    }
+
     const selection = await selectGpuVariant(options);
     const storage = safeSessionStorage(options.storage);
+    const isSplit = Boolean(variantPaths(selection.variant, options).manifest);
     const allowFallback = selection.variant === 'webgpu'
         && selection.reason !== 'query-override'
         && options.fallbackOnError !== false;
@@ -229,12 +524,15 @@ export async function bootRune(options = {}) {
     let detachFallback = null;
     let detachReadyHook = null;
     let fallbackTriggered = false;
+    let activeSplitLoader = null;
     if (allowFallback) {
         detachFallback = attachInitFallbackReload({
             ...options,
+            stages: isSplit ? SPLIT_FALLBACK_STAGES : ['init'],
             onFallback: (event) => {
                 fallbackTriggered = true;
                 detachReadyHook?.();
+                activeSplitLoader?.destroy?.();
                 options.onFallback?.(event);
             },
         });
@@ -242,7 +540,8 @@ export async function bootRune(options = {}) {
 
     // Clear fallback markers only once Rune confirms a live WebGPU device is ready (via
     // health.js's watchGpu hook), never on bare Wasm module init, so an async WebGPU device
-    // failure after init() resolves cannot re-arm a reload loop.
+    // failure after init() resolves cannot re-arm a reload loop. Keep `detachFallback` active
+    // after ready so split post-chunk `device_lost` events can still trigger a one-shot reload.
     if (selection.variant === 'webgpu' && selection.reason !== 'query-override') {
         const onReady = () => {
             if (fallbackTriggered) return;
@@ -256,15 +555,57 @@ export async function bootRune(options = {}) {
     }
 
     try {
-        const paths = await loadVariant(selection.variant, options);
-        return { ...selection, paths };
+        const loaded = await loadVariant(selection.variant, options);
+        activeSplitLoader = loaded.splitLoader;
+        return loaded.splitLoader
+            ? { ...selection, paths: loaded.paths, splitLoader: loaded.splitLoader }
+            : { ...selection, paths: loaded.paths };
     } catch (primaryError) {
         detachFallback?.();
         detachReadyHook?.();
         if (!allowFallback) {
             throw primaryError;
         }
-        const paths = await loadVariant('webgl', options);
-        return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths };
+        if (isSplit) {
+            if (fallbackTriggered) {
+                return {
+                    variant: 'webgl',
+                    reason: 'webgpu-init-reload',
+                    error: primaryError,
+                    reloaded: true,
+                    paths: variantPaths('webgl', options),
+                };
+            }
+            const loc = options.location !== undefined ? options.location : globalThis.location;
+            if (storage && typeof loc?.reload === 'function') {
+                let canReload = false;
+                try {
+                    if (storage.getItem(FALLBACK_ATTEMPTED_KEY) !== '1') {
+                        storage.setItem(FALLBACK_STORAGE_KEY, '1');
+                        storage.setItem(FALLBACK_ATTEMPTED_KEY, '1');
+                        canReload = true;
+                    }
+                } catch {
+                    canReload = false;
+                }
+                if (canReload) {
+                    options.onFallback?.({
+                        type: 'runegpufallback',
+                        detail: { stage: 'init', reason: String(primaryError?.message ?? primaryError) },
+                    });
+                    loc.reload();
+                    return {
+                        variant: 'webgl',
+                        reason: 'webgpu-init-reload',
+                        error: primaryError,
+                        reloaded: true,
+                        paths: variantPaths('webgl', options),
+                    };
+                }
+            }
+            throw primaryError;
+        }
+        const loaded = await loadVariant('webgl', options);
+        return { variant: 'webgl', reason: 'webgpu-init-error', error: primaryError, paths: loaded.paths };
     }
 }

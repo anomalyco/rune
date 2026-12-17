@@ -456,6 +456,7 @@ impl Host {
         }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         install_gpu(&mut self.gpu, &self.terminal_loss, &mut self.recover_wake, visible, gpu, renderer);
+        self.reset_minimized_gpu();
         let (gpu, renderer) = self.gpu.as_mut().unwrap();
         rebuild_renderer_core(&gpu.device, renderer, target_format, self.app.rt_mut());
         #[cfg(target_os = "macos")]
@@ -489,7 +490,7 @@ impl Host {
             .attach_macos_minimized(&window, panel.is_some());
         #[cfg(target_os = "linux")]
         if let Some(app_id) = self.app_id.as_deref() {
-            crate::taskbar::linux::register_window_app_id(u64::from(window.id()), app_id);
+            crate::window::shell_hooks::taskbar_register_window_app_id(u64::from(window.id()), app_id);
         }
         self.native_handle.native.number.store(native_window_number(&window).unwrap_or(0), Ordering::Release);
         self.native_handle.native.concealed.store(false, Ordering::Release);
@@ -571,6 +572,7 @@ impl Host {
             prime,
             launch_display: crate::window::surface::LaunchDisplay::Settled,
             launch_drawables,
+            demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
             hidden_drawable: crate::window::HiddenDrawable::Full,
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             metal_alpha: crate::window::MetalAlpha::Opaque,
@@ -671,8 +673,9 @@ impl Host {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();
-        let gpu_tier = self.gpu.as_ref().map(|(gpu, _)| crate::render::render_tier_for_adapter(&gpu.adapter.get_info()));
-        let initial_mode = if self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.adapter.get_info().device_type == rune_gpu::DeviceType::Cpu) {
+        let gpu_info = self.gpu.as_ref().map(|(gpu, _)| Arc::new(gpu.adapter.get_info()));
+        let gpu_tier = gpu_info.as_deref().map(crate::render::render_tier_for_adapter);
+        let initial_mode = if gpu_info.as_deref().is_some_and(|info| info.device_type == rune_gpu::DeviceType::Cpu) {
             crate::gpu::fallback::GpuMode::Software
         } else {
             crate::gpu::fallback::GpuMode::Hardware
@@ -711,13 +714,14 @@ impl Host {
                 .set_gpu_device_key(Some(gpu.device_key().as_u64()));
         }
         self.app.rt_mut().set_render_tier(gpu_tier);
+        self.sync_gpu_adapter_info(gpu_info);
         #[cfg(target_os = "linux")]
         self.apply_window_color_scheme();
         self.sync_window_backdrop(false);
         #[cfg(target_os = "macos")]
         self.sync_macos_window_background();
         self.sync_subpixel_order();
-        self.sync_keep_awake();
+        self.sync_keep_awake(); self.sync_shortcuts_inhibit_visibility();
         self.sync_window_opacity_on_create();
         self.apply_placement(event_loop);
         #[cfg(target_os = "macos")]

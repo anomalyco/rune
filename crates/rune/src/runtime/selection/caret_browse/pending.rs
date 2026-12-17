@@ -5,6 +5,7 @@
 //! post-scroll mount check (`Check`), or an explicit cancellation (`Cancel` on blur, clear,
 //! pointer press, or replacement move).
 
+use crate::edit::CaretMove;
 use crate::machine::Effects;
 
 /// Maximum consecutive scroll/remount rounds per key move (handles estimated-vs-measured height
@@ -29,9 +30,9 @@ pub(crate) enum Landing {
     /// Crossing a row boundary backward by paragraph (`Option/Ctrl+Up` takes the last text's
     /// last paragraph start).
     ParagraphBackward,
-    /// Stepping by paragraph from an offscreen focus at `offset` inside `Target::rel_path` once
-    /// its row is remounted.
-    ParagraphStep { offset: usize, down: bool },
+    /// Stepping with `mov` from an offscreen focus at `offset` inside `Target::rel_path` once its
+    /// row is remounted.
+    StepFromOffset { offset: usize, mov: CaretMove },
     /// First visual line of the row's first selectable text at unscrolled `goal_x` (Down).
     TopAtX(f32),
     /// Last visual line of the row's last selectable text at unscrolled `goal_x` (Up).
@@ -61,7 +62,7 @@ pub(crate) struct Target {
     pub list_path: String,
     pub row_index: usize,
     pub row_key: String,
-    /// Relative path inside the row for `Landing::ExactOffset`.
+    /// Relative path inside the row for `Landing::ExactOffset` and `Landing::StepFromOffset`.
     pub rel_path: Option<String>,
     pub landing: Landing,
     pub shift: bool,
@@ -150,7 +151,19 @@ fn scroll_effect(target: &Target) -> Effect {
         Landing::Start => (None, target.scan_dir >= 0),
         Landing::WordForward | Landing::ParagraphForward | Landing::TopAtX(_) => (None, true),
         Landing::End | Landing::WordBackward | Landing::ParagraphBackward | Landing::BottomAtX(_) => (None, false),
-        Landing::ParagraphStep { down, .. } => (None, down),
+        Landing::StepFromOffset { mov, .. } => (
+            None,
+            matches!(
+                mov,
+                CaretMove::Down
+                    | CaretMove::ParagraphDown
+                    | CaretMove::Right
+                    | CaretMove::WordRight
+                    | CaretMove::LineEnd
+                    | CaretMove::PageDown
+                    | CaretMove::DocEnd
+            ),
+        ),
         Landing::ExactOffset { .. } => (None, target.scan_dir >= 0),
     };
     Effect::ScrollAndMount {
@@ -190,6 +203,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     seeking.hops += 1;
                     seeking.target.row_index = ni;
                     seeking.target.row_key = nk;
+                    seeking.target.rel_path = None;
                     let eff = scroll_effect(&seeking.target);
                     return Effects::one(eff);
                 }

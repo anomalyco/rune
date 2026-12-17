@@ -211,6 +211,20 @@ impl super::Parent {
             && eq4(&self.left, &other.left)
     }
 
+    /// True when horizontal resting and current edges `[0, 2]` are bit-identical with no NaNs.
+    #[inline]
+    pub(in crate::runtime) fn same_x_bits(&self, other: &Self) -> bool {
+        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
+        eq(self.rest.exact[0], other.rest.exact[0])
+            && eq(self.rest.exact[2], other.rest.exact[2])
+            && eq(self.rest.at[0], other.rest.at[0])
+            && eq(self.rest.at[2], other.rest.at[2])
+            && eq(self.now.exact[0], other.now.exact[0])
+            && eq(self.now.exact[2], other.now.exact[2])
+            && eq(self.now.at[0], other.now.at[0])
+            && eq(self.now.at[2], other.now.at[2])
+    }
+
     /// True when vertical resting and current edges `[1, 3]` are bit-identical with no NaNs.
     #[inline]
     pub(in crate::runtime) fn same_y_bits(&self, other: &Self) -> bool {
@@ -223,5 +237,43 @@ impl super::Parent {
             && eq(self.now.exact[3], other.now.exact[3])
             && eq(self.now.at[1], other.now.at[1])
             && eq(self.now.at[3], other.now.at[3])
+    }
+
+    /// Shifts a non-gliding parent's exact edges by `(ddx_px, ddy_px)` and snapped edges by
+    /// `(shift_x, shift_y)`, leaving unchanged axes bit-identical.
+    #[inline]
+    pub(in crate::runtime) fn translate_rest_xy(mut self, ddx_px: f32, ddy_px: f32, shift_x: f32, shift_y: f32) -> Self {
+        if ddx_px != 0.0 || shift_x != 0.0 {
+            self = self.translate_rest_x(ddx_px, shift_x);
+        }
+        if ddy_px != 0.0 || shift_y != 0.0 {
+            (self.rest.exact[1], self.rest.exact[3], self.now.exact[1], self.now.exact[3]) = (
+                self.rest.exact[1] + ddy_px,
+                self.rest.exact[3] + ddy_px,
+                self.now.exact[1] + ddy_px,
+                self.now.exact[3] + ddy_px,
+            );
+            (self.rest.at[1], self.rest.at[3], self.now.at[1], self.now.at[3]) = (
+                self.rest.at[1] + shift_y,
+                self.rest.at[3] + shift_y,
+                self.now.at[1] + shift_y,
+                self.now.at[3] + shift_y,
+            );
+        }
+        self
+    }
+}
+
+impl super::Rest {
+    /// Resting snapped device-pixel edges `[x0, y0, x1, y1]` (less rigid translation).
+    #[inline]
+    pub(in crate::runtime) fn at(&self) -> [f32; 4] {
+        self.at
+    }
+
+    /// Exact-minus-snapped top-left offset `[exact_x - at_x, exact_y - at_y]` with zero steady rigid shift.
+    #[inline]
+    pub(in crate::runtime) fn unshifted_exact_off(&self) -> [f32; 2] {
+        [self.exact[0] - self.at[0], self.exact[1] - self.at[1]]
     }
 }

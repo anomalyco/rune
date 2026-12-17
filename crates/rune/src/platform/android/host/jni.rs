@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{
+use rune_core::android_ffi::{
     JNI_ERR, JNI_FALSE, JNI_OK, JNI_TRUE, JNI_VERSION_1_6, JNIEnv, JavaVM, jboolean, jclass,
     jfloat, jint, jintArray, jlong, jobject, jstring,
 };
@@ -256,7 +256,7 @@ unsafe extern "system" fn native_surface_created(
     jni_guard(JNI_FALSE, || {
         if surface.is_null() { return JNI_FALSE; }
         // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
-        let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) };
+        let win = unsafe { rune_core::android_ffi::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
             let msg = "ANativeWindow_fromSurface returned null";
             eprintln!("rune: {msg}");
@@ -348,7 +348,7 @@ unsafe extern "system" fn native_display_features(
                     let count = (len as usize).min(MAX_PACKED_INTS);
                     let mut buf = vec![0i32; count];
                     if let Some(get_region) = (**env).GetIntArrayRegion {
-                        get_region(env, packed, 0, count as jni_sys::jsize, buf.as_mut_ptr());
+                        get_region(env, packed, 0, count as rune_core::android_ffi::jsize, buf.as_mut_ptr());
                         if jni_clear_exception(env) {
                             return;
                         }
@@ -671,10 +671,7 @@ unsafe extern "system" fn native_reattach(
             let Some(bound) = incoming.take() else {
                 return false;
             };
-            host.surface_translucent = false;
-            host.exclude_from_capture = false;
-            host.pointer_icon = crate::platform::android::touch::POINTER_ICON_ARROW;
-            host.back_gesture_intercept = false;
+            host.reset_view_state_for_reattach();
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);

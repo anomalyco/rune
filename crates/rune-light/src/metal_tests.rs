@@ -1,6 +1,8 @@
 //! Unit tests for `rune-light`'s crate-local precompiled Metal shader library
 //! (`light_native*.metallib`).
 
+#![forbid(unsafe_code)]
+
 use super::metal;
 
 #[test]

@@ -8,18 +8,21 @@ mod loader;
 pub use loader::{CommandSignatures, D3d12Lib, DeviceKey, supports_d3d12_placed_suballocation};
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
-};
-use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::*;
-use windows::core::Interface;
+use rune_win32::Win32::Foundation::{HWND, LUID};
 
-use loader::{ErrorScope, ErrorState, decode_adapter_name, query_allow_tearing, query_driver_version};
+use crate::win_com::d3d12::*;
+use crate::win_com::dxgi::*;
+use crate::win_com::{
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
+    DxWrapper,
+};
+
+pub(crate) use loader::{Dx12Counters, Dx12Live};
+use loader::{decode_adapter_name, query_allow_tearing, query_driver_version};
+use crate::error_hub::{DeviceLostCallback, ErrorHub, ErrorScopeGuard, UncapturedErrorHandler};
 use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
 use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
 use crate::dx12::pipeline::{
@@ -43,13 +46,35 @@ pub struct Dx12Instance {
     pub(crate) lib: Arc<D3d12Lib>,
     pub(crate) factory: IDXGIFactory4,
     pub(crate) allow_tearing: bool,
+    pub(crate) waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
 }
 
 impl Dx12Instance {
-    /// Creates a DX12 instance using System32 `d3d12.dll` and `dxgi.dll` (zero compiler DLLs).
+    /// Creates a DX12 instance using System32 `d3d12.dll` and `dxgi.dll` (zero compiler DLLs)
+    /// with the default `Wait` frame-latency waitable-object policy.
     pub fn new(flags: types::InstanceFlags) -> Result<Self, Dx12Error> {
+        Self::new_inner(flags, types::Dx12UseFrameLatencyWaitableObject::Wait)
+    }
+
+    /// Creates a DX12 instance honoring `options` (applying environment overrides to instance
+    /// flags and the frame-latency waitable-object policy).
+    pub fn new_with_options(
+        flags: types::InstanceFlags,
+        options: &types::Dx12BackendOptions,
+    ) -> Result<Self, Dx12Error> {
+        let flags = flags.with_env();
+        let waitable_mode = options.latency_waitable_object.clone().with_env();
+        Self::new_inner(flags, waitable_mode)
+    }
+
+    fn new_inner(
+        flags: types::InstanceFlags,
+        waitable_mode: types::Dx12UseFrameLatencyWaitableObject,
+    ) -> Result<Self, Dx12Error> {
         let lib = D3d12Lib::load()?;
-        let validation = flags.contains(types::InstanceFlags::VALIDATION);
+        let validation = flags.intersects(
+            types::InstanceFlags::VALIDATION | types::InstanceFlags::GPU_BASED_VALIDATION,
+        );
         if validation {
             lib.enable_debug_layer();
         }
@@ -59,6 +84,7 @@ impl Dx12Instance {
             lib,
             factory,
             allow_tearing,
+            waitable_mode,
         })
     }
 
@@ -68,6 +94,12 @@ impl Dx12Instance {
 
     pub fn raw_factory(&self) -> &IDXGIFactory4 {
         &self.factory
+    }
+
+    /// Returns whether this DXGI factory is still current (no display/adapter topology change).
+    pub fn is_current(&self) -> bool {
+        // SAFETY: `IsCurrent` is a read-only query on a live `IDXGIFactory4`.
+        unsafe { self.factory.IsCurrent() }
     }
 
     /// Zero-device DXGI adapter enumeration: reads ONLY `IDXGIAdapter1::GetDesc1()` without ever
@@ -145,9 +177,18 @@ impl Dx12Instance {
     /// `hwnd` must be a valid Win32 window handle that outlives the returned [`Dx12Surface`].
     pub unsafe fn create_surface_for_hwnd(
         &self,
-        hwnd: windows::Win32::Foundation::HWND,
+        hwnd: HWND,
     ) -> Dx12Surface {
         Dx12Surface::for_hwnd(self.factory.clone(), self.allow_tearing, hwnd)
+            .with_waitable_mode(self.waitable_mode.clone())
+    }
+
+    /// Wraps a live `IDXGIAdapter1` enumerated from this instance's DXGI factory without creating
+    /// a D3D12 device.
+    pub fn wrap_dxgi_adapter(&self, raw: IDXGIAdapter1) -> Option<Dx12Adapter> {
+        // SAFETY: `raw` is a live `IDXGIAdapter1`.
+        let desc = unsafe { raw.GetDesc1() }.ok()?;
+        Some(self.wrap_adapter(raw, desc))
     }
 
     fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
@@ -201,6 +242,43 @@ impl Dx12Adapter {
         self.desc.AdapterLuid
     }
 
+    pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 {
+        &self.raw
+    }
+
+    #[must_use]
+    pub fn get_info(&self) -> types::AdapterInfo {
+        self.info.clone()
+    }
+
+    #[must_use]
+    pub fn features(&self) -> types::Features {
+        types::Features::DUAL_SOURCE_BLENDING
+            | types::Features::TEXTURE_COMPRESSION_BC
+            | types::Features::TIMESTAMP_QUERY
+            | types::Features::IMMEDIATES
+    }
+
+    #[must_use]
+    pub fn limits(&self) -> types::Limits {
+        types::Limits::default()
+    }
+
+    #[must_use]
+    pub fn is_surface_supported(&self, _surface: &Dx12Surface) -> bool {
+        true
+    }
+
+    #[must_use]
+    pub fn get_texture_format_features(&self, format: types::TextureFormat) -> types::TextureFormatFeatures {
+        format.guaranteed_format_features(self.features())
+    }
+
+    #[must_use]
+    pub fn get_presentation_timestamp(&self) -> types::PresentationTimestamp {
+        types::PresentationTimestamp::INVALID_TIMESTAMP
+    }
+
     /// Creates the `ID3D12Device` on THIS winning adapter only, initializes heaps, memory
     /// allocator, upload ring, and queue. Does NOT create indirect `CommandSignatures` eagerly.
     pub fn request_device(
@@ -238,7 +316,7 @@ impl Dx12Adapter {
             )
         }
         .is_ok()
-            && arch.UMA.as_bool();
+            && arch.UMA != 0;
 
         let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
         // SAFETY: `opts` matches `D3D12_FEATURE_D3D12_OPTIONS`.
@@ -313,7 +391,8 @@ impl Dx12Adapter {
             allocator,
             sync: Arc::clone(&sync),
             cmd_sigs: Arc::new(OnceLock::new()),
-            errors: Arc::new(ErrorState::new()),
+            error_hub: ErrorHub::new(),
+            counters: Arc::new(Dx12Counters::default()),
         };
         let queue = Dx12Queue { sync };
         Ok((device, queue))
@@ -338,7 +417,8 @@ pub struct Dx12Device {
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
     pub(crate) cmd_sigs: Arc<OnceLock<CommandSignatures>>,
-    pub(crate) errors: Arc<ErrorState>,
+    pub(crate) error_hub: Arc<ErrorHub>,
+    pub(crate) counters: Arc<Dx12Counters>,
 }
 
 impl Dx12Device {
@@ -347,45 +427,60 @@ impl Dx12Device {
         self.key
     }
 
-    /// Returns `true` once the D3D12 device has been lost/removed (`O(1)` via `RemovalFence`).
+    /// Returns `true` once the D3D12 device has been lost/removed (`O(1)` via `RemovalFence`)
+    /// or destroyed and polled.
     #[inline]
     pub fn is_lost(&self) -> bool {
-        self.sync.removal_fence.is_removed(&self.raw)
+        self.error_hub.is_lost() || self.sync.removal_fence.is_removed(&self.raw)
     }
 
     /// Monotonic counter incremented on every recorded device error.
     #[inline]
     pub fn error_gen(&self) -> u64 {
-        self.errors.error_gen.load(Ordering::Acquire)
+        self.error_hub.error_gen()
     }
 
     pub fn push_error_scope(&self, filter: types::ErrorFilter) {
-        self.errors
-            .scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(ErrorScope { filter, error: None });
+        let _scope_id = self.error_hub.push_scope_raw(filter);
     }
 
     pub fn pop_error_scope(&self) -> Option<types::Error> {
-        self.errors
-            .scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .and_then(|s| s.error)
+        self.error_hub.pop_latest_for_current_thread()
     }
 
-    pub fn on_uncaptured_error(&self, cb: Arc<dyn Fn(types::Error) + Send + Sync>) {
-        *self.errors.uncaptured.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    #[must_use]
+    pub fn push_error_scope_guard(&self, filter: types::ErrorFilter) -> ErrorScopeGuard {
+        self.error_hub.push_error_scope(filter)
+    }
+
+    pub fn on_uncaptured_error(&self, cb: Arc<dyn UncapturedErrorHandler>) {
+        self.error_hub.on_uncaptured_error(cb);
+    }
+
+    pub fn set_device_lost_callback(&self, cb: DeviceLostCallback) {
+        self.error_hub.set_device_lost_callback(cb);
+    }
+
+    pub fn destroy(&self) {
+        self.error_hub.destroy();
     }
 
     pub fn record_error(&self, err: types::Error) {
-        self.errors.record(err);
+        self.error_hub.report(err);
+    }
+
+    #[must_use]
+    pub fn get_internal_counters(&self) -> types::InternalCounters {
+        self.counters.snapshot()
     }
 
     #[inline]
     pub fn raw_device(&self) -> &ID3D12Device {
+        &self.raw
+    }
+
+    #[inline]
+    pub fn raw_d3d12_device(&self) -> &ID3D12Device {
         &self.raw
     }
 
@@ -457,12 +552,23 @@ impl Dx12Device {
         desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
         initial_state: D3D12_RESOURCE_STATES,
     ) -> Dx12Texture {
-        Dx12Texture::from_existing(
+        self.texture_from_raw_plane(resource, desc, initial_state, 0)
+    }
+
+    pub fn texture_from_raw_plane(
+        &self,
+        resource: ID3D12Resource,
+        desc: &types::TextureDescriptor<types::Label<'_>, &[types::TextureFormat]>,
+        initial_state: D3D12_RESOURCE_STATES,
+        plane_slice: u32,
+    ) -> Dx12Texture {
+        Dx12Texture::from_existing_plane(
             self.raw.clone(),
             Arc::clone(&self.heaps),
             resource,
             desc,
             initial_state,
+            plane_slice,
         )
     }
 
@@ -470,6 +576,12 @@ impl Dx12Device {
         &self,
         desc: &types::BufferDescriptor<types::Label<'_>>,
     ) -> Result<Dx12Buffer, Dx12Error> {
+        if desc.size > self.limits.max_buffer_size {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "buffer size {} exceeds max_buffer_size ({})",
+                desc.size, self.limits.max_buffer_size
+            )));
+        }
         Dx12Buffer::new(&self.raw, &self.allocator, &self.sync, desc)
     }
 
@@ -570,6 +682,7 @@ impl Dx12Device {
     /// Drives fence polling/waiting, reaps completed command buffers and upload slabs, and fires
     /// completed buffer-map and work-done callbacks strictly OUTSIDE all internal locks.
     pub fn poll(&self, poll_type: types::PollType) -> Result<types::PollStatus, types::PollError> {
+        self.error_hub.fire_pending_destroy_on_poll();
         let last_submitted = self.sync.fence.last_submitted();
         let wait_target = match &poll_type {
             types::PollType::Poll => None,
@@ -587,16 +700,15 @@ impl Dx12Device {
             }
         };
 
+        let deadline = wait_target
+            .and_then(|(_, timeout)| timeout.and_then(|d| rune_core::time::now().checked_add(d)));
         if let Some((target, timeout)) = wait_target {
             if target > 0 {
                 match self.sync.fence.wait(&self.raw, target, timeout) {
                     Ok(true) => {}
                     Ok(false) => return Err(types::PollError::Timeout),
                     Err(e) if e.is_device_lost() => {
-                        let failed = self.sync.fail_pending_maps_on_loss();
-                        for cb in failed {
-                            cb(Err(types::BufferAsyncError));
-                        }
+                        self.sync.fail_and_run_pending_maps_on_loss();
                         return Ok(types::PollStatus::Poll);
                     }
                     Err(_) => return Err(types::PollError::Timeout),
@@ -606,19 +718,16 @@ impl Dx12Device {
 
         let Some(completed) = self.sync.fence.reached(&self.raw) else {
             // Device removed: fail pending map callbacks cleanly and NEVER fire work-done callbacks.
-            let failed = self.sync.fail_pending_maps_on_loss();
-            for cb in failed {
-                cb(Err(types::BufferAsyncError));
-            }
+            self.sync.fail_and_run_pending_maps_on_loss();
             return Ok(types::PollStatus::Poll);
         };
 
-        let (work_cbs, map_cbs) = self.sync.reap_completed(completed);
-        for cb in map_cbs {
-            cb(Ok(()));
-        }
-        for cb in work_cbs {
-            cb();
+        self.sync.reap_and_run_callbacks(completed);
+        if let Some((target, _)) = wait_target
+            && target > 0
+            && !self.sync.wait_active_callbacks(target, deadline)
+        {
+            return Err(types::PollError::Timeout);
         }
         if completed >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
@@ -628,4 +737,23 @@ impl Dx12Device {
             Ok(types::PollStatus::Poll)
         }
     }
+
+    /// Fences the direct queue until all prior GPU work (including `Present1`) finishes, then
+    /// polls to reap completed submissions and invoke ready callbacks strictly outside locks.
+    pub(crate) fn wait_for_queue_idle(&self) -> Result<(), Dx12Error> {
+        if let Err(err) = self.sync.wait_for_queue_idle() {
+            if err.is_device_lost() {
+                self.sync.fail_and_run_pending_maps_on_loss();
+            } else {
+                let done = self.sync.fence.reached(&self.raw).unwrap_or_else(|| self.sync.fence.completed());
+                self.sync.reap_and_run_callbacks(done);
+            }
+            return Err(err);
+        }
+        self.poll(types::PollType::Poll).ok();
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+mod tests;

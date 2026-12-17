@@ -184,22 +184,7 @@ impl state::PaintState {
             {
                 pages = None;
             }
-            *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow {
-                key: key(text.emit_key()),
-                y: ry0,
-                clip_y: [clip[1], clip[3]],
-                min_glyph_y1: bounds.min_glyph_y1,
-                max_glyph_y0: bounds.max_glyph_y0,
-                min_rel_y: bounds.min_rel_y,
-                max_rel_y: bounds.max_rel_y,
-                has_shape,
-                has_radial,
-                instances: instances[start..].to_vec(),
-                pages,
-                glyphs: *glyph_count - glyphs,
-                #[cfg(test)]
-                hits: std::cell::Cell::new(0),
-            });
+            *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow::new(key(text.emit_key()), ry0, [clip[1], clip[3]], bounds.min_glyph_y1, bounds.max_glyph_y0, bounds.min_rel_y, bounds.max_rel_y, has_shape, has_radial, instances[start..].to_vec(), pages, *glyph_count - glyphs));
         }
         text.set_emit(crate::text::outline::Emit::Atlas);
     }
@@ -230,7 +215,7 @@ impl state::PaintState {
                 let mut input = crate::text::TextInput::plain(c.content.as_str(), &[], c.style());
                 input.dir = cell_dir;
                 input.pretty = pretty;
-                text.layout_grid_spec(&input, s, None, parley::Alignment::Start)
+                text.layout_grid_spec(&input, s, None, crate::text::Alignment::Start)
             })
             .collect();
         let cached = text.text_epoch() == line_epoch;
@@ -258,7 +243,7 @@ impl state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         spec: &crate::el::TextSpec,
-        layout: &Rc<parley::Layout<crate::text::Ink>>,
+        layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
         text_clip: Option<[f32; 4]>,
@@ -315,7 +300,7 @@ impl state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         cell: &GridCell,
-        layout: &Rc<parley::Layout<crate::text::Ink>>,
+        layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
         fade: [f32; 4],
@@ -343,7 +328,7 @@ impl state::PaintState {
         text: &mut TextSystem,
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
-        layout: &parley::Layout<crate::text::Ink>,
+        layout: &crate::text::BrokenParagraph,
         origin: [f32; 2],
         clip: [f32; 4],
         glyph_clip: [f32; 4],
@@ -524,7 +509,7 @@ fn replay_drawn_row(
 
 /// A row's laid-out line and cells, for one paint.
 struct LaidRowRef {
-    line: Rc<parley::Layout<crate::text::Ink>>,
-    cells: Vec<Rc<parley::Layout<crate::text::Ink>>>,
+    line: Rc<crate::text::BrokenParagraph>,
+    cells: Vec<Rc<crate::text::BrokenParagraph>>,
     cached: bool,
 }

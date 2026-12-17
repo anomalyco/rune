@@ -9,16 +9,26 @@
 use std::rc::Rc;
 
 use crate::el::{el, row, text};
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 use crate::{Color, El, LineCap, ResizeEdge, Shape};
+#[cfg(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test)))]
+use crate::{Color, El, ResizeEdge};
 
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 use super::{Caption, CaptionButton, CaptionState, Titlebar, linux};
+#[cfg(not(any(target_os = "windows", feature = "headless", test)))]
+use super::{Caption, CaptionButton, Titlebar, linux};
 
 /// The close button's hover fill, Windows' own red.
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const CLOSE_RED: Color = Color { r: 0.807_5, g: 0.005_8, b: 0.016_9, a: 1.0 };
 /// Washes over the other buttons, as fractions of the symbol colour's alpha.
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const HOVER_ALPHA: f32 = 0x1A as f32 / 255.0;
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const PRESSED_ALPHA: f32 = 0x33 as f32 / 255.0;
 /// The close button's red while pressed.
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const CLOSE_PRESSED_ALPHA: f32 = 0x98 as f32 / 255.0;
 /// A disabled button's symbol, as a fraction of the symbol colour's alpha: Windows 11's
 /// disabled text.
@@ -39,8 +49,10 @@ const ROUND_HOVER_ALPHA: f32 = 0.15;
 const ROUND_PRESSED_ALPHA: f32 = 0.3;
 /// Windows 11 caption button hover wash fade-out duration (`150 ms` linear; hover enter and
 /// press transitions snap immediately).
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const HOVER_FADE_SECS: f32 = 0.15;
 /// Windows 11 close symbol cross-fade duration when leaving hover or press (`100 ms` linear).
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 const CLOSE_SYMBOL_FADE_SECS: f32 = 0.1;
 /// libadwaita's round window control transition: `200 ms` `ease-out-quad`, proportionally
 /// shortened on mid-flight reversal.
@@ -55,6 +67,20 @@ const SYSTEM_BAR_TITLE_ALPHA: f32 = 0.92;
 const SYSTEM_BAR_TITLE_SIZE: f32 = 13.0;
 const SYSTEM_BAR_TITLE_WEIGHT: f32 = 600.0;
 const SYSTEM_BAR_TITLE_PAD: f32 = 12.0;
+/// Multiplication-sign (`×`) size ratio relative to the `10 pt` symbol box and weight for flat
+/// lean-build close buttons.
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
+const CLOSE_GLYPH_SCALE: f32 = 1.4;
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
+const CLOSE_GLYPH_WEIGHT: f32 = 400.0;
+
+/// Installs [`crate::Transition::none`] without calling `El::transition`, so window chrome does
+/// not register `LAYER_EFFECTS_HOOK` solely to suppress mount/unmount fades.
+#[inline]
+fn no_transition(mut e: El) -> El {
+    e.cold_mut().transition = Some(Box::new(crate::Transition::none()));
+    e
+}
 
 /// Snapped height, in view points, of Rune's compact GPU system headerbar at backing
 /// `window_scale` and `zoom`, shared between `FRAME_KEY` padding and `Cx::window_size`.
@@ -98,13 +124,15 @@ pub(crate) fn frame(
     let show_bar = caption.system_bar && !caption.hidden;
     let window = scale / zoom;
     let bar_h = system_bar_height(caption.height, window, zoom);
-    let outer = el().key(FRAME_KEY);
+    let csd_radius = if caption.csd_radius > 0.0 { caption.csd_radius / zoom } else { 0.0 };
+    let outer = no_transition(el().key(FRAME_KEY));
     let outer = if show_bar { outer.pt(bar_h) } else { outer };
     outer
         .child(root)
         .children(show_bar.then(|| system_headerbar(caption, title, dark, symbol, bar_h, (scale, zoom))))
         .children(caption.edges.any().then(|| edges(EDGES_KEY, zoom, caption.edges)))
         .children(shown.then(|| buttons(caption, symbol, scale, zoom)))
+        .children((csd_radius > 0.0).then(|| csd_border(csd_radius, symbol, zoom)))
 }
 
 /// Wraps the view's root in [`FRAME_KEY`] with interior resize bands ([`SERVER_EDGES_KEY`]) over
@@ -114,7 +142,7 @@ pub(crate) fn frame(
 /// a modal is open dismisses the modal instead of resizing.
 pub(crate) fn resize_edges_frame(root: El, sides: linux::Sides, zoom: f32, fit_height: bool) -> El {
     let root = if fit_height { root.w_full() } else { root.w_full().h_full() };
-    el().key(FRAME_KEY).child(root).children(sides.any().then(|| edges(SERVER_EDGES_KEY, zoom, sides)))
+    no_transition(el().key(FRAME_KEY)).child(root).children(sides.any().then(|| edges(SERVER_EDGES_KEY, zoom, sides)))
 }
 
 /// The frame `frame` puts around the view's root.
@@ -127,6 +155,19 @@ pub(crate) const BUTTONS_KEY: &str = "rune-caption";
 pub(crate) const EDGES_KEY: &str = "rune-frame-edges";
 /// Interior resize bands for Wayland `DecorationMode::Server` (kept outside `ModalScope`).
 pub(crate) const SERVER_EDGES_KEY: &str = "rune-resize-edges";
+/// The 1 pt perimeter hairline border ring around a floating Linux/Wayland CSD window.
+pub(crate) const BORDER_KEY: &str = "rune-frame-border";
+
+/// Subtle 1 pt perimeter hairline ring around a floating Linux/Wayland own-frame window so its
+/// rounded contour separates cleanly from overlapping windows on compositors without shadows.
+fn csd_border(csd_radius: f32, symbol: Color, zoom: f32) -> El {
+    no_transition(el().key(BORDER_KEY))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .border(1.0 / zoom, symbol.alpha(symbol.a * SYSTEM_BAR_BORDER_ALPHA))
+        .radius(csd_radius)
+        .inert()
+        .a11y_hidden()
+}
 
 /// The band inside the window's edges that resizes it: `linux::EDGE` window points deep along
 /// each of `sides`, and `linux::CORNER` along both sides of a corner for the diagonals, where
@@ -160,7 +201,7 @@ fn edges(key: &'static str, zoom: f32, sides: linux::Sides) -> El {
     if ne { parts.extend(arms("ne-x", "ne-y", NorthEast, [None, near, near, None])); }
     if sw { parts.extend(arms("sw-x", "sw-y", SouthWest, [near, None, None, near])); }
     if se { parts.extend(arms("se-x", "se-y", SouthEast, [None, None, near, near])); }
-    el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near).transition(crate::Transition::none()).children(parts)
+    no_transition(el().key(key).dir(crate::Direction::Ltr).pin(near, near, near, near)).children(parts)
 }
 /// Rune's compact 36 pt GPU system headerbar strip for default Wayland windows on compositors
 /// without server-side decorations: draggable titlebar fill, centered truncated window title
@@ -191,9 +232,7 @@ fn system_headerbar(
         .h(1.0 / scale)
         .fill(border)
         .a11y_hidden();
-    let bar = row()
-        .key(HEADERBAR_KEY)
-        .transition(crate::Transition::none())
+    let bar = no_transition(row().key(HEADERBAR_KEY))
         .pin(Some(0.0), Some(0.0), Some(0.0), None)
         .h(bar_h)
         .px(inset_x)
@@ -213,17 +252,29 @@ fn system_headerbar(
 /// view drew.
 fn buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El {
     if caption.layout.is_some() { return round_buttons(caption, symbol, scale, zoom); }
-    // Sized in window points at the window's scale, then drawn in the view's points.
-    let window = scale / zoom;
-    let (w, h) = size(caption.height, window);
-    let (w, h) = (w / zoom, h / zoom);
-    // Mirrored, the row sits at the top-left with Close first (`Caption::rects`).
-    let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
-    let buttons: Vec<El> = caption.buttons().iter().map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window))).collect();
-    let buttons = if caption.mirrored { buttons.into_iter().rev().collect() } else { buttons };
-    row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).transition(crate::Transition::none()).children(buttons)
+    #[cfg(any(target_os = "windows", feature = "headless", test))]
+    {
+        // Sized in window points at the window's scale, then drawn in the view's points.
+        let window = scale / zoom;
+        let (w, h) = size(caption.height, window);
+        let (w, h) = (w / zoom, h / zoom);
+        // Mirrored, the row sits at the top-left with Close first (`Caption::rects`).
+        let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
+        let buttons: Vec<El> = caption.buttons().iter().map(|&button| caption_button(caption, button, symbol, (w, h), (scale, window))).collect();
+        let buttons = if caption.mirrored { buttons.into_iter().rev().collect() } else { buttons };
+        no_transition(row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None)).children(buttons)
+    }
+    #[cfg(not(any(target_os = "windows", feature = "headless", test)))]
+    {
+        debug_assert!(
+            false,
+            "Windows caption buttons (`layout: None`) are unreachable outside Windows/headless/test builds",
+        );
+        no_transition(row().key(BUTTONS_KEY))
+    }
 }
 
+#[cfg(any(target_os = "windows", feature = "headless", test))]
 fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h): (f32, f32), scales: (f32, f32)) -> El {
     let enabled = caption.enabled(button);
     if !enabled {
@@ -248,15 +299,16 @@ fn caption_button(caption: &Caption, button: CaptionButton, symbol: Color, (w, h
         } else {
             crate::Curve::tween_proportional(HOVER_FADE_SECS, crate::Easing::LINEAR)
         };
-        el()
-            .key("hover-wash")
-            .absolute(0.0, 0.0)
-            .size(w, h)
-            .fill(hover_fill)
-            .opacity(if hovered_only { 1.0 } else { 0.0 })
-            .opacity_motion(hover_motion)
-            .transition(crate::Transition::none())
-            .a11y_hidden()
+        no_transition(
+            el()
+                .key("hover-wash")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .fill(hover_fill)
+                .opacity(if hovered_only { 1.0 } else { 0.0 })
+                .opacity_motion(hover_motion),
+        )
+        .a11y_hidden()
     });
     let press_wash = el()
         .key("press-wash")
@@ -318,7 +370,7 @@ fn round_buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El 
         .collect();
     let cells: Vec<El> = if caption.mirrored { cells.into_iter().rev().collect() } else { cells };
     let (left, right) = if caption.mirrored { (Some(0.0), None) } else { (None, Some(0.0)) };
-    let bar = row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None).transition(crate::Transition::none()).gap(snap(ROUND_GAP));
+    let bar = no_transition(row().key(BUTTONS_KEY).dir(crate::Direction::Ltr).pin(left, Some(0.0), right, None)).gap(snap(ROUND_GAP));
     let bar = if caption.mirrored { bar.pl(snap(ROUND_PAD)) } else { bar.pr(snap(ROUND_PAD)) };
     bar.children(cells)
 }
@@ -374,34 +426,101 @@ fn caption_label(label: crate::Label<'_>) -> String {
 
 /// The symbol, laid out in device pixels so its strokes land on whole pixels: `scale` is device
 /// pixels per view point, `window` per window point, which sizes the glyph.
+///
+/// Lean builds outside Windows with `desktop-shell`, `headless`, and tests emit flat `el()` /
+/// `text()` primitives via `symbol_el_flat` so `titlebar::frame` never constructs a `Shape`
+/// (keeping `USED_VECTOR` unlatched so LTO can strip `VectorHooks`).
 fn symbol_el(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f32), (scale, window): (f32, f32)) -> El {
+    #[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
+    {
+        let g = (10.0 * window).round();
+        let s = window.round().max(1.0);
+        let (bw, bh) = ((w * scale).round(), (h * scale).round());
+        let (x, y) = (((bw - g) / 2.0).floor(), ((bh - g) / 2.0).floor());
+        let pt = 1.0 / scale;
+        let shape = match button {
+            CaptionButton::Minimize => {
+                let top = (g / 2.0).floor();
+                Shape::new().fill(quad(0.0, top, g, s, pt), ink)
+            }
+            CaptionButton::Maximize if maximized => restore(g, s, (scale, window), ink),
+            CaptionButton::Maximize => {
+                let r = (1.5 * window).floor();
+                Shape::new().stroke_with(rounded([s / 2.0, s / 2.0, g - s / 2.0, g - s / 2.0], [r; 4], pt), true, s * pt, LineCap::Round, ink)
+            }
+            CaptionButton::Close => {
+                let scaled = |p: [f32; 2]| [p[0] * pt, p[1] * pt];
+                Shape::new()
+                    .line(scaled([0.0, 0.0]), scaled([g, g]), s * pt * 1.05, LineCap::Butt, ink)
+                    .line(scaled([g, 0.0]), scaled([0.0, g]), s * pt * 1.05, LineCap::Butt, ink)
+            }
+        };
+        el().absolute(x * pt, y * pt).size(g * pt, g * pt).shape(shape).a11y_hidden()
+    }
+    #[cfg(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test)))]
+    {
+        symbol_el_flat(button, maximized, ink, (w, h), (scale, window))
+    }
+}
+
+/// Flat `el()` / `text()` caption symbol with the same `g × g` device-pixel box as [`symbol_el`],
+/// staying on upright rectangles and a centered `×` glyph with zero `Shape`, `.rotate()`, or
+/// opacity modifiers so `USED_VECTOR` and `LAYER_EFFECTS_HOOK` remain unregistered.
+#[cfg(any(not(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless")), test))]
+fn symbol_el_flat(button: CaptionButton, maximized: bool, ink: Color, (w, h): (f32, f32), (scale, window): (f32, f32)) -> El {
     let g = (10.0 * window).round();
     let s = window.round().max(1.0);
     let (bw, bh) = ((w * scale).round(), (h * scale).round());
     let (x, y) = (((bw - g) / 2.0).floor(), ((bh - g) / 2.0).floor());
     let pt = 1.0 / scale;
-    let shape = match button {
+    let container = el().absolute(x * pt, y * pt).size(g * pt, g * pt).a11y_hidden();
+    match button {
         CaptionButton::Minimize => {
             let top = (g / 2.0).floor();
-            Shape::new().fill(quad(0.0, top, g, s, pt), ink)
+            container.child(el().absolute(0.0, top * pt).size(g * pt, s * pt).fill(ink))
         }
-        CaptionButton::Maximize if maximized => restore(g, s, (scale, window), ink),
+        CaptionButton::Maximize if maximized => {
+            let sep = (2.0 * window).round().max(s);
+            let front_sz = (g - sep).max(s);
+            let top_w = (front_sz - s).max(0.0);
+            let r = (1.5 * window).floor();
+            let front = el()
+                .absolute(0.0, sep * pt)
+                .size(front_sz * pt, front_sz * pt)
+                .border(s * pt, ink)
+                .radius(r * pt);
+            let back_top = (top_w > 0.0)
+                .then(|| el().absolute(sep * pt, 0.0).size(top_w * pt, s * pt).fill(ink));
+            let back_right = el()
+                .absolute((g - s) * pt, 0.0)
+                .size(s * pt, front_sz * pt)
+                .fill(ink);
+            container.child(front).children(back_top).child(back_right)
+        }
         CaptionButton::Maximize => {
             let r = (1.5 * window).floor();
-            Shape::new().stroke_with(rounded([s / 2.0, s / 2.0, g - s / 2.0, g - s / 2.0], [r; 4], pt), true, s * pt, LineCap::Round, ink)
+            container.border(s * pt, ink).radius(r * pt)
         }
         CaptionButton::Close => {
-            let scaled = |p: [f32; 2]| [p[0] * pt, p[1] * pt];
-            Shape::new()
-                .line(scaled([0.0, 0.0]), scaled([g, g]), s * pt * 1.05, LineCap::Butt, ink)
-                .line(scaled([g, 0.0]), scaled([0.0, g]), s * pt * 1.05, LineCap::Butt, ink)
+            let glyph = text("\u{00D7}")
+                .font(crate::TextStyle::new(g * CLOSE_GLYPH_SCALE * pt, CLOSE_GLYPH_WEIGHT))
+                .color(ink)
+                .a11y_hidden();
+            container.child(
+                row()
+                    .absolute(-g * 0.5 * pt, -g * 0.5 * pt)
+                    .size(g * 2.0 * pt, g * 2.0 * pt)
+                    .center()
+                    .a11y_hidden()
+                    .child(glyph),
+            )
         }
-    };
-    el().absolute(x * pt, y * pt).size(g * pt, g * pt).shape(shape).a11y_hidden()
+    }
 }
 
 /// Two rounded squares: the front one at the bottom left, and the top and right edges of the
 /// one behind it.
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
     let pt = 1.0 / scale;
     let sep = 2.0 * window;
@@ -420,6 +539,7 @@ fn restore(g: f32, s: f32, (scale, window): (f32, f32), ink: Color) -> Shape {
 }
 
 /// A filled rectangle at pixel coordinates, as points.
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
     vec![[x * pt, y * pt], [(x + w) * pt, y * pt], [(x + w) * pt, (y + h) * pt], [x * pt, (y + h) * pt]]
 }
@@ -427,6 +547,7 @@ fn quad(x: f32, y: f32, w: f32, h: f32, pt: f32) -> Vec<[f32; 2]> {
 /// The outline of the rectangle `[left, top, right, bottom]` (pixels) with corner radii
 /// `[top-left, top-right, bottom-right, bottom-left]`, clockwise from the top-left corner's
 /// start, as points.
+#[cfg(any(all(target_os = "windows", feature = "desktop-shell"), feature = "headless", test))]
 fn rounded([l, t, r, b]: [f32; 4], radii: [f32; 4], pt: f32) -> Vec<[f32; 2]> {
     let corners = [([l, t], radii[0], 180.0), ([r, t], radii[1], 270.0), ([r, b], radii[2], 0.0), ([l, b], radii[3], 90.0)];
     let cap: usize = corners.iter().map(|&(_, radius, _)| if radius > 0.0 { 5 } else { 1 }).sum();
@@ -443,3 +564,7 @@ fn rounded([l, t, r, b]: [f32; 4], radii: [f32; 4], pt: f32) -> Vec<[f32; 2]> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "caption_tests.rs"]
+mod tests;

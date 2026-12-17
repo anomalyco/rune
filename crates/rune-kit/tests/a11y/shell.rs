@@ -1,6 +1,6 @@
 //! The app shell: sidebar sections and rows, split panes and their grips, toolbar and page.
 
-use rune::accesskit::{Action, ActionData};
+use rune::a11y::{Action, ActionData};
 use rune::{Cx, El, Env, Key, LiveRegion, Runtime, Tx, col};
 use rune_kit::shell::{Page, PaneState, Reorder, ReorderLanding, RowStatus, Sidebar, SidebarRow, SidebarSection, SidebarToggle, SplitView, Toolbar};
 use rune_kit::*;

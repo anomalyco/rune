@@ -13,12 +13,12 @@ mod host;
 use super::*;
 use crate::machine::{Attempt, Effects};
 
-/// Native desktop hosts without OS-supplied trackpad momentum or edge bounce (Linux and BSDs).
+/// Native hosts without OS-supplied trackpad momentum or edge bounce (Linux, BSDs, and iOS).
 /// macOS AppKit sends its own momentum phases; Windows precision touchpads and web browsers do
 /// not send phased trackpad scroll pairs here.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const NATIVE_DEFAULT: bool =
-    cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")));
+    cfg!(all(unix, not(target_os = "macos"), not(target_os = "android")));
 
 /// Rolling window (seconds) over which release velocity is measured before finger lift.
 const VELOCITY_WINDOW: f64 = 0.06;
@@ -46,6 +46,8 @@ const _: () = assert!(SAMPLES.is_power_of_two() && SAMPLES <= u8::MAX as usize);
 fn delta_sign(delta: f32) -> i8 {
     if delta > 0.0 { 1 } else if delta < 0.0 { -1 } else { 0 }
 }
+#[inline] fn clamp_0_max(v: f64, max: f64) -> f64 { let hi = if max.is_finite() && max > 0.0 { max } else { 0.0 }; if v.is_finite() { v.clamp(0.0, hi) } else { 0.0 } }
+#[inline] pub(super) fn add_travel(travel: f32, delta: f32) -> f32 { let next = travel + delta; if next.is_finite() { next } else if delta >= 0.0 { f32::MAX } else { f32::MIN } }
 
 #[cfg(test)]
 use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
@@ -281,8 +283,8 @@ impl State {
     #[inline] pub(in crate::runtime) fn host_momentum(&self) -> bool { self.host_momentum }
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline] pub(super) fn set_host_momentum(&mut self, yes: bool) { self.host_momentum = yes; }
-    #[inline] pub(super) fn host(&self) -> &host::HostOverscroll { &self.host }
-    #[inline] pub(super) fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
+    #[inline] fn host(&self) -> &host::HostOverscroll { &self.host }
+    #[inline] fn host_mut(&mut self) -> &mut host::HostOverscroll { &mut self.host }
     #[inline]
     pub(in crate::runtime) fn holds_viewport(&self, id: NodeId, horizontal: bool, touch: Option<scroll_touch::TouchScroll>) -> bool {
         let synth = match self.pan {
@@ -329,6 +331,9 @@ pub(in crate::runtime) enum Effect {
 
 /// Pure transition function for trackpad pan, rubber-band, and momentum release.
 pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effect> {
+    if let Event::Delta { delta, now, .. } = event && (!delta.is_finite() || !now.is_finite()) {
+        return Effects::none();
+    }
     match (state.pan, event) {
         (PanState::Idle, Event::Began { now }) => {
             state.pan = PanState::Armed { at: now };
@@ -362,7 +367,7 @@ pub(in crate::runtime) fn step(state: &mut State, event: Event) -> Effects<Effec
         }
         (PanState::Panning { id: cur, horizontal: cur_h, mut travel, mut vel }, Event::Delta { id, horizontal, delta, now }) => {
             if cur == id && cur_h == horizontal {
-                travel += delta;
+                travel = add_travel(travel, delta);
                 vel.record(now, delta, travel);
                 state.pan = PanState::Panning { id: cur, horizontal: cur_h, travel, vel };
                 Effects::one(Effect::Pan { id: cur, horizontal: cur_h, travel })
@@ -538,10 +543,10 @@ impl RuntimeCore {
                     && (interrupted || st.coast_elastic[axis] || st.fling_snap[axis])
                 {
                     if horizontal {
-                        st.x.offset = st.x.offset.clamp(0.0, st.x.max);
+                        st.x.offset = clamp_0_max(st.x.offset, st.x.max);
                         st.x.motion = XMotion::Rest;
                     } else {
-                        st.offset = st.offset.clamp(0.0, st.max);
+                        st.offset = clamp_0_max(st.offset, st.max);
                         st.halt();
                     }
                     st.clear_fling_axis(axis);
@@ -582,7 +587,7 @@ impl RuntimeCore {
         start: crate::runtime::gesture_dispatch::WheelStart,
     ) {
         let delta = if horizontal { dx } else { dy };
-        if delta == 0.0 {
+        if !delta.is_finite() || delta == 0.0 {
             return;
         }
         self.wheel_input_begins();
@@ -703,10 +708,10 @@ impl RuntimeCore {
             } else {
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     if horizontal {
-                        st.x.offset = st.x.offset.clamp(0.0, st.x.max);
+                        st.x.offset = clamp_0_max(st.x.offset, st.x.max);
                         st.x.motion = XMotion::Rest;
                     } else {
-                        st.offset = st.offset.clamp(0.0, st.max);
+                        st.offset = clamp_0_max(st.offset, st.max);
                         st.halt();
                     }
                 }
@@ -722,10 +727,10 @@ impl RuntimeCore {
             && let Some(st) = self.scroll.scrolls.get_mut(&prev.id())
         {
             if prev.horizontal() {
-                st.x.offset = st.x.offset.clamp(0.0, st.x.max);
+                st.x.offset = clamp_0_max(st.x.offset, st.x.max);
                 st.x.motion = XMotion::Rest;
             } else {
-                st.offset = st.offset.clamp(0.0, st.max);
+                st.offset = clamp_0_max(st.offset, st.max);
                 st.halt();
             }
         }

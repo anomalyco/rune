@@ -1,10 +1,10 @@
-//! Bounded LRU cache of detached flattened subtrees ([`ParkedSubtrees`]) owned by [`MemoCache`].
+//! Bounded LRU cache of detached flattened subtrees ([`ParkedSubtrees`]) owned by [`MemoReuseCache`].
 //!
 //! Outgoing Taffy slots are retired normally in `LayoutEngine::finish_flatten` so
 //! `CommitState::layout.live_count() == present_len` (zero parked Taffy nodes retained) holds at
 //! every commit boundary. Before `finish_flatten` clears unvisited slots, eligible unmounted spans
 //! are snapshotted into immutable `Arc<ParkedFlatCore>` records (preserving `NodeId`s and warm
-//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<Layout<Ink>>`) and spliced
+//! `CompactCache` / `box_rect` / `inset` snapshots without pinning `Rc<BrokenParagraph>`) and spliced
 //! linearly back into `nodes`, `tables`, and `taffy` on a warm switch back to the same tab.
 
 #![forbid(unsafe_code)]
@@ -29,7 +29,7 @@ pub(in crate::runtime) use data::{
 use data::{NestedFlat, ParkedAt, ParkedFlatCore, ParkedLayoutSnap};
 
 /// Bounded oldest-first LRU deck of parked flattened subtrees (newest at back) owned by
-/// [`crate::memo::MemoCache`], reporting its Rust-heap bytes into `rune.runtime.memo.cold`.
+/// [`MemoReuseCache`], reporting its Rust-heap bytes into `rune.runtime.memo.cold`.
 pub(crate) struct ParkedSubtrees {
     entries: VecDeque<ParkedFlatSubtree>,
     /// O(1) lookup index mapping each cold `ParkedKey` in `entries` to its monotonic sequence

@@ -31,20 +31,34 @@ pub(super) struct Layer {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy)]
 pub(super) struct GU {
     pub(super) size: [f32; 4],
     pub(super) gi: [f32; 4],
     pub(super) hp: [[f32; 4]; 2],
 }
 
+impl GU {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 4] {
+        [self.size, self.gi, self.hp[0], self.hp[1]]
+    }
+}
+
 #[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct VP {
     pub(super) a: [f32; 4],
     pub(super) b: [f32; 4],
     pub(super) c: [f32; 4],
     pub(super) q: [[f32; 4]; 4],
+}
+
+impl VP {
+    #[inline]
+    pub(super) const fn to_rows(&self) -> [[f32; 4]; 7] {
+        [self.a, self.b, self.c, self.q[0], self.q[1], self.q[2], self.q[3]]
+    }
 }
 
 pub(super) const MAX_VP: usize = 64;
@@ -267,9 +281,14 @@ impl Ctx {
         });
         let period = queue.get_timestamp_period();
         let nm = device.create_shader_module(rune_gpu::ShaderModuleDescriptor { label: None, source: rune_gpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn noop() {}".into()) });
+        let noop_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("noop"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
         let noop = device.create_compute_pipeline(&rune_gpu::ComputePipelineDescriptor {
             label: Some("noop"),
-            layout: None,
+            layout: Some(&noop_layout),
             module: &nm,
             entry_point: Some("noop"),
             compilation_options: Default::default(),
@@ -475,7 +494,7 @@ impl Ctx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, insts, (W, H));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, target, clear);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
     }
 
     pub(super) fn pass<'a>(enc: &'a mut rune_gpu::CommandEncoder, view: &'a rune_gpu::TextureView, load: Option<[f32; 4]>) -> rune_gpu::RenderPass<'a> {

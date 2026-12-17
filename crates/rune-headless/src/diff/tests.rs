@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row, text};
 
 use super::*;
@@ -60,6 +62,115 @@ Binary files a/img.png and b/img.png differ
     assert_eq!(files[1].new_path.as_deref(), Some("new.txt"));
     assert_eq!(files[2].status, FileStatus::Modified);
     assert!(files[2].binary);
+}
+
+#[test]
+fn strip_ansi_borrows_clean_input_without_allocating() {
+    let clean = "diff --git a/a.rs b/a.rs\n+plain line\n";
+    assert!(matches!(
+        strip_ansi(clean),
+        Cow::Borrowed(s) if std::ptr::eq(s, clean)
+    ));
+    assert!(matches!(strip_ansi(""), Cow::Borrowed("")));
+}
+
+#[test]
+fn parse_color_ui_always_matches_plain_under_parse_and_parse_folded() {
+    let plain = concat!(
+        "diff --git a/foo.txt b/foo.txt\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/foo.txt\n",
+        "+++ b/foo.txt\n",
+        "@@ -1,2 +1,3 @@\n",
+        " one\n",
+        "-gone\n",
+        "+two\n",
+        "+three   \n",
+    );
+    let colored = concat!(
+        "\x1b[1mdiff --git a/foo.txt b/foo.txt\x1b[m\n",
+        "\x1b[1mindex 1111111..2222222 100644\x1b[m\n",
+        "\x1b[1m--- a/foo.txt\x1b[m\n",
+        "\x1b[1m+++ b/foo.txt\x1b[m\n",
+        "\x1b[36m@@ -1,2 +1,3 @@\x1b[m\n",
+        " one\x1b[m\n",
+        "\x1b[31m-gone\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32mtwo\x1b[m\n",
+        "\x1b[32m+\x1b[m\x1b[32mthree\x1b[m\x1b[41m   \x1b[m\n",
+    );
+
+    let parsed_plain = parse(plain);
+    let parsed_colored = parse(colored);
+    assert_eq!(parsed_colored.len(), 1);
+    assert_eq!(parsed_colored[0].path(), "foo.txt");
+    assert_eq!(parsed_colored[0].hunks.len(), 1);
+    assert_eq!(parsed_colored[0].hunks[0].lines.len(), 4);
+    assert_eq!(parsed_colored[0].hunks[0].lines[2].text, "two");
+    assert_eq!(parsed_colored[0].hunks[0].lines[3].text, "three   ");
+    assert_eq!(parsed_colored, parsed_plain);
+
+    let folded_plain = parse_folded(plain, 3);
+    let folded_colored = parse_folded(colored, 3);
+    assert_eq!(folded_colored.len(), 1);
+    assert_eq!(folded_colored[0].backing(), DiffBacking::SourceBacked);
+    assert_eq!(folded_colored, folded_plain);
+
+    for files in [&parsed_colored, &folded_colored] {
+        for line in files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines) {
+            assert!(
+                !line.text.as_bytes().contains(&0x1b),
+                "unexpected ESC in line text: {:?}",
+                line.text
+            );
+        }
+    }
+}
+
+#[test]
+fn strip_ansi_and_parse_handle_bare_hunks_utf8_and_truncated_escapes() {
+    let plain_bare = concat!(
+        "--- a/note.txt\n",
+        "+++ b/note.txt\n",
+        "@@ -1 +1 @@\n",
+        "-café\n",
+        "+café 🎉\n",
+    );
+    let colored_bare = concat!(
+        "\x1b[1m--- a/note.txt\x1b[m\n",
+        "\x1b[1m+++ b/note.txt\x1b[m\n",
+        "\x1b[36m@@ -1 +1 @@\x1b[m\n",
+        "\x1b[31m-\x1b[mcaf\x1b[31mé\x1b[m\n",
+        "\x1b[32m+\x1b[mcafé \x1b[38;2;0;255;128m🎉\x1b[m\n",
+    );
+    let parsed_bare = parse(colored_bare);
+    assert_eq!(parsed_bare.len(), 1);
+    assert_eq!(parsed_bare, parse(plain_bare));
+    assert_eq!(parsed_bare[0].hunks[0].lines[0].text, "café");
+    assert_eq!(parsed_bare[0].hunks[0].lines[1].text, "café 🎉");
+    assert_eq!(parse_folded(colored_bare, 3), parse_folded(plain_bare, 3));
+
+    let plain_git_bare = "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new\n";
+    let colored_git_bare = "\x1b[1mdiff --git a/x b/x\x1b[m\n\x1b[36m@@ -1 +1 @@\x1b[m\n\x1b[31m-old\x1b[m\n\x1b[32m+new\x1b[m\n";
+    let parsed_git_bare = parse(colored_git_bare);
+    assert_eq!(parsed_git_bare.len(), 1);
+    assert_eq!(parsed_git_bare, parse(plain_git_bare));
+
+    // CSI intermediate bytes and 2-byte Fe escapes.
+    assert_eq!(strip_ansi("a\x1b[0 qb\x1bMc"), "abc");
+
+    // Bare ESC followed by a non-Fe byte is preserved verbatim.
+    assert_eq!(strip_ansi("a\x1bzb"), "a\x1bzb");
+    assert_eq!(strip_ansi("a\x1bzb\x1b[31mc\x1b[m"), "a\x1bzbc");
+    assert_eq!(strip_ansi("a\x1b\x1b[31mb"), "a\x1bb");
+
+    // Truncated and UTF-8-adjacent escapes never panic or slice mid-codepoint.
+    assert_eq!(strip_ansi("\x1b"), "");
+    assert_eq!(strip_ansi("ok\x1b"), "ok");
+    assert_eq!(strip_ansi("ok\x1b["), "ok");
+    assert_eq!(strip_ansi("ok\x1b[32"), "ok");
+    assert_eq!(strip_ansi("ok\x1b[32é"), "oké");
+    assert_eq!(strip_ansi("ok\x1bé"), "ok\x1bé");
+    assert_eq!(strip_ansi("日本語\x1b[31m中\x1b[m文"), "日本語中文");
 }
 
 #[test]
@@ -316,4 +427,134 @@ fn headless_diff_builder_virtualizes_and_wires_aria() {
     rt.key(key(Key::Command('c')));
     rt.frame(0.048);
     assert_eq!(rt.state.copied.as_deref(), Some("old"));
+}
+
+#[test]
+fn diff_state_guards_collapse_gap_bounds_step_overflow_and_empty_selection() {
+    let f0 = FileDiff::from_texts_with_context("a.rs", "a0\n", "a1\n", 0);
+    let f1 = FileDiff::from_texts_with_context("b.rs", "b0\n", "b1\n", 0);
+    let f2 = FileDiff::from_texts_with_context("c.rs", "c0\n", "c1\n", 0);
+    let mut st = DiffState::new(vec![f0, f1, f2]);
+
+    let p0 = DiffLineRef {
+        file: 0,
+        hunk: 0,
+        line: 0,
+        side: Side::Old,
+    };
+    let p1 = DiffLineRef {
+        file: 1,
+        hunk: 0,
+        line: 0,
+        side: Side::Old,
+    };
+    let p2 = DiffLineRef {
+        file: 2,
+        hunk: 0,
+        line: 1,
+        side: Side::New,
+    };
+
+    // Collapsing an interior file preserves the selection and skips it in `selected_text`.
+    st.set_selection(Some(DiffLineRange {
+        anchor: p0,
+        focus: p2,
+    }));
+    st.set_file_collapsed(1, true);
+    assert_eq!(
+        st.selection(),
+        Some(DiffLineRange {
+            anchor: p0,
+            focus: p2,
+        })
+    );
+    assert_eq!(st.selected_text().as_deref(), Some("a0\na1\nc0\nc1"));
+
+    // Collapsing a file containing `anchor` or `focus` clears selection, as does `collapse_all`.
+    st.set_file_collapsed(0, true);
+    assert_eq!(st.selection(), None);
+    assert_eq!(st.selected_text(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange {
+        anchor: p1,
+        focus: p2,
+    }));
+    st.set_file_collapsed(2, true);
+    assert_eq!(st.selection(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange::single(p1)));
+    st.collapse_all();
+    assert_eq!(st.selection(), None);
+    assert_eq!(st.selected_text(), None);
+
+    // Empty files and out-of-range selections return `None` instead of indexing out of bounds.
+    let mut empty = DiffState::new(Vec::new());
+    empty.set_selection(Some(DiffLineRange::single(p0)));
+    assert_eq!(empty.selected_text(), None);
+
+    st.expand_all();
+    st.set_selection(Some(DiffLineRange::single(DiffLineRef {
+        file: 99,
+        hunk: 0,
+        line: 0,
+        side: Side::New,
+    })));
+    assert_eq!(st.selected_text(), None);
+
+    // Source-backed gap bounds clamp `old_end` / `new_end` to `len + 1`.
+    let mut oversized = FileDiff::from_texts_with_context("short.rs", "x\ny\n", "x\nY\n", 0);
+    oversized.hunks[0].old_start = 10_000_000;
+    oversized.hunks[0].new_start = 10_000_000;
+    let mut gst = DiffState::new(vec![oversized]);
+    let gap = gst.visible_rows().iter().find_map(|r| match r {
+        DiffVisibleRow::FoldGap {
+            gap_index: 0,
+            old_range,
+            new_range,
+            hidden_lines,
+            ..
+        } => Some((old_range.clone(), new_range.clone(), *hidden_lines)),
+        _ => None,
+    });
+    assert_eq!(gap, Some((1..3, 1..3, 2)));
+    assert!(gst.expand_gap(0, 0, usize::MAX));
+    let expanded = gst
+        .visible_rows()
+        .iter()
+        .filter(|r| matches!(r, DiffVisibleRow::ExpandedContext { .. }))
+        .count();
+    assert_eq!(expanded, 2);
+
+    // Extreme `step_line` deltas and `page_step` values clamp cleanly without overflow.
+    let mut nst = DiffState::new(vec![FileDiff::from_texts_with_context(
+        "nav.rs",
+        "a\nb\nc\n",
+        "A\nb\nC\n",
+        0,
+    )]);
+    assert!(nst.step_line(1, false));
+    let first_cur = nst.cursor().expect("first cursor");
+    assert!(nst.step_line(isize::MAX, false));
+    let last_cur = nst.cursor().expect("last cursor");
+    assert_ne!(first_cur, last_cur);
+    assert!(nst.step_line(isize::MIN, false));
+    assert_eq!(nst.cursor(), Some(first_cur));
+
+    assert_eq!(
+        nst.handle_key(&key(Key::PageDown), usize::MAX),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(last_cur));
+    assert_eq!(
+        nst.handle_key(&key(Key::PageUp), (isize::MAX as usize) + 1),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(first_cur));
+    assert_eq!(
+        nst.handle_key(&key(Key::PageUp), usize::MAX),
+        DiffKeyAction::Handled
+    );
+    assert_eq!(nst.cursor(), Some(first_cur));
 }

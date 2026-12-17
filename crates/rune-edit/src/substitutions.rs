@@ -279,21 +279,26 @@ impl TextEdit {
         self.quote_style = style;
     }
 
-    /// Whether `byte_pos` sits inside a rich `Block::Code` line or an inline `Mark::Code` span,
-    /// where automatic substitutions must never mutate text.
-    fn in_code_context(&self, byte_pos: usize) -> bool {
-        if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(byte_pos)) == Block::Code {
-            return true;
+    /// Whether `a..b` (or byte `a` when `a == b`) overlaps a rich `Block::Code` line or an inline
+    /// `Mark::Code` span, where automatic substitutions must never mutate text.
+    fn range_intersects_code(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (a.min(b), a.max(b));
+        if !self.blocks.is_empty() && self.blocks.contains(Block::Code) {
+            let line_a = self.line_of_byte(a);
+            let line_b = self.line_of_byte(b);
+            if (line_a..=line_b).any(|line| self.blocks.get(line) == Block::Code) {
+                return true;
+            }
         }
-        if !self.marks.is_empty()
-            && self
-                .marks
-                .iter()
-                .any(|m| m.mark == Mark::Code && m.start <= byte_pos && byte_pos <= m.end)
-        {
-            return true;
-        }
-        false
+        !self.marks.is_empty()
+            && self.marks.iter().any(|m| {
+                m.mark == Mark::Code
+                    && if a == b {
+                        m.start <= a && a <= m.end
+                    } else {
+                        m.start < b && a < m.end
+                    }
+            })
     }
 
     fn resolve_quote(&self, quote: char, opening: bool) -> String {
@@ -323,7 +328,7 @@ impl TextEdit {
             || insert_end > self.text.len()
             || !self.text.is_char_boundary(insert_start)
             || !self.text.is_char_boundary(insert_end)
-            || self.in_code_context(insert_start)
+            || self.range_intersects_code(insert_start, insert_start)
         {
             return false;
         }
@@ -383,8 +388,8 @@ impl TextEdit {
     }
 
     /// Replaces `a..b` with `replacement` as a standalone undoable step (`EditKind::Other`) and
-    /// places the caret at `caret_after`. Skips cleanly if the replacement would cross a pill or
-    /// exceed an active `InputBudget`.
+    /// places the caret at `caret_after`. Skips cleanly if the replacement would intersect a pill,
+    /// code context, or display transform, or exceed an active `InputBudget`.
     fn apply_substitution(
         &mut self,
         a: usize,
@@ -401,6 +406,14 @@ impl TextEdit {
             return false;
         }
         self.sync_invariants();
+        if self.range_intersects_pill(a, b)
+            || self.range_intersects_code(a, b)
+            || (self.has_display_transforms()
+                && (self.concealed.iter().any(|r| r.start < b && a < r.end)
+                    || self.replacements.iter().any(|(r, _)| r.start < b && a < r.end)))
+        {
+            return false;
+        }
         let (pa, pb) = self.cover_pills(a, b);
         if (pa, pb) != (a, b) {
             return false;

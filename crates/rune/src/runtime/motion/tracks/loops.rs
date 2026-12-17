@@ -221,7 +221,23 @@ impl MotionState {
     /// repeating sequence that hasn't started holds its first beat, its rest too. A dropped
     /// sequence or rotation loop writes nothing, and commit springs the element home. A channel a
     /// live binding owns (`El::live_offset`, `El::live_rotation`) is left alone.
+    #[inline]
     pub(in crate::runtime) fn step_loops_into_scene(
+        &self,
+        nodes: &[Node],
+        node_index: &NodeIndex,
+        scene: &mut Scene,
+        reduced_motion: bool,
+    ) {
+        if self.loops.is_empty() {
+            return;
+        }
+        self.step_loops_into_scene_cold(nodes, node_index, scene, reduced_motion);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_loops_into_scene_cold(
         &self,
         nodes: &[Node],
         node_index: &NodeIndex,

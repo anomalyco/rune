@@ -27,6 +27,62 @@ pub(crate) const SOURCES: [(&str, &str); KINDS] = [
 ];
 
 pub(crate) const BLENDS: usize = 2;
+pub(crate) const WARM_SLOTS: usize = KINDS * BLENDS;
+
+const _: () = {
+    assert!(BLENDS > 0);
+    assert!(WARM_SLOTS <= 128);
+    assert!(KINDS == 0 || (KINDS - 1) * BLENDS + (BLENDS - 1) < 128);
+};
+
+/// Fixed 128-bit `(kind, blend)` set so `Pipes::warm` deduplicates without heap allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WarmMask([u64; 2]);
+
+impl WarmMask {
+    #[inline]
+    pub(crate) fn insert(&mut self, kind: usize, blend: usize) {
+        debug_assert!(kind < KINDS && blend < BLENDS);
+        let bit = kind * BLENDS + blend;
+        self.0[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(self) -> bool {
+        (self.0[0] | self.0[1]) == 0
+    }
+
+    /// Writes set `(kind, blend)` pairs in ascending order into `out` and returns the count.
+    pub(crate) fn write_pairs(self, out: &mut [(usize, usize); WARM_SLOTS]) -> usize {
+        let mut len = 0usize;
+        for (word_idx, &word) in self.0.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                let bit = (word_idx << 6) | tz;
+                out[len] = (bit / BLENDS, bit % BLENDS);
+                len += 1;
+                bits &= bits - 1;
+            }
+        }
+        len
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_raw_bits(bits: impl IntoIterator<Item = usize>) -> Self {
+        let mut mask = Self::default();
+        for bit in bits {
+            assert!(bit < 128);
+            mask.0[bit >> 6] |= 1u64 << (bit & 63);
+        }
+        mask
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_words(self) -> [u64; 2] {
+        self.0
+    }
+}
 
 /// The pipeline index for `blend`: premultiplied over, or screen.
 pub(crate) fn blend_index(blend: FxBlend) -> usize {
@@ -98,10 +154,18 @@ impl Pipes {
     /// there's more than one.
     pub(crate) fn warm(&self, format: rune_gpu::TextureFormat, wanted: impl IntoIterator<Item = (usize, usize)>) {
         let Some(target) = self.target(format) else { return };
-        let mut missing: Vec<(usize, usize)> = wanted.into_iter().filter(|&(k, b)| target.built[k][b].get().is_none()).collect();
-        missing.sort_unstable();
-        missing.dedup();
-        in_parallel(&missing, |&(k, b)| {
+        let mut mask = WarmMask::default();
+        for (k, b) in wanted {
+            if target.built[k][b].get().is_none() {
+                mask.insert(k, b);
+            }
+        }
+        if mask.is_empty() {
+            return;
+        }
+        let mut missing = [(0usize, 0usize); WARM_SLOTS];
+        let count = mask.write_pairs(&mut missing);
+        in_parallel(&missing[..count], |&(k, b)| {
             self.get(target, k, b);
         });
     }

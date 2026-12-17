@@ -336,7 +336,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     fn view(s: &App, _: &mut Cx<App>) -> El {
         crate::el()
             .size(300.0, if s.tick > 0 { 121.0 } else { 120.0 })
-            .child(crate::memo::memo("f", s.ver, || {
+            .child(crate::memo::memo("f", (s.ver, s.edit.focused), || {
                 text_input(&s.edit, TextStyle::new(14.0, 400.0))
                     .placeholder("empty", Color::WHITE)
                     .size(240.0, 48.0)
@@ -714,7 +714,6 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
         let _ = s.edit.ime(&Ime::Commit("日".into()));
     });
     rt.frame(t);
-    t += 1.0 / 60.0;
     let pl_commit = ed_layout(&rt);
     assert!(!pl_commit.waiting(), "committing IME preedit must stay settled");
     assert!(Rc::ptr_eq(&pl_commit.paragraphs[2].layout, &head_rc));

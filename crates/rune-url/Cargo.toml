@@ -1,0 +1,16 @@
+[package]
+name = "rune-url"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, pure-Rust #![no_std] WHATWG URL, percent-encoding, and application/x-www-form-urlencoded crate."
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[lints]
+workspace = true

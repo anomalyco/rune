@@ -30,7 +30,8 @@ impl<S: 'static> App<S> {
     ///
     /// [`FramePresented::seq`](crate::FramePresented::seq) matches
     /// [`FrameEncoded::seq`](crate::FrameEncoded::seq) for the same `Drawn` frame, and
-    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number.
+    /// `on_frame_encoded` always runs before `on_frame_presented` for a given sequence number
+    /// (including frames drained from an opt-in macOS Metal pose lease).
     /// Pair them to measure real input-to-photon latency or detect missed vsyncs against
     /// [`FrameEncoded::presents_at`](crate::FrameEncoded::presents_at).
     ///
@@ -63,7 +64,9 @@ impl<S: 'static> App<S> {
     /// presented it (`Runtime::elements`, `Runtime::state`), for an app that watches its own
     /// motion or waits for presented frames. Pair it with [`last_input`](crate::last_input) to
     /// tell motion the user caused from motion they didn't. Like `on_frame_encoded`, it changes
-    /// nothing about when or what the window draws.
+    /// nothing about when or what the window draws on the standard host path; on macOS, registering
+    /// `on_frame_drawn` keeps opt-in `RetainedLayerSpec::independent_present` windows on the
+    /// UI-thread host path so every callback receives `&Runtime<S>`.
     ///
     /// ```no_run
     /// use rune::{App, AppSpec, el};
@@ -90,7 +93,10 @@ impl<S: 'static> App<S> {
     /// finish before `on_frame_encoded` runs for that frame. Out-of-frame work (window startup
     /// text setup, idle `Tx::prepare_text` warming, or event-turn fallback) reports `seq() == None`.
     ///
-    /// Changes nothing about when or what the window draws; without it, every boundary checks one
+    /// Changes nothing about when or what the window draws on the standard host path (on macOS,
+    /// registering `on_frame_stage` or `on_frame_observation_when` keeps opt-in
+    /// `RetainedLayerSpec::independent_present` windows on the UI-thread host path); without it,
+    /// every boundary checks one
     /// `Option` or thread-local flag and reads no clocks. Runs on desktop windows (GPU, CPU-first,
     /// and Windows drag-resize sync), web (scoped to the primary island; configure sibling
     /// shared-state islands with [`crate::WebIsland::on_frame_stage`],

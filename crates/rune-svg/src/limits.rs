@@ -4,7 +4,9 @@ use std::fmt;
 use std::sync::Arc;
 
 #[cfg(feature = "svg")]
-use rune_core::deflate::{DeflateError, crc32, inflate_raw_stream};
+use rune_deflate::{
+    DeflateError, GzipLimits, InflateLimits, InflateScratch, decompress_gzip_stream_with_limits,
+};
 
 /// Error returned by SVG compilation, validation, or rasterization.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,11 +51,11 @@ pub const MAX_SVG_SIDE: u32 = 4096;
 /// Maximum instantiated resource subtrees (`<mask>`, `<marker>`, `<clipPath>`, `<pattern>`, `<filter>`, `<feImage>`).
 pub const MAX_SVG_RESOURCE_REFS: usize = 4_096;
 /// Maximum nesting depth of resource references.
-pub const MAX_SVG_RESOURCE_DEPTH: usize = 16;
+pub const MAX_SVG_RESOURCE_DEPTH: usize = 32;
 /// Maximum `href` / `xlink:href` template chain length.
-pub const MAX_SVG_HREF_CHAIN: usize = 32;
+pub const MAX_SVG_HREF_CHAIN: usize = 64;
 /// Maximum expanded `<tref>` element resolutions.
-pub const MAX_SVG_TREF_COUNT: usize = 1_024;
+pub const MAX_SVG_TREF_COUNT: usize = 256;
 /// Maximum expanded text bytes (root 1 MiB, sub-SVG 256 KiB).
 pub const MAX_SVG_TEXT_BYTES: usize = 1 << 20;
 /// Maximum expanded `<tref>` text bytes (256 KiB).
@@ -117,7 +119,10 @@ pub struct CompileBudget {
     pub tref_count_used: usize,
     pub tref_bytes_used: usize,
     pub text_bytes_used: usize,
+    pub sub_text_bytes_used: usize,
     pub css_match_work_used: usize,
+    pub inline_style_bytes_used: usize,
+    pub inline_style_decls_used: usize,
     pub sub_svg_count_used: usize,
     /// Currently live allocated pixel/scratch bytes (decremented when temporary buffers drop).
     pub live_alloc_bytes: u64,
@@ -157,7 +162,10 @@ impl CompileBudget {
             tref_count_used: 0,
             tref_bytes_used: 0,
             text_bytes_used: 0,
+            sub_text_bytes_used: 0,
             css_match_work_used: 0,
+            inline_style_bytes_used: 0,
+            inline_style_decls_used: 0,
             sub_svg_count_used: 0,
             live_alloc_bytes: 0,
             peak_alloc_bytes: 0,
@@ -190,7 +198,10 @@ impl CompileBudget {
             tref_count_used: 0,
             tref_bytes_used: 0,
             text_bytes_used: 0,
+            sub_text_bytes_used: 0,
             css_match_work_used: 0,
+            inline_style_bytes_used: 0,
+            inline_style_decls_used: 0,
             sub_svg_count_used: self.sub_svg_count_used,
             live_alloc_bytes: self.live_alloc_bytes,
             peak_alloc_bytes: self.peak_alloc_bytes,
@@ -237,6 +248,24 @@ impl CompileBudget {
         Ok(())
     }
 
+    /// Charges expanded inline `style="..."` bytes and declarations (including `<use>` copies).
+    #[inline]
+    pub fn charge_inline_style(&mut self, bytes: usize, decls: usize) -> Result<(), SvgError> {
+        self.inline_style_bytes_used = self.inline_style_bytes_used.saturating_add(bytes);
+        if self.inline_style_bytes_used > MAX_TOTAL_INLINE_STYLE_BYTES {
+            return Err(SvgError::new(format!(
+                "SVG inline styles exceed maximum combined size of {MAX_TOTAL_INLINE_STYLE_BYTES} bytes"
+            )));
+        }
+        self.inline_style_decls_used = self.inline_style_decls_used.saturating_add(decls);
+        if self.inline_style_decls_used > MAX_TOTAL_INLINE_STYLE_DECLARATIONS {
+            return Err(SvgError::new(format!(
+                "SVG inline styles exceed maximum combined count of {MAX_TOTAL_INLINE_STYLE_DECLARATIONS} declarations"
+            )));
+        }
+        Ok(())
+    }
+
     /// Charges `<tref>` expansion count & bytes.
     #[inline]
     pub fn charge_tref(&mut self, bytes: usize) -> Result<(), SvgError> {
@@ -268,6 +297,88 @@ impl CompileBudget {
             )));
         }
         Ok(())
+    }
+
+    /// Charges text character bytes inside an embedded `data:image/svg+xml` sub-SVG against
+    /// `MAX_SUB_SVG_BYTES` as well as the root `max_text_bytes` budget.
+    #[inline]
+    pub fn charge_text_bytes_at_depth(&mut self, bytes: usize, sub_depth: usize) -> Result<(), SvgError> {
+        if sub_depth > 0 {
+            self.sub_text_bytes_used = self.sub_text_bytes_used.saturating_add(bytes);
+            if self.sub_text_bytes_used > MAX_SUB_SVG_BYTES {
+                return Err(SvgError::new(format!(
+                    "SVG sub-document text content exceeds maximum budget of {MAX_SUB_SVG_BYTES} bytes"
+                )));
+            }
+        }
+        self.charge_text_bytes(bytes)
+    }
+
+    /// Combines compile-time charges recorded in `self` with `caller`'s ceilings (taking the
+    /// tighter bound on every limit) and rejects immediately if compile-time work or allocations
+    /// already exceed `caller`'s stricter budget.
+    pub fn tighten_for_render(&self, caller: &Self) -> Result<Self, SvgError> {
+        let out = Self {
+            max_bytes: self.max_bytes.min(caller.max_bytes),
+            max_xml_depth: self.max_xml_depth.min(caller.max_xml_depth),
+            max_nodes: self.max_nodes.min(caller.max_nodes),
+            max_resource_refs: self.max_resource_refs.min(caller.max_resource_refs),
+            max_resource_depth: self.max_resource_depth.min(caller.max_resource_depth),
+            max_href_chain: self.max_href_chain.min(caller.max_href_chain),
+            max_tref_count: self.max_tref_count.min(caller.max_tref_count),
+            max_tref_bytes: self.max_tref_bytes.min(caller.max_tref_bytes),
+            max_text_bytes: self.max_text_bytes.min(caller.max_text_bytes),
+            max_css_match_work: self.max_css_match_work.min(caller.max_css_match_work),
+            max_sub_svg_depth: self.max_sub_svg_depth.min(caller.max_sub_svg_depth),
+            max_sub_svg_count: self.max_sub_svg_count.min(caller.max_sub_svg_count),
+            max_side: self.max_side.min(caller.max_side),
+            max_pixels: self.max_pixels.min(caller.max_pixels),
+            max_alloc_bytes: self.max_alloc_bytes.min(caller.max_alloc_bytes),
+            ..self.clone()
+        };
+        if out.nodes_used > out.max_nodes {
+            return Err(SvgError::new(format!("SVG exceeds maximum node count of {}", out.max_nodes)));
+        }
+        if out.resource_refs_used > out.max_resource_refs {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum resource reference count of {}",
+                out.max_resource_refs
+            )));
+        }
+        if out.tref_count_used > out.max_tref_count {
+            return Err(SvgError::new(format!("SVG exceeds maximum <tref> count of {}", out.max_tref_count)));
+        }
+        if out.tref_bytes_used > out.max_tref_bytes {
+            return Err(SvgError::new(format!(
+                "SVG <tref> text exceeds maximum budget of {} bytes",
+                out.max_tref_bytes
+            )));
+        }
+        if out.text_bytes_used > out.max_text_bytes {
+            return Err(SvgError::new(format!(
+                "SVG text content exceeds maximum budget of {} bytes",
+                out.max_text_bytes
+            )));
+        }
+        if out.css_match_work_used > out.max_css_match_work {
+            return Err(SvgError::new(format!(
+                "SVG CSS selector matching exceeds maximum work budget of {}",
+                out.max_css_match_work
+            )));
+        }
+        if out.sub_svg_count_used > out.max_sub_svg_count {
+            return Err(SvgError::new(format!(
+                "SVG exceeds maximum embedded sub-SVG count of {}",
+                out.max_sub_svg_count
+            )));
+        }
+        if out.live_alloc_bytes > out.max_alloc_bytes
+            || out.peak_alloc_bytes > out.max_alloc_bytes
+            || out.alloc_bytes_used > out.max_alloc_bytes.saturating_mul(4)
+        {
+            return Err(SvgError::new("SVG exceeds decoded pixel budget"));
+        }
+        Ok(out)
     }
 
     /// Validates that a single output raster `w x h` fits `max_side`, `max_pixels`, and `max_alloc_bytes`.
@@ -444,99 +555,32 @@ const MAX_GZIP_EMPTY_MEMBERS: usize = 64;
 #[cfg(feature = "svg")]
 const MAX_GZIP_MEMBERS: usize = 4_096;
 
-/// Bounded streaming RFC 1952 gzip decompression for SVGZ inputs, backed by `rune_core::deflate`.
+/// Bounded streaming RFC 1952 gzip decompression for SVGZ inputs, backed by `rune_deflate`.
 #[cfg(feature = "svg")]
 pub fn decompress_svgz(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, SvgError> {
-    let malformed = || SvgError::new("SVG: provided data has a malformed GZip content");
-    let too_large = || SvgError::new("SVG is too large");
+    const MAX_GZIP_EMPTY_BLOCKS: usize = 64;
+    const MAX_GZIP_BLOCKS_BASE: usize = 4_096;
     let init_cap = bytes.len().saturating_mul(2).min(max_bytes).min(64 * 1024);
     let mut out = Vec::with_capacity(init_cap);
-    let mut pos = 0usize;
-    let mut members = 0usize;
-    let mut empty_members = 0usize;
-    loop {
-        let before = out.len();
-        pos = decompress_member(bytes, pos, &mut out, max_bytes, &malformed, &too_large)?;
-        members += 1;
-        if members > MAX_GZIP_MEMBERS {
-            return Err(malformed());
-        }
-        if out.len() == before {
-            empty_members += 1;
-            if empty_members > MAX_GZIP_EMPTY_MEMBERS {
-                return Err(malformed());
+    let mut scratch = InflateScratch::new();
+    let mut member_inflate = InflateLimits::new(max_bytes);
+    member_inflate.max_blocks = Some(MAX_GZIP_BLOCKS_BASE.saturating_add(max_bytes / 256));
+    member_inflate.max_consecutive_empty_blocks = Some(MAX_GZIP_EMPTY_BLOCKS);
+    member_inflate.max_total_empty_blocks = Some(MAX_GZIP_EMPTY_BLOCKS);
+    let limits = GzipLimits {
+        max_output_bytes: max_bytes,
+        max_members: Some(MAX_GZIP_MEMBERS),
+        max_consecutive_empty_members: Some(MAX_GZIP_EMPTY_MEMBERS),
+        max_total_empty_members: Some(MAX_GZIP_EMPTY_MEMBERS),
+        member_inflate_limits: Some(member_inflate),
+    };
+    decompress_gzip_stream_with_limits(bytes, 0, &mut out, limits, &mut scratch).map_err(|err| {
+        match err {
+            DeflateError::OutputLimitExceeded { .. } | DeflateError::OutOfMemory => {
+                SvgError::new("SVG is too large")
             }
+            _ => SvgError::new("SVG: provided data has a malformed GZip content"),
         }
-        if pos >= bytes.len() || !bytes[pos..].starts_with(&[0x1f, 0x8b]) {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-#[cfg(feature = "svg")]
-fn decompress_member(
-    bytes: &[u8],
-    start: usize,
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-    malformed: &dyn Fn() -> SvgError,
-    too_large: &dyn Fn() -> SvgError,
-) -> Result<usize, SvgError> {
-    let head = bytes
-        .get(start..start.checked_add(10).ok_or_else(malformed)?)
-        .ok_or_else(malformed)?;
-    if head[0] != 0x1f || head[1] != 0x8b || head[2] != 8 || head[3] & 0xe0 != 0 {
-        return Err(malformed());
-    }
-    let flg = head[3];
-    let mut pos = start + 10;
-    if flg & 0x04 != 0 {
-        let len_bytes = bytes
-            .get(pos..pos.checked_add(2).ok_or_else(malformed)?)
-            .ok_or_else(malformed)?;
-        let xlen = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
-        pos = pos
-            .checked_add(2 + xlen)
-            .filter(|&p| p <= bytes.len())
-            .ok_or_else(malformed)?;
-    }
-    if flg & 0x08 != 0 {
-        pos = skip_nul(bytes, pos, malformed)?;
-    }
-    if flg & 0x10 != 0 {
-        pos = skip_nul(bytes, pos, malformed)?;
-    }
-    if flg & 0x02 != 0 {
-        pos = pos
-            .checked_add(2)
-            .filter(|&p| p <= bytes.len())
-            .ok_or_else(malformed)?;
-    }
-    let member_out_start = out.len();
-    let end_pos = inflate_raw_stream(bytes, pos, out, max_bytes).map_err(|err| match err {
-        DeflateError::Malformed => malformed(),
-        DeflateError::LimitExceeded { .. } => too_large(),
     })?;
-    let trailer = bytes
-        .get(end_pos..end_pos.checked_add(8).ok_or_else(malformed)?)
-        .ok_or_else(malformed)?;
-    let want_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let want_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    let member_bytes = &out[member_out_start..];
-    if crc32(member_bytes) != want_crc || (member_bytes.len() as u32) != want_size {
-        return Err(malformed());
-    }
-    Ok(end_pos + 8)
-}
-
-#[cfg(feature = "svg")]
-fn skip_nul(bytes: &[u8], pos: usize, malformed: &dyn Fn() -> SvgError) -> Result<usize, SvgError> {
-    let rel = bytes
-        .get(pos..)
-        .ok_or_else(malformed)?
-        .iter()
-        .position(|&b| b == 0)
-        .ok_or_else(malformed)?;
-    Ok(pos + rel + 1)
+    Ok(out)
 }

@@ -1,7 +1,7 @@
 //! Streaming dual-magic (`rnpatch-v1` + `ocpatch-v1`) bundle patch applier.
 //!
 //! Reads unchanged and base files read-only from `base_dir`, streams compressed delta/literal
-//! payloads through Zstd and `bipatch::Reader` in O(1) memory (`PageCache` = 2 MiB), writes the
+//! payloads through Zstd and `rune_patch::Reader` in O(1) memory (`PageCache` = 2 MiB), writes the
 //! reconstructed bundle into `out_dir` in two passes (directories and regular files first via
 //! `create_new` or optional CoW cloning, then symlinks), and verifies every output file's exact
 //! byte length and SHA-256 digest.
@@ -13,7 +13,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 #[cfg(unix)]
 use super::cow::stream_hash_patch_cow;
@@ -160,12 +160,27 @@ pub fn apply_patch_reader_with<R: Read>(
         make_dir(&dst, out_dir, &mut made_dirs)?;
     }
 
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(patch_reader)
-        .map_err(|e| format!("could not initialize zstd decoder: {e}"))?
-        .single_frame();
-    decoder
-        .window_log_max(format::MAX_WINDOW_LOG)
-        .map_err(|e| format!("could not cap zstd window: {e}"))?;
+    // Reject non-Zstd bytes (including leading skippable frames, which `single_frame()` skips)
+    // up front before feeding the stream to `Decoder` so oversized skippable bodies are never read.
+    let mut magic = [0u8; 4];
+    patch_reader
+        .read_exact(&mut magic)
+        .map_err(|e| format!("corrupt zstd payload header: {e}"))?;
+    if magic != rune_zstd::ZSTD_MAGIC_BYTES {
+        return Err(format!(
+            "corrupt zstd payload header: expected zstd frame magic, got 0x{:08x}",
+            u32::from_le_bytes(magic)
+        ));
+    }
+    let limits = rune_zstd::DecodeLimits {
+        max_frames: Some(1),
+        ..rune_zstd::DecodeLimits::default()
+    }
+    .with_window_log_max(format::MAX_WINDOW_LOG)
+    .map_err(|e| format!("could not cap zstd window: {e}"))?;
+    let mut decoder =
+        rune_zstd::Decoder::with_limits(magic.as_slice().chain(patch_reader), limits)
+            .single_frame();
 
     let total = manifest
         .entries
@@ -527,7 +542,7 @@ fn patch_entry(
     let old_reader = PagedBaseReader::new(old_file, actual_base_len, cache);
 
     let mut limited = decoder.take(payload_size);
-    let mut patcher = bipatch::Reader::new(&mut limited, old_reader)
+    let mut patcher = rune_patch::Reader::new(&mut limited, old_reader)
         .map_err(|e| format!("{path}: invalid binary patch stream: {e}"))?;
 
     #[cfg(unix)]

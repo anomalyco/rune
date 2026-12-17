@@ -83,6 +83,40 @@ impl SpanMap {
         self.0.push(entry);
     }
 
+    /// Appends an entry, coalescing with the previous contiguous 1:1 span only when the abutting
+    /// bytes match verbatim in `raw` and `text`, so 1-byte newline normalizations stay isolated.
+    pub(in crate::markdown) fn push_checked(
+        &mut self,
+        src: Range<usize>,
+        out: Range<usize>,
+        raw: &[u8],
+        text: &[u8],
+    ) {
+        let Some(entry) = SpanMapEntry::new(src, out) else {
+            return;
+        };
+        if let Some(last) = self.0.last_mut()
+            && last.src_end == entry.src_start
+            && last.out_end == entry.out_start
+            && last.src_len() == last.out_len()
+            && entry.src_len() == entry.out_len()
+            && raw
+                .get((last.src_end - 1) as usize)
+                .is_some_and(|b| text.get((last.out_end - 1) as usize) == Some(b))
+            && raw
+                .get(entry.src_start as usize)
+                .is_some_and(|b| text.get(entry.out_start as usize) == Some(b))
+        {
+            last.src_end = entry.src_end;
+            last.out_end = entry.out_end;
+            return;
+        }
+        if self.0.is_empty() {
+            self.0.reserve_exact(1);
+        }
+        self.0.push(entry);
+    }
+
     /// Appends an entry without coalescing into the preceding span (used at edit boundaries).
     pub(in crate::markdown) fn push_raw(&mut self, src: Range<usize>, out: Range<usize>) {
         if let Some(entry) = SpanMapEntry::new(src, out) {
@@ -254,6 +288,7 @@ pub(super) fn map_code_span(src: &str, range: Range<usize>, rendered: &str, offs
     }
     let mut out = 0;
     let mut at = range.start;
+    let mut last_was_break = false;
     for line in src[range].split_inclusive(['\r', '\n']) {
         let body = line.trim_end_matches(['\r', '\n']);
         let remaining = &rendered[out..];
@@ -275,11 +310,19 @@ pub(super) fn map_code_span(src: &str, range: Range<usize>, rendered: &str, offs
             Some((consumed, pairs))
         });
         if let Some((consumed, pairs)) = matched {
-            for (src, dest) in pairs { map.push(src, dest); }
+            for (src, dest) in pairs {
+                if last_was_break {
+                    map.push_raw(src, dest);
+                    last_was_break = false;
+                } else {
+                    map.push(src, dest);
+                }
+            }
             out += consumed;
         }
         if line.ends_with(['\r', '\n']) && rendered[out..].starts_with(' ') {
-            map.push(at + body.len()..at + line.len(), offset + out..offset + out + 1);
+            map.push_raw(at + body.len()..at + line.len(), offset + out..offset + out + 1);
+            last_was_break = true;
             out += 1;
         }
         at += line.len();

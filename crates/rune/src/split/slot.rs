@@ -20,10 +20,10 @@ use std::task::{Context, Poll, Wake};
 
 use crate::Waker;
 use crate::el::{Tx, WakeKey};
-use crate::lazy::{Attempt, LazyOptions, LazySlot, LazyStep, apply_step};
+use crate::lazy::{Attempt, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, apply_step};
 
 use super::error::SplitError;
-use super::loader::DEFAULT_SPLIT_DEADLINE;
+use super::loader::{DEFAULT_SPLIT_DEADLINE, note_stale_build};
 
 /// Default automatic retry budget for transient [`SplitError`] failures (`Fetch`, `Compile`, and
 /// `Timeout`). Non-retryable [`SplitError::Stale`] failures always settle immediately without
@@ -221,7 +221,15 @@ impl<T> SplitSlot<T> {
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let step = self.slot.poll(tx.clock());
         let started_new = step.started_attempt().is_some();
+        let settled_stale = step.changed
+            && matches!(
+                self.slot.state(),
+                LazyState::Failed(LazyError::Load(SplitError::Stale { .. }))
+            );
         let mut changed = self.drive_step(step, tx);
+        if settled_stale {
+            note_stale_build();
+        }
         if !started_new && self.poll_in_flight(tx) {
             changed = true;
         }
@@ -261,16 +269,23 @@ impl<T> SplitSlot<T> {
 
     fn drive_step(&mut self, mut step: LazyStep, tx: &mut Tx) -> bool {
         let mut changed = step.changed;
+        let mut saw_stale = false;
         let now = tx.clock();
         while let Some(attempt) = apply_step(&step, self.wake_key, tx) {
             self.start_in_flight(attempt);
             let Some(result) = self.poll_in_flight_once() else {
                 break;
             };
+            if matches!(result, Err(SplitError::Stale { .. })) {
+                saw_stale = true;
+            }
             step = self.slot.complete(attempt, result, now);
             changed |= step.changed;
         }
         self.drop_stale_in_flight();
+        if saw_stale {
+            note_stale_build();
+        }
         changed
     }
 
@@ -293,8 +308,13 @@ impl<T> SplitSlot<T> {
         let Some(result) = self.poll_in_flight_once() else {
             return false;
         };
+        let saw_stale = matches!(result, Err(SplitError::Stale { .. }));
         let step = self.slot.complete(attempt, result, tx.clock());
-        self.drive_step(step, tx)
+        let changed = self.drive_step(step, tx);
+        if saw_stale {
+            note_stale_build();
+        }
+        changed
     }
 
     fn poll_in_flight_once(&mut self) -> Option<Result<T, SplitError>> {

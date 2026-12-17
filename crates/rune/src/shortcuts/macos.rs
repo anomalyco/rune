@@ -14,9 +14,14 @@ use super::{
     native_status,
     parse::*,
 };
-use objc2::{rc::Retained, runtime::AnyObject};
-use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFNumber, CFPreferencesCopyAppValue, CFRetained, CFString, CFType};
+use rune_objc::app_kit::{NSEvent, NSEventMask, NSEventType};
+use rune_objc::cf::{
+    CFArray, CFArrayGetTypeID, CFArrayRef, CFBoolean, CFBooleanGetTypeID, CFDictionary,
+    CFDictionaryGetTypeID, CFGetTypeID, CFNumber, CFNumberGetTypeID, CFString, CFStringRef,
+    CFType, CFTypeID, CFTypeRef, CfRef,
+};
+use rune_objc::foundation::NSThread;
+use rune_objc::{AnyObject, RcBlock, Retained};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::{self, NonNull}, rc::Rc};
 
 type Ref = *mut c_void;
@@ -54,7 +59,7 @@ impl Drop for Monitors {
     fn drop(&mut self) {
         for token in &self.tokens {
             // SAFETY: Each token came from `NSEvent` monitor registration on the main thread.
-            unsafe { NSEvent::removeMonitor(token) };
+            unsafe { NSEvent::remove_monitor(token) };
         }
     }
 }
@@ -119,9 +124,9 @@ fn dispatch_ns_event(state: &DoubleTapState, event: NonNull<NSEvent>) {
     // SAFETY: AppKit passes a live `NSEvent` on the main thread inside monitor callbacks.
     let event = unsafe { event.as_ref() };
     let (event_type, key_code, flags, timestamp) = (
-        event.r#type(),
-        event.keyCode(),
-        event.modifierFlags().0 as u64,
+        event.event_type(),
+        event.key_code(),
+        event.modifier_flags().bits() as u64,
         event.timestamp(),
     );
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -131,7 +136,7 @@ fn dispatch_ns_event(state: &DoubleTapState, event: NonNull<NSEvent>) {
 
 impl Native {
     pub(super) fn new(sink: Sink) -> Result<Self, ShortcutError> {
-        if objc2::MainThreadMarker::new().is_none() { return Err(ShortcutError::Backend("Carbon requires the main thread".into())); }
+        if !NSThread::is_main_thread() { return Err(ShortcutError::Backend("Carbon requires the main thread".into())); }
         let double_taps = Rc::new(DoubleTapState { sink: sink.clone(), bank: RefCell::default() });
         let mut context = Box::new(Context { sink, keys: RefCell::default() });
         let mut handler = ptr::null_mut();
@@ -153,24 +158,24 @@ impl Native {
         // so intervening keys in other apps cancel when permission is granted.
         for mask in [NSEventMask::FlagsChanged, NSEventMask::KeyDown] {
             let state = self.double_taps.clone();
-            let block = block2::RcBlock::new(move |event: NonNull<NSEvent>| {
+            let block = RcBlock::new(move |event: NonNull<NSEvent>| {
                 dispatch_ns_event(&state, event);
             });
-            if let Some(token) = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block) {
+            // SAFETY: `block` captures `Rc<DoubleTapState>` used strictly on the main thread;
+            // AppKit copies the block and the returned token is removed in `Monitors::drop`.
+            if let Some(token) = unsafe { NSEvent::add_global_monitor(mask, &block) } {
                 tokens.push(token);
             }
         }
         let local_state = self.double_taps.clone();
-        let local_block = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             dispatch_ns_event(&local_state, event);
             event.as_ptr()
         });
         let local_mask = NSEventMask::FlagsChanged | NSEventMask::KeyDown;
         // SAFETY: `local_block` returns the live incoming `event` pointer; returned token is
         // retained and removed in `Monitors::drop`.
-        let local = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(local_mask, &local_block)
-        };
+        let local = unsafe { NSEvent::add_local_monitor(local_mask, &local_block) };
         if let Some(token) = local { tokens.push(token); }
         if tokens.is_empty() {
             return Err(ShortcutError::Backend("failed to install NSEvent modifier monitors".into()));
@@ -286,7 +291,30 @@ pub(super) fn carbon_mods(shortcut: &Shortcut) -> u32 {
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
-    fn CopySymbolicHotKeys(out: *mut *const CFArray) -> i32;
+    fn CopySymbolicHotKeys(out: *mut CFArrayRef) -> i32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFPreferencesCopyAppValue(key: CFStringRef, application_id: CFStringRef) -> CFTypeRef;
+}
+
+/// Borrows `raw` as `&T` when non-null and its runtime `CFTypeID` matches `expected`.
+///
+/// # Safety
+///
+/// If non-null, `raw` must point to a live CoreFoundation object valid for `'a`, and `expected`
+/// must be the exact `CFTypeID` for `T`.
+unsafe fn cf_cast_ref<'a, T>(raw: CFTypeRef, expected: CFTypeID) -> Option<&'a T> {
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a verified non-null live CoreFoundation object.
+    if unsafe { CFGetTypeID(raw) } != expected {
+        return None;
+    }
+    // SAFETY: `CFGetTypeID` matched `T`, an align-1 ZST `#[repr(C)]` CoreFoundation wrapper.
+    unsafe { raw.cast::<T>().as_ref() }
 }
 
 /// Default system shortcuts that can be named: (com.apple.symbolichotkeys id holding a user's
@@ -313,7 +341,7 @@ const MODS: u32 = CMD | SHIFT_KEY | OPTION | CONTROL;
 /// An enabled macOS symbolic hotkey on this chord: its name when it is a known shortcut assigned
 /// there (by default or remapped), otherwise "macOS". None off the main thread (HIToolbox).
 pub(super) fn system_owner(shortcut: &Shortcut) -> Option<String> {
-    objc2::MainThreadMarker::new()?;
+    if !NSThread::is_main_thread() { return None; }
     let chord = (keycode(shortcut.key_name())?, carbon_mods(shortcut));
     if !symbolic_hotkeys().iter().any(|&(entry, enabled)| enabled && entry == chord) { return None; }
     Some(named(chord, &remapped()).unwrap_or("macOS").into())
@@ -329,50 +357,103 @@ fn named(chord: (u32, u32), remapped: &[(&str, Option<(u32, u32)>)]) -> Option<&
 
 /// Carbon's effective symbolic hotkeys, defaults included, as `((key code, modifiers), enabled)`.
 fn symbolic_hotkeys() -> Vec<((u32, u32), bool)> {
-    let mut array = ptr::null();
-    // SAFETY: Copy rule: a successful call returns a retained array, released by CFRetained.
+    let mut array: CFArrayRef = ptr::null();
+    // SAFETY: Copy rule: a successful call returns a `+1` retained array, released by `CfRef`.
     let array = unsafe {
         if CopySymbolicHotKeys(&mut array) != 0 { return Vec::new(); }
-        let Some(array) = ptr::NonNull::new(array.cast_mut()) else { return Vec::new() };
-        CFRetained::from_raw(array)
+        let Some(array) = CfRef::from_create_rule(array) else { return Vec::new() };
+        array
     };
-    // SAFETY: Each element is a CFDictionary keyed by CFStrings, per HIToolbox's documentation.
-    let array = unsafe { array.cast_unchecked::<CFDictionary<CFString, CFType>>() };
-    let number = |d: &CFDictionary<CFString, CFType>, key: &CFString| d.get(key)
-        .and_then(|v| v.downcast::<CFNumber>().ok()).and_then(|n| n.as_i64());
+    // SAFETY: `CF*GetTypeID` are pure CoreFoundation type-ID queries.
+    let (dict_ty, bool_ty, num_ty) =
+        unsafe { (CFDictionaryGetTypeID(), CFBooleanGetTypeID(), CFNumberGetTypeID()) };
+    let number = |d: &CFDictionary, key: &CfRef<CFString>| -> Option<i64> {
+        // SAFETY: `d` is a HIToolbox dictionary keyed by `CFString`s; `key` is a live `CFString`.
+        let raw = unsafe { d.get_raw(key.as_type_ref()) }?;
+        // SAFETY: `raw` is borrowed from `d` and validated against `CFNumberGetTypeID()`.
+        unsafe { cf_cast_ref::<CFNumber>(raw, num_ty) }?.to_i64()
+    };
     // HIToolbox defines these keys as CFSTR literals, not exported symbols.
-    let [code, mods, enabled] = ["kHISymbolicHotKeyCode", "kHISymbolicHotKeyModifiers", "kHISymbolicHotKeyEnabled"].map(CFString::from_str);
-    let (code, mods, enabled) = (&*code, &*mods, &*enabled);
-    array.iter().filter_map(|d| {
-        let is_enabled = d.get(enabled)?.downcast::<CFBoolean>().ok()?.as_bool();
-        let code = u32::try_from(number(&d, code)?).ok().filter(|&c| c != 65535)?;
-        let mods = number(&d, mods)? as u32 & MODS;
-        Some(((code, mods), is_enabled))
-    }).collect()
+    let [code, mods, enabled] = [
+        "kHISymbolicHotKeyCode",
+        "kHISymbolicHotKeyModifiers",
+        "kHISymbolicHotKeyEnabled",
+    ]
+    .map(CFString::from_str);
+    (0..array.len())
+        .filter_map(|i| {
+            let elem = array.get_raw(i)?;
+            // SAFETY: `elem` is borrowed from live `array` and validated against `CFDictionaryGetTypeID()`.
+            let d = unsafe { cf_cast_ref::<CFDictionary>(elem, dict_ty) }?;
+            // SAFETY: `d` is keyed by `CFString`s; `enabled` is a live `CFString`.
+            let enabled_raw = unsafe { d.get_raw(enabled.as_type_ref()) }?;
+            // SAFETY: `enabled_raw` is borrowed from `d` and validated against `CFBooleanGetTypeID()`.
+            let is_enabled = unsafe { cf_cast_ref::<CFBoolean>(enabled_raw, bool_ty) }?.value();
+            let code = u32::try_from(number(d, &code)?).ok().filter(|&c| c != 65535)?;
+            let mods = number(d, &mods)? as u32 & MODS;
+            Some(((code, mods), is_enabled))
+        })
+        .collect()
 }
 
 /// The user's remappings of the named ids: id and its chord now, None when unassigned or disabled.
 fn remapped() -> Vec<(&'static str, Option<(u32, u32)>)> {
-    let Some(all) = CFPreferencesCopyAppValue(&CFString::from_str("AppleSymbolicHotKeys"),
-        &CFString::from_str("com.apple.symbolichotkeys")).and_then(|v| v.downcast::<CFDictionary>().ok()) else { return Vec::new() };
-    // SAFETY: The preference is a property list: string keys, dictionary or other values.
-    let all = unsafe { all.cast_unchecked::<CFString, CFType>() };
-    let dict = |v: CFRetained<CFType>| v.downcast::<CFDictionary>().ok();
-    SYSTEM.iter().filter_map(|(id, ..)| {
-        let id = (*id)?;
-        let entry = dict(all.get(&CFString::from_str(id))?)?;
-        // SAFETY: As above, a property-list dictionary.
-        let entry = unsafe { entry.cast_unchecked::<CFString, CFType>() };
-        let enabled = entry.get(&CFString::from_str("enabled")).and_then(|v| v.downcast::<CFBoolean>().ok()).map(|b| b.as_bool());
-        let parameters = entry.get(&CFString::from_str("value")).and_then(dict).and_then(|value| {
-            // SAFETY: As above, a property-list dictionary.
-            unsafe { value.cast_unchecked::<CFString, CFType>() }.get(&CFString::from_str("parameters"))?.downcast::<CFArray>().ok()
-        });
-        // SAFETY: parameters is (character, key code, NSEvent modifier flags) as CFNumbers.
-        let parameters = parameters.as_deref().map(|p| unsafe { p.cast_unchecked::<CFType>() });
-        let at = |i| parameters?.get(i).and_then(|v| v.downcast::<CFNumber>().ok()).and_then(|n| n.as_i64());
-        Some((id, remap(enabled, at(1), at(2))?))
-    }).collect()
+    let pref_key = CFString::from_str("AppleSymbolicHotKeys");
+    let app_id = CFString::from_str("com.apple.symbolichotkeys");
+    // SAFETY: Copy rule: `CFPreferencesCopyAppValue` returns a `+1` retained property list or null.
+    let Some(all_ref) = (unsafe {
+        let raw = CFPreferencesCopyAppValue(pref_key.as_ptr(), app_id.as_ptr());
+        CfRef::<CFType>::from_create_rule(raw.cast::<CFType>())
+    }) else {
+        return Vec::new();
+    };
+    // SAFETY: `CF*GetTypeID` are pure CoreFoundation type-ID queries.
+    let (dict_ty, arr_ty, bool_ty, num_ty) = unsafe {
+        (
+            CFDictionaryGetTypeID(),
+            CFArrayGetTypeID(),
+            CFBooleanGetTypeID(),
+            CFNumberGetTypeID(),
+        )
+    };
+    // SAFETY: `all_ref` stays alive for the rest of this function and is validated as `CFDictionary`.
+    let Some(all) = (unsafe { cf_cast_ref::<CFDictionary>(all_ref.as_type_ref(), dict_ty) }) else {
+        return Vec::new();
+    };
+    let [enabled_key, value_key, params_key] =
+        ["enabled", "value", "parameters"].map(CFString::from_str);
+    SYSTEM
+        .iter()
+        .filter_map(|(id, ..)| {
+            let id = (*id)?;
+            let id_key = CFString::from_str(id);
+            // SAFETY: Property-list dictionaries are keyed by `CFString`s.
+            let entry_raw = unsafe { all.get_raw(id_key.as_type_ref()) }?;
+            // SAFETY: `entry_raw` is borrowed from `all` and validated as `CFDictionary`.
+            let entry = unsafe { cf_cast_ref::<CFDictionary>(entry_raw, dict_ty) }?;
+            // SAFETY: Property-list dictionary lookup with a live `CFString` key.
+            let enabled = unsafe { entry.get_raw(enabled_key.as_type_ref()) }
+                // SAFETY: Borrowed from `entry` and validated as `CFBoolean`.
+                .and_then(|v| unsafe { cf_cast_ref::<CFBoolean>(v, bool_ty) })
+                .map(CFBoolean::value);
+            // SAFETY: Property-list dictionary lookup with a live `CFString` key.
+            let parameters = unsafe { entry.get_raw(value_key.as_type_ref()) }
+                // SAFETY: Borrowed from `entry` and validated as `CFDictionary`.
+                .and_then(|v| unsafe { cf_cast_ref::<CFDictionary>(v, dict_ty) })
+                // SAFETY: Property-list dictionary lookup with a live `CFString` key.
+                .and_then(|value| unsafe { value.get_raw(params_key.as_type_ref()) })
+                // SAFETY: Borrowed from `value` and validated as `CFArray`.
+                .and_then(|p| unsafe { cf_cast_ref::<CFArray>(p, arr_ty) });
+            let at = |i| {
+                parameters?
+                    .get_raw(i)
+                    // SAFETY: `parameters` entries are borrowed and validated as `CFNumber`.
+                    .and_then(|v| unsafe { cf_cast_ref::<CFNumber>(v, num_ty) })
+                    .and_then(CFNumber::to_i64)
+            };
+            Some((id, remap(enabled, at(1), at(2))?))
+        })
+        .collect()
 }
 
 /// A remap entry's chord: None (unassigned) when disabled or its key code is 65535; no remap

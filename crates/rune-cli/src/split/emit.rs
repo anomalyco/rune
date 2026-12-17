@@ -491,6 +491,15 @@ fn rewrite_body_ops(
         .into_iter_with_offsets()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| error_fmt(format_args!("failed to decode operators: {err}")))?;
+    let locals_len = ops_range.start - body_start_in_file;
+    for d in deferred {
+        if d.offset < locals_len {
+            return Err(error_fmt(format_args!(
+                "deferred FunctionOffset relocation at body offset {} falls inside locals header (length {locals_len})",
+                d.offset
+            )));
+        }
+    }
     let mut remapped_deferred = Vec::with_capacity(deferred.len());
 
     for idx in 0..ops.len() {
@@ -501,11 +510,14 @@ fn rewrite_body_ops(
         let out_pos = out.len();
 
         for d in deferred {
-            if rel_start <= d.offset && d.offset < rel_end {
-                remapped_deferred.push(DeferredFuncOffsetPatch {
-                    offset: out_pos + (d.offset - rel_start),
-                    ..*d
-                });
+            let width = if d.is_64 { 8usize } else { 4usize };
+            if rel_start <= d.offset && d.offset.checked_add(width).is_some_and(|e| e <= rel_end) {
+                let offset = out_pos.checked_add(d.offset - rel_start).ok_or_else(|| {
+                    error_fmt(format_args!(
+                        "remapped deferred FunctionOffset offset overflows usize at {out_pos}"
+                    ))
+                })?;
+                remapped_deferred.push(DeferredFuncOffsetPatch { offset, ..*d });
             }
         }
 
@@ -518,6 +530,13 @@ fn rewrite_body_ops(
         } else {
             emit_remapped_or_raw_op(op, &patched_body[rel_start..rel_end], maps, out)?;
         }
+    }
+    if remapped_deferred.len() != deferred.len() {
+        return Err(error_fmt(format_args!(
+            "deferred FunctionOffset relocation does not lie within a single instruction (remapped {} of {})",
+            remapped_deferred.len(),
+            deferred.len()
+        )));
     }
     Ok(remapped_deferred)
 }

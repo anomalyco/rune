@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex};
 
 mod matching;
 
-use parley::{FontFamilyName, Layout};
+use crate::fonts::css::FontFamilyName;
 use rune_core::tok::TextStyle;
 
-use crate::{Ink, Span, TextSystem};
+use crate::{Span, TextSystem};
 
 use matching::collect_matching_urls;
 
@@ -592,7 +592,7 @@ impl TextSystem {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn request_on_demand_fonts(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &crate::BrokenParagraph,
         text: &str,
         style: TextStyle,
         spans: &[Span],

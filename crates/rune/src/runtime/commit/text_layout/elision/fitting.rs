@@ -1,6 +1,7 @@
 //! Fits single-line truncation and multi-line clamping to the available width.
 
-use super::super::{Ink, Layout, Rc, TextSpec, TextSystem, line_alignment};
+use crate::text::BrokenParagraph;
+use super::super::{Rc, TextSpec, TextSystem, line_alignment};
 use super::bounded;
 use super::{
     CutScratch, Elision, cut_bounds, has_pill_overlap, last_line_width,
@@ -26,7 +27,7 @@ fn pill_end_after(pills: &[crate::text::PillChip], at: usize, len: usize) -> usi
     if i < pills.len() && (pills[i].start as usize) < at { (pills[i].end as usize).min(len) } else { at }
 }
 
-fn first_line_width(l: &Layout<Ink>) -> f32 {
+fn first_line_width(l: &BrokenParagraph) -> f32 {
     l.get(0).map_or(l.full_width(), |line| line.metrics().indent + line.metrics().advance)
 }
 
@@ -39,9 +40,9 @@ fn end_truncated<M>(
     ellipsis_len: usize,
     max_w: f32,
     make: &mut M,
-) -> Option<(Rc<Layout<Ink>>, Elision)>
+) -> Option<(Rc<BrokenParagraph>, Elision)>
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let n = bounds.len() - 1;
     if max_w > 0.0 && n <= 1 {
@@ -51,7 +52,7 @@ where
         while head > 0 && blank(head - 1) { head -= 1; }
         Elision::new(bounds[head], content.len(), ellipsis_len)
     };
-    let fits = |l: &Layout<Ink>| first_line_width(l) <= max_w + 0.5;
+    let fits = |l: &BrokenParagraph| first_line_width(l) <= max_w + 0.5;
     let (lo, best) = search_elision(text, 0, n.saturating_sub(1), None, &cut, make, &fits);
     let pair = match best {
         Some((k, l, e)) if k == lo => (l, e),
@@ -75,12 +76,12 @@ where
 /// fixed tail) in a non-zero box, the first grapheme is clipped rather than replaced by an
 /// ellipsis (CSS Overflow 3 / Blink), returning `None` for a single-grapheme string so the caller
 /// keeps and clips it as-is.
-pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32) -> Option<(Rc<Layout<Ink>>, Elision)> {
+pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32) -> Option<(Rc<BrokenParagraph>, Elision)> {
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
     let ellipsis_len = ellipsis.len();
     let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
-    let keys = spec_elide_keys(spec, content, scale, 0, spec.elide() as usize, max_w, parley::Alignment::Start);
+    let keys = spec_elide_keys(spec, content, scale, 0, spec.elide() as usize, max_w, crate::text::Alignment::Start);
     if let Some((_, key)) = keys
         && let Some(hit) = text.get_elision(key)
     {
@@ -92,7 +93,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, cont
     let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
     let mut scratch = CutScratch::new(spec, content.len(), ellipsis_len);
     let input = spec.as_text_input_for(content, scale, false);
-    let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, None, parley::Alignment::Start);
+    let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, None, crate::text::Alignment::Start);
     let (layout, e) = if spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0) {
         end_truncated(text, content, &bounds, &blank, ellipsis_len, max_w, &mut make)?
     } else if let Some(tail_g) = tail_graphemes {
@@ -110,7 +111,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, cont
                     while head > 0 && blank(head - 1) { head -= 1; }
                     Elision::new(bounds[head], tail_b, ellipsis_len)
                 };
-                let fits = |l: &Layout<Ink>| first_line_width(l) <= max_w + 0.5;
+                let fits = |l: &BrokenParagraph| first_line_width(l) <= max_w + 0.5;
                 let (lo, best) = search_elision(text, 0, tail_idx - 1, Some((0, l0, e0)), &cut, &mut make, &fits);
                 match best {
                     Some((k, l, e)) if k == lo => (l, e),
@@ -133,7 +134,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, cont
             while tail < n && blank(tail) { tail += 1; }
             Elision::new(bounds[head], bounds[tail], ellipsis_len)
         };
-        let fits = |l: &Layout<Ink>| first_line_width(l) <= max_w + 0.5;
+        let fits = |l: &BrokenParagraph| first_line_width(l) <= max_w + 0.5;
         let (lo, best) = search_elision(text, 0, n, None, &cut, &mut make, &fits);
         match best {
             Some((k, l, e)) if k == lo => (l, e),
@@ -154,7 +155,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, cont
     Some((layout, e))
 }
 
-fn all_lines_fit(l: &Layout<Ink>, lines: usize, max_w: f32) -> bool {
+fn all_lines_fit(l: &BrokenParagraph, lines: usize, max_w: f32) -> bool {
     l.len() <= lines
         && l.lines().all(|line| {
             let m = line.metrics();
@@ -163,7 +164,7 @@ fn all_lines_fit(l: &Layout<Ink>, lines: usize, max_w: f32) -> bool {
         })
 }
 
-type ElisionBest = (usize, Rc<Layout<Ink>>, Elision);
+type ElisionBest = (usize, Rc<BrokenParagraph>, Elision);
 
 fn search_elision<C, M, F>(
     text: &mut TextSystem,
@@ -176,8 +177,8 @@ fn search_elision<C, M, F>(
 ) -> (usize, Option<ElisionBest>)
 where
     C: Fn(usize) -> Elision,
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
-    F: Fn(&Layout<Ink>) -> bool,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
+    F: Fn(&BrokenParagraph) -> bool,
 {
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
@@ -198,15 +199,15 @@ fn clamp_end<M>(
     text: &mut TextSystem,
     content: &str,
     pills: &[crate::text::PillChip],
-    full: &Layout<Ink>,
+    full: &BrokenParagraph,
     probe_end: usize,
     lines: usize,
     max_w: f32,
     ellipsis_len: usize,
     make: &mut M,
-) -> Option<(Rc<Layout<Ink>>, Elision)>
+) -> Option<(Rc<BrokenParagraph>, Elision)>
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let limit = probe_end.min(content.len());
     // The cut falls in the last shown line or the next, whose first word may fill the last.
@@ -220,7 +221,7 @@ where
         let head = if k == 0 { floor + content[floor..start].trim_end().len() } else { bounds[k] };
         Elision::new(head, content.len(), ellipsis_len)
     };
-    let fits = |l: &Layout<Ink>| l.len() <= lines && last_line_width(l, lines) <= max_w + 0.5;
+    let fits = |l: &BrokenParagraph| l.len() <= lines && last_line_width(l, lines) <= max_w + 0.5;
     let (lo, best) = search_elision(text, 0, bounds.len() - 1, None, &cut, make, &fits);
     Some(match best {
         Some((k, l, e)) if k == lo => (l, e),
@@ -237,10 +238,10 @@ fn finish_elision<C, M>(
     best: Option<ElisionBest>,
     cut: &C,
     make: &mut M,
-) -> (Rc<Layout<Ink>>, Elision)
+) -> (Rc<BrokenParagraph>, Elision)
 where
     C: Fn(usize) -> Elision,
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     match best {
         Some((k, l, e)) if k == lo => (l, e),
@@ -257,7 +258,7 @@ fn clamp_middle_tail<M>(
     spec: &TextSpec,
     content: &str,
     pills: &[crate::text::PillChip],
-    full: &Layout<Ink>,
+    full: &BrokenParagraph,
     probe_end: usize,
     scale: f32,
     lines: usize,
@@ -265,9 +266,9 @@ fn clamp_middle_tail<M>(
     ellipsis: &str,
     tail_g: usize,
     make: &mut M,
-) -> Option<(Rc<Layout<Ink>>, Elision)>
+) -> Option<(Rc<BrokenParagraph>, Elision)>
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let ellipsis_len = ellipsis.len();
     let Some(tail_b) = bounded::find_tail_grapheme_offset(content, tail_g, spec, pills) else {
@@ -275,7 +276,7 @@ where
     };
     let e0 = Elision::new(0, tail_b, ellipsis_len);
     let l0 = make(text, e0);
-    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let fits = |l: &BrokenParagraph| all_lines_fit(l, lines, max_w);
     if !fits(&l0) {
         return clamp_end(text, content, pills, full, probe_end, lines, max_w, ellipsis_len, make);
     }
@@ -347,12 +348,12 @@ fn clamp_head<M>(
     max_w: f32,
     ellipsis: &str,
     make: &mut M,
-) -> (Rc<Layout<Ink>>, Elision)
+) -> (Rc<BrokenParagraph>, Elision)
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let ellipsis_len = ellipsis.len();
-    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let fits = |l: &BrokenParagraph| all_lines_fit(l, lines, max_w);
     let mut budget = bounded::initial_byte_budget(spec, scale, max_w, lines);
     let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
     let bounds = loop {
@@ -426,9 +427,9 @@ fn clamp_middle_full<M>(
     max_w: f32,
     ellipsis_len: usize,
     make: &mut M,
-) -> (Rc<Layout<Ink>>, Elision)
+) -> (Rc<BrokenParagraph>, Elision)
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let bounds = cut_bounds(content, 0, content.len(), pills);
     let n = bounds.len() - 1;
@@ -440,7 +441,7 @@ where
         while tail < n && blank(tail) { tail += 1; }
         Elision::new(bounds[head], bounds[tail], ellipsis_len)
     };
-    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let fits = |l: &BrokenParagraph| all_lines_fit(l, lines, max_w);
     let hi_max = n.saturating_sub(1);
     let (mut lo, mut best) = search_elision(text, 0, hi_max, None, &cut, make, &fits);
     // Joining head + ellipsis + tail before reaching a whitespace break can form one
@@ -487,16 +488,16 @@ fn clamp_middle_even<M>(
     max_w: f32,
     ellipsis: &str,
     make: &mut M,
-) -> (Rc<Layout<Ink>>, Elision)
+) -> (Rc<BrokenParagraph>, Elision)
 where
-    M: FnMut(&mut TextSystem, Elision) -> Rc<Layout<Ink>>,
+    M: FnMut(&mut TextSystem, Elision) -> Rc<BrokenParagraph>,
 {
     let ellipsis_len = ellipsis.len();
     let init = bounded::initial_byte_budget(spec, scale, max_w, lines);
     let mut head_budget = init;
     let mut tail_budget = init;
     let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
-    let fits = |l: &Layout<Ink>| all_lines_fit(l, lines, max_w);
+    let fits = |l: &BrokenParagraph| all_lines_fit(l, lines, max_w);
     loop {
         if head_budget.saturating_add(tail_budget) >= content.len() {
             return clamp_middle_full(text, content, pills, lines, max_w, ellipsis_len, make);
@@ -567,7 +568,7 @@ where
 /// graphemes as fit within `max_w`, a word that wraps or overflows included. None when `full`
 /// (the uncut layout) already fits. Whitespace and line breaks beside the ellipsis are dropped
 /// (except an explicit tail preserved by `El::elide_middle_with`).
-pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32, full: &Layout<Ink>) -> Option<(Rc<Layout<Ink>>, Elision)> {
+pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, content: &str, scale: f32, max_w: f32, full: &BrokenParagraph) -> Option<(Rc<BrokenParagraph>, Elision)> {
     clamped_with_limit(text, spec, content, scale, max_w, full, content.len())
 }
 
@@ -578,9 +579,9 @@ pub(super) fn clamped_with_limit(
     content: &str,
     scale: f32,
     max_w: f32,
-    full: &Layout<Ink>,
+    full: &BrokenParagraph,
     probe_end: usize,
-) -> Option<(Rc<Layout<Ink>>, Elision)> {
+) -> Option<(Rc<BrokenParagraph>, Elision)> {
     let lines = spec.max_lines as usize;
     let mt = spec_middle_options(spec);
     let ellipsis = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);

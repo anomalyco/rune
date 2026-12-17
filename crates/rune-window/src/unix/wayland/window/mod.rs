@@ -14,14 +14,15 @@ use raw_window_handle::{
     DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle,
     WaylandWindowHandle, WindowHandle,
 };
-use wayland_client::{Connection, Proxy};
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
-use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
-use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+use rune_core::linux_wayland::{Connection, Proxy};
+use rune_core::linux_wayland::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
+use rune_core::linux_wayland::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode as ZxdgDecoMode;
+use rune_core::linux_wayland::protocol::wl_surface::WlSurface;
+use rune_core::linux_wayland::xdg::shell::client::xdg_toplevel::{ResizeEdge, XdgToplevel};
 
-use crate::backend::{PlatformWindow, PlatformWindowHandle};
+use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
-use crate::dpi::{LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::{MonitorHandle, MonitorNativeId};
@@ -34,9 +35,21 @@ use crate::window::{
 use super::output::OutputInfo;
 use super::state::ActivationTokenData;
 use super::{logical_to_physical_rounded, make_window_id};
-use self::configure::{XdgWindowStates, position_within_surface};
+use self::configure::{XdgWindowStates, accept_requested_inner_size, position_within_surface};
 
 static ACTIVATION_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// Validates that `child` and `parent` belong to the exact same live `wl_display` connection
+/// and are distinct windows before marshalling `xdg_toplevel.set_parent`.
+#[inline]
+pub(crate) const fn can_set_wayland_parent(
+    child_display: usize,
+    child_id: WindowId,
+    parent_display: usize,
+    parent_id: WindowId,
+) -> bool {
+    child_display != 0 && child_display == parent_display && child_id.0 != parent_id.0
+}
 
 /// Public Wayland window handle wrapped by [`crate::window::Window`].
 pub struct WaylandWindow {
@@ -61,6 +74,53 @@ impl WaylandWindow {
         let window_id = make_window_id(&state.lock().unwrap().wl_surface);
         Self { window_id, state, conn, monitors, closed, redraw_requested, wake_pipe }
     }
+
+    pub(crate) fn wayland_display_ptr(&self) -> Option<NonNull<c_void>> {
+        NonNull::new(self.conn.backend().display_ptr().cast())
+    }
+
+    pub(crate) fn wayland_surface_ptr(&self) -> Option<NonNull<c_void>> {
+        let guard = self.state.lock().unwrap();
+        NonNull::new(guard.wl_surface.id().as_ptr().cast())
+    }
+
+    pub(crate) fn wayland_surface_protocol_id(&self) -> u32 {
+        self.state.lock().unwrap().wl_surface.id().protocol_id()
+    }
+
+    pub(crate) fn wayland_connection(&self) -> Connection {
+        self.conn.clone()
+    }
+
+    pub(crate) fn wayland_surface(&self) -> WlSurface {
+        self.state.lock().unwrap().wl_surface.clone()
+    }
+
+    pub(crate) fn wayland_toplevel(&self) -> XdgToplevel {
+        self.state.lock().unwrap().xdg_toplevel.clone()
+    }
+
+    pub(crate) fn has_server_decorations(&self) -> bool {
+        self.state.lock().unwrap().decoration.is_some()
+    }
+
+    pub(crate) fn set_wayland_parent(&self, parent: Option<&WaylandWindow>) -> bool {
+        let parent_toplevel = match parent {
+            Some(p) => {
+                let child_disp = self.conn.backend().display_ptr() as usize;
+                let parent_disp = p.conn.backend().display_ptr() as usize;
+                if !can_set_wayland_parent(child_disp, self.window_id, parent_disp, p.window_id) {
+                    return false;
+                }
+                Some(p.state.lock().unwrap().xdg_toplevel.clone())
+            }
+            None => None,
+        };
+        let guard = self.state.lock().unwrap();
+        guard.xdg_toplevel.set_parent(parent_toplevel.as_ref());
+        self.conn.flush().ok();
+        true
+    }
 }
 
 impl Drop for WaylandWindow {
@@ -70,7 +130,7 @@ impl Drop for WaylandWindow {
     }
 }
 
-impl PlatformWindowHandle for WaylandWindow {
+impl WindowBackend for WaylandWindow {
     #[allow(unsafe_code)]
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let ptr = {
@@ -91,9 +151,6 @@ impl PlatformWindowHandle for WaylandWindow {
         // SAFETY: `self.conn` keeps the `wl_display*` alive while `&self` is borrowed.
         Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
-}
-
-impl PlatformWindow for WaylandWindow {
     fn id(&self) -> WindowId {
         self.window_id
     }
@@ -128,10 +185,29 @@ impl PlatformWindow for WaylandWindow {
 
     fn request_inner_size(&self, size: Size) -> Option<PhysicalSize<u32>> {
         let mut st = self.state.lock().unwrap();
-        let logical = size.to_logical::<u32>(st.scale_factor);
-        let logical = LogicalSize::new(logical.width.max(1), logical.height.max(1));
+        let (floating_target, accepted) = accept_requested_inner_size(
+            size.to_logical::<u32>(st.scale_factor),
+            st.initial_configure_done,
+            st.last_configure,
+            st.configured_resize_size,
+            st.resizable,
+            st.min_inner_size,
+            st.max_inner_size,
+        );
+        st.floating_size = floating_target;
+        let Some(logical) = accepted else {
+            return Some(logical_to_physical_rounded(st.size, st.scale_factor));
+        };
         st.size = logical;
-        st.xdg_surface.set_window_geometry(0, 0, logical.width as i32, logical.height as i32);
+        if !st.resizable {
+            st.sync_size_constraints();
+        }
+        if !st.initial_configure_done {
+            st.reload_opaque_region();
+            st.conn.flush().ok();
+            return None;
+        }
+        st.apply_window_geometry();
         st.apply_viewport();
         st.reload_opaque_region();
         let phys = logical_to_physical_rounded(logical, st.scale_factor);
@@ -148,15 +224,17 @@ impl PlatformWindow for WaylandWindow {
     fn set_min_inner_size(&self, min_size: Option<Size>) {
         let mut st = self.state.lock().unwrap();
         st.min_inner_size = min_size.map(|s| s.to_logical::<u32>(st.scale_factor));
-        st.apply_size_constraints();
-        st.conn.flush().ok();
+        if st.sync_size_constraints() {
+            st.conn.flush().ok();
+        }
     }
 
     fn set_max_inner_size(&self, max_size: Option<Size>) {
         let mut st = self.state.lock().unwrap();
         st.max_inner_size = max_size.map(|s| s.to_logical::<u32>(st.scale_factor));
-        st.apply_size_constraints();
-        st.conn.flush().ok();
+        if st.sync_size_constraints() {
+            st.conn.flush().ok();
+        }
     }
 
     fn set_title(&self, title: &str) {
@@ -189,8 +267,9 @@ impl PlatformWindow for WaylandWindow {
         let mut st = self.state.lock().unwrap();
         if st.resizable != resizable {
             st.resizable = resizable;
-            st.apply_size_constraints();
-            st.conn.flush().ok();
+            if st.sync_size_constraints() {
+                st.conn.flush().ok();
+            }
         }
     }
 
@@ -307,6 +386,9 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_ime_allowed(&self, allowed: bool) {
         let mut st = self.state.lock().unwrap();
+        if !allowed {
+            st.ime_reset_pending = true;
+        }
         if st.ime_allowed != allowed {
             st.ime_allowed = allowed;
             st.ime_config_dirty = true;
@@ -539,8 +621,10 @@ impl PlatformWindow for WaylandWindow {
     fn primary_monitor(&self) -> Option<MonitorHandle> {
         None
     }
+}
 
-    fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
+impl WaylandWindow {
+    pub(crate) fn request_activation_token(&self) -> Result<AsyncRequestSerial, NotSupportedError> {
         let st = self.state.lock().unwrap();
         let Some(act) = st.xdg_activation.as_ref() else {
             return Err(NotSupportedError::with_reason("xdg_activation_v1 is not supported"));
@@ -554,26 +638,26 @@ impl PlatformWindow for WaylandWindow {
         Ok(serial)
     }
 
-    fn wayland_xdg_toplevel(&self) -> Option<NonNull<c_void>> {
+    pub(crate) fn wayland_xdg_toplevel(&self) -> Option<NonNull<c_void>> {
         let st = self.state.lock().unwrap();
         NonNull::new(st.xdg_toplevel.id().as_ptr().cast())
     }
 
-    fn wayland_xdg_surface(&self) -> Option<NonNull<c_void>> {
+    pub(crate) fn wayland_xdg_surface(&self) -> Option<NonNull<c_void>> {
         let st = self.state.lock().unwrap();
         NonNull::new(st.xdg_surface.id().as_ptr().cast())
     }
 
-    fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
+    pub(crate) fn wayland_window_geometry(&self) -> Option<(i32, i32, u32, u32)> {
         let st = self.state.lock().unwrap();
         Some((0, 0, st.size.width, st.size.height))
     }
 
-    fn wayland_content_corner_radius(&self) -> f32 {
+    pub(crate) fn wayland_content_corner_radius(&self) -> f32 {
         self.state.lock().unwrap().effective_corner_radius()
     }
 
-    fn wayland_set_content_corner_radius(&self, radius: f32) {
+    pub(crate) fn wayland_set_content_corner_radius(&self, radius: f32) {
         let mut st = self.state.lock().unwrap();
         let radius = if radius.is_finite() && radius > 0.0 { radius } else { 0.0 };
         if st.content_corner_radius != radius {
@@ -583,11 +667,11 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn wayland_has_client_side_frame(&self) -> bool {
+    pub(crate) fn wayland_has_client_side_frame(&self) -> bool {
         false
     }
 
-    fn wayland_wm_state(&self) -> Option<WaylandWmState> {
+    pub(crate) fn wayland_wm_state(&self) -> Option<WaylandWmState> {
         let st = self.state.lock().unwrap();
         let version = st.xdg_toplevel.version();
         st.last_configure.map(|c| c.wm_state(version))

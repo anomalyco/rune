@@ -314,7 +314,7 @@ fn platform_cached() -> f32 { DEFAULT }
 // ── Windows ───────────────────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
-pub(crate) fn attach_windows_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+pub(crate) fn attach_windows_ui_settings(settings: &crate::platform::win32::win_com::ui_settings::UISettings) {
     win::attach_ui_settings(settings);
 }
 
@@ -403,7 +403,7 @@ unsafe fn gnome_text_scaling_factor() -> Option<f32> {
             c"text-scaling-factor",
             |gio, settings, key| {
                 let get = gio
-                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> f64>(b"g_settings_get_double\0")
+                    .get::<unsafe extern "C" fn(*mut c_void, *const c_char) -> f64>(c"g_settings_get_double")
                     .ok()?;
                 from_f64(get(settings, key))
             },

@@ -15,6 +15,7 @@ mod backend;
 mod content;
 mod effects;
 mod input;
+mod motion;
 mod runtime;
 #[cfg(x11)]
 mod unix;
@@ -39,6 +40,9 @@ pub(crate) use backend::{BackendEvent, BackendKeyEvent, BackendOpenRequest, Popu
 use unix::UnixDesktopBackend;
 use content::PopupContent;
 use input::HostPointerFocus;
+use motion::PopupClock;
+#[cfg(test)]
+pub(crate) use motion::PopupMotionState;
 
 use super::actions::PopupActionQueue;
 use super::machine::{
@@ -152,6 +156,7 @@ pub struct PopupHost {
     actions: Option<PopupActionQueue>,
     pointer_focus: HostPointerFocus,
     retry: FrameRetryState,
+    clock: PopupClock,
     pending_parent_focus_restore: bool,
     backend: HostBackend,
     _not_send_sync: PhantomData<*const ()>,
@@ -206,6 +211,16 @@ impl PopupHost {
         Self::from_backend(HostBackend::Mock(backend))
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_mock_backend_and_clock(
+        backend: Box<dyn PopupBackend>,
+        clock: Rc<std::cell::Cell<crate::time::Instant>>,
+    ) -> Self {
+        let mut host = Self::from_backend(HostBackend::Mock(backend));
+        host.clock = PopupClock::Pinned(clock);
+        host
+    }
+
     fn from_backend(backend: HostBackend) -> Self {
         Self {
             parent: None,
@@ -222,6 +237,7 @@ impl PopupHost {
             actions: None,
             pointer_focus: HostPointerFocus::Outside,
             retry: FrameRetryState::Idle,
+            clock: PopupClock::System,
             pending_parent_focus_restore: false,
             backend,
             _not_send_sync: PhantomData,
@@ -601,8 +617,9 @@ impl PopupHost {
     /// swapchain acquire miss defers before a frame callback is armed,
     /// [`Self::has_pending_frames`] remains `true` so the host loop can schedule a retry turn.
     pub fn poll_events(&mut self) -> Vec<PopupNotification> {
-        let deferred = self.drain_backend_events();
-        self.flush_dirty_popups(&deferred);
+        let now = self.clock.now();
+        let deferred = self.drain_backend_events(now);
+        self.flush_dirty_popups(&deferred, now);
         if !self.has_retryable_frames() {
             self.reset_frame_retry();
         }
@@ -688,13 +705,33 @@ impl PopupHost {
     }
 
     fn step_popup(&mut self, id: PopupId, event: PopupEvent) {
-        let effects = self.step_state_only(id, event);
-        self.apply_effects(id, effects, None);
+        let now = self.clock.now();
+        self.step_popup_at(id, event, now);
     }
 
-    fn step_popup_tracking(&mut self, id: PopupId, event: PopupEvent, deferred: &mut Vec<PopupId>) {
+    fn step_popup_at(&mut self, id: PopupId, event: PopupEvent, now: crate::time::Instant) {
         let effects = self.step_state_only(id, event);
-        self.apply_effects(id, effects, Some(deferred));
+        self.apply_effects(id, effects, None, now);
+    }
+
+    fn step_popup_tracking(
+        &mut self,
+        id: PopupId,
+        event: PopupEvent,
+        deferred: &mut Vec<PopupId>,
+        now: crate::time::Instant,
+    ) {
+        let effects = self.step_state_only(id, event);
+        self.apply_effects(id, effects, Some(deferred), now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn content_motion_state(&self, id: PopupId) -> Option<PopupMotionState> {
+        self.entries
+            .get(&id)?
+            .content
+            .as_deref()
+            .map(PopupContent::motion_state)
     }
 }
 

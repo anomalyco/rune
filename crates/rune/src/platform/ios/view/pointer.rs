@@ -18,14 +18,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, NSObject, Sel};
-use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use objc2_foundation::NSString;
+use rune_objc::{
+    AnyObject, BOOL, CGFloat, CGPoint, CGRect, CGSize, Class, NO, NSString, Retained, Sel, class,
+    from_objc_bool, ivar_ptr_mut, lookup_class, msg_send, msg_send_super, sel,
+};
 
 use crate::platform::ios::display_link::WakeSlot;
-use crate::platform::ios::host::objc::rune_subclass;
+use crate::platform::ios::host::objc::{
+    add_boxed_ivars_slot, add_method, alloc_init_with_ivars, dealloc_boxed_ivars, lookup_protocol,
+    read_boxed_ivars, read_nsstring_if_kind, responds_to, rune_subclass,
+};
 use crate::platform::ios::hover::{
     self, HoverGestureAction, PointerStyleKind, RawUiHoverTelemetry,
 };
@@ -48,37 +50,55 @@ struct HoverTargetIvars {
     slot: Arc<WakeSlot>,
 }
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "RuneIosHoverTarget"]
-    #[ivars = HoverTargetIvars]
-    struct HoverTarget;
-
-    impl HoverTarget {
-        #[unsafe(method(handleHover:))]
-        fn handle_hover(&self, recognizer: *mut AnyObject) {
-            let caught = catch_unwind(AssertUnwindSafe(|| {
-                self.handle_hover_inner(recognizer);
-            }));
-            if caught.is_err() {
-                eprintln!("rune: RuneIosHoverTarget handleHover: panicked");
-            }
+extern "C-unwind" fn hover_target_handle(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    recognizer: *mut AnyObject,
+) {
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `this` is a live `RuneIosHoverTarget` on UIKit's main thread.
+        if let Some(ivars) = unsafe { read_boxed_ivars::<HoverTargetIvars>(this) } {
+            ivars.handle_hover_inner(recognizer);
         }
+    }));
+    if caught.is_err() {
+        eprintln!("rune: RuneIosHoverTarget handleHover: panicked");
     }
-);
+}
 
-impl HoverTarget {
-    fn new(slot: Arc<WakeSlot>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(HoverTargetIvars { slot });
-        // SAFETY: `NSObject`'s `init` initializes a freshly allocated instance.
-        unsafe { msg_send![super(this), init] }
-    }
+fn hover_target_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    rune_subclass(&CLASS, c"RuneIosHoverTarget", c"NSObject", |builder| {
+        add_boxed_ivars_slot(builder);
+        // SAFETY: method signatures match UIKit gesture target-action and `NSObject.dealloc`.
+        unsafe {
+            add_method!(
+                builder,
+                sel!(handleHover:),
+                c"v@:@",
+                hover_target_handle => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject)
+            );
+            add_method!(
+                builder,
+                sel!(dealloc),
+                c"v@:",
+                dealloc_boxed_ivars::<HoverTargetIvars> => unsafe extern "C-unwind" fn(*mut AnyObject, Sel)
+            );
+        }
+    })
+}
 
+fn new_hover_target(slot: Arc<WakeSlot>) -> Option<Retained<AnyObject>> {
+    // SAFETY: `hover_target_class` registers `IVARS_SLOT` and `dealloc_boxed_ivars`.
+    unsafe { alloc_init_with_ivars(hover_target_class(), HoverTargetIvars { slot }) }
+}
+
+impl HoverTargetIvars {
     fn handle_hover_inner(&self, recognizer: *mut AnyObject) {
         if recognizer.is_null() {
             return;
         }
-        let Some(view) = self.ivars().slot.upgrade() else {
+        let Some(view) = self.slot.upgrade() else {
             return;
         };
         // SAFETY: UIKit invokes gesture targets on the main thread with a live recognizer.
@@ -90,33 +110,36 @@ impl HoverTarget {
                 unsafe { step_view_retained(&view, Event::HoverLeave) };
             }
             Some(HoverGestureAction::Move) => {
-                let view_ptr = Retained::as_ptr(&view).cast_mut();
+                let view_ptr = view.as_ptr();
                 // SAFETY: `recognizer` and `view_ptr` are live main-thread UIKit objects.
                 let point: CGPoint =
                     unsafe { msg_send![recognizer, locationInView: view_ptr] };
-                let has_z: bool =
-                    unsafe { msg_send![recognizer, respondsToSelector: sel!(zOffset)] };
+                // SAFETY: `recognizer` is a live main-thread `UIHoverGestureRecognizer *`.
+                let has_z = unsafe { responds_to(recognizer, sel!(zOffset)) };
                 let z_offset = has_z.then(|| {
+                    // SAFETY: selector verified above on live main-thread `recognizer`.
                     let z: CGFloat = unsafe { msg_send![recognizer, zOffset] };
                     z
                 });
-                let has_alt: bool =
-                    unsafe { msg_send![recognizer, respondsToSelector: sel!(altitudeAngle)] };
+                // SAFETY: `recognizer` is a live main-thread `UIHoverGestureRecognizer *`.
+                let has_alt = unsafe { responds_to(recognizer, sel!(altitudeAngle)) };
                 let altitude_rad = has_alt.then(|| {
+                    // SAFETY: selector verified above on live main-thread `recognizer`.
                     let a: CGFloat = unsafe { msg_send![recognizer, altitudeAngle] };
                     a
                 });
-                let has_az: bool = unsafe {
-                    msg_send![recognizer, respondsToSelector: sel!(azimuthAngleInView:)]
-                };
+                // SAFETY: `recognizer` is a live main-thread `UIHoverGestureRecognizer *`.
+                let has_az = unsafe { responds_to(recognizer, sel!(azimuthAngleInView:)) };
                 let azimuth_rad = has_az.then(|| {
+                    // SAFETY: selector verified above on live main-thread `recognizer` and `view_ptr`.
                     let az: CGFloat =
                         unsafe { msg_send![recognizer, azimuthAngleInView: view_ptr] };
                     az
                 });
-                let has_roll: bool =
-                    unsafe { msg_send![recognizer, respondsToSelector: sel!(rollAngle)] };
+                // SAFETY: `recognizer` is a live main-thread `UIHoverGestureRecognizer *`.
+                let has_roll = unsafe { responds_to(recognizer, sel!(rollAngle)) };
                 let roll_rad = has_roll.then(|| {
+                    // SAFETY: selector verified above on live main-thread `recognizer`.
                     let r: CGFloat = unsafe { msg_send![recognizer, rollAngle] };
                     r
                 });
@@ -152,51 +175,40 @@ struct PointerDelegateState {
     regions: RefCell<hover::PointerRegionRing>,
 }
 
-fn pointer_delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+fn pointer_delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     rune_subclass(&CLASS, c"RuneIosPointerDelegate", c"NSObject", |builder| {
-        builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR);
-        if let Some(proto) = AnyProtocol::get(c"UIPointerInteractionDelegate") {
-            if !builder.add_protocol(proto) {
-                // Protocol already conformed on this class.
-            }
+        if let Some(proto) = lookup_protocol(c"UIPointerInteractionDelegate") {
+            let _ = builder.add_protocol(proto);
         }
-        // SAFETY: method encodings and signatures match `UIPointerInteractionDelegate` ABI.
+        // SAFETY: ivar and method encodings match `UIPointerInteractionDelegate` ABI.
         unsafe {
-            builder.add_method(
-                sel!(pointerInteraction:regionForRequest:defaultRegion:),
-                pi_region_for_request
-                    as extern "C" fn(
-                        *mut AnyObject,
-                        Sel,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                        *mut AnyObject,
-                    ) -> *mut AnyObject,
-            );
-            builder.add_method(
-                sel!(pointerInteraction:styleForRegion:),
-                pi_style_for_region
-                    as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject,
-            );
-            builder.add_method(sel!(dealloc), pi_dealloc as extern "C" fn(*mut AnyObject, Sel));
+            builder.add_ivar::<*mut c_void>(DELEGATE_STATE_IVAR, c"^v");
+            add_method!(builder, sel!(pointerInteraction:regionForRequest:defaultRegion:), c"@@:@@@", pi_region_for_request => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject) -> *mut AnyObject);
+            add_method!(builder, sel!(pointerInteraction:styleForRegion:), c"@@:@@", pi_style_for_region => extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) -> *mut AnyObject);
+            add_method!(builder, sel!(dealloc), c"v@:", pi_dealloc => extern "C-unwind" fn(*mut AnyObject, Sel));
         }
     })
 }
 
 unsafe fn state_ptr(obj: &AnyObject) -> *mut PointerDelegateState {
-    let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) else {
+    // SAFETY: `_runePointerState` was registered as `*mut c_void` on `RuneIosPointerDelegate`.
+    let Some(slot) =
+        (unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) })
+    else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runePointerState` was registered as `*mut c_void` on `RuneIosPointerDelegate`.
-    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(obj).read() };
-    raw.cast::<PointerDelegateState>()
+    // SAFETY: `slot` points to the initialized `*mut c_void` ivar.
+    unsafe { slot.read() }.cast::<PointerDelegateState>()
 }
 
-unsafe fn set_state_ptr(obj: &AnyObject, ptr: *mut PointerDelegateState) {
-    if let Some(ivar) = obj.class().instance_variable(DELEGATE_STATE_IVAR) {
-        // SAFETY: `_runePointerState` was registered as `*mut c_void` on `RuneIosPointerDelegate`.
-        unsafe { ivar.load_ptr::<*mut c_void>(obj).write(ptr.cast::<c_void>()) };
+unsafe fn set_state_ptr(obj: &AnyObject, value: *mut PointerDelegateState) {
+    // SAFETY: `_runePointerState` was registered as `*mut c_void` on `RuneIosPointerDelegate`.
+    if let Some(slot) =
+        unsafe { ivar_ptr_mut::<*mut c_void>(ptr::from_ref(obj).cast_mut(), DELEGATE_STATE_IVAR) }
+    {
+        // SAFETY: `slot` points to the `*mut c_void` ivar.
+        unsafe { slot.write(value.cast::<c_void>()) };
     }
 }
 
@@ -214,7 +226,7 @@ fn to_cg_rect(rect: [f32; 4]) -> CGRect {
     }
 }
 
-extern "C" fn pi_region_for_request(
+extern "C-unwind" fn pi_region_for_request(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -240,7 +252,7 @@ unsafe fn pi_region_for_request_inner(
     // Retain `this` across `query_pointer_target` so a reentrant teardown cannot deallocate
     // `PointerDelegateState` before this callback returns.
     // SAFETY: UIKit invokes `UIPointerInteractionDelegate` on the main thread with a live delegate.
-    let Some(_keep_delegate) = (unsafe { Retained::retain(this) }) else {
+    let Some(_keep_delegate) = (unsafe { Retained::retain_raw(this) }) else {
         return ptr::null_mut();
     };
     // SAFETY: `this` is strongly retained by `_keep_delegate` on the main thread.
@@ -252,8 +264,8 @@ unsafe fn pi_region_for_request_inner(
     let Some(view) = state.slot.upgrade() else {
         return ptr::null_mut();
     };
-    let has_loc: bool = unsafe { msg_send![request, respondsToSelector: sel!(location)] };
-    if !has_loc {
+    // SAFETY: `request` is a live main-thread `UIPointerRegionRequest *`.
+    if !unsafe { responds_to(request, sel!(location)) } {
         return ptr::null_mut();
     }
     let loc: CGPoint = unsafe { msg_send![request, location] };
@@ -268,12 +280,12 @@ unsafe fn pi_region_for_request_inner(
     let Some(rect) = hover::pointer_region_rect(target, location) else {
         return ptr::null_mut();
     };
-    let Some(region_cls) = AnyClass::get(c"UIPointerRegion") else {
+    let Some(region_cls) = lookup_class(c"UIPointerRegion") else {
         return ptr::null_mut();
     };
-    let has_ctor: bool =
+    let has_ctor: BOOL =
         unsafe { msg_send![region_cls, respondsToSelector: sel!(regionWithRect:identifier:)] };
-    if !has_ctor {
+    if !from_objc_bool(has_ctor) {
         return ptr::null_mut();
     }
     let region_id = {
@@ -284,16 +296,17 @@ unsafe fn pi_region_for_request_inner(
     };
     let ident = NSString::from_str(&hover::format_region_identifier(region_id));
     let region: Option<Retained<AnyObject>> = unsafe {
-        msg_send![
+        let raw: *mut AnyObject = msg_send![
             region_cls,
             regionWithRect: to_cg_rect(rect),
-            identifier: &*ident
-        ]
+            identifier: ident.as_objc_ptr()
+        ];
+        Retained::retain_raw(raw)
     };
-    region.map_or(ptr::null_mut(), Retained::autorelease_return)
+    region.map_or(ptr::null_mut(), Retained::autorelease)
 }
 
-extern "C" fn pi_style_for_region(
+extern "C-unwind" fn pi_style_for_region(
     this: *mut AnyObject,
     _cmd: Sel,
     _interaction: *mut AnyObject,
@@ -324,16 +337,14 @@ unsafe fn pi_style_for_region_inner(
     if !state.slot.is_alive() {
         return ptr::null_mut();
     }
-    let has_ident: bool = unsafe { msg_send![region, respondsToSelector: sel!(identifier)] };
-    if !has_ident {
+    // SAFETY: `region` is a live main-thread `UIPointerRegion *`.
+    if !unsafe { responds_to(region, sel!(identifier)) } {
         return ptr::null_mut();
     }
     let ident: *mut AnyObject = unsafe { msg_send![region, identifier] };
     // SAFETY: `region` is live for the duration of this callback; `identifier` is nil or a live
     // `id<NSObject>` retained by `region`.
-    let Some(ident_str) = (unsafe { ident.as_ref() })
-        .and_then(|obj| obj.downcast_ref::<NSString>())
-        .map(ToString::to_string)
+    let Some(ident_str) = (unsafe { ident.as_ref().and_then(|obj| read_nsstring_if_kind(obj)) })
     else {
         return ptr::null_mut();
     };
@@ -351,10 +362,10 @@ unsafe fn pi_style_for_region_inner(
     };
     // SAFETY: main-thread UIKit `UIPointerStyle` / `UIPointerShape` construction.
     let style = unsafe { build_pointer_style(target, location) };
-    style.map_or(ptr::null_mut(), Retained::autorelease_return)
+    style.map_or(ptr::null_mut(), Retained::autorelease)
 }
 
-extern "C" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
+extern "C-unwind" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -374,9 +385,7 @@ extern "C" fn pi_dealloc(this: *mut AnyObject, _cmd: Sel) {
     let super_caught = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `dealloc` finishes with superclass teardown.
         unsafe {
-            if let Some(superclass) = AnyClass::get(c"NSObject") {
-                let () = msg_send![super(&*this, superclass), dealloc];
-            }
+            let () = msg_send_super![this, class!(NSObject), dealloc];
         }
     }));
     if super_caught.is_err() {
@@ -394,84 +403,100 @@ unsafe fn build_pointer_style(
     target: PointerTarget,
     location: (f32, f32),
 ) -> Option<Retained<AnyObject>> {
-    let style_cls = AnyClass::get(c"UIPointerStyle")?;
+    let style_cls = lookup_class(c"UIPointerStyle")?;
     match hover::pointer_style_for_target(target, location) {
         PointerStyleKind::SystemDefault => None,
         PointerStyleKind::Hidden => {
-            let has_hidden: bool =
+            let has_hidden: BOOL =
                 unsafe { msg_send![style_cls, respondsToSelector: sel!(hiddenPointerStyle)] };
-            if !has_hidden {
+            if !from_objc_bool(has_hidden) {
                 return None;
             }
-            unsafe { msg_send![style_cls, hiddenPointerStyle] }
+            // SAFETY: selector verified above; retains the autoreleased `UIPointerStyle *`.
+            unsafe {
+                let raw: *mut AnyObject = msg_send![style_cls, hiddenPointerStyle];
+                Retained::retain_raw(raw)
+            }
         }
         PointerStyleKind::Beam { preferred_length } => {
-            let shape_cls = AnyClass::get(c"UIPointerShape")?;
-            let has_beam: bool = unsafe {
+            let shape_cls = lookup_class(c"UIPointerShape")?;
+            // SAFETY: `shape_cls` is the loaded `UIPointerShape` class.
+            let has_beam: BOOL = unsafe {
                 msg_send![
                     shape_cls,
                     respondsToSelector: sel!(beamWithPreferredLength:axis:)
                 ]
             };
-            let has_style: bool = unsafe {
+            // SAFETY: `style_cls` is the loaded `UIPointerStyle` class.
+            let has_style: BOOL = unsafe {
                 msg_send![
                     style_cls,
                     respondsToSelector: sel!(styleWithShape:constrainedAxes:)
                 ]
             };
-            if !has_beam || !has_style {
+            if !from_objc_bool(has_beam) || !from_objc_bool(has_style) {
                 return None;
             }
+            // SAFETY: selector verified above; retains the autoreleased `UIPointerShape *`.
             let shape: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     shape_cls,
                     beamWithPreferredLength: preferred_length as CGFloat,
                     axis: UI_AXIS_VERTICAL
-                ]
+                ];
+                Retained::retain_raw(raw)
             };
             let shape = shape?;
+            // SAFETY: selector verified above; retains the autoreleased `UIPointerStyle *`.
             unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     style_cls,
-                    styleWithShape: &*shape,
+                    styleWithShape: shape.as_ptr(),
                     constrainedAxes: UI_AXIS_NEITHER
-                ]
+                ];
+                Retained::retain_raw(raw)
             }
         }
         PointerStyleKind::RoundedRect {
             rect,
             corner_radius,
         } => {
-            let shape_cls = AnyClass::get(c"UIPointerShape")?;
-            let has_rounded: bool = unsafe {
+            let shape_cls = lookup_class(c"UIPointerShape")?;
+            // SAFETY: `shape_cls` is the loaded `UIPointerShape` class.
+            let has_rounded: BOOL = unsafe {
                 msg_send![
                     shape_cls,
                     respondsToSelector: sel!(shapeWithRoundedRect:cornerRadius:)
                 ]
             };
-            let has_style: bool = unsafe {
+            // SAFETY: `style_cls` is the loaded `UIPointerStyle` class.
+            let has_style: BOOL = unsafe {
                 msg_send![
                     style_cls,
                     respondsToSelector: sel!(styleWithShape:constrainedAxes:)
                 ]
             };
-            if !has_rounded || !has_style {
+            if !from_objc_bool(has_rounded) || !from_objc_bool(has_style) {
                 return None;
             }
+            // SAFETY: selector verified above; retains the autoreleased `UIPointerShape *`.
             let shape: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     shape_cls,
                     shapeWithRoundedRect: to_cg_rect(rect),
                     cornerRadius: corner_radius as CGFloat
-                ]
+                ];
+                Retained::retain_raw(raw)
             };
             let shape = shape?;
+            // SAFETY: selector verified above; retains the autoreleased `UIPointerStyle *`.
             unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     style_cls,
-                    styleWithShape: &*shape,
+                    styleWithShape: shape.as_ptr(),
                     constrainedAxes: UI_AXIS_NEITHER
-                ]
+                ];
+                Retained::retain_raw(raw)
             }
         }
     }
@@ -497,7 +522,7 @@ impl PendingPointerUi {
 #[derive(Default)]
 pub(super) struct PointerHost {
     hover_recognizer: Option<Retained<AnyObject>>,
-    hover_target: Option<Retained<HoverTarget>>,
+    hover_target: Option<Retained<AnyObject>>,
     pointer_interaction: Option<Retained<AnyObject>>,
     pointer_delegate: Option<Retained<AnyObject>>,
     last_target: PointerTarget,
@@ -527,33 +552,32 @@ impl PointerHost {
 unsafe fn attach_hover_recognizer(
     view: &AnyObject,
     slot: Arc<WakeSlot>,
-) -> (Option<Retained<AnyObject>>, Option<Retained<HoverTarget>>) {
-    let Some(cls) = AnyClass::get(c"UIHoverGestureRecognizer") else {
+) -> (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) {
+    let Some(cls) = lookup_class(c"UIHoverGestureRecognizer") else {
         return (None, None);
     };
-    let has_add: bool =
-        unsafe { msg_send![view, respondsToSelector: sel!(addGestureRecognizer:)] };
-    if !has_add {
+    // SAFETY: `view` is a live main-thread `RuneView`.
+    if !unsafe { responds_to(ptr::from_ref(view), sel!(addGestureRecognizer:)) } {
         return (None, None);
     }
-    let target = HoverTarget::new(slot);
+    let Some(target) = new_hover_target(slot) else {
+        return (None, None);
+    };
     // SAFETY: `UIHoverGestureRecognizer.alloc.initWithTarget:action:` returns a +1 instance.
     let recognizer: Option<Retained<AnyObject>> = unsafe {
         let alloc: *mut AnyObject = msg_send![cls, alloc];
         let raw: *mut AnyObject =
-            msg_send![alloc, initWithTarget: &*target, action: sel!(handleHover:)];
-        Retained::from_raw(raw)
+            msg_send![alloc, initWithTarget: target.as_ptr(), action: sel!(handleHover:)];
+        Retained::from_retained(raw)
     };
     let Some(recognizer) = recognizer else {
         return (None, None);
     };
     unsafe {
-        let has_cancels: bool =
-            msg_send![&*recognizer, respondsToSelector: sel!(setCancelsTouchesInView:)];
-        if has_cancels {
-            let () = msg_send![&*recognizer, setCancelsTouchesInView: false];
+        if responds_to(recognizer.as_ptr(), sel!(setCancelsTouchesInView:)) {
+            let () = msg_send![&*recognizer, setCancelsTouchesInView: NO];
         }
-        let () = msg_send![view, addGestureRecognizer: &*recognizer];
+        let () = msg_send![view, addGestureRecognizer: recognizer.as_ptr()];
     }
     (Some(recognizer), Some(target))
 }
@@ -562,16 +586,18 @@ unsafe fn attach_pointer_interaction(
     view: &AnyObject,
     slot: Arc<WakeSlot>,
 ) -> (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) {
-    let Some(cls) = AnyClass::get(c"UIPointerInteraction") else {
+    let Some(cls) = lookup_class(c"UIPointerInteraction") else {
         return (None, None);
     };
-    let has_add: bool = unsafe { msg_send![view, respondsToSelector: sel!(addInteraction:)] };
-    if !has_add {
+    // SAFETY: `view` is a live main-thread `RuneView`.
+    if !unsafe { responds_to(ptr::from_ref(view), sel!(addInteraction:)) } {
         return (None, None);
     }
     let del_cls = pointer_delegate_class();
+    // SAFETY: `RuneIosPointerDelegate` inherits `NSObject.new`, returning a +1 instance or nil.
     let raw_del: *mut AnyObject = unsafe { msg_send![del_cls, new] };
-    let Some(delegate) = (unsafe { Retained::from_raw(raw_del) }) else {
+    // SAFETY: `raw_del` is null or a +1 owned instance from `+new`.
+    let Some(delegate) = (unsafe { Retained::from_retained(raw_del) }) else {
         return (None, None);
     };
     let state = Box::into_raw(Box::new(PointerDelegateState {
@@ -584,14 +610,14 @@ unsafe fn attach_pointer_interaction(
     // SAFETY: `UIPointerInteraction.alloc.initWithDelegate:` returns a +1 instance.
     let interaction: Option<Retained<AnyObject>> = unsafe {
         let alloc: *mut AnyObject = msg_send![cls, alloc];
-        let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: &*delegate];
-        Retained::from_raw(raw)
+        let raw: *mut AnyObject = msg_send![alloc, initWithDelegate: delegate.as_ptr()];
+        Retained::from_retained(raw)
     };
     let Some(interaction) = interaction else {
         return (None, None);
     };
     unsafe {
-        let () = msg_send![view, addInteraction: &*interaction];
+        let () = msg_send![view, addInteraction: interaction.as_ptr()];
     }
     (Some(interaction), Some(delegate))
 }
@@ -626,33 +652,25 @@ pub(super) unsafe fn flush_ui(
         let (hover_recognizer, hover_target, pointer_interaction, pointer_delegate) = detached;
         if let Some(recognizer) = hover_recognizer {
             unsafe {
-                if let Some(ref target) = hover_target {
-                    let has_remove_target: bool = msg_send![
+                if let Some(ref target) = hover_target
+                    && responds_to(recognizer.as_ptr(), sel!(removeTarget:action:))
+                {
+                    let () = msg_send![
                         &*recognizer,
-                        respondsToSelector: sel!(removeTarget:action:)
+                        removeTarget: target.as_ptr(),
+                        action: sel!(handleHover:)
                     ];
-                    if has_remove_target {
-                        let () = msg_send![
-                            &*recognizer,
-                            removeTarget: &**target,
-                            action: sel!(handleHover:)
-                        ];
-                    }
                 }
-                let has_remove: bool =
-                    msg_send![view, respondsToSelector: sel!(removeGestureRecognizer:)];
-                if has_remove {
-                    let () = msg_send![view, removeGestureRecognizer: &*recognizer];
+                if responds_to(ptr::from_ref(view), sel!(removeGestureRecognizer:)) {
+                    let () = msg_send![view, removeGestureRecognizer: recognizer.as_ptr()];
                 }
             }
         }
         drop(hover_target);
         if let Some(interaction) = pointer_interaction {
             unsafe {
-                let has_remove: bool =
-                    msg_send![view, respondsToSelector: sel!(removeInteraction:)];
-                if has_remove {
-                    let () = msg_send![view, removeInteraction: &*interaction];
+                if responds_to(ptr::from_ref(view), sel!(removeInteraction:)) {
+                    let () = msg_send![view, removeInteraction: interaction.as_ptr()];
                 }
             }
         }
@@ -686,9 +704,7 @@ pub(super) unsafe fn flush_ui(
     };
     if let Some(interaction) = interaction_to_invalidate {
         unsafe {
-            let has_invalidate: bool =
-                msg_send![&*interaction, respondsToSelector: sel!(invalidate)];
-            if has_invalidate {
+            if responds_to(interaction.as_ptr(), sel!(invalidate)) {
                 let () = msg_send![&*interaction, invalidate];
             }
         }

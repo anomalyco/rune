@@ -242,3 +242,518 @@ fn warm_preedit_cache_does_not_affect_equality_or_hash() {
     assert_eq!(cold, warm, "warming the preedit cache must not change PartialEq");
     assert_eq!(hash_of(&cold), hash_of(&warm), "warming the preedit cache must not change Hash");
 }
+
+fn assert_rich_specs_on_utf8_boundaries(e: &TextEdit, disp: &str) {
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+    let (spans, strikes, links, blocks) = e.rich_display_specs(base, RichStyle::default());
+    assert_eq!(blocks.len(), disp.bytes().filter(|&b| b == b'\n').count() + 1);
+    for sp in &spans {
+        let (s, end) = (sp.start as usize, sp.end as usize);
+        assert!(
+            s < end && disp.get(s..end).is_some(),
+            "span {s}..{end} must slice UTF-8 boundaries of {disp:?}",
+        );
+    }
+    for &(s, end, _) in &strikes {
+        let (s, end) = (s as usize, end as usize);
+        assert!(
+            s < end && disp.get(s..end).is_some(),
+            "strike {s}..{end} must slice UTF-8 boundaries of {disp:?}",
+        );
+    }
+    for link in &links {
+        let (s, end) = (link.start as usize, link.end as usize);
+        assert!(
+            s < end && disp.get(s..end).is_some(),
+            "link {s}..{end} must slice UTF-8 boundaries of {disp:?}",
+        );
+    }
+}
+
+fn assert_display_state_valid(e: &TextEdit) {
+    let (disp, pre) = e.display();
+    let plain = e.display_plain();
+    let map = e.display_map_cow();
+    assert_eq!(map.model_len(), e.text.len());
+    assert_eq!(map.display_len(), disp.len());
+    for sp in map.spans() {
+        assert!(
+            sp.model.start <= sp.model.end && e.text.get(sp.model.clone()).is_some(),
+            "model span {:?} must sit on UTF-8 boundaries of {:?}",
+            sp.model,
+            e.text,
+        );
+        assert!(
+            sp.display.start <= sp.display.end && disp.get(sp.display.clone()).is_some(),
+            "display span {:?} must sit on UTF-8 boundaries of {:?}",
+            sp.display,
+            disp,
+        );
+    }
+    if let Some((ps, pe)) = pre {
+        assert_eq!(e.display_preedit_start(), ps);
+        assert!(ps <= pe && disp.get(ps..pe).is_some());
+    }
+    let plain_map = e.display_map_plain();
+    assert_eq!(plain_map.model_len(), e.text.len());
+    assert_eq!(plain_map.display_len(), plain.len());
+    for sp in plain_map.spans() {
+        assert!(
+            sp.model.start <= sp.model.end && e.text.get(sp.model.clone()).is_some(),
+            "plain model span {:?} must sit on UTF-8 boundaries of {:?}",
+            sp.model,
+            e.text,
+        );
+    }
+    assert_rich_specs_on_utf8_boundaries(e, &disp);
+    let newline_count = disp.bytes().filter(|&b| b == b'\n').count();
+    assert!(!e.remap_lines(&[1u8, 2, 3, 4], 0u8).is_empty());
+    assert!(
+        e.display_soft_breaks()
+            .into_iter()
+            .all(|idx| idx > 0 && (idx as usize) <= newline_count),
+    );
+}
+
+#[test]
+fn preedit_overlapping_replacement_keeps_display_preedit_start_and_link_spans_on_utf8_boundaries() {
+    let base = rune_core::tok::TextStyle::new(14.0, 400.0);
+
+    // 1. Collapsed caret strictly inside a multi-byte replacement ("éc" at 1..4 in "aécd").
+    let mut e = TextEdit::new("aécd").rich().allow_color(true);
+    e.set_marks(vec![
+        MarkRange { start: 0, end: 5, mark: Mark::Bold },
+        MarkRange { start: 0, end: 5, mark: Mark::Strike },
+        MarkRange { start: 0, end: 5, mark: Mark::Color("#d93025".into()) },
+        MarkRange { start: 0, end: 5, mark: Mark::Link("https://example.com".into()) },
+    ]);
+    e.set_caret(3);
+    e.ime(&Ime::Preedit("か".into(), Some((0, 3)), Vec::new()));
+    e.set_replacements([(1..4, "R")]);
+    assert_eq!(e.range(), (3, 3));
+
+    let (disp, pre) = e.display();
+    assert_eq!(disp, "aéかcd");
+    assert_eq!(pre, Some((3, 6)));
+    assert_eq!(e.display_preedit_start(), 3);
+    assert_eq!(e.display_map().display_len(), disp.len());
+    let (spans, strikes, links, _) = e.rich_display_specs(base, RichStyle::default());
+    assert!(spans.iter().any(|sp| (sp.start, sp.end) == (3, 6) && sp.weight.is_some()));
+    assert!(spans.iter().any(|sp| (sp.start, sp.end) == (3, 6) && sp.color.is_some()));
+    assert!(strikes.iter().any(|&(s, end, _)| (s, end) == (3, 6)));
+    assert!(links.iter().any(|l| (l.start, l.end) == (3, 6)));
+    assert_rich_specs_on_utf8_boundaries(&e, &disp);
+
+    // 2. Selection partially overlapping a multi-byte replacement ("[αβ]" at 2..8 in "**[αβ]**")
+    //    with surrounding concealed delimiters.
+    let mut sel = TextEdit::new("**[αβ]**").rich().allow_color(true);
+    sel.set_marks(vec![
+        MarkRange { start: 0, end: 10, mark: Mark::Bold },
+        MarkRange { start: 0, end: 10, mark: Mark::Strike },
+        MarkRange { start: 0, end: 10, mark: Mark::Color("#1a73e8".into()) },
+        MarkRange { start: 0, end: 10, mark: Mark::Link("https://example.org".into()) },
+    ]);
+    sel.set_selection(5, 7);
+    sel.ime(&Ime::Preedit("日本語".into(), Some((0, 9)), Vec::new()));
+    sel.set_concealed([0..2, 8..10]);
+    sel.set_replacements([(2..8, "TOK")]);
+    assert_eq!(sel.range(), (5, 7));
+
+    let (disp, pre) = sel.display();
+    assert_eq!(disp, "[α日本語]");
+    assert_eq!(pre, Some((3, 12)));
+    assert_eq!(sel.display_preedit_start(), 3);
+    assert_eq!(sel.display_map().display_len(), disp.len());
+    let (_, strikes, links, _) = sel.rich_display_specs(base, RichStyle::default());
+    assert!(strikes.iter().any(|&(s, end, _)| (s, end) == (3, 12)));
+    assert!(links.iter().any(|l| (l.start, l.end) == (3, 12)));
+    assert_rich_specs_on_utf8_boundaries(&sel, &disp);
+
+    // 3. Collapsed caret right at replacement trailing edge keeps the replacement active, while
+    //    a collapsed caret inside a concealed range still omits its concealed prefix.
+    let mut at_end = TextEdit::new("abécd");
+    at_end.set_caret(4);
+    at_end.set_replacements([(1..4, "LONG")]);
+    at_end.ime(&Ime::Preedit("か".into(), None, Vec::new()));
+    let (disp, pre) = at_end.display();
+    assert_eq!(disp, "aLONGかcd");
+    assert_eq!(pre, Some((5, 8)));
+    assert_eq!(at_end.display_preedit_start(), 5);
+    assert_eq!(at_end.display_map().display_len(), disp.len());
+
+    let mut in_concealed = TextEdit::new("abécd");
+    in_concealed.set_caret(2);
+    in_concealed.ime(&Ime::Preedit("か".into(), None, Vec::new()));
+    in_concealed.set_concealed([1..4]);
+    assert_eq!(in_concealed.range(), (2, 2));
+    let (disp, pre) = in_concealed.display();
+    assert_eq!(disp, "aかcd");
+    assert_eq!(pre, Some((1, 4)));
+    assert_eq!(in_concealed.display_preedit_start(), 1);
+    assert_eq!(in_concealed.display_map().display_len(), disp.len());
+}
+
+#[test]
+fn direct_text_shrink_and_same_length_utf8_overwrite_never_panic_or_serve_mid_scalar_cached_map() {
+    // 1. Warm PlainMapCache on 6-byte multiline ASCII with concealed, replacement, marks, blocks,
+    //    and a live soft break.
+    let mut e = TextEdit::new("ab\ncde")
+        .rich()
+        .allow_color(true)
+        .with_concealed([1..3])
+        .with_replacements([(3..5, "XYZ")]);
+    e.set_marks(vec![
+        MarkRange { start: 0, end: 6, mark: Mark::Bold },
+        MarkRange { start: 1, end: 5, mark: Mark::Strike },
+        MarkRange { start: 2, end: 6, mark: Mark::Color("#0b8043".into()) },
+        MarkRange { start: 0, end: 4, mark: Mark::Link("https://example.com".into()) },
+    ]);
+    e.set_blocks(vec![Block::Paragraph, Block::Heading(1)]);
+    e.set_soft_breaks(vec![1]);
+    e.anchor = 2;
+    e.focus = 5;
+    assert!(matches!(e.display_map_plain(), Cow::Borrowed(_)));
+    assert_eq!(e.display_plain(), "aXYZe");
+    assert_display_state_valid(&e);
+
+    // Same-byte-length (6 B) multi-byte overwrites where stored endpoints land mid-scalar.
+    e.text = "a🌍b".into();
+    assert_eq!(e.text.len(), 6);
+    assert!(matches!(e.display_map_plain(), Cow::Owned(_)));
+    assert_eq!(e.display_plain(), "aXYZb");
+    assert_display_state_valid(&e);
+
+    e.text = "ééé".into();
+    assert_eq!(e.text.len(), 6);
+    assert!(matches!(e.display_map_plain(), Cow::Owned(_)));
+    assert_eq!(e.display_plain(), "XYZé");
+    assert_display_state_valid(&e);
+
+    // Shortened, multiline, and empty overwrites with stale out-of-bounds anchor/focus.
+    for next in ["é!", "é", "é\né", "a\nb", "x", ""] {
+        e.text = next.into();
+        e.anchor = 99;
+        e.focus = 3;
+        assert_display_state_valid(&e);
+    }
+
+    // Restoring 6-byte ASCII before `sync_invariants` still borrows cleanly; syncing after a
+    // mid-scalar overwrite drops the stale cache so subsequent reads borrow again.
+    e.text = "ab\ncde".into();
+    assert_eq!(e.display_plain(), "aXYZe");
+    assert!(matches!(e.display_map_plain(), Cow::Borrowed(_)));
+    e.text = "ééé".into();
+    e.sync_invariants();
+    assert!(matches!(e.display_map_plain(), Cow::Borrowed(_)));
+    assert_eq!(e.display_plain(), "XYZé");
+    assert_display_state_valid(&e);
+
+    // 2. Warm PreeditMapCache with `sel == (0, 0)` and same-byte-length UTF-8 overwrites.
+    let mut comp = TextEdit::new("abcdef")
+        .rich()
+        .allow_color(true)
+        .with_replacements([(2..5, "R")]);
+    comp.set_marks(vec![
+        MarkRange { start: 0, end: 6, mark: Mark::Bold },
+        MarkRange { start: 0, end: 6, mark: Mark::Link("https://example.com".into()) },
+    ]);
+    comp.set_caret(0);
+    comp.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    assert!(matches!(comp.display_map_cow(), Cow::Borrowed(_)));
+    assert_display_state_valid(&comp);
+
+    comp.text = "a🌍b".into();
+    assert!(matches!(comp.display_map_cow(), Cow::Owned(_)));
+    let (disp, pre) = comp.display();
+    assert_eq!(disp, "かなaRb");
+    assert_eq!(pre, Some((0, 6)));
+    assert_display_state_valid(&comp);
+
+    comp.text = "ééé".into();
+    assert!(matches!(comp.display_map_cow(), Cow::Owned(_)));
+    let (disp, pre) = comp.display();
+    assert_eq!(disp, "かなéRé");
+    assert_eq!(pre, Some((0, 6)));
+    assert_display_state_valid(&comp);
+
+    comp.anchor = 2;
+    comp.focus = 4;
+    comp.text = "a🌍b".into();
+    assert!(matches!(comp.display_map_cow(), Cow::Owned(_)));
+    assert_display_state_valid(&comp);
+
+    for next in ["é!", "é", "a\nb", "x", ""] {
+        comp.text = next.into();
+        comp.anchor = 50;
+        comp.focus = 2;
+        assert_display_state_valid(&comp);
+    }
+
+    // 3. Cold caches must not be poisoned when queried while `text` leaves transforms mid-scalar.
+    let mut cold = TextEdit::new("abcdef").with_replacements([(2..5, "R")]);
+    cold.set_caret(0);
+    cold.ime(&Ime::Preedit("か".into(), None, Vec::new()));
+    cold.text = "a🌍b".into();
+    assert!(matches!(cold.display_map_plain(), Cow::Owned(_)));
+    assert!(matches!(cold.display_map_cow(), Cow::Owned(_)));
+    cold.text = "abcdef".into();
+    let plain_map = cold.display_map_plain();
+    assert!(matches!(plain_map, Cow::Borrowed(_)));
+    assert_eq!(plain_map.spans()[0].model, 2..5);
+    let pre_map = cold.display_map_cow();
+    assert!(matches!(pre_map, Cow::Borrowed(_)));
+    assert_eq!(pre_map.spans()[1].model, 2..5);
+    let (disp, pre) = cold.display();
+    assert_eq!(disp, "かabRf");
+    assert_eq!(pre, Some((0, 3)));
+    assert_display_state_valid(&cold);
+}
+
+#[test]
+fn preedit_layout_navigation_and_kill_never_slice_mid_utf8_or_misfire_replacements() {
+    use crate::{Affinity, Key, KeyEvent, KeyPlatform, Mods};
+    use rune_text::{
+        CaretSide, CaretStop, CustomTextLayout, LineEnd, MeasuredLine, MeasuredText, TextFlow,
+        VisualCluster,
+    };
+
+    // 1. Plain and revealed-secure offsets clamp mid-UTF-8 bytes to char boundaries.
+    let plain = TextEdit::new("a🌍");
+    assert_eq!(plain.display_index(3), 1);
+    assert_eq!(plain.model_index(3), 1);
+    assert_eq!(plain.display_index(99), 5);
+    assert_eq!(plain.model_index(99), 5);
+    let mut revealed = TextEdit::new("aé").secure();
+    revealed.set_revealed(true);
+    assert_eq!(revealed.display_index(2), 1);
+    assert_eq!(revealed.model_index(2), 1);
+    assert_eq!(revealed.model_index(99), 3);
+    assert_eq!(revealed.replacement_at_display(0), None);
+
+    // 2. Non-empty selection replaced by a preedit maps leading/trailing/nearest/stepping edges
+    // and clamps every reverse lookup to UTF-8 char boundaries of `self.text`.
+    let mut sel = TextEdit::new("a🌍é");
+    sel.set_selection(1, 5);
+    sel.ime(&Ime::Preedit("abcdef".into(), Some((0, 6)), Vec::new()));
+    let (sel_disp, _) = sel.display();
+    assert_eq!(sel_disp, "aabcdefé");
+    assert_eq!(sel.display_index(0), 0);
+    assert_eq!(sel.display_index(1), 1);
+    assert_eq!(sel.display_index(5), 7);
+    assert_eq!(sel.display_index(7), 9);
+    assert_eq!(sel.model_index(2), 5);
+    assert_eq!(sel.model_index_start(2), 1);
+    assert_eq!(sel.model_index_nearest(2), 1);
+    assert_eq!(sel.model_index_nearest(6), 5);
+    assert_eq!(sel.model_index_stepping(3, false), 1);
+    assert_eq!(sel.model_index_stepping(3, true), 5);
+    assert_eq!(sel.model_index(8), 5);
+    assert_eq!(sel.model_index_start(8), 5);
+    assert_eq!(sel.model_index_nearest(8), 5);
+    assert_eq!(sel.model_index_stepping(8, true), 5);
+    assert_eq!(sel.model_index(9), 7);
+    for d in 0..=sel_disp.len() + 4 {
+        assert!(sel.text.is_char_boundary(sel.model_index(d)));
+        assert!(sel.text.is_char_boundary(sel.model_index_start(d)));
+        assert!(sel.text.is_char_boundary(sel.model_index_nearest(d)));
+        assert!(sel.text.is_char_boundary(sel.model_index_stepping(d, true)));
+        assert!(sel.text.is_char_boundary(sel.model_index_stepping(d, false)));
+    }
+
+    // 3. Soft-wrapped 10-byte display ("ax🌍" | "🌍" or "xa🌍" | "🌍") for 9-byte model "a🌍🌍".
+    // Without preedit mapping, display byte 6 lands strictly inside the second '🌍' (5..9).
+    let custom = CustomTextLayout::new(
+        MeasuredText {
+            lines: vec![
+                MeasuredLine {
+                    bytes: 0..6,
+                    end: LineEnd::SoftWrap,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 30.0,
+                    full_advance: 30.0,
+                    clusters: vec![
+                        VisualCluster { bytes: 0..1, x: 0.0..10.0 },
+                        VisualCluster { bytes: 1..2, x: 10.0..20.0 },
+                        VisualCluster { bytes: 2..6, x: 20.0..30.0 },
+                    ],
+                    carets: vec![
+                        CaretStop { byte: 0, side: CaretSide::Downstream, x: 0.0 },
+                        CaretStop { byte: 1, side: CaretSide::Downstream, x: 10.0 },
+                        CaretStop { byte: 2, side: CaretSide::Downstream, x: 20.0 },
+                        CaretStop { byte: 6, side: CaretSide::Upstream, x: 30.0 },
+                    ],
+                },
+                MeasuredLine {
+                    bytes: 6..10,
+                    end: LineEnd::EndOfText,
+                    top: 20.0,
+                    height: 20.0,
+                    baseline: 36.0,
+                    advance: 10.0,
+                    full_advance: 10.0,
+                    clusters: vec![VisualCluster { bytes: 6..10, x: 0.0..10.0 }],
+                    carets: vec![
+                        CaretStop { byte: 6, side: CaretSide::Downstream, x: 0.0 },
+                        CaretStop { byte: 10, side: CaretSide::Downstream, x: 10.0 },
+                    ],
+                },
+            ],
+        },
+        1.0,
+    );
+    let flow = TextFlow::Custom(&custom);
+
+    // Ctrl-K on macOS kills the first '🌍' (1..5) instead of panicking at mid-UTF-8 byte 6.
+    let mut kill = TextEdit::new("a🌍🌍");
+    kill.set_caret(1);
+    kill.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    assert_eq!(kill.display(), ("ax🌍🌍".into(), Some((1, 2))));
+    kill.key_in_on(
+        &KeyEvent { key: Key::Text("k".into()), mods: Mods { ctrl: true, ..Mods::default() } },
+        Some(flow),
+        KeyPlatform::Mac,
+    );
+    assert_eq!(kill.text, "a🌍");
+    assert_eq!(kill.range(), (1, 1));
+    assert!(kill.preedit().is_none());
+
+    // End, Down, Shift+Down, Ctrl+A, and Right-collapse stay on char boundaries and drop the
+    // stale PreeditMapCache entry even when no display transforms are active.
+    let mut nav = TextEdit::new("a🌍🌍");
+    nav.set_caret(1);
+    nav.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    assert!(matches!(nav.display_map_cow(), Cow::Borrowed(_)));
+    nav.key_in_on(&KeyEvent::from(Key::End), Some(flow), KeyPlatform::Linux);
+    assert_eq!(nav.range(), (5, 5));
+    assert_eq!(nav.affinity, Affinity::Upstream);
+    assert!(matches!(nav.display_map_cow(), Cow::Borrowed(_)));
+    assert_eq!(nav.display().0, "a🌍x🌍");
+    assert_eq!(nav.model_index(6), 5);
+    assert_eq!(nav.display_index(9), 10);
+
+    let mut vert = TextEdit::new("a🌍🌍");
+    vert.set_caret(0);
+    vert.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    assert_eq!(vert.display(), ("xa🌍🌍".into(), Some((0, 1))));
+    assert_eq!(vert.display_index(3), 2);
+    assert!(matches!(vert.display_map_cow(), Cow::Borrowed(_)));
+    vert.key_in_on(&KeyEvent::from(Key::Down), Some(flow), KeyPlatform::Linux);
+    assert_eq!(vert.range(), (5, 5));
+    assert!(matches!(vert.display_map_cow(), Cow::Borrowed(_)));
+
+    let mut shift_vert = TextEdit::new("a🌍🌍");
+    shift_vert.set_caret(0);
+    shift_vert.ime(&Ime::Preedit("x".into(), Some((1, 1)), Vec::new()));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+    shift_vert.key_in_on(
+        &KeyEvent { key: Key::Down, mods: Mods { shift: true, ..Mods::default() } },
+        Some(flow),
+        KeyPlatform::Linux,
+    );
+    assert_eq!(shift_vert.range(), (0, 5));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+    assert_eq!(shift_vert.display_map_cow().display_len(), "x🌍".len());
+
+    shift_vert.key_in_on(
+        &KeyEvent { key: Key::Text("a".into()), mods: Mods { ctrl: true, ..Mods::default() } },
+        None,
+        KeyPlatform::Linux,
+    );
+    assert_eq!(shift_vert.range(), (0, 9));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+    assert_eq!(shift_vert.display_map_cow().display_len(), 1);
+
+    shift_vert.key_in_on(&KeyEvent::from(Key::Right), None, KeyPlatform::Linux);
+    assert_eq!(shift_vert.range(), (9, 9));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+    assert_eq!(shift_vert.display_map_cow().display_len(), 10);
+
+    shift_vert.set(2, false);
+    assert_eq!(shift_vert.range(), (1, 1));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+    shift_vert.finish_vertical_move(7, true, true, None);
+    assert_eq!(shift_vert.range(), (1, 5));
+    assert!(matches!(shift_vert.display_map_cow(), Cow::Borrowed(_)));
+
+    // 4. Preedit-shifted replacements never misfire at old plain display bytes or inside preedit,
+    // and display_selection_range respects the preedit shift for both forward and reversed spans.
+    let mut rep = TextEdit::new("a[tok]é").with_replacements([(1..6, "TT")]);
+    rep.set_caret(0);
+    rep.ime(&Ime::Preedit("かな".into(), Some((0, 6)), Vec::new()));
+    assert_eq!(rep.display(), ("かなaTTé".into(), Some((0, 6))));
+    for d in 0..7 {
+        assert_eq!(rep.replacement_at_display(d), None, "unexpected hit at d={d}");
+    }
+    assert_eq!(rep.replacement_at_display(7), Some(1..6));
+    assert_eq!(rep.replacement_at_display(8), Some(1..6));
+    for d in 9..=12 {
+        assert_eq!(rep.replacement_at_display(d), None, "unexpected hit at d={d}");
+    }
+    assert_eq!(rep.display_selection_range(0, 0), (0, 0));
+    assert_eq!(rep.display_selection_range(1, 6), (7, 9));
+    assert_eq!(rep.display_selection_range(6, 1), (9, 7));
+    assert_eq!(rep.display_selection_range(1, 3), (7, 9));
+    assert_eq!(rep.display_selection_range(3, 1), (9, 7));
+    assert_eq!(rep.display_selection_range(0, 6), (0, 9));
+    assert_eq!(rep.display_selection_range(6, 0), (9, 0));
+    assert_eq!(rep.display_selection_range(1, 7), (7, 9));
+    assert_eq!(rep.display_selection_range(7, 1), (9, 7));
+    assert_eq!(rep.display_selection_range(6, 7), (9, 9));
+    assert_eq!(rep.display_selection_range(1, 8), (7, 11));
+    assert_eq!(rep.display_selection_range(8, 1), (11, 7));
+}
+
+#[test]
+fn display_soft_breaks_remaps_across_preedits_multiline_replacements_and_direct_shrinks() {
+    // 1. Multi-line preedit shifts later soft breaks without duplicating breaks at its start,
+    // and replacing a soft-broken newline drops that break.
+    let mut e = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![1, 2]);
+    e.set_caret(1);
+    e.ime(&Ime::Preedit("p1\np2".into(), None, Vec::new()));
+    assert_eq!(e.display_soft_breaks(), vec![2, 3]);
+
+    e.set_caret(2);
+    assert_eq!(e.display_soft_breaks(), vec![1, 3]);
+
+    e.set_selection(1, 3);
+    e.ime(&Ime::Preedit("X".into(), None, Vec::new()));
+    assert_eq!(e.display_soft_breaks(), vec![1]);
+
+    // 2. Multi-line replacement on a soft-broken line skips internal newlines and composes with
+    // an earlier multi-line preedit.
+    let mut rep = TextEdit::new("a\n[rep]\nc")
+        .rich()
+        .with_soft_breaks(vec![1, 2])
+        .with_replacements([(2..7, "R1\nR2\nR3")]);
+    assert_eq!(rep.display_soft_breaks(), vec![1, 4]);
+    rep.set_caret(0);
+    rep.ime(&Ime::Preedit("p\nq".into(), None, Vec::new()));
+    assert_eq!(rep.display_soft_breaks(), vec![2, 5]);
+
+    // 3. Direct text shrinks, unsorted/duplicate/zero entries, and secure fields stay canonical.
+    let mut shrunk = TextEdit::new("a\nb\nc\nd").rich().with_soft_breaks(vec![1, 2, 3]);
+    assert_eq!(shrunk.display_soft_breaks(), vec![1, 2, 3]);
+    shrunk.text = "a\nb".into();
+    assert_eq!(shrunk.display_soft_breaks(), vec![1]);
+    shrunk.text = "only".into();
+    assert!(shrunk.display_soft_breaks().is_empty());
+
+    shrunk.text = "a\nb\nc".into();
+    shrunk.soft_breaks = crate::SharedSlice::from_vec(vec![2, 0, 2, 5, 1]);
+    assert_eq!(shrunk.display_soft_breaks(), vec![1, 2]);
+
+    let mut shrunk_pre = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![1, 2]);
+    shrunk_pre.set_caret(0);
+    shrunk_pre.ime(&Ime::Preedit("p\nq".into(), None, Vec::new()));
+    assert_eq!(shrunk_pre.display_soft_breaks(), vec![2, 3]);
+    shrunk_pre.text = "a\nb".into();
+    assert_eq!(shrunk_pre.display_soft_breaks(), vec![2]);
+    shrunk_pre.text = "a".into();
+    assert!(shrunk_pre.display_soft_breaks().is_empty());
+
+    let mut sec = TextEdit::new("a\nb\nc").rich().with_soft_breaks(vec![1, 2]).secure();
+    sec.soft_breaks = crate::SharedSlice::from_vec(vec![1, 2]);
+    assert!(sec.display_soft_breaks().is_empty());
+}

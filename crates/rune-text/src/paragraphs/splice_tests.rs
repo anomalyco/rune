@@ -87,7 +87,7 @@ fn build_partially_filled_direct_editor(
     for line_idx in fill_lines {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_partial.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_partial.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "line {line_idx} should be shaped after partial fill"
         );
     }
@@ -115,7 +115,7 @@ fn assert_layouts_identical(inc: &ParagraphLayout, cold: &ParagraphLayout) {
     assert_eq!(inc.height.to_bits(), cold.height.to_bits());
     assert_eq!(inc.width.to_bits(), cold.width.to_bits());
     assert_eq!(inc.full_width.to_bits(), cold.full_width.to_bits());
-    for (i, (a, b)) in inc.paragraphs.iter().zip(cold.paragraphs.iter()).enumerate() {
+    for (i, (a, b)) in inc.resolved_paragraphs().zip(cold.resolved_paragraphs()).enumerate() {
         assert_eq!((a.start, a.end), (b.start, b.end), "para {i} byte range");
         assert_eq!(a.y.to_bits(), b.y.to_bits(), "para {i} y");
         assert_eq!(a.y_frac.to_bits(), b.y_frac.to_bits(), "para {i} y_frac");
@@ -167,8 +167,8 @@ fn splice_single_char_edit_matches_cold_build_and_skips_tail_shift() {
     assert!(pl1.keyed.as_ref().is_some_and(|k| k.content.is_none() && k.rev.get() == Some(2)));
     for i in [0usize, 1, 3, 4, 5] {
         assert!(Rc::ptr_eq(&pl0.paragraphs[i].layout, &pl1.paragraphs[i].layout), "para {i} layout reused");
-        assert_eq!(pl0.paragraphs[i].y.to_bits(), pl1.paragraphs[i].y.to_bits(), "para {i} y unchanged");
-        assert_eq!(pl0.paragraphs[i].line_offset, pl1.paragraphs[i].line_offset, "para {i} line_offset unchanged");
+        assert_eq!(pl0.paragraph(i).unwrap().y.to_bits(), pl1.paragraph(i).unwrap().y.to_bits(), "para {i} y unchanged");
+        assert_eq!(pl0.paragraph(i).unwrap().line_offset, pl1.paragraph(i).unwrap().line_offset, "para {i} line_offset unchanged");
     }
 
     let mut cold_ts = TextSystem::default();
@@ -334,7 +334,7 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     for line_idx in 25..=30 {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_wide.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_wide.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "filled middle line {line_idx} must remain shaped after widening"
         );
     }
@@ -352,11 +352,11 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     ) else {
         panic!("expected ParagraphLayout");
     };
-    assert!(!pl_narrow.waiting(), "waiting lines that wrap at 40px must be revalidated and shaped");
+    assert!(pl_narrow.waiting(), "eligible proportional waiting lines that wrap at 40px stay deferred");
     assert_eq!(
-        (ts.shaped - shaped_before_narrow) as usize,
-        waiting_lines_before,
-        "narrowing must rebreak all already-shaped paragraphs with 0 fresh shaping and shape only revalidated waiting lines"
+        ts.shaped - shaped_before_narrow,
+        0,
+        "narrowing must rebreak already-shaped paragraphs and defer eligible wrapped waiting lines with 0 fresh shaping"
     );
     assert!(pl_narrow.height > pl_partial.height, "narrowing to 40px must wrap lines");
 
@@ -366,7 +366,10 @@ fn rebreak_unfinished_direct_editor_after_revision_gap_retains_filled_paragraphs
     else {
         panic!("expected ParagraphLayout");
     };
-    assert_layouts_identical(&pl_narrow, &cold_narrow);
+    assert_eq!(pl_narrow.height.to_bits(), cold_narrow.height.to_bits());
+    let filled_narrow = finish_fill(&mut ts, pl_narrow);
+    let filled_cold_narrow = finish_fill(&mut cold_ts_narrow, cold_narrow);
+    assert_layouts_identical(&filled_narrow, &filled_cold_narrow);
 
     let mut cold_ts_wide = local_text_system();
     let TextLayout::Paragraphs(cold_wide) =
@@ -390,8 +393,7 @@ fn rebreak_unfinished_direct_editor_same_length_replacement_does_not_falsely_reu
     let (pl_partial, h0) = build_partially_filled_direct_editor(&mut ts, &doc0, &ranges, style, model, 25..=30);
     let (mid_s, mid_e) = ranges[27];
     let old_mid_key = pl_partial
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == mid_s && p.end_byte() == mid_e)
         .expect("filled middle paragraph")
         .key;
@@ -466,8 +468,7 @@ fn rebreak_unfinished_direct_editor_respects_layout_span_changes() {
     let (pl_partial, h0) = build_partially_filled_direct_editor(&mut ts, &doc, &ranges, style, model, 25..=30);
     let (mid_s, mid_e) = ranges[27];
     let old_mid_key = pl_partial
-        .paragraphs
-        .iter()
+        .resolved_paragraphs()
         .find(|p| p.start_byte() == mid_s && p.end_byte() == mid_e)
         .expect("filled middle paragraph")
         .key;
@@ -495,7 +496,7 @@ fn rebreak_unfinished_direct_editor_respects_layout_span_changes() {
     for line_idx in 25..=30 {
         let (s, e) = ranges[line_idx];
         assert!(
-            pl_spanned.paragraphs.iter().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
+            pl_spanned.resolved_paragraphs().any(|p| p.start_byte() == s && p.end_byte() == e && p.is_shaped()),
             "filled middle line {line_idx} must remain shaped"
         );
     }

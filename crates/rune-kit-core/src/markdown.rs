@@ -1,4 +1,4 @@
-//! Markdown (pulldown-cmark): headings, paragraphs, emphasis, inline code, code blocks, lists
+//! Markdown (rune-markdown): headings, paragraphs, emphasis, inline code, code blocks, lists
 //! (with GFM task checkboxes; see [`Markdown::on_task`]), block quotes, rules, links, GFM tables,
 //! ```` ```diff ```` fences and (with the `mermaid` feature) ```` ```mermaid ```` diagrams,
 //! rendered from a [`MarkdownStyle`]. Fences are syntax-coloured by [`crate::syntax`] when
@@ -60,7 +60,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use rune_markdown::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use rune::{
     Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row,
     text,
@@ -109,7 +109,7 @@ pub use renderers::{
     uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder, uninstall_inline_math_renderer,
     uninstall_math_renderer,
 };
-pub use style::{DiagramPaint, MarkdownStyle};
+pub use style::{DEFAULT_DIAGRAM_MAX_ITEMS, DiagramPaint, MAX_DIAGRAM_ITEMS, MarkdownStyle};
 pub use table::{Table, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
@@ -341,11 +341,21 @@ impl Markdown {
         let settled_greedy_tail =
             !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
+            struct StyleHash<'a>(&'a MarkdownStyle, bool);
+            impl Hash for StyleHash<'_> {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    style::hash::hash_style(self.0, self.1, state);
+                }
+            }
             let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
+            // `can_cache` already excludes `code_frame`, `renderers`, active global fence/math hooks,
+            // and built-in math (including entity/backslash-escaped fence labels), so only windowed
+            // height estimates and GFM tables read `text_width`.
+            let include_text_width = self.windowed || src_ref.contains('|');
             let h = rune::memo::digest(&(
                 (
                     src_ref,
-                    style,
+                    StyleHash(style, include_text_width),
                     root_key.as_deref(),
                     &self.block_keys,
                     &self.highlights,
@@ -486,9 +496,13 @@ mod perf_tests;
 #[cfg(test)]
 mod renderers_tests;
 #[cfg(test)]
+mod resize_memo_tests;
+#[cfg(test)]
 mod streaming_chunk_tests;
 #[cfg(test)]
 mod streaming_motion_tests;
+#[cfg(test)]
+mod streaming_table_perf_tests;
 #[cfg(test)]
 mod style_tests;
 #[cfg(test)]

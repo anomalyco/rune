@@ -1,13 +1,24 @@
 //! HTTP transport abstraction, exact-size streaming [`VerifiedBodyReader`], and optional
-//! `ureq`/`rustls` backend (`feature = "net"` on desktop).
-
-#![forbid(unsafe_code)]
+//! `rune-http` + OS-native TLS backend (`feature = "net"` on desktop).
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use crate::model::{Checksum, UpdateError};
+
+#[cfg(all(
+    debug_assertions,
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod loopback;
+
+#[cfg(all(
+    feature = "net",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+mod tls;
 
 #[cfg(all(
     feature = "net",
@@ -94,29 +105,27 @@ impl From<TransportError> for UpdateError {
 }
 
 /// Pluggable HTTP GET transport. Apps with an existing TLS stack (such as `net-trust`) disable
-/// `feature = "net"` and inject their own [`Transport`] with zero duplicate `rustls` roots.
+/// `feature = "net"` and inject their own [`Transport`] with zero duplicate TLS roots.
 pub trait Transport: Send + Sync {
     fn get(&self, req: &HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 enum StreamingHasher {
-    Sha256(sha2::Sha256),
-    Sha512(sha2::Sha512),
+    Sha256(rune_sha::Sha256),
+    Sha512(rune_sha::Sha512),
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 impl StreamingHasher {
     fn for_checksum(expected: &Checksum) -> Self {
-        use sha2::Digest as _;
         match expected {
-            Checksum::Sha256(_) => Self::Sha256(sha2::Sha256::new()),
-            Checksum::Sha512(_) => Self::Sha512(sha2::Sha512::new()),
+            Checksum::Sha256(_) => Self::Sha256(rune_sha::Sha256::new()),
+            Checksum::Sha512(_) => Self::Sha512(rune_sha::Sha512::new()),
         }
     }
 
     fn update(&mut self, data: &[u8]) {
-        use sha2::Digest as _;
         match self {
             Self::Sha256(h) => h.update(data),
             Self::Sha512(h) => h.update(data),
@@ -124,7 +133,6 @@ impl StreamingHasher {
     }
 
     fn matches(self, expected: &Checksum) -> bool {
-        use sha2::Digest as _;
         match (self, expected) {
             (Self::Sha256(h), Checksum::Sha256(exp)) => ct_eq(&h.finalize(), exp),
             (Self::Sha512(h), Checksum::Sha512(exp)) => ct_eq(&h.finalize(), exp),

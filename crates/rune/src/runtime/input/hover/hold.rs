@@ -7,6 +7,60 @@ use super::*;
 /// settles, hover doesn't light each row that passes: it waits for the motion to settle or the
 /// pointer to move. What leaves the tree or turns inert lets go at once, and presses are never
 /// held.
+/// Currently hovered source byte offset reported to a text node's [`crate::El::on_hover_offset`]
+/// handler.
+#[derive(Clone)]
+pub(in crate::runtime) struct HoveredTextOffset {
+    pub(in crate::runtime) path: String,
+    pub(in crate::runtime) node_id: crate::NodeId,
+    pub(in crate::runtime) offset: usize,
+    pub(in crate::runtime) handler: crate::el::HoverOffsetFn,
+}
+
+/// Active [`crate::El::on_hover_offset`] hover state and saved leave handlers for nodes that
+/// unmounted, switched, or dropped their handler while hovered.
+#[derive(Default)]
+pub(in crate::runtime) struct TextHoverState {
+    pub(in crate::runtime) active: Option<Box<HoveredTextOffset>>,
+    gone: Vec<(String, crate::el::HoverOffsetFn)>,
+}
+
+impl TextHoverState {
+    #[inline]
+    pub(in crate::runtime) fn rest(&mut self) {
+        crate::runtime::rest::shrink_vec(&mut self.gone, 8);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn clear(&mut self) {
+        self.active = None;
+        self.gone.clear();
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn push_gone(&mut self, path: String, f: crate::el::HoverOffsetFn) {
+        self.gone.push((path, f));
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn take_gone(&mut self, path: &str) -> Option<crate::el::HoverOffsetFn> {
+        self.gone
+            .iter()
+            .position(|g| g.0 == path)
+            .map(|i| self.gone.remove(i).1)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn prune(&mut self, n: &Node) -> Option<HoveredTextOffset> {
+        self.active.take_if(|h| h.node_id == n.id).map(|h| *h)
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn active_node_id(&self) -> Option<NodeId> {
+        self.active.as_deref().map(|h| h.node_id)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::runtime) struct HoverHold {
     pub(super) hold: Hold,
@@ -239,7 +293,10 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
 }
 
 pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
-    let (ps, po) = n.handlers.get().map_or((false, false), |h| (h.press_scale.is_some(), h.press_offset.is_some()));
+    let (ps, ps_y, po) = n.handlers.get().map_or((false, false, false), |h| {
+        let p = h.press_scale_opt();
+        (p.is_some(), p.is_some_and(|[x, y]| x != y), h.press_offset.is_some())
+    });
     let (gm, hs, gs) = n.vis.cold.get().map_or((false, false, false), |c| {
         (c.group_motion.is_some(), c.hover_scale.is_some(), c.group_scale.is_some())
     });
@@ -249,7 +306,7 @@ pub(super) fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id
         (P_GROUP_LIT, 0.0, gm),
         (P_HOVER_SCALE, 1.0, hs),
         (P_GROUP_SCALE, 1.0, gs),
-        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
+        (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps_y), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
     ] {
         if scene.store().target(id, prop).unwrap_or(rest) != rest {
             if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }
@@ -423,6 +480,15 @@ impl RuntimeCore {
         if !self.hand_carries(i) { return true; }
         let Some((x, y)) = self.pointer.pos else { return false };
         self.pointer.hovered.as_deref() == Some(cur.path.as_str()) && self.link_at(i, x, y) == Some(cur.link_index)
+    }
+
+    /// Whether a hovered text byte offset stays under `held`: under a hand scroll, it clears as
+    /// soon as the glyph moves out from under the pointer.
+    pub(super) fn text_hover_held_stays(&self, i: usize, cur: &HoveredTextOffset) -> bool {
+        if !self.hand_carries(i) { return true; }
+        let Some((x, y)) = self.pointer.pos else { return false };
+        self.pointer.hover_hit.as_deref() == Some(cur.path.as_str())
+            && self.node_glyph_offset_at(i, x, y) == Some(cur.offset)
     }
 
     /// The innermost `hover_alone` element under the pointer.
@@ -631,6 +697,7 @@ impl RuntimeCore {
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
             || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
             || (crate::runtime::paint::build::pose::interaction_scale(&self.scene, n) - 1.0).abs() > 1e-5
+            || presented_press_scale_xy(&self.scene, n).is_some()
             || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.nodes[c].vis_flags.ride_trailing() { 2 } else { 0 };

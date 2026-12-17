@@ -1,73 +1,120 @@
-//! Typed `objc2-app-kit` non-activating floating `NSPanel` and layer-backed `NSView` wrapper for
-//! macOS out-of-window popups.
+//! Non-activating floating `NSPanel` and layer-backed `NSView` wrapper for macOS out-of-window
+//! popups.
 
-use objc2::rc::Retained;
-use objc2::{MainThreadMarker, define_class, msg_send};
-use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSResponder,
-    NSScreen, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask,
+use rune_objc::app_kit::{
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSEvent, NSPanel, NSScreen, NSView,
+    NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{NSObject, NSPoint, NSRect, NSSize};
+use rune_objc::{AnyObject, NO, NSPoint, NSRect, NSSize, Retained, autoreleasepool, msg_send};
 
 use super::geometry::{AppKitRect, MacScreenMetrics};
+use crate::platform::macos::geometry::{primary_screen_height, rune_screens};
 use crate::platform::macos::surface::apply_window_color_space;
 
-const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions =
-    NSAutoresizingMaskOptions::ViewWidthSizable.union(NSAutoresizingMaskOptions::ViewHeightSizable);
+const AUTORESIZE_WIDTH_HEIGHT: NSAutoresizingMaskOptions = NSAutoresizingMaskOptions(
+    NSAutoresizingMaskOptions::ViewWidthSizable.0 | NSAutoresizingMaskOptions::ViewHeightSizable.0,
+);
 
 #[allow(unsafe_code)]
 mod classes {
-    use super::*;
+    use std::ffi::CStr;
+    use std::sync::OnceLock;
 
-    define_class!(
-        #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
-        #[name = "RunePopupPanel"]
-        #[ivars = ()]
-        pub(super) struct RunePopupPanel;
+    use rune_objc::{AnyObject, BOOL, Class, Imp, NO, NSRect, Sel, YES, class, register_once, sel};
 
-        impl RunePopupPanel {
-            #[unsafe(method(canBecomeKeyWindow))]
-            fn can_become_key(&self) -> bool {
-                false
+    use super::{NSEvent, NSScreen};
+
+    #[cfg(target_arch = "aarch64")]
+    const BOOL_RET: &CStr = c"B@:";
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOL_RET: &CStr = c"c@:";
+
+    #[cfg(target_arch = "aarch64")]
+    const BOOL_RET_OBJ: &CStr = c"B@:@";
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOL_RET_OBJ: &CStr = c"c@:@";
+
+    const CONSTRAIN_FRAME_ENC: &CStr =
+        c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
+
+    unsafe extern "C-unwind" fn return_no(_this: *mut AnyObject, _cmd: Sel) -> BOOL {
+        NO
+    }
+
+    unsafe extern "C-unwind" fn accepts_first_mouse(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _event: *const NSEvent,
+    ) -> BOOL {
+        YES
+    }
+
+    unsafe extern "C-unwind" fn constrain_frame_rect(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        frame: NSRect,
+        _screen: *mut NSScreen,
+    ) -> NSRect {
+        // `geometry::resolve_macos_popup_frame` already solves flip/slide/resize inside
+        // `NSScreen.visibleFrame`; preserve exact placement so AppKit never drifts the
+        // panel away from `PopupHost`'s configured rect.
+        frame
+    }
+
+    pub(super) fn popup_panel_class() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
+        register_once(&CLASS, class!(NSPanel), c"RunePopupPanel", |builder| {
+            // SAFETY: `return_no` matches `-(BOOL)sel` (`BOOL_RET`).
+            let no_imp: Imp = unsafe {
+                std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL, Imp>(
+                    return_no,
+                )
+            };
+            // SAFETY: `constrain_frame_rect` matches `-(NSRect)constrainFrameRect:(NSRect)toScreen:(NSScreen *)`.
+            let constrain_imp: Imp = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, NSRect, *mut NSScreen) -> NSRect,
+                    Imp,
+                >(constrain_frame_rect)
+            };
+            // SAFETY: Selectors, IMPs, and Objective-C type encodings match AppKit's `NSPanel` API.
+            unsafe {
+                builder.add_method(sel!(canBecomeKeyWindow), no_imp, BOOL_RET);
+                builder.add_method(sel!(canBecomeMainWindow), no_imp, BOOL_RET);
+                builder.add_method(
+                    sel!(constrainFrameRect:toScreen:),
+                    constrain_imp,
+                    CONSTRAIN_FRAME_ENC,
+                );
             }
+        })
+    }
 
-            #[unsafe(method(canBecomeMainWindow))]
-            fn can_become_main(&self) -> bool {
-                false
+    pub(super) fn popup_view_class() -> &'static Class {
+        static CLASS: OnceLock<&'static Class> = OnceLock::new();
+        register_once(&CLASS, class!(NSView), c"RunePopupView", |builder| {
+            // SAFETY: `accepts_first_mouse` matches `-(BOOL)acceptsFirstMouse:(NSEvent *)`.
+            let first_mouse_imp: Imp = unsafe {
+                std::mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const NSEvent) -> BOOL,
+                    Imp,
+                >(accepts_first_mouse)
+            };
+            // SAFETY: `return_no` matches `-(BOOL)mouseDownCanMoveWindow`.
+            let no_imp: Imp = unsafe {
+                std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL, Imp>(
+                    return_no,
+                )
+            };
+            // SAFETY: Selectors, IMPs, and Objective-C type encodings match AppKit's `NSView` API.
+            unsafe {
+                builder.add_method(sel!(acceptsFirstMouse:), first_mouse_imp, BOOL_RET_OBJ);
+                builder.add_method(sel!(mouseDownCanMoveWindow), no_imp, BOOL_RET);
             }
-
-            #[unsafe(method(constrainFrameRect:toScreen:))]
-            fn constrain_frame_rect(&self, frame: NSRect, _screen: *mut NSScreen) -> NSRect {
-                // `geometry::resolve_macos_popup_frame` already solves flip/slide/resize inside
-                // `NSScreen.visibleFrame`; preserve exact placement so AppKit never drifts the
-                // panel away from `PopupHost`'s configured rect.
-                frame
-            }
-        }
-    );
-
-    define_class!(
-        #[unsafe(super(NSView, NSResponder, NSObject))]
-        #[name = "RunePopupView"]
-        #[ivars = ()]
-        pub(super) struct RunePopupView;
-
-        impl RunePopupView {
-            #[unsafe(method(acceptsFirstMouse:))]
-            fn accepts_first_mouse(&self, _event: *const NSEvent) -> bool {
-                true
-            }
-
-            #[unsafe(method(mouseDownCanMoveWindow))]
-            fn mouse_down_can_move_window(&self) -> bool {
-                false
-            }
-        }
-    );
+        })
+    }
 }
-
-use classes::{RunePopupPanel, RunePopupView};
 
 pub(super) fn appkit_rect_to_ns(rect: AppKitRect) -> NSRect {
     NSRect::new(
@@ -87,29 +134,28 @@ pub(super) fn ns_rect_to_appkit(rect: NSRect) -> AppKitRect {
 
 /// Snapshots all connected `NSScreen` frames, `visibleFrame`s, and `backingScaleFactor`s into
 /// pure [`MacScreenMetrics`] structs.
-pub(super) fn query_screen_metrics(mtm: MainThreadMarker) -> Vec<MacScreenMetrics> {
-    let screens = NSScreen::screens(mtm);
-    let Some(primary_height) = screens.iter().next().map(|s| s.frame().size.height) else {
-        return Vec::new();
-    };
-    screens
-        .iter()
-        .map(|s| MacScreenMetrics {
-            primary_height,
-            frame: ns_rect_to_appkit(s.frame()),
-            visible_frame: ns_rect_to_appkit(s.visibleFrame()),
-            backing_scale: s.backingScaleFactor() as f32,
-        })
-        .collect()
+pub(super) fn query_screen_metrics() -> Vec<MacScreenMetrics> {
+    autoreleasepool(|| {
+        let screens = rune_screens();
+        let Some(primary_height) = screens.first().map(|s| s.frame().size.height) else {
+            return Vec::new();
+        };
+        screens
+            .iter()
+            .map(|s| MacScreenMetrics {
+                primary_height,
+                frame: ns_rect_to_appkit(s.frame()),
+                visible_frame: ns_rect_to_appkit(s.visible_frame()),
+                backing_scale: s.backing_scale_factor() as f32,
+            })
+            .collect()
+    })
 }
 
 /// Computes `window`'s content-rect top-left origin in Rune top-down global desktop points.
-pub(super) fn window_content_origin_top_left(
-    mtm: MainThreadMarker,
-    window: &NSWindow,
-) -> Option<(f32, f32)> {
-    let primary_height = NSScreen::screens(mtm).iter().next()?.frame().size.height;
-    let content = window.contentRectForFrameRect(window.frame());
+pub(super) fn window_content_origin_top_left(window: &NSWindow) -> Option<(f32, f32)> {
+    let primary_height = primary_screen_height()?;
+    let content = window.content_rect_for_frame_rect(window.frame());
     Some((
         content.origin.x as f32,
         (primary_height - content.origin.y - content.size.height) as f32,
@@ -128,51 +174,56 @@ impl NativePopupPanel {
     /// Creates a hidden borderless non-activating `NSPanel` configured for crisp Retina GPU
     /// rendering with zero focus or app-activation steal.
     #[allow(unsafe_code)]
-    pub(super) fn new(mtm: MainThreadMarker, frame: AppKitRect, passive: bool) -> Option<Self> {
+    pub(super) fn new(frame: AppKitRect, passive: bool) -> Option<Self> {
         let ns_frame = appkit_rect_to_ns(frame);
         let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        // SAFETY: `mtm` proves AppKit main-thread execution; `RunePopupPanel` inherits from
-        // `NSPanel`, so `initWithContentRect:styleMask:backing:defer:` and `into_super` are valid.
-        let panel: Retained<NSPanel> = unsafe {
-            let panel: Retained<RunePopupPanel> = msg_send![
-                super(mtm.alloc().set_ivars(())),
+        // SAFETY: Caller verified AppKit main thread; `RunePopupPanel` inherits from `NSPanel`,
+        // and `alloc` + `initWithContentRect:styleMask:backing:defer:` returns `+1` (or null).
+        let panel_raw: *mut NSPanel = unsafe {
+            let alloc: *mut AnyObject = msg_send![classes::popup_panel_class(), alloc];
+            msg_send![
+                alloc,
                 initWithContentRect: ns_frame,
                 styleMask: style,
                 backing: NSBackingStoreType::Buffered,
-                defer: false
-            ];
-            panel.into_super()
+                defer: NO
+            ]
         };
+        // SAFETY: `panel_raw` is `+1` retained per the `init` method family.
+        let panel = unsafe { Retained::from_retained(panel_raw) }?;
 
         let bounds = NSRect::new(NSPoint::new(0.0, 0.0), ns_frame.size);
-        // SAFETY: `mtm` proves main-thread execution; `RunePopupView` inherits from `NSView`.
-        let view: Retained<NSView> = unsafe {
-            let view: Retained<RunePopupView> = msg_send![
-                super(mtm.alloc().set_ivars(())),
-                initWithFrame: bounds
-            ];
-            view.into_super()
+        // SAFETY: Caller verified main thread; `RunePopupView` inherits from `NSView`, and
+        // `alloc` + `initWithFrame:` returns `+1` (or null).
+        let view_raw: *mut NSView = unsafe {
+            let alloc: *mut AnyObject = msg_send![classes::popup_view_class(), alloc];
+            msg_send![alloc, initWithFrame: bounds]
         };
-        view.setWantsLayer(true);
-        view.setAutoresizingMask(AUTORESIZE_WIDTH_HEIGHT);
+        // SAFETY: `view_raw` is `+1` retained per the `init` method family.
+        let view = unsafe { Retained::from_retained(view_raw) }?;
+        view.set_wants_layer(true);
+        view.set_autoresizing_mask(AUTORESIZE_WIDTH_HEIGHT);
 
         // SAFETY: `panel` is a live retained `NSPanel` configured on the AppKit main thread.
         unsafe {
-            panel.setReleasedWhenClosed(false);
+            panel.set_released_when_closed(false);
         }
-        panel.setFloatingPanel(true);
-        panel.setBecomesKeyOnlyIfNeeded(true);
-        panel.setHidesOnDeactivate(true);
-        panel.setHasShadow(true);
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setIgnoresMouseEvents(passive);
-        panel.setAcceptsMouseMovedEvents(true);
-        panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
-        panel.setMovable(false);
-        panel.setMovableByWindowBackground(false);
-        panel.setRestorable(false);
-        panel.setCollectionBehavior(
+        panel.set_floating_panel(true);
+        panel.set_becomes_key_only_if_needed(true);
+        panel.set_hides_on_deactivate(true);
+        panel.set_has_shadow(true);
+        panel.set_opaque(false);
+        panel.set_background_color(Some(&NSColor::clear_color()));
+        panel.set_ignores_mouse_events(passive);
+        panel.set_accepts_mouse_moved_events(true);
+        panel.set_animation_behavior(NSWindowAnimationBehavior::None);
+        // SAFETY: `panel` is a live `NSPanel` on the main thread; both setters take `BOOL`.
+        unsafe {
+            let _: () = msg_send![&*panel, setMovable: NO];
+            let _: () = msg_send![&*panel, setRestorable: NO];
+        }
+        panel.set_movable_by_window_background(false);
+        panel.set_collection_behavior(
             NSWindowCollectionBehavior::MoveToActiveSpace
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Transient
@@ -180,10 +231,10 @@ impl NativePopupPanel {
         );
         apply_window_color_space(&panel, crate::MacColorSpace::Srgb, false);
 
-        if panel.windowNumber() <= 0 {
+        if panel.window_number() <= 0 {
             return None;
         }
-        panel.setContentView(Some(&view));
+        panel.set_content_view(Some(&view));
 
         Some(Self {
             panel,
@@ -197,12 +248,14 @@ impl NativePopupPanel {
         &self.view
     }
 
+    #[allow(unsafe_code)]
     pub(super) fn retained_ns_window(&self) -> Retained<NSWindow> {
-        self.panel.clone().into_super()
+        // SAFETY: `NSPanel` is an Objective-C subclass of `NSWindow`; `cast` preserves `+1` count.
+        unsafe { self.panel.clone().cast::<NSWindow>() }
     }
 
     pub(super) fn window_number(&self) -> isize {
-        self.panel.windowNumber()
+        self.panel.window_number()
     }
 
     pub(super) const fn is_passive(&self) -> bool {
@@ -217,10 +270,14 @@ impl NativePopupPanel {
         // the AppKit main thread, and `PanelLifecycle` guarantees `removeChildWindow:` runs
         // before either window closes or tears down.
         unsafe {
-            parent.addChildWindow_ordered(&self.panel, NSWindowOrderingMode::Above);
+            let _: () = msg_send![
+                parent,
+                addChildWindow: self.panel.as_ptr(),
+                ordered: NSWindowOrderingMode::Above
+            ];
         }
-        self.panel.orderFront(None);
-        self.panel.invalidateShadow();
+        self.panel.order_front(None);
+        self.panel.invalidate_shadow();
     }
 
     /// Moves and/or resizes the panel atomically in AppKit screen coordinates and refreshes the
@@ -231,22 +288,26 @@ impl NativePopupPanel {
         }
         self.frame = frame;
         let ns_rect = appkit_rect_to_ns(frame);
-        self.panel.setFrame_display(ns_rect, false);
+        self.panel.set_frame(ns_rect, false);
         self.view
-            .setFrame(NSRect::new(NSPoint::new(0.0, 0.0), ns_rect.size));
-        self.panel.invalidateShadow();
+            .set_frame(NSRect::new(NSPoint::new(0.0, 0.0), ns_rect.size));
+        self.panel.invalidate_shadow();
     }
 
     /// Detaches this panel from `parent` via `removeChildWindow:`.
+    #[allow(unsafe_code)]
     pub(super) fn detach_from_parent(&self, parent: &NSWindow) {
-        parent.removeChildWindow(&self.panel);
+        // SAFETY: Both `parent` and `self.panel` are live on the main thread.
+        unsafe {
+            let _: () = msg_send![parent, removeChildWindow: self.panel.as_ptr()];
+        }
     }
 
     /// Orders the panel out, closes it, and clears its content view. Must ONLY be called after
     /// the backing `wgpu::Surface` has already been dropped.
     pub(super) fn order_out_and_close(&self) {
-        self.panel.orderOut(None);
+        self.panel.order_out(None);
         self.panel.close();
-        self.panel.setContentView(None);
+        self.panel.set_content_view(None);
     }
 }

@@ -4,17 +4,17 @@ use std::time::Duration;
 
 use rune_core::time::now;
 
-use windows::Win32::Foundation::{POINTS, RECT, WPARAM};
-use windows::Win32::UI::Input::Ime::{
+use rune_win32::Win32::Foundation::{HWND, POINTS, RECT};
+use rune_win32::Win32::UI::Input::Ime::{
     ATTR_CONVERTED, ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CFS_EXCLUDE,
     CFS_POINT, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR,
     IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMN_SETCANDIDATEPOS,
     IMN_SETOPENSTATUS,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
+use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     VK_2, VK_A, VK_F4, VK_F10, VK_MENU, VK_PACKET, VK_SPACE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
+use rune_win32::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WS_CAPTION, WS_EX_CLIENTEDGE,
     WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE, WS_OVERLAPPEDWINDOW, WS_SIZEBOX,
 };
@@ -31,7 +31,7 @@ use super::ime::{
     cursor_utf16_to_utf8_byte, has_preedit_update_flags, resolve_composition_cursor,
     should_emit_preedit, utf16_offset_to_utf8_byte,
 };
-use super::keyboard::surrogate::{SurrogateAssembler, TranslatedRing, keyed_char_is_text};
+use super::keyboard::surrogate::{InlineUtf16, SurrogateAssembler, TranslatedRing, keyed_char_is_text};
 use super::should_def_window_proc_syskeydown;
 use super::show_plan::{ApplyDiffShowPlan, MaximizeAction, plan_apply_diff_show};
 use super::state::WindowFlags;
@@ -40,7 +40,7 @@ use super::wndproc::should_refit_maximized_on_dpi_change;
 
 fn feed_bare(units: &[usize], ime_composing: bool) -> Vec<Option<String>> {
     let mut asm = SurrogateAssembler::default();
-    units.iter().map(|&u| asm.bare_char_text(u, ime_composing)).collect()
+    units.iter().map(|&u| asm.bare_char_text(u, ime_composing).map(|s| s.to_string())).collect()
 }
 
 #[test]
@@ -54,13 +54,14 @@ fn surrogate_assembler_pairs_split_halves_drops_lone_and_ignores_nul_controls_an
     assert_eq!(feed_bare(&[0xd83d, 0x00, 0xde00], false), [None, None, s("😀")]);
 
     let mut asm = SurrogateAssembler::default();
-    let mut high = vec![0xd83d];
+    let mut high = InlineUtf16::default();
+    high.push(0xd83d);
     assert!(!asm.resolve(&mut high));
     assert_eq!(asm.pending(), Some(0xd83d));
-    let mut empty = Vec::new();
+    let mut empty = InlineUtf16::default();
     assert!(!asm.resolve(&mut empty));
     assert_eq!(asm.pending(), Some(0xd83d));
-    assert_eq!(asm.bare_char_text(0xde00, false), s("😀"));
+    assert_eq!(asm.bare_char_text(0xde00, false).as_deref(), Some("😀"));
     assert_eq!(asm.pending(), None);
 
     for ctrl in [0x08, 0x09, 0x0a, 0x0d, 0x1b, 0x7f, 0x00, 0x85] {
@@ -182,7 +183,7 @@ fn maximized_outer_rect_expands_work_area_and_clamps_negative_overhang() {
     );
 
     let clamped = maximized_outer_rect(left_mon, -4, -6);
-    assert_eq!(clamped, left_mon);
+    assert_eq!((clamped.left, clamped.top, clamped.right, clamped.bottom), (left_mon.left, left_mon.top, left_mon.right, left_mon.bottom));
 }
 
 #[test]
@@ -227,14 +228,14 @@ fn utf16_offset_to_utf8_byte_handles_cjk_surrogates_and_resolution() {
         (Some(11), Some(16))
     );
 
-    assert!(!has_preedit_update_flags(GCS_RESULTSTR.0 as isize));
+    assert!(!has_preedit_update_flags(GCS_RESULTSTR as isize));
     for f in [GCS_COMPSTR, GCS_CURSORPOS, GCS_COMPATTR, GCS_COMPCLAUSE] {
-        assert!(has_preedit_update_flags(f.0 as isize));
-        assert!(should_emit_preedit(f.0 as isize, false, false));
+        assert!(has_preedit_update_flags(f as isize));
+        assert!(should_emit_preedit(f as isize, false, false));
     }
-    assert!(should_emit_preedit(GCS_COMPSTR.0 as isize, false, true));
-    assert!(!should_emit_preedit(GCS_COMPSTR.0 as isize, true, true));
-    assert!(!should_emit_preedit(GCS_CURSORPOS.0 as isize, false, true));
+    assert!(should_emit_preedit(GCS_COMPSTR as isize, false, true));
+    assert!(!should_emit_preedit(GCS_COMPSTR as isize, true, true));
+    assert!(!should_emit_preedit(GCS_CURSORPOS as isize, false, true));
 }
 
 #[test]
@@ -287,10 +288,10 @@ fn candidate_window_state_tracks_all_four_indices_and_anchors_bottom_left() {
 
 #[test]
 fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
-    assert!(!should_def_window_proc_syskeydown(WPARAM(usize::from(VK_F4.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_SPACE.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_F10.0))));
-    assert!(should_def_window_proc_syskeydown(WPARAM(usize::from(VK_MENU.0))));
+    assert!(!should_def_window_proc_syskeydown(usize::from(VK_F4)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_SPACE)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_F10)));
+    assert!(should_def_window_proc_syskeydown(usize::from(VK_MENU)));
 
     let maximized = WindowFlags::VISIBLE | WindowFlags::MAXIMIZED;
     assert!(should_refit_maximized_on_dpi_change(maximized, false, true, false));
@@ -313,22 +314,22 @@ fn syskeydown_alt_f4_fullscreen_styles_pack_points_and_dpi_refit_guards() {
     assert_eq!(win_s & WS_SIZEBOX, WS_SIZEBOX);
     assert_eq!(win_ex & WS_EX_WINDOWEDGE, WS_EX_WINDOWEDGE);
     let (fs_s, fs_ex) = (base | WindowFlags::MARKER_BORDERLESS_FULLSCREEN).to_window_styles();
-    assert_eq!((fs_s & WS_OVERLAPPEDWINDOW).0, 0);
+    assert_eq!(fs_s & WS_OVERLAPPEDWINDOW, 0);
     assert_eq!(
-        (fs_ex & (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE)).0,
+        fs_ex & (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE),
         0
     );
 
     let valid = RECT { left: 100, top: 80, right: 720, bottom: 720 };
-    assert!(can_restore_rect_directly(SW_RESTORE.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_SHOWMAXIMIZED.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_SHOWMINIMIZED.0 as u32, valid, true));
-    assert!(!can_restore_rect_directly(SW_RESTORE.0 as u32, valid, false));
+    assert!(can_restore_rect_directly(SW_RESTORE as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_SHOWMAXIMIZED as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_SHOWMINIMIZED as u32, valid, true));
+    assert!(!can_restore_rect_directly(SW_RESTORE as u32, valid, false));
 
     for (x, y) in [(0i16, 0i16), (-1920, -100), (-1, -1), (i16::MIN, i16::MAX)] {
         let lp = pack_points(POINTS { x, y });
-        assert_eq!(lp.0 as i16, x);
-        assert_eq!((lp.0 >> 16) as i16, y);
+        assert_eq!(lp as i16, x);
+        assert_eq!((lp >> 16) as i16, y);
     }
     // SAFETY: null HWND is a safe no-op smoke test verifying linkage without `SendInput`.
     unsafe { force_window_active(super::show_plan::dummy_null_hwnd()) };
@@ -367,10 +368,9 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use raw_window_handle::HandleError;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 
-    use crate::backend::PlatformWindowHandle;
+    use crate::backend::WindowBackend;
     use crate::event_loop::{EventLoop, EventLoopError};
     use crate::platform::windows::EventLoopBuilderExtWindows;
 
@@ -384,7 +384,7 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     // SAFETY: `GetCurrentThreadId` takes no arguments.
     let tid = unsafe { GetCurrentThreadId() };
     let destroyed = Arc::new(AtomicBool::new(false));
-    let dummy_hwnd = HWND(std::ptr::with_exposed_provenance_mut::<c_void>(0x1234));
+    let dummy_hwnd = std::ptr::with_exposed_provenance_mut::<c_void>(0x1234);
     let win = super::window::Win32Window::dummy_for_destroyed_test(
         dummy_hwnd,
         Arc::clone(&destroyed),
@@ -394,4 +394,599 @@ fn event_loop_enforces_singleton_recreation_attempt_and_destroyed_window_rejects
     destroyed.store(true, Ordering::Release);
     assert!(matches!(win.window_handle(), Err(HandleError::Unavailable)));
     std::mem::forget(win);
+}
+
+struct TestWin32Loop {
+    active: super::event_loop::Win32ActiveLoop,
+    hwnds: Vec<HWND>,
+}
+
+impl TestWin32Loop {
+    fn new() -> Self {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+
+        // SAFETY: `GetCurrentThreadId` takes no arguments.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let thread_msg_target = super::event_loop::create_event_target_window();
+        let runner_shared = Rc::new(super::event_loop::EventLoopRunner::new());
+        let exec_tasks = super::event_loop::new_exec_queue();
+        super::event_loop::insert_event_target_window_data(
+            thread_msg_target,
+            Rc::clone(&runner_shared),
+            Arc::clone(&exec_tasks),
+        );
+        let active = super::event_loop::Win32ActiveLoop {
+            thread_id,
+            thread_msg_target,
+            runner_shared,
+            exec_tasks,
+        };
+        Self { active, hwnds: Vec::new() }
+    }
+
+    fn create_window(&mut self, attrs: crate::window::WindowAttributes) -> super::window::Win32Window {
+        let win = super::window::Win32Window::new(
+            &self.active,
+            attrs.with_visible(false).with_active(false),
+        )
+        .expect("live Win32 test window creation failed");
+        self.hwnds.push(win.hwnd());
+        win
+    }
+
+    fn pump_messages(&self) {
+        use rune_win32::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        let mut msg = MSG::default();
+        // SAFETY: drains all currently queued messages on this test thread without blocking.
+        unsafe {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                super::ignore(TranslateMessage(&msg));
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+impl Drop for TestWin32Loop {
+    fn drop(&mut self) {
+        use rune_win32::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+        self.pump_messages();
+        super::event_loop::close_exec_queue(&self.active.exec_tasks);
+        for hwnd in self.hwnds.drain(..) {
+            // SAFETY: destroys any live test HWND owned by this thread (no-op if already destroyed).
+            super::ignore(unsafe { DestroyWindow(hwnd) });
+        }
+        // SAFETY: destroys the isolated helper target HWND owned by this test thread.
+        super::ignore(unsafe { DestroyWindow(self.active.thread_msg_target) });
+        self.pump_messages();
+    }
+}
+
+struct TestHandlerGuard<'a>(&'a super::event_loop::EventLoopRunner);
+impl Drop for TestHandlerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.clear_event_handler();
+    }
+}
+
+#[test]
+fn win32_window_creation_with_logical_size_and_reentrant_set_window_pos_never_deadlocks() {
+    use std::cell::RefCell;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+
+    use crate::backend::WindowBackend;
+    use crate::event::WindowEvent;
+    use crate::window::{Theme, WindowAttributes};
+
+    let mut lp = TestWin32Loop::new();
+    let win = lp.create_window(
+        WindowAttributes::default().with_inner_size(LogicalSize::new(320.0, 240.0)),
+    );
+    assert!(win.inner_size().width > 0 && win.inner_size().height > 0);
+
+    let resized = RefCell::new(Vec::<PhysicalSize<u32>>::new());
+    let _guard = TestHandlerGuard(&lp.active.runner_shared);
+    // SAFETY: `_guard` clears the handler before `win` and `resized` drop.
+    unsafe {
+        lp.active.runner_shared.set_event_handler(|event| {
+            if let super::event_loop::InternalEvent::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } = event
+            {
+                assert!(win.scale_factor() > 0.0);
+                super::ignore(win.theme());
+                resized.borrow_mut().push(size);
+            }
+        });
+    }
+
+    super::ignore(win.request_inner_size(Size::Logical(LogicalSize::new(420.0, 260.0))));
+    win.set_outer_position(Position::Physical(PhysicalPosition::new(64, 64)));
+    win.set_theme(Some(Theme::Dark));
+    win.set_theme(None);
+
+    // SAFETY: synchronously re-enters `RuneWndProc` (`WM_WINDOWPOSCHANGING`/`WM_SIZE`) on live HWND.
+    super::ignore(unsafe {
+        SetWindowPos(
+            win.hwnd(),
+            std::ptr::null_mut(),
+            64,
+            64,
+            480,
+            320,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    });
+    lp.pump_messages();
+
+    assert!(!resized.borrow().is_empty(), "expected synchronous SetWindowPos to emit Resized");
+    assert!(win.inner_size().width > 0 && win.inner_size().height > 0);
+}
+
+#[test]
+fn windowposchanging_and_dpichanged_reenter_without_holding_window_state_lock() {
+    use std::cell::Cell;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, WINDOWPOS, WM_DPICHANGED,
+        WM_WINDOWPOSCHANGING,
+    };
+
+    use crate::backend::WindowBackend;
+    use crate::window::{Fullscreen, WindowAttributes};
+
+    let mut lp = TestWin32Loop::new();
+    let win = lp.create_window(
+        WindowAttributes::default().with_inner_size(LogicalSize::new(300.0, 220.0)),
+    );
+    let new_dpi: u32 = if (win.scale_factor() - 1.5).abs() < 0.01 { 96 } else { 144 };
+    let expected_scale = super::dpi::dpi_to_scale_factor(new_dpi);
+
+    // Exercise `WM_WINDOWPOSCHANGING` under borderless fullscreen, then restore.
+    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+    let mut wp = WINDOWPOS {
+        hwnd: win.hwnd(),
+        x: 40,
+        y: 40,
+        cx: 400,
+        cy: 300,
+        flags: SWP_NOZORDER | SWP_NOACTIVATE,
+        ..Default::default()
+    };
+    let wp_lparam = (&raw mut wp).expose_provenance() as isize;
+    // SAFETY: `wp` remains live on this stack during synchronous `SendMessageW`.
+    super::ignore(unsafe {
+        SendMessageW(win.hwnd(), WM_WINDOWPOSCHANGING, 0, wp_lparam)
+    });
+    win.set_fullscreen(None);
+
+    let seen_scale = Cell::new(None);
+    let _guard = TestHandlerGuard(&lp.active.runner_shared);
+    // SAFETY: `_guard` clears the handler before `win` and `seen_scale` drop.
+    unsafe {
+        lp.active.runner_shared.set_event_handler(|event| {
+            if let super::event_loop::InternalEvent::ScaleFactorChanged {
+                scale_factor,
+                new_inner_size,
+                ..
+            } = event
+            {
+                seen_scale.set(Some(scale_factor));
+                // Re-entrantly acquire `window_state_lock()` via `PlatformWindow` getters and a
+                // nested `WM_WINDOWPOSCHANGING` while `WM_DPICHANGED` is in flight.
+                assert!(win.scale_factor() > 0.0);
+                super::ignore(win.is_resizable());
+                *new_inner_size.lock().unwrap_or_else(|e| e.into_inner()) =
+                    PhysicalSize::new(500, 360);
+                let mut nested = WINDOWPOS {
+                    hwnd: win.hwnd(),
+                    x: 50,
+                    y: 50,
+                    cx: 500,
+                    cy: 360,
+                    flags: SWP_NOZORDER | SWP_NOACTIVATE,
+                    ..Default::default()
+                };
+                let nested_lp = (&raw mut nested).expose_provenance() as isize;
+                // SAFETY: `nested` remains live on this stack during synchronous `SendMessageW`.
+                super::ignore(SendMessageW(
+                    win.hwnd(),
+                    WM_WINDOWPOSCHANGING,
+                    0,
+                    nested_lp,
+                ));
+            }
+        });
+    }
+
+    let mut suggested = RECT { left: 50, top: 50, right: 550, bottom: 450 };
+    let dpi_wparam = ((new_dpi << 16) | new_dpi) as usize;
+    let dpi_lparam = (&raw mut suggested).expose_provenance() as isize;
+    // SAFETY: `suggested` remains live on this stack during synchronous `WM_DPICHANGED`.
+    super::ignore(unsafe {
+        SendMessageW(win.hwnd(), WM_DPICHANGED, dpi_wparam, dpi_lparam)
+    });
+
+    assert!(
+        (seen_scale.get().expect("ScaleFactorChanged dispatched") - expected_scale).abs()
+            < f64::EPSILON
+    );
+    assert!((win.scale_factor() - expected_scale).abs() < f64::EPSILON);
+}
+
+#[test]
+fn event_loop_runner_drains_events_buffered_during_redraw_requested_and_about_to_wait() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use crate::event::WindowEvent;
+    use crate::window::WindowId;
+
+    use super::event_loop::{EventLoopRunner, InternalEvent};
+
+    let runner = Rc::new(EventLoopRunner::new());
+    let log = RefCell::new(Vec::<&'static str>::new());
+    let sent_init = Cell::new(false);
+    let sent_wait = Cell::new(false);
+    let _guard = TestHandlerGuard(&runner);
+
+    // SAFETY: `_guard` clears the handler before `runner`, `log`, `sent_init`, and `sent_wait` drop.
+    unsafe {
+        runner.set_event_handler(|event| match event {
+            InternalEvent::NewEvents(_) => {
+                log.borrow_mut().push("new_events");
+                if !sent_init.replace(true) {
+                    runner.send_event(InternalEvent::WindowEvent {
+                        window_id: WindowId(1),
+                        event: WindowEvent::Focused(true),
+                    });
+                }
+            }
+            InternalEvent::Resumed => {
+                log.borrow_mut().push("resumed");
+                runner.send_event(InternalEvent::WindowEvent {
+                    window_id: WindowId(1),
+                    event: WindowEvent::Focused(false),
+                });
+            }
+            InternalEvent::WindowEvent { event: WindowEvent::RedrawRequested, .. } => {
+                log.borrow_mut().push("redraw");
+                // Nested `RedrawRequested` while `should_buffer()` must not panic.
+                runner.send_event(InternalEvent::WindowEvent {
+                    window_id: WindowId(1),
+                    event: WindowEvent::RedrawRequested,
+                });
+                runner.send_event(InternalEvent::WindowEvent {
+                    window_id: WindowId(1),
+                    event: WindowEvent::Moved(PhysicalPosition::new(10, 20)),
+                });
+            }
+            InternalEvent::WindowEvent { event: WindowEvent::Focused(true), .. } => {
+                log.borrow_mut().push("focused_in");
+            }
+            InternalEvent::WindowEvent { event: WindowEvent::Focused(false), .. } => {
+                log.borrow_mut().push("focused_out");
+            }
+            InternalEvent::WindowEvent { event: WindowEvent::Moved(_), .. } => {
+                log.borrow_mut().push("moved");
+            }
+            InternalEvent::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                log.borrow_mut().push("close_req");
+            }
+            InternalEvent::AboutToWait => {
+                log.borrow_mut().push("about_to_wait");
+                if !sent_wait.replace(true) {
+                    runner.send_event(InternalEvent::WindowEvent {
+                        window_id: WindowId(1),
+                        event: WindowEvent::CloseRequested,
+                    });
+                }
+            }
+            InternalEvent::LoopExiting => {
+                log.borrow_mut().push("exiting");
+            }
+            _ => {}
+        });
+    }
+
+    runner.wakeup();
+    assert_eq!(*log.borrow(), vec!["new_events", "focused_in", "resumed", "focused_out"]);
+
+    runner.send_event(InternalEvent::WindowEvent {
+        window_id: WindowId(1),
+        event: WindowEvent::RedrawRequested,
+    });
+    assert_eq!(
+        *log.borrow(),
+        vec!["new_events", "focused_in", "resumed", "focused_out", "redraw", "moved"]
+    );
+
+    runner.prepare_wait();
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "new_events",
+            "focused_in",
+            "resumed",
+            "focused_out",
+            "redraw",
+            "moved",
+            "about_to_wait",
+            "close_req",
+        ]
+    );
+
+    runner.loop_destroyed();
+    assert_eq!(log.borrow().last().copied(), Some("exiting"));
+    assert!(runner.take_panic_error().is_ok());
+}
+
+#[test]
+fn keyboard_layout_cache_and_builder_dispatch_without_holding_cache_lock_across_win32() {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        PostMessageW, SendMessageW, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
+    };
+
+    use crate::event::{ElementState, WindowEvent};
+    use crate::window::WindowAttributes;
+
+    use super::keyboard::layout::{LayoutCache, layout_cache};
+    use super::keyboard::warm_keyboard_layout;
+
+    // SAFETY: `GetCurrentThreadId` takes no arguments.
+    let tid = unsafe { GetCurrentThreadId() };
+    warm_keyboard_layout(tid);
+    let first = LayoutCache::current_layout();
+    let second = LayoutCache::current_layout();
+    assert_ne!(first.hkl, 0);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(layout_cache().try_lock().is_ok());
+    super::ignore(LayoutCache::current_mods());
+    assert!(layout_cache().try_lock().is_ok());
+
+    let mut lp = TestWin32Loop::new();
+    let win = lp.create_window(WindowAttributes::default());
+    let states = RefCell::new(Vec::<ElementState>::new());
+    let _guard = TestHandlerGuard(&lp.active.runner_shared);
+
+    // SAFETY: `_guard` clears the handler before `win` and `states` drop.
+    unsafe {
+        lp.active.runner_shared.set_event_handler(|event| {
+            if let super::event_loop::InternalEvent::WindowEvent {
+                event: WindowEvent::KeyboardInput { event, .. },
+                ..
+            } = event
+            {
+                assert!(
+                    layout_cache().try_lock().is_ok(),
+                    "layout_cache must never be held during KeyboardInput dispatch"
+                );
+                assert_ne!(LayoutCache::current_layout().hkl, 0);
+                super::ignore(LayoutCache::current_mods());
+                states.borrow_mut().push(event.state);
+            }
+        });
+    }
+
+    let down_lp = 0x001E_0001;
+    let up_lp = (0xC01E_0001u32 as i32) as isize;
+    // Queue `WM_CHAR` before synchronous `WM_KEYDOWN` so `KeyEventBuilder` takes the paired
+    // `WM_KEYDOWN` -> `WM_CHAR` path, then pump to exercise `LayoutCache::current_layout()` in
+    // `WM_CHAR` as well as `WM_KEYUP`.
+    // SAFETY: posts/sends keyboard messages to the live test HWND owned by this thread.
+    unsafe {
+        super::ignore(PostMessageW(
+            win.hwnd(),
+            WM_CHAR,
+            'a' as usize,
+            down_lp,
+        ));
+        super::ignore(SendMessageW(
+            win.hwnd(),
+            WM_KEYDOWN,
+            usize::from(VK_A),
+            down_lp,
+        ));
+    }
+    lp.pump_messages();
+    // SAFETY: sends synchronous `WM_KEYUP` to the live test HWND owned by this thread.
+    unsafe {
+        super::ignore(SendMessageW(
+            win.hwnd(),
+            WM_KEYUP,
+            usize::from(VK_A),
+            up_lp,
+        ));
+    }
+
+    assert!(states.borrow().contains(&ElementState::Pressed));
+    assert!(states.borrow().contains(&ElementState::Released));
+    assert!(layout_cache().try_lock().is_ok());
+}
+
+#[test]
+fn cursor_visibility_and_destroyed_window_grab_never_block_background_caller() {
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use rune_win32::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    use crate::backend::WindowBackend;
+    use crate::event_loop::ExternalError;
+    use crate::window::{CursorGrabMode, WindowAttributes};
+
+    let mut lp = TestWin32Loop::new();
+    let win = Arc::new(lp.create_window(WindowAttributes::default()));
+
+    // 1. Fire-and-forget `set_cursor_visible` never blocks when UI thread is not pumping.
+    let (vis_tx, vis_rx) = mpsc::channel();
+    let win_vis = Arc::clone(&win);
+    let t_vis = thread::spawn(move || {
+        win_vis.set_cursor_visible(false);
+        win_vis.set_cursor_visible(true);
+        super::ignore(vis_tx.send(()));
+    });
+    vis_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("set_cursor_visible must not block background caller");
+    t_vis.join().expect("cursor visibility worker panicked");
+
+    // 2. Destroyed HWND immediately returns `Err(ExternalError::Ignored)` from background thread.
+    // SAFETY: destroys `win.hwnd()` synchronously on its owning UI thread (`WM_NCDESTROY`).
+    super::ignore(unsafe { DestroyWindow(win.hwnd()) });
+    let (grab_tx, grab_rx) = mpsc::channel();
+    let win_grab = Arc::clone(&win);
+    let t_grab = thread::spawn(move || {
+        super::ignore(grab_tx.send(win_grab.set_cursor_grab(CursorGrabMode::Confined)));
+    });
+    let destroyed_res = grab_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("destroyed window set_cursor_grab must not block background caller");
+    assert!(matches!(destroyed_res, Err(ExternalError::Ignored)));
+    t_grab.join().expect("destroyed grab worker panicked");
+
+    // 3. Live HWND whose event loop has closed immediately rejects off-thread grab cleanly.
+    let win2 = Arc::new(lp.create_window(WindowAttributes::default()));
+    super::event_loop::close_exec_queue(&lp.active.exec_tasks);
+    let (closed_tx, closed_rx) = mpsc::channel();
+    let win2_bg = Arc::clone(&win2);
+    let t_closed = thread::spawn(move || {
+        super::ignore(closed_tx.send(win2_bg.set_cursor_grab(CursorGrabMode::Confined)));
+    });
+    let closed_res = closed_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("closed-loop set_cursor_grab must not block background caller");
+    assert!(matches!(closed_res, Err(ExternalError::Ignored)));
+    t_closed.join().expect("closed-loop grab worker panicked");
+}
+
+#[test]
+fn concurrent_shutdown_cancels_queued_tasks_before_exit_callbacks_without_hanging() {
+    use std::cell::Cell;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::thread;
+
+    use crate::backend::WindowBackend;
+    use crate::event_loop::ExternalError;
+    use crate::window::{CursorGrabMode, WindowAttributes};
+
+    // 1. A task queued before shutdown is cancelled BEFORE `LoopExiting` runs so joining the
+    //    blocked worker inside an exit callback never deadlocks.
+    let mut lp = TestWin32Loop::new();
+    let win = Arc::new(lp.create_window(WindowAttributes::default()));
+    let (done_tx, done_rx) = mpsc::channel();
+    let win_bg = Arc::clone(&win);
+    let worker = thread::spawn(move || {
+        super::ignore(done_tx.send(win_bg.set_cursor_grab(CursorGrabMode::Confined)));
+    });
+    let deadline = now() + Duration::from_secs(3);
+    loop {
+        let queued = lp
+            .active
+            .exec_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|q| !q.is_empty());
+        if queued {
+            break;
+        }
+        assert!(now() < deadline, "timed out waiting for background grab task to enqueue");
+        thread::yield_now();
+    }
+
+    let exited_cleanly = Cell::new(false);
+    {
+        let _guard = TestHandlerGuard(&lp.active.runner_shared);
+        // SAFETY: `_guard` clears the handler before `done_rx` and `exited_cleanly` drop.
+        unsafe {
+            lp.active.runner_shared.set_event_handler(|event| {
+                if matches!(event, super::event_loop::InternalEvent::LoopExiting) {
+                    let res = done_rx
+                        .recv_timeout(Duration::from_secs(3))
+                        .expect("queued grab task must wake before LoopExiting");
+                    assert!(matches!(res, Err(ExternalError::Ignored)));
+                    exited_cleanly.set(true);
+                }
+            });
+        }
+        // Mirror `Win32EventLoop::run_app_dyn`: close exec queue strictly BEFORE `loop_destroyed()`.
+        super::event_loop::close_exec_queue(&lp.active.exec_tasks);
+        lp.active.runner_shared.loop_destroyed();
+    }
+    assert!(exited_cleanly.get(), "LoopExiting callback must observe cancelled worker");
+    worker.join().expect("shutdown worker panicked");
+
+    // 2. Concurrent worker storm racing `execute_in_thread_checked` and `set_cursor_grab` against
+    //    `close_exec_queue` always terminates cleanly with zero hangs.
+    let mut lp2 = TestWin32Loop::new();
+    let win2 = Arc::new(lp2.create_window(WindowAttributes::default()));
+    let exec = lp2.active.create_thread_executor();
+    let barrier = Arc::new(Barrier::new(5));
+    let (storm_tx, storm_rx) = mpsc::channel();
+    let mut threads = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let b = Arc::clone(&barrier);
+        let w = Arc::clone(&win2);
+        let ex = exec.clone();
+        let tx = storm_tx.clone();
+        threads.push(thread::spawn(move || {
+            b.wait();
+            for _ in 0..32 {
+                if !ex.execute_in_thread_checked(|| {}) {
+                    break;
+                }
+                if matches!(w.set_cursor_grab(CursorGrabMode::Confined), Err(ExternalError::Ignored)) {
+                    break;
+                }
+            }
+            super::ignore(tx.send(()));
+        }));
+    }
+    drop(storm_tx);
+    barrier.wait();
+    lp2.pump_messages();
+    lp2.pump_messages();
+    super::event_loop::close_exec_queue(&lp2.active.exec_tasks);
+    for _ in 0..4 {
+        storm_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("concurrent shutdown worker must not hang");
+    }
+    for t in threads {
+        t.join().expect("concurrent shutdown storm worker panicked");
+    }
+}
+#[test]
+fn drain_exec_queue_preserves_fifo_order_across_nested_dispatch() {
+    use std::sync::{Arc, Mutex};
+    let tasks = super::event_loop::new_exec_queue();
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let (tasks_a, order_a, order_b, order_c) =
+        (Arc::clone(&tasks), Arc::clone(&order), Arc::clone(&order), Arc::clone(&order));
+    {
+        let mut guard = tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let q = guard.as_mut().expect("open exec queue");
+        q.push_back((1, Box::new(move || {
+            order_a.lock().unwrap_or_else(|e| e.into_inner()).push("A");
+            tasks_a.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().push_back((
+                3,
+                Box::new(move || order_c.lock().unwrap_or_else(|e| e.into_inner()).push("C")),
+            ));
+            super::event_loop::drain_exec_queue(&tasks_a);
+        })));
+        q.push_back((2, Box::new(move || order_b.lock().unwrap_or_else(|e| e.into_inner()).push("B"))));
+    }
+    super::event_loop::drain_exec_queue(&tasks);
+    assert_eq!(*order.lock().unwrap_or_else(|e| e.into_inner()), vec!["A", "B", "C"]);
 }

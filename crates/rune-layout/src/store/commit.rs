@@ -1,0 +1,586 @@
+//! Flatten-pass reconciliation for [`LayoutStore`]: commit begin/end, post-order `sync_node`,
+//! memoized slot reuse and rekeying, parked subtree splice, and `O(unmounted)` teardown.
+
+use crate::cache::{CompactCache, NO_OVERFLOW};
+use crate::style::LayoutStyle;
+use crate::types::Display;
+
+use super::slot::{
+    ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT, MUTATED_BIT,
+    SlotId, SlotMeta, reserve_quarter_octave,
+};
+use super::{
+    CommitPhase, LayoutStore, ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, attach_children,
+    detach_children,
+};
+
+pub(super) enum ReconcileMode<'a> {
+    Live { force_measure_dirty: bool },
+    Parked(Option<&'a ParkedSlotLayout>),
+}
+
+impl LayoutStore {
+    #[inline]
+    fn clear_commit_dirty_slots(&mut self) {
+        for idx in self.commit_dirty_slots.drain(..) {
+            if let Some(m) = self.meta.get_mut(idx as usize) {
+                m.len_and_flags &= !COMMIT_DIRTY_BIT;
+            }
+        }
+        self.dirty_child_positions.clear();
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    fn dirty_child_positions_start(&self, child_mark: u32) -> usize {
+        let mut start = self.dirty_child_positions.len();
+        while start > 0 && self.dirty_child_positions[start - 1] >= child_mark {
+            start -= 1;
+        }
+        start
+    }
+
+    #[inline]
+    pub fn begin_commit(&mut self) {
+        self.clear_commit_dirty_slots();
+        self.phase = CommitPhase::Flattening;
+        self.commit_gen = self.commit_gen.wrapping_add(1);
+        if self.commit_gen == 0 {
+            self.commit_gen = 1;
+            self.born_commit.fill(0);
+        }
+        core::mem::swap(&mut self.prev_children, &mut self.curr_children);
+        self.curr_children.clear();
+        core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
+        self.curr_live_slots.clear();
+        self.child_scratch.clear();
+        self.node_idx.fill(UNMOUNTED);
+        self.prev_live = self.live_count();
+        self.visited_existing = 0;
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn begin_children(&self) -> usize {
+        self.child_scratch.len()
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub fn push_child(&mut self, child: SlotId) {
+        let pos = self.child_scratch.len();
+        self.child_scratch.push(child.0);
+        if !self.commit_dirty_slots.is_empty()
+            && !self.uniform_grids.is_empty()
+            && self.meta[child.0 as usize].is_commit_dirty()
+        {
+            self.dirty_child_positions.push(pos as u32);
+        }
+    }
+
+    #[inline]
+    pub fn can_reuse(&self, key: u64, slot: SlotId) -> bool {
+        let idx = slot.0 as usize;
+        self.slot_owns_key(key, slot)
+            && self.node_idx.get(idx).copied() == Some(UNMOUNTED)
+            && self.meta.get(idx).is_some_and(|m| !m.has_mutated())
+    }
+
+    #[inline]
+    pub fn is_used_this_commit(&self, key: u64) -> bool {
+        self.key_get(key)
+            .is_some_and(|s| self.node_idx.get(s as usize).copied() != Some(UNMOUNTED))
+    }
+
+    #[inline]
+    pub fn reuse_slot(&mut self, slot: SlotId, node_idx: u32) {
+        let idx = slot.0 as usize;
+        debug_assert!(idx < self.meta.len());
+        if self.node_idx[idx] == UNMOUNTED {
+            self.visited_existing += 1;
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
+            self.curr_live_slots.push(slot.0);
+        }
+        self.node_idx[idx] = node_idx;
+        let old_start = self.meta[idx].child_start as usize;
+        let len = self.meta[idx].child_len() as usize;
+        let new_start = self.curr_children.len() as u32;
+        if len > 0 {
+            reserve_quarter_octave(&mut self.curr_children, len);
+            self.curr_children.extend_from_slice(&self.prev_children[old_start..old_start + len]);
+        }
+        self.meta[idx].child_start = new_start;
+    }
+
+    #[inline]
+    pub fn reuse_contiguous_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
+        self.reuse_slots_iter(slots.iter().copied(), first_node_idx);
+    }
+
+    #[inline]
+    pub fn reuse_slots_iter(
+        &mut self,
+        slots: impl ExactSizeIterator<Item = SlotId>,
+        first_node_idx: u32,
+    ) {
+        let count = slots.len();
+        if count == 0 {
+            return;
+        }
+        reserve_quarter_octave(&mut self.curr_live_slots, count);
+        let mut run: Option<(usize, usize)> = None;
+        for (k, slot) in slots.enumerate() {
+            let idx = slot.0 as usize;
+            debug_assert!(idx < self.meta.len());
+            if self.node_idx[idx] == UNMOUNTED {
+                self.visited_existing += 1;
+                self.curr_live_slots.push(slot.0);
+            }
+            self.node_idx[idx] = first_node_idx + k as u32;
+            let old_start = self.meta[idx].child_start as usize;
+            let len = self.meta[idx].child_len() as usize;
+            if len == 0 {
+                self.meta[idx].child_start =
+                    (self.curr_children.len() + run.map_or(0, |(a, b)| b - a)) as u32;
+                continue;
+            }
+            match run {
+                Some((a, b)) if b == old_start => {
+                    self.meta[idx].child_start = (self.curr_children.len() + (b - a)) as u32;
+                    run = Some((a, old_start + len));
+                }
+                Some((a, b)) => {
+                    reserve_quarter_octave(&mut self.curr_children, b - a);
+                    self.curr_children.extend_from_slice(&self.prev_children[a..b]);
+                    self.meta[idx].child_start = self.curr_children.len() as u32;
+                    run = Some((old_start, old_start + len));
+                }
+                None => {
+                    self.meta[idx].child_start = self.curr_children.len() as u32;
+                    run = Some((old_start, old_start + len));
+                }
+            }
+        }
+        if let Some((a, b)) = run {
+            reserve_quarter_octave(&mut self.curr_children, b - a);
+            self.curr_children.extend_from_slice(&self.prev_children[a..b]);
+        }
+    }
+
+
+    pub fn sync_node(
+        &mut self,
+        key: u64,
+        node_idx: u32,
+        style: LayoutStyle,
+        measure: Option<u64>,
+        force_measure_dirty: bool,
+        child_mark: usize,
+        children_dirty: bool,
+    ) -> (SlotId, bool) {
+        self.sync_node_hinted(
+            key, None, node_idx, style, measure, force_measure_dirty, child_mark, children_dirty,
+        )
+    }
+
+    #[inline]
+    pub fn sync_node_hinted(
+        &mut self,
+        key: u64,
+        hint: Option<SlotId>,
+        node_idx: u32,
+        style: LayoutStyle,
+        measure: Option<u64>,
+        force_measure_dirty: bool,
+        child_mark: usize,
+        children_dirty: bool,
+    ) -> (SlotId, bool) {
+        self.reconcile_node(
+            key, hint, node_idx, style, measure, child_mark, children_dirty,
+            ReconcileMode::Live { force_measure_dirty },
+        )
+    }
+
+    #[inline]
+    pub(super) fn reconcile_node(
+        &mut self,
+        key: u64,
+        hint: Option<SlotId>,
+        node_idx: u32,
+        style: LayoutStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        mode: ReconcileMode<'_>,
+    ) -> (SlotId, bool) {
+        let dirty_start = self.dirty_child_positions_start(child_mark as u32);
+        debug_assert!((self.child_scratch.len() - child_mark) as u32 <= CHILD_LEN_MASK);
+        let existing = match hint {
+            Some(h) if self.slot_owns_key(key, h) => Some(h.0),
+            _ => self.key_get(key),
+        };
+        match existing {
+            Some(s) => self.reconcile_existing(
+                s, node_idx, style, measure, child_mark, children_dirty, dirty_start, mode,
+            ),
+            None => {
+                let warm = match mode {
+                    ReconcileMode::Live { .. } => None,
+                    ReconcileMode::Parked(w) => w,
+                };
+                self.insert_new_slot(
+                    key, node_idx, style, measure, child_mark, children_dirty, dirty_start, warm,
+                )
+            }
+        }
+    }
+
+    fn reconcile_existing(
+        &mut self,
+        s: u32,
+        node_idx: u32,
+        style: LayoutStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        dirty_start: usize,
+        mode: ReconcileMode<'_>,
+    ) -> (SlotId, bool) {
+        let child_len = (self.child_scratch.len() - child_mark) as u32;
+        let idx = s as usize;
+        let first_visit = self.node_idx[idx] == UNMOUNTED;
+        if first_visit {
+            self.visited_existing += 1;
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
+            self.curr_live_slots.push(s);
+        }
+        self.node_idx[idx] = node_idx;
+
+        let old_start = self.meta[idx].child_start as usize;
+        let old_len = self.meta[idx].child_len();
+        let kids_changed = if old_len != child_len {
+            true
+        } else if child_len == 0 {
+            false
+        } else {
+            let new_kids = &self.child_scratch[child_mark..];
+            if first_visit {
+                &self.prev_children[old_start..old_start + old_len as usize] != new_kids
+            } else {
+                &self.curr_children[old_start..old_start + old_len as usize] != new_kids
+            }
+        };
+        if kids_changed {
+            let old_arena = if first_visit {
+                self.prev_children.as_slice()
+            } else {
+                self.curr_children.as_slice()
+            };
+            detach_children(&mut self.parents, old_arena, s, old_start, old_len as usize);
+        }
+        if child_len > 0
+            && let Some(new_kids) = self.child_scratch.get(child_mark..)
+        {
+            attach_children(&mut self.parents, s, new_kids);
+        }
+        let child_start = if child_len == 0 {
+            self.curr_children.len() as u32
+        } else if !first_visit && !kids_changed {
+            old_start as u32
+        } else {
+            let start = self.curr_children.len() as u32;
+            let new_kids = &self.child_scratch[child_mark..];
+            reserve_quarter_octave(&mut self.curr_children, new_kids.len());
+            self.curr_children.extend_from_slice(new_kids);
+            start
+        };
+
+        let style_changed = self.styles[idx] != style;
+        if style_changed {
+            self.styles[idx] = style;
+        }
+        let slot_display = self.styles[idx].display();
+        if !self.grid_infos.is_empty() && (slot_display != Display::Grid || child_len == 0) {
+            self.grid_infos.remove(&(s as u64));
+        }
+
+        let force_measure_dirty = matches!(mode, ReconcileMode::Live { force_measure_dirty: true });
+        let had_measure = self.meta[idx].has_context();
+        let has_measure = measure.is_some();
+        let measure_changed = match (had_measure, measure) {
+            (false, None) => false,
+            (false, Some(new_m)) => { self.leaf_hashes[idx] = new_m; true }
+            (true, None) => { self.leaf_hashes[idx] = 0; true }
+            (true, Some(new_m)) => {
+                let changed = force_measure_dirty || self.leaf_hashes[idx] != new_m;
+                self.leaf_hashes[idx] = new_m;
+                changed
+            }
+        };
+        let was_mutated = self.meta[idx].has_mutated();
+        let ancestors_stale = self.meta[idx].has_ancestors_stale();
+        let was_commit_dirty = self.meta[idx].is_commit_dirty();
+        let now_mutated = was_mutated || style_changed || kids_changed || measure_changed;
+        let track_grids = !self.uniform_grids.is_empty();
+
+        let (dirty, now_commit_dirty, now_ancestors_stale) = match mode {
+            ReconcileMode::Live { .. } => {
+                let dirty = style_changed
+                    || kids_changed
+                    || measure_changed
+                    || children_dirty
+                    || ancestors_stale
+                    || (was_mutated && self.caches[idx].is_empty());
+                if dirty {
+                    self.caches[idx]
+                        .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                }
+                (dirty, was_commit_dirty || (dirty && track_grids), false)
+            }
+            ReconcileMode::Parked(warm) => {
+                if track_grids {
+                    self.uniform_grids.remove(&(s as u64));
+                }
+                let dirty = if let Some(w) = warm.filter(|w| !children_dirty && !w.cache.is_empty())
+                {
+                    if self.cache_overflow[idx] != NO_OVERFLOW {
+                        self.cache_overflows.release(&mut self.cache_overflow[idx]);
+                    }
+                    if !self.grid_infos.is_empty() {
+                        self.grid_infos.remove(&(s as u64));
+                    }
+                    self.caches[idx] = w.cache;
+                    if let Some(cf) = w.cold_final {
+                        self.cache_overflow[idx] = self.cache_overflows.alloc_cold_final(cf);
+                    }
+                    self.boxes[idx] = BoxLayout {
+                        x: w.box_rect[0],
+                        y: w.box_rect[1],
+                        w: w.box_rect[2],
+                        h: w.box_rect[3],
+                        inset: w.inset,
+                    };
+                    false
+                } else {
+                    self.caches[idx]
+                        .clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    true
+                };
+                (dirty, was_commit_dirty || track_grids, ancestors_stale && !dirty)
+            }
+        };
+
+        self.meta[idx] = SlotMeta {
+            child_start,
+            len_and_flags: child_len
+                | if has_measure { HAS_CTX_BIT } else { 0 }
+                | if now_mutated { MUTATED_BIT } else { 0 }
+                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
+                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 },
+        };
+        if now_mutated && !was_mutated {
+            self.mutated_slots.push(s);
+        }
+        if now_commit_dirty && !was_commit_dirty {
+            self.commit_dirty_slots.push(s);
+        }
+
+        match mode {
+            ReconcileMode::Live { .. } if track_grids && self.uniform_grids.contains_key(&(s as u64)) => {
+                if !first_visit
+                    || style_changed
+                    || kids_changed
+                    || measure_changed
+                    || ancestors_stale
+                    || slot_display != Display::Grid
+                    || child_len == 0
+                {
+                    self.uniform_grids.remove(&(s as u64));
+                } else {
+                    let dirty_slice = &self.dirty_child_positions[dirty_start..];
+                    if !dirty_slice.is_empty() {
+                        let any_oof = dirty_slice.iter().any(|&pos| {
+                            let cs = self.child_scratch[pos as usize] as usize;
+                            self.styles[cs].position().is_out_of_flow()
+                        });
+                        if any_oof {
+                            self.uniform_grids.remove(&(s as u64));
+                        } else if let Some(ug) = self.uniform_grids.get_mut(&(s as u64)) {
+                            let base = child_mark as u32;
+                            for &pos in dirty_slice {
+                                ug.dirty.step(UniformDirtyEvent::MarkChild(pos - base));
+                            }
+                        }
+                    } else if children_dirty
+                        && let Some(ug) = self.uniform_grids.get_mut(&(s as u64))
+                    {
+                        ug.dirty.step(UniformDirtyEvent::Overflow);
+                    }
+                }
+            }
+            ReconcileMode::Live { .. } => {}
+            ReconcileMode::Parked(_) => self.mark_box_written(idx),
+        }
+
+        self.dirty_child_positions.truncate(dirty_start);
+        self.child_scratch.truncate(child_mark);
+        (SlotId(s), dirty)
+    }
+
+    fn insert_new_slot(
+        &mut self,
+        key: u64,
+        node_idx: u32,
+        style: LayoutStyle,
+        measure: Option<u64>,
+        child_mark: usize,
+        children_dirty: bool,
+        dirty_start: usize,
+        warm: Option<&ParkedSlotLayout>,
+    ) -> (SlotId, bool) {
+        let child_len = (self.child_scratch.len() - child_mark) as u32;
+        let child_start = self.curr_children.len() as u32;
+        if child_len > 0 {
+            let new_kids = &self.child_scratch[child_mark..];
+            reserve_quarter_octave(&mut self.curr_children, new_kids.len());
+            self.curr_children.extend_from_slice(new_kids);
+        }
+        self.dirty_child_positions.truncate(dirty_start);
+        self.child_scratch.truncate(child_mark);
+
+        let track_grids = !self.uniform_grids.is_empty();
+        let (cache, cold_final, box_layout, dirty) = match warm {
+            Some(w) => {
+                let (c, cf) = if children_dirty || w.cache.is_empty() {
+                    (CompactCache::new(), None)
+                } else {
+                    (w.cache, w.cold_final)
+                };
+                let bl = BoxLayout {
+                    x: w.box_rect[0],
+                    y: w.box_rect[1],
+                    w: w.box_rect[2],
+                    h: w.box_rect[3],
+                    inset: w.inset,
+                };
+                (c, cf, bl, children_dirty || c.is_empty())
+            }
+            None => (CompactCache::new(), None, BoxLayout::ZERO, true),
+        };
+        let (s, reused_free, recycled_since_drain) = match self.free.pop() {
+            Some(free_s) => {
+                let since_drain = self.free.len() >= self.committed_free_len;
+                if !since_drain {
+                    self.committed_free_len = self.free.len();
+                }
+                (free_s, true, since_drain)
+            }
+            None => {
+                let s = self.meta.len() as u32;
+                let since_drain = self.reclaim_floor.is_some_and(|floor| s >= floor);
+                (s, false, since_drain)
+            }
+        };
+        // Keep `MUTATED_BIT` set when recycling a slot freed or trimmed since the last drain: an
+        // aborted retry can otherwise reclaim the same `(key, SlotId)` with a different warm
+        // snapshot and let `can_reuse` accept a stale committed reference.
+        let mutated = dirty || recycled_since_drain;
+        let ov = match cold_final {
+            Some(cf) => self.cache_overflows.alloc_cold_final(cf),
+            None => NO_OVERFLOW,
+        };
+        let meta = SlotMeta {
+            child_start,
+            len_and_flags: child_len
+                | if measure.is_some() { HAS_CTX_BIT } else { 0 }
+                | if mutated { MUTATED_BIT } else { 0 }
+                | if track_grids { COMMIT_DIRTY_BIT } else { 0 },
+        };
+        let hash = measure.unwrap_or(0);
+        let idx = s as usize;
+        if reused_free {
+            self.meta[idx] = meta;
+            self.styles[idx] = style;
+            self.caches[idx] = cache;
+            self.boxes[idx] = box_layout;
+            self.leaf_hashes[idx] = hash;
+            self.cache_overflow[idx] = ov;
+            self.born_commit[idx] = self.commit_gen;
+            self.node_idx[idx] = node_idx;
+            self.slot_keys[idx] = key;
+            self.parents[idx] = UNMOUNTED;
+        } else {
+            reserve_quarter_octave(&mut self.meta, 1);
+            reserve_quarter_octave(&mut self.styles, 1);
+            reserve_quarter_octave(&mut self.caches, 1);
+            reserve_quarter_octave(&mut self.boxes, 1);
+            reserve_quarter_octave(&mut self.leaf_hashes, 1);
+            reserve_quarter_octave(&mut self.cache_overflow, 1);
+            reserve_quarter_octave(&mut self.born_commit, 1);
+            reserve_quarter_octave(&mut self.node_idx, 1);
+            reserve_quarter_octave(&mut self.slot_keys, 1);
+            reserve_quarter_octave(&mut self.parents, 1);
+            self.meta.push(meta);
+            self.styles.push(style);
+            self.caches.push(cache);
+            self.boxes.push(box_layout);
+            self.leaf_hashes.push(hash);
+            self.cache_overflow.push(ov);
+            self.born_commit.push(self.commit_gen);
+            self.node_idx.push(node_idx);
+            self.slot_keys.push(key);
+            self.parents.push(UNMOUNTED);
+        }
+        if child_len > 0
+            && let Some(end) = (child_start as usize).checked_add(child_len as usize)
+            && let Some(kids) = self.curr_children.get(child_start as usize..end)
+        {
+            attach_children(&mut self.parents, s, kids);
+        }
+        reserve_quarter_octave(&mut self.curr_live_slots, 1);
+        self.curr_live_slots.push(s);
+        if mutated {
+            self.mutated_slots.push(s);
+        }
+        if track_grids {
+            self.commit_dirty_slots.push(s);
+        }
+        self.key_insert(key, s);
+        if key == 0 {
+            self.zero_key_slot = Some(s);
+        }
+        self.mark_box_written(idx);
+        self.debug_assert_soa_len();
+        (SlotId(s), dirty)
+    }
+
+
+    pub fn finish_flatten(&mut self) {
+        self.clear_commit_dirty_slots();
+        self.phase = CommitPhase::BetweenCommits;
+        if self.visited_existing == self.prev_live {
+            return;
+        }
+        for i in 0..self.prev_live_slots.len() {
+            let s = self.prev_live_slots[i];
+            let idx = s as usize;
+            if self.node_idx[idx] != UNMOUNTED {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            self.key_remove(key);
+            self.clear_slot(s);
+            self.slot_keys[idx] = 0;
+            if key == 0 {
+                self.zero_key_slot = None;
+            }
+            self.free.push(s);
+        }
+    }
+
+    #[inline]
+    pub fn end_commit(&mut self, root: &mut SlotId, remap: impl FnMut(u32, SlotId)) {
+        self.finish_flatten();
+        self.compact_with_root(root, remap);
+    }
+}

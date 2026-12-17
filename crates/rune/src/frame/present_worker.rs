@@ -143,7 +143,7 @@ const fn should_raise_win32_priority(current: i32) -> bool {
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn interactive() {
-    use windows_sys::Win32::System::Threading::{
+    use rune_win32::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     const _: () = assert!(THREAD_PRIORITY_ABOVE_NORMAL == WIN32_PRIORITY_ABOVE_NORMAL);

@@ -137,9 +137,27 @@ impl Ctx {
             label: Some("resolve"),
             source: rune_gpu::ShaderSource::Wgsl(include_str!("resolve.wgsl").into()),
         });
+        let resolve_bgl = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
+            label: Some("resolve"),
+            entries: &[rune_gpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: rune_gpu::ShaderStages::FRAGMENT,
+                ty: rune_gpu::BindingType::Texture {
+                    sample_type: rune_gpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: rune_gpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let resolve_layout = device.create_pipeline_layout(&rune_gpu::PipelineLayoutDescriptor {
+            label: Some("resolve"),
+            bind_group_layouts: &[Some(&resolve_bgl)],
+            immediate_size: 0,
+        });
         let resolve = device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
             label: Some("resolve"),
-            layout: None,
+            layout: Some(&resolve_layout),
             vertex: rune_gpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
             primitive: Default::default(),
             depth_stencil: None,
@@ -161,11 +179,11 @@ impl Ctx {
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &p.out, (PW, PH));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &self.base, [clear.r, clear.g, clear.b, 1.0]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
         self.rune.prepare(&self.device, &self.queue, &mut self.ts.atlas, &[], (PW, PH));
         let mut enc = self.device.create_command_encoder(&Default::default());
         self.rune.draw(&mut enc, &self.text, [0.0; 4]);
-        self.queue.submit([enc.finish()]);
+        self.rune.submit(&self.queue, enc);
     }
 
     fn pass<'e>(enc: &'e mut rune_gpu::CommandEncoder, view: &'e rune_gpu::TextureView, load: rune_gpu::LoadOp<rune_gpu::Color>) -> rune_gpu::RenderPass<'e> {

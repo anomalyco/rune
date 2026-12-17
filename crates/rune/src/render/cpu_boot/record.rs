@@ -194,7 +194,15 @@ impl Recording {
             fade_stops: [0.0; 2],
             backdrop_filters: &[],
             backdrop_filter_offset: 0,
+            effect_backdrops: &[],
+            root_instances: &self.instances,
+            root_index_offset: 0,
+            origin: [0.0; 2],
+            in_layer: false,
+            effects_unchanged: false,
+            cpu_effects: false,
             degraded: false,
+            dither: false,
         }
     }
 

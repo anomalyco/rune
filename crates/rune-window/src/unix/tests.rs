@@ -8,7 +8,7 @@ use crate::unix::xkb::keymap::{keysym_location, keysym_to_key};
 
 #[test]
 fn xkb_maps_meta_keysyms_to_named_meta_with_sided_locations() {
-    use xkbcommon_dl::keysyms;
+    use rune_xkb::keysyms;
     assert_eq!(keysym_to_key(keysyms::Meta_L), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_to_key(keysyms::Meta_R), Key::Named(NamedKey::Meta));
     assert_eq!(keysym_location(keysyms::Meta_L), KeyLocation::Left);
@@ -59,7 +59,7 @@ fn timer_queue_orders_cancels_and_pops_due() {
 
 #[cfg(feature = "wayland")]
 mod wayland_tests {
-    use wayland_client::protocol::wl_pointer::AxisSource;
+    use rune_core::linux_wayland::protocol::wl_pointer::AxisSource;
 
     use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
     use crate::event::{MouseScrollDelta, TouchPhase};
@@ -186,17 +186,30 @@ mod wayland_tests {
             ..prev
         };
         let sz = LogicalSize::new(800, 600);
-        let outcome = evaluate_configure(6, Some(prev), next, sz, sz);
+        let outcome = evaluate_configure(6, Some(prev), next, true, sz, sz);
         assert!(!outcome.resized);
         assert_eq!(outcome.occluded, Some(true));
 
         let (rects, count) = opaque_region_rects(800, 600, 10.0);
-        assert_eq!(count, 2);
-        assert_eq!(rects[0], (0, 0, 800, 590));
-        assert_eq!(rects[1], (10, 590, 780, 10));
+        assert_eq!(count, 3);
+        assert_eq!(rects[0], (10, 0, 780, 10));
+        assert_eq!(rects[1], (0, 10, 800, 580));
+        assert_eq!(rects[2], (10, 590, 780, 10));
 
-        let (_, full_count) = opaque_region_rects(800, 600, 0.0);
+        let (short_rects, short_count) = opaque_region_rects(800, 16, 10.0);
+        assert_eq!(short_count, 1);
+        assert_eq!(short_rects[0], (8, 0, 784, 16));
+
+        let (narrow_rects, narrow_count) = opaque_region_rects(16, 600, 10.0);
+        assert_eq!(narrow_count, 1);
+        assert_eq!(narrow_rects[0], (0, 8, 16, 584));
+
+        let (_, tiny_count) = opaque_region_rects(16, 16, 10.0);
+        assert_eq!(tiny_count, 0);
+
+        let (full_rects, full_count) = opaque_region_rects(800, 600, 0.0);
         assert_eq!(full_count, 1);
+        assert_eq!(full_rects[0], (0, 0, i32::MAX, i32::MAX));
 
         let caps_bytes: Vec<u8> = [1u32, 2, 4].into_iter().flat_map(u32::to_le_bytes).collect();
         let caps = parse_wm_capabilities(&caps_bytes);
@@ -265,8 +278,8 @@ mod wayland_tests {
 mod x11_tests {
     use std::path::PathBuf;
 
-    use x11rb::protocol::sync;
-    use x11rb::protocol::xinput::{NotifyDetail, NotifyMode};
+    use rune_core::linux_x11::sync;
+    use rune_core::linux_x11::xinput::{NotifyDetail, NotifyMode};
 
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
     use crate::unix::x11::dnd::{Dnd, DndDataParseError, DndState};
@@ -396,4 +409,369 @@ mod x11_tests {
         assert_eq!(settings[1].data, SettingData::String(b"rgb"));
         assert_eq!(parse_xft_dpi(&buf).expect("dpi"), Some(144.0));
     }
+}
+#[test]
+#[allow(unsafe_code)]
+fn xkb_read_utf8_snprintf_handles_empty_error_stack_boundary_heap_and_invalid_utf8() {
+    use std::ffi::{c_char, c_int};
+    use crate::unix::xkb::read_utf8_snprintf;
+
+    let sim = |src: &'static [u8]| {
+        move |dst: *mut c_char, cap: usize| -> c_int {
+            if cap > 0 && !dst.is_null() {
+                let copy = src.len().min(cap - 1);
+                // SAFETY: `dst` has `cap` writable bytes provided by `read_utf8_snprintf`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), copy);
+                    *dst.cast::<u8>().add(copy) = 0;
+                }
+            }
+            src.len() as c_int
+        }
+    };
+
+    assert_eq!(read_utf8_snprintf(|_, _| 0), None);
+    assert_eq!(read_utf8_snprintf(|_, _| -1), None);
+    assert_eq!(read_utf8_snprintf(sim("á".as_bytes())), Some("á".into()));
+
+    let exact_63 = "a".repeat(63).into_boxed_str();
+    let exact_63_bytes: &'static [u8] = Box::leak(exact_63).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(exact_63_bytes)), Some("a".repeat(63)));
+
+    let boundary_64 = "b".repeat(64).into_boxed_str();
+    let boundary_64_bytes: &'static [u8] = Box::leak(boundary_64).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(boundary_64_bytes)), Some("b".repeat(64)));
+
+    let long_128 = "é".repeat(64).into_boxed_str();
+    let long_128_bytes: &'static [u8] = Box::leak(long_128).as_bytes();
+    assert_eq!(read_utf8_snprintf(sim(long_128_bytes)), Some("é".repeat(64)));
+
+    assert_eq!(read_utf8_snprintf(sim(&[0xff, 0xfe])), None);
+}
+
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_serial_tracker_records_press_popup_and_input_serials() {
+    use crate::platform::wayland::{WaylandCapturedSerial, WaylandSerialKind};
+    use crate::unix::wayland::seat::serial::WaylandSerialTracker;
+
+    let mut tracker = WaylandSerialTracker::default();
+    tracker.on_seat_added(1);
+    tracker.on_pointer_enter(1, 10);
+    tracker.on_pointer_button(1, 100, true);
+    tracker.on_pointer_button(1, 101, false);
+
+    assert_eq!(
+        tracker.latest_press(10),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 100,
+            kind: WaylandSerialKind::Pointer,
+            source_surface: Some(10),
+        }),
+    );
+    assert_eq!(
+        tracker.latest_input(),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 101,
+            kind: WaylandSerialKind::Pointer,
+            source_surface: Some(10),
+        }),
+    );
+
+    tracker.on_keyboard_enter(1, 20);
+    tracker.on_keyboard_key(1, 200, true);
+    assert_eq!(
+        tracker.latest_popup_grab(20),
+        Some(WaylandCapturedSerial {
+            seat: 1,
+            serial: 200,
+            kind: WaylandSerialKind::Keyboard,
+            source_surface: Some(20),
+        }),
+    );
+    tracker.on_surface_destroyed(20);
+    assert_eq!(tracker.latest_popup_grab(20), None);
+}
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_output_snapshot_stages_until_done_and_commits_v1_immediately() {
+    use crate::unix::wayland::output::OutputSnapshotState;
+
+    // wl_output v4 + zxdg_output_v1: partial updates stay staged until wl_output::done.
+    let mut out_a = OutputSnapshotState::new(10, 4, true);
+    assert_eq!(out_a.committed(), None);
+    assert!(!out_a.on_geometry(100, 200, 1));
+    assert!(!out_a.on_current_mode(2560, 1440, 60_000));
+    assert!(!out_a.on_scale(2));
+    assert_eq!(out_a.committed(), None, "partial updates must stay hidden before done");
+
+    out_a.on_logical_position(50, 100);
+    out_a.on_logical_size(1280, 720);
+    assert_eq!(out_a.committed(), None, "xdg_output fields must stay hidden before done");
+
+    // wl_output::done commits atomically (xdg-output v3 path without zxdg_output_v1::done).
+    assert!(out_a.on_wl_done());
+    let snap = out_a.committed().expect("committed after wl_output::done");
+    assert_eq!(snap.global_name, 10);
+    assert_eq!(snap.physical_position, (100, 200));
+    assert_eq!(snap.physical_size, (2560, 1440));
+    assert_eq!(snap.logical_position, Some((50, 100)));
+    assert_eq!(snap.logical_size, Some((1280, 720)));
+    assert_eq!(snap.scale_factor, 2);
+    assert_eq!(snap.transform, 1);
+    assert_eq!(snap.refresh_millihertz, 60_000);
+
+    // Subsequent partial mutation does NOT leak into committed snapshot until next done!
+    assert!(!out_a.on_current_mode(3840, 2160, 120_000));
+    assert_eq!(out_a.committed().unwrap().physical_size, (2560, 1440));
+    assert!(out_a.on_wl_done());
+    assert_eq!(out_a.committed().unwrap().physical_size, (3840, 2160));
+
+    // wl_output v1 without zxdg_output_v1 never sends done: commits immediately.
+    let mut out_v1 = OutputSnapshotState::new(11, 1, false);
+    assert!(out_v1.on_geometry(0, 0, 0));
+    assert!(out_v1.on_current_mode(1920, 1080, 60_000));
+    assert_eq!(out_v1.committed().unwrap().physical_size, (1920, 1080));
+}
+
+#[cfg(feature = "wayland")]
+#[test]
+fn wayland_set_parent_rejects_cross_display_and_self_parent() {
+    use crate::unix::wayland::window::can_set_wayland_parent;
+    use crate::window::WindowId;
+
+    let child = WindowId(1);
+    let parent = WindowId(2);
+    assert!(can_set_wayland_parent(0x1000, child, 0x1000, parent));
+    assert!(!can_set_wayland_parent(0x1000, child, 0x2000, parent), "cross-display must be rejected");
+    assert!(!can_set_wayland_parent(0x1000, child, 0x1000, child), "self-parent must be rejected");
+    assert!(!can_set_wayland_parent(0, child, 0, parent), "null display must be rejected");
+}
+
+#[test]
+fn event_sink_coalesces_92_configure_burst_preserving_interleaved_events_and_slot() {
+    use crate::dpi::{PhysicalPosition, PhysicalSize};
+    use crate::event::{DeviceId, WindowEvent};
+    use crate::unix::{EventSink, QueuedEvent};
+    use crate::window::WindowId;
+
+    let mut sink = EventSink::new();
+    let win = WindowId(1);
+    for i in 1u32..=92 {
+        sink.push_window_event(
+            WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(f64::from(i), f64::from(i) * 2.0),
+            },
+            win,
+        );
+        if i == 1 {
+            sink.push_window_event(WindowEvent::Occluded(false), win);
+        }
+        sink.push_resized_coalesced(PhysicalSize::new(800 + i, 600 + i), win);
+    }
+    sink.push_window_event(
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(999.0, 999.0),
+        },
+        win,
+    );
+
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 95);
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::Window { window_id, event: WindowEvent::Occluded(false) } if *window_id == win
+    ));
+
+    let resize_positions: Vec<(usize, PhysicalSize<u32>)> = drained
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| match ev {
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(sz) }
+                if *window_id == win =>
+            {
+                Some((idx, *sz))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resize_positions, vec![(93, PhysicalSize::new(892, 692))]);
+
+    let cursor_xs: Vec<f64> = drained
+        .iter()
+        .filter_map(|ev| match ev {
+            QueuedEvent::Window {
+                window_id,
+                event: WindowEvent::CursorMoved { position, .. },
+            } if *window_id == win => Some(position.x),
+            _ => None,
+        })
+        .collect();
+    let mut expected_xs: Vec<f64> = (1u32..=92).map(f64::from).collect();
+    expected_xs.push(999.0);
+    assert_eq!(cursor_xs, expected_xs);
+}
+
+#[test]
+fn event_sink_resize_coalescing_isolates_windows_and_respects_barriers_and_round_trips() {
+    use crate::dpi::PhysicalSize;
+    use crate::event::WindowEvent;
+    use crate::unix::{EventSink, QueuedEvent};
+    use crate::window::WindowId;
+
+    let w1 = WindowId(1);
+    let w2 = WindowId(2);
+    let a = PhysicalSize::new(640, 480);
+    let b = PhysicalSize::new(800, 600);
+    let c = PhysicalSize::new(1024, 768);
+    let d = PhysicalSize::new(1280, 720);
+
+    // Multi-window isolation (including cross-window barriers).
+    let mut sink = EventSink::new();
+    sink.push_resized_coalesced(a, w1);
+    sink.push_resized_coalesced(b, w2);
+    sink.push_scale_factor_changed(w2, 2.0, c);
+    sink.push_resized_coalesced(c, w1);
+    sink.push_resized_coalesced(d, w2);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 4);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w2 && *s == b
+    ));
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::ScaleFactorChanged { window_id, .. } if *window_id == w2
+    ));
+    assert!(matches!(
+        &drained[2],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == c
+    ));
+    assert!(matches!(
+        &drained[3],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w2 && *s == d
+    ));
+
+    // ScaleFactorChanged barrier: [A, B, ScaleFactorChanged, C, D] -> [B, ScaleFactorChanged, D].
+    sink.push_resized_coalesced(a, w1);
+    sink.push_resized_coalesced(b, w1);
+    sink.push_scale_factor_changed(w1, 1.5, b);
+    sink.push_resized_coalesced(c, w1);
+    sink.push_resized_coalesced(d, w1);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == b
+    ));
+    assert!(matches!(
+        &drained[1],
+        QueuedEvent::ScaleFactorChanged { window_id, .. } if *window_id == w1
+    ));
+    assert!(matches!(
+        &drained[2],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == d
+    ));
+
+    // CloseRequested and Destroyed barriers stop coalescing for the same window.
+    for barrier in [WindowEvent::CloseRequested, WindowEvent::Destroyed] {
+        sink.push_resized_coalesced(a, w1);
+        sink.push_resized_coalesced(b, w1);
+        sink.push_window_event(barrier.clone(), w1);
+        sink.push_resized_coalesced(c, w1);
+        sink.push_resized_coalesced(d, w1);
+        let drained: Vec<QueuedEvent> = sink.drain().collect();
+        assert_eq!(drained.len(), 3);
+        assert!(matches!(
+            &drained[0],
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+                if *window_id == w1 && *s == b
+        ));
+        assert!(matches!(
+            &drained[1],
+            QueuedEvent::Window { window_id, event } if *window_id == w1 && *event == barrier
+        ));
+        assert!(matches!(
+            &drained[2],
+            QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+                if *window_id == w1 && *s == d
+        ));
+    }
+
+    // Round-trip [Resized(B), Resized(A)] coalesces to [Resized(A)].
+    sink.push_resized_coalesced(b, w1);
+    sink.push_resized_coalesced(a, w1);
+    let drained: Vec<QueuedEvent> = sink.drain().collect();
+    assert_eq!(drained.len(), 1);
+    assert!(matches!(
+        &drained[0],
+        QueuedEvent::Window { window_id, event: WindowEvent::Resized(s) }
+            if *window_id == w1 && *s == a
+    ));
+}
+
+#[test]
+fn xcursor_rejects_out_of_bounds_hotspot_and_bounds_cache_entries_and_bytes() {
+    use std::sync::Arc;
+    use crate::cursor::CursorIcon;
+    use super::xcursor::{BoundedXCursorCache, XCursorImage, parse_xcursor};
+
+    // Build minimal valid 1x1 XCursor binary, then verify xhot >= width is rejected.
+    let make_xcur = |w: u32, h: u32, xhot: u32, yhot: u32| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"Xcur");
+        out.extend_from_slice(&16u32.to_le_bytes()); // header len
+        out.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // version
+        out.extend_from_slice(&1u32.to_le_bytes()); // ntoc
+        // TOC entry (12 bytes): type, subtype (size), position (16 + 12 = 28)
+        out.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&28u32.to_le_bytes());
+        // Image chunk header (36 bytes)
+        out.extend_from_slice(&36u32.to_le_bytes());
+        out.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&xhot.to_le_bytes());
+        out.extend_from_slice(&yhot.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // delay
+        out.resize(out.len() + (w * h * 4) as usize, 0xff);
+        out
+    };
+    assert!(parse_xcursor(&make_xcur(4, 4, 3, 3), 4).is_some());
+    assert!(parse_xcursor(&make_xcur(4, 4, 4, 0), 4).is_none());
+    assert!(parse_xcursor(&make_xcur(4, 4, 0, 4), 4).is_none());
+
+    // Bounded cache enforces both max_entries and max_bytes with FIFO eviction.
+    let img = |bytes: usize| {
+        Some(Arc::new(XCursorImage {
+            width: 1,
+            height: 1,
+            xhot: 0,
+            yhot: 0,
+            argb: vec![0u8; bytes],
+        }))
+    };
+    let mut cache = BoundedXCursorCache::new(2, 100);
+    cache.insert((CursorIcon::Default, 24), img(40));
+    cache.insert((CursorIcon::Pointer, 24), img(40));
+    assert_eq!((cache.len(), cache.total_bytes()), (2, 80));
+    cache.insert((CursorIcon::Text, 24), img(40));
+    assert_eq!((cache.len(), cache.total_bytes()), (2, 80));
+    assert!(cache.get(&(CursorIcon::Default, 24)).is_none());
+    assert!(cache.get(&(CursorIcon::Text, 24)).is_some());
+    // Single entry exceeding max_bytes is skipped rather than overflowing budget.
+    cache.insert((CursorIcon::Wait, 24), img(120));
+    assert_eq!((cache.len(), cache.total_bytes()), (2, 80));
 }

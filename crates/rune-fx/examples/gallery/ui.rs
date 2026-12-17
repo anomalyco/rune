@@ -1,12 +1,13 @@
 //! Gallery-only UI stand-in: instanced rounded rects, shadows and Inter text from a CPU atlas.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use rune_font::{Cmap, FontRef, GlyphId, GlyphScratch, GposKern, Hmtx, Kern, OutlineSink};
+use rune_svg::{Command, Format, Mask, Origin, Point, Scratch};
 use std::collections::HashMap;
 
 pub const ATLAS: u32 = 2048;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Debug)]
 pub struct UiInst {
     pub rect: [f32; 4],
     pub p: [f32; 4],
@@ -15,6 +16,13 @@ pub struct UiInst {
     pub border: [f32; 4],
     pub uv: [f32; 4],
     pub vp: [f32; 4],
+}
+
+impl UiInst {
+    #[inline]
+    pub const fn to_rows(&self) -> [[f32; 4]; 7] {
+        [self.rect, self.p, self.fill, self.fill2, self.border, self.uv, self.vp]
+    }
 }
 
 /// sRGB hex + alpha -> premultiplied linear.
@@ -32,8 +40,104 @@ pub struct TextRegion {
     pub ascent: f32,
 }
 
+enum KernTable {
+    None,
+    Gpos(GposKern<'static>),
+    Legacy(Kern<'static>),
+}
+
+impl KernTable {
+    fn from_font(font: &FontRef<'static>) -> Self {
+        if let Ok(Some(gpos)) = font.gpos_kern()
+            && gpos.has_lookups()
+        {
+            return Self::Gpos(gpos);
+        }
+        if let Ok(Some(kern)) = font.kern() {
+            return Self::Legacy(kern);
+        }
+        Self::None
+    }
+
+    #[inline]
+    fn pair_value(&self, left: GlyphId, right: GlyphId) -> i16 {
+        match self {
+            Self::None => 0,
+            Self::Gpos(g) => g.pair_value(left, right),
+            Self::Legacy(k) => k.pair_value(left, right),
+        }
+    }
+}
+
+struct Face {
+    font: FontRef<'static>,
+    cmap: Cmap<'static>,
+    hmtx: Hmtx<'static>,
+    kern: KernTable,
+    ascent: f32,
+    descent: f32,
+}
+
+impl Face {
+    fn from_bytes(bytes: &'static [u8]) -> Self {
+        let font = FontRef::from_data(bytes).unwrap();
+        let hhea = font.hhea().unwrap();
+        let cmap = font.cmap().unwrap();
+        let hmtx = font.hmtx().unwrap();
+        let kern = KernTable::from_font(&font);
+        Self {
+            font,
+            cmap,
+            hmtx,
+            kern,
+            ascent: f32::from(hhea.ascender),
+            descent: f32::from(hhea.descender),
+        }
+    }
+}
+
+struct CommandSink<'a> {
+    cmds: &'a mut Vec<Command>,
+    ox: f32,
+    oy: f32,
+}
+
+impl OutlineSink for CommandSink<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.cmds.push(Command::MoveTo(Point::new(self.ox + x, self.oy - y)));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.cmds.push(Command::LineTo(Point::new(self.ox + x, self.oy - y)));
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.cmds.push(Command::QuadTo(
+            Point::new(self.ox + cx, self.oy - cy),
+            Point::new(self.ox + x, self.oy - y),
+        ));
+    }
+
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.cmds.push(Command::CurveTo(
+            Point::new(self.ox + c1x, self.oy - c1y),
+            Point::new(self.ox + c2x, self.oy - c2y),
+            Point::new(self.ox + x, self.oy - y),
+        ));
+    }
+
+    fn close(&mut self) {
+        self.cmds.push(Command::Close);
+    }
+}
+
 pub struct TextAtlas {
-    fonts: Vec<FontRef<'static>>,
+    fonts: [Face; 3],
+    glyph_scratch: GlyphScratch,
+    raster_scratch: Scratch,
+    cmds: Vec<Command>,
+    mask: Vec<u8>,
+    glyphs: Vec<(GlyphId, f32)>,
     pub data: Vec<u8>,
     map: HashMap<(String, u32, u8), TextRegion>,
     x: u32,
@@ -44,12 +148,25 @@ pub struct TextAtlas {
 
 impl TextAtlas {
     pub fn new() -> TextAtlas {
-        let fonts = vec![
-            FontRef::try_from_slice(include_bytes!("../../../rune/assets/Inter-Regular.ttf")).unwrap(),
-            FontRef::try_from_slice(include_bytes!("../../../rune/assets/Inter-Medium.ttf")).unwrap(),
-            FontRef::try_from_slice(include_bytes!("../../../rune/assets/Inter-SemiBold.ttf")).unwrap(),
+        let fonts = [
+            Face::from_bytes(include_bytes!("../../../rune/assets/Inter-Regular.ttf")),
+            Face::from_bytes(include_bytes!("../../../rune/assets/Inter-Medium.ttf")),
+            Face::from_bytes(include_bytes!("../../../rune/assets/Inter-SemiBold.ttf")),
         ];
-        TextAtlas { fonts, data: vec![0; (ATLAS * ATLAS) as usize], map: HashMap::new(), x: 1, y: 1, row_h: 0, dirty: true }
+        TextAtlas {
+            fonts,
+            glyph_scratch: GlyphScratch::new(),
+            raster_scratch: Scratch::new(),
+            cmds: Vec::new(),
+            mask: Vec::new(),
+            glyphs: Vec::new(),
+            data: vec![0; (ATLAS * ATLAS) as usize],
+            map: HashMap::new(),
+            x: 1,
+            y: 1,
+            row_h: 0,
+            dirty: true,
+        }
     }
 
     /// Rasterise (once) and return the region. `weight`: 0 regular, 1 medium, 2 semibold.
@@ -58,40 +175,62 @@ impl TextAtlas {
         if let Some(r) = self.map.get(&key) {
             return *r;
         }
-        let font = &self.fonts[weight as usize];
-        let sf = font.as_scaled(PxScale::from(size_px));
+        let face = &self.fonts[weight as usize];
+        // Match full vertical-height scaling: `size_px` spans `ascent - descent`.
+        let scale = size_px / (face.ascent - face.descent).max(1.0);
+        let ascent = face.ascent * scale;
+        let descent = face.descent * scale;
         let tracking = if size_px > 40.0 { -0.02 * size_px } else { 0.0 };
         let mut pen = 0.0f32;
-        let mut glyphs = Vec::new();
+        self.glyphs.clear();
         let mut prev = None;
         for ch in text.chars() {
-            let id = font.glyph_id(ch);
+            let id = face.cmap.map(ch).unwrap_or(GlyphId::NOTDEF);
             if let Some(p) = prev {
-                pen += sf.kern(p, id);
+                pen += f32::from(face.kern.pair_value(p, id)) * scale;
             }
-            glyphs.push(id.with_scale_and_position(PxScale::from(size_px), ab_glyph::point(pen, sf.ascent())));
-            pen += sf.h_advance(id) + tracking;
+            self.glyphs.push((id, pen));
+            pen += f32::from(face.hmtx.advance(id).unwrap_or(0)) * scale + tracking;
             prev = Some(id);
         }
-        let w = (pen.ceil() as u32 + 4).max(1);
-        let h = (sf.ascent() - sf.descent()).ceil() as u32 + 4;
+        let w = pen.max(0.0).ceil() as u32 + 4;
+        let h = (ascent - descent).max(0.0).ceil() as u32 + 4;
         if self.x + w + 1 > ATLAS {
             self.x = 1;
             self.y += self.row_h + 1;
             self.row_h = 0;
         }
         let (ox, oy) = (self.x + 2, self.y + 2);
-        for g in glyphs {
-            if let Some(og) = font.outline_glyph(g) {
-                let b = og.px_bounds();
-                og.draw(|gx, gy, c| {
-                    let x = ox as i32 + b.min.x as i32 + gx as i32;
-                    let y = oy as i32 + b.min.y as i32 + gy as i32;
-                    if x >= 0 && y >= 0 && (x as u32) < ATLAS && (y as u32) < ATLAS {
-                        let i = (y as u32 * ATLAS + x as u32) as usize;
-                        self.data[i] = self.data[i].max((c * 255.0) as u8);
+        for &(id, gx_pen) in &self.glyphs {
+            self.cmds.clear();
+            let mut sink = CommandSink { cmds: &mut self.cmds, ox: gx_pen, oy: ascent };
+            let ok = face
+                .font
+                .outline_glyph_scaled(id, &[], scale, &mut self.glyph_scratch, &mut sink)
+                .is_ok();
+            if !ok || self.cmds.is_empty() {
+                continue;
+            }
+            self.mask.clear();
+            let at = Mask::with_scratch(&self.cmds, &mut self.raster_scratch)
+                .format(Format::Alpha)
+                .origin(Origin::TopLeft)
+                .render_into_vec(&mut self.mask);
+            let stride = at.width as usize;
+            for gy in 0..at.height {
+                let row = gy as usize * stride;
+                let y = oy as i32 + at.top + gy as i32;
+                if y < 0 || (y as u32) >= ATLAS {
+                    continue;
+                }
+                let dst_row = y as usize * ATLAS as usize;
+                for gx in 0..at.width {
+                    let x = ox as i32 + at.left + gx as i32;
+                    if x >= 0 && (x as u32) < ATLAS {
+                        let i = dst_row + x as usize;
+                        self.data[i] = self.data[i].max(self.mask[row + gx as usize]);
                     }
-                });
+                }
             }
         }
         let r = TextRegion {
@@ -103,7 +242,7 @@ impl TextAtlas {
             ],
             w: w as f32,
             h: h as f32,
-            ascent: sf.ascent() + 2.0,
+            ascent: ascent + 2.0,
         };
         self.x += w + 1;
         self.row_h = self.row_h.max(h);
@@ -119,6 +258,7 @@ pub struct UiRenderer {
     bg: Option<rune_gpu::BindGroup>,
     buf: rune_gpu::Buffer,
     cap: usize,
+    scratch: Vec<[[f32; 4]; 7]>,
     pub atlas_tex: rune_gpu::Texture,
     atlas_view: rune_gpu::TextureView,
     sampler: rune_gpu::Sampler,
@@ -206,7 +346,7 @@ impl UiRenderer {
         });
         let cap = 1024;
         let buf = Self::buffer(device, cap);
-        UiRenderer { pipeline, bgl, bg: None, buf, cap, atlas_tex, atlas_view, sampler }
+        UiRenderer { pipeline, bgl, bg: None, buf, cap, scratch: Vec::new(), atlas_tex, atlas_view, sampler }
     }
 
     fn buffer(device: &rune_gpu::Device, cap: usize) -> rune_gpu::Buffer {
@@ -242,7 +382,9 @@ impl UiRenderer {
             }));
         }
         if !insts.is_empty() {
-            queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(insts));
+            self.scratch.clear();
+            self.scratch.extend(insts.iter().map(UiInst::to_rows));
+            queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(&self.scratch));
         }
     }
 

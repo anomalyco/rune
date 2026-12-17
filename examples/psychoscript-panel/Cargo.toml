@@ -18,11 +18,11 @@ path = "src/bin/bench.rs"
 
 [dependencies]
 rune = { workspace = true, default-features = true, features = ["keys-overlay"] }
-serde = { workspace = true, features = ["derive"] }
-rune-psychoscript = { workspace = true, features = ["serde"] }
+rune-json = { workspace = true }
+rune-psychoscript = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-rune-psychoscript = { workspace = true, features = ["serde", "watch"] }
+rune-psychoscript = { workspace = true, features = ["watch"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { workspace = true }

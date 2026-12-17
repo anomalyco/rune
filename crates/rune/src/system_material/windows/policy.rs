@@ -38,10 +38,12 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Mutex, Once, OnceLock};
 
-    use windows::Foundation::TypedEventHandler;
-    use windows::UI::Composition::CompositionCapabilities;
-    use windows::UI::ViewManagement::UISettings;
-    use windows::core::{GUID, IInspectable};
+    use rune_core::com::{ComPtr, Guid};
+    use crate::platform::win32::win_com::composition::{
+        ICompositionCapabilities, caps_are_effects_fast, caps_are_effects_supported, caps_changed,
+        composition_capabilities_for_current_view,
+    };
+    use crate::platform::win32::win_com::ui_settings::UISettings;
 
     use super::super::{
         EffectsPolicy, GUID_ENERGY_SAVER_STATUS_PARTS, GUID_POWER_SAVING_STATUS_PARTS,
@@ -69,7 +71,7 @@ mod imp {
     /// callbacks can never outlive their sources.
     struct Subscriptions {
         _ui_settings: Option<UISettings>,
-        _capabilities: Option<CompositionCapabilities>,
+        _capabilities: Option<ComPtr<ICompositionCapabilities>>,
         _power_saving_handle: usize,
         _energy_saver_handle: usize,
     }
@@ -106,8 +108,8 @@ mod imp {
         context: std::ptr::null_mut(),
     };
 
-    fn guid_from_parts((d1, d2, d3, d4): (u32, u16, u16, [u8; 8])) -> GUID {
-        GUID::from_values(d1, d2, d3, d4)
+    fn guid_from_parts((d1, d2, d3, d4): (u32, u16, u16, [u8; 8])) -> Guid {
+        Guid::from_values(d1, d2, d3, d4)
     }
 
     /// Registers the event-loop waker that delivers `WakeEvent::MaterialPolicyChanged` to the UI
@@ -139,7 +141,7 @@ mod imp {
             return;
         }
         if let Ok(settings) = crate::platform::win32::winrt::new_ui_settings()
-            && let Ok(enabled) = settings.AdvancedEffectsEnabled()
+            && let Ok(enabled) = settings.advanced_effects_enabled()
         {
             ADVANCED_EFFECTS.store(enabled, Ordering::Release);
         }
@@ -207,57 +209,56 @@ mod imp {
 
     fn init_ui_settings() -> Option<UISettings> {
         let settings = crate::platform::win32::winrt::new_ui_settings().ok()?;
-        if let Ok(enabled) = settings.AdvancedEffectsEnabled() {
+        if let Ok(enabled) = settings.advanced_effects_enabled() {
             ADVANCED_EFFECTS.store(enabled, Ordering::Release);
         }
-        let handler = TypedEventHandler::<UISettings, IInspectable>::new(|sender, _| {
-            if let Some(s) = sender.as_ref()
-                && let Ok(enabled) = s.AdvancedEffectsEnabled()
-            {
-                ADVANCED_EFFECTS.store(enabled, Ordering::Release);
-                maybe_wake();
-            }
-            Ok(())
-        });
         // Best-effort subscription: even if WinRT event registration declines on an older host,
         // initial read and WM_SETTINGCHANGE refreshes still keep AdvancedEffectsEnabled current.
-        settings.AdvancedEffectsEnabledChanged(&handler).ok();
+        settings
+            .advanced_effects_enabled_changed(|sender| {
+                if let Some(s) = sender
+                    && let Ok(enabled) = s.advanced_effects_enabled()
+                {
+                    ADVANCED_EFFECTS.store(enabled, Ordering::Release);
+                    maybe_wake();
+                }
+            })
+            .ok();
         Some(settings)
     }
 
-    fn init_composition_capabilities() -> Option<CompositionCapabilities> {
+    fn init_composition_capabilities() -> Option<ComPtr<ICompositionCapabilities>> {
         crate::platform::win32::winrt::ensure_anchored();
-        let caps = CompositionCapabilities::GetForCurrentView().ok()?;
-        let supported = caps.AreEffectsSupported().unwrap_or(true);
-        let fast = caps.AreEffectsFast().unwrap_or(true);
+        let caps = composition_capabilities_for_current_view().ok()?;
+        let supported = caps_are_effects_supported(&caps).unwrap_or(true);
+        let fast = caps_are_effects_fast(&caps).unwrap_or(true);
         COMPOSITION_EFFECTS.store(supported && fast, Ordering::Release);
-        let handler = TypedEventHandler::<CompositionCapabilities, IInspectable>::new(|sender, _| {
-            if let Some(c) = sender.as_ref() {
-                let supported = c.AreEffectsSupported().unwrap_or(true);
-                let fast = c.AreEffectsFast().unwrap_or(true);
+        // Best-effort subscription: initial capability read already ran above.
+        caps_changed(&caps, |sender| {
+            if let Some(c) = sender {
+                let supported = caps_are_effects_supported(c).unwrap_or(true);
+                let fast = caps_are_effects_fast(c).unwrap_or(true);
                 COMPOSITION_EFFECTS.store(supported && fast, Ordering::Release);
                 maybe_wake();
             }
-            Ok(())
-        });
-        // Best-effort subscription: initial capability read already ran above.
-        caps.Changed(&handler).ok();
+        })
+        .ok();
         Some(caps)
     }
 
     fn is_remote_session() -> bool {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+        use rune_win32::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
         // SAFETY: GetSystemMetrics is a pure Win32 query taking a documented metric constant.
         unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
     }
 
     fn query_system_power_saving() -> Option<bool> {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use rune_win32::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         type GetSystemPowerStatusFn = unsafe extern "system" fn(*mut SystemPowerStatus) -> i32;
         // SAFETY: kernel32.dll is loaded in every Win32 process; GetSystemPowerStatus fills the
         // documented 12-byte SYSTEM_POWER_STATUS struct (`winbase.h`).
         unsafe {
-            let kernel32 = GetModuleHandleW(windows_sys::core::w!("kernel32.dll"));
+            let kernel32 = GetModuleHandleW(rune_win32::core::w!("kernel32.dll"));
             if kernel32.is_null() {
                 return None;
             }
@@ -277,7 +278,7 @@ mod imp {
 
     fn register_power_notifications() -> (usize, usize) {
         type RegisterFn = unsafe extern "system" fn(
-            setting_guid: *const GUID,
+            setting_guid: *const Guid,
             flags: u32,
             recipient: *const c_void,
             registration_handle: *mut *mut c_void,
@@ -289,11 +290,11 @@ mod imp {
             if lib.is_null() {
                 return (0, 0);
             }
-            let Some(proc) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            let Some(proc) = rune_win32::Win32::System::LibraryLoader::GetProcAddress(
                 lib,
                 c"PowerSettingRegisterNotification".as_ptr().cast(),
             ) else {
-                windows_sys::Win32::Foundation::FreeLibrary(lib);
+                rune_win32::Win32::Foundation::FreeLibrary(lib);
                 return (0, 0);
             };
             let register: RegisterFn = std::mem::transmute(proc);
@@ -313,7 +314,7 @@ mod imp {
             // Keep `powrprof.dll` (and its `umpdc.dll` WNF trampoline) loaded for the process
             // when either subscription succeeded; release it if both failed.
             if power_saving == 0 && energy_saver == 0 {
-                windows_sys::Win32::Foundation::FreeLibrary(lib);
+                rune_win32::Win32::Foundation::FreeLibrary(lib);
             }
             (power_saving, energy_saver)
         }
@@ -332,8 +333,8 @@ mod imp {
             // (`GUID` at offset 0, `DWORD DataLength` at offset 16, `UCHAR Data[DataLength]` at offset 20).
             let (guid, data_len) = unsafe {
                 let base = setting.cast::<u8>();
-                let guid = std::ptr::read_unaligned(base.cast::<GUID>());
-                let data_len = std::ptr::read_unaligned(base.add(size_of::<GUID>()).cast::<u32>()) as usize;
+                let guid = std::ptr::read_unaligned(base.cast::<Guid>());
+                let data_len = std::ptr::read_unaligned(base.add(size_of::<Guid>()).cast::<u32>()) as usize;
                 (guid, data_len)
             };
             if data_len < 4 {
@@ -341,7 +342,7 @@ mod imp {
             }
             // SAFETY: `data_len >= 4`, so 4 bytes at offset 20 are initialized by Windows.
             let data = unsafe {
-                let ptr = setting.cast::<u8>().add(size_of::<GUID>() + size_of::<u32>());
+                let ptr = setting.cast::<u8>().add(size_of::<Guid>() + size_of::<u32>());
                 std::ptr::read_unaligned(ptr.cast::<[u8; 4]>())
             };
             let parts = (guid.data1, guid.data2, guid.data3, guid.data4);

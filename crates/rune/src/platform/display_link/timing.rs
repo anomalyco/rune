@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use objc2_core_video::{CVTime, CVTimeFlags};
+use rune_objc::core_video::{CVTime, CVTimeFlags};
 
 use crate::time::Instant;
 

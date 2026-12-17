@@ -3,10 +3,10 @@
 #![allow(unsafe_code)]
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-use x11rb::{connection::Connection, protocol::{Event, xinput::{ConnectionExt as _, Device, EventMask, XIEventMask}, randr::ConnectionExt as _, xproto::ConnectionExt as _}, rust_connection::RustConnection};
+use rune_core::linux_x11::{self as x11, Event, XcbConn, xinput::{Device, EventMask, XIEventMask}};
 
 pub(crate) struct MouseWatch {
-    connection: Arc<RustConnection>,
+    connection: Arc<XcbConn>,
     observer: Arc<crate::input::pointer_observer::Observer>,
     running: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -14,7 +14,7 @@ pub(crate) struct MouseWatch {
 }
 impl MouseWatch {
     pub fn new(wake: Option<crate::Waker>) -> Option<Self> {
-        let (connection, screen) = x11rb::connect(None).ok()?;
+        let (connection, screen) = x11::connect(None).ok()?;
         let root = connection.setup().roots.get(screen)?.root;
         connection.xinput_xi_query_version(2, 0).ok()?.reply().ok()?;
         connection.xinput_xi_select_events(root, &[EventMask { deviceid: Device::ALL_MASTER.into(), mask: vec![XIEventMask::RAW_MOTION] }]).ok()?.check().ok()?;
@@ -49,7 +49,7 @@ impl MouseWatch {
         }
     }
 }
-fn shutdown_connection(connection: &RustConnection) {
+fn shutdown_connection(connection: &XcbConn) {
     use std::os::fd::AsRawFd;
     unsafe extern "C" {
         fn shutdown(fd: std::ffi::c_int, how: std::ffi::c_int) -> std::ffi::c_int;
@@ -58,7 +58,7 @@ fn shutdown_connection(connection: &RustConnection) {
     // wait_for_event without touching winit's display or waiting for another input event.
     // SAFETY: `connection` owns a live open socket FD until `Drop` finishes (`SHUT_RDWR == 2`).
     unsafe {
-        shutdown(connection.stream().as_raw_fd(), 2);
+        shutdown(connection.as_raw_fd(), 2);
     }
 }
 
@@ -71,16 +71,16 @@ impl Drop for MouseWatch {
 
 /// Private XInput2 (`XI2`) raw pointer observer for desktop-wide motion and mouse buttons.
 pub(crate) struct DesktopMouseWatch {
-    connection: Arc<RustConnection>,
+    connection: Arc<XcbConn>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl DesktopMouseWatch {
     pub(crate) fn new(
-        on_sample: impl Fn(i32, i32, crate::desktop_pointer::DesktopPointerKind) + Send + 'static,
+        on_sample: impl Fn(i32, i32, crate::window::desktop_pointer_types::DesktopPointerKind) + Send + 'static,
     ) -> Result<Self, String> {
         let (connection, screen) =
-            x11rb::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
+            x11::connect(None).map_err(|e| format!("X11 connect failed: {e}"))?;
         let root = connection
             .setup()
             .roots
@@ -122,7 +122,7 @@ impl DesktopMouseWatch {
             .name("rune-x11-pointer".into())
             .spawn(move || {
                 let mut last_root = initial_root;
-                let query_root = |conn: &RustConnection| -> Option<(i32, i32)> {
+                let query_root = |conn: &XcbConn| -> Option<(i32, i32)> {
                     conn.query_pointer(root)
                         .ok()
                         .and_then(|c| c.reply().ok())
@@ -134,11 +134,11 @@ impl DesktopMouseWatch {
                         Event::XinputRawMotion(_) => {
                             if let Some((rx, ry)) = query_root(&reader) {
                                 last_root = Some((rx, ry));
-                                on_sample(rx, ry, crate::desktop_pointer::DesktopPointerKind::Move);
+                                on_sample(rx, ry, crate::window::desktop_pointer_types::DesktopPointerKind::Move);
                             }
                         }
                         Event::XinputRawButtonPress(ev) => {
-                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                            if let Some(btn) = crate::window::desktop_pointer_types::x11_button(ev.detail) {
                                 let pos = last_root.or_else(|| {
                                     let p = query_root(&reader);
                                     last_root = p;
@@ -148,13 +148,13 @@ impl DesktopMouseWatch {
                                     on_sample(
                                         rx,
                                         ry,
-                                        crate::desktop_pointer::DesktopPointerKind::Down(btn),
+                                        crate::window::desktop_pointer_types::DesktopPointerKind::Down(btn),
                                     );
                                 }
                             }
                         }
                         Event::XinputRawButtonRelease(ev) => {
-                            if let Some(btn) = crate::desktop_pointer::x11_button(ev.detail) {
+                            if let Some(btn) = crate::window::desktop_pointer_types::x11_button(ev.detail) {
                                 let pos = last_root.or_else(|| {
                                     let p = query_root(&reader);
                                     last_root = p;
@@ -164,7 +164,7 @@ impl DesktopMouseWatch {
                                     on_sample(
                                         rx,
                                         ry,
-                                        crate::desktop_pointer::DesktopPointerKind::Up(btn),
+                                        crate::window::desktop_pointer_types::DesktopPointerKind::Up(btn),
                                     );
                                 }
                             }

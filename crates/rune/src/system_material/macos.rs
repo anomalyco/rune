@@ -29,44 +29,80 @@ pub(super) use live::{unwatch_live_end, watch_live_end};
 #[cfg(test)]
 pub(super) use mask::MaskCache;
 use rune_motion::NodeId;
-use objc2_core_foundation::CGPoint;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
-use objc2::{msg_send, sel};
-use std::{cell::Cell, rc::Rc};
-#[cfg(test)]
-pub(super) use views::make_view;
+use rune_objc::{
+    AnyObject, BOOL, CGPoint, Class, Imp, NO, Retained, Sel, YES, lookup_class, msg_send,
+    objc_bool, register_once, sel,
+};
+use std::ffi::CStr;
+use std::sync::OnceLock;
+use std::{cell::Cell, mem, ptr, rc::Rc};
 use views::{backdrop_availability_runtime, glass_effect_class, metal_layer, retain_content_view};
+
+#[cfg(target_arch = "aarch64")]
+const BOOL_GETTER_TYPES: &CStr = c"B@:";
+#[cfg(not(target_arch = "aarch64"))]
+const BOOL_GETTER_TYPES: &CStr = c"c@:";
+
+#[cfg(test)]
+pub(super) fn make_view(material: SystemMaterial, host: &AnyObject) -> Option<Slot> {
+    views::make_view(material, host)
+}
 
 /// The host view: flipped, so frames come straight from Rune's top-left points, never hit by
 /// pointer events, and hidden from AppKit accessibility so backdrop effect views neither appear
 /// in VoiceOver nor capture accessibility hit tests.
-pub(super) fn host_class() -> Option<&'static AnyClass> {
-    const NAME: &std::ffi::CStr = c"RuneMaterialHost";
-    if let Some(class) = AnyClass::get(NAME) { return Some(class); }
-    let mut builder = ClassBuilder::new(NAME, AnyClass::get(c"NSView")?)?;
-    unsafe extern "C-unwind" fn flipped(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
-    unsafe extern "C-unwind" fn hit_test(_: &AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject { std::ptr::null_mut() }
-    unsafe extern "C-unwind" fn is_a11y_element(_: &AnyObject, _: Sel) -> Bool { Bool::NO }
-    unsafe extern "C-unwind" fn is_a11y_ignored(_: &AnyObject, _: Sel) -> Bool { Bool::YES }
-    unsafe extern "C-unwind" fn a11y_children(_: &AnyObject, _: Sel) -> *mut AnyObject {
-        let Some(array) = AnyClass::get(c"NSArray") else { return std::ptr::null_mut() };
+pub(super) fn host_class() -> Option<&'static Class> {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
+    const NAME: &CStr = c"RuneMaterialHost";
+    let ns_view = lookup_class(c"NSView")?;
+    unsafe extern "C-unwind" fn flipped(_: *mut AnyObject, _: Sel) -> BOOL { YES }
+    unsafe extern "C-unwind" fn hit_test(_: *mut AnyObject, _: Sel, _: CGPoint) -> *mut AnyObject {
+        ptr::null_mut()
+    }
+    unsafe extern "C-unwind" fn is_a11y_element(_: *mut AnyObject, _: Sel) -> BOOL { NO }
+    unsafe extern "C-unwind" fn is_a11y_ignored(_: *mut AnyObject, _: Sel) -> BOOL { YES }
+    unsafe extern "C-unwind" fn a11y_children(_: *mut AnyObject, _: Sel) -> *mut AnyObject {
+        let Some(array) = lookup_class(c"NSArray") else { return ptr::null_mut() };
         // SAFETY: `+[NSArray array]` returns an autoreleased empty NSArray.
         unsafe { msg_send![array, array] }
     }
-    // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
-    // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
-    // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
-    unsafe {
-        builder.add_method(sel!(isFlipped), flipped as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(hitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
-        builder.add_method(sel!(isAccessibilityElement), is_a11y_element as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityIsIgnored), is_a11y_ignored as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityChildren), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityChildrenInNavigationOrder), a11y_children as unsafe extern "C-unwind" fn(_, _) -> _);
-        builder.add_method(sel!(accessibilityHitTest:), hit_test as unsafe extern "C-unwind" fn(_, _, _) -> _);
-    }
-    Some(builder.register())
+    Some(register_once(&CLASS, ns_view, NAME, |builder| {
+        // SAFETY: the signatures match NSView's `isFlipped`, `hitTest:`, and NSAccessibility's
+        // `isAccessibilityElement`, `accessibilityIsIgnored`, `accessibilityChildren`,
+        // `accessibilityChildrenInNavigationOrder`, and `accessibilityHitTest:`.
+        unsafe {
+            let bool_imp = |f: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL| {
+                mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> BOOL, Imp>(f)
+            };
+            let hit_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel, CGPoint) -> *mut AnyObject,
+                Imp,
+            >(hit_test);
+            let children_imp = mem::transmute::<
+                unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> *mut AnyObject,
+                Imp,
+            >(a11y_children);
+            let _ = builder.add_method(sel!(isFlipped), bool_imp(flipped), BOOL_GETTER_TYPES);
+            let _ = builder.add_method(sel!(hitTest:), hit_imp, c"@@:{CGPoint=dd}");
+            let _ = builder.add_method(
+                sel!(isAccessibilityElement),
+                bool_imp(is_a11y_element),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(
+                sel!(accessibilityIsIgnored),
+                bool_imp(is_a11y_ignored),
+                BOOL_GETTER_TYPES,
+            );
+            let _ = builder.add_method(sel!(accessibilityChildren), children_imp, c"@@:");
+            let _ = builder.add_method(
+                sel!(accessibilityChildrenInNavigationOrder),
+                children_imp,
+                c"@@:",
+            );
+            let _ = builder.add_method(sel!(accessibilityHitTest:), hit_imp, c"@@:{CGPoint=dd}");
+        }
+    }))
 }
 
 pub(super) struct Slot {
@@ -87,6 +123,13 @@ pub(super) struct Slot {
     pub(super) backdrop: Option<BackdropConfig>,
     /// Digest of last applied upper-backdrop overlap cutouts (`0` when unmasked or non-backdrop).
     pub(super) backdrop_cutout_digest: u64,
+}
+
+#[cfg(test)]
+impl Slot {
+    pub(in crate::system_material) fn view(&self) -> &AnyObject {
+        &self.view
+    }
 }
 
 
@@ -232,7 +275,7 @@ impl Materials {
         if on && self.live_end.is_none()
             && let (Some(win), Some(metal)) = (crate::platform::macos::ns_window(window), metal_layer(surface))
         {
-            self.live_end = watch_live_end(&win, &metal, self.flag.clone());
+            self.live_end = watch_live_end(win.as_any_object(), &metal, self.flag.clone());
         }
         if let Some(on) = self.update_flag(|f| f.live(on)) { crate::platform::macos::present_with_transaction(surface, on); }
     }
@@ -253,7 +296,7 @@ impl Materials {
             crate::platform::macos::present_with_transaction(surface, write);
         } else if let Some(metal) = self.metal.as_deref() {
             // SAFETY: a live CAMetalLayer on the main thread.
-            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(write)]; }
+            unsafe { let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(write)]; }
         }
     }
 
@@ -486,7 +529,7 @@ impl Materials {
         if self.matches(draws, scale) {
             return present();
         }
-        let transaction = AnyClass::get(c"CATransaction");
+        let transaction = lookup_class(c"CATransaction");
         let synced = self.mode != Mode::Unsynced && transaction.is_some();
         let mut open = Transaction::begin(transaction);
         self.sync(draws, scale);
@@ -501,7 +544,7 @@ impl Materials {
             && let Some(metal) = self.metal.as_deref()
         {
             // SAFETY: a live CAMetalLayer on the main thread.
-            unsafe { let _: () = msg_send![metal, setPresentsWithTransaction: Bool::new(on)]; }
+            unsafe { let (): () = msg_send![metal, setPresentsWithTransaction: objc_bool(on)]; }
         }
         out
     }
@@ -559,7 +602,7 @@ impl Drop for Materials {
         }
         if let Some(host) = &self.host {
             // SAFETY: removes the host this struct added; drop runs on the main thread with the window.
-            unsafe { let _: () = msg_send![&**host, removeFromSuperview]; }
+            unsafe { let (): () = msg_send![host, removeFromSuperview]; }
         }
     }
 }

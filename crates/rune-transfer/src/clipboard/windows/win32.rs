@@ -6,18 +6,18 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
-use windows_sys::Win32::System::DataExchange::{
+use rune_win32::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
+use rune_win32::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, IsClipboardFormatAvailable, OpenClipboard as Win32OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    SetClipboardData,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
+use rune_win32::Win32::System::LibraryLoader::GetModuleHandleW;
+use rune_win32::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+use rune_win32::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use rune_win32::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
 use zeroize::Zeroizing;
 
 use super::{
@@ -34,11 +34,7 @@ use crate::clipboard::offer::{
     parse_uri_list_paths, uri_list_from_paths,
 };
 
-fn register_format(name: &str) -> u32 {
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wide` is NUL-terminated UTF-16.
-    unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
-}
+use super::formats::register_format;
 
 /// Built-in NUL-terminated UTF-16 `"STATIC"` class name for short-lived message-only clipboard
 /// owner windows.
@@ -638,8 +634,8 @@ pub(in crate::clipboard) enum ImageRead { Image(ClipboardImage), None }
 const MAX_DIB_BYTES: usize = 8 * MAX_IMAGE_BYTES + 4 * 1024 * 1024;
 
 /// Reads registered `"PNG"` verbatim first, then `CF_DIBV5`, then `CF_DIB`, releasing the
-/// clipboard lock before decoding pixels or encoding PNG. Works around `arboard` 3.7 + `image`
-/// 0.25.10 skipping 12 extra mask bytes on packed V4/V5 `BI_BITFIELDS` headers.
+/// clipboard lock before decoding pixels or encoding PNG, handling packed V4/V5 `BI_BITFIELDS`
+/// headers with or without duplicate 12-byte post-header masks.
 pub(in crate::clipboard) fn read_image() -> ImageRead {
     let png_fmt = register_format(WIN_FORMAT_PNG);
     // SAFETY: `IsClipboardFormatAvailable` takes only a format integer and needs no open clipboard.

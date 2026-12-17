@@ -1,12 +1,8 @@
 //! `AXSelectedTextChanged` 7-key `userInfo` classification across `Role::TextRun` and
 //! [`crate::long_text`] fields for VoiceOver.
 
-#![allow(unsafe_code)]
-
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_app_kit::NSAccessibilityNotificationUserInfoKey;
-use objc2_foundation::{NSMutableDictionary, NSNumber, NSString};
+use rune_objc::foundation::{NSMutableDictionary, NSNumber};
+use rune_objc::{AnyObject, NSString, Retained};
 
 use crate::long_text::long_text;
 use crate::NodeRef;
@@ -82,48 +78,65 @@ pub(crate) struct TextSelectionChange {
     pub(crate) changed_focus: bool,
 }
 
-fn set_user_info_object(
-    user_info: &NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>,
-    key: &str,
-    value: &AnyObject,
-) {
+fn set_user_info_object(user_info: &NSMutableDictionary, key: &str, value: &AnyObject) {
     let key = NSString::from_str(key);
-    // SAFETY: `key` is a valid `NSString` conforming to `NSCopying` and `value` is a live object.
-    unsafe {
-        user_info.setObject_forKey(value, ProtocolObject::from_ref(&*key));
-    }
+    user_info.set_object_for_str_key(value, &key);
 }
 
 pub(crate) fn build_text_selection_user_info(
     platform_node: &PlatformNode,
     change: TextSelectionChange,
-) -> Retained<NSMutableDictionary<NSAccessibilityNotificationUserInfoKey, AnyObject>> {
-    let user_info = NSMutableDictionary::<NSAccessibilityNotificationUserInfoKey, AnyObject>::new();
+) -> Retained<NSMutableDictionary> {
+    let user_info = NSMutableDictionary::with_capacity(7);
 
     let change_type = NSNumber::new_usize(change.change_type as usize);
-    set_user_info_object(&user_info, AX_TEXT_STATE_CHANGE_TYPE_KEY, &change_type);
+    set_user_info_object(
+        &user_info,
+        AX_TEXT_STATE_CHANGE_TYPE_KEY,
+        change_type.as_any_object(),
+    );
 
     let direction = NSNumber::new_usize(change.direction as usize);
-    set_user_info_object(&user_info, AX_TEXT_SELECTION_DIRECTION_KEY, &direction);
+    set_user_info_object(
+        &user_info,
+        AX_TEXT_SELECTION_DIRECTION_KEY,
+        direction.as_any_object(),
+    );
 
     let granularity = NSNumber::new_usize(change.granularity as usize);
-    set_user_info_object(&user_info, AX_TEXT_SELECTION_GRANULARITY_KEY, &granularity);
+    set_user_info_object(
+        &user_info,
+        AX_TEXT_SELECTION_GRANULARITY_KEY,
+        granularity.as_any_object(),
+    );
 
     let state_sync = NSNumber::new_bool(change.state_sync);
-    set_user_info_object(&user_info, AX_TEXT_STATE_SYNC_KEY, &state_sync);
+    set_user_info_object(
+        &user_info,
+        AX_TEXT_STATE_SYNC_KEY,
+        state_sync.as_any_object(),
+    );
 
     let changed_focus = NSNumber::new_bool(change.changed_focus);
     set_user_info_object(
         &user_info,
         AX_TEXT_SELECTION_CHANGED_FOCUS_KEY,
-        &changed_focus,
+        changed_focus.as_any_object(),
     );
 
-    set_user_info_object(&user_info, AX_TEXT_CHANGE_ELEMENT_KEY, platform_node);
+    set_user_info_object(
+        &user_info,
+        AX_TEXT_CHANGE_ELEMENT_KEY,
+        platform_node.as_any_object(),
+    );
 
     if let Some(edit_type) = change.edit_type {
         let edit_type = NSNumber::new_usize(edit_type as usize);
-        set_user_info_object(&user_info, AX_TEXT_EDIT_TYPE_KEY, &edit_type);
+        set_user_info_object(
+            &user_info,
+            AX_TEXT_EDIT_TYPE_KEY,
+            edit_type.as_any_object(),
+        );
     }
 
     user_info

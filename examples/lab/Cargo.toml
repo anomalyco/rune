@@ -14,7 +14,6 @@ bytemuck = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 rune-core = { workspace = true }
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 
 [lints]
 workspace = true

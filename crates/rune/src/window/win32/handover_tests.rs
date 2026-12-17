@@ -656,10 +656,10 @@ fn hold_premultiplied_covers_transparent_windows_and_nvidia_vrr_guard() {
 #[cfg(target_os = "windows")]
 #[test]
 fn dx12_swapchain_flags_omit_allow_tearing_for_vsynced_modes() {
-    use windows::Win32::Graphics::Dxgi::{
+    use rune_gpu::win_com::{
         DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     };
-    use rune_gpu::hal::dx12::swapchain_flags;
+    use rune_gpu::dx12::swapchain_flags;
 
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     let tearing = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;

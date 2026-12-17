@@ -598,3 +598,152 @@ fn unchanged_active_redraw_deadline_allows_earlier_external_frame() {
     assert!(pace.take_due(due + grid.interval));
     assert_eq!(pace.deadline(), None);
 }
+
+#[test]
+fn hz_to_millihertz_converts_valid_rates_and_rejects_invalid_values() {
+    assert_eq!(super::hz_to_millihertz(60.0), Some(60_000));
+    assert_eq!(super::hz_to_millihertz(144.0), Some(144_000));
+    assert_eq!(super::hz_to_millihertz(119.88), Some(119_880));
+    assert_eq!(super::hz_to_millihertz(0.0), None);
+    assert_eq!(super::hz_to_millihertz(-0.0), None);
+    assert_eq!(super::hz_to_millihertz(-60.0), None);
+    assert_eq!(super::hz_to_millihertz(f64::NAN), None);
+    assert_eq!(super::hz_to_millihertz(f64::INFINITY), None);
+    assert_eq!(super::hz_to_millihertz(f64::NEG_INFINITY), None);
+    assert_eq!(super::hz_to_millihertz(1e-9), None);
+    assert_eq!(super::hz_to_millihertz(f64::MAX), None);
+}
+
+#[test]
+fn on_drag_holds_macos_display_link_and_win11_compositor_pacer_warm_with_zero_duplicate_presents() {
+    use super::super::quiet::{UnchangedPacing, settle_unchanged_core};
+    use super::super::settle::evaluate_window_keep_active;
+    use super::gesture_pacing_eligible;
+    use crate::el::{Drag, col, el};
+    use crate::platform::display_link_machine::{DisplayLinkCore, LinkState};
+    use crate::window::surface::Presented;
+    use crate::{Color, Cx, El, Env, Runtime};
+    use rune_present::pacing::compositor_clock::{CompositorPacer, CompositorPacerState};
+
+    assert!(gesture_pacing_eligible(true, false, false, false, true));
+    assert!(!gesture_pacing_eligible(false, false, false, false, true));
+    assert!(!gesture_pacing_eligible(true, true, false, false, true));
+    assert!(!gesture_pacing_eligible(true, false, true, false, true));
+    assert!(!gesture_pacing_eligible(true, false, false, true, true));
+    assert!(!gesture_pacing_eligible(true, false, false, false, false));
+
+    let config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 300,
+        height: 300,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    fn view(x: &f32, _: &mut Cx<f32>) -> El {
+        col().size(300.0, 300.0).child(
+            el().key("pad")
+                .size(300.0, 300.0)
+                .on_drag(|x: &mut f32, d: &mut Drag, _| {
+                    *x = d.dx;
+                })
+                .child(el().key("knob").size(24.0, 24.0).offset(*x, 0.0).fill(Color::WHITE)),
+        )
+    }
+
+    let period = Duration::from_nanos(1_000_000_000 / 120);
+    let work = Duration::from_micros(500);
+    let mut rt = Runtime::new(0.0f32, view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(50.0, 50.0);
+    rt.frame(0.0);
+    let mut presented: Option<Presented> = None;
+    let mut idle = Presented::settle_core(&mut presented, rt.core(), &config, false, None, true, false);
+    assert!(idle);
+
+    let mut dl = DisplayLinkCore::new(period);
+    let _ = dl.start();
+    let mut pacer = CompositorPacer::new(Some(120.0));
+    let mut now = crate::time::now();
+    let (mut presents, mut duplicate_presents, mut skips, mut moves, mut seq) = (0u32, 0u32, 0u32, 0u32, 0u64);
+
+    // 60 Hz drag updates against 120 Hz display ticks: 5 moving presents, 5 unchanged skips.
+    for tick in 1..=10u64 {
+        now += period;
+        seq += 1;
+        let is_move = tick % 2 == 1;
+        if is_move {
+            moves += 1;
+            rt.pointer_move(50.0 + moves as f32 * 6.0, 50.0);
+        }
+        let (dl_opp, dl_rb) = dl.claim_with_rollback(Some(now + period * 3 / 2), now);
+        assert!(dl_opp.target().is_some());
+        let (cp_adm, cp_rb) = pacer.claim(seq, !is_move, now);
+        assert!(cp_adm.admitted());
+        let animating = rt.frame(period.as_secs_f64());
+        let gesture_active = gesture_pacing_eligible(rt.core().input_gesture_active(), false, false, false, true);
+        assert!(gesture_active);
+        if !is_move && presented.as_ref().is_some_and(|p| p.unchanged_tick_core(rt.core(), &config)) {
+            dl.unclaim(dl_rb);
+            pacer.unclaim(cp_rb);
+            let (action, settled_idle) = settle_unchanged_core(
+                &mut presented, &mut idle, rt.core(), animating, false, None, gesture_active,
+                false, false, false, 1, true, false, true,
+            );
+            assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: false });
+            assert!(!settled_idle);
+            assert_eq!(dl.state(), LinkState::Active);
+            assert_eq!(pacer.state(), CompositorPacerState::Active);
+            skips += 1;
+            continue;
+        }
+        if !is_move { duplicate_presents += 1; }
+        presents += 1;
+        let submitted = now + work;
+        dl.presented(submitted);
+        pacer.note_presented(Some(seq), submitted);
+        idle = Presented::settle_core(&mut presented, rt.core(), &config, animating, None, true, false);
+        let (eval_idle, keep_active) = evaluate_window_keep_active(rt.core(), animating, false, None, gesture_active, false);
+        assert!(idle && eval_idle && keep_active);
+        assert_eq!(dl.state(), LinkState::Active);
+        assert_eq!(pacer.state(), CompositorPacerState::Active);
+    }
+    assert_eq!((presents, duplicate_presents, skips), (5, 0, 5));
+
+    // Holding stationary past 200 ms stops keeping both pacers active with zero extra presents.
+    let mut expired = false;
+    for _ in 0..32 {
+        now += period;
+        seq += 1;
+        let (dl_opp, dl_rb) = dl.claim_with_rollback(Some(now + period * 3 / 2), now);
+        assert!(dl_opp.target().is_some());
+        let (cp_adm, cp_rb) = pacer.claim(seq, true, now);
+        assert!(cp_adm.admitted());
+        let animating = rt.frame(period.as_secs_f64());
+        assert!(presented.as_ref().is_some_and(|p| p.unchanged_tick_core(rt.core(), &config)));
+        dl.unclaim(dl_rb);
+        pacer.unclaim(cp_rb);
+        let gesture_active = gesture_pacing_eligible(rt.core().input_gesture_active(), false, false, false, true);
+        let (action, settled_idle) = settle_unchanged_core(
+            &mut presented, &mut idle, rt.core(), animating, false, None, gesture_active,
+            false, false, false, 1, true, false, true,
+        );
+        if gesture_active {
+            assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: false });
+            assert!(!settled_idle);
+        } else {
+            assert_eq!(action, UnchangedPacing::CoastToIdle);
+            assert!(settled_idle);
+            let _ = dl.coast();
+            pacer.coast_immediate();
+            expired = true;
+            break;
+        }
+    }
+    assert!(expired);
+    assert!(matches!(dl.state(), LinkState::Coasting { .. }));
+    assert_eq!(pacer.state(), CompositorPacerState::Idle);
+}

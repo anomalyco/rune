@@ -10,9 +10,8 @@ use crate::native_surface::dmabuf_format::{
     RawModifierCandidate, VkFormatTag,
 };
 use crate::native_surface::vk_sync_fd;
-use ash::vk;
+use rune_gpu::vk;
 use std::os::fd::{IntoRawFd, OwnedFd};
-use rune_gpu::hal::api::Vulkan;
 
 const MEMORY_PLANE_ASPECTS: [vk::ImageAspectFlags; MAX_DMABUF_PLANES] = [
     vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
@@ -99,16 +98,14 @@ pub(super) fn query_device_modifiers(device: &rune_gpu::Device) -> DeviceModifie
     if !device.features().contains(rune_gpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF) {
         return DeviceModifiers::empty();
     }
-    // SAFETY: borrows raw Vulkan handles only for read-only physical-device format queries.
-    let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
+    let (Some(instance), Some(physical)) =
+        (device.try_raw_vk_instance(), device.try_raw_physical_device())
+    else {
         return DeviceModifiers::empty();
     };
-    let shared = hal.shared_instance();
-    if shared.instance_api_version() < vk::API_VERSION_1_1 {
+    if device.instance_api_version() < vk::API_VERSION_1_1 {
         return DeviceModifiers::empty();
     }
-    let instance = shared.raw_instance();
-    let physical = hal.raw_physical_device();
     // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
     let dev_api = unsafe { instance.get_physical_device_properties(physical).api_version };
     if dev_api < vk::API_VERSION_1_1 {
@@ -124,24 +121,32 @@ pub(super) fn query_device_modifiers(device: &rune_gpu::Device) -> DeviceModifie
 
 #[allow(unsafe_code)]
 fn query_format_modifiers(
-    instance: &ash::Instance,
+    instance: &vk::Instance,
     physical: vk::PhysicalDevice,
     format: vk::Format,
     can_direct_sample: bool,
 ) -> Vec<ModifierProps> {
     let mut list_count = vk::DrmFormatModifierPropertiesListEXT::default();
-    let mut props2 = vk::FormatProperties2::default().push_next(&mut list_count);
+    let mut props2 = vk::FormatProperties2::default();
     // SAFETY: Vulkan 1.1+ read-only count query (`p_drm_format_modifier_properties == null`) on
     // live handles with `VK_EXT_image_drm_format_modifier` enabled.
-    unsafe { instance.get_physical_device_format_properties2(physical, format, &mut props2) };
+    unsafe {
+        vk::push_next(&mut props2, &mut list_count);
+        instance.get_physical_device_format_properties2(physical, format, &mut props2);
+    }
     let count = list_count.drm_format_modifier_count as usize;
     if count == 0 {
         return Vec::new();
     }
     let mut raw = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
-    let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
-        .drm_format_modifier_properties(&mut raw);
-    let mut props2 = vk::FormatProperties2::default().push_next(&mut list);
+    let mut list = vk::DrmFormatModifierPropertiesListEXT {
+        drm_format_modifier_count: raw.len() as u32,
+        p_drm_format_modifier_properties: raw.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut props2 = vk::FormatProperties2::default();
+    // SAFETY: `props2` and `list` have Vulkan headers and stay live across the query.
+    unsafe { vk::push_next(&mut props2, &mut list) };
     // SAFETY: `raw` holds `count` writable elements and stays alive for the call duration.
     unsafe { instance.get_physical_device_format_properties2(physical, format, &mut props2) };
     let written = list.drm_format_modifier_count as usize;
@@ -224,30 +229,37 @@ fn query_format_modifiers(
 
 #[allow(unsafe_code)]
 fn query_importable(
-    instance: &ash::Instance,
+    instance: &vk::Instance,
     physical: vk::PhysicalDevice,
     format: vk::Format,
     modifier: u64,
     usage: vk::ImageUsageFlags,
     flags: vk::ImageCreateFlags,
 ) -> bool {
-    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
-        .drm_format_modifier(modifier)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    let fmt_info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(format)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(usage)
-        .flags(flags)
-        .push_next(&mut ext_info)
-        .push_next(&mut mod_info);
+    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo {
+        handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+        ..Default::default()
+    };
+    let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT {
+        drm_format_modifier: modifier,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        ..Default::default()
+    };
+    let mut fmt_info = vk::PhysicalDeviceImageFormatInfo2 {
+        format,
+        ty: vk::ImageType::TYPE_2D,
+        tiling: vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+        usage,
+        flags,
+        ..Default::default()
+    };
     let mut ext_props = vk::ExternalImageFormatProperties::default();
-    let mut img_props = vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+    let mut img_props = vk::ImageFormatProperties2::default();
     // SAFETY: Vulkan 1.1+ read-only image format query; all chained structs live on the stack.
     let ok = unsafe {
+        vk::push_next(&mut fmt_info, &mut ext_info);
+        vk::push_next(&mut fmt_info, &mut mod_info);
+        vk::push_next(&mut img_props, &mut ext_props);
         instance.get_physical_device_image_format_properties2(physical, &fmt_info, &mut img_props)
     };
     ok.is_ok()
@@ -261,10 +273,8 @@ fn query_importable(
 /// render node when `VK_EXT_physical_device_drm` is available on `device`.
 #[allow(unsafe_code)]
 pub(super) fn render_gpu_info(device: &rune_gpu::Device) -> Option<super::RenderGpuInfo> {
-    // SAFETY: raw handles are only read-only queried.
-    let hal = unsafe { device.as_hal::<Vulkan>() }?;
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
+    let instance = device.try_raw_vk_instance()?;
+    let physical = device.try_raw_physical_device()?;
     // SAFETY: plain Vulkan 1.0 read-only query on live instance and physical device handles.
     let vendor_id = unsafe { instance.get_physical_device_properties(physical).vendor_id };
     let render_node = query_render_node(instance, physical);
@@ -272,18 +282,19 @@ pub(super) fn render_gpu_info(device: &rune_gpu::Device) -> Option<super::Render
 }
 
 #[allow(unsafe_code)]
-fn query_render_node(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Option<String> {
+fn query_render_node(instance: &vk::Instance, physical: vk::PhysicalDevice) -> Option<String> {
     // SAFETY: plain queries on live handles; DRM properties are chained only when supported.
     unsafe {
         let extensions = instance.enumerate_device_extension_properties(physical).ok()?;
         if !extensions
             .iter()
-            .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::physical_device_drm::NAME))
+            .any(|e| e.extension_name_as_c_str() == Ok(vk::EXT_PHYSICAL_DEVICE_DRM_NAME))
         {
             return None;
         }
         let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+        let mut props = vk::PhysicalDeviceProperties2::default();
+        vk::push_next(&mut props, &mut drm);
         instance.get_physical_device_properties2(physical, &mut props);
         (drm.has_render == vk::TRUE).then(|| format!("/dev/dri/renderD{}", drm.render_minor))
     }
@@ -294,16 +305,19 @@ fn query_render_node(instance: &ash::Instance, physical: vk::PhysicalDevice) -> 
 /// fallback), returning the wrapped HAL texture and its raw `VkImage` handle.
 #[allow(unsafe_code)]
 pub(super) fn import_vk_image(
-    hal: &rune_gpu::hal::vulkan::Device,
+    device: &rune_gpu::Device,
     buffer: &DmabufBuffer,
     plan: ImportPlan,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
-    let instance = hal.shared_instance().raw_instance();
-    let physical = hal.raw_physical_device();
-    let raw_device = hal.raw_device();
-    let ext_fd = ash::khr::external_memory_fd::Device::new(instance, raw_device);
-
+    desc: &rune_gpu::TextureDescriptor<'_>,
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
+    let (Some(instance), Some(physical), Some(raw_device)) = (
+        device.try_raw_vk_instance(),
+        device.try_raw_physical_device(),
+        device.try_raw_vk_device(),
+    ) else {
+        return Err("dmabufs need Rune's Vulkan backend".to_string());
+    };
     // Per Vulkan spec `VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`, `size`,
     // `array_pitch`, and `depth_pitch` must be 0 for single-layer 2D images.
     let layouts: Vec<vk::SubresourceLayout> = buffer
@@ -317,11 +331,16 @@ pub(super) fn import_vk_image(
             depth_pitch: 0,
         })
         .collect();
-    let mut ext_info = vk::ExternalMemoryImageCreateInfo::default()
-        .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
-    let mut drm_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
-        .drm_format_modifier(buffer.modifier)
-        .plane_layouts(&layouts);
+    let mut ext_info = vk::ExternalMemoryImageCreateInfo {
+        handle_types: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+        ..Default::default()
+    };
+    let mut drm_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT {
+        drm_format_modifier: buffer.modifier,
+        drm_format_modifier_plane_count: layouts.len() as u32,
+        p_plane_layouts: layouts.as_ptr(),
+        ..Default::default()
+    };
     let flags = if matches!(plan.binding, BindingPlan::DisjointMultiPlane) {
         vk::ImageCreateFlags::DISJOINT
     } else {
@@ -340,70 +359,74 @@ pub(super) fn import_vk_image(
         },
         _ => vk::ComponentMapping::default(),
     };
-    let create_info = vk::ImageCreateInfo::default()
-        .flags(flags)
-        .image_type(vk::ImageType::TYPE_2D)
-        .format(vk_format(buffer.spec.vk_format))
-        .extent(vk::Extent3D { width: buffer.size[0], height: buffer.size[1], depth: 1 })
-        .mip_levels(1)
-        .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-        .usage(usage)
-        .sharing_mode(vk::SharingMode::EXCLUSIVE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .push_next(&mut ext_info)
-        .push_next(&mut drm_info);
+    let mut create_info = vk::ImageCreateInfo {
+        flags,
+        image_type: vk::ImageType::TYPE_2D,
+        format: vk_format(buffer.spec.vk_format),
+        extent: vk::Extent3D { width: buffer.size[0], height: buffer.size[1], depth: 1 },
+        mip_levels: 1,
+        array_layers: 1,
+        samples: vk::SampleCountFlags::TYPE_1,
+        tiling: vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+        usage,
+        sharing_mode: vk::SharingMode::EXCLUSIVE,
+        initial_layout: vk::ImageLayout::UNDEFINED,
+        ..Default::default()
+    };
     // SAFETY: `buffer.modifier` is an explicit modifier verified against this device with matching
     // `drmFormatModifierPlaneCount`; `ext_info`, `drm_info`, and `layouts` outlive the call.
-    let image = unsafe { raw_device.create_image(&create_info, None) }
-        .map_err(|e| format!("create dmabuf VkImage: {e}"))?;
+    let image = unsafe {
+        vk::push_next(&mut create_info, &mut ext_info);
+        vk::push_next(&mut create_info, &mut drm_info);
+        raw_device.create_image(&create_info)
+    }
+    .map_err(|e| format!("create dmabuf VkImage: {e}"))?;
 
     match plan.binding {
         BindingPlan::SinglePlane | BindingPlan::NonDisjointMultiPlane => bind_single_allocation(
-            hal,
+            device,
             instance,
             physical,
             raw_device,
-            &ext_fd,
             image,
             buffer,
-            hal_desc,
+            desc,
             view_components,
+            initial_layout,
         ),
         BindingPlan::DisjointMultiPlane => bind_disjoint_allocations(
-            hal,
+            device,
             instance,
             physical,
             raw_device,
-            &ext_fd,
             image,
             buffer,
-            hal_desc,
+            desc,
             view_components,
+            initial_layout,
         ),
     }
 }
 
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn bind_single_allocation(
-    hal: &rune_gpu::hal::vulkan::Device,
-    instance: &ash::Instance,
+    device: &rune_gpu::Device,
+    instance: &vk::Instance,
     physical: vk::PhysicalDevice,
-    raw_device: &ash::Device,
-    ext_fd: &ash::khr::external_memory_fd::Device,
+    raw_device: &vk::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
+    desc: &rune_gpu::TextureDescriptor<'_>,
     view_components: vk::ComponentMapping,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
     // SAFETY: `image` is a live non-disjoint `VkImage` created on `raw_device`.
     let req = unsafe { raw_device.get_image_memory_requirements(image) };
     let fd = match buffer.planes[0].fd.try_clone() {
         Ok(fd) => fd,
         Err(e) => {
             // SAFETY: destroys the unbound `VkImage` on error.
-            unsafe { raw_device.destroy_image(image, None) };
+            unsafe { raw_device.destroy_image(image) };
             return Err(format!("dup dmabuf: {e}"));
         }
     };
@@ -411,7 +434,6 @@ fn bind_single_allocation(
         instance,
         physical,
         raw_device,
-        ext_fd,
         fd,
         buffer.fd_lens[0],
         req,
@@ -420,7 +442,7 @@ fn bind_single_allocation(
         Ok(mem) => mem,
         Err(e) => {
             // SAFETY: destroys the unbound `VkImage` on error.
-            unsafe { raw_device.destroy_image(image, None) };
+            unsafe { raw_device.destroy_image(image) };
             return Err(e);
         }
     };
@@ -428,30 +450,29 @@ fn bind_single_allocation(
     if let Err(e) = unsafe { raw_device.bind_image_memory(image, memory, 0) } {
         // SAFETY: frees imported memory and destroys `image` on bind failure.
         unsafe {
-            raw_device.free_memory(memory, None);
-            raw_device.destroy_image(image, None);
+            raw_device.free_memory(memory);
+            raw_device.destroy_image(image);
         }
         return Err(format!("bind dmabuf memory: {e}"));
     }
     let drop_device = raw_device.clone();
-    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
-        // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
-        // referencing `image` finishes and while `drop_device` (`VkDevice`) is still alive.
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked after all GPU work referencing `image` completes while
+        // `drop_device` (`VkDevice`) is still alive.
         unsafe {
-            drop_device.destroy_image(image, None);
-            drop_device.free_memory(memory, None);
+            drop_device.destroy_image(image);
+            drop_device.free_memory(memory);
         }
     });
-    // SAFETY: `image` and dedicated `memory` were created on `hal`, match `hal_desc` (non-identity
-    // alpha swizzle `ONE` is attached only to `SAMPLED`-only textures), and stay alive until
-    // `drop_cb` runs with `TextureMemory::External`.
+    // SAFETY: `image` and dedicated `memory` belong to `device`, match `desc`, and stay alive
+    // until `drop_cb` runs.
     let tex = unsafe {
-        hal.texture_from_raw_with_components(
+        device.texture_from_vk_image_with_components(
             image,
-            hal_desc,
+            desc,
             Some(drop_cb),
-            rune_gpu::hal::vulkan::TextureMemory::External,
             view_components,
+            initial_layout,
         )
     };
     Ok((tex, image))
@@ -459,36 +480,39 @@ fn bind_single_allocation(
 
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn bind_disjoint_allocations(
-    hal: &rune_gpu::hal::vulkan::Device,
-    instance: &ash::Instance,
+    device: &rune_gpu::Device,
+    instance: &vk::Instance,
     physical: vk::PhysicalDevice,
-    raw_device: &ash::Device,
-    ext_fd: &ash::khr::external_memory_fd::Device,
+    raw_device: &vk::Device,
     image: vk::Image,
     buffer: &DmabufBuffer,
-    hal_desc: &rune_gpu::hal::TextureDescriptor<'_>,
+    desc: &rune_gpu::TextureDescriptor<'_>,
     view_components: vk::ComponentMapping,
-) -> Result<(rune_gpu::hal::vulkan::Texture, vk::Image), String> {
+    initial_layout: vk::ImageLayout,
+) -> Result<(rune_gpu::Texture, vk::Image), String> {
     let mut memories = Vec::with_capacity(buffer.planes.len());
     let cleanup = |mems: &[vk::DeviceMemory]| {
         // SAFETY: frees only memories and the unbound `image` allocated in this call.
         unsafe {
             for &m in mems {
-                raw_device.free_memory(m, None);
+                raw_device.free_memory(m);
             }
-            raw_device.destroy_image(image, None);
+            raw_device.destroy_image(image);
         }
     };
     for (i, plane) in buffer.planes.iter().enumerate() {
-        let mut plane_req = vk::ImagePlaneMemoryRequirementsInfo::default()
-            .plane_aspect(MEMORY_PLANE_ASPECTS[i]);
-        let req_info = vk::ImageMemoryRequirementsInfo2::default()
-            .image(image)
-            .push_next(&mut plane_req);
+        let mut plane_req = vk::ImagePlaneMemoryRequirementsInfo {
+            plane_aspect: MEMORY_PLANE_ASPECTS[i],
+            ..Default::default()
+        };
+        let mut req_info = vk::ImageMemoryRequirementsInfo2 { image, ..Default::default() };
         let mut req2 = vk::MemoryRequirements2::default();
         // SAFETY: `image` was created with `DISJOINT` + `DRM_FORMAT_MOD_EXT`, and
         // `i < buffer.planes.len() == drmFormatModifierPlaneCount <= 4`.
-        unsafe { raw_device.get_image_memory_requirements2(&req_info, &mut req2) };
+        unsafe {
+            vk::push_next(&mut req_info, &mut plane_req);
+            raw_device.get_image_memory_requirements2(&req_info, &mut req2);
+        }
         let fd = match plane.fd.try_clone() {
             Ok(fd) => fd,
             Err(e) => {
@@ -502,7 +526,6 @@ fn bind_disjoint_allocations(
             instance,
             physical,
             raw_device,
-            ext_fd,
             fd,
             buffer.fd_lens[i],
             req2.memory_requirements,
@@ -517,20 +540,24 @@ fn bind_disjoint_allocations(
         memories.push(mem);
     }
     let mut plane_infos = [
-        vk::BindImagePlaneMemoryInfo::default().plane_aspect(MEMORY_PLANE_ASPECTS[0]),
-        vk::BindImagePlaneMemoryInfo::default().plane_aspect(MEMORY_PLANE_ASPECTS[1]),
-        vk::BindImagePlaneMemoryInfo::default().plane_aspect(MEMORY_PLANE_ASPECTS[2]),
-        vk::BindImagePlaneMemoryInfo::default().plane_aspect(MEMORY_PLANE_ASPECTS[3]),
+        vk::BindImagePlaneMemoryInfo { plane_aspect: MEMORY_PLANE_ASPECTS[0], ..Default::default() },
+        vk::BindImagePlaneMemoryInfo { plane_aspect: MEMORY_PLANE_ASPECTS[1], ..Default::default() },
+        vk::BindImagePlaneMemoryInfo { plane_aspect: MEMORY_PLANE_ASPECTS[2], ..Default::default() },
+        vk::BindImagePlaneMemoryInfo { plane_aspect: MEMORY_PLANE_ASPECTS[3], ..Default::default() },
     ];
-    let bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = memories
+    let bind_infos: Vec<vk::BindImageMemoryInfo> = memories
         .iter()
         .zip(plane_infos.iter_mut())
         .map(|(&memory, plane_info)| {
-            vk::BindImageMemoryInfo::default()
-                .image(image)
-                .memory(memory)
-                .memory_offset(0)
-                .push_next(plane_info)
+            let mut info = vk::BindImageMemoryInfo {
+                image,
+                memory,
+                memory_offset: 0,
+                ..Default::default()
+            };
+            // SAFETY: `plane_infos` stays pinned on the stack across `bind_image_memory2`.
+            unsafe { vk::push_next(&mut info, plane_info) };
+            info
         })
         .collect();
     // SAFETY: binds all `drmFormatModifierPlaneCount` memory planes of `image` once;
@@ -540,26 +567,25 @@ fn bind_disjoint_allocations(
         return Err(format!("bind disjoint dmabuf memory: {e}"));
     }
     let drop_device = raw_device.clone();
-    let drop_cb: rune_gpu::hal::DropCallback = Box::new(move || {
-        // SAFETY: wgpu invokes `drop_cb` inside `destroy_texture` only after all GPU work
-        // referencing `image` finishes and while `drop_device` (`VkDevice`) is still alive.
+    let drop_cb: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+        // SAFETY: invoked after all GPU work referencing `image` completes while
+        // `drop_device` (`VkDevice`) is still alive.
         unsafe {
-            drop_device.destroy_image(image, None);
+            drop_device.destroy_image(image);
             for mem in memories {
-                drop_device.free_memory(mem, None);
+                drop_device.free_memory(mem);
             }
         }
     });
-    // SAFETY: `image` and all plane memories are live on `hal`, match `hal_desc` (non-identity
-    // alpha swizzle `ONE` is attached only to `SAMPLED`-only textures), and stay alive until
-    // `drop_cb` runs with `TextureMemory::External`.
+    // SAFETY: `image` and all plane memories belong to `device`, match `desc`, and stay alive
+    // until `drop_cb` runs.
     let tex = unsafe {
-        hal.texture_from_raw_with_components(
+        device.texture_from_vk_image_with_components(
             image,
-            hal_desc,
+            desc,
             Some(drop_cb),
-            rune_gpu::hal::vulkan::TextureMemory::External,
             view_components,
+            initial_layout,
         )
     };
     Ok((tex, image))
@@ -567,10 +593,9 @@ fn bind_disjoint_allocations(
 
 #[allow(unsafe_code, clippy::too_many_arguments)]
 fn allocate_dmabuf_memory(
-    instance: &ash::Instance,
+    instance: &vk::Instance,
     physical: vk::PhysicalDevice,
-    raw_device: &ash::Device,
-    ext_fd: &ash::khr::external_memory_fd::Device,
+    raw_device: &vk::Device,
     fd: OwnedFd,
     fd_len: u64,
     req: vk::MemoryRequirements,
@@ -581,9 +606,9 @@ fn allocate_dmabuf_memory(
     }
     let raw_fd = fd.into_raw_fd();
     let mut fd_props = vk::MemoryFdPropertiesKHR::default();
-    // SAFETY: `raw_fd` is a live dup'd dmabuf descriptor; `ext_fd` belongs to `raw_device`.
+    // SAFETY: `raw_fd` is a live dup'd dmabuf descriptor on `raw_device`.
     if let Err(e) = unsafe {
-        ext_fd.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, raw_fd, &mut fd_props)
+        raw_device.get_memory_fd_properties(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, raw_fd, &mut fd_props)
     } {
         // SAFETY: Vulkan did not consume `raw_fd`; close it to avoid leaking.
         unsafe { libc::close(raw_fd) };
@@ -599,21 +624,27 @@ fn allocate_dmabuf_memory(
         unsafe { libc::close(raw_fd) };
         return Err("no compatible Vulkan memory type for dmabuf".into());
     };
-    let mut import_info = vk::ImportMemoryFdInfoKHR::default()
-        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-        .fd(raw_fd);
+    let mut import_info = vk::ImportMemoryFdInfoKHR {
+        handle_type: vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+        fd: raw_fd,
+        ..Default::default()
+    };
     let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default();
-    let mut alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(memory_type_index)
-        .push_next(&mut import_info);
-    if let Some(img) = dedicated_image {
-        dedicated_info = dedicated_info.image(img);
-        alloc_info = alloc_info.push_next(&mut dedicated_info);
-    }
+    let mut alloc_info = vk::MemoryAllocateInfo {
+        allocation_size: req.size,
+        memory_type_index,
+        ..Default::default()
+    };
     // SAFETY: `vkAllocateMemory` consumes `raw_fd` iff it returns `Ok`. On `Err`, we close
     // `raw_fd` ourselves. All chained structs live on the stack for the duration of the call.
-    match unsafe { raw_device.allocate_memory(&alloc_info, None) } {
+    match unsafe {
+        vk::push_next(&mut alloc_info, &mut import_info);
+        if let Some(img) = dedicated_image {
+            dedicated_info.image = img;
+            vk::push_next(&mut alloc_info, &mut dedicated_info);
+        }
+        raw_device.allocate_memory(&alloc_info)
+    } {
         Ok(memory) => Ok(memory),
         Err(e) => {
             // SAFETY: `allocate_memory` failed, so Vulkan did not consume `raw_fd`.

@@ -1,79 +1,30 @@
+use rune_objc::foundation::NSObject;
+
 use super::*;
 
 #[test]
-#[allow(unsafe_code)]
-fn drag_subclass_changes_only_the_selected_instance() {
-    // NSObject exercises the Objective-C class operation without constructing a window
-    // or requiring an AppKit event loop on the test thread.
-    use objc2::{ffi, rc::Retained};
-    let selected = objc2_foundation::NSObject::new();
-    let sibling = objc2_foundation::NSObject::new();
-    // SAFETY: `selected` and `sibling` are live `NSObject` instances owned by this test; ObjC runtime
-    // class queries and `mouseDownCanMoveWindow` match the dynamic subclass installed by `scope_drag_regions`.
-    unsafe {
-        let selected_ptr = Retained::as_ptr(&selected).cast_mut().cast();
-        let sibling_ptr = Retained::as_ptr(&sibling).cast_mut().cast();
-        let base = ffi::object_getClass(selected_ptr);
-        let selector = sel!(mouseDownCanMoveWindow);
-        let original = ffi::class_getInstanceMethod(base, selector);
-        scope_drag_regions(&selected);
-        let scoped = ffi::object_getClass(selected_ptr);
-        assert_ne!(scoped, base);
-        assert_eq!(ffi::class_getSuperclass(scoped), base);
-        assert_eq!(ffi::class_getInstanceSize(scoped), ffi::class_getInstanceSize(base));
-        assert_eq!(ffi::object_getClass(sibling_ptr), base);
-        assert_eq!(ffi::class_getInstanceMethod(base, selector), original);
-        let moves: Bool = msg_send![&*selected, mouseDownCanMoveWindow];
-        assert!(!moves.as_bool());
-        scope_drag_regions(&selected);
-        assert_eq!(ffi::object_getClass(selected_ptr), scoped);
-    }
-}
-
-#[test]
-#[allow(unsafe_code)]
-fn kvo_observed_drag_regions_in_both_orders() {
-    use objc2::class;
-    use objc2::rc::Retained;
-    use objc2_foundation::NSObject;
-    // Dedicated base class so parallel test threads do not race on registering RuneDragRegions_NSObject.
-    let test_class = ClassBuilder::new(c"RuneDragRegionsKvoTest", class!(NSObject)).unwrap().register();
-    let key = NSString::from_str("probe");
-    let observer = NSObject::new();
-
-    // Order 1: Rune subclasses first, then KVO observes and removes the observer.
-    // SAFETY: `test_class` is a registered `NSObject` subclass; KVO selectors match Foundation.
-    unsafe {
-        let below: Retained<AnyObject> = msg_send![test_class, new];
-        scope_drag_regions(&below);
-        let _: () = msg_send![&*below, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        assert!(below.class().name().to_bytes().starts_with(b"NSKVONotifying_"));
-        assert!(has_subclass(&below, b"RuneDragRegions_"), "native_titlebar_band still finds RuneDragRegions_ beneath KVO");
-        scope_drag_regions(&below);
-        assert!(below.class().name().to_bytes().starts_with(b"NSKVONotifying_"));
-        let _: () = msg_send![&*below, removeObserver: &*observer, forKeyPath: &*key];
-    }
-
-    // Order 2: KVO observes first, then Rune runs, then KVO removes the observer.
-    // SAFETY: `test_class` is a registered `NSObject` subclass; KVO selectors match Foundation.
-    unsafe {
-        let above: Retained<AnyObject> = msg_send![test_class, new];
-        let _: () = msg_send![&*above, addObserver: &*observer, forKeyPath: &*key, options: 0usize, context: std::ptr::null_mut::<std::ffi::c_void>()];
-        let kvo_class = above.class();
-        assert!(kvo_class.name().to_bytes().starts_with(b"NSKVONotifying_"));
-        scope_drag_regions(&above);
-        assert!(std::ptr::eq(above.class(), kvo_class));
-        let _: () = msg_send![&*above, removeObserver: &*observer, forKeyPath: &*key];
-    }
+fn drag_regions_use_native_rune_view_ivar_without_isa_subclassing() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
+        .expect("read rune-window macOS view.rs");
+    let mac = std::fs::read_to_string(manifest.join("src/window/chrome/mac.rs"))
+        .expect("read window/chrome/mac.rs");
+    assert!(view.contains("sel!(mouseDownCanMoveWindow)"));
+    assert!(view.contains("mouse_down_can_move_window: Cell<bool>"));
+    assert!(mac.contains("window.set_mouse_down_can_move_window(false)"));
+    assert!(!mac.contains("RuneDragRegions_"));
+    assert!(!mac.contains("AnyObject::set_class"));
 }
 
 #[test]
 #[allow(unsafe_code)]
 fn is_panel_object_distinguishes_nspanel_from_nswindow() {
-    use objc2::ClassType;
-    use objc2_app_kit::{NSPanel, NSWindow};
-    let win_class = ClassBuilder::new(c"RunePanelCheckWindow", NSWindow::class()).unwrap().register();
-    let panel_class = ClassBuilder::new(c"RunePanelCheckPanel", NSPanel::class()).unwrap().register();
+    let win_class = ClassBuilder::new(class!(NSWindow), c"RunePanelCheckWindow")
+        .unwrap()
+        .register();
+    let panel_class = ClassBuilder::new(class!(NSPanel), c"RunePanelCheckPanel")
+        .unwrap()
+        .register();
     // SAFETY: `alloc` sets the `isa` pointer on registered ObjC classes without opening a window,
     // and `isKindOfClass:` only inspects the class hierarchy.
     unsafe {
@@ -104,27 +55,24 @@ fn double_click_action_ignores_panels_under_every_system_setting() {
 fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     use std::cell::Cell;
     use std::rc::Rc;
-    use objc2::rc::Retained;
-    use objc2_foundation::NSObject;
     use super::super::full_screen::State;
 
     let post = |name: &str, object: &AnyObject| {
-        let center_class = AnyClass::get(c"NSNotificationCenter").unwrap();
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str(name);
         // SAFETY: posts a named notification on the default notification center for `object`.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-            let name = NSString::from_str(name);
-            let _: () = msg_send![&*center, postNotificationName: &*name, object: object];
-        }
+        unsafe { center.post_notification_name(&name, Some(object), None) };
     };
 
     let target = NSObject::new();
     let sibling = NSObject::new();
+    let target_obj = target.as_any_object();
+    let sibling_obj = sibling.as_any_object();
     let redraws = Rc::new(Cell::new(0usize));
     let count = redraws.clone();
     // SAFETY: `target` is a live `NSObject` owned by this test; `watch` removes all observers on drop.
     let watch = unsafe {
-        FullScreenWatch::observe_object(&target, State::Windowed, move || {
+        FullScreenWatch::observe_object(target_obj, State::Windowed, move || {
             count.set(count.get() + 1);
         })
     };
@@ -134,31 +82,31 @@ fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     assert!(!watch.take());
 
     // Notifications for another object are ignored.
-    post("NSWindowWillEnterFullScreenNotification", &sibling);
+    post("NSWindowWillEnterFullScreenNotification", sibling_obj);
     assert_eq!(watch.state(), State::Windowed);
     assert!(!watch.is_full_screen());
     assert_eq!(redraws.get(), 0);
 
     // Normal enter flips at WillEnter and settles at DidEnter.
-    post("NSWindowWillEnterFullScreenNotification", &target);
+    post("NSWindowWillEnterFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Entering);
     assert!(watch.is_full_screen());
     assert!(watch.take());
     assert_eq!(redraws.get(), 1);
 
     // Duplicate WillEnter does not request another redraw.
-    post("NSWindowWillEnterFullScreenNotification", &target);
+    post("NSWindowWillEnterFullScreenNotification", target_obj);
     assert!(!watch.take());
     assert_eq!(redraws.get(), 1);
 
-    post("NSWindowDidEnterFullScreenNotification", &target);
+    post("NSWindowDidEnterFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::FullScreen);
     assert!(watch.is_full_screen());
     assert!(watch.take());
     assert_eq!(redraws.get(), 2);
 
     // Normal exit flips at WillExit and stays Exiting even while winit still holds fullscreen.
-    post("NSWindowWillExitFullScreenNotification", &target);
+    post("NSWindowWillExitFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Exiting);
     assert!(!watch.is_full_screen());
     assert!(watch.take());
@@ -168,27 +116,27 @@ fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     assert_eq!(watch.state(), State::Exiting);
     assert!(!watch.is_full_screen());
 
-    post("NSWindowDidExitFullScreenNotification", &target);
+    post("NSWindowDidExitFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Windowed);
     assert!(!watch.is_full_screen());
     assert!(watch.take());
     assert_eq!(redraws.get(), 4);
 
     // Failed enter (AppKit posts DidExit): returns to Windowed and redraws.
-    post("NSWindowWillEnterFullScreenNotification", &target);
+    post("NSWindowWillEnterFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Entering);
     assert!(watch.is_full_screen());
     assert!(watch.take());
     assert_eq!(redraws.get(), 5);
 
-    post("NSWindowDidExitFullScreenNotification", &target);
+    post("NSWindowDidExitFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Windowed);
     assert!(!watch.is_full_screen());
     assert!(watch.take());
     assert_eq!(redraws.get(), 6);
 
     // Failed enter (winit cleared fullscreen without DidExit): sync recovers to Windowed.
-    post("NSWindowWillEnterFullScreenNotification", &target);
+    post("NSWindowWillEnterFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Entering);
     assert!(watch.take());
     watch.sync(false, false);
@@ -196,14 +144,14 @@ fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     assert!(!watch.is_full_screen());
 
     // Failed exit (AppKit aborts exit and stays in full screen via DidEnter): returns to FullScreen and redraws.
-    post("NSWindowDidEnterFullScreenNotification", &target);
+    post("NSWindowDidEnterFullScreenNotification", target_obj);
     assert!(watch.take());
-    post("NSWindowWillExitFullScreenNotification", &target);
+    post("NSWindowWillExitFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::Exiting);
     assert!(!watch.is_full_screen());
     assert!(watch.take());
     let before_abort = redraws.get();
-    post("NSWindowDidEnterFullScreenNotification", &target);
+    post("NSWindowDidEnterFullScreenNotification", target_obj);
     assert_eq!(watch.state(), State::FullScreen);
     assert!(watch.is_full_screen());
     assert!(watch.take());
@@ -212,8 +160,8 @@ fn full_screen_watch_flips_on_will_notifications_and_recovers_from_failures() {
     // Dropping the watch unregisters all four observers.
     let before_drop = redraws.get();
     drop(watch);
-    post("NSWindowWillExitFullScreenNotification", &target);
-    post("NSWindowDidExitFullScreenNotification", &target);
+    post("NSWindowWillExitFullScreenNotification", target_obj);
+    post("NSWindowDidExitFullScreenNotification", target_obj);
     assert_eq!(redraws.get(), before_drop);
 }
 
@@ -223,48 +171,46 @@ fn detached_titlebar_and_kvo_observers_only_wake_in_settled_full_screen() {
     use super::super::full_screen::State;
 
     let post = |name: &str, object: &AnyObject| {
-        let center_class = AnyClass::get(c"NSNotificationCenter").unwrap();
+        let center = NSNotificationCenter::default_center();
+        let name = NSString::from_str(name);
         // SAFETY: posts a named notification on the default notification center for `object`.
-        unsafe {
-            let center: Retained<AnyObject> = msg_send![center_class, defaultCenter];
-            let name = NSString::from_str(name);
-            let _: () = msg_send![&*center, postNotificationName: &*name, object: object];
-        }
+        unsafe { center.post_notification_name(&name, Some(object), None) };
     };
 
     let target = NSObject::new();
     let tb_win = NSObject::new();
     let container = NSObject::new();
+    let target_obj = target.as_any_object();
+    let tb_obj = tb_win.as_any_object();
+    let container_obj = container.as_any_object();
     let redraws = Rc::new(Cell::new(0usize));
     let count = redraws.clone();
     // SAFETY: `target` is a live `NSObject` owned by this test; `watch` removes all observers on drop.
     let watch = unsafe {
-        FullScreenWatch::observe_object(&target, State::Windowed, move || {
+        FullScreenWatch::observe_object(target_obj, State::Windowed, move || {
             count.set(count.get() + 1);
         })
     };
-    watch.observe_titlebar_objects(&tb_win, Some(&container));
+    watch.observe_titlebar_objects(tb_obj, Some(container_obj));
 
     // Ignored while Windowed or Entering.
-    post("NSWindowDidMoveNotification", &tb_win);
-    post("NSViewFrameDidChangeNotification", &container);
+    post("NSWindowDidMoveNotification", tb_obj);
+    post("NSViewFrameDidChangeNotification", container_obj);
     assert!(!watch.take());
     assert_eq!(redraws.get(), 0);
 
-    post("NSWindowWillEnterFullScreenNotification", &target);
+    post("NSWindowWillEnterFullScreenNotification", target_obj);
     assert!(watch.take());
     let after_enter = redraws.get();
-    watch.observe_titlebar_objects(&tb_win, Some(&container));
-    post("NSWindowDidMoveNotification", &tb_win);
+    watch.observe_titlebar_objects(tb_obj, Some(container_obj));
+    post("NSWindowDidMoveNotification", tb_obj);
     assert!(!watch.take());
     assert_eq!(redraws.get(), after_enter);
 
     // Settled FullScreen: detached titlebar move, resize, occlusion, and container frame wake.
-    post("NSWindowDidEnterFullScreenNotification", &target);
+    post("NSWindowDidEnterFullScreenNotification", target_obj);
     assert!(watch.take());
-    watch.observe_titlebar_objects(&tb_win, Some(&container));
-    let tb_obj: &AnyObject = &tb_win;
-    let container_obj: &AnyObject = &container;
+    watch.observe_titlebar_objects(tb_obj, Some(container_obj));
     for (name, obj) in [
         ("NSWindowDidMoveNotification", tb_obj),
         ("NSWindowDidResizeNotification", tb_obj),
@@ -278,11 +224,11 @@ fn detached_titlebar_and_kvo_observers_only_wake_in_settled_full_screen() {
     }
 
     // WillExit clears detached titlebar observers.
-    post("NSWindowWillExitFullScreenNotification", &target);
+    post("NSWindowWillExitFullScreenNotification", target_obj);
     assert!(watch.take());
     let after_exit = redraws.get();
-    post("NSWindowDidMoveNotification", &tb_win);
-    post("NSViewFrameDidChangeNotification", &container);
+    post("NSWindowDidMoveNotification", tb_obj);
+    post("NSViewFrameDidChangeNotification", container_obj);
     assert!(!watch.take());
     assert_eq!(redraws.get(), after_exit);
 
@@ -307,8 +253,8 @@ fn detached_titlebar_and_kvo_observers_only_wake_in_settled_full_screen() {
         let key = NSString::from_str("probe");
         // SAFETY: manual KVO change notification on live `kvo_obj`.
         unsafe {
-            let _: () = msg_send![&*kvo_obj, willChangeValueForKey: &*key];
-            let _: () = msg_send![&*kvo_obj, didChangeValueForKey: &*key];
+            let (): () = msg_send![&kvo_obj, willChangeValueForKey: key.as_objc_ptr()];
+            let (): () = msg_send![&kvo_obj, didChangeValueForKey: key.as_objc_ptr()];
         }
     };
     notify_kvo();

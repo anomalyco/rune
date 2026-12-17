@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use rune_core::blake3;
-use serde_json::{Value, json};
+use rune_json::{Node, Value};
 
 use crate::CliError;
 use crate::args::error_fmt;
+use crate::json::{json, sorted_object};
 use crate::split::abi::{
     MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_blake3_hex, is_valid_build_id,
 };
@@ -39,10 +40,27 @@ pub struct ChunkArtifact {
     pub split_points: Vec<String>,
 }
 
+/// Validates an optional variant chunk tag (lowercase ASCII `[a-z0-9][a-z0-9_-]*`).
+pub fn validate_chunk_tag(tag: &str) -> Result<&str, CliError> {
+    let bytes = tag.as_bytes();
+    let valid = !bytes.is_empty()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !valid {
+        return Err(error_fmt(format_args!(
+            "invalid --chunk-tag `{tag}`: expected lowercase ASCII `[a-z0-9][a-z0-9_-]*`"
+        )));
+    }
+    Ok(tag)
+}
+
 /// Top-level JSON manifest written by `rune split` and updated by `rune split --finalize-manifest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitManifest {
     pub build_id: String,
+    pub chunk_tag: Option<String>,
     pub main: MainArtifact,
     pub shared: Option<ChunkArtifact>,
     pub chunks: Vec<ChunkArtifact>,
@@ -50,24 +68,33 @@ pub struct SplitManifest {
 
 impl SplitManifest {
     /// Serializes the manifest to pretty deterministic JSON.
+    ///
+    /// Omits `chunk_tag` when `None` so untagged manifests remain 100% byte-identical.
     pub fn to_json_string(&self) -> Result<String, CliError> {
         let shared_val = match &self.shared {
             Some(s) => chunk_to_json(s),
             None => Value::Null,
         };
         let chunks_val: Vec<Value> = self.chunks.iter().map(chunk_to_json).collect();
-        let root = json!({
-            "build_id": self.build_id,
-            "main": {
-                "file": self.main.file,
-                "hash": self.main.hash,
-                "raw_bytes": self.main.raw_bytes,
-                "brotli_bytes": self.main.brotli_bytes,
-            },
-            "shared": shared_val,
-            "chunks": chunks_val,
-        });
-        serde_json::to_string_pretty(&root)
+        let mut root_map = vec![
+            ("build_id".to_string(), json!(self.build_id)),
+            (
+                "main".to_string(),
+                json!({
+                    "file": self.main.file,
+                    "hash": self.main.hash,
+                    "raw_bytes": self.main.raw_bytes,
+                    "brotli_bytes": self.main.brotli_bytes,
+                }),
+            ),
+            ("shared".to_string(), shared_val),
+            ("chunks".to_string(), Value::Array(chunks_val)),
+        ];
+        if let Some(tag) = &self.chunk_tag {
+            root_map.push(("chunk_tag".to_string(), json!(tag)));
+        }
+        let root = sorted_object(root_map);
+        rune_json::to_string_pretty(&root)
             .map(|mut s| {
                 s.push('\n');
                 s
@@ -77,11 +104,12 @@ impl SplitManifest {
 
     /// Parses a manifest JSON string written by `rune split` (pre-opt or finalized).
     pub fn from_json_str(text: &str) -> Result<Self, CliError> {
-        let root: Value = serde_json::from_str(text)
+        let doc = rune_json::parse(text)
             .map_err(|err| error_fmt(format_args!("invalid split manifest JSON: {err}")))?;
-        let obj = root
-            .as_object()
-            .ok_or_else(|| CliError::new("split manifest root must be a JSON object"))?;
+        let obj = doc.root();
+        if !obj.is_object() {
+            return Err(CliError::new("split manifest root must be a JSON object"));
+        }
 
         let build_id = require_str(obj, "build_id")?.to_string();
         if !is_valid_build_id(&build_id) {
@@ -90,9 +118,19 @@ impl SplitManifest {
             )));
         }
 
+        let chunk_tag = match obj.get("chunk_tag").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    CliError::new("split manifest field `chunk_tag` must be a string or null")
+                })?;
+                Some(validate_chunk_tag(s)?.to_string())
+            }
+        };
+
         let main_obj = obj
             .get("main")
-            .and_then(Value::as_object)
+            .filter(|v| v.is_object())
             .ok_or_else(|| CliError::new("split manifest is missing `main` object"))?;
         let main_hash = require_str(main_obj, "hash")?.to_string();
         if !is_valid_blake3_hex(&main_hash) {
@@ -107,34 +145,68 @@ impl SplitManifest {
             brotli_bytes: optional_u64(main_obj, "brotli_bytes")?,
         };
 
-        let shared = match obj.get("shared") {
-            None | Some(Value::Null) => None,
+        let shared = match obj.get("shared").filter(|v| !v.is_null()) {
+            None => None,
             Some(v) => Some(parse_chunk_value(v)?),
         };
 
         let chunks_arr = obj
             .get("chunks")
-            .and_then(Value::as_array)
+            .and_then(Node::iter_array)
             .ok_or_else(|| CliError::new("split manifest is missing `chunks` array"))?;
         let mut chunks = Vec::with_capacity(chunks_arr.len());
         for item in chunks_arr {
             chunks.push(parse_chunk_value(item)?);
         }
 
-        Ok(Self { build_id, main, shared, chunks })
+        Ok(Self { build_id, chunk_tag, main, shared, chunks })
     }
 }
 
 /// Computes the deterministic 12-hex-char content hash `blake3(logical_name || "\0" || bytes)[..12]`.
 pub fn chunk_hash12(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
     let hex = chunk_hash_hex(logical_name, chunk_wasm_bytes);
-    hex[..12].to_string()
+    safe_prefix12(&hex).to_string()
+}
+
+fn safe_prefix12(s: &str) -> &str {
+    if s.is_ascii() {
+        &s[..s.len().min(12)]
+    } else {
+        match s.char_indices().nth(12) {
+            Some((idx, _)) => &s[..idx],
+            None => s,
+        }
+    }
+}
+
+/// Formats `<logical>.<hash12>.wasm` when `chunk_tag` is `None`, or
+/// `<logical>.<tag>.<hash12>.wasm` when `chunk_tag` is `Some(tag)`.
+pub fn format_chunk_filename(
+    logical_name: &str,
+    hash_hex: &str,
+    chunk_tag: Option<&str>,
+) -> String {
+    let h12 = safe_prefix12(hash_hex);
+    match chunk_tag {
+        Some(tag) => format!("{logical_name}.{tag}.{h12}.wasm"),
+        None => format!("{logical_name}.{h12}.wasm"),
+    }
 }
 
 /// Returns the deterministic chunk filename `<logical>.<hash12>.wasm`.
 pub fn chunk_filename(logical_name: &str, chunk_wasm_bytes: &[u8]) -> String {
-    let h12 = chunk_hash12(logical_name, chunk_wasm_bytes);
-    format!("{logical_name}.{h12}.wasm")
+    chunk_filename_with_tag(logical_name, chunk_wasm_bytes, None)
+}
+
+/// Returns the deterministic chunk filename `<logical>[.<tag>].<hash12>.wasm`.
+pub fn chunk_filename_with_tag(
+    logical_name: &str,
+    chunk_wasm_bytes: &[u8],
+    chunk_tag: Option<&str>,
+) -> String {
+    let hex = chunk_hash_hex(logical_name, chunk_wasm_bytes);
+    format_chunk_filename(logical_name, &hex, chunk_tag)
 }
 
 /// Computes the 64-hex-char BLAKE3 digest over `logical_name || "\0" || chunk_wasm_bytes`.
@@ -157,6 +229,31 @@ pub fn compute_build_id(module_hashes: &[(&str, &str)]) -> String {
     }
     let full = hasher.finalize().to_hex();
     full.as_str()[..16].to_string()
+}
+
+/// Computes the 16-hex-char `rune_build_id` from all output modules' content hashes, folding in an
+/// optional variant `chunk_tag` when present (identical to [`compute_build_id`] when `None`).
+pub fn compute_build_id_with_tag(
+    module_hashes: &[(&str, &str)],
+    chunk_tag: Option<&str>,
+) -> String {
+    match chunk_tag {
+        None => compute_build_id(module_hashes),
+        Some(tag) => {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"__chunk_tag\0");
+            hasher.update(tag.as_bytes());
+            hasher.update(b"\n");
+            for (name, hex) in module_hashes {
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(hex.as_bytes());
+                hasher.update(b"\n");
+            }
+            let full = hasher.finalize().to_hex();
+            full.as_str()[..16].to_string()
+        }
+    }
 }
 
 /// Optionally measures brotli-11 compressed byte length via the `brotli` CLI when on `PATH`.
@@ -204,6 +301,20 @@ pub fn finalize_manifest_dir(
     dir: &Path,
     manifest_override: Option<&Path>,
 ) -> Result<SplitManifest, CliError> {
+    finalize_manifest_dir_with_tag(dir, manifest_override, None)
+}
+
+/// Re-hashes post-opt `.wasm` files in `dir`, verifying `expected_chunk_tag` (when supplied)
+/// matches the manifest's `chunk_tag`, renames chunks whose bytes changed (preserving the
+/// `chunk_tag` infix), stamps `rune_build_id` into `main.wasm`, and rewrites the manifest.
+pub fn finalize_manifest_dir_with_tag(
+    dir: &Path,
+    manifest_override: Option<&Path>,
+    expected_chunk_tag: Option<&str>,
+) -> Result<SplitManifest, CliError> {
+    if let Some(tag) = expected_chunk_tag {
+        validate_chunk_tag(tag)?;
+    }
     let manifest_path = resolve_manifest_path(dir, manifest_override);
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|err| {
         error_fmt(format_args!(
@@ -212,6 +323,16 @@ pub fn finalize_manifest_dir(
         ))
     })?;
     let prev = SplitManifest::from_json_str(&raw_manifest)?;
+    if let Some(expected) = expected_chunk_tag {
+        let actual = prev.chunk_tag.as_deref();
+        if actual != Some(expected) {
+            return Err(error_fmt(format_args!(
+                "--chunk-tag `{expected}` does not match split manifest chunk_tag `{}`",
+                actual.unwrap_or("<none>")
+            )));
+        }
+    }
+    let chunk_tag = prev.chunk_tag.as_deref();
 
     // 1. Load & validate `main.wasm` (stripping old `rune_build_id` for idempotency).
     let main_path = dir.join(&prev.main.file);
@@ -225,7 +346,7 @@ pub fn finalize_manifest_dir(
             let bytes = read_wasm_file(&dir.join(&s.file))?;
             validate_wasm(&bytes, SHARED_CHUNK_NAME)?;
             let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
-            let new_file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
+            let new_file = format_chunk_filename(SHARED_CHUNK_NAME, &hash, chunk_tag);
             Some((s.clone(), bytes, hash, new_file))
         }
         None => None,
@@ -236,7 +357,7 @@ pub fn finalize_manifest_dir(
         let bytes = read_wasm_file(&dir.join(&c.file))?;
         validate_wasm(&bytes, &c.name)?;
         let hash = chunk_hash_hex(&c.name, &bytes);
-        let new_file = format!("{}.{}.wasm", c.name, &hash[..12]);
+        let new_file = format_chunk_filename(&c.name, &hash, chunk_tag);
         chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
     chunks_loaded.sort_by(|a, b| a.0.name.cmp(&b.0.name));
@@ -250,7 +371,7 @@ pub fn finalize_manifest_dir(
     for (meta, _, hash, _) in &chunks_loaded {
         hash_entries.push((meta.name.as_str(), hash.as_str()));
     }
-    let build_id = compute_build_id(&hash_entries);
+    let build_id = compute_build_id_with_tag(&hash_entries, chunk_tag);
 
     // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed.
     let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
@@ -294,6 +415,7 @@ pub fn finalize_manifest_dir(
 
     let finalized = SplitManifest {
         build_id,
+        chunk_tag: prev.chunk_tag,
         main: main_artifact,
         shared: shared_artifact,
         chunks: chunk_artifacts,
@@ -361,10 +483,10 @@ fn chunk_to_json(c: &ChunkArtifact) -> Value {
     })
 }
 
-fn parse_chunk_value(v: &Value) -> Result<ChunkArtifact, CliError> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| CliError::new("split manifest chunk entry must be a JSON object"))?;
+fn parse_chunk_value(obj: Node<'_>) -> Result<ChunkArtifact, CliError> {
+    if !obj.is_object() {
+        return Err(CliError::new("split manifest chunk entry must be a JSON object"));
+    }
     let name = require_str(obj, "name")?.to_string();
     let file = validate_relative_filename(require_str(obj, "file")?)?;
     let hash = require_str(obj, "hash")?.to_string();
@@ -380,38 +502,31 @@ fn parse_chunk_value(v: &Value) -> Result<ChunkArtifact, CliError> {
     Ok(ChunkArtifact { name, file, hash, raw_bytes, brotli_bytes, imports, split_points })
 }
 
-fn require_str<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<&'a str, CliError> {
+fn require_str<'a>(obj: Node<'a>, key: &str) -> Result<&'a str, CliError> {
     obj.get(key)
-        .and_then(Value::as_str)
+        .and_then(Node::as_str)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing string field `{key}`")))
 }
 
-fn require_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<u64, CliError> {
+fn require_u64(obj: Node<'_>, key: &str) -> Result<u64, CliError> {
     obj.get(key)
-        .and_then(Value::as_u64)
+        .and_then(Node::as_u64)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing integer field `{key}`")))
 }
 
-fn optional_u64(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, CliError> {
-    match obj.get(key) {
-        None | Some(Value::Null) => Ok(None),
+fn optional_u64(obj: Node<'_>, key: &str) -> Result<Option<u64>, CliError> {
+    match obj.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
         Some(v) => v.as_u64().map(Some).ok_or_else(|| {
             error_fmt(format_args!("split manifest field `{key}` must be an integer or null"))
         }),
     }
 }
 
-fn require_str_array(
-    obj: &serde_json::Map<String, Value>,
-    key: &str,
-) -> Result<Vec<String>, CliError> {
+fn require_str_array(obj: Node<'_>, key: &str) -> Result<Vec<String>, CliError> {
     obj.get(key)
-        .and_then(Value::as_array)
+        .and_then(Node::iter_array)
         .ok_or_else(|| error_fmt(format_args!("split manifest missing `{key}` array")))?
-        .iter()
         .map(|item| {
             item.as_str()
                 .map(str::to_string)

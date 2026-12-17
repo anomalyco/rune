@@ -1,0 +1,1 @@
+- **Updater (`rune-update`):** Add Authenticode-safe `RNWINSETUP_V1` PE overlay extraction, multi-scheme and file-association (`OpenWithProgids`) registration, Windows `--install-windows` / `--uninstall` CLI lifecycle, `latest.json` `external_artifact_url` lookup with arch alias fallback, and `rune-update-sign manifest --from-bundle` receipt ingestion.

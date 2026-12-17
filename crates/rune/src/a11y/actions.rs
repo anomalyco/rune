@@ -7,6 +7,8 @@
 //! targeting unmounted, replaced, exiting, or modal-occluded nodes are rejected before mutating
 //! state, while incremental node updates within the same generation remain valid.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+
 use rune_a11y::{Action as Ak, ActionData, ActionRequest, NodeId as AkId, ScrollUnit};
 
 use super::node;
@@ -236,7 +238,7 @@ pub(crate) fn action_fenced(
     let link = sub_link(sub);
     let handlers = n.handlers.get();
     let enabled = !view.node_disabled(i);
-    let pressable = enabled && handlers.is_some_and(|h| h.on_press.is_some());
+    let pressable = !view.node_press_disabled(i) && handlers.is_some_and(|h| h.on_press.is_some());
     let secondary = enabled && (handlers.is_some_and(|h| h.on_secondary_press.is_some()) || view.has_image_menu(i));
     let read_only = view.is_node_read_only(i);
     let (input, has_access) = (
@@ -268,7 +270,7 @@ pub(crate) fn action_fenced(
         (Ak::Click, None) if pressable => host.queue_a11y_press(path.to_string(), queued_fence),
         (Ak::Click, None) if input => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
         (Ak::Focus, None) if focusable => host.queue_a11y(path.to_string(), A11yAct::Focus(None), queued_fence),
-        (Ak::Expand | Ak::Collapse, None) if pressable && expanded.is_some() => {
+        (Ak::Expand | Ak::Collapse, None) if enabled && pressable && expanded.is_some() => {
             if expanded == Some(request.action == Ak::Collapse) {
                 host.queue_a11y_press(path.to_string(), queued_fence);
             } else {
@@ -723,10 +725,8 @@ pub(crate) fn edit_set_value(
     value: zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
-    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
-        return false;
-    }
-    edit(host, app, path, tx, move |e| {
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
+    edit(host, app, path, tx, crate::InputCause::Replace, move |e| {
         let len = e.text.len();
         e.set_selection(0, len);
         e.paste(&value)
@@ -740,10 +740,8 @@ pub(crate) fn edit_replace(
     value: zeroize::Zeroizing<String>,
     tx: &mut Tx,
 ) -> bool {
-    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) {
-        return false;
-    }
-    edit(host, app, path, tx, move |e| e.paste(&value))
+    if host.view().node_index(&path).is_some_and(|i| host.view().is_node_read_only(i)) { return false; }
+    edit(host, app, path, tx, crate::InputCause::Replace, move |e| e.paste(&value))
 }
 
 pub(crate) fn field_select_bytes_impl(input: &crate::el::InputSpec, anchor: usize, focus: usize) -> (usize, usize) {
@@ -765,7 +763,7 @@ pub(crate) fn edit_select(
     b: usize,
     tx: &mut Tx,
 ) -> bool {
-    edit(host, app, path, tx, move |e| {
+    edit(host, app, path, tx, crate::InputCause::Other, move |e| {
         let (a, b) = (e.model_index(a), e.model_index(b));
         e.set_selection(a, b);
         crate::edit::EditOutcome::default()
@@ -779,22 +777,17 @@ fn edit(
     app: &mut dyn AppDriver,
     path: String,
     tx: &mut Tx,
+    cause: crate::InputCause,
     f: impl FnOnce(&mut crate::edit::TextEdit) -> crate::edit::EditOutcome,
 ) -> bool {
     let access = {
         let view = host.view();
-        view.node_index(&path)
-            .and_then(|i| view.nodes()[i].input.as_deref())
-            .and_then(|inp| inp.access.clone())
+        view.node_index(&path).and_then(|i| view.nodes()[i].input.as_deref()?.access.clone())
     };
-    if access.is_some_and(|f| f(app.states()).is_none()) {
-        return false;
-    }
-    if host.view().focus_path() != Some(path.as_str()) {
-        host.set_focus(app, Some(path.clone()), true);
-    }
+    if access.is_some_and(|f| f(app.states()).is_none()) { return false; }
+    if host.view().focus_path() != Some(path.as_str()) { host.set_focus(app, Some(path.clone()), true); }
     host.log_event(|| format!("a11y edit {path}"));
-    host.with_focused(app, f, tx)
+    host.with_focused(app, cause, f, tx)
 }
 
 #[cfg(test)]

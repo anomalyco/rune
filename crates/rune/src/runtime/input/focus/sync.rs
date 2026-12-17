@@ -344,8 +344,10 @@ impl RuntimeCore {
         }
         let input_focused = self.kbd.focus.path().is_some_and(|p| {
             any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.focused)
-                    && !n.focus.disabled && !n.focus.opt_out && !n.inert() && !ancestor_disabled(nodes, j)
+                self.locally_focusable(n)
+                    && n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.access.is_none() || i.edit.focused)
+                    && !n.inert()
+                    && !ancestor_disabled(nodes, j)
             }) || self.commit.virtual_inputs.get(p).is_some_and(|i| i.edit.focused)
         });
         let was_focused = |edit: &crate::edit::TextEdit, path: &str| {
@@ -382,7 +384,7 @@ impl RuntimeCore {
             let Some(input) = n.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()) else {
                 continue;
             };
-            if !input.edit.focused || n.focus.disabled || n.focus.opt_out || !shown(j) || ancestor_disabled(nodes, j) {
+            if !input.edit.focused || !self.locally_focusable(n) || !shown(j) || ancestor_disabled(nodes, j) {
                 continue;
             }
             let p = n.path.as_str();
@@ -422,10 +424,8 @@ impl RuntimeCore {
             .or_else(|| entered.clone().map(|p| (p, true)))
             .or_else(|| keep_focus.then(|| self.kbd.focus.owned().filter(|p| {
                 any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, p, |j, n| {
-                    n.input.as_ref().map_or_else(
-                        || self.takes_focus(n),
-                        |inp| !n.focus.disabled && !n.focus.opt_out && inp.edit.focused,
-                    )
+                    self.locally_focusable(n)
+                        && n.input.as_ref().is_none_or(|inp| inp.access.is_none() || inp.edit.focused)
                         && (node_sized(nodes, j) || n.input.is_some())
                         && node_visible(nodes, j)
                         && !ancestor_disabled(nodes, j)
@@ -593,7 +593,7 @@ impl focus_machine::KeyboardState {
         let mut check = |old: &Node| {
             if let Some(input) = old.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref())
                 && input.edit.focused
-                && !any_node_at_path(path_ids, node_index, new_nodes, old.path.as_str(), |_, _| true)
+                && !any_node_at_path(path_ids, node_index, new_nodes, old.path.as_str(), |_, n| n.input.is_some())
                 && !new_inputs.iter().any(|&j| {
                     new_nodes[j].cold.get().and_then(|c| c.rare.get()).and_then(|r| r.input.as_deref()).is_some_and(|i| i.edit.same_model(&input.edit))
                 })

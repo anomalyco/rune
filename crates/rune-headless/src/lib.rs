@@ -24,7 +24,7 @@ pub mod dock;
 mod floating;
 pub mod grip;
 pub mod list_nav;
-mod listbox;
+pub mod listbox;
 pub mod markdown;
 pub mod menu_aim;
 pub mod navigation_stack;
@@ -61,11 +61,15 @@ pub use color_picker::ColorPickerLabel;
 pub use color_picker::Hsv;
 pub use color_picker::Hsva;
 pub use combobox::Combobox;
+pub use combobox::ComboboxChipKeyOutcome;
+pub use combobox::ComboboxChipRemove;
+pub use combobox::ComboboxChipState;
 pub use combobox::ComboboxEffect;
 pub use combobox::ComboboxEvent;
 pub use combobox::ComboboxFilter;
 pub use combobox::ComboboxFilterFn;
 pub use combobox::ComboboxKeyOutcome;
+pub use combobox::ComboboxLabels;
 pub use combobox::ComboboxOption;
 pub use combobox::ComboboxOptionState;
 pub use combobox::ComboboxPhase;
@@ -75,11 +79,17 @@ pub use combobox::ComboboxState;
 pub use combobox::ErasedCombobox;
 pub use combobox::combobox_chip_key;
 pub use combobox::combobox_chip_remove_key;
+pub use combobox::combobox_dir_probe;
 pub use combobox::combobox_option_key;
 pub use combobox::combobox_search_label;
 pub use combobox::filter_combobox_options;
+pub use combobox::handle_combobox_chip_key;
+pub use combobox::handle_combobox_chip_key_with;
 pub use combobox::handle_combobox_search_key;
 pub use combobox::handle_combobox_search_key_with;
+pub use combobox::handle_combobox_search_preview_key;
+pub use combobox::handle_combobox_trigger_chip_key;
+pub use combobox::handle_combobox_trigger_chip_key_with;
 pub use combobox::on_combobox_option_hover;
 pub use combobox::on_combobox_search_change;
 pub use combobox::resolve_combobox_multi_trigger_value;
@@ -167,6 +177,8 @@ pub use listbox::ListboxItem;
 pub use listbox::ListboxItemState;
 pub use listbox::Menu;
 pub use listbox::MenuItem;
+pub use listbox::aria_listbox;
+pub use listbox::aria_option;
 pub use markdown::CodeBlockCtx;
 pub use markdown::CodeBlockSlot;
 pub use markdown::DiagramBlockCtx;
@@ -219,19 +231,20 @@ pub use navigation_stack::page_offsets;
 #[cfg(feature = "node-graph")]
 pub use node_graph::{
     ArrowKeys, COARSE_NUDGE_MULTIPLIER, ChangePhase, ConnectionError, ConnectionRequest,
-    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_GRID_SPACING, DEFAULT_GROUP_SIZE,
-    DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS,
-    DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN, EdgeLabelCtx, EdgeRouter, EdgeStroke,
-    EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId, GraphPortId, GridStyle,
-    GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph, NodeGraphChange,
-    NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook, NodeGraphPhase,
-    NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint, PortRenderCtx, PortShape,
-    PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot, connection_count,
-    cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with, distance_to_edge,
-    distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key, edge_midpoint,
-    edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint, port_el_key,
-    port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points, step_phase,
-    validate_connection, would_create_cycle,
+    ConnectionRules, DEFAULT_EDGE_HIT_TOLERANCE, DEFAULT_EDGE_MARKER_SIZE, DEFAULT_GRID_SPACING,
+    DEFAULT_GROUP_SIZE, DEFAULT_NODE_SIZE, DEFAULT_NUDGE_STEP, DEFAULT_PARALLEL_EDGE_SPACING,
+    DEFAULT_PORT_HIT_SIZE, DEFAULT_PORT_RADIUS, DEFAULT_PORT_SNAP_RADIUS, DEFAULT_REVEAL_MARGIN,
+    DEFAULT_SELF_LOOP_RADIUS, EdgeLabelCtx, EdgeMarker, EdgeMarkerKind, EdgeMarkers, EdgeRouter,
+    EdgeRouting, EdgeStroke, EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
+    GraphPortId, GridStyle, GroupLayout, GroupPadding, HeadlessNodeGraph, HitSpace, NodeGraph,
+    NodeGraphChange, NodeGraphEffect, NodeGraphEvent, NodeGraphKeyAction, NodeGraphLook,
+    NodeGraphPhase, NodeGraphState, NodeMove, NodeRenderCtx, PortDirection, PortEndpoint,
+    PortRenderCtx, PortShape, PortSide, PortSpec, PortStyle, PortTone, ViewportSnapshot,
+    connection_count, cubic_bezier_controls, decode_node_graph_key, decode_node_graph_key_with,
+    distance_to_edge, distance_to_path, distance_to_segment, edge_el_key, edge_label_el_key,
+    edge_midpoint, edge_path, eval_cubic, has_cycle, node_el_key, normalize_rect, path_midpoint,
+    port_el_key, port_local_anchor, rects_intersect, snap_point, snap_point_xy, step_edge_points,
+    step_phase, validate_connection, validate_connection_with_self_loops, would_create_cycle,
 };
 pub use number_field::CodecCommitOutcome;
 pub use number_field::CodecDraft;
@@ -239,6 +252,7 @@ pub use number_field::CodecScrubContext;
 pub use number_field::CodecScrubEffect;
 pub use number_field::CodecScrubState;
 pub use number_field::CommitOutcome;
+pub use number_field::DecimalSymbols;
 pub use number_field::Draft;
 pub use number_field::DraftEffect;
 pub use number_field::DraftEvent;
@@ -281,6 +295,9 @@ pub use roving::ListNav;
 pub use roving::RovingAxis;
 pub use roving::RovingFocus;
 pub use roving::RovingOutcome;
+pub use rune::A11yAuditOptions;
+pub use rune::A11yAuditRule;
+pub use rune::A11yIssue;
 pub use scroll_bar::ScrollBarAria;
 pub use scroll_bar::ThumbGeometry;
 pub use scroll_bar::TrackPressAction;
@@ -340,10 +357,13 @@ pub use sortable::DEFAULT_MAX_SPEED;
 pub use sortable::DEFAULT_MIN_SPEED;
 pub use sortable::MAX_AUTO_SCROLL_DT;
 pub use sortable::SORTABLE_DRAG_SLOP;
+pub use sortable::SortableAnnounceFn;
+pub use sortable::SortableAnnouncement;
 pub use sortable::SortableAxis;
 pub use sortable::SortableDropOnto;
 pub use sortable::SortableEffect;
 pub use sortable::SortableEvent;
+pub use sortable::SortableGroupBounds;
 pub use sortable::SortableItemBounds;
 pub use sortable::SortableKeyboardMode;
 pub use sortable::SortableMove;
@@ -358,8 +378,11 @@ pub use sortable::aria_sortable_item;
 pub use sortable::aria_sortable_list;
 pub use sortable::compute_auto_scroll;
 pub use sortable::compute_auto_scroll_axis;
+pub use sortable::default_sortable_announcement;
 pub use sortable::is_multi_move_noop;
 pub use sortable::resolve_sortable_target;
+pub use sortable::resolve_sortable_target_in_groups;
+pub use sortable::step_keyboard_in_groups;
 pub use split::SplitScope;
 pub use split_drag::DragAnchor;
 pub use split_drag::DragDirection;
@@ -501,7 +524,11 @@ pub use tree::resolve_tree_drop;
 pub use tree::resolve_tree_reparent;
 pub use tree::tree_item_key;
 pub use zoom_pan::CanvasBounds;
+pub use zoom_pan::DEFAULT_NOTCH_ZOOM_STEP;
+pub use zoom_pan::PanDragPolicy;
+pub use zoom_pan::QuarterTurn;
 pub use zoom_pan::WheelMode;
+pub use zoom_pan::ZoomFitMode;
 pub use zoom_pan::ZoomPan;
 pub use zoom_pan::ZoomPanEffect;
 pub use zoom_pan::ZoomPanEvent;
@@ -509,6 +536,7 @@ pub use zoom_pan::ZoomPanGeom;
 pub use zoom_pan::ZoomPanGesture;
 pub use zoom_pan::ZoomPanKeyAction;
 pub use zoom_pan::ZoomPanView;
+pub use zoom_pan::magnify_event_zoom_factor;
 
 use std::rc::Rc;
 

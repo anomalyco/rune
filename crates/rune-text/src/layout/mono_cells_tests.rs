@@ -1,6 +1,7 @@
 use std::num::NonZeroU8;
 
-use parley::{Affinity, Cluster, ClusterSide, Layout, PositionedLayoutItem};
+use crate::Affinity;
+use crate::PositionedItem;
 use rune_core::tok::{Family, TextStyle};
 
 use super::*;
@@ -178,8 +179,8 @@ fn quad_key(q: &GlyphQuad) -> ([u32; 4], [u32; 2], u32, u32, u32, bool) {
     (q.rect.map(f32::to_bits), q.uv.map(f32::to_bits), q.ink, q.byte, q.color, q.lcd)
 }
 
-fn cluster_advance_at(layout: &Layout<Ink>, byte: usize) -> f32 {
-    Cluster::from_byte_index(layout, byte)
+fn cluster_advance_at(layout: &BrokenParagraph, byte: usize) -> f32 {
+    layout.cluster_at_byte(byte)
         .unwrap_or_else(|| panic!("missing cluster at byte {byte}"))
         .advance()
 }
@@ -205,27 +206,6 @@ fn cluster_cell_count_classifies_wide_halfwidth_narrow_and_skips_ascii_pua_compl
     }
 }
 
-#[test]
-fn center_shift_roundtrips_zero_positive_and_negative_without_colliding_with_span_or_bold() {
-    let font_px = 24.0;
-    assert_eq!(encode_center_shift(0.0, font_px), 0);
-    assert_eq!(center_shift_px(0, font_px), 0.0);
-
-    for shift in [3.15_f32, 2.65, -1.25, 0.5] {
-        let bits = encode_center_shift(shift, font_px);
-        assert_ne!(bits, 0);
-        assert_eq!(bits & INK_SPAN_MASK, 0);
-        assert_eq!(bits & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let combined = 65_537u32 | synthetic_bold::SYNTHETIC_BOLD | bits;
-        assert_eq!(ink_span_index(combined), 65_537);
-        assert_ne!(combined & synthetic_bold::SYNTHETIC_BOLD, 0);
-        let decoded = center_shift_px(combined, font_px);
-        assert!(
-            (decoded - shift).abs() <= font_px / 512.0 + 1e-4,
-            "shift {shift} decoded to {decoded} at {font_px}px"
-        );
-    }
-}
 
 #[test]
 fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
@@ -245,8 +225,8 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
                 "char {ch:?} at scale {scale}: expected 2*cell ({}), got {adv}",
                 2.0 * cell_px
             );
-            let cur = parley::editing::Cursor::from_byte_index(&layout, byte, Affinity::Downstream);
-            let cx = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+            let cur = crate::Cursor::from_byte_index(&layout, byte, Affinity::Downstream);
+            let cx = cursor_geometry(&cur, &layout, 1.0).x0;
             assert!(
                 (cx - expected_x).abs() < 1e-2,
                 "cursor before {ch:?} at scale {scale}: expected {expected_x}, got {cx}"
@@ -254,18 +234,16 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
             // Hit-testing left and right halves of the quantized 2-cell slot must map to the
             // same cluster on the expected side.
             let line_mid_y = layout.get(0).unwrap().metrics().baseline * 0.5;
-            let (left_cl, left_side) = Cluster::from_point(&layout, expected_x + 0.5 * cell_px, line_mid_y)
-                .expect("left half hit");
-            let (right_cl, right_side) = Cluster::from_point(&layout, expected_x + 1.5 * cell_px, line_mid_y)
-                .expect("right half hit");
-            assert_eq!((left_cl.text_range().start, left_side), (byte, ClusterSide::Left));
-            assert_eq!((right_cl.text_range().start, right_side), (byte, ClusterSide::Right));
+            let left_cur = crate::cursor_from_point(&layout, expected_x + 0.5 * cell_px, line_mid_y);
+            let right_cur = crate::cursor_from_point(&layout, expected_x + 1.5 * cell_px, line_mid_y);
+            assert_eq!(left_cur.index(), byte);
+            assert_eq!(right_cur.index(), byte + ch.len_utf8());
             let sel = range_boxes(&layout, byte, byte + ch.len_utf8(), false);
             assert_eq!(sel.len(), 1, "single quantized cluster {ch:?} must emit one selection box");
             assert_eq!(sel[0].1, 0);
             assert!(
-                (sel[0].0.x0 as f32 - expected_x).abs() < 1e-2
-                    && (sel[0].0.x1 as f32 - (expected_x + 2.0 * cell_px)).abs() < 1e-2,
+                (sel[0].0.x0 - expected_x).abs() < 1e-2
+                    && (sel[0].0.x1 - (expected_x + 2.0 * cell_px)).abs() < 1e-2,
                 "selection box for {ch:?} at scale {scale}: expected [{expected_x}, {}), got [{}, {}]",
                 expected_x + 2.0 * cell_px,
                 sel[0].0.x0,
@@ -276,8 +254,8 @@ fn mono_cjk_and_hangul_quantize_to_exact_two_cells_and_center_glyphs() {
         // Multi-cluster selection across quantized CJK + Hangul spans exact 2-cell boundaries.
         let multi = range_boxes(&layout, "日".len(), "日本語뷁".len(), false);
         assert_eq!(multi.len(), 1);
-        assert!((multi[0].0.x0 as f32 - 2.0 * cell_px).abs() < 1e-2);
-        assert!((multi[0].0.x1 as f32 - 8.0 * cell_px).abs() < 1e-2);
+        assert!((multi[0].0.x0 - 2.0 * cell_px).abs() < 1e-2);
+        assert!((multi[0].0.x1 - 8.0 * cell_px).abs() < 1e-2);
         assert!(
             (layout.full_width() - expected_x).abs() < 1e-2,
             "total width at scale {scale}: expected {expected_x}, got {}",
@@ -389,8 +367,8 @@ fn mono_box_drawing_table_aligns_ascii_cjk_hangul_and_halfwidth_rows_exactly() {
             "row {row_idx} advance {w} must equal 16*cell ({expected_row_w})"
         );
         let border_byte = row_start + row.rfind(['┐', '│', '┘']).expect("row right border");
-        let cur = parley::editing::Cursor::from_byte_index(&layout, border_byte, Affinity::Downstream);
-        let right_x = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+        let cur = crate::Cursor::from_byte_index(&layout, border_byte, Affinity::Downstream);
+        let right_x = cursor_geometry(&cur, &layout, 1.0).x0;
         assert!(
             (right_x - expected_right_col_x).abs() < 1e-2,
             "row {row_idx} right border x {right_x} must align with ASCII column 15 ({expected_right_col_x})"
@@ -425,9 +403,9 @@ fn inline_mono_span_quantizes_while_proportional_ui_text_is_untouched() {
     );
     for line in prop.lines() {
         for item in line.items() {
-            if let PositionedLayoutItem::GlyphRun(gr) = item {
+            if let PositionedItem::GlyphRun(gr) = item {
                 assert_eq!(
-                    center_shift_px(gr.style().brush.0, gr.run().font_size()),
+                    gr.mono_shift_px(),
                     0.0,
                     "proportional runs must never carry mono centering shift"
                 );
@@ -502,8 +480,8 @@ fn mono_tabs_account_for_double_width_cjk_columns() {
     );
     assert!((cluster_advance_at(&layout, 0) - 2.0 * cell_px).abs() < 1e-3);
     let x_byte = text.find('x').unwrap();
-    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
-    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    let cur = crate::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0;
     assert!(
         (x_pos - 4.0 * cell_px).abs() < 1e-2,
         "x in inline SpanStyle::family(Mono) \"日\\tx\" must align to column 4 ({}), got {x_pos}",
@@ -535,7 +513,7 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
     assert_eq!(mono_tab_stops(text, &[], true, tab4), vec![(tab_byte, 3)]);
 
     let layout = ts.layout_rich(text, &[], style, scale, None);
-    let paren_cl = Cluster::from_byte_index(&layout, paren_byte).expect("wide paren cluster");
+    let paren_cl = layout.cluster_at_byte( paren_byte).expect("wide paren cluster");
     assert!(paren_cl.is_rtl(), "wide punctuation between Hebrew letters must stay in an RTL run");
     assert!(
         (paren_cl.advance() - 2.0 * cell_px).abs() < 1e-3,
@@ -543,8 +521,8 @@ fn mono_rtl_wide_punctuation_quantizes_consistently_with_tab_stops() {
         2.0 * cell_px,
         paren_cl.advance()
     );
-    let cur = parley::editing::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
-    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0 as f32;
+    let cur = crate::Cursor::from_byte_index(&layout, x_byte, Affinity::Downstream);
+    let x_pos = cursor_geometry(&cur, &layout, 1.0).x0;
     assert!(
         (x_pos - 8.0 * cell_px).abs() < 1e-2,
         "x after RTL wide punctuation + tab must align to column 8 ({}), got {x_pos}",

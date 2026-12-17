@@ -1,31 +1,31 @@
-//! Pass-local reuse of shared `Rc<Layout<Ink>>` paragraphs across width and alignment rebreaks,
+//! Pass-local reuse of shared `Rc<BrokenParagraph>` paragraphs across width and alignment rebreaks,
 //! plus plain-row eligibility and per-paragraph line-widget placement helpers for `layout.rs`.
 
 use std::rc::Rc;
 
-use parley::{Alignment, Layout};
+use crate::{Alignment, BrokenParagraph};
 
+use super::super::keying::{Keyed, ReuseBounds};
+use super::super::lazy;
 use super::super::types::{
-    Paragraph, ParagraphLayout, no_wrap_ranges_in, recycle_paragraph_vec, shaped, span_boxes_in,
-    span_styles_in, spans_in,
+    Paragraph, ParagraphLayout, ParagraphLayoutId, ShiftDelta, ShiftTable, no_wrap_ranges_in,
+    recycle_paragraph_vec, shaped, span_boxes_in, span_styles_in, spans_in,
 };
-use crate::atlas::glyph_cache::GlyphCache;
 use crate::layout::cache::Cache;
-use crate::layout::id::LayoutIds;
-use crate::{Block, Family, Flow, Ink, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
+use crate::{Block, Family, Flow, LineLayout, LineWidgetRun, PlacedLineWidget, Span, TextInput};
 
 struct RebreakReuseSlot {
     key: u64,
     flow: Flow,
-    src: Rc<Layout<Ink>>,
-    dst: Rc<Layout<Ink>>,
+    src: Rc<BrokenParagraph>,
+    dst: Rc<BrokenParagraph>,
     height: f32,
     widths: [f32; 2],
     base_clean: bool,
 }
 
-/// Four-slot direct-mapped pass-local cache mapping a shared source `Rc<Layout<Ink>>` to its
-/// newly re-broken `Rc<Layout<Ink>>` at the current pass's width and alignment.
+/// Four-slot direct-mapped pass-local cache mapping a shared source `Rc<BrokenParagraph>` to its
+/// newly re-broken `Rc<BrokenParagraph>` at the current pass's width and alignment.
 ///
 /// Both `lookup` and `insert` require `Rc::strong_count(src) > 1` so unique rows never pay probe
 /// work or evict shared templates.
@@ -37,8 +37,8 @@ impl RebreakReuseCache {
         &self,
         key: u64,
         flow: Flow,
-        src: &Rc<Layout<Ink>>,
-    ) -> Option<(Rc<Layout<Ink>>, f32, [f32; 2], bool)> {
+        src: &Rc<BrokenParagraph>,
+    ) -> Option<(Rc<BrokenParagraph>, f32, [f32; 2], bool)> {
         if Rc::strong_count(src) <= 1 {
             return None;
         }
@@ -52,8 +52,8 @@ impl RebreakReuseCache {
         &mut self,
         key: u64,
         flow: Flow,
-        src: &Rc<Layout<Ink>>,
-        dst: &Rc<Layout<Ink>>,
+        src: &Rc<BrokenParagraph>,
+        dst: &Rc<BrokenParagraph>,
         height: f32,
         widths: [f32; 2],
         base_clean: bool,
@@ -74,7 +74,7 @@ impl RebreakReuseCache {
 }
 
 /// Whether paragraph byte range `a..b` has no per-row block, indent, `LineLayout`, pill/isolate,
-/// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<Layout<Ink>>`.
+/// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<BrokenParagraph>`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn is_plain_shareable_row(
     can_share_blank: bool,
@@ -111,7 +111,7 @@ pub(super) struct ResolvedParaWidgets {
 impl ResolvedParaWidgets {
     pub(super) fn place_interior(
         &self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         py: f32,
         scale: f32,
         placed_widgets: &mut Vec<PlacedLineWidget>,
@@ -156,7 +156,7 @@ impl ResolvedParaWidgets {
 /// Maps a paragraph's [`LineWidgetRun`]s onto visual line indices and aggregates interior line
 /// gaps so wrapped paragraphs can reserve widget height before final placement.
 pub(super) fn resolve_para_widgets(
-    layout: &Layout<Ink>,
+    layout: &BrokenParagraph,
     para_widgets: &[LineWidgetRun],
     isolates: &[(u32, u32)],
     a: usize,
@@ -201,7 +201,7 @@ pub(super) fn resolve_para_widgets(
 }
 
 /// Source of prior paragraphs for a `lay_out_paragraphs` pass: either a borrowed reference or a
-/// uniquely owned `ParagraphLayout` whose unshared row `Rc<Layout<Ink>>` buffers can be transferred
+/// uniquely owned `ParagraphLayout` whose unshared row `Rc<BrokenParagraph>` buffers can be transferred
 /// and re-broken in place across width or alignment changes.
 pub(super) enum RebreakSource<'a> {
     Borrowed {
@@ -210,7 +210,7 @@ pub(super) enum RebreakSource<'a> {
     Owned {
         header: Box<ParagraphLayout>,
         old_vec: Vec<Paragraph>,
-        empty: Option<Rc<Layout<Ink>>>,
+        empty: Option<Rc<BrokenParagraph>>,
     },
 }
 
@@ -241,8 +241,27 @@ impl<'a> RebreakSource<'a> {
         }
     }
 
-    /// Takes a uniquely owned shaped row `Rc<Layout<Ink>>` out of `old_vec[oi]` for in-place
-    /// re-breaking, swapping in a lazily allocated empty sentinel and dropping `GlyphCache` weak
+    #[inline]
+    pub(super) fn shifts_cloned(&self) -> ShiftTable {
+        self.prev()
+            .and_then(|p| p.keyed.as_ref())
+            .map_or(ShiftTable::Empty, |k| k.shifts.clone())
+    }
+
+    #[inline]
+    pub(super) fn start_byte(&self, idx: usize) -> usize {
+        let sh = self.prev().map_or(ShiftDelta::ZERO, |p| p.shift_at(idx));
+        self.old_slice()[idx].start_shifted(sh)
+    }
+
+    #[inline]
+    pub(super) fn end_byte(&self, idx: usize) -> usize {
+        let sh = self.prev().map_or(ShiftDelta::ZERO, |p| p.shift_at(idx));
+        self.old_slice()[idx].end_shifted(sh)
+    }
+
+    /// Takes a uniquely owned shaped row `Rc<BrokenParagraph>` out of `old_vec[oi]` for in-place
+    /// re-breaking, swapping in a lazily allocated empty sentinel and dropping stale
     /// handles so `Rc::make_mut` mutates in place without stale-glyph replay.
     ///
     /// Returns `None` when borrowed or when `Rc::strong_count > 1`, leaving shared templates and
@@ -251,8 +270,7 @@ impl<'a> RebreakSource<'a> {
     pub(super) fn take_unique_layout(
         &mut self,
         oi: usize,
-        glyph_cache: &mut GlyphCache,
-    ) -> Option<Rc<Layout<Ink>>> {
+    ) -> Option<Rc<BrokenParagraph>> {
         let Self::Owned { old_vec, empty, .. } = self else {
             return None;
         };
@@ -260,32 +278,43 @@ impl<'a> RebreakSource<'a> {
         if !p.is_shaped() || Rc::strong_count(&p.layout) != 1 {
             return None;
         }
-        let sentinel = Rc::clone(empty.get_or_insert_with(|| Rc::new(Layout::default())));
+        let sentinel = Rc::clone(empty.get_or_insert_with(|| Rc::new(BrokenParagraph::default())));
         let taken = std::mem::replace(&mut p.layout, sentinel);
         p.set_shaped(false);
-        glyph_cache.forget(&taken);
         Some(taken)
+    }
+
+    /// Takes the prior [`lazy::FixedWrapCache`] without bumping its `Rc` strong count when this
+    /// source exclusively owns its header and `Lazy` payload.
+    #[inline]
+    pub(super) fn take_wrap_cache(&mut self) -> Option<Rc<std::cell::RefCell<lazy::FixedWrapCache>>> {
+        match self {
+            Self::Owned { header, .. } => {
+                let lz = header.lazy.as_mut()?;
+                if let Some(m) = Rc::get_mut(lz) { m.wrap_cache.take() } else { lz.wrap_cache.clone() }
+            }
+            Self::Borrowed { prev } => (*prev)?.lazy.as_deref()?.wrap_cache.clone(),
+        }
     }
 
     /// Retires and recycles any unconsumed single-owner shaped rows from an owned source, drops
     /// `header`, and returns `old_vec` to the paragraph-vec pool.
     pub(super) fn finish(
         self,
-        layouts: &mut Cache<Rc<Layout<Ink>>>,
-        layout_ids: &mut LayoutIds,
-        glyph_cache: &mut GlyphCache,
+        layouts: &mut Cache<Rc<BrokenParagraph>>,
     ) {
         if let Self::Owned { header, mut old_vec, empty } = self {
-            for p in old_vec.drain(..) {
-                if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
-                    if p.start < p.end {
-                        glyph_cache.retire_superseded(&p.layout);
-                    }
-                    layouts.recycle_owned_layout(p.layout, layout_ids);
-                }
-            }
             drop(empty);
             drop(header);
+            if old_vec.len() > crate::layout::cache::RETIRE_SYNC_SHAPED_CAP {
+                layouts.enqueue_retired_vec(old_vec, true);
+                return;
+            }
+            for p in old_vec.drain(..) {
+                if p.is_shaped() && Rc::strong_count(&p.layout) == 1 {
+                    layouts.recycle_owned_layout(p.layout);
+                }
+            }
             recycle_paragraph_vec(old_vec);
         }
     }
@@ -394,4 +423,148 @@ pub(super) fn take_rebreak_source<'a>(
         }
     }
     (RebreakSource::borrowed(prev_rc.as_deref()), was_promoted)
+}
+
+/// Inputs for constructing the [`super::super::Lazy`] payload at the end of `lay_out_paragraphs`.
+pub(super) struct LayoutLazyCtx<'a, 'b> {
+    pub(super) spec: &'a TextInput<'b>,
+    pub(super) scale: f32,
+    pub(super) max_width: Option<f32>,
+    pub(super) whole: u64,
+    pub(super) cache_key: u64,
+    pub(super) style_key: u64,
+    pub(super) forced: Option<Flow>,
+    pub(super) start_flow: Flow,
+    pub(super) layout_spans: &'a [Span],
+    pub(super) layout_disjoint: bool,
+    pub(super) can_fw_now: bool,
+    pub(super) inherit_wrap: bool,
+    pub(super) epoch_start: u64,
+    pub(super) stamped_epoch: u64,
+    pub(super) family_features_hash: u64,
+    pub(super) id: ParagraphLayoutId,
+    pub(super) has_shaped_blank: bool,
+    pub(super) shaped_bytes: usize,
+    pub(super) shaped_count: usize,
+    pub(super) waiting: usize,
+    pub(super) has_fixed_wrap_runs: bool,
+    pub(super) bounds: Option<ReuseBounds>,
+    pub(super) at: usize,
+    pub(super) tail_first_start: Option<usize>,
+    pub(super) tail_len: usize,
+    pub(super) old_tail_start: usize,
+    pub(super) tail_delta: isize,
+}
+
+/// Snaps a verified byte-level edit `raw_lo..raw_hi` (inside `at..old_t`) outward to enclosing line
+/// boundaries so `FixedWrapCache` preserves unaffected cached rows when a whole packed run rekeys.
+fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
+    const MAX_SCAN: usize = 16 * 1024;
+    let Some(raw_new_hi) = raw_hi.checked_add_signed(delta) else { return (at, old_t, new_t); };
+    if raw_lo < at || raw_hi > old_t || raw_lo > raw_hi || raw_new_hi > new_t || (raw_lo == raw_hi && delta == 0) {
+        return (at, old_t, new_t);
+    }
+    let bytes = content.as_bytes();
+    let mut lo = raw_lo;
+    if lo > at && bytes[lo - 1] != b'\n' {
+        let stop = at.max(lo.saturating_sub(MAX_SCAN));
+        while lo > stop && bytes[lo - 1] != b'\n' { lo -= 1; }
+        if lo > at && bytes[lo - 1] != b'\n' { lo = at; }
+    }
+    let mut hi_new = raw_new_hi;
+    if hi_new < new_t {
+        let stop = new_t.min(hi_new.saturating_add(MAX_SCAN));
+        while hi_new < stop && bytes[hi_new] != b'\n' { hi_new += 1; }
+        if hi_new < new_t && bytes[hi_new] == b'\n' { hi_new += 1; } else if hi_new < new_t { hi_new = new_t; }
+    }
+    let Some(hi_old) = old_t.checked_sub(new_t - hi_new) else { return (at, old_t, new_t); };
+    if lo <= hi_old && lo <= hi_new { (lo, hi_old, hi_new) } else { (at, old_t, new_t) }
+}
+
+/// Builds the [`super::super::Lazy`] payload for a completed `lay_out_paragraphs` pass, sharing
+/// or splicing `LazyContent` and updating or transferring the per-row `FixedWrapCache`.
+pub(super) fn finish_layout_lazy(
+    ctx: LayoutLazyCtx<'_, '_>,
+    keyed: Option<&Keyed>,
+    last_paragraphs: Option<&ParagraphLayout>,
+    source: &mut RebreakSource<'_>,
+    ascii: Rc<lazy::AsciiLine>,
+    wrap_stage: lazy::WrapStage,
+) -> Rc<super::super::Lazy> {
+    let content = ctx.spec.content;
+    let prev = source.prev();
+    let lazy_content = if let Some(rc) = Keyed::reuse_whole_rc(keyed, last_paragraphs, prev, ctx.whole, content) {
+        lazy::LazyContent::whole(rc.clone())
+    } else if let (Some(p), Some(b)) = (prev, ctx.bounds)
+        && let (Some(pl), Some(pk)) = (p.lazy.as_deref(), p.keyed.as_ref())
+    {
+        let old_ps = source.old_slice();
+        let t_new = ctx.tail_first_start.unwrap_or(content.len());
+        let t_old = if b.tail_start < old_ps.len() { source.start_byte(b.tail_start) } else { pk.doc_len };
+        if b.byte_delta == 0 && b.head_len > 0 && b.head_len == old_ps.len() {
+            pl.content.clone()
+        } else if ctx.at <= t_old && ctx.at <= t_new && t_new - ctx.at <= lazy::MAX_SPLICE_INSERT {
+            pl.content
+                .splice_checked(pk.doc_len, ctx.at, t_old, &content[ctx.at..t_new], content, b.certified)
+                .unwrap_or_else(|| lazy::LazyContent::whole(Rc::from(content)))
+        } else {
+            lazy::LazyContent::whole(Rc::from(content))
+        }
+    } else {
+        lazy::LazyContent::whole(Rc::from(content))
+    };
+    let prev_info = if ctx.inherit_wrap
+        && ctx.bounds.is_some()
+        && let Some(p) = prev
+        && p.shaped_epoch.get() == ctx.epoch_start
+        && p.text_indent == 0.0
+        && p.hanging_indent == ctx.spec.hanging_indent
+        && p.line_layouts.is_empty()
+        && p.line_widgets.is_empty()
+        && p.lazy.as_deref().is_some_and(|l| l.has_config_parity(ctx.spec, ctx.scale, ctx.style_key, ctx.forced, ctx.start_flow))
+        && let Some(pk) = p.keyed.as_ref()
+    {
+        let old_t = if ctx.tail_len > 0 { source.start_byte(ctx.old_tail_start) } else { pk.doc_len };
+        let new_t = if ctx.tail_len > 0 { (old_t as isize + ctx.tail_delta) as usize } else { content.len() };
+        let b = ctx.bounds.expect("checked is_some");
+        let ed = if (ctx.tail_len > 0 || b.tail_start == source.old_slice().len())
+            && old_t.checked_add_signed(b.byte_delta) == Some(new_t)
+        {
+            snap_wrap_edit(content, ctx.at, old_t, new_t, b.byte_delta, b.edit_old)
+        } else {
+            (ctx.at, old_t, new_t)
+        };
+        Some((pk.doc_len, ed))
+    } else {
+        None
+    };
+    let prev_wc = if prev_info.is_some() { source.take_wrap_cache() } else { None };
+    let fw = (ctx.can_fw_now && ctx.stamped_epoch == ctx.epoch_start)
+        .then(|| lazy::FixedWrapCfg::from_ascii(&ascii, ctx.spec.style.family, ctx.scale, ctx.max_width, ctx.spec.mono_tab_columns, ctx.spec.wrap_anywhere))
+        .flatten();
+    let (stamps, edit) = match fw {
+        Some(fw) => {
+            let new_s = lazy::WrapCacheStamp::from_ascii_cfg(content.len(), ctx.style_key, ctx.stamped_epoch, ctx.family_features_hash, &ascii, fw);
+            match prev_info {
+                Some((old_doc_len, ed)) => (
+                    Some((lazy::WrapCacheStamp::from_ascii_cfg(old_doc_len, ctx.style_key, ctx.epoch_start, ctx.family_features_hash, &ascii, fw), new_s)),
+                    Some(ed),
+                ),
+                None => (Some((new_s, new_s)), None),
+            }
+        }
+        None => (None, None),
+    };
+    let wrap_cache = lazy::finish_layout_wrap_cache(prev_wc, stamps, edit, wrap_stage);
+    Rc::new(super::super::Lazy {
+        content: lazy_content,
+        spans: keyed.and_then(|k| k.spans.clone()).unwrap_or_else(|| if ctx.layout_spans.is_empty() { Rc::from(&[][..]) } else { Rc::from(ctx.layout_spans) }),
+        disjoint_spans: ctx.layout_disjoint,
+        style: ctx.spec.style, scale: ctx.scale, wrap_anywhere: ctx.spec.wrap_anywhere, cache_key: ctx.cache_key, style_key: ctx.style_key,
+        forced: ctx.forced, start_flow: ctx.start_flow, element_features: Box::from(ctx.spec.element_features),
+        mono_tab_columns: ctx.spec.mono_tab_columns, byte_order: ctx.spec.is_byte_order(), has_fixed_wrap_runs: ctx.has_fixed_wrap_runs, ascii,
+        cost_stats: if ctx.has_shaped_blank { (ParagraphLayoutId::next(), 0, 0) } else { (ctx.id, ctx.shaped_bytes, ctx.shaped_count) },
+        waiting_stats: (ctx.id, ctx.waiting),
+        wrap_cache,
+    })
 }

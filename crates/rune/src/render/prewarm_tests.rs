@@ -86,16 +86,19 @@ fn shutdown_gpu_drains_cleanly_when_idle() {
 #[allow(unsafe_code)]
 mod macos {
     use super::super::{Gpu, Renderer};
-    use objc2::{rc::Retained, runtime::{AnyClass, AnyObject}, msg_send};
+    use rune_objc::Retained;
+    use rune_objc::quartz_core::CAMetalLayer;
 
-    fn layer() -> Retained<AnyObject> {
-        // SAFETY: `+[CAMetalLayer new]` allocates and returns a retained `CAMetalLayer`.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
+    fn layer() -> Retained<CAMetalLayer> {
+        CAMetalLayer::new()
     }
 
-    fn surface<'w>(instance: &rune_gpu::Instance, layer: &Retained<AnyObject>) -> Result<rune_gpu::Surface<'w>, String> {
+    fn surface<'w>(
+        instance: &rune_gpu::Instance,
+        layer: &Retained<CAMetalLayer>,
+    ) -> Result<rune_gpu::Surface<'w>, String> {
         // SAFETY: the layer outlives the surface in each test.
-        unsafe { crate::gpu::create_metal_surface_from_layer(instance, Retained::as_ptr(layer).cast_mut().cast()) }
+        unsafe { crate::gpu::create_metal_surface_from_layer(instance, layer.as_ptr().cast()) }
     }
 
     /// The window gets the thread's device and its compiled pipeline, once, in the Mac window format.
@@ -121,7 +124,7 @@ mod macos {
         let native = crate::gpu::metal::raw_device(&gpu.device).is_some();
         #[cfg(not(feature = "metal-backend"))]
         let native = false;
-        assert!(native || gpu.device.features().contains(rune_gpu::Features::PASSTHROUGH_SHADERS));
+        assert!(native);
         assert_eq!(renderer.format, rune_gpu::TextureFormat::Bgra8Unorm);
         // `prewarm_gpu_with` handed over the device the window took, before its first frame.
         let handle = handed.recv_timeout(std::time::Duration::from_secs(30)).expect("the prewarmed device's handle");
@@ -201,8 +204,11 @@ mod macos {
     #[cfg(feature = "metal-backend")]
     #[test]
     fn a_compositor_wanting_what_the_native_backend_lacks_draws_with_wgpu() {
-        if !crate::gpu::metal::enabled() || std::env::var_os("RUNE_GPU_BACKEND").is_some() {
-            return eprintln!("skipped: the native backend isn't the default here");
+        if !crate::gpu::metal::enabled()
+            || std::env::var_os("RUNE_GPU_BACKEND").is_some()
+            || !crate::gpu::backend::wgpu_for(rune_gpu::Features::POLYGON_MODE_LINE)
+        {
+            return eprintln!("skipped: the native backend isn't falling back to wgpu here");
         }
         let Some(early) = Gpu::test_headless() else { return };
         assert!(crate::gpu::metal::raw_device(&early.device).is_some());

@@ -12,6 +12,7 @@ use std::ffi::OsStr;
 use std::fs::DirBuilder;
 use std::fs::{self, File, Permissions};
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::PermissionsExt as _;
 #[cfg(feature = "delta")]
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -22,9 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
-use rustix::fs::{FileType, Mode, OFlags};
-use rustix::io::retry_on_intr;
-use sha2::{Digest as _, Sha256};
+use rune_sha::Sha256;
 
 use crate::engine::UpdateEngine;
 use crate::feed::FeedCandidate;
@@ -52,18 +51,16 @@ const HASH_BUF_BYTES: usize = 64 * 1024;
 /// Computes `(size, lowercase_sha256)` of a regular non-symlink file opened strictly with
 /// `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`.
 pub fn sha256_regular_file(path: &Path) -> Result<(u64, String), String> {
-    let fd = retry_on_intr(|| {
-        rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    })
+    let fd = crate::tx::sys::open(
+        path,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        0,
+    )
     .map_err(|e| format!("could not open {} for SHA-256: {e}", path.display()))?;
     let mut file = File::from(fd);
-    let st =
-        rustix::fs::fstat(&file).map_err(|e| format!("could not stat {}: {e}", path.display()))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+    let st = crate::tx::sys::fstat(file.as_fd())
+        .map_err(|e| format!("could not stat {}: {e}", path.display()))?;
+    if !crate::tx::sys::is_regular(st.st_mode) {
         return Err(format!("{} is not a regular file", path.display()));
     }
     let mut hasher = Sha256::new();

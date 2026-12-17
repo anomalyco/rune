@@ -1,6 +1,7 @@
 //! No window/pixel readback. Import/encode/submit CPU and GPU render-pass timestamp duration.
 use rune::native_surface::{ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace, SurfaceRenderer, synthetic};
 use rune::render::{Gpu, OFFSCREEN_FORMAT};
+use rune_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -116,24 +117,39 @@ pub fn run() {
             if run > 0 {
                 cpu.sort_unstable_by(f64::total_cmp);
                 gpu_ms.sort_unstable_by(f64::total_cmp);
-                runs.push(serde_json::json!({
-                    "cpu_p50_ms": percentile_sorted(&cpu, 0.5),
-                    "cpu_p95_ms": percentile_sorted(&cpu, 0.95),
-                    "gpu_samples": gpu_ms.len(),
-                    "gpu_p50_ms": percentile_sorted(&gpu_ms, 0.5),
-                    "gpu_p95_ms": percentile_sorted(&gpu_ms, 0.95),
-                }));
+                runs.push(Value::Object(vec![
+                    ("cpu_p50_ms".into(), opt_f64(percentile_sorted(&cpu, 0.5))),
+                    ("cpu_p95_ms".into(), opt_f64(percentile_sorted(&cpu, 0.95))),
+                    ("gpu_samples".into(), Value::from(gpu_ms.len() as u64)),
+                    ("gpu_p50_ms".into(), opt_f64(percentile_sorted(&gpu_ms, 0.5))),
+                    ("gpu_p95_ms".into(), opt_f64(percentile_sorted(&gpu_ms, 0.95))),
+                ]));
             }
         }
-        let cpu: Vec<_> = runs.iter().map(|r| r["cpu_p50_ms"].as_f64().unwrap()).collect();
-        let gpu_ms: Vec<_> = runs.iter().filter_map(|r| r["gpu_p50_ms"].as_f64()).collect();
+        let cpu: Vec<_> = runs.iter().map(|r| r.get("cpu_p50_ms").and_then(Value::as_f64).unwrap()).collect();
+        let gpu_ms: Vec<_> = runs.iter().filter_map(|r| r.get("gpu_p50_ms").and_then(Value::as_f64)).collect();
         let cpu_median = median(cpu);
         let gpu_median = median(gpu_ms);
-        println!(
-            "{}",
-            serde_json::json!({"tiles":tiles,"source":[w,h],"target":[size.0,size.1],"hz":60,"warmup_runs":1,"runs":runs,
-            "cpu_median_ms":cpu_median,"gpu_median_ms":gpu_median,"cpu_per_tile_ms":cpu_median.map(|v|v/tiles as f64),"gpu_per_tile_ms":gpu_median.map(|v|v/tiles as f64)})
-        );
+        let summary = Value::Object(vec![
+            ("tiles".into(), Value::Int(tiles as i64)),
+            ("source".into(), Value::Array(vec![Value::from(w), Value::from(h)])),
+            ("target".into(), Value::Array(vec![Value::from(size.0), Value::from(size.1)])),
+            ("hz".into(), Value::Int(60)),
+            ("warmup_runs".into(), Value::Int(1)),
+            ("runs".into(), Value::Array(runs)),
+            ("cpu_median_ms".into(), opt_f64(cpu_median)),
+            ("gpu_median_ms".into(), opt_f64(gpu_median)),
+            ("cpu_per_tile_ms".into(), opt_f64(cpu_median.map(|v| v / tiles as f64))),
+            ("gpu_per_tile_ms".into(), opt_f64(gpu_median.map(|v| v / tiles as f64))),
+        ]);
+        println!("{}", rune_json::to_string(&summary).expect("serialize JSON"));
+    }
+}
+
+fn opt_f64(value: Option<f64>) -> Value {
+    match value {
+        Some(v) if v.is_finite() => Value::Float(v),
+        _ => Value::Null,
     }
 }
 fn median(mut xs: Vec<f64>) -> Option<f64> {

@@ -509,7 +509,7 @@ impl<S: 'static> LayerHost<S> {
     }
 
     pub(crate) fn set_boxed_compositor(&mut self, compositor: Box<dyn Compositor<S>>) {
-        crate::gpu::register_metal_wgsl_compiler();
+        crate::gpu::register_wgsl_compiler();
         self.rt.track_marks = true;
         self.compositor = Some(compositor);
     }
@@ -617,7 +617,7 @@ impl<S: 'static> LayerHost<S> {
         }
     }
 
-    fn frame_inner(&mut self, target: Option<Instant>) -> EmbedFrame {
+    fn frame_inner(&mut self, target: Option<Instant>) -> FrameSummary {
         #[cfg(target_os = "ios")]
         {
             let cached = crate::platform::text_scale::cached();
@@ -633,17 +633,20 @@ impl<S: 'static> LayerHost<S> {
         }
         _ = self.receive_clipboard();
         _ = self.receive_frame_captures();
-        let out: EmbedFrame = embed_frame::run_embed_frame_at(self, target).into();
+        let out = embed_frame::run_embed_frame_at(self, target);
         self.flush_clipboard();
         out
     }
 
     /// Steps animations and layout to `Instant::now()` and presents one frame, following the
     /// shared `frame::host_step` order. Returns `drew: false` when suspended or detached.
-    pub fn frame(&mut self) -> EmbedFrame { self.frame_inner(None) }
+    pub fn frame(&mut self) -> EmbedFrame { self.frame_inner(None).into() }
 
     /// Steps animations to display-link target `at` (`CADisplayLink.targetTimestamp`) and presents.
-    pub fn frame_at(&mut self, at: Instant) -> EmbedFrame { self.frame_inner(Some(at)) }
+    pub fn frame_at(&mut self, at: Instant) -> EmbedFrame { self.frame_inner(Some(at)).into() }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn frame_summary_at(&mut self, at: Instant) -> FrameSummary { self.frame_inner(Some(at)) }
 }
 
 impl<S: 'static> EmbedSurface for LayerHost<S> {

@@ -1,10 +1,13 @@
 //! Render a single pad key and wire its press and backspace-hold interactions.
 
+use std::borrow::Cow;
+
 use super::{PadMetrics, RenderSpec};
+use crate::controls::actions::BorrowedButtonSkin;
 use crate::number_pad::PadAppearance;
 use crate::number_pad::entry::PadKey;
 use crate::number_pad::state::BackspaceHold;
-use crate::{ButtonSkin, ButtonVariant, Kit, State};
+use crate::{ButtonVariant, Kit, State};
 use rune::{
     Anim, Color, Cursor, Drag, DragHandler, Easing, El, Icon, Phase, Shadow, Spring, Tx, TxHandler,
     col, icon, row, text,
@@ -30,13 +33,13 @@ fn resolved_key_state(spec: &RenderSpec, key: PadKey, disabled: bool) -> State {
     spec.pad_state
 }
 
-struct KeySkin {
+struct KeySkin<'a> {
     fill: Color,
     hover: Color,
     pressed: Color,
     ink: Color,
     sub_ink: Color,
-    shadows: Vec<Shadow>,
+    shadows: &'a [Shadow],
     ring: Option<(f32, Color)>,
     border: Option<(f32, Color)>,
     sheen: Option<[Color; 2]>,
@@ -49,7 +52,7 @@ fn resolve_key_skin(
     key: PadKey,
     action_variant: Option<ButtonVariant>,
     action_in_extra_row: bool,
-) -> KeySkin {
+) -> KeySkin<'_> {
     let high_contrast = k.is_increased_contrast() || k.forced.is_some();
     let hc_border = k.forced.map_or(k.c.border_strong, |_| k.c.text_base);
 
@@ -59,7 +62,7 @@ fn resolve_key_skin(
         } else {
             ButtonVariant::Neutral
         });
-        let s = ButtonSkin::for_variant(k, variant);
+        let s = BorrowedButtonSkin::for_variant(k, variant);
         return KeySkin {
             fill: if high_contrast && s.fill.a < 0.99 { k.c.bg_button_neutral } else { s.fill },
             hover: s.hover,
@@ -87,21 +90,21 @@ fn resolve_key_skin(
                     pressed: k.c.pressed,
                     ink: base_ink,
                     sub_ink,
-                    shadows: Vec::new(),
+                    shadows: &[],
                     ring: Some((0.5, k.c.border_muted)),
                     border: None,
                     sheen: None,
                     disabled_alpha: 0.45,
                 }
             } else {
-                let s = ButtonSkin::for_variant(k, ButtonVariant::Neutral);
+                let s = BorrowedButtonSkin::for_variant(k, ButtonVariant::Neutral);
                 KeySkin {
                     fill: if high_contrast { k.c.bg_button_neutral } else { s.fill },
                     hover: s.hover,
                     pressed: s.pressed,
                     ink: base_ink,
                     sub_ink,
-                    shadows: if high_contrast { Vec::new() } else { s.shadows },
+                    shadows: if high_contrast { &[] } else { s.shadows },
                     ring: s.ring,
                     border: high_contrast.then_some((1.0, hc_border)),
                     sheen: s.sheen,
@@ -115,7 +118,7 @@ fn resolve_key_skin(
             pressed: k.c.pressed,
             ink: base_ink,
             sub_ink,
-            shadows: Vec::new(),
+            shadows: &[],
             ring: (!high_contrast).then_some((0.5, k.c.border_muted)),
             border: high_contrast.then_some((1.0, hc_border)),
             sheen: None,
@@ -127,7 +130,7 @@ fn resolve_key_skin(
             pressed: k.c.pressed,
             ink: base_ink,
             sub_ink,
-            shadows: Vec::new(),
+            shadows: &[],
             ring: None,
             border: high_contrast.then_some((1.0, hc_border)),
             sheen: None,
@@ -136,36 +139,18 @@ fn resolve_key_skin(
     }
 }
 
-fn accessible_key_label(spec: &RenderSpec, key: PadKey) -> String {
+fn accessible_key_label<'a>(spec: &'a RenderSpec, key: PadKey) -> Cow<'a, str> {
     match key {
-        PadKey::Digit(_) => key.default_label().to_owned(),
-        PadKey::Decimal => spec.labels.decimal.clone().unwrap_or_else(|| {
-            if spec.decimal_separator == "." {
-                "Decimal point".to_owned()
-            } else {
-                "Decimal separator".to_owned()
-            }
-        }),
-        PadKey::Sign => spec
-            .labels
-            .sign
-            .clone()
-            .unwrap_or_else(|| key.default_label().to_owned()),
-        PadKey::Backspace => spec
-            .labels
-            .backspace
-            .clone()
-            .unwrap_or_else(|| key.default_label().to_owned()),
-        PadKey::Clear => spec
-            .labels
-            .clear
-            .clone()
-            .unwrap_or_else(|| key.default_label().to_owned()),
-        PadKey::Action => spec
-            .action
-            .as_ref()
-            .map(|a| a.label.clone())
-            .unwrap_or_else(|| key.default_label().to_owned()),
+        PadKey::Digit(_) => Cow::Borrowed(key.default_label()),
+        PadKey::Decimal => Cow::Borrowed(spec.labels.decimal.as_deref().unwrap_or(
+            if spec.decimal_separator == "." { "Decimal point" } else { "Decimal separator" },
+        )),
+        PadKey::Sign => Cow::Borrowed(spec.labels.sign.as_deref().unwrap_or_else(|| key.default_label())),
+        PadKey::Backspace => Cow::Borrowed(spec.labels.backspace.as_deref().unwrap_or_else(|| key.default_label())),
+        PadKey::Clear => Cow::Borrowed(spec.labels.clear.as_deref().unwrap_or_else(|| key.default_label())),
+        PadKey::Action => Cow::Borrowed(
+            spec.action.as_ref().map(|a| a.label.as_str()).unwrap_or_else(|| key.default_label()),
+        ),
     }
 }
 
@@ -199,7 +184,7 @@ pub(super) fn build_key(
     );
     e = k.elevate(
         k.surface_state(e, state, skin.fill, skin.hover, skin.pressed, interactive),
-        &skin.shadows,
+        skin.shadows,
     );
     if let Some([top, bottom]) = skin.sheen {
         e = e.gradient(top, bottom);
@@ -287,7 +272,7 @@ pub(super) fn build_key(
     e
 }
 
-fn build_key_content(spec: &RenderSpec, key: PadKey, skin: &KeySkin, m: &PadMetrics) -> El {
+fn build_key_content(spec: &RenderSpec, key: PadKey, skin: &KeySkin<'_>, m: &PadMetrics) -> El {
     match key {
         PadKey::Digit(_) => {
             let label = key.digit_str().unwrap_or("");
@@ -311,7 +296,7 @@ fn build_key_content(spec: &RenderSpec, key: PadKey, skin: &KeySkin, m: &PadMetr
                 digit_el
             }
         }
-        PadKey::Decimal => text(spec.decimal_separator.clone())
+        PadKey::Decimal => text(spec.decimal_separator.as_str())
             .font(m.digit_font)
             .color(skin.ink)
             .unselectable()
@@ -335,7 +320,7 @@ fn build_key_content(spec: &RenderSpec, key: PadKey, skin: &KeySkin, m: &PadMetr
                 }
                 if !action.label.is_empty() {
                     r = r.child(
-                        text(action.label.clone())
+                        text(action.label.as_str())
                             .font(m.action_font)
                             .color(skin.ink)
                             .unselectable()

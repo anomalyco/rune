@@ -121,7 +121,7 @@ impl Slide {
     }
 
     /// Whether `apply_slides` can update `paint.drawn` bit-identically to a full `build()` pass.
-    #[inline]
+    #[inline] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn can_update_drawn(&self) -> bool {
         match self.kind {
             SlideKind::Counter { can_update_drawn, .. } => can_update_drawn,

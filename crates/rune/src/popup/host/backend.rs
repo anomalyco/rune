@@ -110,6 +110,9 @@ pub(crate) enum BackendEvent {
     PointerLeave {
         id: PopupId,
     },
+    PointerCancel {
+        id: PopupId,
+    },
     PointerButton {
         id: PopupId,
         seat: u32,
@@ -265,6 +268,11 @@ pub(crate) trait PopupBackend {
         id: PopupId,
         scale_factor: f32,
     ) -> Result<(), PopupFallbackReason>;
+    /// True when the backend currently has an in-flight `wl_surface.frame` callback for `id`
+    /// (so `wl_callback.done` will wake the host automatically when the next frame can present).
+    fn is_frame_pending(&self, _id: PopupId) -> bool {
+        false
+    }
     fn destroy(&mut self, id: PopupId);
     fn drain_events(&mut self) -> Vec<BackendEvent>;
     fn shutdown(&mut self);

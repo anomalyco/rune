@@ -1,16 +1,17 @@
-//! Live `x11rb` X11 clipboard worker loop and [`X11Board`] backend.
+//! Live `libxcb` X11 clipboard worker loop and [`X11Board`] backend.
 
 #![allow(unsafe_code)]
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::ConnectionExt as _;
+
 use zeroize::Zeroizing;
 
-use super::protocol::{READ_TIMEOUT, X11State};
+use super::protocol::{READ_TIMEOUT, WIRE_READ_TIMEOUT, X11State};
+use super::{x11_display_available, x11_wait_write_reply};
 use crate::clipboard::html;
 use crate::clipboard::native::SelectionOwnership;
 use crate::clipboard::offer::{
@@ -25,6 +26,7 @@ use crate::pipe::unix::{
 struct WriteOfferCmd {
     offer: ClipboardOffer,
     secret: bool,
+    cancelled: Arc<AtomicBool>,
     reply: mpsc::Sender<Result<(), String>>,
 }
 
@@ -36,6 +38,7 @@ struct ReadFormatCmd {
 }
 
 struct ReadTargetCmd {
+    requested: String,
     target: String,
     max_bytes: usize,
     reply: mpsc::Sender<Option<Vec<u8>>>,
@@ -59,7 +62,7 @@ fn run_loop(
     wake: Arc<StopSignal>,
     ownership: Arc<SelectionOwnership>,
 ) {
-    let xfd = state.conn.stream().as_raw_fd();
+    let xfd = state.conn.as_raw_fd();
     let wfd = wake.poll_fd();
     loop {
         while let Ok(Some(ev)) = state.conn.poll_for_event() {
@@ -70,7 +73,10 @@ fn run_loop(
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 Cmd::WriteOffer(cmd) => {
-                    let WriteOfferCmd { offer, secret, reply } = *cmd;
+                    let WriteOfferCmd { offer, secret, cancelled, reply } = *cmd;
+                    if cancelled.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
                     let res = state.write_offer(offer, secret);
                     ownership.set_active(state.has_active_work());
                     reply.send(res).ok();
@@ -83,8 +89,8 @@ fn run_loop(
                     reply.send(state.read_format_for(kind, &mime, max_bytes)).ok();
                 }
                 Cmd::ReadTarget(cmd) => {
-                    let ReadTargetCmd { target, max_bytes, reply } = *cmd;
-                    reply.send(state.read_target_for(&target, max_bytes)).ok();
+                    let ReadTargetCmd { requested, target, max_bytes, reply } = *cmd;
+                    reply.send(state.read_target_for(&requested, &target, max_bytes)).ok();
                 }
                 Cmd::Clear { reply } => {
                     let res = state.clear();
@@ -107,8 +113,9 @@ fn run_loop(
             libc::pollfd { fd: xfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
         ];
+        let poll_timeout = state.next_incr_timeout_ms();
         // SAFETY: both descriptors remain open for the lifetime of this loop.
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_timeout) };
         if ret < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
@@ -128,7 +135,7 @@ fn run_loop(
     state.conn.flush().ok();
 }
 
-/// Live X11 clipboard backend owning a private `x11rb` connection on a background `poll(2)`
+/// Live X11 clipboard backend owning a private `libxcb` connection on a background `poll(2)`
 /// thread (zero idle polling).
 pub(in crate::clipboard) struct X11Board {
     tx: mpsc::Sender<Cmd>,
@@ -140,6 +147,18 @@ pub(in crate::clipboard) struct X11Board {
 
 impl X11Board {
     pub(in crate::clipboard) fn open() -> Option<Self> {
+        Self::open_selection(SelectionKind::Clipboard)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::clipboard) fn open_primary() -> Option<Self> {
+        Self::open_selection(SelectionKind::Primary)
+    }
+
+    fn open_selection(kind: SelectionKind) -> Option<Self> {
+        if !x11_display_available(std::env::var_os("DISPLAY").as_deref()) {
+            return None;
+        }
         let wake = Arc::new(StopSignal::new()?);
         let ownership = Arc::new(SelectionOwnership::default());
         let (tx, rx) = mpsc::channel();
@@ -147,11 +166,15 @@ impl X11Board {
         let (done_wait, done_signal) = DoneFlag::new();
         let wake_bg = Arc::clone(&wake);
         let ownership_bg = Arc::clone(&ownership);
+        let thread_name = match kind {
+            SelectionKind::Clipboard => "rune-x11-clip",
+            SelectionKind::Primary => "rune-x11-prim",
+        };
         let thread = std::thread::Builder::new()
-            .name("rune-x11-clip".into())
+            .name(thread_name.into())
             .spawn(move || {
                 let _signal = SignalOnDrop(done_signal);
-                let Some(state) = X11State::connect() else {
+                let Some(state) = X11State::connect_selection(kind) else {
                     ready_tx.send(false).ok();
                     return;
                 };
@@ -166,22 +189,19 @@ impl X11Board {
         Some(Self { tx, wake, done: done_wait, ownership, thread: Some(thread) })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::clipboard) fn write_primary_text(&mut self, text: String) -> Result<(), String> {
+        let offer = ClipboardOffer::new().text(text);
+        self.write_offer(&offer, false)
+    }
+
     /// Performs an on-demand X11 `PRIMARY` selection read for `mime` on the caller's thread
     /// without starting a persistent X11 worker thread (used when GNOME's `wl_data_device`
     /// window backend handles `CLIPBOARD` while XWayland still exposes `PRIMARY`).
-    /// Performs an on-demand X11 `CLIPBOARD` selection read for `mime` on the caller's thread
-    /// (used by the `arboard` fallback for `image/png` without `arboard/image-data`).
-    pub(in crate::clipboard) fn read_clipboard_format_once(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        std::env::var_os("DISPLAY").filter(|v| !v.is_empty())?;
-        let mut state = X11State::connect()?;
-        let bytes = state.read_format_for(SelectionKind::Clipboard, mime, max_bytes);
-        state.conn.destroy_window(state.window).ok();
-        state.conn.flush().ok();
-        bytes
-    }
-
     pub(in crate::clipboard) fn read_primary_format_once(mime: &str) -> Option<Vec<u8>> {
-        std::env::var_os("DISPLAY").filter(|v| !v.is_empty())?;
+        if !x11_display_available(std::env::var_os("DISPLAY").as_deref()) {
+            return None;
+        }
         let mut state = X11State::connect()?;
         let bytes = state.read_format_for(SelectionKind::Primary, mime, MAX_FORMAT_BYTES);
         state.conn.destroy_window(state.window).ok();
@@ -212,19 +232,20 @@ impl X11Board {
         }))) {
             return None;
         }
-        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+        rx.recv_timeout(WIRE_READ_TIMEOUT).ok().flatten()
     }
 
-    fn read_target(&self, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    fn read_target(&self, requested: &str, target: &str, max_bytes: usize) -> Option<Vec<u8>> {
         let (reply, rx) = mpsc::channel();
         if !self.send(Cmd::ReadTarget(Box::new(ReadTargetCmd {
+            requested: requested.to_owned(),
             target: target.to_owned(),
             max_bytes,
             reply,
         }))) {
             return None;
         }
-        rx.recv_timeout(READ_TIMEOUT).ok().flatten()
+        rx.recv_timeout(WIRE_READ_TIMEOUT).ok().flatten()
     }
 }
 
@@ -248,15 +269,18 @@ impl Backend for X11Board {
     }
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer(Box::new(WriteOfferCmd { offer: offer.clone(), secret, reply }))) {
+        if !self.send(Cmd::WriteOffer(Box::new(WriteOfferCmd {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }))) {
             offer.fire_lost();
             return Err("X11 clipboard worker stopped".into());
         }
-        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
-            offer.fire_lost();
-            Err("X11 clipboard write timed out".into())
-        })
+        x11_wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -273,7 +297,7 @@ impl Backend for X11Board {
                 MIME_PNG => MAX_IMAGE_BYTES,
                 _ => MAX_FORMAT_BYTES,
             };
-            self.read_target(matched, max_bytes)
+            self.read_target(requested, matched, max_bytes)
         })
     }
 
@@ -282,7 +306,7 @@ impl Backend for X11Board {
         if !self.send(Cmd::AvailableFormats { reply }) {
             return Vec::new();
         }
-        rx.recv_timeout(READ_TIMEOUT).unwrap_or_default()
+        rx.recv_timeout(WIRE_READ_TIMEOUT).unwrap_or_default()
     }
 
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {

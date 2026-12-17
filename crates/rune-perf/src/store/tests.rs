@@ -1,6 +1,50 @@
 use super::*;
 use crate::{Frame, Outcome, Recorder};
-use std::sync::{Arc, mpsc::sync_channel};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicU64, mpsc::sync_channel},
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        std::fs::create_dir_all(&base)?;
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let seq = NEXT.fetch_add(1, Relaxed);
+            let path = base.join(format!("rune-perf-test-{pid}-{seq}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temp directory",
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Ignore cleanup errors (e.g. already removed); `.ok()` satisfies `let_underscore_must_use`.
+        std::fs::remove_dir_all(&self.path).ok();
+    }
+}
+
+fn parse_slice(bytes: &[u8]) -> Value {
+    rune_json::parse_owned(std::str::from_utf8(bytes).unwrap()).unwrap()
+}
 
 fn frame(at_ms: u64) -> Sample {
     Sample { at_ms, frame: Frame::new(0, at_ms, Outcome::Drawn).update_ms(300.0).render_ms(1.0) }
@@ -8,7 +52,7 @@ fn frame(at_ms: u64) -> Sample {
 
 #[test]
 fn writer_publishes_snapshot_and_bounded_incidents_even_when_hook_is_full() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let (tx, rx) = sync_channel(1);
     let config = Config::new(dir.path(), "fixture").build("1.0").incidents(tx);
     let health = Health::default();
@@ -27,30 +71,30 @@ fn writer_publishes_snapshot_and_bounded_incidents_even_when_hook_is_full() {
     for e in files.iter().filter(|e| e.path().extension().is_some_and(|s| s == "json")) {
         let bytes = std::fs::read(e.path()).unwrap();
         assert!(bytes.len() <= INCIDENT_BYTES);
-        let _: Value = serde_json::from_slice(&bytes).unwrap();
+        parse_slice(&bytes);
     }
-    let snapshot: Value = serde_json::from_slice(&std::fs::read(dir.path().join("perf.json")).unwrap()).unwrap();
-    assert_eq!(snapshot["frames"]["total"], 40);
-    assert_eq!(snapshot["version"], "1.0");
-    assert!(snapshot["frames"]["ui_allocated_bytes"].is_null());
-    assert_eq!(snapshot["write_errors"], 0);
+    let snapshot = parse_slice(&std::fs::read(dir.path().join("perf.json")).unwrap());
+    assert_eq!(snapshot.get("frames").and_then(|v| v.get("total")).and_then(Value::as_u64), Some(40));
+    assert_eq!(snapshot.get("version").and_then(Value::as_str), Some("1.0"));
+    assert!(snapshot.get("frames").and_then(|v| v.get("ui_allocated_bytes")).is_some_and(Value::is_null));
+    assert_eq!(snapshot.get("write_errors").and_then(Value::as_u64), Some(0));
 }
 
 #[test]
 fn logs_rotate_and_failed_writes_are_visible() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let mut log = Log { dir: dir.path(), file: None, size: 0, limit: 128 };
-    for n in 0..50 { log.append(&json!({"seq": n})).unwrap(); }
+    for n in 0_u64..50 { log.append(&obj([kv("seq", n)])).unwrap(); }
     for name in ["perf.log", "perf.log.1"] {
         let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(text.len() <= 128);
-        for line in text.lines() { let _: Value = serde_json::from_str(line).unwrap(); }
+        for line in text.lines() { rune_json::parse_owned(line).unwrap(); }
     }
     // Simulate a prior partial write with stale in-memory size accounting.
     std::fs::write(dir.path().join("perf.log"), vec![b' '; 125]).unwrap();
     log.size = 0;
     log.file = None;
-    log.append(&json!({"seq": 51})).unwrap();
+    log.append(&obj([kv("seq", 51_u64)])).unwrap();
     assert!(std::fs::metadata(dir.path().join("perf.log")).unwrap().len() <= 128);
     assert_eq!(std::fs::metadata(dir.path().join("perf.log.1")).unwrap().len(), 125);
     let config = Config::new(dir.path().join("absent"), "fixture");
@@ -58,12 +102,12 @@ fn logs_rotate_and_failed_writes_are_visible() {
     let mut w = Writer::new(&config, crate::now(), &health);
     w.snapshot();
     assert!(health.errors.load(Relaxed) >= 1);
-    assert!(atomic_json(dir.path(), "big.json", &json!("oversize"), 1).is_err());
+    assert!(atomic_json(dir.path(), "big.json", &Value::from("oversize"), 1).is_err());
 }
 
 #[test]
 fn replacement_wait_is_cancellable_without_touching_owner_files() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let recorder = Recorder::start(Config::new(dir.path(), "replacement")).unwrap();
@@ -75,7 +119,7 @@ fn replacement_wait_is_cancellable_without_touching_owner_files() {
 
 #[test]
 fn replacement_acquires_after_old_owner_releases() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let (tx, rx) = sync_channel(1);
@@ -86,13 +130,13 @@ fn replacement_acquires_after_old_owner_releases() {
     let path = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(path.is_file());
     recorder.shutdown().unwrap();
-    let snapshot: Value = serde_json::from_slice(&std::fs::read(dir.path().join("perf.json")).unwrap()).unwrap();
-    assert_eq!(snapshot["frames"]["total"], 1);
+    let snapshot = parse_slice(&std::fs::read(dir.path().join("perf.json")).unwrap());
+    assert_eq!(snapshot.get("frames").and_then(|v| v.get("total")).and_then(Value::as_u64), Some(1));
 }
 
 #[test]
 fn dropped_recorder_cancels_lock_wait() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.path().join(".perf.lock")).unwrap();
     lock.lock().unwrap();
     let health = Arc::new(Health::default());
@@ -111,13 +155,13 @@ fn dropped_recorder_cancels_lock_wait() {
 fn logged_frames(dir: &Path) -> usize {
     ["perf.log.1", "perf.log"].iter()
         .filter_map(|name| std::fs::read_to_string(dir.join(name)).ok())
-        .map(|text| text.lines().filter(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] == "frame").count())
+        .map(|text| text.lines().filter(|l| rune_json::parse_owned(l).unwrap().get("kind").and_then(Value::as_str) == Some("frame")).count())
         .sum()
 }
 
 #[test]
 fn a_short_burst_waits_for_quiet_and_writes_once() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "fixture");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
@@ -131,7 +175,7 @@ fn a_short_burst_waits_for_quiet_and_writes_once() {
 
 #[test]
 fn a_sustained_burst_holds_a_bounded_backlog_and_loses_no_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "fixture");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
@@ -150,7 +194,7 @@ fn a_sustained_burst_holds_a_bounded_backlog_and_loses_no_line() {
 #[test]
 #[ignore = "manual optimized background cost measurement"]
 fn instrumentation_overhead_writer() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = TempDir::new().unwrap();
     let config = Config::new(dir.path(), "benchmark");
     let health = Health::default();
     let mut w = Writer::new(&config, crate::now(), &health);
@@ -161,5 +205,5 @@ fn instrumentation_overhead_writer() {
         for _ in 0..100 { w.snapshot(); }
         if round > 0 { times.push(at.elapsed().as_secs_f64() * 10.0); }
     }
-    println!("METRIC writer_snapshot_ms {}", crate::stats::percentiles(times));
+    println!("METRIC writer_snapshot_ms {}", rune_json::to_string(&crate::stats::percentiles(times)).unwrap());
 }

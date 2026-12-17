@@ -2,13 +2,11 @@
 
 use super::*;
 use crate::native_surface::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, render};
-use ::windows::Win32::Graphics::Direct3D12::{
+use rune_gpu::win_com::{
     D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-};
-use ::windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_SAMPLE_DESC,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,7 +29,7 @@ struct ProducerTexture {
 impl Drop for ProducerTexture {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `CreateSharedHandle` and is owned uniquely here.
-        unsafe { CloseHandle(self.handle) }.ok();
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -44,7 +42,7 @@ struct TestSharedFence {
 impl Drop for TestSharedFence {
     fn drop(&mut self) {
         // SAFETY: `handle` was created by `CreateSharedHandle` and is owned uniquely here.
-        unsafe { CloseHandle(self.handle) }.ok();
+        unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -54,9 +52,7 @@ fn make_shared_texture(
     width: u32,
     height: u32,
 ) -> ProducerTexture {
-    // SAFETY: borrows the raw DX12 device to create a shared BGRA8 texture for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -93,7 +89,7 @@ fn make_shared_texture(
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live resource.
     let handle =
-        unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+        unsafe { raw.CreateSharedHandle(&resource, None, GENERIC_ALL, Some(wide_nul(&name).as_ptr())) }
             .expect("CreateSharedHandle texture");
     ProducerTexture {
         name,
@@ -104,16 +100,14 @@ fn make_shared_texture(
 }
 
 fn make_shared_fence(device: &rune_gpu::Device, prefix: &str) -> TestSharedFence {
-    // SAFETY: borrows the raw DX12 device to create a shared fence for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }.expect("DX12 backend");
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device().expect("DX12 backend");
     // SAFETY: creates a shared fence starting at 0 on a live D3D12 device.
     let fence: ID3D12Fence =
         unsafe { raw.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.expect("CreateFence shared");
     let name = unique_name(prefix);
     // SAFETY: creates a named shared NT handle for the live fence.
     let handle =
-        unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL.0, &HSTRING::from(&name)) }
+        unsafe { raw.CreateSharedHandle(&fence, None, GENERIC_ALL, Some(wide_nul(&name).as_ptr())) }
             .expect("CreateSharedHandle fence");
     TestSharedFence {
         name,
@@ -452,11 +446,9 @@ fn try_make_shared_d3d12_array(
     array_size: u16,
     dxgi_format: DXGI_FORMAT,
 ) -> Option<ID3D12Resource> {
-    use ::windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+    use rune_gpu::win_com::D3D12_RESOURCE_FLAG_NONE;
 
-    // SAFETY: borrows the raw DX12 device to create a shared texture array for testing.
-    let hal = unsafe { device.as_hal::<Dx12>() }?;
-    let raw = hal.raw_device();
+    let raw = device.try_raw_d3d12_device()?;
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -590,7 +582,7 @@ fn shared_d3d12_bgra_nv12_and_p010_array_slices_import_with_color_and_peak_nits(
 
 #[test]
 fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
-    use ::windows::Win32::Graphics::Direct3D11::{
+    use rune_gpu::win_com::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED,
         D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
@@ -639,6 +631,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
     );
 
     let mut bridge = D3d11FrameBridge::new(&d3d11.device).expect("D3d11FrameBridge");
+    let d3d11_ctx: ID3D11DeviceContext = d3d11.context.cast().expect("ID3D11DeviceContext");
     let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut renderer = SurfaceRenderer::new(&device, OFFSCREEN_FORMAT);
     let surface = NativeSurface::new();
@@ -647,7 +640,7 @@ fn d3d11_shared_texture_and_frame_bridge_nv12_p010_slices() {
         let r = released.clone();
         let frame = bridge
             .import_slice_rect(
-                &d3d11.context,
+                &d3d11_ctx,
                 &non_shared,
                 (seq % 4) as u32,
                 [0, 0, 12, 12],

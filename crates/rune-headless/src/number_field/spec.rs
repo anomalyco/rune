@@ -1,7 +1,11 @@
 //! Numeric parsing, formatting, clamping, and stepping rules for [`super::NumberField`].
 
 use super::NumberFieldState;
-use super::draft::{self, DraftEvent};
+use super::draft::{self, DraftEvent, DraftState};
+use super::grouping::{
+    GroupedInt, effective_grouping, format_grouped_number, is_decimal_sep, is_single_decimal_sep,
+    strip_grouping_int, trim_for_draft,
+};
 
 /// Maximum decimal precision preserved when rounding or formatting.
 const MAX_DECIMALS: u8 = 12;
@@ -140,28 +144,101 @@ impl NumberFieldSpec {
 
     /// Formats `v` according to `decimals`, `fixed_decimals`, and `decimal_separator`.
     pub fn format(&self, v: f64) -> String {
-        format_number_with_sep(v, self.decimals, self.fixed_decimals, self.decimal_separator)
+        self.format_with_grouping(v, None)
+    }
+
+    /// Formats `v` according to `decimals`, `fixed_decimals`, `decimal_separator`, and an
+    /// optional thousands-grouping separator `group`.
+    pub fn format_with_grouping(&self, v: f64, group: Option<char>) -> String {
+        let sep = sanitize_decimal_separator(self.decimal_separator);
+        let plain = format_number(v, self.decimals, self.fixed_decimals);
+        format_grouped_number(&plain, sep, group)
+    }
+
+    /// Syncs an untouched pristine `state` (such as `NumberFieldState::new(Some(1.5))` whose
+    /// initial text is generic ASCII `"1.5"`) to this spec's locale-formatted display without
+    /// altering `state.value`.
+    pub(super) fn sync_pristine_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        group: Option<char>,
+    ) {
+        if state.is_pristine()
+            && let Some(v) = state.value
+        {
+            let formatted = self.format_with_grouping(v, group);
+            if state.edit.text != formatted {
+                state.set_value_formatted(Some(v), formatted);
+            }
+        }
+    }
+
+    pub(super) const fn needs_pristine_sync(&self, group: Option<char>) -> bool {
+        self.decimal_separator != '.' || group.is_some() || self.decimals.is_some()
     }
 
     /// Parses the live text of `state`, falling back to its last accepted `value`.
     pub fn effective_number(&self, state: &NumberFieldState) -> Option<f64> {
-        self.effective_number_raw(&state.edit.text, state.value)
+        self.effective_number_with_grouping(state, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::effective_number`].
+    pub fn effective_number_with_grouping(
+        &self,
+        state: &NumberFieldState,
+        group: Option<char>,
+    ) -> Option<f64> {
+        if state.is_pristine() {
+            return state.value;
+        }
+        self.effective_number_raw_with_grouping(&state.edit.text, state.value, group)
     }
 
     /// Parses `text`, falling back to `value`.
     pub fn effective_number_raw(&self, text: &str, value: Option<f64>) -> Option<f64> {
-        parse_commit_number_with_sep(text, self.decimal_separator, self.alternate_decimal_separator)
-            .or(value)
+        self.effective_number_raw_with_grouping(text, value, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::effective_number_raw`].
+    pub fn effective_number_raw_with_grouping(
+        &self,
+        text: &str,
+        value: Option<f64>,
+        group: Option<char>,
+    ) -> Option<f64> {
+        parse_commit_number_with_sep(
+            text,
+            self.decimal_separator,
+            self.alternate_decimal_separator,
+            group,
+        )
+        .or(value)
     }
 
     /// Returns `true` when `min` is set and the field's effective value is at or below `min`.
     pub fn at_min(&self, state: &NumberFieldState) -> bool {
-        self.min.is_some_and(|min| self.effective_number(state).is_some_and(|v| v <= min + 1e-12))
+        self.at_min_with_grouping(state, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::at_min`].
+    pub fn at_min_with_grouping(&self, state: &NumberFieldState, group: Option<char>) -> bool {
+        self.min.is_some_and(|min| {
+            self.effective_number_with_grouping(state, group)
+                .is_some_and(|v| v <= min + 1e-12)
+        })
     }
 
     /// Returns `true` when `max` is set and the field's effective value is at or above `max`.
     pub fn at_max(&self, state: &NumberFieldState) -> bool {
-        self.max.is_some_and(|max| self.effective_number(state).is_some_and(|v| v >= max - 1e-12))
+        self.at_max_with_grouping(state, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::at_max`].
+    pub fn at_max_with_grouping(&self, state: &NumberFieldState, group: Option<char>) -> bool {
+        self.max.is_some_and(|max| {
+            self.effective_number_with_grouping(state, group)
+                .is_some_and(|v| v >= max - 1e-12)
+        })
     }
 
     /// Processes a live text edit without overwriting the user's in-progress text.
@@ -171,10 +248,19 @@ impl NumberFieldSpec {
     ///
     /// Returns `Some(next)` when the accepted typed value changed.
     pub fn apply_input_change(&self, state: &mut NumberFieldState) -> Option<Option<f64>> {
+        self.apply_input_change_with_grouping(state, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::apply_input_change`].
+    pub fn apply_input_change_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        group: Option<char>,
+    ) -> Option<Option<f64>> {
         let sep = self.decimal_separator;
         let alt = self.alternate_decimal_separator;
         let (invalid, changed) =
-            match parse_draft_with_sep(&state.edit.text, self.decimals, sep, alt) {
+            match parse_draft_with_sep(&state.edit.text, self.decimals, sep, alt, group) {
             Draft::Empty if self.allow_empty => {
                 state.committed_text = None;
                 (false, state.value.take().map(|_| None))
@@ -183,18 +269,20 @@ impl NumberFieldSpec {
             Draft::Intermediate => (false, None),
             Draft::Number(v) => {
                 let trimmed = state.edit.text.trim();
-                if let Some((exact, formatted)) = self.preserved_formatted(state.value, trimmed) {
+                if let Some((exact, formatted)) =
+                    self.preserved_formatted(state.value, trimmed, group)
+                {
                     state.value = Some(exact);
                     state.committed_text = Some(formatted);
                     (false, None)
                 } else {
                     let v = normalize_zero(v);
                     if self.in_bounds(v)
-                        && fits_decimals_with_sep(&state.edit.text, self.decimals, sep, alt)
+                        && fits_decimals_with_sep(&state.edit.text, self.decimals, sep, alt, group)
                     {
                         let changed = state.value != Some(v);
                         state.value = Some(v);
-                        state.committed_text = Some(self.format(v));
+                        state.committed_text = Some(self.format_with_grouping(v, group));
                         (false, changed.then_some(Some(v)))
                     } else {
                         (true, None)
@@ -210,11 +298,34 @@ impl NumberFieldSpec {
     /// Commits the current draft (on Enter with `force = true`, or on blur with `force = false`):
     /// clamps to bounds, rounds to `decimals`, reformats the text, or reverts invalid input to the
     /// last accepted value.
-    ///
-    /// When an in-bounds [`NumberFieldState::value`] is held and the trimmed text matches
-    /// [`Self::format`] of that value (or invalid/disallowed-empty text reverts to it), the exact
-    /// value is preserved with `changed == None` while `committed` still reports it.
     pub fn commit(&self, state: &mut NumberFieldState, force: bool) -> CommitOutcome {
+        self.commit_with_grouping(state, force, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::commit`].
+    pub fn commit_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        force: bool,
+        group: Option<char>,
+    ) -> CommitOutcome {
+        self.commit_with_options(state, force, group, false)
+    }
+
+    /// Commits the current draft with optional grouping and invalid-draft preservation.
+    ///
+    /// When `preserve_invalid` is `true`, invalid, disallowed-empty, out-of-bounds,
+    /// excess-decimals, or non-committable intermediate (`"-"`, `"."`) drafts keep
+    /// `state.edit.text` untouched, mark `state.draft = DraftState::Invalid`, leave the last
+    /// accepted value intact, and suppress commit callbacks.
+    pub(super) fn commit_with_options(
+        &self,
+        state: &mut NumberFieldState,
+        force: bool,
+        group: Option<char>,
+        preserve_invalid: bool,
+    ) -> CommitOutcome {
+        let pristine_value = state.is_pristine().then_some(state.value).flatten();
         if draft::step(&mut state.draft, DraftEvent::CommitAsked { force }).is_empty() {
             return CommitOutcome { changed: None, committed: None };
         }
@@ -222,23 +333,53 @@ impl NumberFieldSpec {
         let (next, formatted) = if trimmed.is_empty() {
             if self.allow_empty {
                 (None, String::new())
+            } else if preserve_invalid {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
             } else {
                 let reverted = self.revert_value(state.value);
-                let fmt = reverted.map(|v| self.format(v)).unwrap_or_default();
+                let fmt = reverted.map(|v| self.format_with_grouping(v, group)).unwrap_or_default();
                 (reverted, fmt)
             }
-        } else if let Some((exact, fmt)) = self.preserved_formatted(state.value, trimmed) {
+        } else if let Some((exact, fmt)) = self.preserved_formatted(state.value, trimmed, group) {
             (Some(exact), fmt)
+        } else if let Some(exact) = pristine_value {
+            if self.in_bounds(exact) {
+                (Some(exact), self.format_with_grouping(exact, group))
+            } else if preserve_invalid {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
+            } else {
+                let v = self.finalize(exact);
+                (Some(v), self.format_with_grouping(v, group))
+            }
         } else if let Some(parsed) = parse_commit_number_with_sep(
             trimmed,
             self.decimal_separator,
             self.alternate_decimal_separator,
+            group,
         ) {
+            if preserve_invalid
+                && (!self.in_bounds(parsed)
+                    || !fits_decimals_with_sep(
+                        trimmed,
+                        self.decimals,
+                        self.decimal_separator,
+                        self.alternate_decimal_separator,
+                        group,
+                    ))
+            {
+                draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+                return CommitOutcome { changed: None, committed: None };
+            }
             let v = self.finalize(parsed);
-            (Some(v), self.format(v))
+            (Some(v), self.format_with_grouping(v, group))
+        } else if preserve_invalid {
+            draft::step(&mut state.draft, DraftEvent::Edited { invalid: true });
+            return CommitOutcome { changed: None, committed: None };
         } else {
             let reverted = self.revert_value(state.value);
-            let fmt = reverted.map(|v| self.format(v)).unwrap_or_default();
+            let fmt = reverted.map(|v| self.format_with_grouping(v, group)).unwrap_or_default();
             (reverted, fmt)
         };
 
@@ -252,6 +393,36 @@ impl NumberFieldSpec {
         CommitOutcome { changed, committed: Some(next) }
     }
 
+    /// Reverts an uncommitted or invalid live draft back to `committed_text` (or the formatted
+    /// accepted `value`) and settles [`DraftState`] without firing commit callbacks (used on
+    /// plain `Escape` while editing).
+    pub(super) fn cancel_draft_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        group: Option<char>,
+    ) -> bool {
+        if state.draft == DraftState::Synced {
+            return false;
+        }
+        let fallback;
+        let display = match (&state.committed_text, state.value) {
+            (Some(c), _) => c.as_str(),
+            (None, Some(v)) => {
+                fallback = self.format_with_grouping(v, group);
+                fallback.as_str()
+            }
+            (None, None) => "",
+        };
+        if state.edit.text != display {
+            state.edit.replace_text(display.to_owned());
+        }
+        if state.committed_text.is_none() && state.value.is_some() {
+            state.committed_text = Some(display.to_owned());
+        }
+        draft::step(&mut state.draft, DraftEvent::Settled);
+        true
+    }
+
     /// Steps the current number by `delta` (`±1` for single steps, `±10` for page steps).
     ///
     /// Returns `(changed, committed_value)`.
@@ -260,12 +431,22 @@ impl NumberFieldSpec {
         state: &mut NumberFieldState,
         delta: i32,
     ) -> (Option<Option<f64>>, Option<f64>) {
+        self.step_by_with_grouping(state, delta, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::step_by`].
+    pub fn step_by_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        delta: i32,
+        group: Option<char>,
+    ) -> (Option<Option<f64>>, Option<f64>) {
         let offset = match delta {
             10 => self.page_step,
             -10 => -self.page_step,
             d => f64::from(d) * self.step,
         };
-        let base = self.effective_number(state).unwrap_or(0.0);
+        let base = self.effective_number_with_grouping(state, group).unwrap_or(0.0);
         let raw = base + offset;
         let next = if raw.is_finite() {
             let prec = self.decimals.unwrap_or_else(|| step_precision(offset.abs(), base));
@@ -273,7 +454,7 @@ impl NumberFieldSpec {
         } else {
             self.clamp(base)
         };
-        let formatted = self.format(next);
+        let formatted = self.format_with_grouping(next, group);
         if state.edit.text != formatted {
             state.edit.replace_text(formatted.clone());
         }
@@ -290,11 +471,21 @@ impl NumberFieldSpec {
         state: &mut NumberFieldState,
         target: f64,
     ) -> Option<(Option<Option<f64>>, Option<f64>)> {
+        self.set_numeric_with_grouping(state, target, None)
+    }
+
+    /// Grouping-aware counterpart to [`Self::set_numeric`].
+    pub fn set_numeric_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        target: f64,
+        group: Option<char>,
+    ) -> Option<(Option<Option<f64>>, Option<f64>)> {
         if !target.is_finite() {
             return None;
         }
         let next = self.finalize(target);
-        let formatted = self.format(next);
+        let formatted = self.format_with_grouping(next, group);
         if state.edit.text != formatted {
             state.edit.replace_text(formatted.clone());
         }
@@ -308,8 +499,18 @@ impl NumberFieldSpec {
     /// Applies a scrubbed numeric value to `state`, updating the formatted display text and
     /// settling any draft error.
     pub fn apply_scrub(&self, state: &mut NumberFieldState, value: f64) {
+        self.apply_scrub_with_grouping(state, value, None);
+    }
+
+    /// Grouping-aware counterpart to [`Self::apply_scrub`].
+    pub fn apply_scrub_with_grouping(
+        &self,
+        state: &mut NumberFieldState,
+        value: f64,
+        group: Option<char>,
+    ) {
         let value = normalize_zero(value);
-        let formatted = self.format(value);
+        let formatted = self.format_with_grouping(value, group);
         if state.edit.text != formatted {
             state.edit.replace_text(formatted.clone());
         }
@@ -319,15 +520,26 @@ impl NumberFieldSpec {
     }
 
     /// Restores the pre-scrub value and text after an Escape cancellation.
-    pub fn restore_scrub(
+    pub fn restore_scrub(&self, state: &mut NumberFieldState, value: Option<f64>, text: String) {
+        self.restore_scrub_with_grouping(state, value, text, None);
+    }
+
+    /// Grouping-aware counterpart to [`Self::restore_scrub`].
+    pub fn restore_scrub_with_grouping(
         &self,
         state: &mut NumberFieldState,
         value: Option<f64>,
         text: String,
+        group: Option<char>,
     ) {
         let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        state.committed_text =
-            value.map(|v| if text.is_empty() { self.format(v) } else { text.clone() });
+        state.committed_text = value.map(|v| {
+            if text.is_empty() {
+                self.format_with_grouping(v, group)
+            } else {
+                text.clone()
+            }
+        });
         if state.edit.text != text {
             state.edit.replace_text(text);
         }
@@ -335,12 +547,17 @@ impl NumberFieldSpec {
         draft::step(&mut state.draft, DraftEvent::Settled);
     }
 
-    fn preserved_formatted(&self, value: Option<f64>, trimmed: &str) -> Option<(f64, String)> {
+    fn preserved_formatted(
+        &self,
+        value: Option<f64>,
+        trimmed: &str,
+        group: Option<char>,
+    ) -> Option<(f64, String)> {
         let exact = value.filter(|v| v.is_finite()).map(normalize_zero)?;
         if !self.in_bounds(exact) {
             return None;
         }
-        let formatted = self.format(exact);
+        let formatted = self.format_with_grouping(exact, group);
         (trimmed == formatted).then_some((exact, formatted))
     }
 
@@ -429,50 +646,43 @@ pub(super) const fn sanitize_opt_separator(alt: Option<char>) -> Option<char> {
     }
 }
 
-pub(super) const fn is_decimal_separator(c: char, sep: char, alt: Option<char>) -> bool {
-    c == '.' || c == sep || matches!(alt, Some(a) if c == a)
-}
-
-pub(super) fn is_single_separator(s: &str, sep: char, alt: Option<char>) -> bool {
-    let mut chars = s.chars();
-    matches!((chars.next(), chars.next()), (Some(c), None) if is_decimal_separator(c, sep, alt))
-}
-
-fn format_number_with_sep(v: f64, decimals: Option<u8>, fixed: bool, sep: char) -> String {
-    let s = format_number(v, decimals, fixed);
-    let sep = sanitize_decimal_separator(sep);
-    if sep != '.' && s.contains('.') {
-        let mut buf = [0u8; 4];
-        s.replace('.', sep.encode_utf8(&mut buf))
-    } else {
-        s
-    }
-}
-
 /// Classifies an in-progress text buffer as empty, intermediate, complete finite number, or
 /// invalid.
 pub fn parse_draft(raw: &str, decimals: Option<u8>) -> Draft {
-    parse_draft_with_sep(raw, decimals, '.', None)
+    parse_draft_with_sep(raw, decimals, '.', None, None)
 }
 
-fn parse_draft_with_sep(raw: &str, decimals: Option<u8>, sep: char, alt: Option<char>) -> Draft {
+fn parse_draft_with_sep(
+    raw: &str,
+    decimals: Option<u8>,
+    sep: char,
+    alt: Option<char>,
+    group: Option<char>,
+) -> Draft {
     let sep = sanitize_decimal_separator(sep);
     let alt = sanitize_opt_separator(alt);
-    let s = raw.trim();
-    if s.is_empty() {
+    let group = effective_grouping(group, sep);
+    let draft_s = trim_for_draft(raw, group);
+    if draft_s.is_empty() {
         return Draft::Empty;
     }
-    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if body.is_empty() {
+    let draft_body = draft_s.strip_prefix(['+', '-']).unwrap_or(draft_s);
+    if draft_body.is_empty() {
         return Draft::Intermediate;
     }
-    if is_single_separator(body, sep, alt) {
+    if is_single_decimal_sep(draft_body, sep, alt, group) {
         return if decimals == Some(0) { Draft::Invalid } else { Draft::Intermediate };
     }
-    let Some(parsed) = parse_commit_number_with_sep(s, sep, alt) else {
+    if !draft_body.contains(|c| is_decimal_sep(c, sep, alt, group))
+        && matches!(strip_grouping_int(draft_body, group, false), GroupedInt::TrailingGroup)
+    {
+        return Draft::Intermediate;
+    }
+    let s = raw.trim();
+    let Some(parsed) = parse_commit_number_with_sep(s, sep, alt, group) else {
         return Draft::Invalid;
     };
-    if s.ends_with(|c| is_decimal_separator(c, sep, alt)) {
+    if s.ends_with(|c| is_decimal_sep(c, sep, alt, group)) {
         return if decimals == Some(0) { Draft::Invalid } else { Draft::Intermediate };
     }
     Draft::Number(parsed)
@@ -481,52 +691,76 @@ fn parse_draft_with_sep(raw: &str, decimals: Option<u8>, sep: char, alt: Option<
 /// Parses an ASCII decimal number (optional leading `+`/`-`, digits, optional single `.`, at
 /// least one digit). Rejects `NaN`, `inf`, and alphabetic/exponent notation.
 pub fn parse_commit_number(raw: &str) -> Option<f64> {
-    parse_commit_number_with_sep(raw, '.', None)
+    parse_commit_number_with_sep(raw, '.', None, None)
 }
 
-fn parse_commit_number_with_sep(raw: &str, sep: char, alt: Option<char>) -> Option<f64> {
+fn parse_commit_number_with_sep(
+    raw: &str,
+    sep: char,
+    alt: Option<char>,
+    group: Option<char>,
+) -> Option<f64> {
     let sep = sanitize_decimal_separator(sep);
     let alt = sanitize_opt_separator(alt);
+    let group = effective_grouping(group, sep);
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let body = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let mut digits = 0usize;
-    let mut seps = 0usize;
-    let mut custom_sep: Option<char> = None;
-    for c in body.chars() {
-        if c.is_ascii_digit() {
-            digits += 1;
-        } else if is_decimal_separator(c, sep, alt) {
-            seps += 1;
-            if c != '.' {
-                custom_sep = Some(c);
-            }
-        } else {
-            return None;
-        }
-    }
-    if digits == 0 || seps > 1 {
+    let (sign, body) = if let Some(rest) = s.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        ("+", rest)
+    } else {
+        ("", s)
+    };
+    let is_dec = |c: char| is_decimal_sep(c, sep, alt, group);
+    let (int_part, frac_opt) = match body.split_once(is_dec) {
+        Some((_, f)) if f.contains(is_dec) => return None,
+        Some((i, f)) => (i, Some(f)),
+        None => (body, None),
+    };
+    let frac = frac_opt.unwrap_or("");
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let parsed = if let Some(cs) = custom_sep {
-        s.replace(cs, ".").parse::<f64>().ok()
-    } else {
-        s.parse::<f64>().ok()
+    let int_digits = match strip_grouping_int(int_part, group, !frac.is_empty()) {
+        GroupedInt::Digits(d) => d,
+        GroupedInt::TrailingGroup | GroupedInt::Invalid => return None,
     };
-    parsed.filter(|v| v.is_finite()).map(normalize_zero)
+    if int_digits.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let mut normalized = String::with_capacity(sign.len() + int_digits.len() + 1 + frac.len());
+    normalized.push_str(sign);
+    normalized.push_str(&int_digits);
+    if !frac.is_empty() {
+        normalized.push('.');
+        normalized.push_str(frac);
+    }
+    normalized
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(normalize_zero)
 }
 
-fn fits_decimals_with_sep(raw: &str, decimals: Option<u8>, sep: char, alt: Option<char>) -> bool {
+fn fits_decimals_with_sep(
+    raw: &str,
+    decimals: Option<u8>,
+    sep: char,
+    alt: Option<char>,
+    group: Option<char>,
+) -> bool {
     let Some(d) = decimals else { return true };
     let sep = sanitize_decimal_separator(sep);
     let alt = sanitize_opt_separator(alt);
+    let group = effective_grouping(group, sep);
     let s = raw.trim();
     if d == 0 {
-        return !s.contains(|c| is_decimal_separator(c, sep, alt));
+        return !s.contains(|c| is_decimal_sep(c, sep, alt, group));
     }
-    match s.split_once(|c| is_decimal_separator(c, sep, alt)) {
+    match s.split_once(|c| is_decimal_sep(c, sep, alt, group)) {
         None => true,
         Some((_, frac)) => frac.len() <= usize::from(d),
     }

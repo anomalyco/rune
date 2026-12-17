@@ -1,14 +1,14 @@
 //! Native macOS `NSOpenPanel` and `NSSavePanel` support.
 //!
-//! - When [`FileDialogOptions::allow_directories`] is enabled on an Open dialog, Rune configures
-//!   AppKit's `NSOpenPanel` directly so `canChooseFiles` and `canChooseDirectories` are both `YES`
-//!   simultaneously (which `rfd` does not expose).
-//! - When a Save dialog supplies one or more extension/wildcard filters, Rune configures AppKit's
-//!   `NSSavePanel` directly with a format `NSPopUpButton` accessory view so users can switch output
-//!   formats live and Rune can return the chosen zero-based filter index.
-//! - Standalone dialogs opened from floating desktop overlays always use AppKit's direct
-//!   `NSOpenPanel` / `NSSavePanel` with `beginWithCompletionHandler:` (`parent: None`) so they
-//!   never attach a sheet to or reveal the app's main window.
+//! All macOS Open, Folder, and Save dialogs present AppKit's `NSOpenPanel` / `NSSavePanel`
+//! directly (as window-attached sheets when a parent `NSWindow` is provided, or standalone via
+//! `beginWithCompletionHandler:` with `parent: None` for floating overlays and unparented calls):
+//! - Open dialogs honor [`FileDialogOptions::allow_directories`] (`canChooseFiles = YES` and
+//!   `canChooseDirectories = YES` simultaneously), multi-selection, extension filters, custom
+//!   labels, and checkbox accessory views.
+//! - Save dialogs configure a format `NSPopUpButton` accessory view when extension/wildcard
+//!   filters are supplied so users can switch output formats live and Rune returns the chosen
+//!   zero-based filter index.
 //!
 //! Pure configuration and response-mapping helpers live outside `#[cfg(target_os = "macos")]` so
 //! unit tests compile and run on every platform.
@@ -43,41 +43,6 @@ pub(super) fn non_blank_label(opt: Option<&str>) -> Option<&str> {
     opt.filter(|s| !s.trim().is_empty() && !s.contains('\0'))
 }
 
-/// Clears options ignored by folder dialogs (`file_name` and `filters`) before constructing an
-/// `rfd::AsyncFileDialog`, so `rfd`'s macOS backend never appends `file_name` onto
-/// `starting_directory` during `pick_folder` / `pick_folders`.
-pub(super) fn sanitize_rfd_options(
-    kind: FileDialogKind,
-    mut options: FileDialogOptions,
-) -> FileDialogOptions {
-    if kind == FileDialogKind::Folder {
-        options.file_name = None;
-        options.filters.clear();
-    }
-    options
-}
-
-/// Returns `true` when macOS should present Rune's direct `NSOpenPanel` rather than `rfd`.
-pub(super) fn uses_native_open_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
-    let custom_text = non_blank_label(options.confirm_label.as_deref()).is_some()
-        || non_blank_label(options.message.as_deref()).is_some();
-    let has_checkboxes = !usable_checkboxes(&options.checkboxes).is_empty();
-    match kind {
-        FileDialogKind::Open => options.allow_directories || custom_text || has_checkboxes,
-        FileDialogKind::Folder => custom_text || has_checkboxes,
-        FileDialogKind::Save => false,
-    }
-}
-
-/// Returns `true` when macOS should present Rune's direct `NSSavePanel` rather than `rfd`.
-pub(super) fn uses_native_save_panel(kind: FileDialogKind, options: &FileDialogOptions) -> bool {
-    kind == FileDialogKind::Save
-        && (!format_save_filters(&options.filters).is_empty()
-            || !usable_checkboxes(&options.checkboxes).is_empty()
-            || non_blank_label(options.confirm_label.as_deref()).is_some()
-            || non_blank_label(options.name_field_label.as_deref()).is_some()
-            || non_blank_label(options.message.as_deref()).is_some())
-}
 
 /// Pure AppKit `NSOpenPanel` configuration derived from [`FileDialogKind`], multiplicity, and
 /// [`FileDialogOptions`].
@@ -274,11 +239,7 @@ pub(super) fn outcome_from_panel_response(
                 return Ok(DialogAnswer::Single(None));
             }
             let paths = if multiple { paths } else { paths.into_iter().take(1).collect() };
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
-                paths,
-                filter_index: None,
-                checked,
-            })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(paths, None, checked))))
         }
         PanelResponse::Cancel => Ok(if multiple {
             DialogAnswer::Many(None)
@@ -310,11 +271,7 @@ pub(super) fn save_outcome_from_panel_response(
                 .ok()
                 .and_then(|i| filters.get(i))
                 .map(|entry| entry.original_index);
-            Ok(DialogAnswer::Choice(Some(FileDialogChoice {
-                paths: vec![path],
-                filter_index,
-                checked,
-            })))
+            Ok(DialogAnswer::Choice(Some(FileDialogChoice::from_parts(vec![path], filter_index, checked))))
         }
         PanelResponse::Cancel => Ok(DialogAnswer::Saved(None)),
         PanelResponse::Aborted(code) => Err(super::FileDialogError(format!(

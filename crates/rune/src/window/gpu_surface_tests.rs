@@ -194,7 +194,7 @@ fn a_new_gpus_device_equals_the_old_one_but_its_key_differs() {
         rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default())).unwrap().0
     };
     let (old, new) = (device(), device());
-    assert!(old == new, "wgpu tells devices of separate instances apart by now: device equality may do");
+    assert_ne!(old, new, "direct rune-gpu devices carry distinct monotonic DeviceKeys");
     let format = rune_gpu::TextureFormat::Bgra8Unorm;
     let (old, new) = (crate::render::Renderer::new(&old, format), crate::render::Renderer::new(&new, format));
     assert_ne!(old.device_key(), new.device_key());

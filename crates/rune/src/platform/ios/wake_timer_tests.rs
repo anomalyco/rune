@@ -3,9 +3,9 @@ use std::time::Duration;
 use crate::machine::Attempt;
 
 use super::machine::{
-    self, Effect, Event, KEEP_LINK_WAKE_THRESHOLD_SECS, LinkState, State,
+    self, Effect, Event, LinkState, State, keep_link_wake_threshold_secs,
 };
-use super::pacing::{TargetPacer, TargetPhase};
+use super::pacing::{DEFAULT_REFRESH_PERIOD_SECS, TargetPacer, TargetPhase};
 use super::wake_timer::{
     MAX_WAKE_TIMER_SECS, remaining_wake_secs, wake_deadline_from, wake_delay_ns,
 };
@@ -78,10 +78,7 @@ fn wake_timer_draws_immediately_without_display_link_churn_when_settled() {
     assert_eq!(
         collect(
             &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.5),
-            },
+            Event::frame_done(false, Some(0.5)),
         ),
         vec![
             Effect::StopDisplayLink,
@@ -109,10 +106,7 @@ fn wake_timer_draws_immediately_without_display_link_churn_when_settled() {
     assert_eq!(
         collect(
             &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.5),
-            },
+            Event::frame_done(false, Some(0.5)),
         ),
         vec![Effect::ScheduleWakeAfter {
             attempt: Attempt(2),
@@ -132,10 +126,7 @@ fn wake_timer_draws_immediately_without_display_link_churn_when_settled() {
     assert!(
         collect(
             &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: None,
-            },
+            Event::frame_done(false, None),
         )
         .is_empty()
     );
@@ -149,10 +140,7 @@ fn wake_timer_starts_display_link_on_frame_done_when_motion_or_short_wake_starts
     let mut s = attached_state();
     let _ = collect(
         &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.5),
-        },
+        Event::frame_done(false, Some(0.5)),
     );
     assert_eq!(
         collect(&mut s, Event::WakeTimer(Attempt(1))),
@@ -164,25 +152,19 @@ fn wake_timer_starts_display_link_on_frame_done_when_motion_or_short_wake_starts
     assert_eq!(
         collect(
             &mut s,
-            Event::FrameDone {
-                animating: true,
-                wake_after_secs: None,
-            },
+            Event::frame_done(true, None),
         ),
         vec![Effect::StartDisplayLink]
     );
     assert_eq!(s.link, LinkState::Running);
     assert_eq!(s.wake_timer, None);
 
-    // An imminent wake (<= KEEP_LINK_WAKE_THRESHOLD_SECS) also starts CADisplayLink on FrameDone.
-    for delay in [0.008, KEEP_LINK_WAKE_THRESHOLD_SECS] {
+    // An imminent wake (<= keep_link_wake_threshold_secs(DEFAULT_REFRESH_PERIOD_SECS)) also starts CADisplayLink on FrameDone.
+    for delay in [0.008, keep_link_wake_threshold_secs(DEFAULT_REFRESH_PERIOD_SECS)] {
         let mut s = attached_state();
         let _ = collect(
             &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: Some(0.5),
-            },
+            Event::frame_done(false, Some(0.5)),
         );
         assert_eq!(
             collect(&mut s, Event::WakeTimer(Attempt(1))),
@@ -194,10 +176,7 @@ fn wake_timer_starts_display_link_on_frame_done_when_motion_or_short_wake_starts
         assert_eq!(
             collect(
                 &mut s,
-                Event::FrameDone {
-                    animating: false,
-                    wake_after_secs: Some(delay),
-                },
+                Event::frame_done(false, Some(delay)),
             ),
             vec![Effect::StartDisplayLink],
             "short wake {delay}s must start CADisplayLink after immediate wake draw"
@@ -257,10 +236,7 @@ fn zero_bounds_layout_disarms_wake_timer_and_latches_pending_wake() {
     let mut s = attached_state();
     let fx = collect(
         &mut s,
-        Event::FrameDone {
-            animating: false,
-            wake_after_secs: Some(0.5),
-        },
+        Event::frame_done(false, Some(0.5)),
     );
     let attempt = match fx.as_slice() {
         [Effect::StopDisplayLink, Effect::ScheduleWakeAfter { attempt, .. }] => *attempt,
@@ -315,10 +291,7 @@ fn zero_bounds_layout_blocks_wake_and_pref_reactivation_until_nonzero_layout() {
     assert_eq!(
         collect(
             &mut s,
-            Event::FrameDone {
-                animating: false,
-                wake_after_secs: None,
-            },
+            Event::frame_done(false, None),
         ),
         vec![Effect::StopDisplayLink]
     );
@@ -353,7 +326,7 @@ fn zero_bounds_layout_blocks_wake_and_pref_reactivation_until_nonzero_layout() {
 
     // A stray display-link tick while collapsed must not draw.
     assert!(
-        collect(&mut s, Event::DisplayLinkTick { target_timestamp: Some(1.0) }).is_empty()
+        collect(&mut s, Event::display_link_tick(Some(1.0))).is_empty()
     );
 
     // Restoring positive bounds makes the view drawable again and flushes pending_wake.
@@ -459,4 +432,190 @@ fn dispatch_wake_timer_fires_promptly_cancels_on_drop_and_survives_reentrant_rep
     assert_eq!(seq_rx.recv_timeout(Duration::from_secs(2)), Ok(1));
     assert_eq!(seq_rx.recv_timeout(Duration::from_secs(2)), Ok(2));
     assert!(slot.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+}
+
+#[test]
+fn promotion_120hz_pauses_display_link_for_30hz_and_60hz_wakes_even_after_slow_frames() {
+    let p120: f64 = 1.0 / 120.0;
+    let p60: f64 = 1.0 / 60.0;
+    let p30: f64 = 1.0 / 30.0;
+
+    // 30 Hz wakes across 10 ms, 26 ms, and 40 ms slow frames (even when remaining post-frame delay
+    // shrinks below the 120 Hz threshold or saturates at 0.0) must pause the 120 Hz display link
+    // and schedule the wake timer with the post-frame `wake_after_secs`.
+    for (cadence, render_secs) in [
+        (p30, 0.010),
+        (p30, 0.026),
+        (p30, 0.040),
+        (p60, 0.010),
+        (p60, 0.026),
+        (p60, 0.040),
+    ] {
+        let mut s = attached_state();
+        assert_eq!(
+            collect(
+                &mut s,
+                Event::DisplayLinkTick {
+                    target_timestamp: Some(10.0 + p120),
+                    refresh_period_secs: Some(p120),
+                },
+            ),
+            vec![Effect::DrawFrame { target_timestamp: Some(10.0 + p120) }]
+        );
+        assert!((s.refresh_period_secs - p120).abs() < 1e-12);
+
+        let remaining = f64::max(cadence - render_secs, 0.0);
+        let fx = collect(
+            &mut s,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(remaining),
+                wake_from_clock_secs: Some(cadence),
+            },
+        );
+        assert_eq!(
+            fx,
+            vec![
+                Effect::StopDisplayLink,
+                Effect::ScheduleWakeAfter {
+                    attempt: Attempt(1),
+                    secs: remaining,
+                },
+            ],
+            "cadence={cadence:.6}s with render={render_secs:.3}s must stop 120 Hz link and arm timer for {remaining:.6}s"
+        );
+        assert_eq!(s.link, LinkState::Stopped);
+        assert_eq!(s.wake_timer, Some(Attempt(1)));
+    }
+}
+
+#[test]
+fn display_link_stays_running_for_native_rate_wakes_jitter_and_imminent_deadlines() {
+    let p120 = 1.0 / 120.0;
+    let p60 = DEFAULT_REFRESH_PERIOD_SECS;
+
+    // 60 Hz wake on a 60 Hz display stays running (both default and after LPM drop from 120 Hz).
+    let mut s60 = attached_state();
+    let _ = collect(
+        &mut s60,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(20.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    let _ = collect(
+        &mut s60,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(20.0 + p120 + p60),
+            refresh_period_secs: Some(p60),
+        },
+    );
+    assert!((s60.refresh_period_secs - p60).abs() < 1e-12);
+    assert!(
+        collect(
+            &mut s60,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(p60 - 0.003),
+                wake_from_clock_secs: Some(p60),
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(s60.link, LinkState::Running);
+    assert_eq!(s60.wake_timer, None);
+
+    // 120 Hz wake + slight jitter up to 1.25x refresh stays running on 120 Hz ProMotion.
+    let mut s120 = attached_state();
+    let _ = collect(
+        &mut s120,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(30.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    let thresh_120 = keep_link_wake_threshold_secs(p120);
+    for span in [p120, p120 + 0.001, thresh_120] {
+        assert!(
+            collect(
+                &mut s120,
+                Event::FrameDone {
+                    animating: false,
+                    wake_after_secs: Some((span - 0.002).max(0.0)),
+                    wake_from_clock_secs: Some(span),
+                },
+            )
+            .is_empty(),
+            "120 Hz span {span:.6}s (<= {thresh_120:.6}s) must keep display link running"
+        );
+        assert_eq!(s120.link, LinkState::Running);
+        assert_eq!(s120.wake_timer, None);
+    }
+
+    // Late touch arriving near an earlier 500 ms deadline (only 6 ms left at the frame clock)
+    // keeps the 120 Hz display link running so the imminent deadline hits the next vsync.
+    assert!(
+        collect(
+            &mut s120,
+            Event::FrameDone {
+                animating: false,
+                wake_after_secs: Some(0.004),
+                wake_from_clock_secs: Some(0.006),
+            },
+        )
+        .is_empty()
+    );
+    assert_eq!(s120.link, LinkState::Running);
+    assert_eq!(s120.wake_timer, None);
+}
+
+#[test]
+fn detach_and_fallback_ticks_reset_refresh_period_to_60hz_default() {
+    let p120 = 1.0 / 120.0;
+    let p60 = DEFAULT_REFRESH_PERIOD_SECS;
+
+    // Window detach resets learned 120 Hz refresh period back to 60 Hz default.
+    let mut s = attached_state();
+    let _ = collect(
+        &mut s,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(40.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    assert!((s.refresh_period_secs - p120).abs() < 1e-12);
+    let _ = collect(&mut s, Event::WindowDetached);
+    assert!((s.refresh_period_secs - p60).abs() < 1e-12);
+
+    // Backgrounding also resets learned 120 Hz refresh period back to 60 Hz default.
+    let mut s_bg = attached_state();
+    let _ = collect(
+        &mut s_bg,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(50.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    assert!((s_bg.refresh_period_secs - p120).abs() < 1e-12);
+    let _ = collect(&mut s_bg, Event::Backgrounded);
+    assert!((s_bg.refresh_period_secs - p60).abs() < 1e-12);
+
+    // Fallback tick (`target_timestamp: None`) resets refresh period back to 60 Hz default.
+    let mut s_fb = attached_state();
+    let _ = collect(
+        &mut s_fb,
+        Event::DisplayLinkTick {
+            target_timestamp: Some(60.0 + p120),
+            refresh_period_secs: Some(p120),
+        },
+    );
+    assert!((s_fb.refresh_period_secs - p120).abs() < 1e-12);
+    let _ = collect(
+        &mut s_fb,
+        Event::DisplayLinkTick {
+            target_timestamp: None,
+            refresh_period_secs: None,
+        },
+    );
+    assert!((s_fb.refresh_period_secs - p60).abs() < 1e-12);
 }

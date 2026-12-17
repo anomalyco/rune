@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(windows, test))]
 use std::sync::{OnceLock, RwLock};
 
-use parley::Layout;
+use crate::BrokenParagraph;
 #[cfg(any(windows, test))]
 use super::blob::BlobBytes;
 #[cfg(any(windows, test))]
@@ -24,7 +24,6 @@ use skrifa::MetadataProvider;
 #[cfg(any(windows, test))]
 use skrifa::string::StringId;
 
-use crate::Ink;
 
 /// Lower and upper bounds applied to platform fallback scale factors.
 #[cfg(any(windows, test))]
@@ -60,6 +59,19 @@ fn blob_scales() -> &'static RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)
 pub(crate) fn sanitize_scale(scale: f32) -> Option<f32> {
     if scale.is_finite() && scale > 0.0 && (scale - 1.0).abs() > 1e-3 {
         Some(scale.clamp(MIN_SCALE, MAX_SCALE))
+    } else {
+        None
+    }
+}
+
+/// Returns the effective optical fallback scale for `family_name`, substituting `1.5` when
+/// DirectWrite reports its exact `1.0` unit sentinel for `Microsoft Himalaya`.
+#[cfg(any(windows, test))]
+pub(crate) fn effective_fallback_scale(family_name: &str, reported_scale: f32) -> Option<f32> {
+    if let Some(scale) = sanitize_scale(reported_scale) {
+        Some(scale)
+    } else if reported_scale == 1.0 && family_name.trim().eq_ignore_ascii_case("Microsoft Himalaya") {
+        Some(1.5)
     } else {
         None
     }
@@ -158,7 +170,7 @@ impl crate::TextSystem {
     #[cfg(not(any(windows, test)))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        _layout: &Layout<Ink>,
+        _layout: &BrokenParagraph,
         _text: &str,
         _layout_scale: f32,
         _base_family: rune_core::tok::Family,
@@ -182,7 +194,7 @@ impl crate::TextSystem {
     #[cfg(any(windows, test))]
     pub(crate) fn optical_scale_corrections(
         &mut self,
-        layout: &Layout<Ink>,
+        layout: &BrokenParagraph,
         text: &str,
         layout_scale: f32,
         base_family: rune_core::tok::Family,
@@ -205,11 +217,11 @@ impl crate::TextSystem {
                     continue;
                 }
                 let font = run.font();
-                let face = (font.data.id(), font.index);
+                let face = (font.blob.id(), font.index);
                 if last_unscaled_face == Some(face) {
                     continue;
                 }
-                let Some((factor, family_key)) = font_scale_and_family(&font.data, font.index) else {
+                let Some((factor, family_key)) = font_scale_and_family(&font.blob, font.index) else {
                     last_unscaled_face = Some(face);
                     continue;
                 };
@@ -313,14 +325,14 @@ impl crate::TextSystem {
         fn matches_list(
             collection: &FontCollection,
             aliases: &crate::fonts::aliases::FamilyAliases,
-            list: Vec<parley::FontFamilyName<'_>>,
+            list: Vec<crate::fonts::css::FontFamilyName<'_>>,
             family_key: &str,
         ) -> bool {
             list.into_iter().any(|f| match f {
-                parley::FontFamilyName::Named(name) => {
+                crate::fonts::css::FontFamilyName::Named(name) => {
                     matches_name(collection, aliases, name.as_ref(), family_key)
                 }
-                parley::FontFamilyName::Generic(_) => false,
+                crate::fonts::css::FontFamilyName::Generic(_) => false,
             })
         }
 

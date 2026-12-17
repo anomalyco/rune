@@ -2,7 +2,7 @@
 //! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
 
 use crate::frame::host_step::{FrameHost, Gate, StepInfo};
-use crate::window::{Presented, RestEvent};
+use crate::window::{Presented, rest};
 
 use super::WebFrameHost;
 use super::super::gpu::Draw;
@@ -18,7 +18,16 @@ use super::super::web_math::{
 impl WebFrameHost<'_> {
     pub(super) fn quiet_gate(&mut self) -> Gate {
         let kind = self.r.draw.kind();
-        if matches!(web_math::web_frame_gate(self.r.suspended, kind, false), Gate::Skip) {
+        if matches!(web_math::web_frame_gate(false, kind, false), Gate::Skip) {
+            return Gate::Skip;
+        }
+        if self.r.suspended || (!self.r.presented && self.r.is_covered_now()) {
+            if !self.r.presented {
+                let (_, should_end) = self.r.on_covered_frame_skipped(self.window, false);
+                if should_end {
+                    self.should_end = true;
+                }
+            }
             return Gate::Skip;
         }
         let touch = self.r.frame_touch.take();
@@ -127,7 +136,7 @@ impl WebFrameHost<'_> {
         let wants_frame = {
             let rt = self.r.app.rt();
             web_math::handover_machine::web_wants_frame(
-                info.animating,
+                info.animating || rt.tooltip_fading() || rt.text.has_retired_paragraphs(),
                 rt.has_pending_input(),
                 rt.live_pending(),
                 comp_animating,
@@ -148,8 +157,11 @@ impl WebFrameHost<'_> {
         if active {
             Presented::clear_valid(&mut self.r.last_presented);
             self.r.frame_cap.note_unchanged_active(now);
-            let mut rest_redraw = self.r.step_rest(RestEvent::Woke { now });
-            rest_redraw |= self.r.step_rest(RestEvent::Drew { now, low: false });
+            let rest_now = crate::time::now().max(now);
+            let mut rest_redraw = false;
+            for event in rest::after_draw_events(rest_now, false) {
+                rest_redraw |= self.r.step_rest(event);
+            }
             let urgent_now = urgent_redraw
                 || self.r.app.rt_mut().take_urgent_frame()
                 || self.r.app.rt().has_pending_frame_captures()
@@ -197,7 +209,7 @@ impl WebFrameHost<'_> {
             let compositor_draws_own = self.r.app.compositor_draws_own();
             match classify_web_presented_record(WebPresentedRecordInput {
                 drawn: self.drawn,
-                animating: info.animating,
+                animating: info.animating || rt.tooltip_fading(),
                 text_fill_only_animating: rt.text_fill_only_animating(),
                 in_canvas_animating: self.in_canvas_animating,
                 in_canvas_visible: self.r.in_canvas.manager.has_visible(),

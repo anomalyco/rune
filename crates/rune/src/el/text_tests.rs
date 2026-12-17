@@ -177,7 +177,7 @@ fn a_template_that_takes_new_words_commits_without_slicing_the_old_isolate() {
 fn single_line_input_enables_flex_shrink_and_zero_min_width_without_clobbering_overrides() {
     use crate::runtime::Node;
     use crate::{TextEdit, TextStyle, text_input};
-    use rune_taffy::prelude::length;
+    use rune_layout::prelude::length;
 
     let edit = TextEdit::new("hello");
     let style = TextStyle::new(14.0, 400.0);

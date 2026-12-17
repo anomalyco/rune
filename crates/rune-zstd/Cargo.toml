@@ -1,0 +1,15 @@
+[package]
+name = "rune-zstd"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency, pure-Rust #![no_std] RFC 8878 Zstandard compression, decompression, and xxHash64."
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[lints]
+workspace = true

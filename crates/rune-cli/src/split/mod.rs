@@ -21,6 +21,8 @@ pub mod reloc;
 mod reachability_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod variant_tests;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,8 +34,9 @@ use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
 use crate::split::emit::{emit_module_with_names, stamp_build_id};
 use crate::split::graph::build_split_plan;
 use crate::split::manifest::{
-    ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id,
-    finalize_manifest_dir, measure_brotli_bytes, resolve_manifest_path,
+    ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id_with_tag,
+    finalize_manifest_dir_with_tag, format_chunk_filename, measure_brotli_bytes,
+    resolve_manifest_path, validate_chunk_tag,
 };
 use crate::split::reloc::parse_wasm_module;
 
@@ -41,13 +44,14 @@ use crate::split::reloc::parse_wasm_module;
 pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into main, shared, and feature chunks.
 
 Usage:
-  rune split <input.wasm> --out-dir <dir> [--pre-opt] [--manifest <path>]
-  rune split --finalize-manifest <dir> [--manifest <path>]
+  rune split <input.wasm> --out-dir <dir> [--pre-opt] [--manifest <path>] [--chunk-tag <tag>]
+  rune split --finalize-manifest <dir> [--manifest <path>] [--chunk-tag <tag>]
 
 Options:
   -o, --out-dir <dir>         Output directory for emitted .wasm files and manifest
   --pre-opt                   Emit pre-optimization chunks and manifest before `wasm-opt`
   --manifest <path>           Override manifest path (default: <out-dir>/split-manifest.json)
+  --chunk-tag <tag>           Tag chunk filenames as <name>.<tag>.<hash12>.wasm ([a-z0-9][a-z0-9_-]*)
   --finalize-manifest <dir>   Re-hash post-opt chunks in <dir>, re-stamp `main.wasm` build ID, and rewrite manifest
   -h, --help                  Show this help message
 ";
@@ -60,8 +64,18 @@ pub enum SplitMode {
         out_dir: PathBuf,
         pre_opt: bool,
     },
+    SplitTagged {
+        input: PathBuf,
+        out_dir: PathBuf,
+        pre_opt: bool,
+        chunk_tag: String,
+    },
     FinalizeManifest {
         dir: PathBuf,
+    },
+    FinalizeManifestTagged {
+        dir: PathBuf,
+        chunk_tag: String,
     },
 }
 
@@ -72,11 +86,22 @@ pub struct SplitArgs {
     pub manifest: Option<PathBuf>,
 }
 
+impl SplitArgs {
+    /// Returns the optional `--chunk-tag` configured on this split command.
+    pub fn chunk_tag(&self) -> Option<&str> {
+        match &self.mode {
+            SplitMode::Split { .. } | SplitMode::FinalizeManifest { .. } => None,
+            SplitMode::SplitTagged { chunk_tag, .. }
+            | SplitMode::FinalizeManifestTagged { chunk_tag, .. } => Some(chunk_tag.as_str()),
+        }
+    }
+}
+
 /// In-memory output of splitting a WebAssembly module.
 #[derive(Debug, Clone)]
 pub struct SplitOutput {
     pub manifest: SplitManifest,
-    /// Filename (e.g. `main.wasm`, `shared.<hash12>.wasm`, `<slug>.<hash12>.wasm`) -> wasm bytes.
+    /// Filename (e.g. `main.wasm`, `shared[.<tag>].<hash12>.wasm`, `<slug>[.<tag>].<hash12>.wasm`) -> wasm bytes.
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
@@ -84,7 +109,8 @@ pub struct SplitOutput {
 pub fn run(args: &SplitArgs) -> Result<(), CliError> {
     match &args.mode {
         SplitMode::Split { input, out_dir, pre_opt } => {
-            let manifest = split_wasm_file(input, out_dir, *pre_opt, args.manifest.as_deref())?;
+            let manifest =
+                split_wasm_file_with_tag(input, out_dir, *pre_opt, args.manifest.as_deref(), None)?;
             println!(
                 "split {} -> {} (build_id={}, chunks={}{})",
                 input.display(),
@@ -95,12 +121,47 @@ pub fn run(args: &SplitArgs) -> Result<(), CliError> {
             );
             Ok(())
         }
+        SplitMode::SplitTagged { input, out_dir, pre_opt, chunk_tag } => {
+            let manifest = split_wasm_file_with_tag(
+                input,
+                out_dir,
+                *pre_opt,
+                args.manifest.as_deref(),
+                Some(chunk_tag.as_str()),
+            )?;
+            println!(
+                "split {} -> {} (build_id={}, tag={}, chunks={}{})",
+                input.display(),
+                out_dir.display(),
+                manifest.build_id,
+                chunk_tag,
+                manifest.chunks.len(),
+                if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
         SplitMode::FinalizeManifest { dir } => {
-            let manifest = finalize_manifest_dir(dir, args.manifest.as_deref())?;
+            let manifest = finalize_manifest_dir_with_tag(dir, args.manifest.as_deref(), None)?;
             println!(
                 "finalized {} (build_id={}, chunks={}{})",
                 dir.display(),
                 manifest.build_id,
+                manifest.chunks.len(),
+                if manifest.shared.is_some() { ", shared=yes" } else { "" },
+            );
+            Ok(())
+        }
+        SplitMode::FinalizeManifestTagged { dir, chunk_tag } => {
+            let manifest = finalize_manifest_dir_with_tag(
+                dir,
+                args.manifest.as_deref(),
+                Some(chunk_tag.as_str()),
+            )?;
+            println!(
+                "finalized {} (build_id={}, tag={}, chunks={}{})",
+                dir.display(),
+                manifest.build_id,
+                chunk_tag,
                 manifest.chunks.len(),
                 if manifest.shared.is_some() { ", shared=yes" } else { "" },
             );
@@ -112,6 +173,20 @@ pub fn run(args: &SplitArgs) -> Result<(), CliError> {
 /// Splits an in-memory WebAssembly module into `main.wasm`, optional `shared.<hash12>.wasm`,
 /// `<logical>.<hash12>.wasm` chunks, and a [`SplitManifest`].
 pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliError> {
+    split_wasm_bytes_with_tag(bytes, pre_opt, None)
+}
+
+/// Splits an in-memory WebAssembly module with an optional variant `chunk_tag` (emitting
+/// `shared.<tag>.<hash12>.wasm` and `<logical>.<tag>.<hash12>.wasm` and folding `tag` into
+/// `build_id`).
+pub fn split_wasm_bytes_with_tag(
+    bytes: &[u8],
+    pre_opt: bool,
+    chunk_tag: Option<&str>,
+) -> Result<SplitOutput, CliError> {
+    if let Some(tag) = chunk_tag {
+        validate_chunk_tag(tag)?;
+    }
     let parsed = parse_wasm_module(bytes)?;
     let plan = build_split_plan(&parsed)?;
 
@@ -123,7 +198,7 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
         Some(shared_plan) => {
             let bytes = emit_module_with_names(&parsed, shared_plan, pre_opt)?;
             let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
-            let file = format!("{SHARED_CHUNK_NAME}.{}.wasm", &hash[..12]);
+            let file = format_chunk_filename(SHARED_CHUNK_NAME, &hash, chunk_tag);
             Some((shared_plan, bytes, hash, file))
         }
         None => None,
@@ -133,11 +208,11 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
     for chunk_plan in &plan.chunks {
         let bytes = emit_module_with_names(&parsed, chunk_plan, pre_opt)?;
         let hash = chunk_hash_hex(&chunk_plan.name, &bytes);
-        let file = format!("{}.{}.wasm", chunk_plan.name, &hash[..12]);
+        let file = format_chunk_filename(&chunk_plan.name, &hash, chunk_tag);
         chunks_emitted.push((chunk_plan, bytes, hash, file));
     }
 
-    // 2. Compute unified 16-hex-char `rune_build_id` from all output module hashes.
+    // 2. Compute unified 16-hex-char `rune_build_id` from all output module hashes (+ optional tag).
     let mut hash_inputs: Vec<(&str, &str)> = Vec::new();
     hash_inputs.push((MAIN_MODULE_NAME, main_hash.as_str()));
     if let Some((_, _, ref sh, _)) = shared_emitted {
@@ -146,7 +221,7 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
     for (chunk_plan, _, hash, _) in &chunks_emitted {
         hash_inputs.push((chunk_plan.name.as_str(), hash.as_str()));
     }
-    let build_id = compute_build_id(&hash_inputs);
+    let build_id = compute_build_id_with_tag(&hash_inputs, chunk_tag);
 
     // 3. Stamp `rune_build_id` into `main.wasm` ONLY; keep chunks strictly content-addressed.
     let mut files = BTreeMap::new();
@@ -194,6 +269,7 @@ pub fn split_wasm_bytes(bytes: &[u8], pre_opt: bool) -> Result<SplitOutput, CliE
 
     let manifest = SplitManifest {
         build_id,
+        chunk_tag: chunk_tag.map(str::to_string),
         main: main_artifact,
         shared: shared_artifact,
         chunks: chunk_artifacts,
@@ -208,13 +284,25 @@ pub fn split_wasm_file(
     pre_opt: bool,
     manifest_override: Option<&Path>,
 ) -> Result<SplitManifest, CliError> {
+    split_wasm_file_with_tag(input, out_dir, pre_opt, manifest_override, None)
+}
+
+/// Reads `input`, splits it with an optional variant `chunk_tag`, and writes all `.wasm` files
+/// and the JSON manifest to `out_dir`.
+pub fn split_wasm_file_with_tag(
+    input: &Path,
+    out_dir: &Path,
+    pre_opt: bool,
+    manifest_override: Option<&Path>,
+    chunk_tag: Option<&str>,
+) -> Result<SplitManifest, CliError> {
     let bytes = fs::read(input).map_err(|err| {
         error_fmt(format_args!(
             "failed to read input wasm {}: {err}",
             input.display()
         ))
     })?;
-    let output = split_wasm_bytes(&bytes, pre_opt)?;
+    let output = split_wasm_bytes_with_tag(&bytes, pre_opt, chunk_tag)?;
 
     fs::create_dir_all(out_dir).map_err(|err| {
         error_fmt(format_args!(

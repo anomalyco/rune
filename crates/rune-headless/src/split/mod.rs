@@ -393,7 +393,7 @@ pub fn clear_calls() {
 /// Returns `true` if `name` has been invoked at least once since the last [`scope`], [`reset`],
 /// or [`clear_calls`].
 pub fn called(name: &str) -> bool {
-    CONTROLLER.with(|cell| cell.borrow().calls.iter().any(|&entry| entry == name))
+    CONTROLLER.with(|cell| cell.borrow().calls.contains(&name))
 }
 
 /// Returns how many times `name` has been invoked since the last [`scope`], [`reset`], or

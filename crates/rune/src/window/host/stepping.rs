@@ -81,7 +81,7 @@ pub(in crate::window) fn take_clamped_frame_request(
     app_min: Option<(f32, f32)>,
 ) -> Option<(crate::window::frame::FrameRequest, (f32, f32))> {
     if let Some(limits) = rt.host.window_size_limits.take() {
-        limits.apply_to_options(options);
+        crate::window::spec::limits::apply_to_options(limits, options);
     }
     if let Some(ratio) = rt.host.window_aspect_ratio.take() {
         *aspect_ratio = ratio;
@@ -161,7 +161,7 @@ impl Host {
         }
         self.native_handle.native.ready.store(true, Ordering::Release);
         self.shared.set_window_error(None);
-        crate::tooling::perf_warn::launch::first_frame();
+        super::tooling_hooks::launch_first_frame();
         w.first_frame.notify();
         if w.first_frame.take_ready() { self.ready_owed(); }
         if reveal {
@@ -296,13 +296,20 @@ impl Host {
         }
     }
 
-    /// Wayland: lazily binds `zwp_primary_selection_device_manager_v1` on winit's `wl_display`
-    /// once after frame 1 (zero work before frame 1).
+    /// Wayland: marks the window's `wl_display` ready on the UI thread after frame 1 (zero work
+    /// before frame 1) and binds `zwp_primary_selection_device_manager_v1` / the shared focused
+    /// clipboard `wl_data_device` when selection or clipboard hooks are already registered.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     fn wayland_primary_selection_ready(&mut self) {
         if !self.wayland { return; }
-        if let Some(w) = &self.win {
+        let Some(w) = &self.win else { return };
+        if let Some(ptr) = winit::platform::wayland::WindowExtWayland::wayland_display_ptr(w.window.as_ref()) {
+            crate::platform::wayland::teardown::mark_display_ready(ptr.as_ptr().addr());
+        }
+        if crate::runtime::hooks::selection_registered() {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
+        }
+        if crate::clipboard::clipboard_hook_registered() {
             crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }
@@ -520,6 +527,8 @@ impl Host {
     }
 
     pub(in crate::window) fn apply_placement(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        self.revoke_metal_pose_lease();
         let (Some(request), Some(w)) = (&self.placement, &self.win) else { return };
         if is_wayland(event_loop) { return; }
         #[cfg(target_os = "macos")]
@@ -586,8 +595,14 @@ impl Host {
         self.apply_tx_resize_anchor();
         self.apply_tx_size_limits();
         self.apply_tx_aspect_ratio();
-        if !painting && let Some(action) = self.app.rt_mut().take_titlebar_action() && let Some(w) = self.win.as_ref() {
-            w.run_titlebar_action(self.app.rt_mut(), action);
+        if !painting
+            && let Some(action) = self.app.rt_mut().take_titlebar_action()
+            && let Some(w) = self.win.as_mut()
+            && w.run_titlebar_action(self.app.rt_mut(), action)
+            && super::events::finish_host_titlebar_action(&mut *self.app, action)
+        {
+            let focused = w.window.has_focus();
+            w.apply_cursor_core(self.app.rt(), focused);
         }
         self.start_pending_drag_out();
         let Some((request, min)) = take_clamped_frame_request(
@@ -611,10 +626,8 @@ impl Host {
             self.logical_position = Some((f64::from(x), f64::from(y)));
             self.reopen.clear_position();
         }
-        if let Some(edge) = request.resize_drag
-            && self.win.as_ref().is_some_and(|w| w.drag_resize_window(edge))
-        {
-            self.app.rt_mut().cancel_pointer();
+        if let Some(edge) = request.resize_drag && let Some(w) = self.win.as_mut() && w.drag_resize_window(edge) {
+            super::events::finish_os_grab(&mut *self.app, w);
         }
         if !request.has_frame_change() {
             return false;
@@ -641,6 +654,7 @@ impl Host {
     /// surface size changed.
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn sync_surface_size(&mut self) -> bool {
+        self.revoke_metal_pose_lease();
         let Some(w) = self.win.as_mut() else { return false };
         let gpu = self.gpu.as_ref().map(|(gpu, _)| &**gpu);
         let size = w.window.inner_size();

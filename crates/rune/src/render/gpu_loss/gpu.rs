@@ -59,8 +59,7 @@ impl Gpu {
             removal,
             lease,
             device_key,
-            #[cfg(not(target_arch = "wasm32"))]
-            encoder_poll_counter: std::sync::atomic::AtomicU32::new(0),
+            policy_epoch: crate::gpu::selector::policy_epoch(),
         }
     }
 
@@ -76,13 +75,6 @@ impl Gpu {
     #[inline]
     pub(crate) fn vendor(&self) -> u32 {
         self.vendor
-    }
-
-    /// Per-device monotonic frame counter for periodic encoder polling (`EncoderPoll::Periodic`).
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub(crate) fn encoder_poll_counter(&self) -> &std::sync::atomic::AtomicU32 {
-        &self.encoder_poll_counter
     }
 
     /// Installs Rune's uncaptured-error logger on a device that draws surfaces, at most once.

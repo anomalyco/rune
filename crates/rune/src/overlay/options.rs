@@ -462,6 +462,8 @@ pub struct OverlaySpec<T: 'static> {
     pub(crate) animate_reveal: bool,
     pub(crate) suspend_during_file_dialog: bool,
     pub(crate) release_after: Option<std::time::Duration>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) rest_after: std::time::Duration,
     pub(crate) renderer: crate::RendererKind,
     pub(crate) pointer_edge: PointerEdgePolicy,
     pub(crate) sizing: crate::ContentSizing,
@@ -722,6 +724,7 @@ pub(crate) fn contains(rect: [f32; 4], x: f32, y: f32) -> bool {
 }
 
 /// Bounds and pointer share one native coordinate space. Never rescale desktop origins.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn choose_display(bounds: &[[f64; 4]], primary: Option<usize>, requested: Option<usize>, pointer: Option<(f64, f64)>) -> Option<usize> {
     requested.filter(|i| *i < bounds.len()).or_else(|| pointer.and_then(|(x, y)| {
         bounds.iter().position(|r| x >= r[0] && y >= r[1] && x < r[2] && y < r[3])

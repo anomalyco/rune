@@ -15,9 +15,10 @@ use super::widths::{
     CacheEpoch, FALLBACK_CONTENT_WIDTH, StripNaturalCache, apply_shrink_ratio, clamp_tab_width, intrinsic_shrink_ratio,
     mean_unpinned_width, scroll_bounds, shrink_intrinsic_bounds,
 };
-use super::band::{band, landing_slot, wrap_vertical_scrims};
+use super::band::{band, landing_slot, resolve_rtl_x, vertical_content_height, wrap_horizontal_scroll, wrap_vertical_scroll};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
-use crate::{IconButton, Kit, ScrollOverflow, Spinner};
+use crate::containers::table::ViewportScrollBar;
+use crate::{IconButton, Kit, Spinner};
 
 pub(super) type Wrap<'a> = Box<dyn FnOnce(El, TabDensity) -> El + 'a>;
 pub(super) type Build<'a> = Box<dyn FnMut(usize) -> TabItemCore<'a> + 'a>;
@@ -38,15 +39,24 @@ pub(super) struct TabBindCtx<'a> {
     pub auto: &'a Rc<auto_scroll::View>,
 }
 
+pub(super) struct ListKeyCtx {
+    pub ids: Vec<String>,
+    pub partitions: Vec<(usize, usize)>,
+    pub vertical: bool,
+    pub scroll_key: String,
+}
+
 pub(super) trait TabBind {
     fn has_close(&self) -> bool;
     fn has_access(&self) -> bool;
     fn bind_root_hover(&self, root: El) -> El;
     fn bind_incoming_dwell(&self, sentinel: El) -> El;
+    fn bind_reconcile_drag(&self, sentinel: El, auto: &Rc<auto_scroll::View>) -> El;
     fn bind_torn_anchor(&self, place: El) -> El;
     fn bind_close_button(&self, button: IconButton, id: String, lock: f32, ratio_lock: Option<f32>) -> IconButton;
     fn bind_tab(&self, slot: El, ctx: TabBindCtx<'_>) -> El;
     fn bind_group_header(&self, header: El, ctx: GroupBindCtx<'_>) -> El;
+    fn bind_list_key(&self, list: El, ctx: ListKeyCtx) -> El;
 }
 
 pub(super) struct TabItemCore<'a> {
@@ -108,6 +118,7 @@ pub(super) struct Strip {
     pub separator: Color,
     pub gap: f32,
     pub row_height: f32,
+    pub tab_radius: f32,
     pub two_line_height: f32,
     pub link_inset: f32,
     pub count: usize,
@@ -194,6 +205,9 @@ pub(super) struct TabStripCore<'a> {
     pub pinned_tab_width: Option<f32>,
     pub gap: Option<f32>,
     pub row_height: Option<f32>,
+    pub tab_radius: Option<f32>,
+    pub scroll_bar: ViewportScrollBar,
+    pub keyboard_reorder: bool,
     pub select_on_drag_start: Option<bool>,
     pub tear: Option<TearOutSpec>,
     pub allow_drop_onto: bool,
@@ -238,6 +252,9 @@ impl<'a> TabStripCore<'a> {
             pinned_tab_width: None,
             gap: None,
             row_height: None,
+            tab_radius: None,
+            scroll_bar: ViewportScrollBar::None,
+            keyboard_reorder: true,
             select_on_drag_start: None,
             tear: None,
             allow_drop_onto: false,
@@ -361,6 +378,9 @@ impl<'a> TabStripCore<'a> {
             room[b.before] += pad[0] + b.length + pad[1];
         }
         let prepared = PreparedGroups::prepare(std::mem::take(&mut self.groups), &slots, pinned, gap, vertical, &broken);
+        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
+        let snap_partitions: Vec<(usize, usize)> = (0..count).map(|i| { let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers); (r.start, r.end) }).collect();
+        let stale_drag = drag.reconcile_slots(&slots, &prepared, &snap_partitions, &broken, pinned);
         for (r, hr) in room.iter_mut().zip(&prepared.header_room) {
             *r += *hr;
         }
@@ -436,10 +456,11 @@ impl<'a> TabStripCore<'a> {
         let (resolved, pitches, dwell_anim) = if let Some(point) = drag.incoming() {
             // Evaluate drop-onto middle bands and drop midpoints against resting (N-tab) pitches
             // so shrinking N tabs to N+1 slots never shifts hit boundaries under the pointer.
+            let rtl_x = resolve_rtl_x(&list_key, &scroll_key, vertical, &auto);
             let resting = compute_widths(false, &drag);
             let resting_pitches = pitches_for(&resting);
             let candidate = if lazy_banded {
-                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical).and_then(|ci| {
+                resolve_incoming_band_index(&resting_pitches, &room, gap, point, &auto, vertical, rtl_x).and_then(|ci| {
                     let item = build(ci);
                     let ok = item.allow_drop_onto.unwrap_or(strip_drop_onto);
                     snap_allow[ci] = ok;
@@ -448,14 +469,14 @@ impl<'a> TabStripCore<'a> {
                 })
             } else {
                 any_drop_onto
-                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical))
+                    .then(|| resolve_incoming_drop_onto(&resting_pitches, &room, gap, &snap_allow, point, &auto, vertical, rtl_x))
                     .flatten()
             };
             let step = step_incoming_dwell(&mut drag, candidate, self.drop_onto_dwell, &auto);
             if step.latched {
                 (resting, resting_pitches, step.dwell_anim)
             } else {
-                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical);
+                let slot = landing_slot(&resting_pitches, &room, pinned, point, &auto, vertical, rtl_x);
                 landing = Some(slot);
                 let opened = compute_widths(true, &drag);
                 let opened_pitches = pitches_for(&opened);
@@ -490,6 +511,7 @@ impl<'a> TabStripCore<'a> {
             separator: if k.dark { k.c.layer_02 } else { k.c.layer_03 },
             gap,
             row_height,
+            tab_radius: self.tab_radius.unwrap_or_else(|| k.tab_strip_metrics().radius),
             two_line_height,
             link_inset: 8.0,
             count,
@@ -521,7 +543,7 @@ impl<'a> TabStripCore<'a> {
         let shown = (count > BAND_PAST).then(|| {
             let along = if vertical { (row_height + gap) * 6.0 } else { (representative_w + gap) * 4.0 };
             let fallback = if vertical { 1200.0 } else { self.viewport.unwrap_or(2000.0) };
-            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, auto_scroll::reported_rtl(&st.auto), along.max(64.0), fallback);
+            let (lo, hi) = band(&st.list_key, &st.scroll_key, vertical, &st.auto, along.max(64.0), fallback);
             let mut start = 0.0;
             let mut built: Vec<bool> = pitches
                 .iter()
@@ -563,7 +585,7 @@ impl<'a> TabStripCore<'a> {
         let mut run: Option<(usize, f32)> = None;
         let space = |tabs: &mut Vec<El>, run: &mut Option<(usize, f32)>, end: usize| {
             let Some((from, len)) = run.take() else { return };
-            let el = el().key(format!("{}-unbuilt-{from}", st.list_key)).a11y_hidden();
+            let el = el().key(format!("{}-unbuilt-{from}", st.list_key)).transition(Transition::none()).a11y_hidden();
             tabs.push(if vertical {
                 // A row reaches half the gap past each neighbour, but the first and last don't.
                 let ends = (if from == 0 { gap / 2.0 } else { 0.0 }) + (if end == count { gap / 2.0 } else { 0.0 });
@@ -574,6 +596,7 @@ impl<'a> TabStripCore<'a> {
             });
         };
         let group_colors: Vec<Option<Color>> = prepared.groups.iter().map(|g| g.color).collect();
+        let snap_groups = group_layout.snapshots();
         let mut group_starts = vec![false; count + 1];
         for g in &prepared.groups {
             group_starts[g.range.start] = true;
@@ -616,13 +639,6 @@ impl<'a> TabStripCore<'a> {
                 *prev_was_tab = false;
             }
         };
-        let barriers: Vec<bool> = (0..=count).map(|j| broken[j] || prepared.boundaries[j]).collect();
-        let snap_partitions: Vec<(usize, usize)> = (0..count)
-            .map(|i| {
-                let r = rune_headless::tab_strip::partition_bounds(i, count, pinned, slots[i].pinned, &barriers);
-                (r.start, r.end)
-            })
-            .collect();
         for i in 0..count {
             if broken[i] || group_starts[i] {
                 space(&mut tabs, &mut run, i);
@@ -702,6 +718,7 @@ impl<'a> TabStripCore<'a> {
                 active: quiet(i),
                 separator: !vertical && prev_was_tab && !quiet(i) && prev_visible_tab.is_some_and(|p| !quiet(p)),
                 reach,
+                virtual_band: shown.is_some(),
             };
             let (tab, ghost) = tab::build(item, at, prev_visible_tab.map(|p| slots[p].id.as_ref()), &st, bind, k);
             if let Some(ghost) = ghost {
@@ -716,13 +733,13 @@ impl<'a> TabStripCore<'a> {
             prev_visible_tab = Some(i);
             prev_was_tab = true;
         }
-        auto_scroll::set_drop_onto_snapshot(&st.auto, auto_scroll::DropOntoSnapshot {
+        let kbd_ctx = self.keyboard_reorder.then(|| ListKeyCtx {
             ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
-            allow: snap_allow,
-            partitions: snap_partitions,
-            pinned: slots.iter().map(|s| s.pinned).collect(),
-            hidden: prepared.hidden,
+            partitions: snap_partitions.clone(),
+            vertical,
+            scroll_key: st.scroll_key.clone(),
         });
+        auto_scroll::publish_strip_snapshot(&st.auto, &slots, snap_allow, snap_partitions, prepared.hidden, snap_groups, pinned, self.tear.is_some_and(|t| t.lone));
         space(&mut tabs, &mut run, count);
         place_breaks(&mut tabs, count, &mut prev_was_tab);
         place_groups(&mut tabs, count, &mut prev_was_tab, &mut group_ghost_header);
@@ -737,39 +754,24 @@ impl<'a> TabStripCore<'a> {
             let child = at_child.get(slot).copied().flatten().unwrap_or(tabs.len());
             tabs.insert(child, place);
         }
-        let dwell_sentinel = bind.has_access().then(|| {
-            let sentinel = auto_scroll::watch_dwell(
-                el().key([st.list_key.as_str(), "-incoming-dwell"].concat())
-                    .absolute(0.0, 0.0)
-                    .size(1.0, 1.0)
-                    .transition(Transition::none())
-                    .a11y_hidden()
-                    .inert(),
-                &st.auto,
-                dwell_anim,
-            );
-            bind.bind_incoming_dwell(sentinel)
-        });
+        let dwell_sentinel = bind.has_access().then(|| bind.bind_incoming_dwell(auto_scroll::watch_dwell(&st.list_key, &st.auto, dwell_anim)));
+        let reconcile_sentinel = (stale_drag && bind.has_access()).then(|| bind.bind_reconcile_drag(auto_scroll::reconcile_sentinel(&st.list_key), &st.auto));
         let fade = overflow.fade();
+        let bar_style = self.scroll_bar.resolve(k);
         let root = if vertical {
             let list = rune_headless::tab_strip::aria_tab_list(col().key(st.list_key.clone()), self.label, None).w_full().pb(fade).children(tabs);
-            let scroll = col()
-                .key(st.scroll_key.clone())
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_margin(fade)
-                .child(list);
-            let scroll = wrap_vertical_scrims(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base);
-            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel)
+            let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
+            let basis = vertical_content_height(&pitches, &room, gap, st.drag.gap().map_or(0.0, |(_, p)| p), fade);
+            let scroll = col().key(st.scroll_key.clone()).w_full().grow(1.0).flex_basis(basis).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_margin(fade).child(list);
+            let scroll = wrap_vertical_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, fade, st.base, bar_style);
+            col().key(self.key).w_full().grow(1.0).min_h(0.0).child(scroll).children(self.trailing).children(dwell_sentinel).children(reconcile_sentinel)
         } else {
             let list = rune_headless::tab_strip::aria_tab_list(row().key(st.list_key.clone()), self.label, None).gap(gap).center_y().children(tabs);
+            let list = match kbd_ctx { Some(ctx) => bind.bind_list_key(list, ctx), None => list };
             let scroll = row().key(st.scroll_key.clone()).h(st.row_height).shrink().min_w(0.0).scroll_x().scroll_x_wheel(self.scroll_x_wheel).scroll_fade(ScrollFade::strength(fade).linear().full_at(0.1)).scroll_margin(fade).child(list);
-            let scroll = auto_scroll::watch(scroll, &st.auto);
-            let scroll = if self.chevrons { ScrollOverflow::new(st.scroll_key.clone(), scroll).fill(st.base).build(k).h(st.row_height).shrink().min_w(0.0) } else { scroll };
+            let scroll = wrap_horizontal_scroll(auto_scroll::watch(scroll, &st.auto), &st.scroll_key, st.row_height, st.base, self.chevrons, bar_style, k);
             // It grows into the space it's given, so its width is what the tabs may share.
-            row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel)
+            row().key(self.key).h(st.row_height).max_h(st.row_height).grow(1.0).shrink().min_w(0.0).gap(gap).center_y().child(scroll).children(self.trailing).children(dwell_sentinel).children(reconcile_sentinel)
         };
         bind.bind_root_hover(root)
     }

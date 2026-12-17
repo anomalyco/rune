@@ -11,10 +11,18 @@ impl Parser {
     /// Where an edge meets composite `cid`: it enters at the first state of each region and leaves
     /// from the last, the first region's being the one drawn.
     pub(super) fn composite_ends(&self, cid: usize, leaving: bool) -> Vec<usize> {
+        self.composite_ends_with(cid, leaving, &[])
+    }
+
+    fn composite_ends_with(&self, cid: usize, leaving: bool, skip: &[bool]) -> Vec<usize> {
         let regions: Vec<usize> = (0..self.d.composites.len()).filter(|&r| self.d.composites[r].region && self.d.composites[r].parent == Some(cid)).collect();
         let scopes = if regions.is_empty() { vec![cid] } else { regions };
         let pick = |scope: usize| {
-            let mut members = (0..self.d.states.len()).filter(|&i| self.d.states[i].kind != StateKind::Note && self.within(self.d.states[i].cluster, scope));
+            let mut members = (0..self.d.states.len()).filter(|&i| {
+                !skip.get(i).copied().unwrap_or(false)
+                    && self.d.states[i].kind != StateKind::Note
+                    && self.within(self.d.states[i].cluster, scope)
+            });
             if leaving { members.rfind(|&i| self.d.states[i].kind != StateKind::Start) } else { members.next() }
         };
         scopes.into_iter().filter_map(pick).collect()
@@ -23,14 +31,47 @@ impl Parser {
     /// A state named before its composite was declared (`[*] --> Busy`, then `state Busy {`) is
     /// that composite: its edges move onto the composite as if named after it, and it goes.
     pub(super) fn resolve_composites(&mut self) {
-        let mut moves: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
-        for (id, &cid) in &self.composite_ids {
-            let Some(&at) = self.ids.get(id) else { continue };
-            if self.within(self.d.states[at].cluster, cid) {
-                continue;
+        let candidates: Vec<(usize, usize)> = self
+            .composite_ids
+            .iter()
+            .filter_map(|(id, &cid)| {
+                let &at = self.ids.get(id)?;
+                (!self.within(self.d.states[at].cluster, cid)).then_some((cid, at))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        // A dense mask of candidate placeholders; simultaneously unmark any whose composite would
+        // be left without a kept entry or exit so no edge redirects to a removed state.
+        let mut gone = vec![false; self.d.states.len()];
+        for &(_, at) in &candidates {
+            gone[at] = true;
+        }
+        loop {
+            let clear: Vec<usize> = candidates
+                .iter()
+                .filter_map(|&(cid, at)| {
+                    if !gone[at] {
+                        return None;
+                    }
+                    let empty = self.composite_ends_with(cid, false, &gone).is_empty()
+                        || self.composite_ends_with(cid, true, &gone).is_empty();
+                    empty.then_some(at)
+                })
+                .collect();
+            if clear.is_empty() {
+                break;
             }
-            let (enter, leave) = (self.composite_ends(cid, false), self.composite_ends(cid, true));
-            if !enter.is_empty() && !leave.is_empty() {
+            for at in clear {
+                gone[at] = false;
+            }
+        }
+        let mut moves: HashMap<usize, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        for &(cid, at) in &candidates {
+            if gone[at] {
+                let enter = self.composite_ends_with(cid, false, &gone);
+                let leave = self.composite_ends_with(cid, true, &gone);
                 moves.insert(at, (enter, leave));
             }
         }
@@ -49,11 +90,6 @@ impl Parser {
             (self.d.edges[e].from, self.d.edges[e].to) = (from[0], to[0]);
             self.hold_regions(from, to);
         }
-        // A dense mask of the states that go, so the remap and `retain` index instead of hashing.
-        let mut gone = vec![false; self.d.states.len()];
-        for &i in moves.keys() {
-            gone[i] = true;
-        }
         let mut remap = Vec::with_capacity(gone.len());
         let mut kept = 0;
         for &g in &gone {
@@ -61,6 +97,7 @@ impl Parser {
             kept += usize::from(!g);
         }
         for e in &mut self.d.edges {
+            debug_assert!(!gone[e.from] && !gone[e.to]);
             (e.from, e.to) = (remap[e.from], remap[e.to]);
         }
         let mut gone = gone.into_iter();

@@ -152,26 +152,23 @@ impl RuntimeCore {
                 None, None, empty_layout_rects(), false, true,
             ),
         };
-        let selection_active =
-            full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
+        let selection_active = full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
             selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
-            prev_eager_culls: self.commit.eager_scroll_cull.viewports(),
-            eager_scroll_culls: None,
+            prev_eager_culls: self.commit.eager_scroll_cull.viewports(), eager_scroll_culls: None,
             caret, caret_read: false, window_size_read: cx::WindowSizeRead::NONE,
             wm_state: self.host.wm_state, wm_state_read: false, window_focused_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, shortcuts_inhibit_status_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
             layout: &mut self.commit.layout, node_index: &mut self.tree.node_index,
             path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, memo: &mut self.commit.memo,
-            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls,
-            scroll_requests: &self.scroll.requests,
-            resize_proportions: &mut self.commit.resize_proportions,
-            touch_scroll: self.pointer.touch_scroll_mut(),
+            memo_reuse: &mut self.commit.memo_reuse,
+            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
+            resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
             virtual_culled: &mut self.commit.virtual_culled, virtual_inputs: &mut self.commit.virtual_inputs,
@@ -179,11 +176,9 @@ impl RuntimeCore {
             portal_warnings: (full && committing).then_some(&mut self.commit.portal_warnings),
             focused: self.kbd.focus.path(), state_unchanged, pass: Pass::First, hold_windows,
             windowed: HashMap::default(), kept_lists: Vec::new(),
-            released_layouts: &mut self.commit.apply_scratch.released_layouts,
-            panic: &mut self.commit.panic,
-            frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
-            reflow_widths: full.then_some(&self.motion.reflow_widths),
-            motion: full.then_some(&self.motion),
+            released_layouts: &mut self.commit.apply_scratch.released_layouts, departing_glides: &mut self.commit.apply_scratch.departing_glides,
+            panic: &mut self.commit.panic, frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
+            reflow_widths: full.then_some(&self.motion.reflow_widths), motion: full.then_some(&self.motion),
         });
         if !full {
             (m.window_key, m.window_title, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None, None);
@@ -224,6 +219,7 @@ impl Measurement<'_> {
             window_backdrop_supported: self.window_backdrop_supported,
             renderer_kind: self.renderer_kind,
             render_tier: self.render_tier,
+            gpu_adapter_info: self.gpu_adapter_info.clone(),
             caption_color: None,
             titlebar: Default::default(),
             system_accent: self.system_accent,
@@ -268,7 +264,7 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
-            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false),
+            network_status: self.network_status.clone(), network_status_read: std::cell::Cell::new(false), shortcuts_inhibit_status: self.shortcuts_inhibit_status.clone(), shortcuts_inhibit_status_read: std::cell::Cell::new(false),
             clock_generation: self.clock_generation.clone(), clock_generation_read: std::cell::Cell::new(false),
             wall_now_ns: self.wall_now_ns.clone(),
             wall_wake: std::cell::Cell::new(None),
@@ -336,6 +332,7 @@ impl Measurement<'_> {
         payload: Box<dyn std::any::Any + Send>,
     ) {
         *self.memo = emptied;
+        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
         self.abandon_build_staging();
         let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
         let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
@@ -349,7 +346,7 @@ impl Measurement<'_> {
         self.kept_lists.clear();
         self.virtual_culled.clear();
         self.virtual_inputs.clear();
-        self.windowed.clear();
+        self.windowed.clear(); self.windowed_pass = false;
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
     }
@@ -401,6 +398,7 @@ impl Measurement<'_> {
                 let location = panic_recovery::take_captured_location(self.panic.enabled() && self.panic.capture_location());
                 drop(loc_guard);
                 drop(memo);
+                *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                 self.abandon_build_staging();
                 let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
                 let report = self.panic.note_view_panic(
@@ -415,12 +413,12 @@ impl Measurement<'_> {
     }
 
     fn recycle_pass(&mut self, taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
+        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
         nodes.clear();
         *self.spare_nodes = nodes;
         reused.clear();
-        self.memo.pending_scratch = pending;
-        self.memo.reused_scratch = reused;
+        self.memo_reuse.pending_scratch = pending;
+        self.memo_reuse.reused_scratch = reused;
         if self.committing {
             *self.layout = taffy;
         }
@@ -454,6 +452,7 @@ impl Measurement<'_> {
                 return (root, cx, memo);
             }
             drop(memo);
+            *self.memo_reuse = memo_reuse::MemoReuseCache::default();
             self.abandon_build_staging();
             cx = fresh_cx(self);
             memo = self.enter_memo(fallback_emptied, &cx);
@@ -525,7 +524,7 @@ impl Measurement<'_> {
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
-            network_status_read: Some(self.network_status_read),
+            network_status_read: Some(self.network_status_read), shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
             clock_generation_read: Some(self.clock_generation_read),
             view_wall_wake: Some(self.view_wall_wake),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
@@ -589,6 +588,7 @@ impl Measurement<'_> {
                         // The failed build's memo scope, cache and context writes go; the startup
                         // view builds from scratch against the retained state.
                         drop(memo);
+                        *self.memo_reuse = memo_reuse::MemoReuseCache::default();
                         self.clear_view_reads(); self.abandon_build_staging();
                         let emptied = emptied.unwrap();
                         let fallback_emptied = emptied.emptied();
@@ -596,8 +596,8 @@ impl Measurement<'_> {
                         let memo = self.enter_memo(emptied, &cx);
                         let build_orig = |this: &mut Self, cx: cx::CxCore| {
                             let marks = (crate::el::portal::portal_gen(), crate::el::portal::overlay_target_gen());
-                            let (root, mut cx) = crate::hot::original_only(|| this.root_view(cx));
-                            let root = crate::hot::original_only(|| this.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
+                            let (root, mut cx) = crate::runtime::tooling_hooks::hot_original_only(|| this.root_view(cx));
+                            let root = crate::runtime::tooling_hooks::hot_original_only(|| this.build_tree(root, &mut cx, tx, force_all, keep_windows, marks));
                             (root, cx)
                         };
                         if recover {
@@ -615,7 +615,7 @@ impl Measurement<'_> {
             // Both paths finish the memo here, after the rows are built.
             let (memo, replayed) = memo.finish();
             drop(view_time);
-            *self.memo = memo;
+            self.restore_memo(memo);
             if let Some(read) = &mut self.a11y_view
                 && (read.is_some() || cx.a11y_read.get())
             {
@@ -636,7 +636,7 @@ impl Measurement<'_> {
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
-            self.network_status_read = cx.network_status_read.get() || replayed.network_status;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status; self.shortcuts_inhibit_status_read = cx.shortcuts_inhibit_status_read.get() || replayed.shortcuts_inhibit_status;
             self.clock_generation_read = cx.clock_generation_read.get() || replayed.clock_generation;
             self.view_wall_wake = match (cx.wall_wake.get(), replayed.wall_wake) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -660,23 +660,23 @@ impl Measurement<'_> {
             let root_authored_height = Some(root.style.size().height);
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
             let (mut pending, reused, root_id, missed_virtual_memo) = {
-                let mut pending = std::mem::take(&mut self.memo.pending_scratch);
+                let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
                 pending.clear();
-                let mut reused = std::mem::take(&mut self.memo.reused_scratch);
+                let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
                 reused.clear();
-                let mut path_buf = std::mem::take(&mut self.memo.path_scratch);
+                let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
-                self.memo.parked.begin_flatten();
+                self.memo_reuse.parked.begin_flatten();
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
                     old_nodes: &mut *self.nodes,
                     old_present_len: self.memo.present_len,
                     old_node_index: &*self.node_index,
                     old_cursor: 0,
                     committing: self.committing,
-                    committed: &self.memo.flattened,
-                    committed_lists: &self.memo.flattened_lists,
-                    committed_siblings: Some(&self.memo.flattened_siblings),
-                    parked: Some((&self.memo.parked, self.text_epoch)),
+                    committed: &self.memo_reuse.flattened,
+                    committed_lists: &self.memo_reuse.flattened_lists,
+                    committed_siblings: Some(&self.memo_reuse.flattened_siblings),
+                    parked: Some((&self.memo_reuse.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
                     reused,
@@ -697,7 +697,7 @@ impl Measurement<'_> {
                 );
                 let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
-                self.memo.path_scratch = path_buf;
+                self.memo_reuse.path_scratch = path_buf;
                 (pending, reused, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {
@@ -714,13 +714,24 @@ impl Measurement<'_> {
             // Rows of a list kept with its memo came from the last commit's nodes: mark which mount
             // quietly, as `populate_virtual_children` marks a list's rows.
             for (path, quiet) in self.kept_lists.drain(..) {
-                let Some(list) = nodes.iter().position(|n| n.path == path) else { continue };
+                let old_idx = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)).copied();
+                let list = old_idx
+                    .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
+                    .or_else(|| {
+                        let oi = old_idx?;
+                        reused.iter().find_map(|s| {
+                            (oi >= s.old_start && oi < s.old_start + s.len)
+                                .then(|| s.new_start + (oi - s.old_start))
+                        }).filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
+                    })
+                    .or_else(|| nodes.iter().position(|n| n.path == path));
+                let Some(list) = list else { continue };
                 for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)).zip(quiet) {
                     n.set_virtual_mount(quiet);
                 }
             }
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
+                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, &pending, self.virtuals, self.text_epoch, self.commits);
                 release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
             }
             taffy.finish_flatten();
@@ -758,12 +769,10 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) caret_read: bool,
     pub(in crate::runtime) window_size_read: Option<cx::WindowSizeRead>,
     pub(in crate::runtime) wm_state_read: Option<bool>, pub(in crate::runtime) window_focused_read: Option<bool>,
-    pub(in crate::runtime) primary_pointer_read: Option<bool>,
-    pub(in crate::runtime) edr_headroom_read: Option<bool>,
+    pub(in crate::runtime) primary_pointer_read: Option<bool>, pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
-    pub(in crate::runtime) network_status_read: Option<bool>,
-    pub(in crate::runtime) clock_generation_read: Option<bool>,
-    pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
+    pub(in crate::runtime) network_status_read: Option<bool>, pub(in crate::runtime) shortcuts_inhibit_status_read: Option<bool>,
+    pub(in crate::runtime) clock_generation_read: Option<bool>, pub(in crate::runtime) view_wall_wake: Option<Option<i128>>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,

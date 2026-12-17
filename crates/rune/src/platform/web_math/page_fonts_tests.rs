@@ -1,6 +1,5 @@
-use std::sync::Arc;
-
-use parley::fontique::{Blob, Collection, CollectionOptions, FontStyle};
+use crate::text::fonts::locale::FontStyle;
+use crate::text::{FontBlob as Blob, FontCollection as Collection};
 
 use super::*;
 
@@ -97,7 +96,7 @@ fn build_fvar(axes: &[([u8; 4], f32, f32, f32)]) -> Vec<u8> {
 }
 
 /// Minimal valid OpenType `cmap` table with one Windows Unicode Full (`(3, 10)`) Format 12
-/// subtable (accepted by both `extract_face0_meta` and `parley::fontique::CharmapIndex`).
+/// subtable (accepted by both `extract_face0_meta` and `CharmapIndex`).
 fn minimal_cmap() -> Vec<u8> {
     let mut out = Vec::with_capacity(28);
     out.extend_from_slice(&0u16.to_be_bytes()); // version
@@ -114,19 +113,16 @@ fn minimal_cmap() -> Vec<u8> {
     out
 }
 
-fn fontique_face0_meta(bytes: Vec<u8>) -> Option<PageFontMeta> {
-    let mut collection = Collection::new(CollectionOptions {
-        shared: false,
-        system_fonts: false,
-    });
-    let registered = collection.register_fonts(Blob::new(Arc::new(bytes)), None);
+fn collection_face0_meta(bytes: Vec<u8>) -> Option<PageFontMeta> {
+    let mut collection = Collection::new();
+    let registered = collection.register_fonts(Blob::from(bytes), None);
     let (family_id, faces) = registered.first()?;
-    let family = collection.family_name(*family_id)?.to_owned();
+    let family = collection.family_name(*family_id)?.to_string();
     let face = faces.iter().find(|f| f.index() == 0)?;
     let wght_axis = face
         .axes()
         .iter()
-        .find(|a| a.tag.to_be_bytes() == *b"wght")
+        .find(|a| a.tag == *b"wght")
         .map(|a| (a.min, a.max));
     let style = match face.style() {
         FontStyle::Normal => PageFontStyle::Normal,
@@ -142,7 +138,7 @@ fn fontique_face0_meta(bytes: Vec<u8>) -> Option<PageFontMeta> {
 }
 
 #[test]
-fn bundled_fonts_match_fontique_collection_without_cloning() {
+fn bundled_fonts_match_font_collection_without_cloning() {
     let bundled: &[(&str, &'static [u8])] = &[
         (
             "Inter-Regular",
@@ -165,20 +161,17 @@ fn bundled_fonts_match_fontique_collection_without_cloning() {
     for &(label, bytes) in bundled {
         let got = extract_face0_meta(bytes).unwrap_or_else(|| panic!("{label}: expected metadata"));
 
-        let mut collection = Collection::new(CollectionOptions {
-            shared: false,
-            system_fonts: false,
-        });
-        let registered = collection.register_fonts(Blob::new(Arc::new(bytes)), None);
+        let mut collection = Collection::new();
+        let registered = collection.register_fonts(Blob::from(bytes), None);
         let (family_id, faces) = registered
             .first()
-            .unwrap_or_else(|| panic!("{label}: fontique registered no face"));
+            .unwrap_or_else(|| panic!("{label}: collection registered no face"));
         let expected_family = collection.family_name(*family_id).expect("family name");
         let face = faces.iter().find(|f| f.index() == 0).expect("face 0");
         let expected_wght = face
             .axes()
             .iter()
-            .find(|a| a.tag.to_be_bytes() == *b"wght")
+            .find(|a| a.tag == *b"wght")
             .map(|a| (a.min, a.max));
         let expected_style = match face.style() {
             FontStyle::Normal => PageFontStyle::Normal,
@@ -186,7 +179,7 @@ fn bundled_fonts_match_fontique_collection_without_cloning() {
             FontStyle::Oblique(_) => PageFontStyle::Oblique,
         };
 
-        assert_eq!(got.family, expected_family, "{label}: family mismatch");
+        assert_eq!(got.family, expected_family.as_ref(), "{label}: family mismatch");
         assert_eq!(
             got.weight,
             face.weight().value(),
@@ -239,7 +232,7 @@ fn extracts_typographic_family_variable_wght_axis_styles_and_head_fallback() {
     assert_eq!(meta.wght_axis, Some((100.0, 900.0)));
     assert_eq!(meta.style, PageFontStyle::Italic);
     assert_eq!(meta.style.as_css(), "italic");
-    assert_eq!(Some(meta), fontique_face0_meta(variable_italic));
+    assert_eq!(Some(meta), collection_face0_meta(variable_italic));
 
     // 2. MacRoman NameId 1 fallback + OS/2 oblique bit + CFF ("OTTO") flavor.
     let mut mac_name_bytes = b"Caf".to_vec();
@@ -261,7 +254,7 @@ fn extracts_typographic_family_variable_wght_axis_styles_and_head_fallback() {
     assert_eq!(meta.wght_axis, None);
     assert_eq!(meta.style, PageFontStyle::Oblique);
     assert_eq!(meta.style.as_css(), "oblique");
-    assert_eq!(Some(meta), fontique_face0_meta(mac_oblique));
+    assert_eq!(Some(meta), collection_face0_meta(mac_oblique));
 
     // 3. No OS/2 table: falls back to head.macStyle (Bold + Italic -> 700, italic).
     let head_only = build_sfnt(
@@ -282,11 +275,11 @@ fn extracts_typographic_family_variable_wght_axis_styles_and_head_fallback() {
     assert_eq!(meta.family, "HeadOnly");
     assert_eq!(meta.weight, 700.0);
     assert_eq!(meta.style, PageFontStyle::Italic);
-    assert_eq!(Some(meta), fontique_face0_meta(head_only));
+    assert_eq!(Some(meta), collection_face0_meta(head_only));
 }
 
 #[test]
-fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_cmap() {
+fn matches_collection_on_name_ranking_empty_typographic_name_min_table_sizes_and_cmap() {
     // 1. NameId(16) matched with empty string returns None (must NOT fall back to NameId(1)).
     let empty_typo = build_sfnt(
         SFNT_TRUETYPE,
@@ -302,9 +295,11 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
         ],
     );
     assert_eq!(extract_face0_meta(&empty_typo), None);
-    assert_eq!(fontique_face0_meta(empty_typo), None);
+    assert_eq!(collection_face0_meta(empty_typo), None);
 
-    // 2. Non-English record at index > 0 is skipped (returns None), whereas at index == 0 it wins.
+    // 2. Filtering by NameId precedes indexing (matching `scan::pick_english_or_first`), so
+    //    the first non-English record for NameId(1) wins even after an earlier NameId(2) record,
+    //    and a non-English empty NameId(16) after record 0 still rejects without falling back.
     let french_after_other = build_sfnt(
         SFNT_TRUETYPE,
         &[
@@ -313,13 +308,36 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
                 *b"name",
                 build_name_table(&[
                     (3, 1, 0x0409, 2, utf16be("Regular")), // index 0 is subfamily (NameId 2)
-                    (3, 1, 0x040C, NAME_ID_FAMILY, utf16be("Famille")), // index 1, non-English
+                    (3, 1, 0x040C, NAME_ID_FAMILY, utf16be("Famille")), // first NameId 1, non-English
                 ]),
             ),
         ],
     );
-    assert_eq!(extract_face0_meta(&french_after_other), None);
-    assert_eq!(fontique_face0_meta(french_after_other), None);
+    let got_french_after_other = extract_face0_meta(&french_after_other);
+    assert_eq!(
+        got_french_after_other.as_ref().map(|m| m.family.as_str()),
+        Some("Famille")
+    );
+    assert_eq!(
+        got_french_after_other,
+        collection_face0_meta(french_after_other)
+    );
+
+    let empty_french_typo = build_sfnt(
+        SFNT_TRUETYPE,
+        &[
+            (*b"cmap", minimal_cmap()),
+            (
+                *b"name",
+                build_name_table(&[
+                    (3, 1, 0x0409, NAME_ID_FAMILY, utf16be("LegacyFamily")),
+                    (3, 1, 0x040C, NAME_ID_TYPOGRAPHIC_FAMILY, Vec::new()),
+                ]),
+            ),
+        ],
+    );
+    assert_eq!(extract_face0_meta(&empty_french_typo), None);
+    assert_eq!(collection_face0_meta(empty_french_typo), None);
 
     let french_at_zero = build_sfnt(
         SFNT_TRUETYPE,
@@ -338,7 +356,7 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
         got_french.as_ref().map(|m| m.family.as_str()),
         Some("Famille")
     );
-    assert_eq!(got_french, fontique_face0_meta(french_at_zero));
+    assert_eq!(got_french, collection_face0_meta(french_at_zero));
 
     // 3. Truncated OS/2 (< 78 B) is ignored and falls back to head (54 B); truncated head (< 54 B)
     //    falls back to (400.0, Normal).
@@ -359,7 +377,7 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
     );
     let got_short_os2 = extract_face0_meta(&short_os2);
     assert_eq!(got_short_os2.as_ref().map(|m| m.weight), Some(700.0));
-    assert_eq!(got_short_os2, fontique_face0_meta(short_os2));
+    assert_eq!(got_short_os2, collection_face0_meta(short_os2));
 
     let short_head = build_sfnt(
         SFNT_TRUETYPE,
@@ -374,7 +392,7 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
     );
     let got_short_head = extract_face0_meta(&short_head);
     assert_eq!(got_short_head.as_ref().map(|m| m.weight), Some(400.0));
-    assert_eq!(got_short_head, fontique_face0_meta(short_head));
+    assert_eq!(got_short_head, collection_face0_meta(short_head));
 
     // 4. Four zero bytes in cmap (numTables == 0) or unsupported cmap encoding must be rejected.
     let zero_cmap = build_sfnt(
@@ -388,7 +406,7 @@ fn matches_fontique_on_name_ranking_empty_typographic_name_min_table_sizes_and_c
         ],
     );
     assert_eq!(extract_face0_meta(&zero_cmap), None);
-    assert_eq!(fontique_face0_meta(zero_cmap), None);
+    assert_eq!(collection_face0_meta(zero_cmap), None);
 
     // 5. Truncated TTC offset array must be rejected even if face 0 offset itself fits.
     let mut bad_ttc = Vec::new();

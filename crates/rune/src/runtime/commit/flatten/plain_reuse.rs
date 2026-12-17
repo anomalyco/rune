@@ -11,6 +11,10 @@
 
 use super::*;
 
+mod container;
+
+pub(super) use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
+
 pub(super) const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 
 #[cfg(test)]
@@ -115,6 +119,7 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
 fn plain_text_eq(
     new_t: &TextSpec,
     old_t: &TextSpec,
+    old_deferred: bool,
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> bool {
@@ -162,7 +167,10 @@ fn plain_text_eq(
     let expected_dir =
         crate::el::step_text_dir(new_t.dir(), crate::el::TextDirEvent::Flatten(None));
     let mut expected_flags = *flags;
-    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, true);
+    // Offscreen deferred text leaves may omit `SHAPE_KEYED` while preserving `shape_scale == scale_bits`;
+    // active/visible leaves always require `SHAPE_KEYED == true`.
+    let expect_keyed = !old_deferred || old_t.flags.has(crate::el::TextFlags::SHAPE_KEYED);
+    expected_flags.set(crate::el::TextFlags::SHAPE_KEYED, expect_keyed);
     expected_flags.set_dir(expected_dir);
     let expected_color = match foreground {
         Some(fg) if !new_t.inked() => fg,
@@ -192,6 +200,7 @@ fn plain_node_matches(
     expected_flags: types::NodeFlags,
     motion: Spring,
     parent_hover_within_idx: u8,
+    parent_lang_idx: u8,
     scale_bits: u32,
     foreground: Option<Color>,
     taffy: &LayoutEngine,
@@ -226,8 +235,10 @@ fn plain_node_matches(
     old_flags.set(types::NodeFlags::SCALE_TRACK, false);
     old_flags.set(types::NodeFlags::GROUP_FADE, false);
     old_flags.set(types::NodeFlags::VIRTUAL_MOUNT, false);
+    old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
     if old_flags != expected_flags
         || old.hover_within_idx != parent_hover_within_idx
+        || old.lang_idx != parent_lang_idx
         || tables.node_motion(old) != motion
         || !plain_vis_eq(&el.vis, &old.vis)
     {
@@ -236,7 +247,7 @@ fn plain_node_matches(
     match (el.text.as_deref(), old.text()) {
         (None, None) => {}
         (Some(new_t), Some(old_t)) => {
-            if !plain_text_eq(new_t, old_t, scale_bits, foreground) {
+            if !plain_text_eq(new_t, old_t, old.deferred_offscreen(), scale_bits, foreground) {
                 return false;
             }
         }
@@ -254,13 +265,15 @@ struct MatchedPlainRoot {
     root_in_whole_rows: bool,
     can_coalesce_parent: bool,
     hw_idx: u8,
+    lang_idx: u8,
 }
 
 /// Validates that `el` at `at` matches `t.memo_ctx.old_nodes[old_cursor]` using a pointer-free
-/// `NodeId` + inline `ElKey` path proof (falling back to positional tail verification only for
-/// non-first / virtual-list unkeyed siblings).
+/// `NodeId` + inline `ElKey` path proof, re-syncing via `path_ids` + `old_node_index` on keyed
+/// cursor mismatches (e.g. head insertions, removals, or swaps) so trailing unchanged siblings
+/// still plain-reuse with zero allocations.
 #[inline]
-fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
+fn match_plain_root(el: &El, at: Place, t: &mut FlattenTarget<'_, '_>) -> Option<MatchedPlainRoot> {
     let parent_idx = at.parent?;
     if at.parent_sx.is_some()
         || !t.memo_ctx.committing
@@ -271,8 +284,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         return None;
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    let oi = t.memo_ctx.old_cursor;
-    if oi >= old_limit {
+    if old_limit == 0 {
         return None;
     }
     let parent_node = &t.nodes[parent_idx];
@@ -285,9 +297,52 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         || parent_node.trace_namespace.is_some()
         || parent_node.text().is_some()
         || parent_node.hover_within_idx == types::NodeTables::OVERFLOW
+        || parent_node.lang_idx == types::NodeTables::OVERFLOW
     {
         return None;
     }
+    let key = el.key.as_deref();
+    let cursor_oi = t.memo_ctx.old_cursor;
+    let cursor_matches_key = |oi: usize, k: &str| -> bool {
+        if oi >= old_limit {
+            return false;
+        }
+        let r = &t.memo_ctx.old_nodes[oi];
+        if r.is_moved_stub() || r.cold.get().is_some() || r.key.as_deref() != Some(k) {
+            return false;
+        }
+        r.parent()
+            .and_then(|pi| t.memo_ctx.old_nodes.get(pi))
+            .is_some_and(|p| !p.is_moved_stub() && p.text().is_none() && p.id == parent_node.id)
+    };
+    let oi = match key {
+        Some(k) if cursor_matches_key(cursor_oi, k) => cursor_oi,
+        Some(k) => {
+            // Re-sync `oi` via `path_ids` + `old_node_index` with zero heap allocation using
+            // `t.path_buf` scratch so shifted/swapped keyed rows still hit `plain_reuse` and
+            // re-align `old_cursor` for all trailing siblings.
+            let prev_len = t.path_buf.len();
+            push_segment(t.path_buf, Some(k), at.index);
+            let found = t
+                .memo_ctx
+                .path_ids
+                .get(t.path_buf.as_str())
+                .and_then(|id| t.memo_ctx.old_node_index.get(id).copied())
+                .filter(|&idx| idx < old_limit);
+            t.path_buf.truncate(prev_len);
+            let resync_oi = found?;
+            if !cursor_matches_key(resync_oi, k) {
+                return None;
+            }
+            resync_oi
+        }
+        None => {
+            if cursor_oi >= old_limit {
+                return None;
+            }
+            cursor_oi
+        }
+    };
     let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
     let old_root = &old_nodes[oi];
     // `!old_root.cold.get().is_some()` also proves `old_root` was not a relocated portal root
@@ -306,7 +361,6 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         return None;
     }
     debug_assert_eq!(old_parent.path.as_str(), t.path_buf.as_str());
-    let key = el.key.as_deref();
     match key {
         Some(k) => {
             if old_root.key.as_deref() != Some(k) {
@@ -355,6 +409,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
     let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
     root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
     let hw_idx = parent_node.hover_within_idx;
+    let lang_idx = parent_node.lang_idx;
     if !plain_node_matches(
         el,
         old_root,
@@ -362,6 +417,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         root_flags,
         at.motion,
         hw_idx,
+        lang_idx,
         t.scale.to_bits(),
         t.memo_ctx.foreground,
         t.taffy,
@@ -381,7 +437,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         && at.in_row == RowLayout::Free
         && (!parent_node.virtual_list() || {
             let pst = t.taffy.style(parent_node.taffy);
-            pst.display() == taffy::style::Display::Grid
+            pst.display() == Display::Grid
                 || matches!(
                     pst.flex_direction(),
                     FlexDirection::Row | FlexDirection::RowReverse
@@ -396,6 +452,7 @@ fn match_plain_root(el: &El, at: Place, t: &FlattenTarget<'_, '_>) -> Option<Mat
         root_in_whole_rows,
         can_coalesce_parent,
         hw_idx,
+        lang_idx,
     })
 }
 
@@ -451,23 +508,7 @@ fn record_reused_span(
     PLAIN_SLOT_REUSE_HITS.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
-#[inline]
-fn reused_spans_cover_exact(
-    spans: &[memo_reuse::ReusedSpan],
-    mut cur_new: usize,
-    mut cur_old: usize,
-    len: usize,
-) -> bool {
-    let target_new = cur_new + len;
-    for s in spans {
-        if !s.same_path || !s.moved || s.new_start != cur_new || s.old_start != cur_old {
-            return false;
-        }
-        cur_new += s.len;
-        cur_old += s.len;
-    }
-    cur_new == target_new
-}
+
 
 /// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
 /// wrapper->leaf subtree from `t.memo_ctx.old_nodes[old_cursor]` as a `same_path`, `moved`
@@ -486,12 +527,12 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
     let span_len = 1 + child_len;
-    let end = t.memo_ctx.old_cursor.checked_add(span_len)?;
+    let matched = match_plain_root(el, at, t)?;
+    let oi = matched.oi;
+    let end = oi.checked_add(span_len)?;
     if end > old_limit {
         return None;
     }
-    let matched = match_plain_root(el, at, t)?;
-    let oi = matched.oi;
     let old_nodes = &t.memo_ctx.old_nodes[..old_limit];
     if end < old_limit && old_nodes[end].parent().is_some_and(|p| p >= oi) {
         return None;
@@ -535,6 +576,7 @@ pub(super) fn try_reuse_plain_same_slot(
                 child_flags,
                 at.motion,
                 matched.hw_idx,
+                matched.lang_idx,
                 scale_bits,
                 fg,
                 t.taffy,
@@ -550,9 +592,14 @@ pub(super) fn try_reuse_plain_same_slot(
     }
     let new_start = t.nodes.len();
     let root_taffy = t.memo_ctx.old_nodes[oi].taffy;
+    let mut batch = [SlotId(0); MAX_PLAIN_REUSE_CHILDREN + 1];
+    for (k, dst) in batch.iter_mut().take(span_len).enumerate() {
+        *dst = t.memo_ctx.old_nodes[oi + k].taffy;
+    }
+    t.taffy
+        .reuse_contiguous_slots(&batch[..span_len], new_start as u32);
     for k in 0..span_len {
         let slot = &mut t.memo_ctx.old_nodes[oi + k];
-        t.taffy.reuse_slot(slot.taffy, (new_start + k) as u32);
         let n = take_reused_node(
             slot,
             if k == 0 {
@@ -569,230 +616,6 @@ pub(super) fn try_reuse_plain_same_slot(
     t.memo_ctx.old_cursor = end;
     record_reused_span(t, &matched, new_start, span_len);
     Some((root_taffy, false))
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn flatten_plain_container_body<C, I, F>(
-    matched: MatchedPlainRoot,
-    key: types::NodeKey,
-    role_tag: crate::el::RoleTag,
-    vis_flags: crate::el::VisualFlags,
-    vis: Visual,
-    style: CompactStyle,
-    at: Place,
-    children: I,
-    mut flatten_child: F,
-    t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool)
-where
-    I: ExactSizeIterator<Item = C>,
-    F: FnMut(C, Place, &mut FlattenTarget<'_, '_>) -> (SlotId, bool),
-{
-    let oi = matched.oi;
-    let old_limit = t.memo_ctx.old_present_len.min(t.memo_ctx.old_nodes.len());
-    let (old_id, old_taffy, old_motion_idx, old_layout_flags) = {
-        let r = &t.memo_ctx.old_nodes[oi];
-        (r.id, r.taffy, r.motion_idx, r.layout_flags)
-    };
-    let parent_is_stack = t.nodes[matched.parent_idx].growth.is_some();
-    let me = t.nodes.len();
-    let mut node_flags = matched.root_flags;
-    node_flags.set(types::NodeFlags::VIRTUAL_MOUNT, matched.new_vm);
-    node_flags.set(types::NodeFlags::REBUILT, true);
-    node_flags.set(types::NodeFlags::REPAINTED, true);
-    types::reserve_quarter_octave(t.nodes, 1);
-    t.nodes.push(Node {
-        id: old_id,
-        path: types::NodePath::empty(),
-        key,
-        handlers: crate::cold::Cold::default(),
-        cold: types::NodeColdSlot::default(),
-        vis: Visual::default(),
-        target: [0.0; 4],
-        local: MRect::ZERO,
-        taffy: old_taffy,
-        epoch: 0,
-        flags: node_flags,
-        parent_idx: types::ParentIdx::from_option(Some(matched.parent_idx)),
-        role_tag,
-        vis_flags,
-        hover_within_idx: matched.hw_idx,
-        motion_idx: old_motion_idx,
-        inset_idx: types::NodeTables::ZERO_INSET,
-        layout_flags: old_layout_flags,
-    });
-    t.memo_ctx.old_cursor = oi + 1;
-    let env = ChildEnv {
-        me,
-        motion: at.motion,
-        in_row: match at.in_row {
-            RowLayout::Free if parent_is_stack => RowLayout::Snaps,
-            r => r,
-        },
-        row: matches!(
-            style.flex_direction(),
-            FlexDirection::Row | FlexDirection::RowReverse
-        ),
-        sx: None,
-        attach_taffy: false,
-    };
-    let reused_before = t.memo_ctx.reused.len();
-    let frozen_before = t.memo_ctx.frozen_applied;
-    let mut stack_kids = [SlotId(0); 64];
-    let mut overflow_kids: Vec<SlotId> = Vec::new();
-    let mut child_mark: Option<usize> = None;
-    let mut all_reused = true;
-    let mut children_dirty = false;
-    let total_children = children.len();
-    for (j, c) in children.enumerate() {
-        let (child_node_idx, child_oi) = (t.nodes.len(), t.memo_ctx.old_cursor);
-        let expected_kid_taffy = (all_reused && child_oi < old_limit)
-            .then(|| {
-                let oc = &t.memo_ctx.old_nodes[child_oi];
-                (!oc.is_moved_stub() && oc.parent() == Some(oi)).then_some(oc.taffy)
-            })
-            .flatten();
-        let (kid, kid_dirty) = flatten_child(c, env.place(j), t);
-        children_dirty |= kid_dirty;
-        if all_reused {
-            if !kid_dirty
-                && expected_kid_taffy == Some(kid)
-                && t.memo_ctx.old_cursor == child_oi + (t.nodes.len() - child_node_idx)
-            {
-                if j < stack_kids.len() {
-                    stack_kids[j] = kid;
-                } else {
-                    if overflow_kids.is_empty() {
-                        overflow_kids.reserve(total_children.saturating_sub(stack_kids.len()));
-                    }
-                    overflow_kids.push(kid);
-                }
-            } else {
-                all_reused = false;
-                child_mark = Some(t.taffy.begin_children());
-                for &s in &stack_kids[..j.min(stack_kids.len())] {
-                    t.taffy.push_child(s);
-                }
-                for &s in &overflow_kids {
-                    t.taffy.push_child(s);
-                }
-                t.taffy.push_child(kid);
-            }
-        } else {
-            t.taffy.push_child(kid);
-        }
-    }
-    let subtree_nodes = t.nodes.len() - (me + 1);
-    let end_oi = oi + 1 + subtree_nodes;
-    let can_reuse_root = all_reused
-        && !children_dirty
-        && t.memo_ctx.frozen_applied == frozen_before
-        && t.memo_ctx.old_cursor == end_oi
-        && t.taffy.can_reuse(old_id.0, old_taffy)
-        && (end_oi == old_limit || t.memo_ctx.old_nodes[end_oi].parent().is_none_or(|p| p < oi))
-        && reused_spans_cover_exact(
-            &t.memo_ctx.reused[reused_before..],
-            me + 1,
-            oi + 1,
-            subtree_nodes,
-        );
-    if can_reuse_root {
-        let slot = &mut t.memo_ctx.old_nodes[oi];
-        t.taffy.reuse_slot(old_taffy, me as u32);
-        t.nodes[me] = take_reused_node(slot, matched.parent_idx, matched.new_vm);
-        t.memo_ctx.reused.truncate(reused_before);
-        record_reused_span(t, &matched, me, 1 + subtree_nodes);
-        return (old_taffy, false);
-    }
-    let mark = child_mark.unwrap_or_else(|| {
-        let m = t.taffy.begin_children();
-        for &s in &stack_kids[..total_children.min(stack_kids.len())] {
-            t.taffy.push_child(s);
-        }
-        for &s in &overflow_kids {
-            t.taffy.push_child(s);
-        }
-        m
-    });
-    debug_assert!(!t.memo_ctx.old_nodes[oi].is_moved_stub());
-    t.nodes[me].path = t.memo_ctx.old_nodes[oi].path.clone();
-    t.nodes[me].vis = vis;
-    t.nodes[me].epoch = crate::runtime::paint_keep::next_epoch();
-    let (slot, dirty) = t.taffy.sync_node_hinted(
-        old_id.0,
-        Some(old_taffy),
-        me as u32,
-        style,
-        None,
-        false,
-        mark,
-        children_dirty,
-    );
-    t.nodes[me].taffy = slot;
-    (slot, dirty)
-}
-
-/// Flattens a plain `N`-child container (`children.len() > MAX_PLAIN_REUSE_CHILDREN`) matching
-/// `old_nodes[old_cursor]`. When every child reuses contiguously in place, reuses the container
-/// slot via `taffy.reuse_slot` + `Node::take_moved` and coalesces the whole container + children
-/// into the preceding keyed `ReusedSpan`; otherwise reconciles the container cleanly with Taffy.
-#[inline]
-pub(super) fn try_flatten_plain_container_owned(
-    mut el: El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-) -> Result<(SlotId, bool), El> {
-    let Some(matched) = match_plain_root(&el, at, t) else {
-        return Err(el);
-    };
-    let prev_len = t.path_buf.len();
-    push_segment(t.path_buf, el.key.as_deref(), at.index);
-    let key = el.key.take_node_key();
-    let vis = std::mem::take(&mut el.vis);
-    let style = std::mem::take(&mut el.style);
-    let mut children = std::mem::take(&mut el.children);
-    let out = flatten_plain_container_body(
-        matched,
-        key,
-        el.role,
-        el.vis_flags,
-        vis,
-        style,
-        at,
-        children.drain(..),
-        super::flatten_owned,
-        t,
-    );
-    crate::el::pool::recycle_children(children);
-    t.path_buf.truncate(prev_len);
-    Ok(out)
-}
-
-/// Borrowed `&El` counterpart of [`try_flatten_plain_container_owned`].
-#[inline]
-pub(super) fn try_flatten_plain_container_ref(
-    el: &El,
-    at: Place,
-    t: &mut FlattenTarget<'_, '_>,
-) -> Option<(SlotId, bool)> {
-    let matched = match_plain_root(el, at, t)?;
-    let prev_len = t.path_buf.len();
-    push_segment(t.path_buf, el.key.as_deref(), at.index);
-    let out = flatten_plain_container_body(
-        matched,
-        el.key.to_node_key(),
-        el.role,
-        el.vis_flags,
-        el.vis.clone(),
-        el.style.clone(),
-        at,
-        el.children.iter(),
-        super::flatten_ref,
-        t,
-    );
-    t.path_buf.truncate(prev_len);
-    Some(out)
 }
 
 #[cfg(test)]

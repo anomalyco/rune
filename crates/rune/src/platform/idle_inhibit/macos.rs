@@ -42,7 +42,7 @@ mod imp {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use objc2_core_foundation::CFString;
+    use rune_objc::CFString;
 
     use super::{KeepAwakeScope, assertion_type, default_reason};
 
@@ -87,8 +87,8 @@ mod imp {
             let trimmed = reason.trim();
             let label = if trimmed.is_empty() { default_reason(scope) } else { trimmed };
             let cf_name = CFString::from_str(label);
-            let type_ptr: *const c_void = (&*cf_type as *const CFString).cast();
-            let name_ptr: *const c_void = (&*cf_name as *const CFString).cast();
+            let type_ptr: *const c_void = cf_type.as_ptr().cast();
+            let name_ptr: *const c_void = cf_name.as_ptr().cast();
             let mut id: u32 = 0;
             // SAFETY: `type_ptr` and `name_ptr` are valid `CFStringRef` pointers live for the call,
             // and `id` is a valid writable `IOPMAssertionID` out-pointer.

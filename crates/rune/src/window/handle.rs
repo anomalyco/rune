@@ -102,6 +102,7 @@ pub(crate) struct NativeWindow {
     pub(super) non_winit_placement: Mutex<Option<(crate::windows::WindowPlacement, (f32, f32))>>,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
+    pub(super) inhibit_shortcuts: std::sync::atomic::AtomicU8,
     /// Requested mobile system chrome (`0` = unset/default; bit 15 = seeded/set, bits 0..=12 = packed `SystemChrome`).
     pub(super) system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
@@ -127,6 +128,7 @@ pub(crate) struct NativeWindow {
     pub(super) closed: AtomicBool,
     /// Why the window could not be opened or created, when known.
     pub(super) failure: Mutex<Option<String>>,
+    pub(super) gpu_adapter_info: Mutex<Option<Arc<rune_gpu::AdapterInfo>>>,
 }
 
 impl NativeWindow {
@@ -559,9 +561,9 @@ impl WindowHandle {
     /// Shows `state` on the window's taskbar button or launcher icon (see [`crate::Taskbar`]):
     /// Windows draws progress and badge per window, macOS sums counts on the Dock icon, and Linux
     /// aggregates counts, progress, and urgency via `com.canonical.Unity.LauncherEntry`. UI thread.
-    pub fn set_taskbar(&self, state: crate::Taskbar) {
+    pub fn set_taskbar(&self, state: taskbar_types::Taskbar) {
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-        if let Ok(window) = self.window() { crate::taskbar::apply_to_window(&window, state); }
+        if let Ok(window) = self.window() { shell_hooks::taskbar_apply_to_window(&window, state); }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let _ = state;
     }
@@ -719,7 +721,7 @@ pub(super) fn extract_startup_activation_token(events: Vec<WakeEvent>) -> (Optio
 
 #[cfg(target_os = "macos")]
 pub(super) fn native_window_number(window: &Window) -> Option<u32> {
-    u32::try_from(crate::platform::macos::ns_window(window)?.windowNumber()).ok().filter(|n| *n != 0)
+    u32::try_from(crate::platform::macos::ns_window(window)?.window_number()).ok().filter(|n| *n != 0)
 }
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 pub(super) fn native_window_number(_: &Window) -> Option<u32> { None }

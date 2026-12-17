@@ -6,7 +6,7 @@ use super::*;
 use crate::tokens::palette::tint;
 
 mod builders;
-mod hash;
+pub(in crate::markdown) mod hash;
 
 /// How markdown looks. [`MarkdownStyle::from_kit`] takes every colour and font from the kit's
 /// tokens, [`MarkdownStyle::neutral`] needs no kit; each builder
@@ -26,8 +26,8 @@ pub struct MarkdownStyle {
     pub(super) quote: QuoteLook,
     pub(super) rule: Color,
     pub(super) body: TextStyle,
-    /// Levels 1 to 3, then 4 and deeper.
-    pub(super) headings: [TextStyle; 4],
+    /// Heading text styles for levels 1 through 6.
+    pub(super) headings: [TextStyle; 6],
     /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
     pub(super) heading_color: Option<Color>,
     pub(super) code_block: TextStyle,
@@ -76,9 +76,11 @@ pub struct MarkdownStyle {
     /// Header cell padding (x, y) when it differs from the body's.
     pub(super) table_head_pad: Option<[f32; 2]>,
     pub(super) table_full_width: bool,
-    /// Space above and below paragraphs, headings (levels 1 to 3, then 4+) and images.
+    /// Corner radius in points of a table's outer outline or frame (`6.0` by default).
+    pub(super) table_radius: f32,
+    /// Space above and below paragraphs, headings (levels 1 through 6) and images.
     pub(super) paragraph_margin: [f32; 2],
-    pub(super) heading_margin: [[f32; 2]; 4],
+    pub(super) heading_margin: [[f32; 2]; 6],
     pub(super) image_margin: [f32; 2],
     /// Space above and below a table (collapsed with its neighbours' like CSS margins).
     pub(super) table_margin: [f32; 2],
@@ -88,6 +90,8 @@ pub struct MarkdownStyle {
     pub(super) block_margin: [[f32; 2]; 3],
     /// A wide table's scroll bar thumb, at rest and under the pointer (`None`: no bar).
     pub(super) table_bar: Option<[Color; 2]>,
+    /// Horizontal scroll bar style for wide fenced code blocks (`None`: no bar).
+    pub(super) code_bar: Option<crate::ScrollBarStyle>,
     /// The text column's width, when the app knows it (see [`MarkdownStyle::text_width`]).
     pub(super) text_width: Option<f32>,
     /// Maximum width of top-level prose blocks (see [`MarkdownStyle::prose_width`]).
@@ -156,9 +160,10 @@ pub(super) struct TableBody {
     pub(super) shadows: Vec<rune::Shadow>,
 }
 
-/// Default and hard-ceiling item caps for Mermaid diagrams (mirroring `rune-mermaid`).
-const DEFAULT_DIAGRAM_MAX_ITEMS: usize = 400;
-const MAX_DIAGRAM_ITEMS: usize = 1_500;
+/// Default maximum parsed items for Mermaid diagrams (mirroring `rune-mermaid`).
+pub const DEFAULT_DIAGRAM_MAX_ITEMS: usize = 400;
+/// Hard-ceiling maximum parsed items for Mermaid diagrams (mirroring `rune-mermaid`).
+pub const MAX_DIAGRAM_ITEMS: usize = 1_500;
 
 /// Colours and sizes diagrams draw with (see [`MarkdownStyle::diagram`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,7 +208,14 @@ impl MarkdownStyle {
             quote: QuoteLook { width: 2.0, pad: 12.0, text: None },
             rule: c.border_base,
             body,
-            headings: [heading(17.0, 24.0), heading(15.0, 24.0), heading(13.0, 20.0), heading(13.0, 20.0)],
+            headings: [
+                heading(17.0, 24.0),
+                heading(15.0, 24.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+                heading(13.0, 20.0),
+            ],
             heading_color: None,
             code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },
             code_text: None,
@@ -243,13 +255,22 @@ impl MarkdownStyle {
             table_body: None,
             table_head_pad: None,
             table_full_width: false,
+            table_radius: 6.0,
             paragraph_margin: [0.0, 12.0],
-            heading_margin: [[28.0, 12.0], [24.0, 10.0], [20.0, 8.0], [20.0, 8.0]],
+            heading_margin: [
+                [28.0, 12.0],
+                [24.0, 10.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+                [20.0, 8.0],
+            ],
             image_margin: [24.0, 24.0],
             table_margin: [12.0, 16.0],
             code_margin: [12.0, 24.0],
             block_margin: [[8.0, 12.0], [16.0, 16.0], [32.0, 32.0]],
             table_bar: None,
+            code_bar: None,
             text_width: None,
             prose_width: None,
             prose_center: false,

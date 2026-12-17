@@ -3,7 +3,6 @@
 //! drag repeats.
 use std::time::Duration;
 
-use super::*;
 use crate::{
     Cx, Drag, El, Env, MagnifyEvent, Phase, PointerButton, RotateEvent, Runtime, TouchEvent,
     TouchPhase, Tx, WheelEvent, col, el,

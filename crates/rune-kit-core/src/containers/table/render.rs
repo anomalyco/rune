@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
 
+use super::fit::FitTarget;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
@@ -68,10 +69,10 @@ pub(super) fn build_row_el(
     row_tree: Option<RowTreeBind<'_>>,
 ) -> El {
     let style = &spec.style;
-    let selected = st.is_selected(id);
+    let selected = spec.interactive_grid && st.is_selected(id);
     let mut r = rune_headless::table::aria_row(
-        row().key(id.to_owned()),
-        Some(selected),
+        row().key(id),
+        spec.interactive_grid.then_some(selected),
         Some(i + 2),
         row_tree.as_ref().map(|rt| rt.nesting),
     )
@@ -102,7 +103,7 @@ pub(super) fn build_row_el(
         }
         Color { a: 1.0, ..spec.bg }
     };
-    if spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
+    if spec.interactive_grid && spec.cursor_outline && st.multi && st.cursor.as_deref() == Some(id) {
         r = r.outline(1.0, -1.0, spec.focus);
     }
     if let (Some(rt), Some(tv)) = (&row_tree, &spec.tree)
@@ -110,7 +111,7 @@ pub(super) fn build_row_el(
     {
         if let Some(c) = spec.cols.get(tv.column_index) {
             let mut el = spanned_cell_el(c, cell(&c.id), stretch_cells, spec, tv, rt)
-                .key(c.id.clone())
+                .key(c.id.as_str())
                 .column_span(spec.cols.len())
                 .column_index(1);
             if spec.plan.windowing_active {
@@ -129,7 +130,7 @@ pub(super) fn build_row_el(
                 let c = &spec.cols[j];
                 let col_tree = row_tree.as_ref().filter(|_| spec.tree.is_some_and(|tv| tv.column_index == j));
                 let mut el = cell_el(c, spec.sizes[j], cell(&c.id), stretch_cells, spec, col_tree)
-                    .key(c.id.clone())
+                    .key(c.id.as_str())
                     .column_index(j + 1);
                 if let Some(pin) = frozen {
                     el = window::apply_frozen(el, pin, frozen_fill, style.rule);
@@ -149,7 +150,9 @@ fn sized(e: El, c: &TableColumn, w: Width) -> El {
     c.apply_width(e, w)
 }
 
-fn justify(e: El, a: Align) -> El {
+/// Aligns a cell container horizontally according to its column's [`Align`]. Shared between
+/// [`Table`] and [`crate::EditableGrid`].
+pub(crate) fn justify_cell(e: El, a: Align) -> El {
     match a {
         Align::Start => e,
         Align::Center => e.justify_center(),
@@ -157,14 +160,27 @@ fn justify(e: El, a: Align) -> El {
     }
 }
 
-fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool, selection: Color) -> El {
+/// Builds a truncated, tooltip-enabled display element for a [`Cell`] shared by [`Table`] and
+/// [`crate::EditableGrid`]. Passes `&str` to [`text`] before moving `String` into
+/// `help_when_truncated`, keeping short cell strings inline with zero extra allocation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_cell_content(
+    align: Align,
+    cell: Cell,
+    font: rune::TextStyle,
+    mono: rune::TextStyle,
+    text_color: Color,
+    muted_color: Color,
+    selectable: bool,
+    selection: Color,
+) -> El {
     match cell.content {
         CellContent::Text(t) => {
-            let color = cell.color.unwrap_or(if cell.muted { style.muted } else { style.text });
-            let e = text(t.clone())
-                .font(if cell.mono { style.mono } else { style.font })
+            let color = cell.color.unwrap_or(if cell.muted { muted_color } else { text_color });
+            let e = text(t.as_str())
+                .font(if cell.mono { mono } else { font })
                 .color(color)
-                .align(c.align)
+                .align(align)
                 .truncate()
                 .shrink()
                 .min_w(0.0)
@@ -175,28 +191,106 @@ fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool,
     }
 }
 
-fn cell_el(c: &TableColumn, w: Width, cell: Cell, stretch: bool, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
+/// Compact `Copy` header-sort chevron tokens shared between [`Table`] and [`crate::EditableGrid`].
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderSortTokens {
+    pub(crate) chevron_up: &'static rune::Icon,
+    pub(crate) chevron_down: &'static rune::Icon,
+    pub(crate) chevron_size: f32,
+    pub(crate) hover: Color,
+}
+
+impl HeaderSortTokens {
+    pub(crate) fn from_kit(k: &Kit) -> Self {
+        Self {
+            chevron_up: k.glyph.chevron_up,
+            chevron_down: k.glyph.chevron_down,
+            chevron_size: k.text_size(14.0),
+            hover: k.c.hover,
+        }
+    }
+}
+
+/// Builds the default title + optional sort-chevron header row shared between [`Table`] and
+/// [`crate::EditableGrid`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_header_title(
+    title: &str,
+    font: rune::TextStyle,
+    sorted: Option<SortDir>,
+    active_color: Color,
+    idle_color: Color,
+    tokens: HeaderSortTokens,
+    with_keys: bool,
+    with_truncated_tooltip: bool,
+) -> El {
+    let mut label = text(title)
+        .font(font)
+        .color(if sorted.is_some() { active_color } else { idle_color })
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+    if with_keys {
+        label = label.key("title");
+    }
+    if with_truncated_tooltip {
+        label = label.help_when_truncated(title);
+    }
+    let mut inner = row().gap(2.0).center_y().min_w(0.0).shrink().child(label).a11y_hidden();
+    if with_keys {
+        inner = inner.key("inner");
+    }
+    if let Some(d) = sorted {
+        let glyph = if d == SortDir::Ascending { tokens.chevron_up } else { tokens.chevron_down };
+        let mut chev = icon(glyph, tokens.chevron_size).color(active_color);
+        if with_keys {
+            chev = chev.key("sort");
+        }
+        inner = inner.child(chev);
+    }
+    inner
+}
+
+fn cell_inner(c: &TableColumn, cell: Cell, style: &TableStyle, selectable: bool, selection: Color) -> El {
+    render_cell_content(c.align, cell, style.font, style.mono, style.text, style.muted, selectable, selection)
+}
+
+fn make_cell_box(c: &TableColumn, cell_label: Option<String>, interactive_grid: bool) -> El {
+    if c.row_header {
+        rune_headless::table::aria_row_header(row(), cell_label.unwrap_or_default(), None)
+    } else {
+        let mut b = rune_headless::table::aria_cell(row(), interactive_grid, None, None);
+        if let Some(lbl) = cell_label {
+            b = b.label(lbl);
+        }
+        b
+    }
+}
+
+fn cell_el(c: &TableColumn, w: Width, mut cell: Cell, stretch: bool, spec: &RowSpec, row_tree: Option<&RowTreeBind<'_>>) -> El {
     let style = &spec.style;
+    let cell_label = cell.label.take();
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None);
+    let mut cell_box = make_cell_box(c, cell_label, spec.interactive_grid);
     if !stretch {
         cell_box = cell_box.h_full();
     }
-    let base = justify(sized(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
+    let base = justify_cell(sized(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c, w), c.align);
     match (row_tree, &spec.tree) {
         (Some(rt), Some(tv)) => tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner),
         _ => base.child(inner),
     }
 }
 
-fn spanned_cell_el(c: &TableColumn, cell: Cell, stretch: bool, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
+fn spanned_cell_el(c: &TableColumn, mut cell: Cell, stretch: bool, spec: &RowSpec, tv: &TreeVisuals, rt: &RowTreeBind<'_>) -> El {
     let style = &spec.style;
+    let cell_label = cell.label.take();
     let inner = cell_inner(c, cell, style, spec.selectable_cells, spec.selection);
-    let mut cell_box = rune_headless::table::aria_cell(row(), true, None, None).w_full();
+    let mut cell_box = make_cell_box(c, cell_label, spec.interactive_grid).w_full();
     if !stretch {
         cell_box = cell_box.h_full();
     }
-    let base = justify(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c.align);
+    let base = justify_cell(cell_box.px(style.cell_pad).center_y().clip_soft(0.0), c.align);
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
@@ -207,10 +301,14 @@ pub(super) fn header_row(
     plan: &ColumnPlan,
     style: &TableStyle,
     bind: &dyn TableBind,
+    tree: Option<&TreeVisuals>,
+    rows_path: Option<&Rc<str>>,
+    overscan: f32,
     custom_header: &mut dyn FnMut(&str) -> Option<El>,
 ) -> El {
     let (columns, sizes) = (&layout.columns, &layout.sizes);
-    let (dragged, held) = (state.dragged_column(), state.holding_column());
+    let (dragged, held) = (state.dragged_column_in(columns), state.holding_column());
+    let sort_tokens = HeaderSortTokens::from_kit(k);
     let mut rule = el().key("rule").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(1.0).fill(style.rule).a11y_hidden();
     if plan.frozen_active {
         rule = rule.paint_order(1);
@@ -234,30 +332,29 @@ pub(super) fn header_row(
         let sorted = state.sort().filter(|(id, _)| *id == c.id).map(|(_, d)| d);
         let custom = custom_header(&c.id);
         let is_custom = custom.is_some();
-        let mut inner = if let Some(content) = custom {
-            justify(row().key("inner").gap(2.0).center_y().min_w(0.0).grow(1.0).shrink(), c.align).child(content)
-        } else {
-            let title = text(c.title.clone())
-                .key("title")
-                .font(style.header_font)
-                .color(if sorted.is_some() { style.text } else { style.header_text })
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .help_when_truncated(c.title.clone());
-            row().key("inner").gap(2.0).center_y().min_w(0.0).shrink().child(title).a11y_hidden()
-        };
-        if let Some(d) = sorted
-            && (!is_custom || c.sortable)
-        {
-            let glyph = if d == SortDir::Ascending { k.glyph.chevron_up } else { k.glyph.chevron_down };
-            let mut chev = icon(glyph, k.text_size(14.0)).key("sort").color(style.text);
-            if is_custom {
-                chev = chev.a11y_hidden();
+        let inner = if let Some(content) = custom {
+            let mut r =
+                justify_cell(row().key("inner").gap(2.0).center_y().min_w(0.0).grow(1.0).shrink(), c.align).child(content);
+            if let Some(d) = sorted
+                && c.sortable
+            {
+                let glyph = if d == SortDir::Ascending { sort_tokens.chevron_up } else { sort_tokens.chevron_down };
+                r = r.child(icon(glyph, sort_tokens.chevron_size).key("sort").color(style.text).a11y_hidden());
             }
-            inner = inner.child(chev);
-        }
-        let mut cell = justify(
+            r
+        } else {
+            render_header_title(
+                &c.title,
+                style.header_font,
+                sorted,
+                style.text,
+                style.header_text,
+                sort_tokens,
+                true,
+                true,
+            )
+        };
+        let mut cell = justify_cell(
             sized(
                 rune_headless::table::aria_column_header(row(), c.accessible_label().to_owned(), sorted, Some(j + 1)).h_full().px(style.cell_pad).center_y(),
                 c,
@@ -265,25 +362,37 @@ pub(super) fn header_row(
             ),
             c.align,
         )
-        .key(c.id.clone())
+        .key(c.id.as_str())
         .child(inner);
-        cell = bind.bind_header_layout(cell, c.id.clone(), plan.windowing_active);
+        cell = bind.bind_header_layout(cell, Rc::clone(columns), j, plan.windowing_active);
         if let Some(pin) = frozen {
             cell = window::apply_frozen(cell, pin, header_bg, style.rule);
         }
-        if c.sortable {
-            let hover = if frozen.is_some() { window::opaque_over(header_bg, k.c.hover) } else { k.c.hover };
-            cell = bind.bind_header_sort(k.apply_hover_motion(cell.cursor(Cursor::Pointer).hover(hover)), c.id.clone());
+        if c.sortable && bind.can_mutate_state() {
+            let hover = if frozen.is_some() { window::opaque_over(header_bg, sort_tokens.hover) } else { sort_tokens.hover };
+            cell = bind.bind_header_sort(
+                k.apply_hover_motion(cell.cursor(Cursor::Pointer).hover(hover)),
+                Rc::clone(columns),
+                j,
+            );
         }
-        cell = bind.bind_header_secondary_press(cell, c.id.clone());
-        cell = bind.bind_header_reorder(cell, j, layout.declared.clone(), held);
+        cell = bind.bind_header_secondary_press(cell, Rc::clone(columns), j);
+        cell = bind.bind_header_reorder(cell, c.id.clone(), Rc::clone(&layout.declared), layout.declared_id, held);
         if let Some((_, dx)) = dragged.filter(|&(from, _)| from == j) {
             // The dragged header follows the pointer over its neighbours.
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
-        if c.resizable {
-            let next = columns.get(j + 1).filter(|n| n.resizable).cloned();
-            cell = cell.child(resize_handle(c.clone(), next, style.rule, j == last, bind));
+        if c.resizable && bind.can_mutate_state() {
+            let next_idx = columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1);
+            let fit_target = FitTarget {
+                style: *style,
+                sort_chevron_w: sort_tokens.chevron_size.ceil(),
+                has_custom_header: is_custom,
+                tree_indent: tree.filter(|tv| tv.column_index == j).map(|tv| tv.indent),
+                rows_path: rows_path.cloned(),
+                overscan,
+            };
+            cell = cell.child(resize_handle(Rc::clone(columns), j, next_idx, fit_target, style.rule, j == last, bind));
         } else if j != last {
             cell = cell.child(el().key("rule").pin(None, Some(8.0), Some(0.0), Some(8.0)).w(1.0).fill(style.rule).a11y_hidden());
         }
@@ -295,14 +404,22 @@ pub(super) fn header_row(
 /// The drag target on a header cell's right edge: a hairline that trades width between this
 /// column and its resizable right neighbour (or resizes this column alone when trailing or beside
 /// a non-resizable column), clamped to each column's bounds. A double click puts them back.
-fn resize_handle(c: TableColumn, next: Option<TableColumn>, rule: Color, last: bool, bind: &dyn TableBind) -> El {
+fn resize_handle(
+    columns: Rc<[TableColumn]>,
+    left_idx: usize,
+    right_idx: Option<usize>,
+    fit_target: FitTarget,
+    rule: Color,
+    last: bool,
+    bind: &dyn TableBind,
+) -> El {
     let line = el().key("line").w(1.0).h_full().fill(if last { Color::TRANSPARENT } else { rule }).a11y_hidden();
-    let handle = rune_headless::table::aria_resize_handle(row().key("resize"), c.accessible_label())
+    let handle = rune_headless::table::aria_resize_handle(row().key("resize"), columns[left_idx].accessible_label())
         .pin(None, Some(6.0), Some(-4.0), Some(6.0))
         .w(9.0)
         .justify_center()
         .cursor(Cursor::ResizeColumn);
-    bind.bind_resize(handle, c, next).child(line)
+    bind.bind_resize(handle, columns, left_idx, right_idx, fit_target).child(line)
 }
 
 impl<S: 'static> Table<S> {

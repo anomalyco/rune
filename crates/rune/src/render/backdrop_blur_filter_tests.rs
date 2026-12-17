@@ -288,10 +288,7 @@ fn gpu_filtered_backdrop_blur_matches_cpu_boot_on_opaque_and_alpha_modifying_mat
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
-    use naga::{
-        Binding, TypeInner, front::wgsl, proc::Layouter,
-        valid::{Capabilities, ValidationFlags, Validator},
-    };
+    use rune_gpu::wgsl::{FieldBinding, parse_and_validate, struct_layout};
 
     assert_eq!(size_of::<BackdropCompositeUniform>(), 96);
     assert!(align_of::<BackdropCompositeUniform>() <= 16);
@@ -306,28 +303,18 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     let luma_u = BackdropCompositeUniform::from_matrix([0.0; 4], ColorMatrix::luminance_to_alpha());
     assert!(!luma_u.preserves_alpha());
 
-    // Validate WGSL with Naga and assert exact struct sizes & std140/WGSL field offsets.
+    // Validate WGSL and assert exact struct sizes & std140/WGSL field offsets.
     let source = rune_render::backdrop_blur::filter_composite_wgsl();
-    let module = wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("filter_composite_wgsl parse failed: {}", e.emit_to_string(&source)));
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
+    let module = parse_and_validate(&source)
         .unwrap_or_else(|e| panic!("filter_composite_wgsl validation failed: {e}"));
-    let mut layouter = Layouter::default();
-    layouter.update(module.to_ctx()).expect("layouter update");
 
     let check_struct = |name: &str, expected_size: usize, expected_fields: &[(&str, usize)]| {
-        let (handle, ty) = module
-            .types
-            .iter()
-            .find(|(_, t)| t.name.as_deref() == Some(name))
+        let layout = struct_layout(&module, name)
             .unwrap_or_else(|| panic!("WGSL struct {name} not found"));
-        assert_eq!(layouter[handle].size as usize, expected_size, "{name} size mismatch");
-        let TypeInner::Struct { members, span } = &ty.inner else { panic!("{name} is not a struct") };
-        assert_eq!(*span as usize, expected_size, "{name} span mismatch");
-        assert_eq!(members.len(), expected_fields.len(), "{name} field count mismatch");
-        for (member, &(field, off)) in members.iter().zip(expected_fields) {
-            assert_eq!(member.name.as_deref(), Some(field), "{name}.{field} name mismatch");
+        assert_eq!(layout.size as usize, expected_size, "{name} size mismatch");
+        assert_eq!(layout.fields.len(), expected_fields.len(), "{name} field count mismatch");
+        for (member, &(field, off)) in layout.fields.iter().zip(expected_fields) {
+            assert_eq!(member.name.as_str(), field, "{name}.{field} name mismatch");
             assert_eq!(member.offset as usize, off, "{name}.{field} offset mismatch");
         }
     };
@@ -347,8 +334,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     ]);
 
     // Verify vertex input @location(N) bindings agree with shader_consts.
-    let (_, in_ty) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("In")).expect("In struct");
-    let TypeInner::Struct { members, .. } = &in_ty.inner else { panic!("In is not a struct") };
+    let in_s = struct_layout(&module, "In").expect("In struct");
     for &(field, loc) in &[
         ("rect", shader_consts::ATTR_RECT_LOC),
         ("radii", shader_consts::ATTR_RADII_LOC),
@@ -356,9 +342,9 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
         ("clip", shader_consts::ATTR_CLIP_LOC),
         ("fade", shader_consts::ATTR_FADE_LOC),
     ] {
-        let m = members.iter().find(|m| m.name.as_deref() == Some(field)).expect(field);
+        let m = in_s.fields.iter().find(|m| m.name == field).expect(field);
         assert!(
-            matches!(m.binding, Some(Binding::Location { location, .. }) if location == loc),
+            matches!(m.binding, Some(FieldBinding::Location { location, .. }) if location == loc),
             "In.{field} expected @location({loc}), got {:?}",
             m.binding
         );

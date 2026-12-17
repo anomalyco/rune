@@ -1,11 +1,15 @@
 //! macOS native dispatch profile: cargo run -p rune --profile perf --example menu_repeat_profile
 //! Opens a small window, injects held Option-Down, reports dispatch latency, then exits.
 #[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
 mod macos {
     use rune::{App, AppHandle, AppSpec, Key, KeyEvent, MenuItem, Tx, text};
-    use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::{NSPoint, NSString};
+    use rune_objc::app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{
+        AnyObject, NO, NSPoint, NSString, RcBlock, Retained, autoreleasepool, class, msg_send,
+        objc_bool,
+    };
 
     #[derive(Default)]
     struct State { keys: usize, repeats: usize, menu: usize }
@@ -17,34 +21,49 @@ mod macos {
         true
     }
 
-    #[allow(unsafe_code)]
     fn later(f: impl Fn() + 'static) {
-        let block = block2::RcBlock::new(move |_: *mut AnyObject| f());
-        // SAFETY: installed on the main run loop. NSTimer retains the copied block until firing.
+        let block = RcBlock::new(move |_: *mut AnyObject| f());
+        // SAFETY: installed on the main run loop. NSTimer retains the copied block until firing
+        // and the run loop retains the returned autoreleased timer.
         unsafe {
-            let _: Retained<AnyObject> = msg_send![class!(NSTimer),
-                scheduledTimerWithTimeInterval: 0.5f64, repeats: false, block: &*block];
+            let _timer: *mut AnyObject = msg_send![class!(NSTimer),
+                scheduledTimerWithTimeInterval: 0.5f64, repeats: NO, block: block.as_ptr()];
         }
     }
 
     fn profile(handle: AppHandle<State>) {
+        assert!(NSThread::is_main_thread(), "must run on the main thread");
         // A main-run-loop timer with retained AppKit window/events.
-        {
-            let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
-            let window = app.keyWindow().expect("profile window");
+        autoreleasepool(|| {
+            // SAFETY: verified above to run on the macOS main thread.
+            let app = unsafe { NSApplication::shared_application() };
+            let window = app.key_window().expect("profile window");
             let chars = NSString::from_str("\u{f701}");
             let mut samples = Vec::new();
             for i in 0..30 {
-                let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                    NSEventType::KeyDown, NSPoint::new(0.0, 0.0), NSEventModifierFlags::Option,
-                    0.0, window.windowNumber(), None, &chars, &chars, i > 0, 125,
-                ).unwrap();
+                // SAFETY: arguments match `+[NSEvent keyEventWithType:...]`; returns a `+0` autoreleased `NSEvent *`.
+                let event: Retained<NSEvent> = unsafe {
+                    let raw: *mut NSEvent = msg_send![
+                        class!(NSEvent),
+                        keyEventWithType: NSEventType::KeyDown,
+                        location: NSPoint::new(0.0, 0.0),
+                        modifierFlags: NSEventModifierFlags::Option,
+                        timestamp: 0.0f64,
+                        windowNumber: window.window_number(),
+                        context: std::ptr::null::<AnyObject>(),
+                        characters: chars.as_objc_ptr(),
+                        charactersIgnoringModifiers: chars.as_objc_ptr(),
+                        isARepeat: objc_bool(i > 0),
+                        keyCode: 125u16
+                    ];
+                    Retained::retain_raw(raw).expect("NSEvent.keyEventWithType: returned NULL")
+                };
                 let start = rune::time::now();
-                app.sendEvent(&event);
+                app.send_event(&event);
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             println!("native_dispatch_ms={samples:?}");
-        }
+        });
         later(move || {
             let quit = handle.clone();
             handle.update(move |s, _| {

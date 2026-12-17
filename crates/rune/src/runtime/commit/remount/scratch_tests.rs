@@ -44,17 +44,17 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
     }
     while rt.frame(1.0 / 120.0) {}
     let spine_buf0 = (
-        rt.commit.memo.remount_spine.as_ptr(),
-        rt.commit.memo.remount_spine.capacity(),
+        rt.commit.memo_reuse.remount_spine.as_ptr(),
+        rt.commit.memo_reuse.remount_spine.capacity(),
     );
     let map_buf0 = (
-        rt.commit.memo.remount_old_to_new.as_ptr(),
-        rt.commit.memo.remount_old_to_new.capacity(),
+        rt.commit.memo_reuse.remount_old_to_new.as_ptr(),
+        rt.commit.memo_reuse.remount_old_to_new.capacity(),
     );
     assert!(spine_buf0.1 >= rt.tree.nodes.len());
     assert!(map_buf0.1 >= rt.tree.nodes.len());
-    assert!(rt.commit.memo.remount_spine.is_empty());
-    assert!(rt.commit.memo.remount_old_to_new.is_empty());
+    assert!(rt.commit.memo_reuse.remount_spine.is_empty());
+    assert!(rt.commit.memo_reuse.remount_old_to_new.is_empty());
 
     let remounts_before = rt.stats.remounts;
     for _ in 0..12 {
@@ -62,16 +62,16 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
         rt.frame(1.0 / 120.0);
         assert_eq!(
             (
-                rt.commit.memo.remount_spine.as_ptr(),
-                rt.commit.memo.remount_spine.capacity(),
+                rt.commit.memo_reuse.remount_spine.as_ptr(),
+                rt.commit.memo_reuse.remount_spine.capacity(),
             ),
             spine_buf0,
             "remount_spine must reuse its heap buffer without reallocating across scroll frames"
         );
         assert_eq!(
             (
-                rt.commit.memo.remount_old_to_new.as_ptr(),
-                rt.commit.memo.remount_old_to_new.capacity(),
+                rt.commit.memo_reuse.remount_old_to_new.as_ptr(),
+                rt.commit.memo_reuse.remount_old_to_new.capacity(),
             ),
             map_buf0,
             "remount_old_to_new must reuse its heap buffer without reallocating across scroll frames"
@@ -80,13 +80,13 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
     assert!(rt.stats.remounts > remounts_before);
 
     // Rest shrinks oversized scratch buffers back to their resting floor.
-    rt.commit.memo.remount_spine.reserve(4096);
-    rt.commit.memo.remount_old_to_new.reserve(4096);
-    assert!(rt.commit.memo.remount_spine.capacity() >= 4096);
-    assert!(rt.commit.memo.remount_old_to_new.capacity() >= 4096);
+    rt.commit.memo_reuse.remount_spine.reserve(4096);
+    rt.commit.memo_reuse.remount_old_to_new.reserve(4096);
+    assert!(rt.commit.memo_reuse.remount_spine.capacity() >= 4096);
+    assert!(rt.commit.memo_reuse.remount_old_to_new.capacity() >= 4096);
     rt.core_mut().rest();
-    assert!(rt.commit.memo.remount_spine.capacity() <= 64);
-    assert!(rt.commit.memo.remount_old_to_new.capacity() <= 64);
+    assert!(rt.commit.memo_reuse.remount_spine.capacity() <= 64);
+    assert!(rt.commit.memo_reuse.remount_old_to_new.capacity() <= 64);
 }
 #[test]
 fn remount_growth_reserves_spine_and_old_to_new_for_post_emit_node_count() {
@@ -121,17 +121,17 @@ fn remount_growth_reserves_spine_and_old_to_new_for_post_emit_node_count() {
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.commit.memo.remount_spine.capacity() >= rt.tree.nodes.len(),
+        rt.commit.memo_reuse.remount_spine.capacity() >= rt.tree.nodes.len(),
         "remount_spine capacity ({}) must cover post-emit nodes.len() ({})",
-        rt.commit.memo.remount_spine.capacity(),
+        rt.commit.memo_reuse.remount_spine.capacity(),
         rt.tree.nodes.len()
     );
     assert!(
-        rt.commit.memo.remount_old_to_new.capacity() >= rt.tree.nodes.len(),
+        rt.commit.memo_reuse.remount_old_to_new.capacity() >= rt.tree.nodes.len(),
         "remount_old_to_new capacity ({}) must cover post-emit nodes.len() ({})",
-        rt.commit.memo.remount_old_to_new.capacity(),
+        rt.commit.memo_reuse.remount_old_to_new.capacity(),
         rt.tree.nodes.len()
     );
-    assert!(rt.commit.memo.remount_spine.is_empty());
-    assert!(rt.commit.memo.remount_old_to_new.is_empty());
+    assert!(rt.commit.memo_reuse.remount_spine.is_empty());
+    assert!(rt.commit.memo_reuse.remount_old_to_new.is_empty());
 }

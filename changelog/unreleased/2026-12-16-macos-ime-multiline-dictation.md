@@ -1,0 +1,1 @@
+- Fixed macOS IME dictation commits containing line breaks (`\n`, `\r`, `\r\n`) staying stuck in preedit or disappearing on mouse-down by allowing line breaks alongside non-whitespace content in `MacosIme::insert_text` and `MacosIme::finish_mouse_down` while still rejecting bare line breaks and all other control scalars.

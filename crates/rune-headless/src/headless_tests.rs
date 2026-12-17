@@ -873,3 +873,33 @@ fn headless_menu_id_keys_and_active_id_inline_and_anchored() {
     assert_eq!(rt_inline.state.inline_active.as_deref(), Some("paste"));
     assert_eq!(rt_inline.state.inline_tx_indices, vec![2]);
 }
+
+#[test]
+fn toggle_switch_checkbox_aria_disabled_keeps_focus_and_drops_handlers() {
+    #[derive(Default)]
+    struct App { hits: usize }
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().gap(4.0)
+            .child(Toggle::new(true, el().key("tog").size(40.0, 20.0)).label("Bold").aria_disabled(true).on_toggle(|s: &mut App| s.hits += 1).build())
+            .child(Switch::new(false, el().key("sw").size(40.0, 20.0)).label("Sync").aria_disabled(true).on_toggle(|s: &mut App| s.hits += 1).build())
+            .child(Checkbox::new(false, el().key("cb").size(40.0, 20.0)).label("Accept").aria_disabled(true).on_toggle(|s: &mut App| s.hits += 1).build())
+            .child(Checkbox::new(false, el().key("cb-hard").size(40.0, 20.0)).label("Hard").disabled(true).aria_disabled(true).on_toggle(|s: &mut App| s.hits += 1).build())
+    }
+    let mut rt = Runtime::new(App::default(), view, (200.0, 140.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    for k in ["tog", "sw", "cb", "cb-hard"] {
+        assert!(has_state(find_a11y(&tree, k).unwrap(), "disabled"), "{k} exposes disabled");
+    }
+    for k in ["tog", "sw", "cb"] {
+        rt.update(|_, tx| tx.focus(k, true));
+        settle(&mut rt);
+        assert_eq!(focused_key(&rt).as_deref(), Some(k), "{k} stays focusable");
+        press_text(&mut rt, " ");
+        press_key(&mut rt, Key::Enter);
+    }
+    rt.update(|_, tx| tx.focus("cb-hard", true));
+    settle(&mut rt);
+    assert_ne!(focused_key(&rt).as_deref(), Some("cb-hard"), "hard disabled wins over aria_disabled");
+    assert_eq!(rt.state.hits, 0, "aria_disabled drops toggle handlers");
+}

@@ -481,16 +481,18 @@ fn code_editor_explicit_wrap_width_aligns_gutter_and_snapshot_on_first_frame() {
         (280.0, 260.0),
         Env::new(true, 1.0),
     );
-    // Single frame only: explicit wrap_width settles gutter & snapshot on Frame 1.
+    // Single frame only: explicit wrap_width aligns gutter & snapshot on Frame 0; the follow-up
+    // frame delivers the positive layout callback (live-only) to confirm is_wrap_settled().
     rt.frame(0.0);
 
     let gutter = find_text(&rt, "gutter-numbers");
     assert!(gutter.starts_with("10001\n\n"), "first frame must already align: {gutter:?}");
     assert!(gutter.ends_with("\n10002"));
-    assert!(layout.is_wrap_settled(), "explicit wrap_width settles CodeLayoutHandle on Frame 1");
     let snap = layout.snapshot().unwrap();
     assert_eq!(snap.wrap_width(), Some(text_w));
     assert!(snap.visible_line(0).unwrap().visual_row_count >= 3);
+    rt.frame(1.0 / 60.0);
+    assert!(layout.is_wrap_settled(), "explicit wrap_width settles CodeLayoutHandle once layout confirms width");
 }
 
 #[test]
@@ -705,8 +707,8 @@ fn layout_snapshot_retains_build_measurer_for_out_of_scope_position_queries() {
 
     let mut ts_a = TextSystem::default()
         .with_measurer(Rc::new(VariableHeightMeasurer { heights: &[22.0, 31.0], cell_w: 17.5 }));
-    let parley_snap = CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style));
-    let parley_x3 = parley_snap.x_for_byte(3);
+    let engine_snap = CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style));
+    let engine_x3 = engine_snap.x_for_byte(3);
     let snap_a = lend(&mut ts_a, || CodeLayoutSnapshot::build(src, &[], CodeLayoutOptions::new(style)));
 
     // Outside the originating lend() scope, snap_a must still measure with ts_a's measurer.
@@ -714,14 +716,14 @@ fn layout_snapshot_retains_build_measurer_for_out_of_scope_position_queries() {
     assert_eq!(snap_a.x_for_line_col(1, 1), 70.0);
     assert_eq!(snap_a.position_for_line_col(1, 2), [87.5, 22.0]);
 
-    // Inside a different lend() scope with another measurer, both snap_a and parley_snap stay
+    // Inside a different lend() scope with another measurer, both snap_a and engine_snap stay
     // bound to the measurers that built them.
     let mut ts_b = TextSystem::default()
         .with_measurer(Rc::new(VariableHeightMeasurer { heights: &[18.0, 18.0], cell_w: 29.0 }));
     lend(&mut ts_b, || {
         assert_eq!(snap_a.x_for_byte(3), 52.5);
         assert_eq!(snap_a.position_for_line_col(1, 2), [87.5, 22.0]);
-        assert_eq!(parley_snap.x_for_byte(3).to_bits(), parley_x3.to_bits());
+        assert_eq!(engine_snap.x_for_byte(3).to_bits(), engine_x3.to_bits());
     });
 
     // Live Runtime::with_text + CodeLayoutHandle queried after frame() returns keeps the same

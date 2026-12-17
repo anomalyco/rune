@@ -8,8 +8,8 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
   - `El == 160 B` (`crates/rune/src/el.rs`)
   - `Node == 144 B` (`crates/rune/src/runtime/types.rs`)
   - `Visual == 32 B` (`crates/rune/src/el.rs`)
-  - `CompactStyle == 48 B` (`crates/rune-taffy/src/style/mod.rs`)
-  - `RetainedSlot == 152 B` (`crates/rune-taffy/src/store/slot.rs`)
+  - `LayoutStyle` (`CompactStyle`) `== 48 B` (`crates/rune-layout/src/style/mod.rs`)
+  - `CompactCache == 56 B` (`crates/rune-layout/src/cache/mod.rs`), `BoxLayout == 32 B` and `SlotMeta == 8 B` (`crates/rune-layout/src/store/slot.rs`)
   - `NodeCold <= 160 B` (`crates/rune/src/runtime/types/node_cold.rs`)
   - `TextSpec == 112 B` and `TextCold <= 96 B` (`crates/rune/src/el/text_spec.rs`)
   - `Entry<Rc<Layout<Ink>>> == 32 B` (`crates/rune-text/src/layout/cache.rs`)
@@ -59,13 +59,13 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
 ## Text, Fonts & Parley (`rune-text`)
 
 - **System font loading:**
-  - Never register disk system fonts via `fontique 0.12`'s `load_fonts_from_paths` (causes per-face `.ttc` mmaps, UI-thread lock I/O, and Windows `system_weight` re-open storms after rest).
+  - Mmap disk system fonts outside locks via `blobs::load_blob` + `FontCollection::register_fonts` (avoids per-face `.ttc` mmaps, UI-thread lock I/O, and Windows `system_weight` re-open storms after rest).
   - Mmap outside locks via `blobs::load_blob`, register with `register_fonts(blob, None)`, and map localized names through `FamilyAliases`.
   - Share default and repeated `&'static [u8]` font sets using `static` (not `const`) so slice addresses stay stable.
 - **Parley shaping & layout cache (`crates/rune-text/src/layout/cache.rs`):**
-  - Reuse shaping buffers (`parley` `build_into`).
+  - Reuse Stage-1 `Arc<ShapedParagraph>` and Stage-2 `BrokenParagraph::rebreak_into` buffers (`LayoutPool`).
   - Perform in-place `MaxContent -> Definite` re-break via `UNCONSTRAINED_BIT` (bit 31, cleared on single-line definite hit) and `REPEAT_PROBE_BIT` (bit 30, preventing `g -> g+1` re-measure ping-pong).
-  - Reset `parley::LayoutContext` via `LayoutCxScratch` after 4 quiet commits (`LAYOUT_CX_QUIET_COMMITS`) following non-secret `> 16 KiB` (`LAYOUT_CX_RESET_TEXT_BYTES`) shapes.
+  - Reset oversized `TrackedEngineScratch` after 4 quiet commits following non-secret `> 16 KiB` (`OVERSIZED_SCRATCH_TEXT_BYTES`) shapes.
 - **External font sync & kept-layout touching:**
   - Call `sync_external_fonts()` before layout snapshots `text_epoch`.
   - Call `touch_kept_layouts()` (covering `layouts`, `paragraphs`, `elisions`, `runs`) **during a commit when layout skipped kept text, BEFORE `end_commit()`** — never between `end_commit()` and `rest()` (`end_commit()` advances the generation and `rest()` retains entries stamped with the previous generation, so touching after `end_commit()` stamps the wrong generation and can evict the layouts it meant to preserve).
@@ -116,7 +116,7 @@ Detailed per-subsystem invariants referenced from `AGENTS.md`. Verify the sectio
   - Carry `TreeScanSummary` (flags, `InputIndices`, `NodeLists`) across `memo_reused` spans; scan tiny spans (`len <= 2`) linearly instead of binary-searching sparse vectors.
   - Guard `assume_old_present` with `Scene::mutation_gen()` + `nodes_gen`.
   - Prune `None`-phase IDs from `entering_ids` and exclude `.ride_trailing()` from `tx.commit.lands()` skips.
-  - Keep `rune-taffy`'s `LayoutStore::mounted_style` and runtime `FrameState::latch_live` strictly within `0..present_len` (no stale exiting `SlotId`s).
+  - Keep `rune-layout`'s `LayoutStore::mounted_style` and runtime `FrameState::latch_live` strictly within `0..present_len` (no stale exiting `SlotId`s).
 - **`PaintKeep` boundaries & links:**
   - Always call `keep_close(None)` before `close_layers(None)` at the normal pass → raised/lifted overlay pass boundary.
   - Exclude `lifted_excl` without disabling normal-pass siblings.

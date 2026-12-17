@@ -2,19 +2,23 @@
 //! and caret browsing selection).
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
 use serde_json::{Value, json};
 
-use super::patch::clean_zero;
+use super::patch::{
+    DEFAULT_PASSWORD_INPUT_LABEL, DEFAULT_TEXT_INPUT_LABEL, clean_zero, resolved_field_labels,
+};
 use super::text::{clean_slice_for, link_description};
+use super::tree::IdKeyCounts;
 use super::{A11yMirror, CheckedAttr, RuntimeCore, checked_attr, checked_str, clean_slice, finite_range, round1};
 use crate::a11y::roles;
 
 #[derive(Clone, Copy)]
 struct FocusContainer {
     node: usize,
-    ak_role: rune_a11y::Role,
+    ak_role: crate::a11y::Role,
     aria_role: &'static str,
 }
 
@@ -44,9 +48,9 @@ fn is_context_owned_focus_role(focus_role: &str) -> bool {
 
 fn focus_container_role_for(
     focus_role: &str,
-    ancestor_role: rune_a11y::Role,
+    ancestor_role: crate::a11y::Role,
 ) -> Option<&'static str> {
-    use rune_a11y::Role;
+    use crate::a11y::Role;
     match (focus_role, ancestor_role) {
         ("listitem", Role::List) => Some("list"),
         ("option", Role::ListBox) => Some("listbox"),
@@ -65,16 +69,16 @@ fn focus_container_role_for(
     }
 }
 
-fn is_focus_container_boundary(role: rune_a11y::Role) -> bool {
-    use rune_a11y::Role;
+fn is_focus_container_boundary(role: crate::a11y::Role) -> bool {
+    use crate::a11y::Role;
     matches!(
         role,
         Role::Dialog | Role::AlertDialog | Role::Window | Role::Document
     )
 }
 
-fn is_nested_set_container(role: rune_a11y::Role) -> bool {
-    use rune_a11y::Role;
+fn is_nested_set_container(role: crate::a11y::Role) -> bool {
+    use crate::a11y::Role;
     matches!(
         role,
         Role::List
@@ -165,25 +169,49 @@ impl RuntimeCore {
         let rect = focused.map_or([0.0; 4], |(_, _, target, inline_link, _)| {
             self.web_focus_rect(target, inline_link)
         });
-        let at = (
-            self.commit.commits,
-            self.frame.live_text_gen,
-            self.kbd.focus.path().unwrap_or_default().to_owned(),
-            link_focus,
-            self.web_caret_selection_digest(),
-            rect.map(f32::to_bits),
-        );
-        if mirror.focus_at == at { return None; }
-        mirror.focus_at = at;
+        let nodes_gen = self.tree.nodes_gen();
+        let text_fill_gen = self.tree.text_fill_gen;
+        let labels_epoch = crate::labels::epoch();
+        let focus_path = self.kbd.focus.path();
+        let caret_digest = self.web_caret_selection_digest();
+        let rect_bits = rect.map(f32::to_bits);
+        if mirror.focus_at.0 == self.commit.commits
+            && mirror.focus_at.1 == self.frame.live_text_gen
+            && mirror.focus_at.2 == nodes_gen
+            && mirror.focus_at.3 == text_fill_gen
+            && mirror.focus_at.4 == labels_epoch
+            && mirror.focus_at.5.as_deref() == focus_path
+            && mirror.focus_at.6 == link_focus
+            && mirror.focus_at.7 == caret_digest
+            && mirror.focus_at.8 == rect_bits
+        {
+            return None;
+        }
+        mirror.focus_at.0 = self.commit.commits;
+        mirror.focus_at.1 = self.frame.live_text_gen;
+        mirror.focus_at.2 = nodes_gen;
+        mirror.focus_at.3 = text_fill_gen;
+        mirror.focus_at.4 = labels_epoch;
+        match (focus_path, &mut mirror.focus_at.5) {
+            (Some(path), Some(cached)) => path.clone_into(cached),
+            (Some(path), slot @ None) => *slot = Some(path.to_owned()),
+            (None, slot) => *slot = None,
+        }
+        mirror.focus_at.6 = link_focus;
+        mirror.focus_at.7 = caret_digest;
+        mirror.focus_at.8 = rect_bits;
+        let patch_sent_fl = mirror.patch.has_sent_field_labels();
+        let id_counts = mirror.tree_cache.fresh_id_counts(self.commit.commits, nodes_gen, self.frame.live_layout_gen);
+        let mut emitted_fl: Option<(Cow<'static, str>, Cow<'static, str>)> = None;
         let next = focused.map(|(i, active, _, inline_link, text_owner)| match active {
             Some(row) => {
-                let mut item = self.web_focus_item(row, None, rect);
+                let mut item = self.web_focus_item(row, None, rect, id_counts);
                 if let Some(o) = item.as_object_mut() {
                     if text_owner {
                         o.insert("te".into(), json!(true));
                     }
                     o.insert("f".into(), json!(self.mirror_name_with_help(i, None).0.unwrap_or_default()));
-                    if let Some(ac) = self.mirror_aria(i).auto_complete {
+                    if let Some(ac) = self.mirror_aria_with(i, id_counts).auto_complete {
                         o.insert("fac".into(), json!(ac.as_aria()));
                     }
                     let host = &self.tree.nodes[i];
@@ -194,26 +222,52 @@ impl RuntimeCore {
                         o.insert("fti".into(), json!(ti));
                     }
                     self.web_attach_caret_selection(i, o);
+                    if text_owner {
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
+                    }
                 }
                 item.to_string()
             }
             None => {
-                let mut item = self.web_focus_item(i, inline_link, rect);
-                if text_owner
-                    && let Some(o) = item.as_object_mut()
-                    && o.get("o").and_then(Value::as_str) != Some("textbox")
-                {
-                    o.insert("te".into(), json!(true));
+                let mut item = self.web_focus_item(i, inline_link, rect, id_counts);
+                if let Some(o) = item.as_object_mut() {
+                    let is_textbox = o.get("o").and_then(Value::as_str) == Some("textbox");
+                    if text_owner && !is_textbox {
+                        o.insert("te".into(), json!(true));
+                    }
+                    let is_secure = o.get("sec").and_then(Value::as_bool) == Some(true);
+                    if is_textbox || is_secure || text_owner {
+                        emitted_fl = Self::web_attach_field_labels(patch_sent_fl, o);
+                    }
                 }
                 item.to_string()
             }
         }).unwrap_or_default();
         if mirror.focus_json == next { return None; }
+        if let Some((text, password)) = emitted_fl {
+            mirror.patch.note_sent_field_labels(&text, &password);
+        }
         mirror.focus_json = next;
         Some(&mirror.focus_json)
     }
 
-    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4]) -> Value {
+    fn web_attach_field_labels(
+        patch_sent_fl: bool,
+        o: &mut serde_json::Map<String, Value>,
+    ) -> Option<(Cow<'static, str>, Cow<'static, str>)> {
+        let (text, password) = resolved_field_labels();
+        if text != DEFAULT_TEXT_INPUT_LABEL
+            || password != DEFAULT_PASSWORD_INPUT_LABEL
+            || patch_sent_fl
+        {
+            o.insert("fl".into(), json!([text.as_ref(), password.as_ref()]));
+            Some((text, password))
+        } else {
+            None
+        }
+    }
+
+    fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4], id_counts: Option<&IdKeyCounts>) -> Value {
         let n = &self.tree.nodes[i];
         if let Some(k) = inline_link
             && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
@@ -239,9 +293,9 @@ impl RuntimeCore {
         let role = self.a11y_role(i);
         let base_focus_role = role.map_or("group", roles::focus_role);
         let (container, row_ancestor) = self.resolve_focus_container(i, base_focus_role);
-        let focus_role = if role == Some(rune_a11y::Role::Cell)
+        let focus_role = if role == Some(crate::a11y::Role::Cell)
             && container
-                .is_some_and(|c| matches!(c.ak_role, rune_a11y::Role::Grid | rune_a11y::Role::TreeGrid))
+                .is_some_and(|c| matches!(c.ak_role, crate::a11y::Role::Grid | crate::a11y::Role::TreeGrid))
         {
             "gridcell"
         } else {
@@ -260,7 +314,7 @@ impl RuntimeCore {
         let description = self.mirror_description(i, (!name.is_empty()).then_some(name.as_str()), help_as_name);
         if !description.is_empty() { o.insert("d".into(), json!(description)); }
         let mut selected = role.is_some_and(roles::selectable_item).then_some(n.focus.selected);
-        let checked = n.a11y.checked.or_else(|| (role == Some(rune_a11y::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
+        let checked = n.a11y.checked.or_else(|| (role == Some(crate::a11y::Role::RadioButton)).then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
         if let Some(c) = checked {
             match checked_attr(Some(focus_role)) {
                 Some(CheckedAttr::Pressed) => { o.insert("pr".into(), json!(checked_str(c))); }
@@ -285,7 +339,7 @@ impl RuntimeCore {
                 {
                     o.insert("cl".into(), json!(label));
                 }
-                let c_aria = self.mirror_aria(c.node);
+                let c_aria = self.mirror_aria_with(c.node, id_counts);
                 if c_aria.multiselectable() { o.insert("cms".into(), json!(true)); }
                 if let Some(or) = c_aria.orientation { o.insert("cor".into(), json!(or.as_aria())); }
                 if let Some(rc) = c_aria.row_count { o.insert("crc".into(), json!(rc)); }
@@ -314,10 +368,10 @@ impl RuntimeCore {
         }
         if let Some(level) = n.a11y.level { o.insert("l".into(), json!(level)); }
         if n.a11y.disabled || n.inert() { o.insert("dis".into(), json!(true)); }
-        if n.a11y.more.as_deref().is_some_and(|m| m.busy) { o.insert("b".into(), json!(true)); }
+        if n.a11y.more.as_deref().is_some_and(|m| m.busy()) { o.insert("b".into(), json!(true)); }
         if !in_secure && let Some(rg) = finite_range(n) { o.insert("rg".into(), json!(rg)); }
         if let Some(value) = self.mirror_value(i) { o.insert("v".into(), json!(value)); }
-        let aria = self.mirror_aria(i);
+        let aria = self.mirror_aria_with(i, id_counts);
         if aria.multiselectable() { o.insert("ms".into(), json!(true)); }
         if aria.required() { o.insert("rq".into(), json!(true)); }
         if aria.multiline() { o.insert("ml".into(), json!(true)); }
@@ -362,7 +416,7 @@ impl RuntimeCore {
         for p in std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
         {
             let Some(anc_role) = self.a11y_role(p) else { continue; };
-            if is_cell && row_ancestor.is_none() && anc_role == rune_a11y::Role::Row {
+            if is_cell && row_ancestor.is_none() && anc_role == crate::a11y::Role::Row {
                 row_ancestor = Some(p);
                 continue;
             }
@@ -383,13 +437,13 @@ impl RuntimeCore {
         (None, row_ancestor)
     }
 
-    fn is_semantic_tree_group(&self, p: usize, p_role: Option<rune_a11y::Role>) -> bool {
-        if !matches!(p_role, None | Some(rune_a11y::Role::Group)) {
+    fn is_semantic_tree_group(&self, p: usize, p_role: Option<crate::a11y::Role>) -> bool {
+        if !matches!(p_role, None | Some(crate::a11y::Role::Group)) {
             return false;
         }
         let n = &self.tree.nodes[p];
         n.role() == "group"
-            && (n.a11y.explicit_group
+            && (n.explicit_group()
                 || n.a11y.expanded.is_some()
                 || n.label.as_deref().is_some_and(|l| !l.trim().is_empty())
                 || n.a11y
@@ -401,7 +455,7 @@ impl RuntimeCore {
 
     fn is_semantic_tree_branch(&self, p: usize) -> bool {
         let p_role = self.a11y_role(p);
-        p_role == Some(rune_a11y::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
+        p_role == Some(crate::a11y::Role::TreeItem) || self.is_semantic_tree_group(p, p_role)
     }
 
     fn focus_node_pruned(&self, j: usize) -> bool {
@@ -419,7 +473,7 @@ impl RuntimeCore {
     fn non_virtual_set_pos(
         &self,
         i: usize,
-        role: rune_a11y::Role,
+        role: crate::a11y::Role,
         focus_role: &str,
         container: FocusContainer,
     ) -> Option<(usize, Option<usize>)> {

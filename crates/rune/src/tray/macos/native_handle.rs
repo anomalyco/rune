@@ -3,8 +3,9 @@
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, atomic::Ordering};
 
-use objc2::MainThreadMarker;
-use objc2_app_kit::NSStatusBar;
+use rune_objc::app_kit::NSStatusBar;
+use rune_objc::foundation::NSThread;
+use rune_objc::msg_send;
 
 use super::super::{Handler, TrayError, TrayIcon, TrayItem, TraySpec};
 use super::menu::{make_image, validate_icon_layout};
@@ -24,18 +25,21 @@ pub(in crate::tray) struct Native {
 
 impl Native {
     pub(in crate::tray) fn new(spec: TraySpec, on_event: Handler) -> Result<Self, TrayError> {
-        let mtm = MainThreadMarker::new().ok_or_else(|| {
-            TrayError::Backend("macOS tray must be created on the main thread".into())
-        })?;
-        let bar = NSStatusBar::systemStatusBar();
-        let thickness = valid_thickness(bar.thickness());
+        if !NSThread::is_main_thread() {
+            return Err(TrayError::Backend("macOS tray must be created on the main thread".into()));
+        }
+        // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
+        let bar = unsafe { NSStatusBar::system_status_bar() };
+        // SAFETY: `bar` is the live `NSStatusBar` singleton; `-thickness` returns `CGFloat` (`f64`).
+        let raw_thickness: f64 = unsafe { msg_send![&bar, thickness] };
+        let thickness = valid_thickness(raw_thickness);
         let label = accessibility_label(&spec).to_owned();
         let image = make_image(&spec.icon, thickness, &label)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let model = Arc::new(Mutex::new(Model::from_spec(spec, thickness, label)));
-        let target = alloc_button_target(mtm, id, model.clone(), on_event);
-        let host = Rc::new(SystemStatusItem::new(mtm, bar, &target)?);
-        Ok(install_native(mtm, id, model, target, host, &image))
+        let target = alloc_button_target(id, model.clone(), on_event);
+        let host = Rc::new(SystemStatusItem::new(bar, &target)?);
+        Ok(install_native(id, model, target, host, &image))
     }
 
     pub(in crate::tray) fn set_menu(&self, menu: Vec<TrayItem>) {
@@ -48,12 +52,12 @@ impl Native {
             return;
         }
         let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_menu(id, mtm);
+        if NSThread::is_main_thread() {
+            apply_menu(id);
         } else {
             crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_menu(id, mtm);
+                if NSThread::is_main_thread() {
+                    apply_menu(id);
                 }
             });
         }
@@ -62,7 +66,7 @@ impl Native {
     pub(in crate::tray) fn set_tooltip(&self, tooltip: String) {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).tooltip = tooltip;
         let id = self.id;
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             apply_tooltip(id);
         } else {
             crate::platform::main_queue::on_main(move || apply_tooltip(id));
@@ -72,7 +76,7 @@ impl Native {
     pub(in crate::tray) fn set_accessibility_label(&self, label: String) {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).accessibility_label = label;
         let id = self.id;
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             apply_accessibility(id);
         } else {
             crate::platform::main_queue::on_main(move || apply_accessibility(id));
@@ -84,12 +88,12 @@ impl Native {
         validate_icon_layout(&icon, thickness)?;
         self.model.lock().unwrap_or_else(|e| e.into_inner()).icon = icon;
         let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_icon(id, mtm)
+        if NSThread::is_main_thread() {
+            apply_icon(id)
         } else {
             crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_icon(id, mtm).ok();
+                if NSThread::is_main_thread() {
+                    apply_icon(id).ok();
                 }
             });
             Ok(())
@@ -101,12 +105,12 @@ impl Native {
     pub(in crate::tray) fn set_title(&self, title: String) {
         self.model.lock().unwrap_or_else(|e| e.into_inner()).title = title;
         let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            apply_title(id, mtm);
+        if NSThread::is_main_thread() {
+            apply_title(id);
         } else {
             crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    apply_title(id, mtm);
+                if NSThread::is_main_thread() {
+                    apply_title(id);
                 }
             });
         }
@@ -118,7 +122,7 @@ impl Native {
         // From a tray callback this runs inside the button's click tracking, which unhighlights
         // the button when it ends; applying the model's latest value on the next main-queue turn
         // lands after that.
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             apply_highlighted(id);
             if let Some((host, _)) = live_entry(id) {
                 host.on_main(Box::new(move || apply_highlighted(id)));
@@ -130,13 +134,13 @@ impl Native {
 
     pub(in crate::tray) fn rect(&self) -> Option<[i32; 4]> {
         let id = self.id;
-        if let Some(mtm) = MainThreadMarker::new() {
-            refresh_rect(id, mtm)
+        if NSThread::is_main_thread() {
+            refresh_rect(id)
         } else {
             let cached = self.model.lock().unwrap_or_else(|e| e.into_inner()).rect;
             crate::platform::main_queue::on_main(move || {
-                if let Some(mtm) = MainThreadMarker::new() {
-                    let _ = refresh_rect(id, mtm);
+                if NSThread::is_main_thread() {
+                    let _ = refresh_rect(id);
                 }
             });
             cached
@@ -147,7 +151,7 @@ impl Native {
 impl Drop for Native {
     fn drop(&mut self) {
         let id = self.id;
-        if MainThreadMarker::new().is_some() {
+        if NSThread::is_main_thread() {
             remove_item(id);
         } else {
             crate::platform::main_queue::on_main(move || remove_item(id));

@@ -92,6 +92,7 @@ open class RuneView @JvmOverloads constructor(
     private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
+    private var firstFramePresented = false
     private var backGestureInterceptEnabled = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
@@ -130,6 +131,7 @@ open class RuneView @JvmOverloads constructor(
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
     private val credentials: RuneCredentials
+    private val appWidget: RuneAppWidget
     private val spellChecker: RuneSpellChecker
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
@@ -270,11 +272,62 @@ open class RuneView @JvmOverloads constructor(
     val isBackGestureInterceptEnabled: Boolean
         get() = backGestureInterceptEnabled
 
+    /** Whether Rune has presented at least one rendered frame to this [RuneView]. */
+    val hasPresentedFirstFrame: Boolean
+        get() = firstFramePresented
+
+    /**
+     * Internal one-shot first-frame hook reserved for [RuneSplash] so application code setting
+     * [onFirstFrame] never overwrites splash dismissal.
+     */
+    internal var onFirstFrameInternal: (() -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null && firstFramePresented && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    field = null
+                    value.invoke()
+                } else {
+                    mainHandler.post {
+                        if (!detached && firstFramePresented && field === value) {
+                            field = null
+                            value.invoke()
+                        }
+                    }
+                }
+            }
+        }
+
+    /**
+     * Optional one-shot observer invoked on the UI thread once Rune presents its first rendered
+     * frame to this [RuneView]. Assigning a non-null observer after [hasPresentedFirstFrame] is
+     * already `true` invokes it immediately on the UI thread so late listeners and opt-in splash
+     * screens never hang.
+     */
+    var onFirstFrame: (() -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null && firstFramePresented && !detached) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    field = null
+                    value.invoke()
+                } else {
+                    mainHandler.post {
+                        if (!detached && firstFramePresented && field === value) {
+                            field = null
+                            value.invoke()
+                        }
+                    }
+                }
+            }
+        }
+
     init {
         System.loadLibrary(libName)
         RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
         credentials = RuneCredentials.getOrCreate(context)
+        appWidget = RuneAppWidget.getOrCreate(context)
         spellChecker = RuneSpellChecker(
             context = context,
             onResult = { requestId, offsetsUtf16, lengthsUtf16, suggestionCounts, flatSuggestions ->
@@ -1890,6 +1943,9 @@ open class RuneView @JvmOverloads constructor(
     /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
     fun getCredentials(): RuneCredentials = credentials
 
+    /** Called by Rust during [nativeInit] to bind the process-wide AppWidget refresh bridge. */
+    fun getAppWidget(): RuneAppWidget = appWidget
+
     /**
      * Called by Rust (`rune-spell` Android backend) to dispatch an asynchronous
      * `SpellCheckerSession.getSentenceSuggestions` check. Returns `false` when detached or when
@@ -2528,6 +2584,24 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) once Rune presents its first rendered frame to this [RuneView].
+     */
+    fun onFirstFramePresented() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onFirstFramePresented() }
+            return
+        }
+        if (detached || firstFramePresented) return
+        firstFramePresented = true
+        val internalCb = onFirstFrameInternal
+        onFirstFrameInternal = null
+        val userCb = onFirstFrame
+        onFirstFrame = null
+        internalCb?.invoke()
+        userCb?.invoke()
     }
 
     /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */

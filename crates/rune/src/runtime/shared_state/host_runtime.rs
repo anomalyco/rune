@@ -4,6 +4,7 @@
 use super::*;
 
 #[cfg(debug_assertions)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[cold]
 #[inline(never)]
 fn log_shared_window_type_mismatch(expected: &'static str) {
@@ -14,6 +15,7 @@ fn log_shared_window_type_mismatch(expected: &'static str) {
 /// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
 // `Owned` is boxed so the launch moves a pointer, not a runtime holding the app's state;
 // `Shared` holds no state, so its size doesn't depend on the app.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum HostRuntime<S: 'static> {
     /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
@@ -30,6 +32,7 @@ impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl<S: 'static> HostRuntime<S> {
     /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
     /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
@@ -302,7 +305,7 @@ impl<S: 'static> HostRuntime<S> {
         let from_tx = std::mem::take(&mut self.core_mut().host.pending_shared_windows);
         let mut specs: Vec<(SharedWindowSpec<S>, crate::WindowHandle)> = from_handle;
         for req in from_tx {
-            let Some((boxed, handle)) = req.take() else { continue };
+            let Some((boxed, handle)) = crate::window::spec::take_shared_window_request(&req) else { continue };
             match boxed.downcast::<SharedWindowSpec<S>>() {
                 Ok(spec) => specs.push((*spec, handle)),
                 Err(_) => {

@@ -9,6 +9,8 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
+#![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
+
 use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
 use rune_motion::NodeId;
 
@@ -23,12 +25,12 @@ mod cache;
 #[cfg(test)]
 mod cache_tests;
 mod scroll;
-mod sent;
+#[cfg(test)]
+mod shared_tests;
 mod stamp;
 mod update;
 mod walk;
 
-use sent::Sent;
 use stamp::{Stamp, StampKey};
 
 #[cfg(test)]
@@ -36,7 +38,7 @@ pub(crate) use cache::A11yWalkStats;
 pub(crate) use cache::input_focus_hash_impl;
 pub(crate) use stamp::focused_input_hash_impl;
 pub(super) use scroll::is_transform_container;
-pub(super) use update::update_with_revision;
+pub(super) use update::{BoundsMode, TreeCommitTarget, sync_in_place, update_with_revision};
 pub(crate) use walk::virtual_set_pos;
 pub(super) use walk::own_content_print;
 
@@ -79,13 +81,12 @@ pub(super) const fn is_top_sent_id(id: u64) -> bool {
 /// An activated tree: what the platform adapter holds, to diff the next update against.
 #[derive(Default)]
 pub(crate) struct A11yTree {
-    /// Compact metadata per sent node: its fingerprint, pass, children, bounds, rare scroll/live
-    /// fields, and lazy 128-bit content hash (without retaining cloned `rune_a11y::Node` payloads).
-    sent: HashMap<u64, Sent>,
-    /// Incrementally maintained sum of `Sent::heap_bytes()` across `sent` for O(1) `sync_gauge`.
-    sent_heap_bytes: usize,
-    /// Incrementally maintained count of top-level nodes (`is_top_sent_id`) currently in `sent`.
-    sent_top_count: usize,
+    /// Single canonical `rune_a11y::A11yTree` shared directly with the active platform adapter.
+    pub(crate) shared: rune_a11y::SharedA11yTree,
+    /// Incrementally maintained count of top-level nodes (`is_top_sent_id`) currently in `shared`.
+    top_count: usize,
+    /// Spoken-content signatures for active live-region roots (`0` entries when no live regions exist).
+    live_sigs: HashMap<u64, u64>,
     /// Last emitted `text_sub_print` per element id with non-`lines_box` sub-nodes, allowing
     /// `walk::build` to skip `text::text_nodes` when only non-text parent attributes changed.
     sub_prints: HashMap<u64, u64>,
@@ -146,7 +147,6 @@ pub(crate) struct A11yTree {
     changed_scratch: Vec<bool>,
     kept_boxes_scratch: Vec<AkId>,
     sub_stack: Vec<u64>,
-    hash_nids_scratch: Vec<(u64, u8)>,
     gauge: cache::A11yGauge,
     #[cfg(test)]
     last_stats: cache::A11yWalkStats,
@@ -182,7 +182,7 @@ impl A11yTree {
 
     #[inline]
     pub(super) fn contains_sent(&self, id: AkId) -> bool {
-        self.sent.contains_key(&id.0)
+        self.shared.read().contains_node(id)
     }
 
     #[inline]
@@ -190,51 +190,19 @@ impl A11yTree {
         self.cache.prev_nodes_gen()
     }
 
-    #[inline]
-    fn sent_insert(&mut self, id: u64, sent: Sent) {
-        let new_bytes = sent.heap_bytes();
-        if let Some(prev) = self.sent.insert(id, sent) {
-            self.sent_heap_bytes = self.sent_heap_bytes - prev.heap_bytes() + new_bytes;
-        } else {
-            self.sent_heap_bytes += new_bytes;
-            if is_top_sent_id(id) {
-                self.sent_top_count += 1;
-            }
-        }
-    }
-
-    #[inline]
-    fn sent_remove(&mut self, id: u64) -> Option<Sent> {
-        let removed = self.sent.remove(&id)?;
-        self.sent_heap_bytes -= removed.heap_bytes();
-        if is_top_sent_id(id) {
-            self.sent_top_count -= 1;
-        }
-        Some(removed)
-    }
-
-    #[inline]
-    fn sent_retain(&mut self, mut keep: impl FnMut(&u64, &mut Sent) -> bool) {
-        let heap = &mut self.sent_heap_bytes;
-        let top = &mut self.sent_top_count;
-        self.sent.retain(|id, sent| {
-            if keep(id, sent) {
-                true
-            } else {
-                *heap -= sent.heap_bytes();
-                if is_top_sent_id(*id) {
-                    *top -= 1;
-                }
-                false
-            }
-        });
-    }
-
     fn shrink_buffers(&mut self) {
-        let cap = cache::target_cap(self.sent.len(), 64);
-        if self.sent.capacity() > crate::runtime::hash_usable_cap(cap) { self.sent.shrink_to(cap); }
+        {
+            let mut s = self.shared.write();
+            let cap = cache::target_cap(s.node_count(), 64);
+            if s.nodes_capacity() > crate::runtime::hash_usable_cap(cap) {
+                s.shrink_nodes_to(cap);
+            }
+            s.shrink_scratch_if_oversized();
+        }
         let sp = cache::target_cap(self.sub_prints.len(), 16);
         if self.sub_prints.capacity() > crate::runtime::hash_usable_cap(sp) { self.sub_prints.shrink_to(sp); }
+        let ls = cache::target_cap(self.live_sigs.len(), 8);
+        if self.live_sigs.capacity() > crate::runtime::hash_usable_cap(ls) { self.live_sigs.shrink_to(ls); }
         self.line_cache.borrow_mut().clear_and_shrink();
         let sc = cache::target_cap(self.scrollers.len(), 16);
         if self.scrollers.capacity() > sc { self.scrollers.shrink_to(sc); }
@@ -252,16 +220,18 @@ impl A11yTree {
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > 64 { self.changed_scratch.shrink_to(0); }
         self.kept_boxes_scratch.clear(); if self.kept_boxes_scratch.capacity() > 16 { self.kept_boxes_scratch.shrink_to(16); }
         self.sub_stack.clear(); if self.sub_stack.capacity() > 32 { self.sub_stack.shrink_to(32); }
-        self.hash_nids_scratch.clear(); if self.hash_nids_scratch.capacity() > 32 { self.hash_nids_scratch.shrink_to(32); }
     }
 
-    /// Reclaims oversized `A11yTree` and `WalkCache` buffers with 2x capacity hysteresis
+    /// Reclaims oversized canonical tree and `WalkCache` buffers with 2x capacity hysteresis
     /// (shrinking down to ~1.25x live length whenever capacity exceeds `max(len * 2, 512)`), and
     /// releases oversized transient per-walk scratch buffers when `idle` (avoiding reallocation
     /// churn during active animation walks).
     pub(super) fn shrink_if_oversized(&mut self, idle: bool) {
-        let sent_thresh = self.sent.len().saturating_mul(2).max(512);
-        if self.sent.capacity() > sent_thresh || self.cache.is_oversized() {
+        let shared_oversized = {
+            let s = self.shared.read();
+            s.nodes_capacity() > s.node_count().saturating_mul(2).max(512)
+        };
+        if shared_oversized || self.cache.is_oversized() {
             self.shrink_buffers();
         } else if idle {
             self.cache.release_oversized_scratch();
@@ -278,9 +248,9 @@ impl A11yTree {
 
     pub(super) fn sync_gauge(&mut self) {
         if !procwatch::gauges_enabled() { return; }
-        let sent_table = self.sent.capacity() * std::mem::size_of::<(u64, Sent)>();
-        let sent_nodes = self.sent_heap_bytes;
+        let shared_bytes = self.shared.read().heap_bytes();
         let own = self.sub_prints.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.live_sigs.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.line_cache.borrow().heap_bytes()
             + self.scrollers.capacity() * std::mem::size_of::<(usize, Walk)>()
             + self.sticky_nodes.capacity() * std::mem::size_of::<(usize, [f64; 2])>()
@@ -292,9 +262,8 @@ impl A11yTree {
             + self.changed_scratch.capacity()
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
-            + self.hash_nids_scratch.capacity() * std::mem::size_of::<(u64, u8)>()
             + self.name.capacity();
-        self.gauge.set(sent_table + sent_nodes + own + self.cache.heap_bytes());
+        self.gauge.set(shared_bytes + own + self.cache.heap_bytes());
     }
 
     pub(super) fn is_live_muted(&self, id: AkId) -> bool {
@@ -309,6 +278,7 @@ impl A11yTree {
             }
             return;
         }
+        let shared = self.shared.read();
         let mut keep = rune_core::fx::FxHashSet::default();
         for &(id, _) in found.modal_hidden_live {
             match self.live_modal.get(&id).copied() {
@@ -318,7 +288,7 @@ impl A11yTree {
                     keep.insert(id);
                 }
                 None => {
-                    if let Some(prev_sig) = self.sent.get(&id).and_then(Sent::live_sig) {
+                    if let Some(prev_sig) = self.live_sigs.get(&id).copied() {
                         self.live_modal.insert(id, ModalLive::Hidden(prev_sig));
                         keep.insert(id);
                     }
@@ -330,7 +300,7 @@ impl A11yTree {
             let Some(entry) = self.live_modal.get(&id).copied() else { continue };
             let Some(cur_sig) = s.live_sig else { continue };
             match entry {
-                ModalLive::Hidden(prev_sig) if cur_sig == prev_sig && !self.sent.contains_key(&id) => {
+                ModalLive::Hidden(prev_sig) if cur_sig == prev_sig && !shared.contains_node(AkId(id)) => {
                     self.live_modal.insert(id, ModalLive::Muted(prev_sig));
                     keep.insert(id);
                 }
@@ -353,40 +323,78 @@ pub(crate) struct Changes {
     pub(crate) moved: bool,
 }
 
+/// Bit-packed inherited flags carried by [`Walk`] so [`Walk`] stays `<= 80 B` (keeping
+/// `cache::hash::InhState <= 96 B`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(super) struct WalkFlags(pub(super) u16);
+
+impl WalkFlags {
+    /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
+    pub(super) const GONE: u16 = 1 << 0;
+    /// Left out solely because an open modal sits above it.
+    pub(super) const MODAL_GONE: u16 = 1 << 1;
+    /// Inside a scroll viewport, so it can be scrolled into view.
+    pub(super) const SCROLLED: u16 = 1 << 2;
+    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
+    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
+    /// content-space box may move relative to enclosing scroll viewports on scroll.
+    pub(super) const IN_STICKY: u16 = 1 << 3;
+    /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
+    /// children's text into the tree.
+    pub(super) const SECURE: u16 = 1 << 4;
+    /// Inside a live, enabled, allowed ancestor with `El::on_a11y_action`.
+    pub(super) const DELEGATED_A11Y: u16 = 1 << 5;
+    /// Inside an emitted transform-origin container whose `Affine::translate` places its
+    /// subtree in container-local coordinates.
+    pub(super) const IN_TRANSFORM: u16 = 1 << 6;
+    /// Inside a leaf control (`roles::leaf_control`), where `repeats_control` may elide children.
+    pub(super) const IN_LEAF_CONTROL: u16 = 1 << 7;
+    /// Nearest emitted accessibility ancestor carries a non-empty `language` tag, so a cleared
+    /// (`.lang("")`) or `.secure()` descendant must emit `""` to stop native inheritance.
+    pub(super) const IN_LANG: u16 = 1 << 8;
+
+    #[inline]
+    pub(super) const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, bit: u16) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    pub(super) fn set_to(&mut self, bit: u16, on: bool) {
+        if on {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn with(self, bit: u16, on: bool) -> Self {
+        Self(if on { self.0 | bit } else { self.0 & !bit })
+    }
+}
+
 /// One element's place while a tree builds.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Walk {
     /// Index into the walk's slots of the nearest ancestor in the tree (0: the root).
     slot: usize,
-    /// Left out with everything inside it for a non-modal reason (hidden, exiting, secure, ...).
-    gone: bool,
-    /// Left out solely because an open modal sits above it.
-    modal_gone: bool,
     /// How far the scroll viewports above carried it, x and y in points: added back so its
     /// bounds stay in its viewport's content space.
     pub(super) shift: [f64; 2],
-    /// Inside a scroll viewport, so it can be scrolled into view.
-    pub(super) scrolled: bool,
-    /// This element or an ancestor is sticky (`sticky_top` / `sticky_bottom` / `sticky_left`,
-    /// a `Tx::keep_on_screen` hold) or anchored (`El::anchored` / `El::above`), so its
-    /// content-space box may move relative to enclosing scroll viewports on scroll.
-    pub(super) in_sticky: bool,
-    /// Inside an emitted transform-origin container whose `Affine::translate` places its
-    /// subtree in container-local coordinates.
-    pub(super) in_transform: bool,
-    /// Inside a leaf control (`roles::leaf_control`), where `repeats_control` may elide children.
-    pub(super) in_leaf_control: bool,
     /// Vertical window-space clip band from clipping/scrolling ancestors, for a long field's
     /// drawn-line geometry.
     pub(super) clip_y: [f32; 2],
     /// Unrounded `El::a11y_clip` viewport intersection in window points (with `x0 > x1` or
     /// `y0 > y1` representing disjoint nested viewports).
     pub(super) clip: Option<AkRect>,
-    /// Inside a secure ancestor: descendants are omitted so a secure container never leaks its
-    /// children's text into the tree.
-    secure: bool,
-    /// Inside a live, enabled, allowed ancestor with `El::on_a11y_action`.
-    pub(super) delegated_a11y: bool,
+    /// Inherited walk state flags.
+    pub(super) flags: WalkFlags,
 }
 
 /// A node the walk found: the element it is (`None` for the root), where it is, and its
@@ -480,6 +488,10 @@ pub(crate) fn activate(host: &mut SemanticHost<'_>, name: &str) {
     let first = view.a11y().is_none();
     let stale = view.needs_commit() || view.commits() == 0;
     let tree = host.a11y_or_insert();
+    tree.shared = rune_a11y::SharedA11yTree::empty();
+    tree.top_count = 0;
+    tree.live_sigs.clear();
+    tree.sub_prints.clear();
     tree.full = true;
     tree.stamp = None;
     tree.stamp_key = None;
@@ -696,7 +708,7 @@ pub(crate) fn current_revision(view: SemanticView<'_>) -> SemanticRevision {
 /// The AccessKit [`TreeUpdate`] to send the adapter, when active and something it shows changed.
 #[cfg(test)]
 pub(crate) fn update(host: &mut SemanticHost<'_>) -> Option<TreeUpdate> {
-    update_with_revision(host, false).map(|(upd, _)| upd)
+    update_with_revision(host, BoundsMode::Emit).map(|(upd, _)| upd)
 }
 
 /// The accessibility focus in the sent tree.
@@ -706,7 +718,7 @@ pub(super) fn focus_now(view: SemanticView<'_>) -> AkId {
     let n = &view.nodes()[i];
     let id = view.link_focus().filter(|&k| n.text().is_some_and(|t| k < t.cold.links.len()))
         .map_or(element_id(n.id), |k| link_id(n.id, k));
-    let sent = view.a11y().is_some_and(|t| t.sent.contains_key(&id.0));
+    let sent = view.a11y().is_some_and(|t| t.contains_sent(id));
     if sent { id } else { ROOT }
 }
 
@@ -733,7 +745,7 @@ pub(crate) fn accessibility_json(view: SemanticView<'_>) -> serde_json::Value {
 }
 
 fn tree_info() -> TreeInfo {
-    TreeInfo { root: ROOT, toolkit_name: Some("Rune".into()), toolkit_version: Some(env!("CARGO_PKG_VERSION").into()) }
+    TreeInfo { root: ROOT, toolkit_name: Some("Rune"), toolkit_version: Some(env!("CARGO_PKG_VERSION")) }
 }
 
 #[cfg(test)]
@@ -758,7 +770,7 @@ pub(crate) fn last_walk_stats(view: SemanticView<'_>) -> cache::A11yWalkStats {
 #[cfg(test)]
 pub(crate) fn sent_and_cache_capacity(view: SemanticView<'_>) -> (usize, usize) {
     view.a11y()
-        .map_or((0, 0), |t| (t.sent.capacity(), t.cache.nodes_capacity()))
+        .map_or((0, 0), |t| (t.shared.read().nodes_capacity(), t.cache.nodes_capacity()))
 }
 
 #[cfg(test)]

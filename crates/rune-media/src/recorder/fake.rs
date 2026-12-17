@@ -1,11 +1,21 @@
 //! The fake microphone headless runs record from, and the WAV files it reads and writes.
 use super::MicPermission;
+use crate::audio::clip::MAX_CLIP_SAMPLES;
+use crate::audio::scrub::sanitize_sample;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The default fake input's sample rate.
 const RATE: u32 = 48_000;
+/// `KSDATAFORMAT_SUBTYPE_PCM` (`00000001-0000-0010-8000-00aa00389b71`).
+const SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`00000003-0000-0010-8000-00aa00389b71`).
+const SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
 
 /// A microphone for headless runs and tests: recorders started where no window has run (and
 /// any recorder given one with [`Recorder::fake`](super::Recorder::fake)) record from it
@@ -147,13 +157,19 @@ impl Input {
     pub fn sample(&self, i: u64) -> f32 {
         let t = i as f64 / self.rate as f64;
         let tau = std::f64::consts::TAU;
-        match &self.kind {
+        let raw = match &self.kind {
             Kind::Silence => 0.0,
-            Kind::Sine { hz, amplitude } => (amplitude * (tau * hz * t).sin()) as f32,
+            Kind::Sine { hz, amplitude } => {
+                if !hz.is_finite() || !amplitude.is_finite() {
+                    return 0.0;
+                }
+                (amplitude * (tau * hz * t).sin()) as f32
+            }
             Kind::Swell => (0.3 * (0.5 - 0.5 * (tau * t / 1.6).cos()) * (tau * 220.0 * t).sin()) as f32,
             Kind::Samples(s) if s.is_empty() => 0.0,
             Kind::Samples(s) => s[(i % s.len() as u64) as usize],
-        }
+        };
+        sanitize_sample(raw)
     }
 }
 
@@ -164,7 +180,8 @@ pub(super) fn write_wav(path: &Path, input: &Input, frames: u64) -> Result<(), S
     let mut out = BufWriter::new(std::fs::File::create(path).map_err(fail)?);
     out.write_all(&wav_header(input.rate, bytes as u32)).map_err(fail)?;
     for i in 0..frames {
-        let s = (input.sample(i).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        let clamped = sanitize_sample(input.sample(i)).clamp(-1.0, 1.0);
+        let s = (clamped * 32767.0).round() as i16;
         out.write_all(&s.to_le_bytes()).map_err(fail)?;
     }
     out.flush().map_err(fail)
@@ -192,28 +209,54 @@ pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return Err("not a WAV file");
     }
-    let u16_at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
     let u32_at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let (mut fmt, mut data) = (None, None);
-    let mut at = 12;
-    while at + 8 <= b.len() {
+    let mut at = 12usize;
+    while at.saturating_add(8) <= b.len() {
         let len = u32_at(at + 4) as usize;
-        let (start, end) = (at + 8, (at + 8).saturating_add(len).min(b.len()));
+        let start = at + 8;
+        let Some(end) = start.checked_add(len).filter(|&end| end <= b.len()) else {
+            return Err("truncated WAV chunk");
+        };
         match &b[at..at + 4] {
-            b"fmt " if end - start >= 16 => fmt = Some(start),
+            b"fmt " if end - start >= 16 => fmt = Some(start..end),
             b"data" => data = Some(start..end),
             _ => {}
         }
         at = end.saturating_add(len & 1);
     }
-    let (Some(f), Some(data)) = (fmt, data) else { return Err("no fmt or data chunk") };
-    let mut format = u16_at(f);
-    if format == 0xFFFE && f + 26 <= b.len() {
-        format = u16_at(f + 24); // WAVE_FORMAT_EXTENSIBLE: the sub-format's first two bytes.
+    let (Some(fmt), Some(data)) = (fmt, data) else { return Err("no fmt or data chunk") };
+    let fmt_slice = &b[fmt];
+    let fmt_u16 = |i: usize| u16::from_le_bytes([fmt_slice[i], fmt_slice[i + 1]]);
+    let fmt_u32 = |i: usize| u32::from_le_bytes([fmt_slice[i], fmt_slice[i + 1], fmt_slice[i + 2], fmt_slice[i + 3]]);
+    let format = match fmt_u16(0) {
+        0xFFFE => {
+            if fmt_slice.len() < 40 {
+                return Err("invalid fmt chunk");
+            }
+            let subformat = &fmt_slice[24..40];
+            if subformat == SUBTYPE_PCM {
+                1
+            } else if subformat == SUBTYPE_IEEE_FLOAT {
+                3
+            } else {
+                return Err("unsupported WAV sample format (use PCM or 32-bit float)");
+            }
+        }
+        other => other,
+    };
+    let channels = fmt_u16(2) as usize;
+    let rate = fmt_u32(4);
+    let block_align = fmt_u16(12) as usize;
+    let bits = fmt_u16(14);
+    if channels == 0 || channels > 64 || rate == 0 || rate > 768_000 || bits == 0 || !bits.is_multiple_of(8) {
+        return Err("invalid fmt chunk");
     }
-    let (channels, rate, bits) = (u16_at(f + 2) as usize, u32_at(f + 4), u16_at(f + 14));
-    let width = bits as usize / 8;
-    if channels == 0 || rate == 0 || rate > 768_000 || width == 0 {
+    let width = (bits / 8) as usize;
+    let Some(frame_bytes) = width.checked_mul(channels) else {
+        return Err("invalid fmt chunk");
+    };
+    if block_align < frame_bytes {
         return Err("invalid fmt chunk");
     }
     let sample: fn(&[u8]) -> f32 = match (format, bits) {
@@ -221,13 +264,19 @@ pub(super) fn parse_wav(b: &[u8]) -> Result<(u32, Vec<f32>), &'static str> {
         (1, 16) => |s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
         (1, 24) => |s| (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8_388_608.0,
         (1, 32) => |s| i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2_147_483_648.0,
-        (3, 32) => |s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+        (3, 32) => |s| sanitize_sample(f32::from_le_bytes([s[0], s[1], s[2], s[3]])),
         _ => return Err("unsupported WAV sample format (use PCM or 32-bit float)"),
     };
-    let frame = width * channels;
-    let samples = b[data]
-        .chunks_exact(frame)
-        .map(|f| f.chunks_exact(width).map(sample).sum::<f32>() / channels as f32)
+    let data_slice = &b[data];
+    if data_slice.len() / block_align > MAX_CLIP_SAMPLES {
+        return Err("WAV file exceeds maximum sample count");
+    }
+    let samples = data_slice
+        .chunks_exact(block_align)
+        .map(|frame| {
+            let sum = frame[..frame_bytes].chunks_exact(width).map(sample).sum::<f32>();
+            sanitize_sample(sum / channels as f32)
+        })
         .collect();
     Ok((rate, samples))
 }

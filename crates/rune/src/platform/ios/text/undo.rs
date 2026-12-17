@@ -354,15 +354,16 @@ pub(crate) fn step_undo(state: &mut UndoGestureState, event: UndoEvent) -> Effec
 #[cfg(target_os = "ios")]
 #[allow(unsafe_code)]
 mod uikit {
+    use std::ptr;
     use std::sync::Arc;
 
-    use block2::RcBlock;
-    use objc2::rc::{Retained, Weak};
-    use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
-    use objc2::{msg_send, sel};
-    use objc2_foundation::NSString;
+    use rune_objc::{
+        AnyObject, BOOL, Class, ClassBuilder, NO, NSString, RcBlock, Retained, Sel, Weak, YES,
+        from_objc_bool, lookup_class, msg_send, msg_send_super, sel,
+    };
 
     use crate::platform::ios::display_link::WakeSlot;
+    use crate::platform::ios::host::objc::add_method;
     use crate::platform::ios::view::{handle_motion_ended, handle_shake_choice};
 
     use super::ShakeChoice;
@@ -394,10 +395,10 @@ mod uikit {
             let Some(vc) = (unsafe { find_view_controller(view) }) else {
                 return false;
             };
-            let Some(alert_cls) = AnyClass::get(c"UIAlertController") else {
+            let Some(alert_cls) = lookup_class(c"UIAlertController") else {
                 return false;
             };
-            let Some(action_cls) = AnyClass::get(c"UIAlertAction") else {
+            let Some(action_cls) = lookup_class(c"UIAlertAction") else {
                 return false;
             };
 
@@ -407,12 +408,13 @@ mod uikit {
                 NSString::from_str("Redo Typing")
             };
             let alert: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
+                let raw: *mut AnyObject = msg_send![
                     alert_cls,
-                    alertControllerWithTitle: &*title,
-                    message: std::ptr::null::<AnyObject>(),
+                    alertControllerWithTitle: title.as_objc_ptr(),
+                    message: ptr::null::<AnyObject>(),
                     preferredStyle: UI_ALERT_CONTROLLER_STYLE_ALERT
-                ]
+                ];
+                Retained::retain_raw(raw)
             };
             let Some(alert) = alert else {
                 return false;
@@ -430,9 +432,9 @@ mod uikit {
             unsafe {
                 let _: () = msg_send![
                     &*vc,
-                    presentViewController: &*alert,
-                    animated: true,
-                    completion: std::ptr::null::<AnyObject>()
+                    presentViewController: alert.as_ptr(),
+                    animated: YES,
+                    completion: ptr::null::<AnyObject>()
                 ];
             }
             true
@@ -447,8 +449,8 @@ mod uikit {
                 unsafe {
                     let _: () = msg_send![
                         &*alert,
-                        dismissViewControllerAnimated: false,
-                        completion: std::ptr::null::<AnyObject>()
+                        dismissViewControllerAnimated: NO,
+                        completion: ptr::null::<AnyObject>()
                     ];
                 }
             }
@@ -461,7 +463,7 @@ mod uikit {
     /// Must be called on UIKit's main thread with an alert built by `UIAlertController`.
     unsafe fn add_action(
         alert: &AnyObject,
-        action_cls: &AnyClass,
+        action_cls: &Class,
         slot: &Arc<WakeSlot>,
         title: &str,
         style: isize,
@@ -475,25 +477,28 @@ mod uikit {
             }
         });
         let act: Option<Retained<AnyObject>> = unsafe {
-            msg_send![
+            let raw: *mut AnyObject = msg_send![
                 action_cls,
-                actionWithTitle: &*title,
+                actionWithTitle: title.as_objc_ptr(),
                 style: style,
-                handler: &*block
-            ]
+                handler: block.as_ptr()
+            ];
+            Retained::retain_raw(raw)
         };
         if let Some(act) = act {
-            let _: () = unsafe { msg_send![alert, addAction: &*act] };
+            // SAFETY: `alert` is a live `UIAlertController` and `act` is a live `UIAlertAction`.
+            let _: () = unsafe { msg_send![alert, addAction: act.as_ptr()] };
         }
     }
 
     unsafe fn find_view_controller(view: &AnyObject) -> Option<Retained<AnyObject>> {
-        let vc_cls = AnyClass::get(c"UIViewController")?;
+        let vc_cls = lookup_class(c"UIViewController")?;
         let mut responder: *mut AnyObject = unsafe { msg_send![view, nextResponder] };
         let mut hops = 0u8;
         while !responder.is_null() && hops < 32 {
-            let is_vc: objc2::runtime::Bool = unsafe { msg_send![responder, isKindOfClass: vc_cls] };
-            if is_vc.as_bool() {
+            // SAFETY: `responder` is a live non-null `UIResponder *` on the main thread.
+            let is_vc: BOOL = unsafe { msg_send![responder, isKindOfClass: ptr::from_ref(vc_cls)] };
+            if from_objc_bool(is_vc) {
                 // Walk to the topmost presented VC so presentation never fails if a modal is up.
                 let mut top = responder;
                 for _ in 0..8 {
@@ -503,7 +508,8 @@ mod uikit {
                     }
                     top = presented;
                 }
-                return unsafe { Retained::retain(top) };
+                // SAFETY: `top` is a live `UIViewController *` on the main thread.
+                return unsafe { Retained::retain_raw(top) };
             }
             responder = unsafe { msg_send![responder, nextResponder] };
             hops += 1;
@@ -516,7 +522,8 @@ mod uikit {
         if root.is_null() {
             return None;
         }
-        unsafe { Retained::retain(root) }
+        // SAFETY: `root` is a live `UIViewController *` on the main thread.
+        unsafe { Retained::retain_raw(root) }
     }
 
     /// Registers `motionEnded:withEvent:` on `RuneView` for iOS shake-to-undo.
@@ -526,14 +533,16 @@ mod uikit {
     pub(in crate::platform::ios) unsafe fn register_motion_methods(builder: &mut ClassBuilder) {
         // SAFETY: method signature matches `UIResponder.motionEnded:withEvent:`.
         unsafe {
-            builder.add_method(
+            add_method!(
+                builder,
                 sel!(motionEnded:withEvent:),
-                motion_ended as extern "C" fn(*mut AnyObject, Sel, isize, *mut AnyObject),
+                c"v@:q@",
+                motion_ended => extern "C-unwind" fn(*mut AnyObject, Sel, isize, *mut AnyObject)
             );
         }
     }
 
-    extern "C" fn motion_ended(
+    extern "C-unwind" fn motion_ended(
         this: *mut AnyObject,
         _cmd: Sel,
         motion: isize,
@@ -545,10 +554,10 @@ mod uikit {
         // SAFETY: UIKit delivers `motionEnded:withEvent:` on the main thread.
         let handled = unsafe { handle_motion_ended(this, motion) };
         if !handled
-            && let Some(superclass) = AnyClass::get(c"UIView")
+            && let Some(superclass) = lookup_class(c"UIView")
         {
             unsafe {
-                let _: () = msg_send![super(&*this, superclass), motionEnded: motion, withEvent: event];
+                let _: () = msg_send_super![this, superclass, motionEnded: motion, withEvent: event];
             }
         }
     }

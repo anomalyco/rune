@@ -540,16 +540,6 @@ fn read_bounded(path: &Path, cap: usize) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn pid_gone_safe(pid: u32) -> bool {
-    let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) else {
-        return true;
-    };
-    matches!(
-        rustix::process::test_kill_process(rpid),
-        Err(rustix::io::Errno::SRCH)
-    )
-}
-
 /// Sweeps any stale same-UID desktop GUI siblings: for AppImage installs, matches
 /// `APPIMAGE=<dest>` in `/proc/<pid>/environ` plus positive GUI exe identity; for unpacked
 /// installs, matches `/proc/<pid>/exe` pointing to the displaced old binary (`unpacked_old_exe`),
@@ -575,7 +565,7 @@ pub fn sweep_stale_siblings(
     needle.extend_from_slice(b"APPIMAGE=");
     needle.extend_from_slice(dest.as_os_str().as_bytes());
 
-    let mut targets: Vec<rustix::process::Pid> = Vec::new();
+    let mut targets: Vec<libc::pid_t> = Vec::new();
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
@@ -583,7 +573,7 @@ pub fn sweep_stale_siblings(
         if pid == 0 || pid == self_pid || pid == old_pid || pid == child_pid {
             continue;
         }
-        let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) else {
+        let Ok(rpid) = libc::pid_t::try_from(pid) else {
             continue;
         };
         let proc_dir = entry.path();
@@ -642,14 +632,11 @@ pub fn sweep_stale_siblings(
         return 0;
     }
     for &rpid in &targets {
-        rustix::process::kill_process(rpid, rustix::process::Signal::TERM).ok();
+        crate::tx::sys::kill_sigterm(rpid);
     }
     let deadline = rune_core::time::now() + Duration::from_millis(200);
     while rune_core::time::now() < deadline {
-        if targets
-            .iter()
-            .all(|&rpid| pid_gone_safe(rpid.as_raw_nonzero().get() as u32))
-        {
+        if targets.iter().all(|&rpid| crate::tx::sys::pid_is_gone(rpid)) {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));

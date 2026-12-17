@@ -5,8 +5,11 @@ use std::rc::Rc;
 
 use rune_core::tok::TextStyle;
 
-use crate::layout::cache::{LayoutCxScratch, take_layout_cx_resets};
-use crate::measure::{lend, measure_line_heights_with, measure_line_metrics_with};
+use crate::layout::cache::take_layout_cx_resets;
+use crate::measure::{
+    MeasuredLineMetrics, lend, measure_line_heights_with, measure_line_metrics_with,
+    stream_line_metrics_with,
+};
 use crate::{
     CaretSide, CaretStop, Direction, LineEnd, LineHeightMode, MeasuredLine, MeasuredText,
     RichLayoutOptions, TextMeasureRequest, TextMeasurer, TextSystem,
@@ -56,11 +59,7 @@ fn assert_zero_ulp_parity(
     }
 
     assert!(!ts_stream.layouts.has_ephemeral(), "{ctx}: ephemeral slot must be cleared");
-    assert_eq!(
-        ts_stream.layout_cx_scratch,
-        LayoutCxScratch::Normal,
-        "{ctx}: layout_cx_scratch must remain Normal",
-    );
+    assert!(!ts_stream.engine_scratch.is_oversized(), "{ctx}: engine_scratch must remain normal");
     assert_eq!(
         ts_stream.layouts.recycled_bytes(),
         0,
@@ -288,4 +287,263 @@ fn streaming_heights_custom_measurer_whole_doc_and_unwind_clears_ephemeral() {
     );
     assert_eq!(ts_panic.cached_layout_count(), 0);
     assert_eq!(ts_panic.layouts.recycled_bytes(), 0);
+}
+
+const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+fn local_text_system() -> TextSystem {
+    TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"))
+}
+
+fn collect_stream_metrics(
+    ts: &mut TextSystem,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+) -> Vec<MeasuredLineMetrics> {
+    let mut out = Vec::new();
+    lend(ts, || {
+        stream_line_metrics_with(text, style, max_width, options, secure, |m| out.push(m));
+    });
+    out
+}
+
+fn assert_stream_metrics_zero_ulp(
+    ts_stream: &mut TextSystem,
+    ts_ref: &mut TextSystem,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+    secure: bool,
+    ctx: &str,
+) {
+    let got = collect_stream_metrics(ts_stream, text, style, max_width, options, secure);
+    let oracle = lend(ts_ref, || measure_line_metrics_with(text, style, max_width, options));
+    assert_eq!(got.len(), oracle.len(), "{ctx}: line count mismatch");
+    for (i, (g, o)) in got.iter().zip(oracle.iter()).enumerate() {
+        assert_eq!(g.range, o.range, "{ctx}: range mismatch at line {i}");
+        assert_eq!(
+            g.baseline.to_bits(),
+            o.baseline.to_bits(),
+            "{ctx}: baseline mismatch at line {i} ({} vs {})",
+            g.baseline,
+            o.baseline,
+        );
+        assert_eq!(
+            g.block_min.to_bits(),
+            o.block_min.to_bits(),
+            "{ctx}: block_min mismatch at line {i} ({} vs {})",
+            g.block_min,
+            o.block_min,
+        );
+        assert_eq!(
+            g.block_max.to_bits(),
+            o.block_max.to_bits(),
+            "{ctx}: block_max mismatch at line {i} ({} vs {})",
+            g.block_max,
+            o.block_max,
+        );
+        assert_eq!(
+            g.line_height.to_bits(),
+            o.line_height.to_bits(),
+            "{ctx}: line_height mismatch at line {i} ({} vs {})",
+            g.line_height,
+            o.line_height,
+        );
+    }
+    assert!(!ts_stream.layouts.has_ephemeral(), "{ctx}: ephemeral slot leaked");
+    assert!(!ts_stream.engine_scratch.is_oversized(), "{ctx}: engine_scratch oversized");
+    assert_eq!(ts_stream.layouts.recycled_bytes(), 0, "{ctx}: LayoutPool populated");
+    assert_eq!(ts_stream.cached_layout_count(), 0, "{ctx}: layouts cache populated");
+}
+
+#[test]
+fn stream_line_metrics_zero_ulp_parity_matrix() {
+    let mut ts_stream = local_text_system();
+    let mut ts_ref = local_text_system();
+
+    let mono_frac = TextStyle::new(13.0, 400.0).mono().lh(19.6);
+    let mono_third = TextStyle::new(13.0, 400.0).mono().lh(16.333);
+    let mono_tracked = TextStyle { tracking: 0.25, ..mono_frac };
+    let sans = TextStyle::new(14.0, 400.0).lh(20.3);
+
+    // Build a hybrid corpus covering LF, CRLF, lone CR, CR+CRLF, trailing breaks, blank lines,
+    // tabs, long wrapped ASCII runs, Latin-1, emoji, CJK, and BiDi (Arabic/Hebrew).
+    let mut hybrid = String::new();
+    for i in 0..160 {
+        match i % 9 {
+            0 => hybrid.push_str(&format!("plain ascii line {i:03} with words that wrap nicely across columns\n")),
+            1 => hybrid.push_str(&format!("\tindented_{i}\tcol_a\tcol_b_superlongunbrokentoken_{i:04}\r\n")),
+            2 => hybrid.push('\n'),
+            3 => hybrid.push_str("\r\n"),
+            4 => hybrid.push_str(&format!("café naïve résumé {i} mixed with ascii words and spaces\n")),
+            5 => hybrid.push_str(&format!("日本語テスト行 {i} 中文混排 and trailing ascii segment\n")),
+            6 => hybrid.push_str(&format!("مرحبا بالعالم {i} english 123 שלום עולם (parens)\n")),
+            7 => hybrid.push_str(&format!("rocket 🚀✨ {i} trailing spaces   \n")),
+            _ => hybrid.push_str(&format!("lone_cr_{i}\rsecond_{i}\r\r\n")),
+        }
+    }
+    // Append >512 contiguous fallback lines to cross MAX_STREAM_CHUNK_LINES inside pending_fallback.
+    for i in 0..530 {
+        if i % 11 == 0 {
+            hybrid.push('\n');
+        } else {
+            hybrid.push_str(&format!("行{i} café\n"));
+        }
+    }
+    hybrid.push_str("tail_ascii_after_fallback_chunk\n");
+
+    let edge_docs: [(&str, &str); 10] = [
+        ("empty", ""),
+        ("single_lf", "\n"),
+        ("single_crlf", "\r\n"),
+        ("triple_lf", "\n\n\n"),
+        ("trailing_lf", "alpha\nbeta\n"),
+        ("trailing_crlf", "alpha\r\nbeta\r\n"),
+        ("lone_cr_only", "a\rb\r"),
+        ("cr_crlf_mix", "a\r\r\nb\r\nc\r\r\n"),
+        ("cjk_trailing_lf", "中文\n"),
+        ("cjk_double_crlf", "中文\r\n\r\nabc"),
+    ];
+
+    let cell = ts_stream.ascii_line_with(mono_frac, 1.0, false, &[]).expect("mono ascii").widest;
+    let exact_10 = (0..10).fold(0.0_f32, |acc, _| acc + cell);
+    let widths = [
+        None,
+        Some(0.0),
+        Some(f32::from_bits(exact_10.to_bits() - 1)),
+        Some(exact_10),
+        Some(120.0),
+        Some(245.5),
+        Some(f32::INFINITY),
+    ];
+
+    for (label, doc) in edge_docs {
+        for style in [mono_frac, mono_third, mono_tracked, sans] {
+            for &w in &widths {
+                let opts = RichLayoutOptions::new().direction(Direction::Ltr);
+                assert_stream_metrics_zero_ulp(
+                    &mut ts_stream,
+                    &mut ts_ref,
+                    doc,
+                    style,
+                    w,
+                    opts,
+                    false,
+                    &format!("{label} w={w:?} lh={}", style.line_height),
+                );
+            }
+        }
+    }
+
+    for wrap_anywhere in [false, true] {
+        for tab_cols in [1u8, 4, 8] {
+            for dir in [Direction::Ltr, Direction::Auto, Direction::Rtl] {
+                for &w in &[None, Some(0.0), Some(140.0), Some(280.0)] {
+                    let mut opts = RichLayoutOptions::new()
+                        .direction(dir)
+                        .mono_tab_columns(NonZeroU8::new(tab_cols).unwrap());
+                    if wrap_anywhere {
+                        opts = opts.wrap_anywhere();
+                    }
+                    assert_stream_metrics_zero_ulp(
+                        &mut ts_stream,
+                        &mut ts_ref,
+                        &hybrid,
+                        mono_frac,
+                        w,
+                        opts,
+                        false,
+                        &format!("hybrid wa={wrap_anywhere} tab={tab_cols} dir={dir:?} w={w:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    let fm = RichLayoutOptions::new()
+        .direction(Direction::Ltr)
+        .line_height_mode(LineHeightMode::FontMetrics);
+    let bo = RichLayoutOptions::new().direction(Direction::Ltr).byte_order(true);
+    for (tag, opts) in [("font_metrics", fm), ("byte_order", bo)] {
+        assert_stream_metrics_zero_ulp(&mut ts_stream, &mut ts_ref, &hybrid, mono_frac, Some(180.0), opts, false, tag);
+    }
+
+    // Tracked tabs at the exact `f32` rounding boundary (39.5 vs 39.500004 in IBM Plex Mono 13 px,
+    // tracking 0.1, 4-col tabs) must fall back to chunked shaping for 0-ULP wrap parity.
+    let tracked_tab_style = TextStyle::new(13.0, 400.0).mono().tracking(0.1);
+    let tracked_tab_opts = RichLayoutOptions::new()
+        .direction(Direction::Ltr)
+        .mono_tab_columns(NonZeroU8::new(4).unwrap());
+    for (label, doc) in [("single", "\tX"), ("multiline", "a\n\tX\nb")] {
+        for &w in &[Some(39.5), None] {
+            assert_stream_metrics_zero_ulp(
+                &mut ts_stream,
+                &mut ts_ref,
+                doc,
+                tracked_tab_style,
+                w,
+                tracked_tab_opts,
+                false,
+                &format!("tracked_tab_{label}_w={w:?}"),
+            );
+        }
+    }
+}
+
+#[test]
+fn stream_line_metrics_25k_shape_budget_and_secure_isolation() {
+    let style = TextStyle::new(13.0, 400.0).mono().lh(19.6);
+    let opts = RichLayoutOptions::new().direction(Direction::Ltr);
+
+    let mut doc = String::with_capacity(25_000 * 64);
+    for i in 0..25_000 {
+        match i % 5 {
+            0 => doc.push_str(&format!("\\section{{Chapter {i:05}: Streaming ASCII Wrap Analysis}}\n")),
+            1 => doc.push_str(&format!("\tlet value_{i:05} = compute_metric(alpha, beta, gamma);\n")),
+            2 => doc.push_str(&format!("// comment line {i:05} with enough tokens to wrap across narrow panes\r\n")),
+            3 => doc.push('\n'),
+            _ => doc.push_str(&format!("item_{i:05} = {{\"key\": \"val_{i}\", \"ok\": true}}\n")),
+        }
+    }
+
+    let mut ts = local_text_system();
+    let cold_rows = collect_stream_metrics(&mut ts, &doc, style, Some(320.0), opts, false);
+    assert!(cold_rows.len() > 25_000, "25k fixture must produce wrapped visual rows");
+    assert!(ts.shaped <= 2, "cold 25k stream must only shape AsciiLine probe (<= 2), got {}", ts.shaped);
+    assert!(!ts.layouts.has_ephemeral());
+    assert!(!ts.engine_scratch.is_oversized());
+    assert_eq!(ts.layouts.recycled_bytes(), 0);
+    assert_eq!(ts.cached_layout_count(), 0);
+
+    let after_cold = ts.shaped;
+    for w in [Some(320.0), Some(480.0), None] {
+        let rows = collect_stream_metrics(&mut ts, &doc, style, w, opts, false);
+        assert!(rows.len() >= 25_001);
+        assert_eq!(ts.shaped, after_cold, "warm 25k stream at w={w:?} must perform 0 shapes");
+    }
+    let heights = collect_streaming(&mut ts, &doc, style, Some(320.0), opts, false);
+    assert_eq!(heights.len(), cold_rows.len());
+    assert_eq!(ts.shaped, after_cold, "warm measure_line_heights_with must perform 0 shapes");
+
+    // 10 contiguous non-ASCII lines coalesce into exactly 1 fallback shaping call.
+    let mut hybrid = doc.clone();
+    for i in 0..10 {
+        hybrid.push_str(&format!("日本語 fallback line {i}\n"));
+    }
+    hybrid.push_str("final_ascii_line\n");
+    let _ = collect_stream_metrics(&mut ts, &hybrid, style, Some(320.0), opts, false);
+    assert_eq!(ts.shaped, after_cold + 1, "10 contiguous CJK lines must coalesce into 1 fallback shape");
+
+    // secure = true must bypass AsciiLine (leaving `ts_sec.ascii` empty) while staying 0-ULP clean.
+    let secret = format!("{}{}", "secret_ascii_row_0123456789\n".repeat(600), "s".repeat(20_000));
+    let mut ts_sec = local_text_system();
+    let mut ts_ref = local_text_system();
+    assert_stream_metrics_zero_ulp(&mut ts_sec, &mut ts_ref, &secret, style, Some(220.0), opts, true, "secure_25k");
+    assert!(ts_sec.ascii.is_empty(), "secure = true must never populate TextSystem::ascii");
+    assert!(ts_sec.shaped > 0, "secure = true must shape chunks via Keep::Secret");
 }

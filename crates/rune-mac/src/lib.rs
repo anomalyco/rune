@@ -19,7 +19,7 @@ pub fn remember_frame(name: &str) -> bool {
     // SAFETY: AppKit calls on the main thread (`poll`); `name` is NUL-terminated UTF-8 and every
     // `objectAtIndex:` index is `< count`.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, BOOL, class, msg_send};
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let windows: *mut AnyObject = msg_send![app, windows];
         let n: usize = msg_send![windows, count];
@@ -27,7 +27,7 @@ pub fn remember_frame(name: &str) -> bool {
         let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
         for i in 0..n {
             let w: *mut AnyObject = msg_send![windows, objectAtIndex: i];
-            let _: bool = msg_send![w, setFrameAutosaveName: name];
+            let _: BOOL = msg_send![w, setFrameAutosaveName: name];
         }
         n > 0
     }
@@ -41,8 +41,8 @@ pub fn remember_frame(name: &str) -> bool {
 /// The key window, else the main window; null with neither.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
-unsafe fn key_window() -> *mut objc2::runtime::AnyObject {
-    use objc2::{class, msg_send, runtime::AnyObject};
+unsafe fn key_window() -> *mut rune_objc::AnyObject {
+    use rune_objc::{AnyObject, class, msg_send};
     // SAFETY: called on the AppKit main thread; `sharedApplication`, `keyWindow`, and `mainWindow`
     // are standard AppKit selectors returning an `NSWindow *` or null.
     unsafe {
@@ -60,7 +60,7 @@ pub fn toggle_full_screen() {
     // SAFETY: AppKit main-thread call; `toggleFullScreen:` is only sent to a non-null `NSWindow *`
     // from `key_window()`, with a null sender.
     unsafe {
-        use objc2::{msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, msg_send};
         let w = key_window();
         if !w.is_null() {
             let _: () = msg_send![w, toggleFullScreen: std::ptr::null::<AnyObject>()];
@@ -75,7 +75,7 @@ pub fn is_full_screen() -> bool {
     // SAFETY: AppKit main-thread call; `styleMask` is only sent to a non-null `NSWindow *` from
     // `key_window()`.
     unsafe {
-        use objc2::msg_send;
+        use rune_objc::msg_send;
         let w = key_window();
         if !w.is_null() {
             let mask: usize = msg_send![w, styleMask];
@@ -94,7 +94,7 @@ pub fn saved_size(name: &str) -> Option<(f32, f32)> {
     // SAFETY: `key` is NUL-terminated UTF-8; `NSUserDefaults` is thread-safe, `value` is checked
     // non-null, and `UTF8String` returns a NUL-terminated C string alive for `value`.
     unsafe {
-        use objc2::{class, msg_send, runtime::AnyObject};
+        use rune_objc::{AnyObject, class, msg_send};
         let key = std::ffi::CString::new(format!("NSWindow Frame {name}")).ok()?;
         let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: key.as_ptr()];
         let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];

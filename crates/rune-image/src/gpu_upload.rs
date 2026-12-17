@@ -14,7 +14,10 @@ use std::sync::{Arc, Mutex, Weak};
 mod dispatch;
 mod payload;
 
-pub use dispatch::{GpuImageUploader, register_gpu_uploader, unregister_gpu_uploader};
+pub use dispatch::{
+    GpuImageUploader, flush_pending_pre_device_tails, register_gpu_uploader,
+    register_gpu_uploader_no_flush, unregister_gpu_uploader,
+};
 pub(crate) use dispatch::{
     BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
     dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,

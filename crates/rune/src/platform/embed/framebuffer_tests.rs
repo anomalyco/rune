@@ -6,16 +6,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2::{
-    MainThreadMarker,
-    msg_send,
-    rc::Retained,
-    runtime::{AnyClass, AnyObject, Bool},
-};
+use rune_objc::Retained;
+use rune_objc::quartz_core::CAMetalLayer;
 
 use super::LayerHost;
 use crate::render::KeptDraw;
-use crate::tooling::AppSpec;
+use crate::testing::MainThreadMarker;
+use crate::app::AppSpec;
 use crate::{Color, Cx, El, col};
 
 /// Polls Metal work to completion before and after presenting so tight test loops retire frames cleanly.
@@ -34,13 +31,8 @@ fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur()
 fn layer_host_preserves_framebuffer_only_and_upgrades_lazily_for_backdrop_blur_on_main(
     _mtm: MainThreadMarker,
 ) {
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let framebuffer_only = || -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
-        on.as_bool()
-    };
+    let layer = CAMetalLayer::new();
+    let framebuffer_only = || -> bool { layer.framebuffer_only() };
     let view = |blur: &bool, _: &mut Cx<bool>| -> El {
         let root = col().size(120.0, 80.0);
         if *blur {
@@ -117,15 +109,8 @@ fn layer_host_partial_redraw_preserves_framebuffer_only_and_resets_on_lifecycle_
         blur: bool,
     }
 
-    let make_layer = || -> Retained<AnyObject> {
-        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
-    };
-    let fb_only = |layer: &AnyObject| -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![layer, framebufferOnly] };
-        on.as_bool()
-    };
+    let make_layer = CAMetalLayer::new;
+    let fb_only = |layer: &CAMetalLayer| -> bool { layer.framebuffer_only() };
     let view = |s: &Scene, _: &mut Cx<Scene>| -> El {
         let bg = Color { r: 0.08, g: 0.08, b: 0.1, a: 1.0 };
         let caret = crate::el()
@@ -251,13 +236,8 @@ fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw(
 fn layer_host_recovers_from_simulated_gpu_loss_across_resize_and_partial_redraw_on_main(
     _mtm: MainThreadMarker,
 ) {
-    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
-    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
-    let fb_only = || -> bool {
-        // SAFETY: `layer` is a live `CAMetalLayer`; `framebufferOnly` returns `BOOL`.
-        let on: Bool = unsafe { msg_send![&*layer, framebufferOnly] };
-        on.as_bool()
-    };
+    let layer = CAMetalLayer::new();
+    let fb_only = || -> bool { layer.framebuffer_only() };
     let view = |caret_on: &bool, _: &mut Cx<bool>| -> El {
         let bg = Color { r: 0.08, g: 0.08, b: 0.1, a: 1.0 };
         let caret = crate::el()

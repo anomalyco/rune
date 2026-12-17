@@ -37,7 +37,10 @@ thread_local! {
 /// Tests: translate labels on this thread with `layout` (Carbon key, modifiers) instead of
 /// the current input source, or stop with `None`.
 #[cfg(test)]
-pub(crate) fn force(layout: Option<fn(u32, u32) -> Option<String>>) { FORCED.with(|forced| forced.set(layout)); }
+pub(crate) fn force(layout: Option<fn(u32, u32) -> Option<String>>) {
+    crate::ensure_el_hooks();
+    FORCED.with(|forced| forced.set(layout));
+}
 
 /// The label for `key` pressed with Carbon `modifiers` (`cmdKey`, `shiftKey`, ...).
 pub(super) fn label(key: u32, modifiers: u32) -> Option<String> {

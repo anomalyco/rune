@@ -4,12 +4,12 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, OnceLock};
 
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
-use objc2_foundation::NSRange;
+use rune_objc::runtime::objc_getProtocol;
+use rune_objc::{AnyObject, Class, ClassBuilder, Imp, NSRange, Sel, class, lookup_class, msg_send, sel};
 
 use crate::machine::SpeechSink;
 use crate::model::UtteranceId;
@@ -83,7 +83,7 @@ fn lookup_word(
     Some((slot.sink.clone(), entry.id, mapped))
 }
 
-extern "C" fn did_start(
+unsafe extern "C-unwind" fn did_start(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -96,7 +96,7 @@ extern "C" fn did_start(
     })).is_ok();
 }
 
-extern "C" fn will_speak_range(
+unsafe extern "C-unwind" fn will_speak_range(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -112,7 +112,7 @@ extern "C" fn will_speak_range(
     })).is_ok();
 }
 
-extern "C" fn did_pause(
+unsafe extern "C-unwind" fn did_pause(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -125,7 +125,7 @@ extern "C" fn did_pause(
     })).is_ok();
 }
 
-extern "C" fn did_continue(
+unsafe extern "C-unwind" fn did_continue(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -138,7 +138,7 @@ extern "C" fn did_continue(
     })).is_ok();
 }
 
-extern "C" fn did_finish(
+unsafe extern "C-unwind" fn did_finish(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -151,7 +151,7 @@ extern "C" fn did_finish(
     })).is_ok();
 }
 
-extern "C" fn did_cancel(
+unsafe extern "C-unwind" fn did_cancel(
     this: *mut AnyObject,
     _cmd: Sel,
     _synth: *mut AnyObject,
@@ -164,46 +164,65 @@ extern "C" fn did_cancel(
     })).is_ok();
 }
 
-pub(super) fn delegate_class() -> &'static AnyClass {
-    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+pub(super) fn delegate_class() -> &'static Class {
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
     CLASS.get_or_init(|| {
         const NAME: &CStr = c"RuneSpeechDelegate";
-        if let Some(existing) = AnyClass::get(NAME) {
+        if let Some(existing) = lookup_class(NAME) {
             return existing;
         }
-        let Some(mut b) = ClassBuilder::new(NAME, class!(NSObject)) else {
-            return AnyClass::get(NAME).unwrap_or_else(|| class!(NSObject));
+        let Some(mut b) = ClassBuilder::new(class!(NSObject), NAME) else {
+            return lookup_class(NAME).unwrap_or_else(|| class!(NSObject));
         };
-        if let Some(proto) = AnyProtocol::get(c"AVSpeechSynthesizerDelegate") {
+        // SAFETY: `objc_getProtocol` accepts a NUL-terminated ASCII name and returns either null
+        // or a process-global `Protocol` descriptor valid for `'static`.
+        if let Some(proto) =
+            unsafe { objc_getProtocol(c"AVSpeechSynthesizerDelegate".as_ptr()).as_ref() }
+        {
             b.add_protocol(proto);
         }
+        type UtteranceImp =
+            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
+        type RangeImp = unsafe extern "C-unwind" fn(
+            *mut AnyObject,
+            Sel,
+            *mut AnyObject,
+            NSRange,
+            *mut AnyObject,
+        );
         // SAFETY: All six callbacks match `AVSpeechSynthesizerDelegate`'s Objective-C
         // ABI and parameter encodings (`*mut AnyObject`, `Sel`, `NSRange`), and catch
         // any Rust panic before returning across FFI.
         unsafe {
             b.add_method(
                 sel!(speechSynthesizer:didStartSpeechUtterance:),
-                did_start as extern "C" fn(_, _, _, _),
+                mem::transmute::<UtteranceImp, Imp>(did_start),
+                c"v@:@@",
             );
             b.add_method(
                 sel!(speechSynthesizer:willSpeakRangeOfSpeechString:utterance:),
-                will_speak_range as extern "C" fn(_, _, _, _, _),
+                mem::transmute::<RangeImp, Imp>(will_speak_range),
+                c"v@:@{_NSRange=QQ}@",
             );
             b.add_method(
                 sel!(speechSynthesizer:didPauseSpeechUtterance:),
-                did_pause as extern "C" fn(_, _, _, _),
+                mem::transmute::<UtteranceImp, Imp>(did_pause),
+                c"v@:@@",
             );
             b.add_method(
                 sel!(speechSynthesizer:didContinueSpeechUtterance:),
-                did_continue as extern "C" fn(_, _, _, _),
+                mem::transmute::<UtteranceImp, Imp>(did_continue),
+                c"v@:@@",
             );
             b.add_method(
                 sel!(speechSynthesizer:didFinishSpeechUtterance:),
-                did_finish as extern "C" fn(_, _, _, _),
+                mem::transmute::<UtteranceImp, Imp>(did_finish),
+                c"v@:@@",
             );
             b.add_method(
                 sel!(speechSynthesizer:didCancelSpeechUtterance:),
-                did_cancel as extern "C" fn(_, _, _, _),
+                mem::transmute::<UtteranceImp, Imp>(did_cancel),
+                c"v@:@@",
             );
         }
         b.register()

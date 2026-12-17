@@ -2,7 +2,7 @@
 
 use super::super::*;
 use crate::layout::shape_styles::{
-    FamilyStack, PlainAsciiLigated, PlainAsciiPlan, PlainAsciiPlanCache, PlainAsciiPlanEntry,
+    FamilyStack, PlainAsciiPlan, PlainAsciiPlanCache, PlainAsciiPlanEntry,
     PlainAsciiPlanKey, PlainAsciiReadyPlan, family_slice_bytes,
 };
 
@@ -50,42 +50,16 @@ impl PlainAsciiPlanKey {
     }
 }
 
-impl PlainAsciiLigated {
-    #[inline]
-    fn as_slice(&self) -> Option<&[parley::FontFeature]> {
-        match self {
-            Self::None => None,
-            Self::DefaultOn => Some(&crate::layout::span::LIGATURES_ON[..]),
-            Self::Custom(s) => Some(s),
-        }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Custom(s) => s
-                .len()
-                .saturating_mul(std::mem::size_of::<parley::FontFeature>()),
-            Self::None | Self::DefaultOn => 0,
-        }
-    }
-}
-
 impl PlainAsciiReadyPlan {
     fn heap_bytes(&self) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let features_bytes = self
-            .features
+            .resolved_features
             .len()
-            .saturating_mul(std::mem::size_of::<parley::FontFeature>());
-        let unligated_bytes = self.unligated.as_deref().map_or(0, |u| {
-            u.len()
-                .saturating_mul(std::mem::size_of::<parley::FontFeature>())
-        });
+            .saturating_mul(std::mem::size_of::<crate::engine::Feature>());
         rc_hdr
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(features_bytes)
-            .saturating_add(self.ligated.heap_bytes())
-            .saturating_add(unligated_bytes)
     }
 }
 
@@ -237,13 +211,6 @@ pub(crate) fn printable_ascii_fully_covered_rune(
         == PRINTABLE_ASCII_MASK
 }
 
-fn cached_ascii_cmap_mask(
-    blob_id: u64,
-    face_index: u32,
-    charmap: &parley::fontique::Charmap<'_>,
-) -> u128 {
-    cached_ascii_cmap_mask_with(blob_id, face_index, |b| charmap.map(b))
-}
 
 fn cached_ascii_cmap_mask_with(
     blob_id: u64,
@@ -289,47 +256,32 @@ impl TextSystem {
     /// valid `cmap`, paired with its cached printable-ASCII (`0x20..=0x7E`) coverage bitmask.
     ///
     /// Queries only the explicit family stack (without script fallbacks) so any face covering all
-    /// ASCII bytes in the paragraph matches `parley`'s per-cluster `FontSelector` identically.
+    /// ASCII bytes in the paragraph matches per-cluster font selection identically.
     fn resolve_plain_ascii_font_hint(
         &mut self,
         families: &[FontFamilyName<'_>],
         weight: f32,
         italic: bool,
-    ) -> Option<(parley_engine::FontInstance, u128)> {
-        self.sync_parley_fonts();
-        let mut query = self
-            .font_cx
-            .collection
-            .query(&mut self.font_cx.source_cache);
-        query.set_families(families.iter().map(|f| match f {
-            FontFamilyName::Named(name) => parley::fontique::QueryFamily::Named(name.as_ref()),
-            FontFamilyName::Generic(g) => parley::fontique::QueryFamily::Generic(*g),
-        }));
-        query.set_attributes(parley::fontique::Attributes {
-            width: parley::fontique::FontWidth::NORMAL,
-            style: if italic {
-                FontStyle::Italic
-            } else {
-                FontStyle::Normal
-            },
-            weight: FontWeight::new(weight),
-        });
-        let mut found = None;
-        query.matches_with(|font| {
-            let Some(charmap) = font.charmap() else {
-                return parley::fontique::QueryStatus::Continue;
-            };
-            let mask = cached_ascii_cmap_mask(font.blob.id(), font.index, &charmap);
-            found = Some((
-                parley_engine::FontInstance {
-                    font: parley_engine::FontData::new(font.blob.clone(), font.index),
-                    synthesis: font.synthesis,
-                },
-                mask,
-            ));
-            parley::fontique::QueryStatus::Stop
-        });
-        found
+    ) -> Option<crate::engine::shaper::AsciiFontHint> {
+        use crate::fonts::locale::{
+            Attributes as RuneAttrs, FontStyle as RuneFontStyle, FontWeight as RuneFontWeight,
+            FontWidth as RuneFontWidth,
+        };
+        let stack = super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, families);
+        let attrs = RuneAttrs::new(
+            RuneFontWidth::NORMAL,
+            if italic { RuneFontStyle::Italic } else { RuneFontStyle::Normal },
+            RuneFontWeight::new(weight),
+        );
+        let matched = self.fonts.first_matching_face(stack.as_slice(), attrs)?;
+        let cm = matched.face.charmap_index().charmap(matched.face.blob().data())?;
+        if !printable_ascii_fully_covered_rune(matched.face.blob().id(), matched.face.index(), &cm) {
+            return None;
+        }
+        Some(crate::engine::shaper::AsciiFontHint {
+            blob_id: matched.face.blob().id(),
+            index: matched.face.index(),
+        })
     }
 
     fn resolve_plain_ascii_plan(
@@ -389,47 +341,59 @@ impl TextSystem {
         }
         let resolved_features = self.feature_cache.resolve(style.features, element_features);
         let features_slice = resolved_features.features();
-        let features: Box<[parley::FontFeature]> = if features_slice.is_empty() {
-            Box::default()
-        } else {
-            Box::from(features_slice)
-        };
-        let ligated = match resolved_features.ligated() {
-            None => PlainAsciiLigated::None,
-            Some(s) if s == crate::layout::span::LIGATURES_ON => PlainAsciiLigated::DefaultOn,
-            Some(s) => PlainAsciiLigated::Custom(Box::from(s)),
-        };
+        let raw_feature_len = features_slice.len();
         let explicit_trak = resolved_features.explicit_trak();
         let stripped = resolved_features.stripped();
-        let unligated = (mono_style && !features.is_empty()).then(|| {
-            features
+        let ligated_slice = resolved_features.ligated();
+        let unligated_vec: Vec<crate::engine::Feature> = if mono_style && !features_slice.is_empty() {
+            features_slice
                 .iter()
                 .chain(&crate::layout::span::LIGATURES_OFF)
                 .copied()
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        });
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let unligated_slice: &[crate::engine::Feature] = if unligated_vec.is_empty() {
+            &crate::layout::span::LIGATURES_OFF[..]
+        } else {
+            &unligated_vec
+        };
         let predicted_family_feats =
             self.primary_family_features(style.family, style.weight, style.italic);
+        let default_feats = super::compose::resolve_default_features(
+            mono_style,
+            false,
+            stripped || !style.features.is_empty(),
+            features_slice,
+            explicit_trak,
+            ligated_slice,
+            unligated_slice,
+            predicted_family_feats.as_deref(),
+        );
+        let resolved_features: Box<[crate::engine::Feature]> = if default_feats.is_empty() {
+            Box::default()
+        } else {
+            default_feats.into_boxed_slice()
+        };
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
         let sans: Rc<[FontFamilyName<'static>]> = match sans_stack {
             FamilyStack::Shared(rc) => rc,
             FamilyStack::Owned(v) => Rc::from(v),
         };
+        let resolved_families =
+            super::compose::resolve_family_stack(&self.fonts, &self.family_aliases, &sans);
         let hint = self.resolve_plain_ascii_font_hint(&sans, style.weight, style.italic);
         let ready = Rc::new(PlainAsciiReadyPlan {
             hint,
             sans,
-            features,
-            ligated,
-            explicit_trak,
-            stripped,
-            unligated,
+            resolved_families,
+            resolved_features,
             predicted_family_feats,
             base_axes,
         });
-        if cacheable_elem_features && ready.features.len() <= MAX_CACHED_PLAN_FEATURES {
+        if cacheable_elem_features && raw_feature_len <= MAX_CACHED_PLAN_FEATURES {
             let current_bytes = self.family_stacks.plain_ascii_plan_bytes();
             let stack_ptr = Rc::as_ptr(&ready.sans).cast::<()>().addr();
             let extra_stack = if self.family_stacks.has_counted_stack(stack_ptr) {
@@ -473,13 +437,14 @@ impl TextSystem {
         keep: Keep,
         no_wrap_analysis: bool,
         stamp_id: bool,
+        allow_keyboard_route: bool,
         byte_order: bool,
-        base: parley::BaseDirection,
+        base: BaseDirection,
         cache: bool,
         shape_key: u64,
         key: u64,
         g: u32,
-    ) -> Option<Rc<Layout<Ink>>> {
+    ) -> Option<Rc<BrokenParagraph>> {
         let (text, style) = (spec.content, spec.style);
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
         if self.needs_system_mono(style.family, false) {
@@ -490,90 +455,67 @@ impl TextSystem {
         }
         let plan = self.resolve_plain_ascii_plan(style, spec.element_features, mono_style)?;
         let sans = plan.sans.as_ref();
-        if keep != Keep::Secret && text.len() > crate::layout::cache::LAYOUT_CX_RESET_TEXT_BYTES {
-            self.layout_cx_scratch
-                .step(crate::layout::cache::LayoutCxScratchEvent::OversizedShape);
+        if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
+            self.engine_scratch.note_oversized_shape();
         }
         let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
-            (Rc::new(Layout::default()), 0, false)
+            (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
-        self.sync_parley_fonts();
-        let layout = Rc::make_mut(&mut layout_rc);
-        {
-            let mut b = self
-                .layout_cx
-                .ranged_builder(&mut self.font_cx, text, scale, true);
-            b.set_base_direction(base);
-            if !no_wrap_analysis {
-                b.set_line_break_override(Some(parley::CHROMIUM_LINE_BREAK_OVERRIDE));
+        let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
+        let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
+        default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);
+        default_span.font_style = if style.italic {
+            crate::fonts::locale::FontStyle::Italic
+        } else {
+            crate::fonts::locale::FontStyle::Normal
+        };
+        default_span.line_height = match spec.line_height_mode {
+            LineHeightMode::Relative | LineHeightMode::Absolute | LineHeightMode::TopAligned => {
+                crate::engine::LineHeight::Absolute(style.line_px() * scale)
             }
-            b.push_default(FontFamily::from(sans));
-            b.push_default(StyleProperty::Locale(self.language));
-            b.push_default(StyleProperty::FontSize(style.size));
-            b.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight)));
-            if style.italic {
-                b.push_default(StyleProperty::FontStyle(FontStyle::Italic));
-            }
-            crate::fonts::family_features::push_default_features(
-                &mut b,
-                mono_style,
-                false,
-                plan.stripped || !style.features.is_empty(),
-                &plan.features,
-                plan.explicit_trak,
-                plan.ligated.as_slice(),
-                plan.unligated
-                    .as_deref()
-                    .unwrap_or(&crate::layout::span::LIGATURES_OFF[..]),
-                plan.predicted_family_feats.as_deref(),
-            );
-            match variations(style, style.size, &plan.base_axes) {
-                (Some(one), _) => {
-                    b.push_default(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[
-                        one,
-                    ])))
-                }
-                (None, settings) if !settings.is_empty() => b.push_default(
-                    parley::FontVariations::List(std::borrow::Cow::Owned(settings)),
-                ),
-                _ => {}
-            }
-            crate::layout::shape_styles::push_default_line_height(
-                &mut b,
-                spec.line_height_mode,
-                style.line_px(),
-                text.len(),
-            );
-            b.push_default(StyleProperty::LineBreak(LINE_BREAK));
-            if spec.wrap_anywhere {
-                b.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
-            }
-            if style.tracking != 0.0 {
-                b.push_default(StyleProperty::LetterSpacing(style.tracking));
-            }
-            let build = || {
-                crate::fonts::web_fallback::build_layout_into(
-                    b,
-                    layout,
+            LineHeightMode::FontMetrics => crate::engine::LineHeight::MetricsRelative(1.0),
+        };
+        default_span.vertical_align = if spec.line_height_mode == LineHeightMode::TopAligned {
+            crate::engine::VerticalAlign::TOP
+        } else {
+            crate::engine::VerticalAlign::BASELINE
+        };
+        default_span.letter_spacing = style.tracking * scale;
+        default_span.locale = spec.language.or(self.language);
+        default_span.features = &plan.resolved_features;
+        default_span.variations = default_vars.as_slice();
+        default_span.overflow_wrap = spec.wrap_anywhere;
+
+        self.engine_scratch.shaper.ascii_font_hint = plan.hint;
+        let shaped = crate::fonts::web_fallback::with_platform_family_scope(
+            text, sans, &[], mono_style, &[], &[],
+            || {
+                self.engine_scratch.shape_paragraph(
                     text,
-                    byte_order,
-                    no_wrap_analysis,
-                    sans,
-                    &[],
-                    mono_style,
+                    &default_span,
                     &[],
                     &[],
-                );
-            };
-            if let Some((ref hint_font, hint_mask)) = plan.hint {
-                parley_engine::Shaper::with_ascii_font_hint(hint_font, hint_mask, build);
-            } else {
-                build();
-            }
-        }
-        layout.break_all_lines(max_width);
+                    &[],
+                    base,
+                    AnalysisMode { byte_order_ltr: byte_order, no_wrap: no_wrap_analysis },
+                    LINE_BREAK_CONFIG,
+                    true,
+                    &self.fonts,
+                )
+            },
+        );
+        self.engine_scratch.shaper.ascii_font_hint = None;
+        let params = EngineBreakParams {
+            max_width,
+            alignment: align,
+            alignment_options: justify::alignment(false),
+            wrap_anywhere: spec.wrap_anywhere,
+            ..EngineBreakParams::default()
+        };
+        self.engine_scratch.rebreak_into(layout, shaped, &params);
         if !self.plain_ascii_single_face_clean(
             &layout_rc,
             plan.predicted_family_feats.as_deref(),
@@ -586,8 +528,6 @@ impl TextSystem {
         }
         #[cfg(test)]
         PLAIN_ASCII_FAST_HITS.with(|c| c.set(c.get() + 1));
-        let layout = Rc::make_mut(&mut layout_rc);
-        layout.align(align, justify::alignment(false));
         let may_have_on_demand = {
             #[cfg(test)]
             {
@@ -600,15 +540,20 @@ impl TextSystem {
             }
         };
         if may_have_on_demand {
-            self.request_on_demand_fonts(layout, text, style, &[], sans, &[], &[], &[], &[]);
+            self.request_on_demand_fonts(&layout_rc, text, style, &[], sans, &[], &[], &[], &[]);
         }
         if self.has_embedded_inter {
-            self.check_embedded_inter_demand(layout, text, style, &[], &[]);
+            self.check_embedded_inter_demand(&layout_rc, text, style, &[], &[]);
         }
-        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(layout) {
+        if !self.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
             self.has_unresolved_fallback = true;
         }
-        Some(self.finish_cold_layout(
+        let owned_span = (keep != Keep::Secret
+            && !spec.redacted
+            && stamp_id
+            && text.len() <= super::super::incremental::MAX_INCR_TEXT_BYTES)
+            .then(|| super::super::incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, plan.hint));
+        let finished = self.finish_cold_layout(
             layout_rc,
             recycled_cap,
             text,
@@ -620,6 +565,13 @@ impl TextSystem {
             shape_key,
             key,
             g,
-        ))
+        );
+        if let Some(span) = owned_span {
+            self.record_incremental_slot(
+                spec, scale, max_width, keep, stamp_id, base, byte_order,
+                no_wrap_analysis, allow_keyboard_route, shape_key, key, &finished, span,
+            );
+        }
+        Some(finished)
     }
 }

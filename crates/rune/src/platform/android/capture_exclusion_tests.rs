@@ -378,13 +378,21 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
     let detach_start = host_mod_src
         .find("pub(super) fn take_bridge_for_detach")
         .expect("Host::take_bridge_for_detach");
-    let detach_end = host_mod_src[detach_start..]
+    let reset_start = host_mod_src[detach_start..]
+        .find("pub(super) fn reset_view_state_for_reattach")
+        .map(|offset| detach_start + offset)
+        .expect("Host::reset_view_state_for_reattach");
+    let reset_end = host_mod_src[reset_start..]
         .find("pub(super) fn take_exclude_from_capture_sync")
-        .expect("Host::take_bridge_for_detach end");
+        .expect("Host::reset_view_state_for_reattach end");
     assert!(
-        host_mod_src[detach_start..detach_start + detach_end]
+        host_mod_src[detach_start..reset_start].contains("self.reset_view_state_for_reattach()"),
+        "take_bridge_for_detach must call reset_view_state_for_reattach on DetachHost",
+    );
+    assert!(
+        host_mod_src[reset_start..reset_start + reset_end]
             .contains("self.exclude_from_capture = false;"),
-        "take_bridge_for_detach must reset self.exclude_from_capture on DetachHost",
+        "reset_view_state_for_reattach must reset self.exclude_from_capture",
     );
     let reattach_start = jni_src
         .find(r#"unsafe extern "system" fn native_reattach"#)
@@ -393,10 +401,15 @@ fn kotlin_and_jni_bridge_wire_flag_secure_and_surface_view_set_secure() {
         .find(r#"unsafe extern "system" fn native_open_url"#)
         .expect("native_reattach end");
     let reattach_slice = &jni_src[reattach_start..reattach_start + reattach_end];
+    let reset_pos = reattach_slice
+        .find("host.reset_view_state_for_reattach()")
+        .expect("native_reattach must call host.reset_view_state_for_reattach()");
+    let sync_pos = reattach_slice
+        .find("host.take_exclude_from_capture_sync(env)")
+        .expect("native_reattach must call host.take_exclude_from_capture_sync(env)");
     assert!(
-        reattach_slice.contains("host.exclude_from_capture = false;")
-            && reattach_slice.contains("host.take_exclude_from_capture_sync(env)"),
-        "native_reattach must reset and re-sync exclude_from_capture before the recreated surface draws",
+        reset_pos < sync_pos,
+        "native_reattach must reset view state before re-syncing exclude_from_capture before the recreated surface draws",
     );
 
     // Effect::DrawFrame pumps and defers drawing when a secure page just became visible before

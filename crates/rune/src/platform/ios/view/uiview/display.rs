@@ -1,11 +1,8 @@
 //! UIKit display callbacks and the screen, view, and Metal layer metrics they synchronize.
 
-use objc2::encode::{Encode, Encoding};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{msg_send, sel};
-use objc2_core_foundation::{CGFloat, CGRect, CGSize};
+use rune_objc::{AnyObject, CGFloat, CGRect, CGSize, Sel, lookup_class, msg_send, msg_send_super, sel};
 
+use crate::platform::ios::host::objc::responds_to;
 use crate::platform::ios::machine::{Event, Surface};
 use crate::platform::ios::{insets, presses};
 
@@ -25,14 +22,7 @@ struct UiEdgeInsets {
     right: CGFloat,
 }
 
-// SAFETY: matches UIKit's `UIEdgeInsets` struct encoding (`{UIEdgeInsets=dddd}` on 64-bit,
-// `{UIEdgeInsets=ffff}` on 32-bit).
-unsafe impl Encode for UiEdgeInsets {
-    const ENCODING: Encoding = Encoding::Struct(
-        "UIEdgeInsets",
-        &[CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING, CGFloat::ENCODING],
-    );
-}
+
 
 unsafe fn read_trait_display_scale(traits: *mut AnyObject) -> Option<f32> {
     if traits.is_null() {
@@ -52,14 +42,13 @@ unsafe fn read_display_scale_inputs(view: &AnyObject) -> scale::DisplayScaleInpu
     if !window.is_null() {
         // SAFETY: `window` is a non-null `UIWindow *` on the main thread; query `windowScene`
         // (iOS 13+) first so scene-based apps avoid legacy `UIScreen.mainScreen`.
-        let has_scene: bool = unsafe { msg_send![window, respondsToSelector: sel!(windowScene)] };
+        let has_scene = unsafe { responds_to(window, sel!(windowScene)) };
         if has_scene {
             // SAFETY: `window` responded `YES` to `windowScene` on the main thread.
             let scene: *mut AnyObject = unsafe { msg_send![window, windowScene] };
             if !scene.is_null() {
                 // SAFETY: `scene` is a non-null `UIWindowScene *` on the main thread.
-                let has_screen: bool =
-                    unsafe { msg_send![scene, respondsToSelector: sel!(screen)] };
+                let has_screen = unsafe { responds_to(scene, sel!(screen)) };
                 if has_screen {
                     // SAFETY: `scene` responded `YES` to `screen` on the main thread.
                     let screen: *mut AnyObject = unsafe { msg_send![scene, screen] };
@@ -108,13 +97,13 @@ pub(in super::super) unsafe fn read_edr_headroom(view: &AnyObject) -> crate::Edr
     let mut screen: *mut AnyObject = std::ptr::null_mut();
     // SAFETY: `window` is a live `UIWindow *` on the main thread; prefer `windowScene.screen`
     // (iOS 13+) over deprecated `UIScreen.mainScreen`.
-    let has_scene: bool = unsafe { msg_send![window, respondsToSelector: sel!(windowScene)] };
+    let has_scene = unsafe { responds_to(window, sel!(windowScene)) };
     if has_scene {
         // SAFETY: `window` responded `YES` to `windowScene` on the main thread.
         let scene: *mut AnyObject = unsafe { msg_send![window, windowScene] };
         if !scene.is_null() {
             // SAFETY: `scene` is a live `UIWindowScene *` on the main thread.
-            let has_screen: bool = unsafe { msg_send![scene, respondsToSelector: sel!(screen)] };
+            let has_screen = unsafe { responds_to(scene, sel!(screen)) };
             if has_screen {
                 // SAFETY: `scene` responded `YES` to `screen` on the main thread.
                 screen = unsafe { msg_send![scene, screen] };
@@ -129,14 +118,14 @@ pub(in super::super) unsafe fn read_edr_headroom(view: &AnyObject) -> crate::Edr
         return crate::EdrHeadroom::SDR;
     }
     // SAFETY: `screen` is a live `UIScreen *` on the main thread; `currentEDRHeadroom` is iOS 16+.
-    let has_current: bool = unsafe { msg_send![screen, respondsToSelector: sel!(currentEDRHeadroom)] };
+    let has_current = unsafe { responds_to(screen, sel!(currentEDRHeadroom)) };
     if !has_current {
         return crate::EdrHeadroom::SDR;
     }
     // SAFETY: `screen` responded `YES` to `currentEDRHeadroom` on the main thread.
     let current: CGFloat = unsafe { msg_send![screen, currentEDRHeadroom] };
     // SAFETY: `screen` is a live `UIScreen *` on the main thread; `potentialEDRHeadroom` is iOS 16+.
-    let has_potential: bool = unsafe { msg_send![screen, respondsToSelector: sel!(potentialEDRHeadroom)] };
+    let has_potential = unsafe { responds_to(screen, sel!(potentialEDRHeadroom)) };
     let potential = has_potential.then(|| {
         // SAFETY: `screen` responded `YES` to `potentialEDRHeadroom` on the main thread.
         let v: CGFloat = unsafe { msg_send![screen, potentialEDRHeadroom] };
@@ -251,7 +240,7 @@ pub(in super::super) unsafe fn sync_metal_layer_metrics(view: &AnyObject, viewpo
     }
 }
 
-pub(super) extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
+pub(super) extern "C-unwind" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
@@ -260,8 +249,8 @@ pub(super) extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), layoutSubviews];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, layoutSubviews];
         }
         let Some(view) = keep_alive else {
             return;
@@ -280,15 +269,15 @@ pub(super) extern "C" fn layout_subviews(this: *mut AnyObject, _cmd: Sel) {
     }
 }
 
-pub(super) extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
+pub(super) extern "C-unwind" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), didMoveToWindow];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, didMoveToWindow];
         }
         let Some(view) = keep_alive else {
             return;
@@ -322,21 +311,21 @@ pub(super) extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
             let chrome = read_view_system_chrome(&*view);
             crate::platform::ios::chrome::sync_view_controller_chrome(&*view, chrome);
             if !text_responder_is_first(&*view) {
-                presses::ensure_first_responder(Retained::as_ptr(&view).cast_mut());
+                presses::ensure_first_responder(view.as_ptr());
             }
         }
     }
 }
 
-pub(super) extern "C" fn safe_area_insets_did_change(this: *mut AnyObject, _cmd: Sel) {
+pub(super) extern "C-unwind" fn safe_area_insets_did_change(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
     }
     let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), safeAreaInsetsDidChange];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, safeAreaInsetsDidChange];
         }
         let Some(view) = keep_alive else {
             return;
@@ -346,7 +335,7 @@ pub(super) extern "C" fn safe_area_insets_did_change(this: *mut AnyObject, _cmd:
     }
 }
 
-pub(super) extern "C" fn trait_collection_did_change(
+pub(super) extern "C-unwind" fn trait_collection_did_change(
     this: *mut AnyObject,
     _cmd: Sel,
     previous: *mut AnyObject,
@@ -357,8 +346,8 @@ pub(super) extern "C" fn trait_collection_did_change(
     let keep_alive = unsafe { retain_live_view(this) };
     // SAFETY: UIKit passes a live `RuneView *` on the main thread.
     unsafe {
-        if let Some(superclass) = AnyClass::get(c"UIView") {
-            let _: () = msg_send![super(&*this, superclass), traitCollectionDidChange: previous];
+        if let Some(superclass) = lookup_class(c"UIView") {
+            let _: () = msg_send_super![this, superclass, traitCollectionDidChange: previous];
         }
         let Some(view) = keep_alive else {
             return;

@@ -16,6 +16,15 @@ use crate::{
     text_input,
 };
 
+const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+
+fn pinned_text() -> crate::text::TextSystem {
+    let mut text = crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    text.set_respect_user_font_smoothing(false);
+    text
+}
+
 struct NoteState {
     edit: TextEdit,
     blink: bool,
@@ -55,6 +64,7 @@ fn note_view(s: &NoteState, _: &mut Cx<NoteState>) -> El {
                         .key("note")
                         .label("note")
                         .w(280.0)
+                        .viewport_text_fill(false)
                         .caret(Color::WHITE, Color::BLACK)
                         .caret_blink(s.blink)
                         .on_edit(|st: &mut NoteState| &mut st.edit),
@@ -78,7 +88,7 @@ fn make_note_runtime(start: Instant, lines: usize, blink: bool) -> Runtime<NoteS
         flip_dot_on_poll: false,
         shift_dot_on_poll: None,
     };
-    let mut rt = Runtime::new(state, note_view, (320.0, 160.0), Env::new(true, 1.0));
+    let mut rt = Runtime::with_text(state, note_view, (320.0, 160.0), Env::new(true, 1.0), pinned_text());
     rt.poll = Some(note_poll);
     rt.set_system_reduced_motion(false);
     rt.set_system_caret_blink(if blink { Some((0.50, 0.50)) } else { None });
@@ -312,8 +322,9 @@ impl FrameHost for MockWebTextFillHost {
         if active {
             Presented::clear_valid(&mut self.last_presented);
             self.frame_cap.note_unchanged_active(now);
-            self.step_rest(RestEvent::Woke { now });
-            self.step_rest(RestEvent::Drew { now, low: false });
+            for event in rest::after_draw_events(now, false) {
+                self.step_rest(event);
+            }
             if urgent {
                 self.frame_cap.clear_deferred();
                 self.redraw_requested = true;
@@ -401,8 +412,9 @@ impl FrameHost for MockWebTextFillHost {
             WebPresentedRecord::Clear => self.last_presented = None,
         }
         self.frame_cap.note_presented(self.step_at, submitted);
-        self.step_rest(RestEvent::Woke { now: self.step_at });
-        self.step_rest(RestEvent::Drew { now: self.step_at, low: false });
+        for event in rest::after_draw_events(submitted.max(self.step_at), false) {
+            self.step_rest(event);
+        }
         for id in self.rt.core_mut().take_after_presented() {
             self.rt.core_mut().answer_after_presented(id, crate::PresentedOutcome::Presented(None));
             self.after_presented_delivered += 1;
@@ -431,6 +443,7 @@ impl FrameHost for MockWebTextFillHost {
 
 #[test]
 fn text_fill_pause_skips_unchanged_frames_across_caret_blinks() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let start = crate::time::now();
     let lines = 12_000;
     let mut host = MockWebTextFillHost::new(start, lines, true, FrameCap::default());
@@ -484,6 +497,7 @@ fn text_fill_pause_skips_unchanged_frames_across_caret_blinks() {
 
 #[test]
 fn text_fill_completion_promotes_presented_and_stops_raf() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 2_500, false, FrameCap::default());
 
@@ -511,6 +525,7 @@ fn text_fill_completion_promotes_presented_and_stops_raf() {
 
 #[test]
 fn one_pixel_visual_change_and_stale_flags_fail_closed_during_text_fill() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 8_000, false, FrameCap::default());
 
@@ -562,6 +577,7 @@ fn one_pixel_visual_change_and_stale_flags_fail_closed_during_text_fill() {
 
 #[test]
 fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let g = WebQuietGate {
         draw: WebDrawKind::Gpu,
         touch: WebFrameTouch::Untouched,
@@ -724,6 +740,7 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
 
 #[test]
 fn anim_source_matrix_and_unflagged_sources_clear_text_fill_only_animating() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let start = crate::time::now();
     let mut host = MockWebTextFillHost::new(start, 6_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
@@ -776,6 +793,7 @@ fn anim_source_matrix_and_unflagged_sources_clear_text_fill_only_animating() {
 
 #[test]
 fn frame_cap_paces_skipped_text_fill_and_preserves_rest_past_two_point_five_seconds() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let start = crate::time::now();
     let ambient = Duration::from_millis(100);
     let unfocused = Duration::from_millis(250);

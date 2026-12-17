@@ -1,56 +1,5 @@
-//! Text a view keeps painted as selected after the selection has gone ([`Cx::mark_texts`]), as a
-//! web page paints a CSS custom highlight styled like its `::selection`: a quote's source in a
-//! transcript while its comment is written, say. Each mark names a text by path and a range of
-//! its bytes, with the bytes it held then; it paints only while the text still holds them there,
-//! so a text that changed under it never lights up something else.
 use super::*;
-use std::ops::Range;
-
-/// A range of an [`El::selectable`](crate::El::selectable) text to paint as selected
-/// ([`Cx::mark_texts`]): the text's path ([`ElementInfo::path`](crate::ElementInfo)), the
-/// bytes of its content, and what they held when marked. Take one from a selection with
-/// [`SelectedText::mark`](crate::SelectedText::mark).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TextMark {
-    path: String,
-    range: Range<usize>,
-    text: String,
-}
-
-impl TextMark {
-    /// Bytes `range` of the text at `path`, which hold `text`.
-    pub fn new(path: impl Into<String>, range: Range<usize>, text: impl Into<String>) -> TextMark {
-        TextMark { path: path.into(), range, text: text.into() }
-    }
-    /// The text's path.
-    pub fn path(&self) -> &str { &self.path }
-    /// The marked bytes of the text's content.
-    pub fn range(&self) -> Range<usize> { self.range.clone() }
-    /// What the marked bytes held.
-    pub fn text(&self) -> &str { &self.text }
-}
-
-impl cx::CxCore {
-    pub(crate) fn mark_texts(&mut self, marks: impl IntoIterator<Item = TextMark>) {
-        let mut all = self.defaults.marks.to_vec();
-        all.extend(marks);
-        self.defaults.marks = all.into();
-    }
-}
-
-impl<S> Cx<S> {
-    /// Paints `marks` as the selection paints, in each text's own selection colour
-    /// ([`El::selection_color`](crate::El::selection_color)), while the view keeps declaring
-    /// them: one square box per line of each mark, a line tall and as wide as its glyphs, with
-    /// no newline's width at a line's end, as a CSS custom highlight's background is drawn over
-    /// a text's line boxes. A mark whose text has gone, isn't mounted, or no longer holds the
-    /// marked bytes there paints nothing. Set them on every run of the view; a later call adds
-    /// to the earlier ones.
-    #[inline(always)]
-    pub fn mark_texts(&mut self, marks: impl IntoIterator<Item = TextMark>) {
-        self.core.mark_texts(marks);
-    }
-}
+pub use rune_el::runtime::text_marks::TextMark;
 
 impl RuntimeCore {
     /// The marks the view declared, as (node, start, end) for each mounted text that still
@@ -135,7 +84,7 @@ pub(in crate::runtime) fn push_mark(
 
 /// A highlight's box from text at `origin` drawn `k` times its size, its edges on the device grid,
 /// as Chromium snaps a selection's rect: hard-edged wherever the text's origin falls.
-pub(in crate::runtime) fn pixel_rect(origin: [f32; 2], bb: parley::BoundingBox, k: f32) -> [f32; 4] {
-    let [x0, y0, x1, y1] = [origin[0] + bb.x0 as f32 * k, origin[1] + bb.y0 as f32 * k, origin[0] + bb.x1 as f32 * k, origin[1] + bb.y1 as f32 * k].map(f32::round);
+pub(in crate::runtime) fn pixel_rect(origin: [f32; 2], bb: crate::text::BoundingBox, k: f32) -> [f32; 4] {
+    let [x0, y0, x1, y1] = [origin[0] + bb.x0 * k, origin[1] + bb.y0 * k, origin[0] + bb.x1 * k, origin[1] + bb.y1 * k].map(f32::round);
     [x0, y0, x1 - x0, y1 - y0]
 }

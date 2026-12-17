@@ -13,20 +13,22 @@ use std::sync::{Arc, mpsc};
 
 use rune_core::fx::FxHashMap;
 
-use wayland_backend::client::Backend;
-use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_buffer::{self, WlBuffer};
-use wayland_client::protocol::wl_compositor::{self, WlCompositor};
-use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
-use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
-use wayland_client::protocol::wl_data_source::{self, WlDataSource};
-use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_seat::{self, WlSeat};
-use wayland_client::protocol::wl_shm::{self, WlShm};
-use wayland_client::protocol::wl_shm_pool::{self, WlShmPool};
-use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::backend::Backend;
+use rune_core::linux_wayland::globals::{GlobalList, GlobalListContents, registry_queue_init};
+use rune_core::linux_wayland::protocol::wl_buffer::{self, WlBuffer};
+use rune_core::linux_wayland::protocol::wl_compositor::{self, WlCompositor};
+use rune_core::linux_wayland::protocol::wl_data_device::{self, WlDataDevice};
+use rune_core::linux_wayland::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use rune_core::linux_wayland::protocol::wl_data_offer::{self, WlDataOffer};
+use rune_core::linux_wayland::protocol::wl_data_source::{self, WlDataSource};
+use rune_core::linux_wayland::protocol::wl_registry::{self, WlRegistry};
+use rune_core::linux_wayland::protocol::wl_seat::{self, WlSeat};
+use rune_core::linux_wayland::protocol::wl_shm::{self, WlShm};
+use rune_core::linux_wayland::protocol::wl_shm_pool::{self, WlShmPool};
+use rune_core::linux_wayland::protocol::wl_surface::{self, WlSurface};
+use rune_core::linux_wayland::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewport::WpViewport;
+use rune_core::linux_wayland::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use std::borrow::Cow;
 
@@ -36,12 +38,16 @@ use super::machine::{
 };
 use crate::platform::wayland::drain_queue;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
-use super::watch::{WakePool, destroy_globals, seat_globals, wayland_ids, wayland_surface_id};
+use super::watch::{
+    WakePool, destroy_globals, has_viewporter_global, seat_globals, wayland_ids,
+    wayland_surface_id,
+};
 use crate::drag_out::DragOutcome;
 use crate::machine::{Attempt, Seq};
 use crate::platform::wayland::drag_source::icon::PreparedIcon;
 use crate::platform::wayland::drag_source::machine::DragId;
 use crate::platform::wayland::drag_source::mime::OfferedMime;
+use crate::platform::wayland::drag_source::report_done;
 use crate::platform::wayland::serial;
 use crate::platform::wayland::drag_source::wire::{Done, DragSourceWire};
 use crate::runtime::Waker;
@@ -55,13 +61,38 @@ use app_drag::AppDragWire;
 pub(crate) use app_drag::{begin_app_drag, sync_app_drag, take_app_drag};
 use clipboard::{ClipboardWorker, OwnedClipboard};
 pub(crate) use clipboard::{
-    ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_event_loop,
+    ClipboardCmd, ClipboardHold, dispatch_pending_clipboard, ensure_clipboard_for_display_ptr, ensure_clipboard_for_event_loop,
     ensure_clipboard_for_window, has_clipboard, has_pending_wayland_events, hold_clipboard,
     mark_display_dead, needs_wayland_wake, owns_clipboard, pump_clipboard, send_clipboard,
     try_write_focused,
 };
 #[cfg(test)]
 pub(crate) use clipboard::{ensure_clipboard_for_display, has_controller};
+
+/// Set once any controller enters `CONTROLLERS` so read-only poll/drain calls skip TLS init when
+/// unused and LTO can dead-strip the controller when no drop target or clipboard holder is reached.
+static HAS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
+pub(super) fn has_any_controller() -> bool {
+    HAS_CONTROLLER.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(super) fn register_shutdown() {
+    crate::platform::wayland::teardown::register_shutdown_hook(
+        crate::platform::wayland::teardown::ShutdownSlot::Drop,
+        shutdown,
+    );
+}
+
+pub(super) fn register_teardown() {
+    HAS_CONTROLLER.store(true, std::sync::atomic::Ordering::Release);
+    crate::platform::wayland::teardown::register_display_dead_hook(
+        crate::platform::wayland::teardown::DisplayDeadSlot::Drop,
+        mark_display_dead,
+    );
+    register_shutdown();
+}
 
 thread_local! {
     /// One shared Wayland data-device controller per `wl_display` pointer, always touched on the UI thread.
@@ -119,11 +150,11 @@ pub(crate) fn begin_drag(
     done: Done,
 ) {
     let Some((display_ptr, surface_id, surface_obj_id)) = wayland_surface_id(window) else {
-        done(DragOutcome::Cancelled);
+        report_done(done, DragOutcome::Cancelled);
         return;
     };
     let Some(captured) = serial::wire::latest_press(display_ptr, surface_id) else {
-        done(DragOutcome::Cancelled);
+        report_done(done, DragOutcome::Cancelled);
         return;
     };
     let mut done_opt = Some(done);
@@ -134,14 +165,28 @@ pub(crate) fn begin_drag(
             controller.begin_drag(captured.seat, captured.serial, surface_id, surface_obj_id, within_app, offers, actions_mask, icon, done);
         }
     });
-    if let Some(done) = done_opt { done(DragOutcome::Cancelled); }
+    if let Some(done) = done_opt { report_done(done, DragOutcome::Cancelled); }
 }
 
 /// Whether `window`'s display controller currently has an outgoing Wayland drag in flight.
 pub(crate) fn has_active_drag(window: &winit::window::Window) -> bool {
+    if !has_any_controller() { return false; }
     let Some((display_ptr, _)) = wayland_ids(window) else { return false };
     CONTROLLERS.try_with(|map| {
         map.borrow().get(&display_ptr).is_some_and(|c| c.state.drag_source.is_active() || c.state.app_drag.is_active())
+    }).unwrap_or(false)
+}
+
+/// Whether `window`'s live display controller currently advertises `wp_viewporter`.
+pub(crate) fn has_viewporter(window: &winit::window::Window) -> bool {
+    if !has_any_controller() { return false; }
+    let Some((display_ptr, _)) = wayland_ids(window) else { return false };
+    CONTROLLERS.try_with(|map| {
+        map.borrow()
+            .get(&display_ptr)
+            .filter(|c| !c.is_dead())
+            .and_then(|c| c.globals.as_ref())
+            .is_some_and(has_viewporter_global)
     }).unwrap_or(false)
 }
 
@@ -190,10 +235,12 @@ pub(crate) fn take(window: &winit::window::Window) -> (Vec<FileStep>, bool) {
 
 /// Tears down any remaining Wayland data-device controllers and serial listeners before exit.
 pub(crate) fn shutdown() {
-    let drained = CONTROLLERS
-        .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
-        .unwrap_or_default();
-    drop(drained);
+    if has_any_controller() {
+        let drained = CONTROLLERS
+            .try_with(|map| map.try_borrow_mut().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default())
+            .unwrap_or_default();
+        drop(drained);
+    }
     clipboard::clear_probe_caches();
     serial::wire::shutdown();
 }
@@ -371,6 +418,8 @@ impl Dispatch<WlShm, ()> for QueueState { fn event(_: &mut Self, _: &WlShm, _: w
 impl Dispatch<WlShmPool, ()> for QueueState { fn event(_: &mut Self, _: &WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlBuffer, ()> for QueueState { fn event(_: &mut Self, _: &WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 impl Dispatch<WlSurface, ()> for QueueState { fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewporter, ()> for QueueState { fn event(_: &mut Self, _: &WpViewporter, _: <WpViewporter as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
+impl Dispatch<WpViewport, ()> for QueueState { fn event(_: &mut Self, _: &WpViewport, _: <WpViewport as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {} }
 
 impl Dispatch<WlDataSource, DragId> for QueueState {
     fn event(
@@ -445,7 +494,7 @@ impl Dispatch<WlDataDevice, u32> for QueueState {
         }
     }
 
-    wayland_client::event_created_child!(QueueState, WlDataDevice, [
+    rune_core::linux_wayland::event_created_child!(QueueState, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
 }
@@ -502,6 +551,7 @@ impl Dispatch<WlDataOffer, ()> for QueueState {
 
 struct Controller {
     display_ptr: usize,
+    liveness: Arc<std::sync::atomic::AtomicBool>,
     conn: Connection,
     globals: Option<GlobalList>,
     queue: EventQueue<QueueState>,
@@ -521,6 +571,7 @@ struct Controller {
 impl Controller {
     #[allow(unsafe_code)]
     fn new(display_ptr: *mut std::ffi::c_void) -> Option<Self> {
+        let liveness = crate::platform::wayland::teardown::display_liveness(display_ptr as usize);
         // SAFETY: winit owns `wl_display` for the life of the event loop, and this controller is
         // removed and dropped before `wl_display` closes (or marked dead on display teardown).
         let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
@@ -552,8 +603,9 @@ impl Controller {
         }
         state.needs_flush = false;
         queue.flush().ok();
+        register_teardown();
         Some(Self {
-            display_ptr: display_ptr as usize, conn, globals: Some(globals), queue, state,
+            display_ptr: display_ptr as usize, liveness, conn, globals: Some(globals), queue, state,
             reply_rx, clipboard_holds: Vec::new(), clipboard_token: 1 << 63,
             clipboard_rx: None, display_clipboard: false, clipboard_serial: None, dead: false,
         })
@@ -602,7 +654,7 @@ impl Controller {
         seat: u32,
         serial: u32,
         origin_surface: SurfaceId,
-        origin_obj_id: wayland_backend::client::ObjectId,
+        origin_obj_id: rune_core::linux_wayland::backend::ObjectId,
         within_app: bool,
         offers: Vec<OfferedMime>,
         actions_mask: u32,
@@ -610,16 +662,16 @@ impl Controller {
         done: Done,
     ) {
         let Ok(origin_wl_surface) = WlSurface::from_id(&self.conn, origin_obj_id) else {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         };
         if self.state.manager.is_none() || !self.state.seats.contains_key(&seat) {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         }
         self.state.cancel_app_drag_for_drag_out();
         let (Some(manager), Some(seat_dev)) = (&self.state.manager, self.state.seats.get(&seat)) else {
-            done(DragOutcome::Cancelled);
+            report_done(done, DragOutcome::Cancelled);
             return;
         };
         let qh = self.queue.handle();
@@ -635,6 +687,7 @@ impl Controller {
     fn pump(&mut self) -> bool {
         if self.is_dead() {
             self.mark_dead_and_abandon_clipboard(true);
+            self.state.drag_source.abandon_dead_display();
             self.state.on_app_drag_display_lost();
             return true;
         }
@@ -651,7 +704,7 @@ impl Controller {
         let lost = dispatch_err || cmds_err || flush_err || crate::platform::wayland::foreign_connection_is_dead(&self.conn);
         if lost {
             self.mark_dead_and_abandon_clipboard(true);
-            self.state.drag_source.on_display_lost(&self.state.wakers, &mut self.state.needs_flush);
+            self.state.drag_source.on_display_lost();
             self.state.on_app_drag_display_lost();
         }
         lost

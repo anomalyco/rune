@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::geometry::{Point, Rect};
@@ -39,8 +40,10 @@ pub struct TextRange<'a> {
 
 impl<'a> TextRange<'a> {
     pub(super) fn new(node: NodeRef<'a>, mut start: InnerPosition<'a>, mut end: InnerPosition<'a>) -> Self {
-        if start.comparable(&node) > end.comparable(&node) {
-            core::mem::swap(&mut start, &mut end);
+        match start.comparable(&node).cmp(&end.comparable(&node)) {
+            Ordering::Greater => core::mem::swap(&mut start, &mut end),
+            Ordering::Equal => end = start,
+            Ordering::Less => {}
         }
         Self { node, start, end }
     }
@@ -104,6 +107,7 @@ impl<'a> TextRange<'a> {
     where
         F: FnMut(&NodeRef<'a>, &str) -> Option<T>,
     {
+        let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let is_masked = self.node.text_runs_need_masking();
         let mut masked = String::new();
         self.walk(|node| {
@@ -113,8 +117,8 @@ impl<'a> TextRange<'a> {
             } else {
                 0
             };
-            let end_idx = if node.id() == self.end.node.id() {
-                self.end.character_index
+            let end_idx = if node.id() == end_pos.node.id() {
+                end_pos.character_index
             } else {
                 lengths.len()
             };
@@ -159,11 +163,12 @@ impl<'a> TextRange<'a> {
     }
 
     pub fn bounding_boxes(&self) -> Vec<Rect> {
+        let end_pos = if self.is_degenerate() { self.start } else { self.end };
         let mut result = Vec::new();
         self.walk(|node| {
             let mut rect = match node.data().bounds() {
-                Some(r) => r,
-                None => return Some(Vec::new()),
+                Some(r) if rect_is_finite(r) => r,
+                _ => return Some(Vec::new()),
             };
             let metrics = match CharacterMetrics::new(node, &self.node) {
                 Some(m) => m,
@@ -175,15 +180,16 @@ impl<'a> TextRange<'a> {
             };
             let lengths = node.data().character_lengths();
             let start_idx = if node.id() == self.start.node.id() {
-                self.start.character_index
+                self.start.character_index.min(lengths.len())
             } else {
                 0
             };
-            let end_idx = if node.id() == self.end.node.id() {
-                self.end.character_index
+            let end_idx = if node.id() == end_pos.node.id() {
+                end_pos.character_index.min(lengths.len())
             } else {
                 lengths.len()
-            };
+            }
+            .max(start_idx);
             if (start_idx != 0 || end_idx != lengths.len()) && !lengths.is_empty() {
                 let pixel_start = if start_idx < lengths.len() {
                     metrics.position(start_idx)
@@ -197,6 +203,9 @@ impl<'a> TextRange<'a> {
                 };
                 let ps = f64::from(pixel_start);
                 let pe = f64::from(pixel_end);
+                if !ps.is_finite() || !pe.is_finite() {
+                    return Some(Vec::new());
+                }
                 match direction {
                     TextDirection::LeftToRight => {
                         let left = rect.x0;
@@ -220,7 +229,14 @@ impl<'a> TextRange<'a> {
                     }
                 }
             }
-            result.push(node.transform().transform_rect_bbox(rect));
+            if !rect_is_finite(rect) {
+                return Some(Vec::new());
+            }
+            let transformed = node.transform().transform_rect_bbox(rect);
+            if !rect_is_finite(transformed) {
+                return Some(Vec::new());
+            }
+            result.push(transformed);
             None
         })
         .unwrap_or(result)
@@ -329,15 +345,17 @@ impl WeakRange {
 
     pub fn upgrade<'a>(&self, tree: &'a A11yTree) -> Option<TextRange<'a>> {
         let node = self.upgrade_node(tree)?;
-        let start = InnerPosition::upgrade(TreeView::Live(tree), self.start)?;
-        let end = InnerPosition::upgrade(TreeView::Live(tree), self.end)?;
-        Some(TextRange { node, start, end })
+        let start = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.start)?;
+        let end = InnerPosition::upgrade(TreeView::Live(tree), node.id(), self.end)?;
+        Some(TextRange::new(node, start, end))
     }
 }
 
 pub(super) fn text_node_filter(root_id: NodeId, node: &NodeRef<'_>) -> FilterResult {
     if node.id() == root_id || node.role() == Role::TextRun {
         FilterResult::Include
+    } else if node.is_text_input() || matches!(node.role(), Role::Document | Role::Terminal) {
+        FilterResult::ExcludeSubtree
     } else {
         FilterResult::ExcludeNode
     }
@@ -352,16 +370,29 @@ struct CharacterMetrics<'a> {
 
 impl<'a> CharacterMetrics<'a> {
     fn new(node: &NodeRef<'a>, root_node: &NodeRef<'_>) -> Option<Self> {
+        let is_password = root_node.is_password_input();
+        let lengths = node.data().character_lengths();
+        if lengths.is_empty() {
+            return Some(Self {
+                positions: &[],
+                widths: &[],
+                is_password,
+            });
+        }
+        let positions = node.data().character_positions()?;
+        let widths = node.data().character_widths()?;
+        if is_password {
+            if positions.is_empty() || widths.is_empty() {
+                return None;
+            }
+        } else if positions.len() < lengths.len() || widths.len() < lengths.len() {
+            return None;
+        }
         Some(Self {
-            positions: node.data().character_positions()?,
-            widths: node.data().character_widths()?,
-            is_password: root_node.is_password_input(),
+            positions,
+            widths,
+            is_password,
         })
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.positions.len().min(self.widths.len())
     }
 
     #[inline]
@@ -387,7 +418,20 @@ impl<'a> CharacterMetrics<'a> {
     }
 }
 
+#[inline]
+fn rect_is_finite(rect: Rect) -> bool {
+    rect.x0.is_finite()
+        && rect.y0.is_finite()
+        && rect.x1.is_finite()
+        && rect.y1.is_finite()
+        && rect.width().is_finite()
+        && rect.height().is_finite()
+}
+
 pub(super) fn character_index_at_point(node: &NodeRef<'_>, root_node: &NodeRef<'_>, point: Point) -> usize {
+    if !point.x.is_finite() || !point.y.is_finite() {
+        return 0;
+    }
     let Some(rect) = node.data().bounds() else {
         return 0;
     };
@@ -398,15 +442,19 @@ pub(super) fn character_index_at_point(node: &NodeRef<'_>, root_node: &NodeRef<'
     let Some(direction) = node.text_direction() else {
         return 0;
     };
-    for i in (0..metrics.len()).rev() {
+    for i in (0..lengths.len()).rev() {
         let (pos, width) = (metrics.position(i), metrics.width(i));
+        if !pos.is_finite() || !width.is_finite() || width < 0.0 {
+            continue;
+        }
         let rel = match direction {
             TextDirection::LeftToRight => point.x - rect.x0,
             TextDirection::RightToLeft => rect.x1 - point.x,
             TextDirection::TopToBottom => point.y - rect.y0,
             TextDirection::BottomToTop => rect.y1 - point.y,
         };
-        if rel >= f64::from(pos) && rel < f64::from(pos + width) {
+        let start = f64::from(pos);
+        if rel >= start && rel < start + f64::from(width) {
             return i;
         }
     }

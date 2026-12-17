@@ -1,7 +1,7 @@
 //! Linear and elliptical radial SVG gradients with 1024-entry premultiplied LUTs and
 //! `Pad` / `Reflect` / `Repeat` spread modes.
 
-use zeno::Transform;
+use crate::geom::Transform;
 
 use crate::blit::pixmap::{mul255, premul_rgba};
 use crate::compile::defs::{GradientDef, GradientStop, SpreadMethod, Units, bbox_to_user_tf};

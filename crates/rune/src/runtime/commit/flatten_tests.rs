@@ -633,9 +633,9 @@ fn node_extra_pool_drains_after_parked_memo_drops_on_rest() {
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.commit.memo.parked.parked_id_count() >= 20, "memo tab must park");
+    assert!(rt.commit.memo_reuse.parked.parked_id_count() >= 20, "memo tab must park");
 
-    // `rest()` drops `commit.memo.parked` after `TreeState::rest()`; the post-rest hook must drain
+    // `rest()` drops `commit.memo_reuse.parked` after `TreeState::rest()`; the post-rest hook must drain
     // boxes recycled by parked `Node` destructors back to 0 B and 0 gauge lease.
     rt.rest();
     assert_eq!(types::NodeColdSlot::extra_pool_len(), 0, "rest() must drain post-parked boxes");

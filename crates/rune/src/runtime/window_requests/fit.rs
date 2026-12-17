@@ -191,6 +191,7 @@ impl RuntimeCore {
     }
 
     /// Whether a user-initiated close request is pending for the host.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn has_user_close_request(&self) -> bool {
         self.host.user_close_request

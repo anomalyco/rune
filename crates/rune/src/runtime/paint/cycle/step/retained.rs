@@ -405,6 +405,7 @@ impl RuntimeCore {
             })
             .collect();
 
+        let mut any_base_written = false;
         for &comp_idx in patched {
             let c = comp_idx as usize;
             let Some(&src) = composited.get(c) else {
@@ -417,6 +418,7 @@ impl RuntimeCore {
                     return false;
                 };
                 *dst = src;
+                any_base_written = true;
                 continue;
             }
             let Some((ci, local, outer_clip_px)) = ranges.iter().enumerate().find_map(|(ci, r)| {
@@ -476,6 +478,8 @@ impl RuntimeCore {
                     rune_motion::Vec2::ZERO,
                 );
             }
+        } else if any_base_written {
+            bridge.invalidate_base_fingerprint();
         }
         true
     }

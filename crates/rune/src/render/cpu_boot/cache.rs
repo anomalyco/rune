@@ -74,6 +74,7 @@ struct CacheFlags {
     srgb_blend: bool,
     smoothing: Option<FontSmoothing>,
     fade_stops: [u32; 2],
+    dither: bool,
 }
 
 impl CacheFlags {
@@ -83,6 +84,7 @@ impl CacheFlags {
             srgb_blend: scene.srgb_blend,
             smoothing: scene.smoothing,
             fade_stops: [scene.fade_stops[0].to_bits(), scene.fade_stops[1].to_bits()],
+            dither: scene.dither,
         }
     }
 }
@@ -542,7 +544,7 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())
         }
-        Some(Kind::Effect) => scene.compositor,
+        Some(Kind::Effect) => scene.compositor || scene.cpu_effects,
         _ => false,
     })
 }

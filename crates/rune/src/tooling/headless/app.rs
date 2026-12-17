@@ -40,10 +40,20 @@ pub(super) trait HeadlessApp {
     fn settle_ready_timeout(&self) -> Option<std::time::Duration>;
     fn is_settle_ready(&mut self) -> bool;
     fn has_compositor(&self) -> bool;
+    fn compositor_supports_cpu(&self) -> bool { false }
     #[cfg(not(target_arch = "wasm32"))]
     fn compositor_animating(&self) -> bool { false }
     fn compositor_features(&self) -> rune_gpu::Features;
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool;
+    fn render_cpu_compositor(
+        &mut self,
+        _args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        crate::frame::compositor::CpuCompositorOutcome {
+            painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+            animating: false,
+        }
+    }
     fn release_compositor_gpu(&mut self) {}
     fn drop_compositor(&mut self) {}
     fn compositor_summary(&mut self, device: &rune_gpu::Device) -> Option<String>;
@@ -298,6 +308,9 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         }
     }
     fn has_compositor(&self) -> bool { self.comp.is_some() }
+    fn compositor_supports_cpu(&self) -> bool {
+        self.comp.as_ref().is_some_and(|c| c.supports_cpu())
+    }
     #[cfg(not(target_arch = "wasm32"))]
     fn compositor_animating(&self) -> bool {
         self.comp.as_ref().is_some_and(|c| c.animating())
@@ -309,6 +322,19 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
     fn render_compositor(&mut self, args: HeadlessRenderArgs<'_>) -> bool {
         let Some(comp) = self.comp.as_deref_mut() else { return false };
         self.rt.with_runtime_mut(|rt| crate::frame::compositor::render(Some(comp), rt, args))
+    }
+    fn render_cpu_compositor(
+        &mut self,
+        args: crate::frame::compositor::CpuCompositorArgs<'_>,
+    ) -> crate::frame::compositor::CpuCompositorOutcome {
+        let Some(comp) = self.comp.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome {
+                painted: Err(crate::render::cpu_boot::NeedsGpu::Effect),
+                animating: false,
+            };
+        };
+        self.rt
+            .with_runtime_mut(|rt| crate::frame::compositor::render_cpu(Some(comp), rt, args))
     }
     fn release_compositor_gpu(&mut self) {
         if let Some(c) = self.comp.as_mut() {

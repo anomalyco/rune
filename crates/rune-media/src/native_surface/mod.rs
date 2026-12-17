@@ -75,6 +75,21 @@ mod surface_tests;
 #[cfg(test)]
 mod transfer_tests;
 mod types;
+
+/// Lazily registers `rune-media`'s precompiled shader archives (Metal, DXBC, SPIR-V) so
+/// standalone video and color-grading pipelines resolve without `wgsl-compiler`.
+pub(crate) fn register_builtin_libraries() {
+    #[cfg(any(
+        not(all(target_arch = "wasm32", target_os = "unknown")),
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
+        test
+    ))]
+    {
+        metal::register_builtin_library();
+        spv::register_builtin_library();
+    }
+    crate::dxbc_archive::register_builtin_library();
+}
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vk_sync_fd;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
@@ -109,6 +124,7 @@ pub use hdr::{
 };
 #[doc(hidden)]
 pub use pipeline::Building;
+pub(crate) use pipeline::ImportedToken;
 pub use pipeline::{
     ExternalSurface, ExternalTextureColorSpace, ExternalTextureOptions, ImportResidency,
     ImportedSurface, SurfaceImporter, SurfaceRenderer, external_texture_descriptor,
@@ -130,6 +146,8 @@ pub(crate) use types::WebVideoFrame;
 pub use types::{
     ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
 };
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use types::PlaneRecycler;
 pub(crate) use types::{Source, validate_orient};
 
 use rune_core::time::Instant;
@@ -142,6 +160,19 @@ static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn validate_byte_frame(frame: &ByteFrame) -> Result<(), String> {
+    let size = [frame.width, frame.height];
+    gpu_frame::validate_gpu_size(size)?;
+    gpu_frame::validate_biplanar_size(frame.format, size)?;
+    let sizes = frame
+        .format
+        .plane_byte_sizes(size[0] as usize, size[1] as usize);
+    if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
+        return Err("video plane length does not match dimensions".into());
+    }
+    Ok(())
 }
 
 /// Submit is a CPU monotonic timestamp. Completion is callback-observed CPU time;
@@ -324,6 +355,36 @@ impl NativeSurface {
         self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
     }
 
+    /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
+    /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn push_bytes_with_recycler(
+        &self,
+        frame: ByteFrame,
+        frame_id: u64,
+        recycler: Arc<dyn PlaneRecycler>,
+    ) -> Result<(), String> {
+        if let Err(err) = validate_byte_frame(&frame) {
+            recycler.recycle(frame.planes);
+            return Err(err);
+        }
+        let size = [frame.width, frame.height];
+        let (format, color) = (frame.format, frame.color);
+        let mut published = Frame::from_source(
+            frame_id,
+            Source::Bytes(frame),
+            size,
+            format,
+            color,
+            None,
+            Orient::UP,
+            crate::frame::FrameStorageKind::Cpu,
+        );
+        published.recycler = Some(recycler);
+        self.replace_with_delta(published, None);
+        Ok(())
+    }
+
     /// Pushes a [`DirtyByteFrame`] carrying owned incremental sub-rectangle upload metadata.
     pub fn push_dirty_bytes(&self, frame: DirtyByteFrame, frame_id: u64) -> Result<(), String> {
         let (frame, delta) = frame.into_parts();
@@ -389,15 +450,8 @@ impl NativeSurface {
         hdr_peak_nits: Option<f32>,
     ) -> Result<(), String> {
         validate_orient(orient)?;
+        validate_byte_frame(&frame)?;
         let size = [frame.width, frame.height];
-        gpu_frame::validate_gpu_size(size)?;
-        gpu_frame::validate_biplanar_size(frame.format, size)?;
-        let sizes = frame
-            .format
-            .plane_byte_sizes(size[0] as usize, size[1] as usize);
-        if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
-            return Err("video plane length does not match dimensions".into());
-        }
         let (format, color) = (frame.format, frame.color);
         self.replace_with_delta(
             Frame::from_source(
@@ -636,6 +690,16 @@ impl NativeSurface {
     pub fn key(&self) -> usize {
         Arc::as_ptr(&self.0).addr()
     }
+}
+
+impl rune_core::hosted_surface::AsHostedSurface for NativeSurface {
+    #[inline]
+    fn to_hosted_surface(&self) -> rune_core::hosted_surface::HostedSurface {
+        rune_core::hosted_surface::HostedSurface::new(self.clone(), self.key())
+    }
+}
+
+impl NativeSurface {
 
     /// Monotonic revision of the picture this surface shows (its latest frame and mirror flag),
     /// unique across surfaces and bumped whenever what draws changes.

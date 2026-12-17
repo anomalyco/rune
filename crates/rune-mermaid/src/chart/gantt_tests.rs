@@ -90,3 +90,24 @@ fn draws_bars_labels_and_an_axis() {
     let budget = format!("gantt\n{}", (0..=MAX_ITEMS).map(|i| format!("T{i} :2024-01-01, 1d")).collect::<Vec<_>>().join("\n"));
     assert!(crate::parse(&budget).is_none());
 }
+
+#[test]
+fn draws_finite_scene_for_infinite_narrow_and_year_9999() {
+    let src = "gantt\nsection Long Section Title\nA :9999-11-15, 1y";
+    for max_width in [f32::INFINITY, 48.0, 680.0] {
+        let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(true) };
+        let s = crate::scene(src, &paint, None).unwrap();
+        assert!(s.size.iter().all(|v| v.is_finite() && *v > 0.0), "max_width={max_width}: {:?}", s.size);
+        assert!(s.labels.iter().all(|l| l.at[0].is_finite() && l.at[1].is_finite()));
+        assert!(
+            s.labels.iter().any(|l| l.text.starts_with("10000-")),
+            "max_width={max_width}: {:?}",
+            s.labels.iter().map(|l| &l.text).collect::<Vec<_>>(),
+        );
+    }
+    for max_width in [f32::NAN, f32::NEG_INFINITY, 34.0, f32::MAX] {
+        let paint = DiagramStyle { max_width, ..DiagramStyle::neutral(true) }.min_scale(0.0);
+        let s = crate::scene(src, &paint, None).unwrap();
+        super::super::tests::assert_finite_scene(&s, &format!("gantt max_width={max_width}"));
+    }
+}

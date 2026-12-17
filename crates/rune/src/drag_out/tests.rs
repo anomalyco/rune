@@ -87,7 +87,7 @@ fn snapshot_unpremultiplies_correctly_on_srgb_and_unorm_targets() {
         let mut atlas = crate::text::Atlas::new();
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &[inst], (8, 8));
         let shot = snapshot(&gpu, &renderer, (8, 8), 1.0, [0.0; 4], [0.0, 0.0, 8.0, 8.0]).expect("snapshot");
-        let rgba = ::image::load_from_memory_with_format(shot.png_data(), ::image::ImageFormat::Png).expect("valid png").into_rgba8();
+        let rgba = crate::tooling::test_png::load_from_memory(shot.png_data()).expect("valid png");
         let px = rgba.get_pixel(4, 4).0;
         for c in 0..3 {
             assert!(
@@ -147,7 +147,7 @@ fn prepare_image_delivers_snapshot_or_custom_image_to_on_image_cross_platform() 
     let log = seen.lock().unwrap();
     assert_eq!(log.len(), 2);
     assert_eq!(log[1], shot.png_data());
-    let decoded = ::image::load_from_memory_with_format(&log[1], ::image::ImageFormat::Png).expect("valid snapshot png").into_rgba8();
+    let decoded = crate::tooling::test_png::load_from_memory(&log[1]).expect("valid snapshot png");
     assert_eq!(decoded.dimensions(), (8, 8));
 }
 

@@ -15,10 +15,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use objc2::msg_send;
-use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use objc2_foundation::{NSArray, NSString, NSURL};
+use rune_objc::app_kit::{NSRunningApplication, NSWorkspace};
+use rune_objc::foundation::{NSArray, NSURL};
+use rune_objc::{NSString, Retained, autoreleasepool, msg_send};
 
 use crate::model::UpdateError;
 
@@ -113,11 +112,11 @@ pub fn ls_register_url(dest: &Path) -> i32 {
     let Some(path_str) = dest.to_str() else {
         return -50;
     };
-    autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path_str), true);
+    autoreleasepool(|| {
+        let url = NSURL::file_url_with_path_is_directory(&NSString::from_str(path_str), true);
         // SAFETY: `NSURL` is toll-free bridged to `CFURLRef`; `in_update = 1` forces Launch
         // Services to re-index the swapped bundle immediately.
-        unsafe { LSRegisterURL(std::ptr::from_ref(&*url).cast::<c_void>(), 1) }
+        unsafe { LSRegisterURL(url.as_ptr().cast_const().cast::<c_void>(), 1) }
     })
 }
 
@@ -130,25 +129,31 @@ pub fn normalize_bundle_path(path: &Path) -> PathBuf {
 #[allow(unsafe_code)]
 pub fn running_bundle_pids(bundle_path: &Path) -> Vec<i32> {
     let target = normalize_bundle_path(bundle_path);
-    autoreleasepool(|_| {
-        let workspace = NSWorkspace::sharedWorkspace();
-        // SAFETY: `runningApplications` returns a live `NSArray<NSRunningApplication>`.
-        let apps: Retained<NSArray<NSRunningApplication>> =
-            unsafe { msg_send![&*workspace, runningApplications] };
+    autoreleasepool(|| {
+        let workspace = NSWorkspace::shared_workspace();
+        // SAFETY: `runningApplications` returns an autoreleased `NSArray<NSRunningApplication>`.
+        let apps_raw: *mut NSArray = unsafe { msg_send![&workspace, runningApplications] };
+        // SAFETY: `apps_raw` is null or a live `NSArray` returned by `NSWorkspace`.
+        let apps = unsafe { Retained::retain_raw(apps_raw) };
+        let Some(apps) = apps else {
+            return Vec::new();
+        };
         let mut pids = Vec::new();
-        for app in apps.iter() {
-            // SAFETY: standard `NSRunningApplication` getters on a live Objective-C object.
-            let pid: i32 = unsafe { msg_send![&*app, processIdentifier] };
+        for idx in 0..apps.count() {
+            let Some(raw_app) = apps.object_at_index(idx) else {
+                continue;
+            };
+            // SAFETY: `NSWorkspace.runningApplications` contains only `NSRunningApplication` items.
+            let app: Retained<NSRunningApplication> = unsafe { raw_app.cast() };
+            let pid = app.process_identifier();
             if pid <= 0 {
                 continue;
             }
-            // SAFETY: `bundleURL` returns nil or a live `NSURL`.
-            let url: Option<Retained<NSURL>> = unsafe { msg_send![&*app, bundleURL] };
-            let Some(url) = url else { continue };
-            // SAFETY: `path` returns nil or a live `NSString`.
-            let path: Option<Retained<NSString>> = unsafe { msg_send![&*url, path] };
-            let Some(path) = path else { continue };
-            if normalize_bundle_path(Path::new(&path.to_string())) == target {
+            let Some(url) = app.bundle_url() else {
+                continue;
+            };
+            let Some(path) = url.path() else { continue };
+            if normalize_bundle_path(Path::new(&path.to_string_utf8())) == target {
                 pids.push(pid);
             }
         }
@@ -569,7 +574,7 @@ fn dest_lock_filename(
     parent_id: Option<(u64, u64)>,
     dest_name: &std::ffi::OsStr,
 ) -> String {
-    use sha2::{Digest as _, Sha256};
+    use rune_sha::Sha256;
 
     let mut hasher = Sha256::new();
     hasher.update(b"rune-macos-dest-lock-v1\0");

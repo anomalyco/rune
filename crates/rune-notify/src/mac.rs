@@ -17,10 +17,11 @@ pub(super) use self::delivered::{delivered, remove_group};
 #[cfg(test)]
 use self::delivered::{delivered_on, remove_group_on};
 use super::{Action, Click, Notification, Permission};
-use block2::{Block, RcBlock};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
-use objc2::{class, msg_send, sel};
+use rune_objc::runtime::objc_getProtocol;
+use rune_objc::{
+    AnyObject, BOOL, Block, Class, ClassBuilder, Imp, RcBlock, Retained, Sel, YES, autoreleasepool,
+    class, from_objc_bool, lookup_class, msg_send, sel,
+};
 
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
@@ -83,7 +84,7 @@ pub(super) unsafe fn string(s: *mut AnyObject) -> Option<String> {
     (!utf8.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned())
 }
 
-pub(super) unsafe fn request_authorization(center: *mut AnyObject, done: &Block<dyn Fn(Bool, *mut AnyObject)>) {
+pub(super) unsafe fn request_authorization(center: *mut AnyObject, done: &Block<dyn Fn(BOOL, *mut AnyObject)>) {
     // SAFETY: caller passes a live `UNUserNotificationCenter` (or test stand-in) and a valid
     // ObjC completion block matching `requestAuthorizationWithOptions:completionHandler:`.
     unsafe { request_authorization_with_options(center, AUTH_OPTIONS, done) }
@@ -92,12 +93,12 @@ pub(super) unsafe fn request_authorization(center: *mut AnyObject, done: &Block<
 pub(super) unsafe fn request_authorization_with_options(
     center: *mut AnyObject,
     options: usize,
-    done: &Block<dyn Fn(Bool, *mut AnyObject)>,
+    done: &Block<dyn Fn(BOOL, *mut AnyObject)>,
 ) {
     // SAFETY: caller passes a live `UNUserNotificationCenter` (or test stand-in) and a valid
     // ObjC completion block matching `requestAuthorizationWithOptions:completionHandler:`.
     unsafe {
-        let _: () = msg_send![center, requestAuthorizationWithOptions: options, completionHandler: done];
+        let _: () = msg_send![center, requestAuthorizationWithOptions: options, completionHandler: done.as_ptr()];
     }
 }
 
@@ -108,7 +109,7 @@ pub(super) unsafe fn get_notification_settings(
     // SAFETY: caller passes a live `UNUserNotificationCenter` (or test stand-in) and a valid
     // ObjC completion block matching `getNotificationSettingsWithCompletionHandler:`.
     unsafe {
-        let _: () = msg_send![center, getNotificationSettingsWithCompletionHandler: done];
+        let _: () = msg_send![center, getNotificationSettingsWithCompletionHandler: done.as_ptr()];
     }
 }
 
@@ -122,7 +123,8 @@ pub(super) unsafe fn permission_on(
     center: *mut AnyObject,
     cb: impl FnOnce(Permission) + Send + 'static,
 ) {
-    let cb = std::sync::Mutex::new(Some(cb));
+    // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
+    let cb = std::sync::Mutex::new(Some(Box::new(cb)));
     let done = RcBlock::new(move |settings: *mut AnyObject| {
         super::caught("a notification permission callback", (), || {
             let status = if settings.is_null() {
@@ -156,10 +158,11 @@ pub(super) unsafe fn request_permission_on(
     center: *mut AnyObject,
     cb: impl FnOnce(Permission) + Send + 'static,
 ) {
-    let cb = std::sync::Mutex::new(Some(cb));
-    let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+    // Box so over-aligned captures stay within `rune-objc`'s 16-byte block alignment limit.
+    let cb = std::sync::Mutex::new(Some(Box::new(cb)));
+    let done = RcBlock::new(move |granted: BOOL, _error: *mut AnyObject| {
         super::caught("a notification permission callback", (), || {
-            let status = if granted.as_bool() {
+            let status = if from_objc_bool(granted) {
                 Permission::Allowed
             } else {
                 Permission::Denied
@@ -197,7 +200,7 @@ pub(super) fn post(n: Notification) {
 unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&Notification)) {
     let options = auth_options(n.sound);
     let seq = pending_posts().lock().unwrap_or_else(|e| e.into_inner()).post(&n.id);
-    let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+    let done = RcBlock::new(move |granted: BOOL, _error: *mut AnyObject| {
         super::caught("a notification post callback", (), || {
             // Hold `pending_posts` across both `complete` and `add_fn` so a concurrent `remove`
             // cannot clear the center between checking `complete` and submitting
@@ -205,7 +208,7 @@ unsafe fn post_on(center: *mut AnyObject, n: Notification, add_fn: unsafe fn(&No
             // and callers recover cleanly via `into_inner()`.
             let mut pending = pending_posts().lock().unwrap_or_else(|e| e.into_inner());
             let current = pending.complete(&n.id, seq);
-            if granted.as_bool() && current {
+            if from_objc_bool(granted) && current {
                 // SAFETY: caller guarantees `add_fn` is valid when authorization is granted.
                 unsafe { add_fn(&n) };
             }
@@ -232,9 +235,9 @@ unsafe fn configure_content(content: *mut AnyObject, n: &Notification) {
         if let Some(group) = &n.group {
             let _: () = msg_send![content, setThreadIdentifier: ns(group)];
         }
-        let supports_interruption: bool =
+        let supports_interruption: BOOL =
             msg_send![content, respondsToSelector: sel!(setInterruptionLevel:)];
-        if supports_interruption {
+        if from_objc_bool(supports_interruption) {
             let level = super::model::un_interruption_level(n.urgency);
             let _: () = msg_send![content, setInterruptionLevel: level];
         }
@@ -244,9 +247,11 @@ unsafe fn configure_content(content: *mut AnyObject, n: &Notification) {
 unsafe fn add(n: &Notification) {
     // SAFETY: invoked inside an autorelease pool for a bundled app; every Foundation and
     // `UNUserNotificationCenter` message matches its selector and signature.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let content: Retained<AnyObject> = msg_send![class!(UNMutableNotificationContent), new];
-        let content = Retained::as_ptr(&content).cast_mut();
+    autoreleasepool(|| unsafe {
+        let content_raw: *mut AnyObject = msg_send![class!(UNMutableNotificationContent), new];
+        let content_owned = Retained::from_retained(content_raw)
+            .expect("UNMutableNotificationContent new returned NULL");
+        let content = content_owned.as_ptr();
         configure_content(content, n);
         if let Some(category) = category(&n.actions) {
             let _: () = msg_send![content, setCategoryIdentifier: ns(&category)];
@@ -310,12 +315,14 @@ unsafe fn category(actions: &[Action]) -> Option<String> {
         }).collect();
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: made.as_ptr(), count: made.len()];
         let empty: *mut AnyObject = msg_send![class!(NSArray), array];
-        let category: Retained<AnyObject> = msg_send![class!(UNNotificationCategory), categoryWithIdentifier: ns(&id), actions: array, intentIdentifiers: empty, options: 0usize];
+        let category_raw: *mut AnyObject = msg_send![class!(UNNotificationCategory), categoryWithIdentifier: ns(&id), actions: array, intentIdentifiers: empty, options: 0usize];
+        let category =
+            Retained::retain_raw(category_raw).expect("UNNotificationCategory returned NULL");
         if kept.len() >= CATEGORIES_MAX {
             kept.pop_front();
         }
         kept.push_back((id.clone(), Kept(category)));
-        let all: Vec<*mut AnyObject> = kept.iter().map(|(_, k)| Retained::as_ptr(&k.0).cast_mut()).collect();
+        let all: Vec<*mut AnyObject> = kept.iter().map(|(_, k)| k.0.as_ptr()).collect();
         let set: *mut AnyObject = msg_send![class!(NSSet), setWithObjects: all.as_ptr(), count: all.len()];
         let _: () = msg_send![center(), setNotificationCategories: set];
     }
@@ -356,7 +363,7 @@ unsafe fn remove_on(center: *mut AnyObject, ids: &[&str]) {
     // SAFETY: caller guarantees `center` is a live `UNUserNotificationCenter` (or test stand-in);
     // wrapped in an autorelease pool where `items` holds `ids.len()` live `NSString` pointers for
     // `arrayWithObjects:count:`.
-    objc2::rc::autoreleasepool(|_| unsafe {
+    autoreleasepool(|| unsafe {
         let items: Vec<*mut AnyObject> = ids.iter().map(|id| ns(id)).collect();
         let array: *mut AnyObject = msg_send![class!(NSArray), arrayWithObjects: items.as_ptr(), count: items.len()];
         let _: () = msg_send![center, removePendingNotificationRequestsWithIdentifiers: array];
@@ -383,7 +390,11 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
             for i in 0..n {
                 let key: *mut AnyObject = msg_send![keys, objectAtIndex: i];
                 let value: *mut AnyObject = msg_send![info, objectForKey: key];
-                let is_string = |o: *mut AnyObject| -> bool { msg_send![o, isKindOfClass: class!(NSString)] };
+                let is_string = |o: *mut AnyObject| -> bool {
+                    let ok: BOOL =
+                        msg_send![o, isKindOfClass: std::ptr::from_ref(class!(NSString))];
+                    from_objc_bool(ok)
+                };
                 if is_string(key) && !value.is_null() && is_string(value) {
                     pairs.push((string(key).unwrap_or_default(), string(value).unwrap_or_default()));
                 }
@@ -394,8 +405,11 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
         // text box's words.
         let action = string(msg_send![response, actionIdentifier]).filter(|a| !a.starts_with("com.apple.UNNotification"));
         if let Some(action) = action {
-            let typed: bool = msg_send![response, isKindOfClass: class!(UNTextInputNotificationResponse)];
-            if typed && let Some(text) = string(msg_send![response, userText]) {
+            let typed: BOOL = msg_send![
+                response,
+                isKindOfClass: std::ptr::from_ref(class!(UNTextInputNotificationResponse))
+            ];
+            if from_objc_bool(typed) && let Some(text) = string(msg_send![response, userText]) {
                 pairs.push((format!("{}{action}", super::INPUT), text));
             }
             pairs.push((super::ACTION.to_owned(), action));
@@ -404,21 +418,21 @@ pub(super) unsafe fn click(response: *mut AnyObject) -> Click {
     }
 }
 
-pub(super) extern "C" fn did_receive(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, response: *mut AnyObject, done: &Block<dyn Fn()>) {
+pub(super) unsafe extern "C-unwind" fn did_receive(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, response: *mut AnyObject, done: &Block<dyn Fn()>) {
     // The center calls this from its own queues: a panic (from `click` or from the app's handler)
-    // must not unwind through this `extern "C"` frame, and the completion handler still runs.
+    // must not unwind through this `extern "C-unwind"` frame, and the completion handler still runs.
     super::caught("a notification callback", (), || {
         // SAFETY: `UNUserNotificationCenter` passes a live `UNNotificationResponse` for this
         // callback, and `click` runs inside this autorelease pool.
-        let click = objc2::rc::autoreleasepool(|_| unsafe { click(response) });
+        let click = autoreleasepool(|| unsafe { click(response) });
         super::deliver(click);
     });
     done.call(());
 }
 
-extern "C" fn will_present(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, notification: *mut AnyObject, done: &Block<dyn Fn(usize)>) {
+unsafe extern "C-unwind" fn will_present(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyObject, notification: *mut AnyObject, done: &Block<dyn Fn(usize)>) {
     // The center calls this from its own queues (and synthetic callers pass null): a panic must not
-    // unwind through this `extern "C"` frame, and a notification that cannot be inspected presents
+    // unwind through this `extern "C-unwind"` frame, and a notification that cannot be inspected presents
     // without sound.
     let has_sound = super::caught("a notification presentation callback", false, || {
         // SAFETY: `UNUserNotificationCenter` passes a live `UNNotification` (or null in synthetic
@@ -438,25 +452,45 @@ extern "C" fn will_present(_this: *mut AnyObject, _cmd: Sel, _center: *mut AnyOb
     done.call((options,));
 }
 
-pub(super) fn delegate_class() -> &'static AnyClass {
+pub(super) fn delegate_class() -> &'static Class {
     const NAME: &std::ffi::CStr = c"RuneMacNotificationDelegate";
-    if let Some(c) = AnyClass::get(NAME) {
+    if let Some(c) = lookup_class(NAME) {
         return c;
     }
-    let mut b = ClassBuilder::new(NAME, class!(NSObject)).expect("delegate class");
-    if let Some(p) = AnyProtocol::get(c"UNUserNotificationCenterDelegate") {
+    let mut b = ClassBuilder::new(class!(NSObject), NAME).expect("delegate class");
+    // SAFETY: `objc_getProtocol` accepts a NUL-terminated ASCII name and returns either null
+    // or a process-global `Protocol` descriptor valid for `'static`.
+    if let Some(p) =
+        unsafe { objc_getProtocol(c"UNUserNotificationCenterDelegate".as_ptr()).as_ref() }
+    {
         b.add_protocol(p);
     }
+    type DidReceiveImp = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        &Block<dyn Fn()>,
+    );
+    type WillPresentImp = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        *mut AnyObject,
+        &Block<dyn Fn(usize)>,
+    );
     // SAFETY: both `did_receive` and `will_present` match the Objective-C ABI and parameter types
     // of `UNUserNotificationCenterDelegate`'s selectors.
     unsafe {
         b.add_method(
             sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
-            did_receive as extern "C" fn(_, _, _, _, _),
+            std::mem::transmute::<DidReceiveImp, Imp>(did_receive),
+            c"v@:@@@?",
         );
         b.add_method(
             sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
-            will_present as extern "C" fn(_, _, _, _, _),
+            std::mem::transmute::<WillPresentImp, Imp>(will_present),
+            c"v@:@@@?",
         );
     }
     b.register()
@@ -478,9 +512,9 @@ pub(super) fn app_focused() -> bool {
     // on the UI thread; `key` is only tested for null.
     unsafe {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let active: bool = msg_send![app, isActive];
+        let active: BOOL = msg_send![app, isActive];
         let key: *mut AnyObject = msg_send![app, keyWindow];
-        active && !key.is_null()
+        from_objc_bool(active) && !key.is_null()
     }
 }
 
@@ -501,15 +535,15 @@ pub(super) fn bring_to_front() {
             let _: () = msg_send![w, deminiaturize: std::ptr::null::<AnyObject>()];
             let _: () = msg_send![w, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
         }
-        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        let _: () = msg_send![app, activateIgnoringOtherApps: YES];
     }
 }
 
 fn bundle_identifier() -> Option<String> {
     // SAFETY: `NSBundle.mainBundle` and `bundleIdentifier` are thread-safe Foundation getters
     // invoked inside an autorelease pool; pointers are checked for null before messaging.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let bundle_cls = AnyClass::get(c"NSBundle")?;
+    autoreleasepool(|| unsafe {
+        let bundle_cls = lookup_class(c"NSBundle")?;
         let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
         if bundle.is_null() {
             return None;
@@ -523,8 +557,8 @@ fn open_workspace_url(url: &str) -> Result<(), super::OpenSettingsError> {
     // SAFETY: `NSURL`, `NSString`, and `NSWorkspace.sharedWorkspace` are standard Foundation /
     // AppKit classes invoked inside an autorelease pool; every returned pointer is checked for
     // null before messaging.
-    objc2::rc::autoreleasepool(|_| unsafe {
-        let ns_url_cls = AnyClass::get(c"NSURL")
+    autoreleasepool(|| unsafe {
+        let ns_url_cls = lookup_class(c"NSURL")
             .ok_or_else(|| super::OpenSettingsError::Failed("NSURL unavailable".into()))?;
         let ns_str = ns(url);
         if ns_str.is_null() {
@@ -538,14 +572,14 @@ fn open_workspace_url(url: &str) -> Result<(), super::OpenSettingsError> {
                 "NSURL.URLWithString: returned nil".into(),
             ));
         }
-        let ws_cls = AnyClass::get(c"NSWorkspace")
+        let ws_cls = lookup_class(c"NSWorkspace")
             .ok_or_else(|| super::OpenSettingsError::Failed("NSWorkspace unavailable".into()))?;
         let workspace: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
         if workspace.is_null() {
             return Err(super::OpenSettingsError::Failed("NSWorkspace unavailable".into()));
         }
-        let opened: Bool = msg_send![workspace, openURL: ns_url];
-        if opened.as_bool() {
+        let opened: BOOL = msg_send![workspace, openURL: ns_url];
+        if from_objc_bool(opened) {
             Ok(())
         } else {
             Err(super::OpenSettingsError::Failed(

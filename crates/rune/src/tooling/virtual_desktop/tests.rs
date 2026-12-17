@@ -8,7 +8,7 @@ fn backdrop_is_cropped_to_the_output_aspect_then_scaled() {
     std::fs::create_dir_all(&dir).unwrap();
     // Red, green and blue thirds side by side: a square output keeps the green middle.
     let wide = dir.join("wide.png");
-    ::image::RgbaImage::from_fn(300, 100, |x, _| ::image::Rgba([if x < 100 { 255 } else { 0 }, if (100..200).contains(&x) { 255 } else { 0 }, if x >= 200 { 255 } else { 0 }, 255]))
+    crate::tooling::test_png::RgbaImage::from_fn(300, 100, |x, _| [if x < 100 { 255 } else { 0 }, if (100..200).contains(&x) { 255 } else { 0 }, if x >= 200 { 255 } else { 0 }, 255])
         .save(&wide).unwrap();
     let px = fit_backdrop(&wide, (50, 50)).unwrap();
     assert_eq!(px.len(), 50 * 50 * 4);
@@ -16,7 +16,7 @@ fn backdrop_is_cropped_to_the_output_aspect_then_scaled() {
     assert_eq!(fit_backdrop(&wide, (300, 100)).unwrap()[..4], [255, 0, 0, 255], "same size: pixels as they are");
 
     let huge = dir.join("huge.png");
-    ::image::GrayImage::new(MAX_BACKDROP + 1, 1).save(&huge).unwrap();
+    crate::tooling::test_png::save_gray8(&huge, MAX_BACKDROP + 1, 1, &vec![0u8; (MAX_BACKDROP + 1) as usize]).unwrap();
     let error = fit_backdrop(&huge, (10, 10)).unwrap_err();
     assert!(error.contains("16385x1"), "refused before decoding: {error}");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -33,7 +33,7 @@ fn translucent_backdrop_premultiplies_in_linear_light() {
         [12, 34, 56, 255],      // opaque: unchanged
         [255, 0, 0, 0],         // transparent: black
     ];
-    ::image::RgbaImage::from_fn(4, 1, |x, _| ::image::Rgba(pixels_in[x as usize]))
+    crate::tooling::test_png::RgbaImage::from_fn(4, 1, |x, _| pixels_in[x as usize])
         .save(&path).unwrap();
     let px = fit_backdrop(&path, (4, 1)).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -126,7 +126,7 @@ fn two_windows() -> (Desk, Log) {
         .collect();
     let desk = Desk {
         members, opened_on_frame: vec![None; 2], z: vec![0, 1], focus: Focus::of(Some(1), true),
-        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, script_prefs: Default::default(),
+        pointer: Pointer::Out, files: Files::None, origin: (0.0, 0.0), scale: 1.0, clipboard: rune_transfer::clipboard::memory(), script_prefs: Default::default(),
     };
     (desk, log)
 }
@@ -257,24 +257,12 @@ fn virtual_desktop_window_scales_input_by_zoom_and_releases_keys_on_hide() {
 #[test]
 fn uniform_layout_matches_wgsl() {
     use std::mem::{offset_of, size_of};
-    use naga::{TypeInner, front::wgsl, proc::Layouter, valid::{Capabilities, ValidationFlags, Validator}};
+    use rune_gpu::wgsl::{parse_and_validate, struct_layout};
     use super::composite::{SHADER, Uniform};
 
-    let module = wgsl::parse_str(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {}", e.emit_to_string(SHADER)));
-    Validator::new(ValidationFlags::all(), Capabilities::default())
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
-    let mut layouter = Layouter::default();
-    layouter.update(module.to_ctx()).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
-
-    let (handle, ty) = module
-        .types
-        .iter()
-        .find(|(_, t)| t.name.as_deref() == Some("W"))
-        .expect("WGSL struct W not found");
-    assert_eq!(layouter[handle].size as usize, size_of::<Uniform>(), "W size");
-    let TypeInner::Struct { members, span } = &ty.inner else { panic!("W is not a struct") };
-    assert_eq!(*span as usize, size_of::<Uniform>(), "W span");
+    let module = parse_and_validate(SHADER).unwrap_or_else(|e| panic!("virtual_desktop: {e}"));
+    let layout = struct_layout(&module, "W").expect("WGSL struct W not found");
+    assert_eq!(layout.size as usize, size_of::<Uniform>(), "W size");
     let expected: &[(&str, usize)] = &[
         ("origin", offset_of!(Uniform, origin)),
         ("size", offset_of!(Uniform, size)),
@@ -288,9 +276,9 @@ fn uniform_layout_matches_wgsl() {
         ("window_opacity", offset_of!(Uniform, window_opacity)),
         ("unused", offset_of!(Uniform, _unused)),
     ];
-    assert_eq!(members.len(), expected.len(), "W member count");
-    for (member, &(field, offset)) in members.iter().zip(expected) {
-        assert_eq!(member.name.as_deref(), Some(field), "W.{field} name");
+    assert_eq!(layout.fields.len(), expected.len(), "W member count");
+    for (member, &(field, offset)) in layout.fields.iter().zip(expected) {
+        assert_eq!(member.name.as_str(), field, "W.{field} name");
         assert_eq!(member.offset as usize, offset, "W.{field} offset");
     }
 }
@@ -524,7 +512,7 @@ fn virtual_desktop_reports_frames_to_on_frame_encoded() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-encoded-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([64, 64, 64, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(64, 64, [64, 64, 64, 255]).save(&backdrop).unwrap();
     let snap = dir.join("out.png");
     let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = seen.clone();
@@ -553,7 +541,7 @@ fn virtual_desktop_validates_crops_and_runs_dynamic_window_on_ready() {
     let dir = std::env::temp_dir().join(format!("rune-desktop-parity-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let backdrop = dir.join("backdrop.png");
-    ::image::RgbaImage::from_pixel(64, 64, ::image::Rgba([40, 40, 40, 255])).save(&backdrop).unwrap();
+    crate::tooling::test_png::RgbaImage::from_pixel(64, 64, [40, 40, 40, 255]).save(&backdrop).unwrap();
 
     // 1. Out-of-bounds `--crop` in `--desktop` returns a clear validation error instead of empty tiles.
     let strip_out = dir.join("strip.png");
@@ -711,7 +699,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
     let render_case = |name: &str, size: (u32, u32), bg: [u8; 3], wins: Vec<crate::WindowSpec<crate::Color>>| {
         let backdrop = dir.join(format!("{name}-bg.png"));
         let snap = dir.join(format!("{name}-out.png"));
-        ::image::RgbaImage::from_pixel(size.0, size.1, ::image::Rgba([bg[0], bg[1], bg[2], 255]))
+        crate::tooling::test_png::RgbaImage::from_pixel(size.0, size.1, [bg[0], bg[1], bg[2], 255])
             .save(&backdrop)
             .unwrap();
         let args = [
@@ -726,7 +714,7 @@ fn desktop_translucent_srgb_windows_composite_in_srgb_leaving_linear_unchanged()
         )
         .unwrap()
         .expect("desktop run returns headless report");
-        ::image::open(&snap).unwrap().into_rgba8()
+        crate::tooling::test_png::open(&snap).unwrap()
     };
     let assert_close = |actual: [u8; 4], expected: [u8; 4], tol: i32, label: &str| {
         for ch in 0..4 {
@@ -842,6 +830,7 @@ fn virtual_desktop_window_opacity_spring_binding_and_zero_hit_passthrough() {
         files: Files::None,
         origin: (0.0, 0.0),
         scale: 1.0,
+        clipboard: rune_transfer::clipboard::memory(),
         script_prefs: Default::default(),
     };
 

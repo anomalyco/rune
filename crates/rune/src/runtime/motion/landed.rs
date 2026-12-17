@@ -7,6 +7,7 @@ use crate::el::motion::MotionIntent;
 use rune_motion::Intent;
 
 /// Maps authored [`MotionIntent`] cut traits to `rune_motion::Intent` bits for `--trace`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) fn declared_cuts(m: MotionIntent) -> u32 {
     let mut bits = 0u32;
@@ -72,11 +73,13 @@ impl Landed {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn of(&self, id: NodeId) -> u32 {
         if self.nodes.is_empty() { 0 } else { self.nodes.get(&id).copied().unwrap_or(0) }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn gone(&self) -> &HashMap<String, u32> {
         &self.gone
@@ -258,6 +261,7 @@ impl RuntimeCore {
 
     /// Per-path cut intent bits for `--trace`: inherited `El::motion_intent(STEP | CUT)` plus
     /// this frame's landed cuts (`El::instant_changes` and Rune's unseen landings).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trace_cut_intents(&self) -> HashMap<&str, u32> {
         let has_landed = !self.motion.landed.nodes.is_empty();
         let has_declared = self.tree.nodes.iter().any(|n| {
@@ -316,6 +320,7 @@ impl RuntimeCore {
 
     /// Paths unmounted at once on this frame because of `El::instant_changes`, `MotionIntent::CUT`,
     /// or Rune's unseen-presence cuts, for `ai` records in `--trace`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_gone_cuts(&self) -> &HashMap<String, u32> {
         self.motion.landed.gone()

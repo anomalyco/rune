@@ -342,9 +342,14 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
         still_filling,
         "15-viewport jump must require multi-frame budgeted overscan fill"
     );
-    assert!(
-        rt.present_layer_content(RetainedLayerId(1)).is_none(),
-        "intermediate budgeted-fill frame must take zero-penalty pass-through instead of capturing Eligible"
+    // `OverscanFill::Deferred` certifies currently mounted rows with `edge_pt == 0.0`.
+    let partial = rt
+        .present_layer_content(RetainedLayerId(1))
+        .expect("intermediate budgeted-fill frame must certify currently mounted rows");
+    assert_eq!(
+        partial.virtual_window.as_ref().expect("virtual_window certificate").edge_pt,
+        0.0,
+        "Deferred partial-overscan certificate must certify up to mounted bounds"
     );
     {
         let bridge = rt.core().paint.present.as_deref().unwrap();
@@ -352,10 +357,7 @@ fn large_jump_defers_rearm_across_multi_frame_budgeted_fill_until_settled() {
             bridge.wants_lazy_pose_arm(),
             "bounded same-gesture re-arm request must survive intermediate fill frames"
         );
-        assert_eq!(
-            bridge.plan_arm_single_layer(&bridge.latest_frame().unwrap(), [260, 220], 1, 1),
-            Err(PoseRejectReason::UnsupportedSubtree)
-        );
+        assert!(bridge.plan_arm_single_layer(&bridge.latest_frame().unwrap(), [260, 220], 1, 1).is_ok());
     }
 
     let mut fill_frames = 1usize;
@@ -813,6 +815,11 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
         (260.0, 200.0),
         Env::new(true, 1.0),
     );
+    settle_initial(&mut rt_rebased);
+    // Trailing `tail_omitted` alone keeps offset 0 eligible; scroll past 131,072 pt so
+    // leading `layout_origin > 0` triggers fail-closed rejection.
+    assert!(rt_rebased.present_layer_content(RetainedLayerId(17)).is_some());
+    rt_rebased.update(|_, tx| tx.scroll_to_instant_f64("sc-huge", 0.0, 156_000.0));
     settle_initial(&mut rt_rebased);
     assert_blocks_arm(
         &rt_rebased,

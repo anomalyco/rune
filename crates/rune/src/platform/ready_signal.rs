@@ -118,7 +118,7 @@ fn note_ready_in(source: ReadySource, dir: Option<&OsStr>) {
         *written = Written::NoFile;
         return;
     };
-    let ready_ms = crate::tooling::perf_warn::launch::process_age()
+    let ready_ms = crate::runtime::tooling_hooks::process_age()
         .or_else(|| RUN.get().map(Instant::elapsed))
         .map_or(0, |age| age.as_millis() as u64);
     let receipt = ReadyReceipt::new(
@@ -186,16 +186,15 @@ fn bundle_id() -> String {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 fn main_bundle_id() -> Option<String> {
-    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
-    use objc2_foundation::NSString;
-    // SAFETY: `NSBundle.mainBundle` and `bundleIdentifier` are thread-safe reads.
-    unsafe {
-        let bundle: Option<Retained<AnyObject>> = msg_send![class!(NSBundle), mainBundle];
-        let id: Option<Retained<NSString>> = msg_send![&*bundle?, bundleIdentifier];
-        id.map(|id| id.to_string()).filter(|id| !id.is_empty())
-    }
+    use rune_objc::autoreleasepool;
+    use rune_objc::foundation::NSBundle;
+    autoreleasepool(|| {
+        NSBundle::main_bundle()
+            .bundle_identifier()
+            .map(|id| id.to_string_utf8())
+            .filter(|id| !id.is_empty())
+    })
 }
 
 /// Removes the receipt file when the process exits via `exit`, as AppKit's Quit or Windows CRT

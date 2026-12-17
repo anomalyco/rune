@@ -27,6 +27,20 @@ pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId
     [graph_key, ":port:", node_id.as_str(), ":", port_id.as_str()].concat()
 }
 
+/// Resolves a port's visual radius using precedence:
+/// `state_style` -> `builder_style` -> `look.port_radius`.
+pub(super) fn resolve_port_radius(
+    state_style: Option<PortStyle>,
+    builder_style: impl FnOnce() -> Option<PortStyle>,
+    look: NodeGraphLook,
+) -> f32 {
+    state_style
+        .and_then(|s| s.radius())
+        .or_else(|| builder_style().and_then(|s| s.radius()))
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .unwrap_or(look.port_radius)
+}
+
 /// Resolves per-port `(shape, radius, hit_size)` using precedence:
 /// `state.port_style` -> builder `port_style_for` -> builder `port_shape` / `NodeGraphLook`.
 pub(super) fn resolve_port_metrics(
@@ -45,11 +59,7 @@ pub(super) fn resolve_port_metrics(
         .and_then(|s| s.shape())
         .or_else(|| builder_style.and_then(|s| s.shape()))
         .unwrap_or(default_port_shape);
-    let radius = state_style
-        .and_then(|s| s.radius())
-        .or_else(|| builder_style.and_then(|s| s.radius()))
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .unwrap_or(look.port_radius);
+    let radius = resolve_port_radius(state_style, || builder_style, look);
     let hit_size = state_style
         .and_then(|s| s.hit_size())
         .or_else(|| builder_style.and_then(|s| s.hit_size()))

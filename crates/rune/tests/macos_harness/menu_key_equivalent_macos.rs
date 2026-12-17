@@ -10,37 +10,44 @@ use rune::Shortcut;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod target {
-    use objc2::{MainThreadOnly, define_class};
-    use objc2_app_kit::NSMenuItem;
-    use objc2_foundation::NSObject;
+    use rune_objc::app_kit::NSMenuItem;
+    use rune_objc::{AnyObject, Class, Imp, Retained, Sel, class, msg_send, register_once, sel};
     use std::cell::RefCell;
+    use std::sync::OnceLock;
 
     thread_local! { pub static HITS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
-    define_class!(
-        #[unsafe(super(NSObject))]
-        #[thread_kind = MainThreadOnly]
-        #[name = "RuneKeyEquivalentTestTarget"]
-        pub struct Target;
+    static CLASS: OnceLock<&'static Class> = OnceLock::new();
 
-        impl Target {
-            #[unsafe(method(hit:))]
-            fn hit(&self, sender: &NSMenuItem) {
-                let title = sender.title().to_string();
-                HITS.with(|hits| hits.borrow_mut().push(title));
+    unsafe extern "C-unwind" fn hit(_this: *mut AnyObject, _cmd: Sel, sender: *mut NSMenuItem) {
+        // SAFETY: AppKit invokes `hit:` on the main thread with the live `NSMenuItem` sender.
+        let title = unsafe { &*sender }.title().to_string();
+        HITS.with(|hits| hits.borrow_mut().push(title));
+    }
+
+    pub fn new() -> Retained<AnyObject> {
+        let cls = register_once(&CLASS, class!(NSObject), c"RuneKeyEquivalentTestTarget", |builder| {
+            // SAFETY: `hit` matches `void (*)(id, SEL, id)` (`v@:@`) for `hit:`.
+            unsafe {
+                let imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSMenuItem), Imp>(hit);
+                assert!(builder.add_method(sel!(hit:), imp, c"v@:@"));
             }
-        }
-    );
+        });
+        // SAFETY: `cls` is a registered `NSObject` subclass; `alloc`/`init` returns a `+1` instance.
+        let raw: *mut AnyObject = unsafe {
+            let alloc: *mut AnyObject = msg_send![cls, alloc];
+            msg_send![alloc, init]
+        };
+        // SAFETY: `raw` is `+1` retained per the `init` method family.
+        unsafe { Retained::from_retained(raw) }.expect("Target alloc/init returned NULL")
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(crate) mod cg {
-    use objc2::encode::{Encoding, RefEncode};
     use std::ffi::c_void;
     #[repr(C)]
     pub struct CGEvent { _private: [u8; 0] }
-    // SAFETY: `CGEvent` is CoreGraphics' opaque `struct __CGEvent`, passed by pointer as `CGEventRef`.
-    unsafe impl RefEncode for CGEvent { const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[])); }
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
         pub fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut CGEvent;
@@ -53,31 +60,31 @@ pub(crate) mod cg {
 #[allow(unsafe_code)]
 pub fn main() {
     use key_equivalent::{COMMAND, CONTROL, KeyEquivalent, OPTION, SHIFT, set_key_equivalent};
-    use objc2::{ClassType, MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject, sel};
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSMenu, NSMenuItem};
-    use objc2_foundation::NSString;
-    let mtm = MainThreadMarker::new().unwrap();
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    use rune_objc::app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSMenu, NSMenuItem};
+    use rune_objc::foundation::NSThread;
+    use rune_objc::{AnyObject, BOOL, NSString, Retained, class, from_objc_bool, msg_send, sel};
+    assert!(NSThread::is_main_thread(), "must run on the main thread");
+    // SAFETY: verified above to run on the macOS main thread.
+    let app = unsafe { NSApplication::shared_application() };
+    app.set_activation_policy(NSApplicationActivationPolicy::Accessory);
 
     // A key-down from a key code under `flags`, its characters from the current layout.
     let event = |code: u16, flags: usize| -> Retained<NSEvent> {
-        // SAFETY: the CGEvent is created, converted (NSEvent retains what it needs) and released.
+        // SAFETY: the CGEvent is created, converted (`eventWithCGEvent:` returns a `+0` autoreleased `NSEvent`), retained, and released.
         unsafe {
             let cg = cg::CGEventCreateKeyboardEvent(std::ptr::null(), code, true);
             assert!(!cg.is_null());
             cg::CGEventSetFlags(cg, flags as u64);
-            let event: Option<Retained<NSEvent>> = msg_send![NSEvent::class(), eventWithCGEvent: cg];
+            let raw: *mut NSEvent = msg_send![class!(NSEvent), eventWithCGEvent: cg];
             cg::CFRelease(cg.cast());
-            event.unwrap()
+            Retained::retain_raw(raw).unwrap()
         }
     };
     // The key code that types `c` under ⌘ on this machine's layout, if any.
-    let code_typing = |c: &str| (0..128u16).find(|&code| event(code, COMMAND).charactersIgnoringModifiers()
+    let code_typing = |c: &str| (0..128u16).find(|&code| event(code, COMMAND).characters_ignoring_modifiers()
         .is_some_and(|s| s.to_string() == c));
 
-    // SAFETY: initializes a freshly allocated `Target` subclass of `NSObject` on the main thread.
-    let target: Retained<target::Target> = unsafe { msg_send![super(mtm.alloc().set_ivars(())), init] };
+    let target = target::new();
     let cases: [(&str, &str, usize); 8] = [
         ("cmd+b", "b", COMMAND), ("cmd+=", "=", COMMAND), ("ctrl+cmd+f", "f", CONTROL | COMMAND),
         ("cmd+shift+z", "z", SHIFT | COMMAND), ("alt+cmd+k", "k", OPTION | COMMAND),
@@ -86,33 +93,36 @@ pub fn main() {
     // SAFETY: this dedicated main-thread process owns every menu. It never opens a window or
     // activates; the only action the menu sends is the test target's `hit:`.
     unsafe {
-        let root = NSMenu::new(mtm);
-        let view = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("View"));
-        let top = NSMenuItem::new(mtm);
-        top.setTitle(&NSString::from_str("View"));
-        top.setSubmenu(Some(&view));
-        root.addItem(&top);
+        let root = NSMenu::new();
+        let view = NSMenu::with_title(&NSString::from_str("View"));
+        let top = NSMenuItem::new();
+        top.set_title(&NSString::from_str("View"));
+        top.set_submenu(Some(&view));
+        root.add_item(&top);
         let mut items = Vec::new();
         for (accelerator, _, _) in cases {
-            let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(accelerator),
+            let item = NSMenuItem::with_title_action_key_equivalent(&NSString::from_str(accelerator),
                 Some(sel!(hit:)), &NSString::from_str(""));
-            item.setTarget(Some(&target));
+            item.set_target(Some(&target));
             set_key_equivalent(&item, Some(&accelerator.parse::<Shortcut>().unwrap()));
-            view.addItem(&item);
+            view.add_item(&item);
             items.push(item);
         }
-        app.setMainMenu(Some(&root));
+        app.set_main_menu(Some(&root));
 
         for ((accelerator, key, mask), item) in cases.iter().zip(&items) {
             assert_eq!(KeyEquivalent::new(&accelerator.parse().unwrap()), KeyEquivalent { key: key.to_string(), mask: *mask });
-            assert_eq!(item.keyEquivalent().to_string(), *key, "{accelerator}");
-            assert_eq!(item.keyEquivalentModifierMask().0, *mask, "{accelerator}");
+            assert_eq!(item.key_equivalent().to_string(), *key, "{accelerator}");
+            let item_mask: NSEventModifierFlags = msg_send![item, keyEquivalentModifierMask];
+            assert_eq!(item_mask.0, *mask, "{accelerator}");
         }
         // What the menu draws, as accessibility reads it: ⌃⌘F is Control (4) with Command and
         // a plain F, not the Globe key (16).
         let ax = |item: &NSMenuItem, attribute: &str| -> Option<String> {
-            let value: Option<Retained<AnyObject>> = msg_send![item, accessibilityAttributeValue: &*NSString::from_str(attribute)];
-            value.map(|v| { let d: Retained<NSString> = msg_send![&v, description]; d.to_string() })
+            let value: *mut AnyObject = msg_send![item, accessibilityAttributeValue: NSString::from_str(attribute).as_objc_ptr()];
+            if value.is_null() { return None; }
+            let desc: *const AnyObject = msg_send![value, description];
+            NSString::retain_ptr(desc).map(|d| d.to_string())
         };
         assert_eq!(ax(&items[0], "AXMenuItemCmdChar").as_deref(), Some("B"));
         assert_eq!(ax(&items[2], "AXMenuItemCmdChar").as_deref(), Some("F"));
@@ -121,9 +131,10 @@ pub fn main() {
         // The key that types each character here fires its item, wherever that key sits.
         let fires = |code: u16, flags: usize| {
             target::HITS.with(|hits| hits.borrow_mut().clear());
-            let handled: bool = msg_send![&root, performKeyEquivalent: &*event(code, flags)];
+            let ev = event(code, flags);
+            let handled: BOOL = msg_send![&root, performKeyEquivalent: ev.as_ptr()];
             let hits = target::HITS.with(|hits| hits.borrow().clone());
-            handled.then(|| hits.join(","))
+            from_objc_bool(handled).then(|| hits.join(","))
         };
         for (accelerator, key, mask) in [("cmd+b", "b", COMMAND), ("cmd+=", "=", COMMAND), ("ctrl+cmd+f", "f", CONTROL | COMMAND),
             ("cmd+shift+z", "z", SHIFT | COMMAND)] {

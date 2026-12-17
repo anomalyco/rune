@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, Span, Spring, TextEdit, TextStyle, col, el,
-    rich, text_input,
+    rich, text, text_input,
 };
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -125,12 +125,13 @@ fn can_admit_instances_and_remove_glided_respect_limits_and_phases() {
     assert!(tq.get_glided(NodeId(7), 0, rest, LayoutId::default(), 42, [10.0, 20.0], [0.0, 0.0, 200.0, 100.0], 1.0, 1.0).is_some());
 }
 
-/// On long single-line inputs, 64 KiB and 84 KiB stay admitted in `TextQuads` and hit `quads_copied`
-/// on Left/Right arrow presses, while 88 KiB and 96 KiB bypass admission with `0` records staged in
-/// `quad_inst_scratch`, `text_quads.len() == 0`, and bit-exact parity with uncached paint.
+/// On long horizontally overflowing single-line inputs (64–96 KiB), horizontal culling keeps
+/// miss emission under 256 quads with 0 staged records in `quad_inst_scratch`, admits a compact
+/// windowed `TextQuads` entry (< 16 KiB), hits `quads_copied` on every Left/Right arrow press,
+/// keeps strict `PaintKeep` at 0 mismatches, and matches uncached paint byte-for-byte.
 #[test]
-fn arrow_keys_admit_64k_84k_and_bypass_88k_96k_without_staging() {
-    for (kib, should_admit) in [(64usize, true), (84, true), (88, false), (96, false)] {
+fn arrow_keys_horizontally_cull_and_hit_windowed_cache_across_64k_to_96k() {
+    for kib in [64usize, 84, 88, 96] {
         let content = "a".repeat(kib * 1024);
         let (mut cached, mut uncached) = make_field_pair(&content, 1.0);
 
@@ -141,20 +142,22 @@ fn arrow_keys_admit_64k_84k_and_bypass_88k_96k_without_staging() {
             instance_bytes(&uncached),
             "{kib} KiB initial frame must match uncached bit-for-bit"
         );
-        assert_eq!(cached.text.glyph_cache.len(), 0, "{kib} KiB exceeds 32,768 glyphs in GlyphCache");
-
-        if should_admit {
-            assert_eq!(cached.paint.text_quads.len(), 1, "{kib} KiB must be admitted in TextQuads");
-            assert!(cached.paint.text_quads.bytes() <= MAX_TEXT_QUAD_BYTES);
-        } else {
-            assert_eq!(cached.paint.text_quads.len(), 0, "{kib} KiB must leave text_quads empty");
-            assert_eq!(cached.paint.text_quads.bytes(), 0);
-            assert_eq!(
-                cached.paint.quad_inst_scratch.len(),
-                0,
-                "{kib} KiB must stage 0 records in quad_inst_scratch"
-            );
-        }
+        assert!(
+            cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256,
+            "{kib} KiB miss must build < 256 quads, got {}",
+            cached.paint.glyph_scratch.len()
+        );
+        assert_eq!(
+            cached.paint.quad_inst_scratch.len(),
+            0,
+            "{kib} KiB must stage 0 records in quad_inst_scratch"
+        );
+        assert_eq!(cached.paint.text_quads.len(), 1, "{kib} KiB must be admitted as a windowed entry");
+        assert!(
+            cached.paint.text_quads.bytes() < 16 * 1024,
+            "{kib} KiB windowed entry must stay < 16 KiB, got {}",
+            cached.paint.text_quads.bytes()
+        );
 
         for (step, (key, expect_caret)) in [(Key::Right, 5usize), (Key::Left, 4usize)].into_iter().enumerate() {
             let copies_before = cached.paint.quads_copied();
@@ -172,32 +175,71 @@ fn arrow_keys_admit_64k_84k_and_bypass_88k_96k_without_staging() {
                 instance_bytes(&uncached),
                 "{kib} KiB step {step}: arrow frame must match uncached bit-for-bit"
             );
-            if should_admit {
-                assert_eq!(
-                    cached.paint.quads_copied(),
-                    copies_before + 1,
-                    "{kib} KiB step {step}: arrow key must hit TextQuads"
-                );
-            } else {
-                assert_eq!(cached.paint.quads_copied(), 0, "{kib} KiB step {step}: no quad copy");
-                assert_eq!(cached.paint.text_quads.len(), 0, "{kib} KiB step {step}: still uncached");
-                assert_eq!(
-                    cached.paint.quad_inst_scratch.len(),
-                    0,
-                    "{kib} KiB step {step}: 0 staged records in quad_inst_scratch"
-                );
-            }
+            assert_eq!(
+                cached.paint.quads_copied(),
+                copies_before + 1,
+                "{kib} KiB step {step}: arrow key must hit windowed TextQuads"
+            );
+            assert_eq!(cached.paint.text_quads.len(), 1);
+            assert!(cached.paint.text_quads.bytes() < 16 * 1024);
+            assert_eq!(
+                cached.paint.quad_inst_scratch.len(),
+                0,
+                "{kib} KiB step {step}: 0 staged records in quad_inst_scratch"
+            );
         }
     }
 }
 
-/// Growing an already-cached line past the 2 MiB `TextQuads` ceiling evicts its prior smaller slot,
-/// stages 0 instances in `quad_inst_scratch`, and matches uncached paint bit-for-bit.
+/// Growing a clipped single line from 64 KiB to 96 KiB stays compact (< 16 KiB) with < 256 quads,
+/// while growing a non-overflowing wrapped block past the 2 MiB `TextQuads` ceiling still evicts
+/// its prior smaller slot, stages 0 instances in `quad_inst_scratch`, and matches uncached paint.
 #[test]
 fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
-    let small = "a".repeat(64 * 1024);
-    let large = "a".repeat(96 * 1024);
-    let (mut cached, mut uncached) = make_field_pair(&small, 1.0);
+    // 1. Clipped single line stays horizontally culled and compact across 64 KiB -> 96 KiB growth.
+    let small_line = "a".repeat(64 * 1024);
+    let large_line = "a".repeat(96 * 1024);
+    let (mut cached_line, mut uncached_line) = make_field_pair(&small_line, 1.0);
+    cached_line.frame(0.0);
+    uncached_line.frame(0.0);
+    assert_eq!(cached_line.paint.text_quads.len(), 1);
+    assert!(cached_line.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(instance_bytes(&cached_line), instance_bytes(&uncached_line));
+
+    for rt in [&mut cached_line, &mut uncached_line] {
+        rt.update(|s, tx| {
+            let mut edit = TextEdit::new(large_line.clone());
+            edit.set_caret(4);
+            edit.focused = true;
+            s.edit = edit;
+            tx.instant();
+        });
+    }
+    cached_line.frame(1.0 / 120.0);
+    uncached_line.frame(1.0 / 120.0);
+    assert!(cached_line.paint.glyph_scratch.len() > 0 && cached_line.paint.glyph_scratch.len() < 256);
+    assert_eq!(cached_line.paint.quad_inst_scratch.len(), 0);
+    assert_eq!(cached_line.paint.text_quads.len(), 1);
+    assert!(cached_line.paint.text_quads.bytes() < 16 * 1024);
+    assert_eq!(cached_line.paint_keep_mismatches(), 0);
+    assert_eq!(instance_bytes(&cached_line), instance_bytes(&uncached_line));
+
+    // 2. Non-overflowing wrapped paragraph growing past 2 MiB evicts prior slot with 0 staging.
+    fn wrapped_view(s: &String, _: &mut Cx<String>) -> El {
+        col().size(1000.0, 40_000.0).child(
+            text(s.clone())
+                .w(960.0)
+                .wrap()
+                .font(TextStyle::new(12.0, 400.0))
+                .key("wrapped"),
+        )
+    }
+    let small_wrap = "aaaaaaaaa ".repeat(6_000); // 54,000 visible glyphs (< 2 MiB)
+    let large_wrap = "aaaaaaaaa ".repeat(10_500); // 94,500 visible glyphs (> 2 MiB)
+    let mut cached = Runtime::new(small_wrap.clone(), wrapped_view, (1000.0, 40_000.0), Env::new(true, 1.0));
+    let mut uncached = Runtime::new(small_wrap, wrapped_view, (1000.0, 40_000.0), Env::new(true, 1.0));
+    cached.set_paint_keep_strict(true);
+    uncached.paint.text_quads.set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -205,14 +247,10 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     assert!(cached.paint.text_quads.bytes() > 0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
-    // Clear prior scratch from the 64 KiB clipped frame so we verify the 96 KiB frame stages 0.
     cached.paint.quad_inst_scratch.clear();
     for rt in [&mut cached, &mut uncached] {
         rt.update(|s, tx| {
-            let mut edit = TextEdit::new(large.clone());
-            edit.set_caret(4);
-            edit.focused = true;
-            s.edit = edit;
+            *s = large_wrap.clone();
             tx.instant();
         });
     }
@@ -230,20 +268,24 @@ fn growing_line_past_2mib_evicts_prior_slot_without_staging() {
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 }
 
-/// A space-heavy line exceeding 96 KiB in UTF-8 bytes whose non-empty `glyph_scratch.len()` fits
-/// under 2 MiB is still admitted to `TextQuads` and hits `quads_copied` on Left/Right arrows.
+/// A space-heavy line exceeding 96 KiB in UTF-8 bytes horizontally culls to < 256 quads, caches
+/// cleanly under 16 KiB with 0 staged scratch, and hits `quads_copied` on Left/Right arrows.
 #[test]
 fn space_heavy_long_line_admitted_when_visible_quads_fit() {
-    // 100,000 UTF-8 bytes (> 96 KiB), only 20,000 visible `'a'` glyphs (~480 KiB << 2 MiB).
     let content = "a    ".repeat(20_000);
     assert_eq!(content.len(), 100_000);
     let (mut cached, mut uncached) = make_field_pair(&content, 1.0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
-    assert_eq!(cached.text.glyph_cache.len(), 0, "100,000 total glyphs bypass GlyphCache");
-    assert_eq!(cached.paint.glyph_scratch.len(), 20_000, "only non-space glyphs enter glyph_scratch");
-    assert_eq!(cached.paint.text_quads.len(), 1, "20,000 visible quads must be admitted in TextQuads");
+    assert!(
+        cached.paint.glyph_scratch.len() > 0 && cached.paint.glyph_scratch.len() < 256,
+        "horizontally culled space-heavy line must build < 256 quads, got {}",
+        cached.paint.glyph_scratch.len()
+    );
+    assert_eq!(cached.paint.quad_inst_scratch.len(), 0);
+    assert_eq!(cached.paint.text_quads.len(), 1, "visible quads must be admitted in TextQuads");
+    assert!(cached.paint.text_quads.bytes() < 16 * 1024);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
 
     for (step, (key, expect_caret)) in [(Key::Right, 5usize), (Key::Left, 4usize)].into_iter().enumerate() {

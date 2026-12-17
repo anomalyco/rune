@@ -10,7 +10,7 @@
 #[cfg(all(test, debug_assertions))]
 use std::cell::RefCell;
 
-use taffy::style::{CompactLength, Display, FlexDirection as TaffyFlexDirection};
+use rune_layout::prelude::{CompactLength, Display, FlexDirection as TaffyFlexDirection};
 
 use crate::text::TextFlow;
 
@@ -96,7 +96,7 @@ fn clips_escape_descendants(n: &Node) -> bool {
 }
 
 #[inline]
-fn is_default_field_width(width: taffy::style::Dimension) -> bool {
+fn is_default_field_width(width: rune_layout::Dimension) -> bool {
     let raw = width.into_raw();
     raw.tag() == CompactLength::LENGTH_TAG
         && raw.value().is_finite()
@@ -104,7 +104,7 @@ fn is_default_field_width(width: taffy::style::Dimension) -> bool {
 }
 
 #[inline]
-fn is_vertical_flex_column(style: &rune_taffy::CompactStyle) -> bool {
+fn is_vertical_flex_column(style: &rune_layout::CompactStyle) -> bool {
     style.display() == Display::Flex
         && matches!(
             style.flex_direction(),
@@ -434,7 +434,7 @@ impl RuntimeCore {
             }
             let pins = self.tree.tables.node_inset(parent);
             let parent_inner_w = (parent.target[2] - parent.target[0] - pins[0] - pins[2]).max(0.0);
-            let in_field_group = parent.a11y.explicit_group
+            let in_field_group = parent.explicit_group()
                 && (parent_inner_w - DEFAULT_FIELD_WIDTH_PT).abs() > OVERFLOW_THRESHOLD_PT;
             let in_wide_column = parent_inner_w >= WIDE_COLUMN_MIN_PT;
             if in_field_group || in_wide_column {

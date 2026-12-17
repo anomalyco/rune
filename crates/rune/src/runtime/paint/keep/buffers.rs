@@ -2,6 +2,58 @@
 
 use super::*;
 
+/// Per-node `Scene` rect & non-rect presentation stamp captured when growth-row virtual lists are
+/// mounted, used to prove exact `(0.0, -delta_origin)` translation across `SCENE_ORIGIN_SPAN` steps.
+#[derive(Clone, Copy)]
+pub(super) struct SceneStamp {
+    pub(super) rect: [f32; 4],
+    pub(super) state_hash: u64,
+}
+
+impl SceneStamp {
+    pub(super) const NONE: Self = Self {
+        rect: [f32::NAN; 4],
+        state_hash: 0,
+    };
+
+    #[inline]
+    pub(super) fn capture(scene: &rune_motion::Scene, n: &Node) -> Self {
+        let Some(p) = scene.presented(n.id) else {
+            return Self::NONE;
+        };
+        if p.phase != rune_motion::Phase::Present || scene.store().is_node_animating(n.id) {
+            return Self::NONE;
+        }
+        Self {
+            rect: [p.rect.x, p.rect.y, p.rect.w, p.rect.h],
+            state_hash: Self::hash_state(scene, n, &p),
+        }
+    }
+
+    #[inline]
+    fn hash_state(scene: &rune_motion::Scene, n: &Node, p: &rune_motion::Presented) -> u64 {
+        use std::hash::Hasher;
+        let mut h = rune_motion::Fx::default();
+        bits(
+            &mut h,
+            &[p.opacity, p.blur, p.transform.scale.x, p.transform.scale.y, p.transform.rotate],
+        );
+        if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+            let hv = scene.get(n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
+            h.write_u32(hv.to_bits());
+        }
+        if n.vis.tracks_press()
+            || n.handlers.get().is_some_and(|hd| hd.has_press_scale() || hd.press_offset.is_some())
+        {
+            let pr = scene.get(n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
+            let ox = scene.get(n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);
+            let oy = scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0);
+            bits(&mut h, &[pr, ox, oy]);
+        }
+        h.finish()
+    }
+}
+
 /// Previous paint frame's swapped hit and geometry slices kept by [`PaintKeep`].
 pub(in crate::runtime::paint) struct PrevHitGeom<'a> {
     pub(in crate::runtime::paint) hits: &'a [(NodeId, [f32; 4])],
@@ -131,6 +183,42 @@ impl PaintKeep {
         shift::resolve_shift_origin(&self.prev_shift_origins, sr.origin_id)
     }
 
+    #[inline]
+    pub(in crate::runtime::paint) fn copy_scene_stamps(&mut self, i: usize, o: usize, len: usize) {
+        if !self.cur_scene_stamps.is_empty()
+            && i + len <= self.cur_scene_stamps.len()
+            && o + len <= self.prev_scene_stamps.len()
+        {
+            self.cur_scene_stamps[i..i + len].copy_from_slice(&self.prev_scene_stamps[o..o + len]);
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_scene_stamps(&mut self, i: usize, len: usize) {
+        if !self.cur_scene_stamps.is_empty() && i + len <= self.cur_scene_stamps.len() {
+            self.cur_scene_stamps[i..i + len].fill(SceneStamp::NONE);
+        }
+    }
+
+    /// Returns `Some(delta_origin)` when node `i` lies strictly inside a single stepped virtual
+    /// list, `Some(f64::NAN)` on nested ambiguity (fail closed), or `None` when unstepped.
+    #[inline]
+    pub(super) fn stepped_origin_for(&self, i: usize) -> Option<f64> {
+        if self.stepped_virtual_origins.is_empty() {
+            return None;
+        }
+        let mut found: Option<f64> = None;
+        for &(start, end, delta) in &self.stepped_virtual_origins {
+            if i > start as usize && i < end as usize {
+                if found.is_some() {
+                    return Some(f64::NAN);
+                }
+                found = Some(delta);
+            }
+        }
+        found
+    }
+
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
     pub(in crate::runtime::paint) fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
@@ -200,6 +288,10 @@ impl RuntimeCore {
         swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
         swap_twin(&mut k.images, &mut k.prev_images, true, 64);
         swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true, 16);
+        swap(&mut k.cur_virtual_origins, &mut k.prev_virtual_origins);
+        k.cur_virtual_origins.clear();
+        k.stepped_virtual_origins.clear();
+        swap(&mut k.cur_scene_stamps, &mut k.prev_scene_stamps);
         let n_nodes = self.tree.nodes.len();
         #[cfg(test)]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
@@ -223,6 +315,8 @@ impl RuntimeCore {
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();
         k.cold_remap.resize(k.inh_cold.len(), 0);
+        k.shifted_cold_remap.clear();
+        k.shifted_cold_remap.resize(k.inh_cold.len(), shift::ShiftedColdEntry::default());
         k.mod_remap.clear(); reserve_twin_headroom(&mut k.mod_remap, mod_need, 32);
         k.mod_remap.resize(k.inh_mods.len(), 0);
         k.origin_remap.clear();
@@ -240,6 +334,125 @@ impl RuntimeCore {
         { k.last_slack_text_hits = 0; }
         k.base_cache = None;
         k.in_retry = false;
+    }
+
+    /// Records every mounted growth-row virtual list's current `scene_origin()` and sizes
+    /// `cur_scene_stamps` lazily (staying 0-cap when no growth-row virtual list is mounted).
+    pub(super) fn prepare_virtual_origins(&mut self, n: usize) {
+        let k = &mut self.paint.keep;
+        k.cur_virtual_origins.clear();
+        k.stepped_virtual_origins.clear();
+        if !self.commit.virtuals.is_empty() && !self.motion.stacks.is_empty() {
+            for &cid in self.motion.stacks.keys() {
+                let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
+                if ci >= n { continue; }
+                let cn = &self.tree.nodes[ci];
+                if cn.virtual_list()
+                    && cn.growth.is_some()
+                    && let Some(v) = self.commit.virtuals.get(cn.path.as_str())
+                    && v.uses_growth_rows()
+                {
+                    k.cur_virtual_origins.push((cid, v.scene_origin()));
+                }
+            }
+        }
+        if k.cur_virtual_origins.is_empty() {
+            k.cur_scene_stamps.clear();
+        } else {
+            resize_no_zerofill(&mut k.cur_scene_stamps, n, SceneStamp::NONE);
+        }
+    }
+
+    /// Detects exact nonzero multiple-of-`SCENE_ORIGIN_SPAN` steps between `prev_virtual_origins`
+    /// and `cur_virtual_origins`, clearing `SCAN_MOVED` on non-animating descendants whose
+    /// `Scene` presented rect shifted strictly by `(0.0, -delta_origin)` with unchanged epoch
+    /// and non-rect presentation state.
+    pub(super) fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool) {
+        let span = crate::el::virtual_list::SCENE_ORIGIN_SPAN;
+        let k = &mut self.paint.keep;
+        if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {
+            return;
+        }
+        for &(cid, cur_origin) in &k.cur_virtual_origins {
+            let Some(&(_, prev_origin)) = k.prev_virtual_origins.iter().find(|&&(id, _)| id == cid) else {
+                continue;
+            };
+            let delta_origin = cur_origin - prev_origin;
+            if delta_origin == 0.0
+                || !delta_origin.is_finite()
+                || (delta_origin % span) != 0.0
+                || delta_origin.abs() >= 65_536.0
+                || f64::from(delta_origin as f32) != delta_origin
+            {
+                continue;
+            }
+            let Some(&list_idx) = self.tree.node_index.get(&cid) else { continue };
+            if list_idx >= n { continue; }
+            let mut list_end = list_idx + 1;
+            while list_end < n && self.tree.nodes[list_end].parent().is_some_and(|p| p >= list_idx) {
+                list_end += 1;
+            }
+            k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
+        }
+        if k.stepped_virtual_origins.is_empty() {
+            return;
+        }
+        if k.stepped_virtual_origins.len() > 1 {
+            k.stepped_virtual_origins.sort_unstable_by_key(|&(s, _, _)| s);
+        }
+        let store = self.scene.store();
+        let stepped_count = k.stepped_virtual_origins.len();
+        for s_idx in 0..stepped_count {
+            let (start_u, end_u, delta_origin) = k.stepped_virtual_origins[s_idx];
+            let (list_idx, list_end) = (start_u as usize, end_u as usize);
+            let overlaps = (0..stepped_count).any(|other| {
+                if other == s_idx {
+                    return false;
+                }
+                let (os, oe, _) = k.stepped_virtual_origins[other];
+                os < end_u && start_u < oe
+            });
+            if overlaps {
+                continue;
+            }
+            for j in (list_idx + 1)..list_end {
+                if (k.scan_flags[j] & SCAN_MOVED) == 0 {
+                    continue;
+                }
+                let o = if same_topo { j as u32 } else { k.old[j] };
+                if o == NONE {
+                    continue;
+                }
+                let ou = o as usize;
+                if ou >= k.prev.len() || ou >= k.prev_scene_stamps.len() || ou >= k.inh.len() {
+                    continue;
+                }
+                let node = &self.tree.nodes[j];
+                if node.virtual_list()
+                    || node.vis_flags.no_pixel_snap()
+                    || k.inh[ou].snap_off()
+                    || k.prev[ou].epoch != node.epoch
+                    || store.is_node_animating(node.id)
+                {
+                    continue;
+                }
+                let prev_s = k.prev_scene_stamps[ou];
+                if !prev_s.rect[0].is_finite() {
+                    continue;
+                }
+                let cur_s = SceneStamp::capture(&self.scene, node);
+                if !cur_s.rect[0].is_finite() || cur_s.state_hash != prev_s.state_hash {
+                    continue;
+                }
+                if cur_s.rect[0].to_bits() == prev_s.rect[0].to_bits()
+                    && cur_s.rect[2].to_bits() == prev_s.rect[2].to_bits()
+                    && cur_s.rect[3].to_bits() == prev_s.rect[3].to_bits()
+                    && ((f64::from(cur_s.rect[1]) + delta_origin) - f64::from(prev_s.rect[1])) == 0.0
+                {
+                    k.scan_flags[j] &= !SCAN_MOVED;
+                }
+            }
+        }
     }
 }
 

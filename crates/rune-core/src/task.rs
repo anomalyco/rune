@@ -9,6 +9,7 @@
 //! So blocking code written for a thread (a request, a [`sleep`]) runs unchanged and costs the
 //! page nothing while it waits.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
@@ -162,10 +163,13 @@ pub fn keep_threads() -> usize {
 /// Runs `work` off the UI thread: on a shared task thread, which takes `name` as its Windows
 /// thread description while it runs, or a task after the current event on the web. Fails only when
 /// the system has no thread left to give.
-pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+pub fn spawn<'a>(
+    name: impl Into<Cow<'a, str>>,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        pool::run(name.into(), Box::new(work))
+        pool::run(pool::TaskName::from_cow(name.into()), Box::new(work))
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -179,13 +183,13 @@ pub fn spawn(name: impl Into<String>, work: impl FnOnce() + Send + 'static) -> s
 /// web's background lane so slow background jobs (bulk prefetch, asset decode, or indexing) can
 /// never saturate the reserved foreground JSPI fibers. Fails only when the system has no thread
 /// left to give.
-pub fn spawn_background(
-    name: impl Into<String>,
+pub fn spawn_background<'a>(
+    name: impl Into<Cow<'a, str>>,
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        pool::run(name.into(), Box::new(work))
+        pool::run(pool::TaskName::from_cow(name.into()), Box::new(work))
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
@@ -197,14 +201,14 @@ pub fn spawn_background(
 
 /// [`spawn`] after `delay`: scheduled on one shared lazy timer thread natively (so pending
 /// timers do not park pool worker threads), or a timer on the web.
-pub fn spawn_after(
-    name: impl Into<String>,
+pub fn spawn_after<'a>(
+    name: impl Into<Cow<'a, str>>,
     delay: Duration,
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        pool::run_after(name.into(), delay, Box::new(work))
+        pool::run_after(pool::TaskName::from_cow(name.into()), delay, Box::new(work))
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {

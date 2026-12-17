@@ -8,6 +8,7 @@
 //! overflows losslessly into [`super::NodeRare`].
 
 use super::{Node, Spring};
+use crate::text::Language;
 use rune_motion::Anim;
 
 #[inline(always)]
@@ -43,10 +44,14 @@ pub(crate) struct NodeTables {
     /// Distinct non-zero `[f32; 4]` insets beyond `ZERO_INSET` (`0`), indexed at `1..=254`
     /// (`insets[idx - 1]`).
     insets: Vec<[f32; 4]>,
+    /// Distinct inherited `El::lang` tags beyond `NO_LANG` (`0`), indexed at `1..=254`.
+    languages: Vec<Language>,
     /// O(1) last-hit cache for consecutive siblings sharing the same non-zero inset.
     last_inset: ([u32; 4], u8),
     /// O(1) last-hit cache for consecutive nodes sharing the same non-default spring.
     last_motion: ((u32, u32), u8),
+    /// O(1) last-hit cache for consecutive nodes sharing the same explicit `El::lang`.
+    last_lang: (Language, u8),
 }
 
 impl Default for NodeTables {
@@ -56,8 +61,10 @@ impl Default for NodeTables {
             springs: Vec::new(),
             hover_withins: Vec::new(),
             insets: Vec::new(),
+            languages: Vec::new(),
             last_inset: ([0u32; 4], Self::ZERO_INSET),
             last_motion: (spring_bits(crate::tok::motion::DEFAULT), Self::DEFAULT_MOTION),
+            last_lang: (Language::UND, Self::NO_LANG),
         }
     }
 }
@@ -77,12 +84,15 @@ impl NodeTables {
     pub(in crate::runtime) const NO_HOVER_WITHIN: u8 = 0;
     /// Built-in sentinel for `[0.0; 4]` (all-zero bits) inset.
     pub(in crate::runtime) const ZERO_INSET: u8 = 0;
+    /// Built-in sentinel for no inherited `El::lang`.
+    pub(in crate::runtime) const NO_LANG: u8 = 0;
     /// Overflow sentinel reading the corresponding field from [`super::NodeRare`].
     pub(in crate::runtime) const OVERFLOW: u8 = u8::MAX;
 
     const MAX_SPRINGS: usize = (Self::OVERFLOW as usize) - 2;
     const MAX_HOVER_WITHINS: usize = (Self::OVERFLOW as usize) - 1;
     const MAX_INSETS: usize = (Self::OVERFLOW as usize) - 1;
+    const MAX_LANGUAGES: usize = (Self::OVERFLOW as usize) - 1;
     const COMPACT_THRESHOLD: usize = 128;
 
     /// Interns `spring` into `self.springs`, returning `(idx, overflow)`.
@@ -154,6 +164,62 @@ impl NodeTables {
             return (idx, None);
         }
         (Self::OVERFLOW, Some(inset))
+    }
+
+    /// Interns `lang` into `self.languages`, returning `(idx, overflow)`.
+    #[inline]
+    pub(in crate::runtime) fn intern_lang(&mut self, lang: Option<Language>) -> (u8, Option<Language>) {
+        let Some(lang) = lang else {
+            return (Self::NO_LANG, None);
+        };
+        if self.last_lang.1 != Self::NO_LANG && self.last_lang.0 == lang {
+            return (self.last_lang.1, None);
+        }
+        if let Some(pos) = self.languages.iter().position(|&l| l == lang) {
+            let idx = (pos + 1) as u8;
+            self.last_lang = (lang, idx);
+            return (idx, None);
+        }
+        if self.languages.len() < Self::MAX_LANGUAGES {
+            self.languages.push(lang);
+            let idx = self.languages.len() as u8;
+            self.last_lang = (lang, idx);
+            return (idx, None);
+        }
+        (Self::OVERFLOW, Some(lang))
+    }
+
+    /// Resolves `n`'s inherited `El::lang`, if any.
+    #[inline(always)]
+    pub(crate) fn node_lang(&self, n: &Node) -> Option<Language> {
+        match n.lang_idx {
+            Self::NO_LANG => None,
+            Self::OVERFLOW => n
+                .cold
+                .get()
+                .and_then(|c| c.rare.get())
+                .and_then(|r| r.lang_overflow),
+            idx => {
+                let slot = (idx - 1) as usize;
+                debug_assert!(slot < self.languages.len(), "lang_idx {idx} out of range (len {})", self.languages.len());
+                self.languages.get(slot).copied()
+            }
+        }
+    }
+
+    /// Updates `n`'s inherited `El::lang` in place, clearing any prior overflow slot without
+    /// allocating when returning to a tabled or empty entry.
+    #[inline]
+    pub(in crate::runtime) fn set_node_lang(&mut self, n: &mut Node, lang: Option<Language>) {
+        let (idx, overflow) = self.intern_lang(lang);
+        if let Some(ov) = overflow {
+            n.cold_mut().rare_mut().lang_overflow = Some(ov);
+        } else if n.lang_idx == Self::OVERFLOW
+            && let Some(r) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
+            r.lang_overflow = None;
+        }
+        n.lang_idx = idx;
     }
 
     /// Resolves `n`'s inherited layout [`Spring`].
@@ -279,6 +345,7 @@ impl NodeTables {
         self.insets.len() >= Self::COMPACT_THRESHOLD
             || self.springs.len() >= Self::COMPACT_THRESHOLD
             || self.hover_withins.len() >= Self::COMPACT_THRESHOLD
+            || self.languages.len() >= Self::COMPACT_THRESHOLD
     }
 
     /// Re-interns every live node's `motion`, `hover_within`, and `inset` into fresh compact
@@ -292,9 +359,11 @@ impl NodeTables {
             let spring = self.node_motion(n);
             let hw = self.node_hover_within(n);
             let ins = self.node_inset(n);
+            let lang = self.node_lang(n);
             next.set_node_motion(n, spring);
             next.set_node_hover_within(n, hw);
             next.set_node_inset(n, ins);
+            next.set_node_lang(n, lang);
         }
         *self = next;
     }
@@ -305,6 +374,7 @@ impl NodeTables {
         vec_cap_bytes(&self.springs)
             .saturating_add(vec_cap_bytes(&self.hover_withins))
             .saturating_add(vec_cap_bytes(&self.insets))
+            .saturating_add(vec_cap_bytes(&self.languages))
     }
 
     #[cfg(test)]

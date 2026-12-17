@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use rune_edit::Wiped;
+use rune_core::Wiped;
 use super::{WebFile, sanitize_html};
 
 /// What a copy puts on the clipboard, or what a paste found there: plain text, and optionally
@@ -429,7 +429,7 @@ impl ClipboardImage {
         Self::from_png(crate::drag_out::encode_png(width, height, rgba)?)
     }
     /// Decodes the PNG to 8-bit RGBA, for clipboards that take pixels.
-    #[cfg(all(any(target_os = "windows", x11), feature = "png"))]
+    #[cfg(all(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11")), feature = "png"))]
     pub fn to_rgba(&self) -> Option<rune_image::RgbaImage> {
         rune_image::png_rgba8(&self.png).ok()
     }

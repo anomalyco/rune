@@ -384,3 +384,116 @@ fn tree_time() {
         );
     }
 }
+
+#[test]
+fn file_explorer_facade_supports_empty_dirs_open_on_click_rename_drag_and_background_menu() {
+    use rune::{DragPayload, PointerPress};
+    use rune_kit::TreeSelectCause;
+
+    struct Explorer {
+        files: TreeModel<FileNode<()>>,
+        causes: Vec<(String, TreeSelectCause)>,
+        opened: Vec<String>,
+        renamed: Vec<(String, String)>,
+        cancelled: Vec<String>,
+        bg_clicks: Vec<PointerPress>,
+        dropped: Vec<String>,
+    }
+
+    fn explorer_view(s: &Explorer, _: &mut Cx<Explorer>) -> El {
+        let k = Kit::neutral(true);
+        let tree = Tree::new(|s: &Explorer| &s.files, |s: &mut Explorer| &mut s.files, FileNode::label)
+            .name("Explorer")
+            .row(TreeItem::file)
+            .open_on_click(true)
+            .on_select_with(|s: &mut Explorer, id, cause, _| s.causes.push((id.to_owned(), cause)))
+            .on_open(|s: &mut Explorer, id, _| s.opened.push(id.to_owned()))
+            .on_drag_payload(|_: &Explorer, id| Some(DragPayload::new(id.to_owned())))
+            .row_el(|_: &Explorer, n, r, e| {
+                if n.dir && !r.is_editing() {
+                    let target = r.id.to_owned();
+                    e.accepts_payload(|_: &Explorer, p| p.is::<String>())
+                        .on_payload_drop(move |s: &mut Explorer, p, _, _| {
+                            if let Some(src) = p.downcast_ref::<String>() {
+                                s.dropped.push(format!("{src}->{target}"));
+                            }
+                        })
+                } else {
+                    e
+                }
+            })
+            .on_rename(|s: &mut Explorer, id, next, _| s.renamed.push((id.to_owned(), next.to_owned())))
+            .on_rename_cancel(|s: &mut Explorer, id, _| s.cancelled.push(id.to_owned()))
+            .on_background_menu(|s: &mut Explorer, p, _| s.bg_clicks.push(p))
+            .build(s, &k)
+            .h(220.0);
+        col().size(280.0, 220.0).child(tree)
+    }
+
+    let mut files = FileTree::new()
+        .dir("empty")
+        .build_paths([("src/lib.rs", false), ("empty", true)]);
+    files.set_expanded("src", true);
+    let mut rt = Runtime::new(
+        Explorer {
+            files,
+            causes: Vec::new(),
+            opened: Vec::new(),
+            renamed: Vec::new(),
+            cancelled: Vec::new(),
+            bg_clicks: Vec::new(),
+            dropped: Vec::new(),
+        },
+        explorer_view,
+        (280.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let rect_of = |rt: &Runtime<Explorer>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "treeitem" && e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+
+    // Single-click leaf opens once with Pointer cause.
+    let rl = rect_of(&rt, "src/lib.rs");
+    rt.pointer_down(rl[0] + 20.0, rl[1] + rl[3] * 0.5);
+    rt.pointer_up(rl[0] + 20.0, rl[1] + rl[3] * 0.5);
+    rt.frame(0.01);
+    assert_eq!(rt.state.causes, [("src/lib.rs".into(), TreeSelectCause::Pointer)]);
+    assert_eq!(rt.state.opened, ["src/lib.rs"]);
+
+    // Drag leaf onto empty folder via `on_drag_payload` + `row_el`.
+    let re = rect_of(&rt, "empty");
+    rt.pointer_down(rl[0] + 20.0, rl[1] + rl[3] * 0.5);
+    rt.pointer_move(re[0] + 20.0, re[1] + re[3] * 0.5);
+    rt.frame(0.05);
+    rt.pointer_up(re[0] + 20.0, re[1] + re[3] * 0.5);
+    rt.frame(0.10);
+    assert_eq!(rt.state.dropped, ["src/lib.rs->empty"]);
+
+    // Inline rename stem -> Enter commits and returns focus to tree; Escape cancels without renaming.
+    rt.update(|s, _| assert!(s.files.begin_edit_stem("src/lib.rs", "lib.rs")));
+    rt.frame(0.11);
+    rt.frame(0.12);
+    rt.key(KeyEvent { key: Key::Text("mod".into()), mods: Mods::NONE });
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::NONE });
+    rt.frame(0.13);
+    assert_eq!(rt.state.renamed, [("src/lib.rs".into(), "mod.rs".into())]);
+    rt.update(|s, _| assert!(s.files.begin_edit_stem("empty", "empty")));
+    rt.frame(0.14);
+    rt.frame(0.15);
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    rt.frame(0.16);
+    assert_eq!(rt.state.cancelled, ["empty"]);
+    assert_eq!(rt.state.renamed.len(), 1);
+
+    // Empty viewport space below rows triggers `on_background_menu`.
+    rt.secondary_down(40.0, 190.0);
+    rt.secondary_up(40.0, 190.0);
+    rt.frame(0.14);
+    assert_eq!(rt.state.bg_clicks, [PointerPress { x: 40.0, y: 190.0 }]);
+}

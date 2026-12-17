@@ -53,6 +53,8 @@ impl window_requests::HostState {
 }
 
 impl RuntimeCore {
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls(&mut self, links: Vec<crate::open_url::Link>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             if !links.is_empty() {
@@ -74,6 +76,8 @@ impl RuntimeCore {
 
     /// `open_urls` with the opener as a seam, for tests: each `Tx::open_url_then` callback is
     /// queued with its link's result.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn open_urls_with(
         &mut self,
         links: Vec<crate::open_url::Link>,
@@ -99,6 +103,8 @@ impl RuntimeCore {
     /// Applies queued `Tx::push_url` / `Tx::replace_url` requests: mutates browser history on
     /// live `wasm32` pages, resolves and records them in headless runs, and no-ops on live native
     /// windows or offscreen renders.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn apply_history_urls(&mut self, requests: Vec<crate::open_url::HistoryRequest>) {
         if crate::compose::offscreen_dialogs_suppressed() {
             return;
@@ -177,6 +183,7 @@ impl RuntimeCore {
         self.motion.enable_motion_needs_cause();
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn anim_sources(&self) -> u16 {
         self.motion.anim_sources()
@@ -192,6 +199,7 @@ impl RuntimeCore {
             && !self.motion.non_text_fill_animating()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn take_launch_trace_events(&mut self) -> Vec<flights::LaunchTraceEvent> {
         self.motion.take_launch_trace_events()
@@ -238,12 +246,14 @@ impl RuntimeCore {
 
     // --- Commit state accessors ---
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn take_commit_why(&mut self) -> u16 {
         self.commit.take_commit_why()
     }
 
     /// Reset once per recorded frame, across all its timer and settle passes.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn begin_motion_gate_frame(&mut self) {
         self.commit.clear_commit_why();
         for st in self.scroll.scrolls.values_mut() {
@@ -252,6 +262,7 @@ impl RuntimeCore {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn take_commit_kind(&mut self) -> Option<&'static str> {
         self.commit.take_commit_kind()
@@ -294,11 +305,13 @@ impl RuntimeCore {
         self.tree.element_is_secure(path)
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_goals(&self) -> impl Iterator<Item = (&str, [f32; 7])> {
         self.tree.trace_goals()
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn blank_leaves(&self) -> HashSet<&str> {
         self.tree.blank_leaves()
@@ -341,6 +354,7 @@ impl RuntimeCore {
         self.paint.enable_paint_rank();
     }
 
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(crate) fn trace_channels(&self) -> Option<&HashMap<&'static str, (&'static str, f32)>> {
         self.frame.trace_channels()

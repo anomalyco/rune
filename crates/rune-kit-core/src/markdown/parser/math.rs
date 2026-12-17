@@ -6,7 +6,7 @@
 //! it fails) the source shows as it is.
 //!
 //! Multi-line display equations (`$$`, `$`, or `\[` alone on a line through their closer) are
-//! found first and masked in-place (exact byte length preserved) before pulldown-cmark parses the
+//! found first and masked in-place (exact byte length preserved) before rune-markdown parses the
 //! document, so TeX lines like `=`, `---`, `- x`, or `> 0` cannot split an equation into Setext
 //! headings, lists, or quotes. A second pass over the masked parse finds single-line `$$…$$`
 //! paragraphs and inline math runs (less code spans, raw HTML, and autolinks, and never across an
@@ -17,7 +17,7 @@ mod display;
 
 use std::borrow::Cow;
 
-use pulldown_cmark::LinkType;
+use rune_markdown::LinkType;
 
 use super::super::*;
 use super::builder::{Builder, Fence};
@@ -59,7 +59,7 @@ impl Math {
         }
         let (parse_src, mut blocks, open_display_from) = mask_display_blocks(src, opts);
         let (mut found, mut code) = (Found::default(), 0usize);
-        for (ev, r) in Parser::new_ext(&parse_src, opts).into_offset_iter() {
+        for (ev, r) in super::parser_ext(&parse_src, opts).into_offset_iter() {
             let inline = match &ev {
                 Event::Start(Tag::CodeBlock(_)) => {
                     code += 1;
@@ -164,7 +164,12 @@ impl Math {
         let hit: Vec<usize> = (first..self.spans.len()).take_while(|&i| self.spans[i].0.start < r.end).collect();
         let inside = hit.iter().copied().find(|&i| self.spans[i].0.start <= r.start && r.end <= self.spans[i].0.end);
         if let Some(i) = inside
-            && matches!(ev, Event::Start(_) | Event::End(_) | Event::Text(_))
+            && matches!(
+                ev,
+                Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+                    | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image)
+                    | Event::Text(_)
+            )
         {
             self.set_down(b, src, i);
             return true;
@@ -233,7 +238,7 @@ fn push_text(b: &mut Builder, src: &str, r: Range<usize>) -> Range<usize> {
     let start = inl.1.text.len();
     inl.1.text.push_str(&src[r.clone()]);
     let end = inl.1.text.len();
-    inl.3.push(r, start..end);
+    inl.3.push_checked(r, start..end, src.as_bytes(), inl.1.text.as_bytes());
     start..end
 }
 
