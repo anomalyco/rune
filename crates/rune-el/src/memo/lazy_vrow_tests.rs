@@ -1,8 +1,12 @@
+use std::cell::Cell;
+
 use super::*;
-use crate::memo::{enter, hash_of, in_virtual_row, memo, virtual_row_tag};
+use crate::memo::{
+    as_next_build, enter, hash_of, in_retained_region, in_virtual_row, memo, virtual_row_tag,
+};
 use crate::runtime::ViewportMetrics;
 use crate::runtime::layout_read::LayoutRects;
-use crate::{Env, SystemAccent, text};
+use crate::{Env, SystemAccent, col, text};
 
 fn enter_test_scope(cache: MemoCache) -> crate::memo::Guard {
     enter(
@@ -129,4 +133,173 @@ fn lazy_virtual_row_tag_matches_virtual_row_tag_with_zero_work_on_plain_rows() {
     let (cache, _) = guard.finish();
     assert!(cache.entries.values().any(|e| e.virtual_row == expected_outer));
     assert!(cache.entries.values().any(|e| e.virtual_row == expected_inner));
+}
+
+#[test]
+fn nested_memo_and_cached_isolate_retained_region_and_virtual_row_scopes() {
+    let row_a = virtual_row_tag("list", "a");
+    let row_b = virtual_row_tag("list", "b");
+    let d_same = digest("same-body");
+    let d_wrap = digest("wrap-body");
+    let d_root = digest("root-body");
+    let cached_builds = Cell::new(0usize);
+
+    let g = enter_test_scope(MemoCache::default());
+    let (h0, h1, h2) = (Cell::new(0u64), Cell::new(0u64), Cell::new(0u64));
+    drop(memo("outer", 1u32, || {
+        h0.set(build_scope().unwrap().0);
+        col()
+            .child(memo("plain", 1u32, || text("p")))
+            .child(in_retained_region(1, || {
+                h1.set(build_scope().unwrap().0);
+                col()
+                    .child(memo("item", 1u32, || text("r1")))
+                    .child(cached(d_same, || {
+                        cached_builds.set(cached_builds.get() + 1);
+                        text("c1")
+                    }))
+            }))
+            .child(in_retained_region(2, || {
+                h2.set(build_scope().unwrap().0);
+                col()
+                    .child(memo("item", 2u32, || text("r2")))
+                    .child(cached(d_same, || {
+                        cached_builds.set(cached_builds.get() + 1);
+                        text("c2")
+                    }))
+            }))
+            .child(in_virtual_row(row_a, || memo("row", 1u32, || text("va"))))
+            .child(in_virtual_row(row_b, || memo("row", 2u32, || text("vb"))))
+            .child(in_retained_region(1, || {
+                in_virtual_row(row_a, || memo("both", 1u32, || text("b1")))
+            }))
+            .child(in_retained_region(10, || {
+                cached(d_wrap, || memo("dleaf", 1u32, || text("dl1")))
+            }))
+            .child(in_retained_region(11, || {
+                cached(d_wrap, || memo("dleaf", 2u32, || text("dl2")))
+            }))
+    }));
+    // Same retained_region / virtual_row as parent must not emit duplicate delta segments.
+    drop(in_retained_region(3, || {
+        memo("reg", 1u32, || memo("child", 1u32, || text("rc")))
+    }));
+    drop(in_virtual_row(row_a, || {
+        memo("vpar", 1u32, || memo("vchild", 1u32, || text("vc")))
+    }));
+    // Root cached() initialized via descendant in retained region 30 must not pollute its own prefix.
+    drop(cached(d_root, || {
+        col()
+            .child(in_retained_region(30, || memo("m", 1u32, || text("m30"))))
+            .child(memo("m", 2u32, || text("m0")))
+    }));
+    let (cache, _) = g.finish();
+
+    assert_ne!(h0.get(), h1.get());
+    assert_ne!(h0.get(), h2.get());
+    assert_ne!(h1.get(), h2.get());
+    assert_eq!(cached_builds.get(), 2);
+
+    assert!(cache.entries.contains_key("outer/plain"));
+    assert!(cache.entries.contains_key("outer/\0r1/item"));
+    assert!(cache.entries.contains_key("outer/\0r2/item"));
+    assert!(cache.entries.contains_key(format!("outer/\0v{row_a}/row").as_str()));
+    assert!(cache.entries.contains_key(format!("outer/\0v{row_b}/row").as_str()));
+    assert!(cache.entries.contains_key(format!("outer/\0r1/\0v{row_a}/both").as_str()));
+    assert!(cache.entries.contains_key("\0r3/reg/child"));
+    assert!(cache.entries.contains_key(format!("\0v{row_a}/vpar/vchild").as_str()));
+    assert_eq!(cache.entries.keys().filter(|k| k.ends_with("/dleaf")).count(), 2);
+    assert_eq!(cache.entries.keys().filter(|k| k.ends_with("/m")).count(), 2);
+    assert!(cache.entries.keys().any(|k| k.ends_with("/\0r30/m")));
+    assert!(cache.entries.keys().any(|k| k.ends_with("/m") && !k.contains("\0r30")));
+
+    // Public memo identities strip all embedded \0r / \0v / digest segments.
+    for e in cache.entries.values() {
+        let (pub_id, _) = e.built.identity.as_ref().expect("named memo has identity");
+        assert!(!pub_id.contains('\0'), "leaked internal segment in {pub_id:?}");
+    }
+    assert_eq!(cache.entries["outer/plain"].built.identity.as_ref().unwrap().0.as_ref(), "outer/plain");
+    assert_eq!(cache.entries["outer/\0r1/item"].built.identity.as_ref().unwrap().0.as_ref(), "outer/item");
+    assert_eq!(
+        cache.entries[format!("outer/\0r1/\0v{row_a}/both").as_str()]
+            .built
+            .identity
+            .as_ref()
+            .unwrap()
+            .0
+            .as_ref(),
+        "outer/both",
+    );
+
+    // Pass 2: bumping outer's version still reuses both region-scoped cached() entries.
+    let g2 = enter_test_scope(cache);
+    drop(memo("outer", 2u32, || {
+        col()
+            .child(in_retained_region(1, || {
+                cached(d_same, || {
+                    cached_builds.set(cached_builds.get() + 1);
+                    text("c1")
+                })
+            }))
+            .child(in_retained_region(2, || {
+                cached(d_same, || {
+                    cached_builds.set(cached_builds.get() + 1);
+                    text("c2")
+                })
+            }))
+    }));
+    let _ = g2.finish();
+    assert_eq!(cached_builds.get(), 2);
+}
+
+#[test]
+fn keep_nested_rows_preserves_child_virtual_row_when_parent_is_zero() {
+    let row_a = virtual_row_tag("list", "row-a");
+    let child_key = format!("outer/\0v{row_a}/child");
+    let grand_key = format!("outer/\0v{row_a}/child/grand");
+    let d_inner = digest("nested-vrow-cached");
+
+    let g1 = enter_test_scope(MemoCache::default());
+    drop(memo("outer", 1u32, || {
+        in_virtual_row(row_a, || {
+            col()
+                .child(memo("child", 1u32, || memo("grand", 1u32, || text("g"))))
+                .child(cached(d_inner, || text("d")))
+        })
+    }));
+    let (cache1, _) = g1.finish();
+    assert_eq!(cache1.entries["outer"].virtual_row, 0);
+    assert_eq!(cache1.entries[child_key.as_str()].virtual_row, row_a);
+    assert_eq!(cache1.entries[grand_key.as_str()].virtual_row, row_a);
+    assert!(cache1.digest_entries.values().all(|e| e.virtual_row == row_a));
+
+    // Reuse outer (virtual_row == 0): nested entries must keep row_a rather than resetting to 0.
+    let g2 = enter_test_scope(cache1);
+    drop(memo("outer", 1u32, || panic!("outer should reuse")));
+    let (cache2, _) = g2.finish();
+    assert_eq!(cache2.entries["outer"].virtual_row, 0);
+    assert_eq!(cache2.entries[child_key.as_str()].virtual_row, row_a);
+    assert_eq!(cache2.entries[grand_key.as_str()].virtual_row, row_a);
+    assert!(cache2.digest_entries.values().all(|e| e.virtual_row == row_a));
+}
+
+#[test]
+fn as_next_build_clears_pure_counts_for_cached_reuse() {
+    let d = digest("reused-across-next-build");
+    let builds = Cell::new(0usize);
+
+    let g = enter_test_scope(MemoCache::default());
+    drop(cached(d, || {
+        builds.set(builds.get() + 1);
+        text("v")
+    }));
+    as_next_build(|| {
+        drop(cached(d, || {
+            builds.set(builds.get() + 1);
+            text("v")
+        }));
+    });
+    let (cache, _) = g.finish();
+    assert_eq!(builds.get(), 1);
+    assert_eq!(cache.digest_entries.len(), 1);
 }

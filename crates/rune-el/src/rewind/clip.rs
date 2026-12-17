@@ -340,10 +340,22 @@ impl Clip {
 
     /// The next frame from `k` in direction `step` (±1) where anything moved.
     pub fn next_active(&self, k: usize, step: isize) -> Option<usize> {
-        let mut i = k as isize + step;
-        while i >= 0 && (i as usize) < self.len() {
-            if self.activity(i as usize) > 0.0 { return Some(i as usize); }
-            i += step;
+        if step == 0 {
+            return None;
+        }
+        let advance = |i: usize| {
+            if step > 0 {
+                i.checked_add(step as usize)
+            } else {
+                i.checked_sub(step.unsigned_abs())
+            }
+        };
+        let mut i = advance(k)?;
+        while i < self.len() {
+            if self.activity(i) > 0.0 {
+                return Some(i);
+            }
+            i = advance(i)?;
         }
         None
     }

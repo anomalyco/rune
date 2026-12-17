@@ -98,19 +98,19 @@ impl ScrollFade {
     /// `1 - strength`. A viewport at its top (or bottom, or stuck to it) shows that edge hard.
     /// Desktop's search lists fade so (`search-list.tsx`).
     pub fn strength(width: f32) -> Self {
-        ScrollFade { width: width.clamp(0.0, 65504.0), style: FadeStyle::SMOOTH }
+        ScrollFade { width: if width.is_finite() { width.clamp(0.0, 65504.0) } else { 0.0 }, style: FadeStyle::SMOOTH }
     }
     /// Each edge feathers by as much as is hidden under it, up to `max` points, on a linear ramp
     /// from nothing at the edge: CSS `mask-image: linear-gradient(transparent, black
     /// min(max, scrollTop))`, as Desktop's vertical tabs do. It appears and leaves without a jump.
     pub fn feather(max: f32) -> Self {
-        ScrollFade { width: max.clamp(0.0, 65504.0), style: FadeStyle { feather: true, linear: true, ..FadeStyle::SMOOTH } }
+        ScrollFade { width: if max.is_finite() { max.clamp(0.0, 65504.0) } else { 0.0 }, style: FadeStyle { feather: true, linear: true, ..FadeStyle::SMOOTH } }
     }
     /// A [`Self::strength`] fade is full once `points` are hidden, rather than 15: a small value
     /// shows the whole fade as soon as anything is hidden, as a mask a scroll listener toggles
     /// on and off does (Desktop's projects list).
     pub fn full_at(mut self, points: f32) -> Self {
-        self.style.full_at = points.max(0.01);
+        self.style.full_at = if points.is_finite() { points.clamp(0.01, 65504.0) } else { 0.0 };
         self
     }
     /// Only the end the content runs on past (the bottom, or the right of a sideways viewport)
@@ -218,5 +218,52 @@ impl ScrollFade {
             blur: end.style.blur,
         });
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strength_and_feather_clamp_and_zero_non_finite() {
+        for (input, want) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-12.0, 0.0),
+            (0.0, 0.0),
+            (16.0, 16.0),
+            (65504.0, 65504.0),
+            (100_000.0, 65504.0),
+            (f32::MAX, 65504.0),
+        ] {
+            let s = ScrollFade::strength(input);
+            assert_eq!(s.width, want, "strength({input})");
+            assert!(!s.style.feather && !s.style.linear);
+            let f = ScrollFade::feather(input);
+            assert_eq!(f.width, want, "feather({input})");
+            assert!(f.style.feather && f.style.linear);
+        }
+    }
+
+    #[test]
+    fn full_at_clamps_finite_and_zeros_non_finite() {
+        for (input, want) in [
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 0.0),
+            (f32::NEG_INFINITY, 0.0),
+            (-5.0, 0.01),
+            (0.0, 0.01),
+            (0.001, 0.01),
+            (0.01, 0.01),
+            (20.0, 20.0),
+            (65504.0, 65504.0),
+            (99_999.0, 65504.0),
+            (f32::MAX, 65504.0),
+        ] {
+            let f = ScrollFade::strength(16.0).full_at(input);
+            assert_eq!(f.style.full_at, want, "full_at({input})");
+        }
     }
 }
