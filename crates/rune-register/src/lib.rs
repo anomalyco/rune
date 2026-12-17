@@ -156,7 +156,7 @@ pub fn merge<T: Copy>(
     name: impl Fn(&T) -> &'static str,
     join: impl Fn(&mut T, &T),
 ) -> Vec<T> {
-    let (last, own) = own
+    let (mut last, own) = own
         .split_last()
         .map_or((None, own), |(l, rest)| (Some(*l), rest));
     let mut out = Vec::with_capacity(own.len() + more.len() + usize::from(last.is_some()));
@@ -164,9 +164,14 @@ pub fn merge<T: Copy>(
     for m in more {
         // `m`'s name once, not once per item it is compared against.
         let key = name(m);
-        match out.iter_mut().find(|o| name(o) == key) {
-            Some(o) => join(o, m),
-            None => out.push(*m),
+        if let Some(o) = out.iter_mut().find(|o| name(o) == key) {
+            join(o, m);
+        } else if let Some(l) = last.as_mut()
+            && name(l) == key
+        {
+            join(l, m);
+        } else {
+            out.push(*m);
         }
     }
     out.extend(last);

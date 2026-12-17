@@ -35,3 +35,32 @@ fn merge_into_empty_own() {
     let out = merge(&[], &[Item("x", 1)], |i| i.0, |_, _| {});
     assert_eq!(out, [Item("x", 1)]);
 }
+
+#[test]
+fn merge_joins_matching_footer_item_without_duplicating() {
+    let own = [Item("one", 1), Item("footer", 9)];
+    let more = [Item("footer", 10), Item("new", 5), Item("footer", 20)];
+    let out = merge(&own, &more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(out, [Item("one", 1), Item("new", 5), Item("footer", 39)]);
+
+    // When `own` already contains an earlier item with the same name as the footer,
+    // `more` joins the first matching entry in `own` and leaves the footer intact.
+    let dup_own = [Item("footer", 1), Item("mid", 2), Item("footer", 9)];
+    let dup_more = [Item("footer", 10), Item("new", 3)];
+    let dup_out = merge(&dup_own, &dup_more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(
+        dup_out,
+        [Item("footer", 11), Item("mid", 2), Item("new", 3), Item("footer", 9)]
+    );
+}
+
+#[test]
+fn merge_into_single_item_own_joins_and_inserts_before_sole_footer() {
+    let own = [Item("footer", 9)];
+    let more = [Item("first", 1), Item("footer", 10), Item("second", 2)];
+    let out = merge(&own, &more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(out, [Item("first", 1), Item("second", 2), Item("footer", 19)]);
+
+    let only_footer = merge(&own, &[Item("footer", 4)], |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(only_footer, [Item("footer", 13)]);
+}

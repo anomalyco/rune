@@ -1,0 +1,1 @@
+- **Fix `rune_register::merge` duplicating matching footer items (`rune-register`):** Fold entries in `more` that match `own`'s held-back footer item into the footer in place (after checking earlier items in `out` so duplicate names in `own` keep first-match order), including for single-item `own` slices, while keeping new items inserted before the footer.
