@@ -5,7 +5,7 @@
 //! `rune-cli` intentionally omits a Cargo dependency on `rune` so the CLI stays free of GPU/window
 //! crates. Keep every constant, header layout offset, flag cross-check, hard cap, `frameIntervals`
 //! tuple (`[frameIndex, dtMs]`), and `IDLE_GAP_THRESHOLD_MS` heuristic synchronized with the
-//! canonical implementation in `crates/rune/src/rewind/capture/{mod,format,decode,summary}.rs`.
+//! canonical implementation in `crates/rune-devtools/src/rewind/capture/{mod,format,decode,summary}.rs`.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;

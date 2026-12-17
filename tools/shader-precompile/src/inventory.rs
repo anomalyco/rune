@@ -545,12 +545,12 @@ pub fn load_inventory(root: &Path) -> Vec<ShaderSpec> {
         plain(
             Bucket::Effects,
             "rune/hdr_encode",
-            extract_raw_wgsl(&hdr_encode_rs, "pub(super) const WGSL: &str = r#\""),
+            extract_raw_wgsl(&hdr_encode_rs, "#[doc(hidden)] pub const WGSL: &str = r#\""),
         ),
         plain(
             Bucket::Effects,
             "rune/virtual_desktop_composite",
-            extract_raw_wgsl(&vd_composite_rs, "pub(super) const SHADER: &str = r#\""),
+            extract_raw_wgsl(&vd_composite_rs, "#[doc(hidden)] pub const SHADER: &str = r#\""),
         ),
         // ---- rune-media (surface) ----
         plain(
