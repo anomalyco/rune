@@ -727,7 +727,9 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
             el().key("sibling-host")
                 .size(200.0, 40.0)
                 .retained(&s.sibling_region, |s: &RetainedSiblingState, _| {
-                    text(format!("tick {}", s.tick)).key("tick")
+                    // Non-text sibling whose width changes every tick forces a real dirty subtree
+                    // splice/layout without contributing its own `lay_out_text` call.
+                    el().key("tick").size(16.0 + s.tick as f32, 16.0)
                 }),
         )
         .child(
@@ -788,7 +790,7 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
     InputSpec::reset_pool_stats();
     for step in 1..=3 {
         rt_memo.update(|s, _| s.tick += 1);
-        drop(crate::runtime::commit::relayout::take_lay_out_text_calls());
+        let _ = crate::runtime::commit::relayout::take_lay_out_text_calls();
         let (_, peak) = peak_delta(|| rt_memo.frame(1.0 / 60.0));
         assert_eq!(
             crate::runtime::commit::relayout::take_lay_out_text_calls(),
@@ -841,12 +843,12 @@ fn unchanged_memo_and_retained_large_inputs_skip_snapshot_clone_and_pool_insert_
             tx.instant();
             s.sibling_region.invalidate();
         });
-        drop(crate::runtime::commit::relayout::take_lay_out_text_calls());
+        let _ = crate::runtime::commit::relayout::take_lay_out_text_calls();
         let (_, peak) = peak_delta(|| rt_ret.frame(1.0 / 60.0));
         assert_eq!(
             crate::runtime::commit::relayout::take_lay_out_text_calls(),
-            1,
-            "retained step {step}: only the 1 spliced sibling label should run lay_out_text",
+            0,
+            "retained step {step}: unchanged retained editor must skip lay_out_text",
         );
         assert_eq!(editor_layout_addr(&rt_ret, "retained-editor"), ret_layout);
         assert!(
