@@ -12,6 +12,37 @@ pub fn is_id_continue(mem: &mut [u8], ptr: i32, len: i32) -> i32 {
         as i32
 }
 
+/// External fenced-language lookup hook used by `@pierre/highlights` when custom JS lexers are
+/// registered; returns `0` when only the built-in lexers are active.
+pub fn fence_language(_mem: &mut [u8], _ptr: i32, _len: i32) -> i32 {
+    0
+}
+
+/// External fenced-block lexer hook; never called when `fence_language` returns `0`.
+pub fn fence_lex(
+    _mem: &mut [u8],
+    _lang: i32,
+    _from: i32,
+    _to: i32,
+    _reset: i32,
+    _state: i32,
+    _out: i32,
+) -> i32 {
+    0
+}
+
+/// External per-line live lexer hook for custom external modules; returns `0` for built-in lexers.
+pub fn lex_line(
+    _mem: &mut [u8],
+    _ptr: i32,
+    _len: i32,
+    _reset: i32,
+    _state: i32,
+    _state_len: i32,
+) -> i32 {
+    0
+}
+
 fn char_at(mem: &[u8], ptr: i32, len: i32) -> Option<char> {
     let at = ptr as u32 as usize;
     let end = at.checked_add(len as u32 as usize)?;

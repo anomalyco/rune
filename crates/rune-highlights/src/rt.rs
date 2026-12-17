@@ -241,12 +241,14 @@ mod native_rt {
             if lang.0 == 0 || (lang.0 as usize) >= crate::langs::NAMES.len() {
                 trap();
             }
+            let input = self.input_ptr() as u32 as usize;
             let len = src.len();
             let len_u32 = u32::try_from(len).unwrap_or_else(|_| trap());
             let max_pages = MAX_PAGES.min(isize::MAX as usize / PAGE);
-            let pages = len
-                .checked_add(crate::SLACK)
-                .and_then(|n| n.div_ceil(PAGE).checked_add(1))
+            let pages = input
+                .checked_add(len)
+                .and_then(|n| n.checked_add(crate::SLACK))
+                .map(|n| n.div_ceil(PAGE))
                 .unwrap_or_else(|| trap());
             if pages > max_pages {
                 trap();
@@ -259,8 +261,8 @@ mod native_rt {
                 }
                 self.mem.resize(need, 0);
             }
-            self.mem[crate::INPUT..crate::INPUT + len].copy_from_slice(src.as_bytes());
-            self.mem[crate::INPUT + len] = 0;
+            self.mem[input..input + len].copy_from_slice(src.as_bytes());
+            self.mem[input + len] = 0;
             self.mem[0] = lang.0;
             self.mem[1] = crate::RECORDS;
             self.mem[2..6].copy_from_slice(&len_u32.to_le_bytes());
