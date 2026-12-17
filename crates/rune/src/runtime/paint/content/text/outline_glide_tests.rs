@@ -1,6 +1,8 @@
 //! Regression tests for adapter-aware `outline_gliding` policy and exact-integer `Emit::Atlas`
 //! preservation on Windfoil text during fixed-scale glides vs live scale motion.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::KIND_GLYPH;
 use crate::text::outline::Support;
 use crate::{
@@ -56,7 +58,7 @@ fn low_tier_outline_gliding_off_keeps_fixed_scale_glides_on_atlas_while_live_sca
     let mut spring_hits = 0u64;
     for step in 1..=24 {
         let before = rt.paint.quads_copied();
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
         let glyphs = glyph_instances(&rt);
         assert!(!glyphs.is_empty(), "spring step={step}: must emit glyphs");
@@ -100,7 +102,7 @@ fn low_tier_outline_gliding_off_keeps_fixed_scale_glides_on_atlas_while_live_sca
         let before = scroll_rt.paint.quads_copied();
         // 0.22 pt @ 1.5x = 0.33 px fractional rigid glide.
         scroll_rt.wheel(100.0, 90.0, -0.22);
-        scroll_rt.paint.keep.off_once = true;
+        scroll_rt.paint.keep.or_insert().off_once = true;
         scroll_rt.frame(1.0 / 160.0);
         let glyphs = glyph_instances(&scroll_rt);
         assert!(!glyphs.is_empty(), "scroll step={step}: must emit glyphs");
@@ -218,7 +220,7 @@ fn stationary_height_growth_and_integer_scroll_stay_on_atlas_with_outline_glidin
     let mut stream_hits = 0u64;
     for step in 0..6 {
         let before = stream_rt.paint.quads_copied();
-        stream_rt.paint.keep.off_once = true;
+        stream_rt.paint.keep.or_insert().off_once = true;
         stream_rt.frame(1.0 / 120.0);
         let glyphs = glyph_instances(&stream_rt);
         assert!(!glyphs.is_empty(), "stream step={step}: must emit glyphs");
@@ -253,7 +255,7 @@ fn stationary_height_growth_and_integer_scroll_stay_on_atlas_with_outline_glidin
     for step in 1..=6 {
         let before = scroll_rt.paint.quads_copied();
         scroll_rt.wheel(100.0, 90.0, -4.0);
-        scroll_rt.paint.keep.off_once = true;
+        scroll_rt.paint.keep.or_insert().off_once = true;
         scroll_rt.frame(1.0 / 120.0);
         let glyphs = glyph_instances(&scroll_rt);
         assert!(!glyphs.is_empty(), "int scroll step={step}: must emit glyphs");

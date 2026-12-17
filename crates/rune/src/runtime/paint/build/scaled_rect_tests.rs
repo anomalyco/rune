@@ -2,6 +2,8 @@
 //! `Frame::paint_rect_at_scale`, `Frame::draw_ui_rect_at_scale`, `PaintFrame::paint_rect_at_scale`,
 //! `PaintFrame::draw_ui_rect_at_scale`).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::tests::{assert_crisp_grayscale_glyph, font_px, glyphs_of, instance_bytes};
 use crate::compose::Frame;
 use crate::render::Kind;
@@ -538,51 +540,51 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
         .expect("sample_window text node")
         .id;
     let live_bytes_before = instance_bytes(&rt.instances);
-    let live_quads_before = rt.core().paint.text_quads.len();
-    let live_cache_bytes_before = rt.core().paint.text_quads.bytes();
+    let live_quads_before = rt.core().paint.text_quads.or_init().len();
+    let live_cache_bytes_before = rt.core().paint.text_quads.or_init().bytes();
     let live_ptr_cap_before = rt
         .core()
         .paint
-        .text_quads
+        .text_quads.or_init()
         .instance_ptr_and_cap(text_node_id, 0)
         .expect("live text_quads entry for text node");
     let live_pages_before = rt
         .core()
         .paint
-        .text_quads
+        .text_quads.or_init()
         .cached_pages(text_node_id, 0)
         .expect("live cached pages")
         .to_vec();
     assert!(live_quads_before > 0, "live build should populate live text_quads");
-    assert_eq!(rt.core().paint.isolated_text_quads.len(), 0);
+    assert_eq!(rt.core().paint.isolated_text_quads.or_init().len(), 0);
 
     // First scaled crop populates persistent `isolated_text_quads` without mutating live `text_quads`.
     let first = rt
         .paint_rect_at_scale([0.0, 0.0, 200.0, 100.0], 2.0)
         .expect("first paint_rect_at_scale");
     assert!(
-        rt.core().paint.isolated_text_quads.len() > 0,
+        rt.core().paint.isolated_text_quads.or_init().len() > 0,
         "scaled paint must populate persistent isolated_text_quads"
     );
     let iso_ptr_cap = rt
         .core()
         .paint
-        .isolated_text_quads
+        .isolated_text_quads.or_init()
         .instance_ptr_and_cap(text_node_id, 0)
         .expect("isolated_text_quads entry for text node");
     assert_ne!(
         iso_ptr_cap.0, live_ptr_cap_before.0,
         "isolated_text_quads must own distinct quad storage from live text_quads"
     );
-    assert_eq!(rt.core().paint.text_quads.len(), live_quads_before);
-    assert_eq!(rt.core().paint.text_quads.bytes(), live_cache_bytes_before);
+    assert_eq!(rt.core().paint.text_quads.or_init().len(), live_quads_before);
+    assert_eq!(rt.core().paint.text_quads.or_init().bytes(), live_cache_bytes_before);
     assert_eq!(
-        rt.core().paint.text_quads.instance_ptr_and_cap(text_node_id, 0),
+        rt.core().paint.text_quads.or_init().instance_ptr_and_cap(text_node_id, 0),
         Some(live_ptr_cap_before),
         "live text_quads entry buffer must remain completely untouched"
     );
     assert_eq!(
-        rt.core().paint.text_quads.cached_pages(text_node_id, 0),
+        rt.core().paint.text_quads.or_init().cached_pages(text_node_id, 0),
         Some(live_pages_before.as_slice()),
         "live text_quads cached pages must remain completely untouched"
     );
@@ -603,25 +605,25 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
         "warm isolated_text_quads hit must produce bit-identical Instance output"
     );
     assert_eq!(
-        rt.core().paint.text_quads.instance_ptr_and_cap(text_node_id, 0),
+        rt.core().paint.text_quads.or_init().instance_ptr_and_cap(text_node_id, 0),
         Some(live_ptr_cap_before)
     );
 
     // Subpixel LCD live window keeps grayscale isolated quads strictly separated from live LCD quads.
     rt.set_font_smoothing(crate::text::FontSmoothing::ClearType);
     rt.frame(0.0);
-    let live_lcd_quads = rt.core().paint.text_quads.len();
-    let live_lcd_bytes = rt.core().paint.text_quads.bytes();
+    let live_lcd_quads = rt.core().paint.text_quads.or_init().len();
+    let live_lcd_bytes = rt.core().paint.text_quads.or_init().bytes();
     let live_lcd_ptr_cap = rt
         .core()
         .paint
-        .text_quads
+        .text_quads.or_init()
         .instance_ptr_and_cap(text_node_id, 0)
         .expect("live ClearType text_quads entry");
     let live_lcd_pages = rt
         .core()
         .paint
-        .text_quads
+        .text_quads.or_init()
         .cached_pages(text_node_id, 0)
         .expect("live ClearType cached pages")
         .to_vec();
@@ -638,15 +640,15 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
         assert_crisp_grayscale_glyph(g, "ClearType isolated_text_quads warm hit");
     }
     assert_eq!(rt.core().text.font_smoothing(), crate::text::FontSmoothing::ClearType);
-    assert_eq!(rt.core().paint.text_quads.len(), live_lcd_quads);
-    assert_eq!(rt.core().paint.text_quads.bytes(), live_lcd_bytes);
+    assert_eq!(rt.core().paint.text_quads.or_init().len(), live_lcd_quads);
+    assert_eq!(rt.core().paint.text_quads.or_init().bytes(), live_lcd_bytes);
     assert_eq!(
-        rt.core().paint.text_quads.instance_ptr_and_cap(text_node_id, 0),
+        rt.core().paint.text_quads.or_init().instance_ptr_and_cap(text_node_id, 0),
         Some(live_lcd_ptr_cap),
         "live ClearType text_quads buffer must remain untouched across scaled repaints"
     );
     assert_eq!(
-        rt.core().paint.text_quads.cached_pages(text_node_id, 0),
+        rt.core().paint.text_quads.or_init().cached_pages(text_node_id, 0),
         Some(live_lcd_pages.as_slice()),
         "live ClearType cached pages must remain untouched across scaled repaints"
     );
@@ -655,12 +657,12 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
     // mask drops clear `isolated_text_quads` and pooled scratch.
     rt.core_mut().trim_unused();
     assert!(
-        rt.core().paint.isolated_text_quads.len() > 0,
+        rt.core().paint.isolated_text_quads.or_init().len() > 0,
         "trim_unused keeps mounted seen isolated_text_quads warm"
     );
     rt.rest();
     assert_eq!(
-        rt.core().paint.isolated_text_quads.len(),
+        rt.core().paint.isolated_text_quads.or_init().len(),
         0,
         "idle rest() must clear isolated_text_quads"
     );
@@ -668,10 +670,10 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
     let _ = rt
         .paint_rect_at_scale([0.0, 0.0, 200.0, 100.0], 2.0)
         .expect("re-warm isolated_text_quads");
-    assert!(rt.core().paint.isolated_text_quads.len() > 0);
+    assert!(rt.core().paint.isolated_text_quads.or_init().len() > 0);
     rt.core_mut().drop_hidden_masks();
     assert_eq!(
-        rt.core().paint.isolated_text_quads.len(),
+        rt.core().paint.isolated_text_quads.or_init().len(),
         0,
         "drop_hidden_masks() must clear isolated_text_quads"
     );
@@ -679,10 +681,10 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
     let _ = rt
         .paint_rect_at_scale([0.0, 0.0, 200.0, 100.0], 2.0)
         .expect("re-warm isolated_text_quads before release_hidden");
-    assert!(rt.core().paint.isolated_text_quads.len() > 0);
+    assert!(rt.core().paint.isolated_text_quads.or_init().len() > 0);
     rt.core_mut().paint.release_hidden();
     assert_eq!(
-        rt.core().paint.isolated_text_quads.len(),
+        rt.core().paint.isolated_text_quads.or_init().len(),
         0,
         "PaintState::release_hidden() must clear isolated_text_quads"
     );

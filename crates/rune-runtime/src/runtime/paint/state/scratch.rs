@@ -118,11 +118,6 @@ impl PaintState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn scale_settling(&self) -> bool {
-        self.scale_frame.is_some() || self.pixel_snap.easing()
-    }
-
-    #[inline]
     #[doc(hidden)] pub fn seen(&self) -> &BitVec {
         &self.seen
     }
@@ -130,69 +125,6 @@ impl PaintState {
     #[inline]
     #[doc(hidden)] pub fn was_seen(&self, i: usize, default: bool) -> bool {
         self.seen.get(i).copied().unwrap_or(default)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) {
-        if !self.static_scales.is_empty() {
-            self.static_scales.retain(|id, _| scene.contains(*id));
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) {
-        self.static_scales.insert(id, ScaleSettle::Still(target));
-    }
-
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline]
-    #[doc(hidden)] pub fn tracks_static_scale(&self, id: NodeId) -> bool {
-        self.static_scales.contains_key(&id)
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn prune_caches(
-        &mut self,
-        has_cache: bool,
-        scene: &Scene,
-        resident_caches: &mut std::collections::HashMap<u64, u64>,
-    ) {
-        if !has_cache {
-            if !self.node_caches.is_empty() { self.node_caches.clear(); }
-            if !resident_caches.is_empty() { resident_caches.clear(); }
-        } else {
-            if !self.node_caches.is_empty() {
-                self.node_caches.retain(|id, _| scene.contains(*id));
-            }
-            if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
-            }
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn begin_frame(&mut self) {
-        self.keep.frame += 1;
-        self.drawn_rect_wrote = false;
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
-        self.keep.moved.extend(ids);
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn note_cycle_other_deadline(&mut self) {
-        self.keep.cycles.other_deadline();
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn take_cycle_check_clock(&mut self) -> Option<f64> {
-        self.keep.cycles.check_clock.take()
-    }
-
-    #[doc(hidden)] pub fn take_cycle_check_t(&mut self) -> Option<f64> {
-        self.keep.cycles.check_t.take()
     }
 
     #[inline]
@@ -312,15 +244,8 @@ impl PaintState {
         self.quads_copied
     }
 
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[inline]
-    #[doc(hidden)] pub fn text_quad_count(&self) -> usize {
-        self.text_quads.len()
-    }
 }
-// When `retained-paint` is disabled, `paint/keep/stub.rs` (outside this file fence) still owns
-// its own `EPOCH` counter; callers stay on `paint_keep::{next_epoch, current_epoch}` until the
-// paint crate extraction unifies them.
+// Shared monotonic commit epoch counter re-exported by both `paint::keep` and `paint::keep/stub`.
 static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
 /// A new commit epoch for a node built from its element.

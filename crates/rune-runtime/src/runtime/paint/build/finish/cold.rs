@@ -211,7 +211,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     self.paint.srgb_blend,
                 );
             }
-            self.paint.keep.cycles.drop_slot_for(i);
+            self.paint.keep.or_insert().cycles.drop_slot_for(i);
         }
         if let Some(matrix) = eff_color_matrix {
             if self.paint.is_snapshot() {
@@ -223,7 +223,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     self.paint.srgb_blend,
                 );
             }
-            self.paint.keep.cycles.drop_slot_for(i);
+            self.paint.keep.or_insert().cycles.drop_slot_for(i);
         }
     }
 

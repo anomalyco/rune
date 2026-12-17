@@ -637,10 +637,10 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             &mut self.paint.element_shaders,
             &mut self.paint.layer_masks,
         );
-        self.paint.keep.cycles.bump_paint();
+        self.paint.keep.or_insert().cycles.bump_paint();
         self.paint.fast.invalidate_upload_prefix();
         if bridge.shifts.fingerprint() != prev_fp {
-            self.paint.keep.cycles.mark_retained_conflict();
+            self.paint.keep.or_insert().cycles.mark_retained_conflict();
         }
         self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
         true
@@ -661,7 +661,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             {
                 let needs_build = self.has_post_composite_overlays()
                     || self.paint.has_untracked_recomposite_effects()
-                    || self.paint.pixel_snap.easing();
+                    || self.paint.pixel_snap.get().is_some_and(|snap| snap.easing());
                 if !needs_build && self.recomposite_retained_frame_into_instances(&mut bridge, &frame) {
                     let pos = self.pointer.pos;
                     self.paint.present = Some(bridge);
@@ -669,7 +669,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
                     if let Some((x, y)) = pos { self.refresh_hover_for_build(x, y); }
                 } else {
                     self.paint.present = Some(bridge);
-                    if !needs_build { self.paint.keep.off_once = true; }
+                    if !needs_build { self.paint.keep.or_insert().off_once = true; }
                     self.build();
                 }
                 return self.paint.present.as_deref().is_some_and(PresentBridge::is_animating);
@@ -686,7 +686,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     fn sync_retained_present_for_upload_impl(&mut self) -> bool {
         if self.has_post_composite_overlays()
             || self.commit.relayout
-            || self.paint.pixel_snap.easing()
+            || self.paint.pixel_snap.get().is_some_and(|snap| snap.easing())
         {
             return false;
         }
@@ -703,9 +703,9 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {
-                self.paint.keep.retained.preserve_scroll_on_next_commit = true;
+                self.paint.keep.or_insert().retained.preserve_scroll_on_next_commit = true;
                 self.paint.present = Some(bridge);
-                if !host_effects { self.paint.keep.off_once = true; }
+                if !host_effects { self.paint.keep.or_insert().off_once = true; }
                 self.build();
                 return true;
             }

@@ -79,7 +79,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             || self.paint.is_lifted_anchor(i)
             || self
                 .paint
-                .keep
+                .keep.or_init()
                 .recs
                 .get(i)
                 .is_none_or(|r| r.capture_slot() != 0)
@@ -166,7 +166,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             }
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) =
-                self.paint.keep.leaf_splice_info(i)
+                self.paint.keep.or_init().leaf_splice_info(i)
             else {
                 ok = false;
                 break;
@@ -250,7 +250,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             if (has_loops
                 && self
                     .paint
-                    .keep
+                    .keep.or_init()
                     .cycles
                     .shape_conflicts_with_step_slots(i, abs_start, abs_end))
                 || self.scene.get(n.id, P_TRIM) != slot.emit.trim
@@ -306,17 +306,17 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     || (old_len == 0 && out_of_preorder)
                     || self
                         .paint
-                        .keep
+                        .keep.or_init()
                         .cycles
                         .shape_conflicts_with_step_slots(i, abs_start, abs_end)
                 {
                     ok = false;
                     break;
                 }
-                let splits_dot_cycle = self.paint.keep.dot_cycles.iter().any(|kd| {
+                let splits_dot_cycle = self.paint.keep.or_init().dot_cycles.iter().any(|kd| {
                     if self
                         .paint
-                        .keep
+                        .keep.or_init()
                         .recs
                         .get(kd.node)
                         .is_none_or(|r| r.capture_slot() != 0)
@@ -501,7 +501,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
                     }
                     {
-                        let k = &mut self.paint.keep;
+                        let k = self.paint.keep.or_insert();
                         for kd in &mut k.dot_cycles {
                             if k.recs.get(kd.node).is_none_or(|r| r.capture_slot() != 0) {
                                 continue;
@@ -527,8 +527,8 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     }
                     if delta > 0 {
                         let d = delta as usize;
-                        self.paint.keep.cycles.shift_after(p.abs_end, d);
-                        if let Some(cp) = self.paint.keep.cycles.caret_pulse.as_mut() {
+                        self.paint.keep.or_insert().cycles.shift_after(p.abs_end, d);
+                        if let Some(cp) = self.paint.keep.or_insert().cycles.caret_pulse.as_mut() {
                             for (idx, _) in &mut cp.rects {
                                 if *idx >= p.abs_end {
                                     *idx += d;
@@ -558,7 +558,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 }
                 if delta != 0 && old_len > 0 {
                     let be = p.base_end as u32;
-                    let k = &mut self.paint.keep;
+                    let k = self.paint.keep.or_insert();
                     for rec in k.recs.iter_mut() {
                         if rec.capture_slot() != 0 {
                             continue;
@@ -622,9 +622,9 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
         if has_loops && !any_neg_delta {
-            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.or_insert().cycles.bump_paint();
         } else {
-            self.paint.keep.cycles.begin(self.commit.commits);
+            self.paint.keep.or_insert().cycles.begin(self.commit.commits);
         }
         self.finish_upload_prefix_splice(
             (pre_paint, pre_len),
@@ -636,8 +636,8 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         if pass == SplicePass::PassiveFrame {
             let total = self.tree.nodes.len();
             let misses = patches.len().min(total);
-            self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;
-            self.paint.keep.frame_misses = misses.min(u32::MAX as usize) as u32;
+            self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
+            self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;
         }
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;

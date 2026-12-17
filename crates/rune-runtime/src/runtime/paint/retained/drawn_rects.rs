@@ -117,7 +117,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
         } else {
             frame.dpi_scale.max(1e-3)
         };
-        for group in self.paint.keep.retained.drawn_rect_groups() {
+        for group in self.paint.keep.or_init().retained.drawn_rect_groups() {
             let Some(sample) = frame.layer(group.layer_id) else {
                 continue;
             };
@@ -134,7 +134,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
                     (dx_pt, dy_pt)
                 }
             };
-            for (base, live) in self.paint.keep.retained.drawn_rect_slice(group) {
+            for (base, live) in self.paint.keep.or_init().retained.drawn_rect_slice(group) {
                 if !live.source.has_active_subscribers() {
                     live.store_quiet([base[0] + dx, base[1] + dy, base[2], base[3]]);
                 }
@@ -148,7 +148,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     #[inline]
     fn sync_captured_drawn_rects_latest(&self) {
         if !rune_core::render_used::retained_layer_used()
-            || self.paint.keep.retained.drawn_rect_groups().is_empty()
+            || self.paint.keep.or_init().retained.drawn_rect_groups().is_empty()
         {
             return;
         }
@@ -166,7 +166,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// retained layer still has zero visual `El::live_*` subscribers across all windows.
     #[inline]
     fn captured_drawn_rects_unsubscribed(&self) -> bool {
-        self.paint.keep.retained.all_drawn_rects_unsubscribed()
+        self.paint.keep.or_init().retained.all_drawn_rects_unsubscribed()
     }
 
     fn capture_retained_drawn_rects(
@@ -234,7 +234,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
             }
         }
         if !entries.is_empty() {
-            self.paint.keep.retained.push_drawn_rect_group(
+            self.paint.keep.or_insert().retained.push_drawn_rect_group(
                 cap.spec.id,
                 base_scroll_offset,
                 entries,

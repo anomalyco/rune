@@ -327,7 +327,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
                     self.paint.drawn[i] = [0.0; 4];
                 }
                 if pass.can_cull_subtrees {
-                    pos = subtree_end_fast(&self.tree.nodes, &self.paint.keep.recs, i);
+                    pos = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
                     continue;
                 }
                 if has_children {

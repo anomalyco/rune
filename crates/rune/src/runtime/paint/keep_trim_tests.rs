@@ -2,6 +2,8 @@
 //! `swap_twin` capacity isolation, `trim_unused` / `rest` twin shrinking (including retained
 //! keep slots), `PAINT_GAUGE` (`retained_bytes`) accounting, and full reuse/scroll-shift parity.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, Pixels, Runtime, ScrollSpec, SurfaceFit,
@@ -329,8 +331,8 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     rt.frame(dt);
-    let peak_recs_cap = rt.core().paint.keep.recs.capacity();
-    let peak_bytes = rt.core().paint.keep.retained_bytes();
+    let peak_recs_cap = rt.core().paint.keep.or_init().recs.capacity();
+    let peak_bytes = rt.core().paint.keep.or_init().retained_bytes();
     assert!(peak_recs_cap >= 1_600, "expected >= 1600 peak nodes, got {peak_recs_cap}");
 
     // Drop to a compact view and run two frames so both ping-pong twins see the smaller tree.
@@ -343,7 +345,7 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
 
     let live_nodes = rt.core().tree.nodes.len();
     let expected_cap = live_nodes.saturating_add(live_nodes / 2).max(64);
-    let k = &rt.core().paint.keep;
+    let k = rt.core().paint.keep.or_init();
     assert!(
         k.recs.capacity() <= expected_cap,
         "recs.capacity {} exceeded 1.5x live ({expected_cap})",
@@ -385,9 +387,9 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
     rt.frame(dt);
     assert_eq!(rt.paint_keep_mismatches(), 0);
     assert!(
-        rt.core().paint.keep.last_kept > 0,
+        rt.core().paint.keep.or_init().last_kept > 0,
         "first post-trim paint frame must hit PaintKeep reuse, got {}",
-        rt.core().paint.keep.last_kept
+        rt.core().paint.keep.or_init().last_kept
     );
     let kept_inst = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
     let kept_hits = rt.core().hit.hits.clone();
@@ -398,15 +400,15 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
 
     rt.frame(dt);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert!(rt.core().paint.keep.recs.capacity() <= expected_cap * 2);
-    assert!(rt.core().paint.keep.prev.capacity() <= expected_cap * 2);
-    assert!(rt.core().paint.keep.recs.capacity() < peak_recs_cap / 4);
-    assert!(rt.core().paint.keep.prev.capacity() < peak_recs_cap / 4);
+    assert!(rt.core().paint.keep.or_init().recs.capacity() <= expected_cap * 2);
+    assert!(rt.core().paint.keep.or_init().prev.capacity() <= expected_cap * 2);
+    assert!(rt.core().paint.keep.or_init().recs.capacity() < peak_recs_cap / 4);
+    assert!(rt.core().paint.keep.or_init().prev.capacity() < peak_recs_cap / 4);
 
     // Idle `rest()` drops cleared previous-frame twins down to <= 64 / 0.
     rt.rest();
-    assert!(rt.core().paint.keep.prev.capacity() <= 64);
-    assert_eq!(rt.core().paint.keep.retained.twin_capacities()[1].1, 0);
+    assert!(rt.core().paint.keep.or_init().prev.capacity() <= 64);
+    assert_eq!(rt.core().paint.keep.or_init().retained.twin_capacities()[1].1, 0);
 }
 
 #[test]
@@ -478,7 +480,7 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
 
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let dt = 1.0 / 60.0;
     for r in [&mut strict, &mut copy, &mut fresh] {
@@ -507,10 +509,10 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_eq!(strict.paint_keep_mismatches(), 0, "unshifted step {step}");
-        assert!(copy.core().paint.keep.last_kept >= 20, "unshifted step {step} must copy clean rows");
+        assert!(copy.core().paint.keep.or_init().last_kept >= 20, "unshifted step {step} must copy clean rows");
         assert_parity(&copy, &fresh, &format!("unshifted-{step}"));
     }
 
@@ -525,17 +527,17 @@ fn packed_paint_rec_preserves_clips_transforms_dot_cycles_and_scroll_shift_parit
         }
         strict.frame(dt);
         copy.frame(dt);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(dt);
         assert_eq!(strict.paint_keep_mismatches(), 0, "scroll step {step}");
-        if copy.core().paint.keep.last_kept > 0 {
+        if copy.core().paint.keep.or_init().last_kept > 0 {
             saw_shifted_keep = true;
         }
         #[cfg(debug_assertions)]
         if strict
             .core()
             .paint
-            .keep
+            .keep.or_init()
             .verify_shift
             .iter()
             .flatten()
@@ -646,20 +648,20 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     assert!(rt.core().tree.nodes.len() >= 6_000, "expected >= 6,000 nodes");
     assert!(!rt.core().track_marks);
     assert_eq!(rt.core().marks.capacity(), 0, "marks stay lazy (0 cap) when track_marks is off");
-    assert_eq!(rt.core().paint.keep.marks.capacity(), 0);
+    assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0);
 
     // Artificially inflate hit twins to simulate a post-spike peak before resting.
     rt.core_mut().hit.hits.reserve_exact(12_000);
     rt.core_mut().hit.wheel_hits.reserve_exact(12_000);
-    rt.core_mut().paint.keep.hits.reserve_exact(12_000);
-    rt.core_mut().paint.keep.wheel.reserve_exact(12_000);
+    rt.core_mut().paint.keep.or_insert().hits.reserve_exact(12_000);
+    rt.core_mut().paint.keep.or_insert().wheel.reserve_exact(12_000);
     rt.rest();
     assert!(rt.core().hit.hits.capacity() <= 256, "got {}", rt.core().hit.hits.capacity());
     assert!(rt.core().hit.wheel_hits.capacity() <= 64, "got {}", rt.core().hit.wheel_hits.capacity());
-    assert!(rt.core().paint.keep.hits.capacity() <= 64, "got {}", rt.core().paint.keep.hits.capacity());
-    assert!(rt.core().paint.keep.wheel.capacity() <= 32, "got {}", rt.core().paint.keep.wheel.capacity());
+    assert!(rt.core().paint.keep.or_init().hits.capacity() <= 64, "got {}", rt.core().paint.keep.or_init().hits.capacity());
+    assert!(rt.core().paint.keep.or_init().wheel.capacity() <= 32, "got {}", rt.core().paint.keep.or_init().wheel.capacity());
     assert_eq!(rt.core().marks.capacity(), 0);
-    assert_eq!(rt.core().paint.keep.marks.capacity(), 0);
+    assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0);
 
     // Turning track_marks on populates marks; disabling -> rest() without an intervening frame ->
     // re-enabling invalidates PaintKeep so kept copies never drop mark 7.
@@ -672,7 +674,7 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     rt.core_mut().track_marks = false;
     rt.rest();
     assert_eq!(rt.core().marks.capacity(), 0, "marks freed on rest once track_marks turns off");
-    assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed on rest");
+    assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0, "PaintKeep::marks freed on rest");
 
     rt.core_mut().track_marks = true;
     rt.set_paint_keep_copies(true);
@@ -685,7 +687,7 @@ fn hit_state_and_paint_keep_rest_shrink_hit_twins_to_live_hits_and_keep_unused_m
     rt.frame(1.0 / 60.0);
     rt.rest();
     assert_eq!(rt.core().marks.capacity(), 0, "marks freed once track_marks turns off");
-    assert_eq!(rt.core().paint.keep.marks.capacity(), 0, "PaintKeep::marks freed once track_marks turns off");
+    assert_eq!(rt.core().paint.keep.or_init().marks.capacity(), 0, "PaintKeep::marks freed once track_marks turns off");
 }
 
 #[test]
@@ -740,7 +742,7 @@ fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetr
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt.core_mut().instances.reserve_exact(16_000);
-    rt.core_mut().paint.keep.instances.reserve_exact(16_000);
+    rt.core_mut().paint.keep.or_insert().instances.reserve_exact(16_000);
 
     let live_inst = rt.core().instances.len();
     #[cfg(not(target_arch = "wasm32"))]
@@ -753,9 +755,9 @@ fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetr
             rt.core().instances.capacity()
         );
         assert!(
-            rt.core().paint.keep.instances.capacity() <= target_active,
+            rt.core().paint.keep.or_init().instances.capacity() <= target_active,
             "active trim must shrink PaintKeep::instances to <= 1.125x ({target_active}), got {}",
-            rt.core().paint.keep.instances.capacity()
+            rt.core().paint.keep.or_init().instances.capacity()
         );
     }
 
@@ -767,9 +769,9 @@ fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetr
         rt.core().instances.capacity()
     );
     assert!(
-        rt.core().paint.keep.instances.capacity() <= 64,
+        rt.core().paint.keep.or_init().instances.capacity() <= 64,
         "idle rest must drop cleared PaintKeep::instances to <= 64, got {}",
-        rt.core().paint.keep.instances.capacity()
+        rt.core().paint.keep.or_init().instances.capacity()
     );
 
     // 3. Bitpacked scan_flags & inh_clips are accurately accounted in PaintKeep::retained_bytes.
@@ -832,7 +834,7 @@ fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
     let mut copy = Runtime::new(State { tick: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
     let mut fresh = Runtime::new(State { tick: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
     copy.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for r in [&mut copy, &mut fresh] {
         r.frame(0.0);
         r.frame(1.0 / 60.0);
@@ -840,10 +842,10 @@ fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
 
     // Non-committing frame reuses cached SCAN_FITS via fits_stamp without losing cleanliness.
     copy.frame(1.0 / 60.0);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(1.0 / 60.0);
     assert_eq!(copy.paint_keep_mismatches(), 0);
-    assert!(copy.core().paint.keep.fits_stamp.is_some());
+    assert!(copy.core().paint.keep.or_init().fits_stamp.is_some());
     assert_eq!(
         bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
         bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
@@ -854,10 +856,10 @@ fn bitpacked_scan_flags_preserve_fits_stamp_and_match_fresh_paint() {
         copy.update(|s, _| s.tick = step);
         fresh.update(|s, _| s.tick = step);
         copy.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(copy.paint_keep_mismatches(), 0, "step {step}");
-        assert!(copy.core().paint.keep.last_kept > 0, "step {step} must copy clean sibling");
+        assert!(copy.core().paint.keep.or_init().last_kept > 0, "step {step} must copy clean sibling");
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
             bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),

@@ -3,6 +3,7 @@
 //! dead-strip the media paint and GPU surface pipeline under LTO.
 
 use std::sync::Arc;
+use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
 
@@ -71,7 +72,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
         match wait {
             Some(wait) if pulled.active && wait > crate::native_surface::WAKE_MIN => {
                 let wake = ctx.clock + wait;
-                ctx.paint.keep.cycles.other_deadline();
+                ctx.paint.keep.or_insert().cycles.other_deadline();
                 ctx.motion
                     .arm_loop_wake(wake, args.now + wait * ctx.time_scale as f64);
             }
@@ -124,7 +125,7 @@ fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
         match wait {
             Some(wait) if pulled.active && wait > crate::native_surface::WAKE_MIN => {
                 let wake = rt.clock + wait;
-                rt.paint.keep.cycles.other_deadline();
+                rt.paint.keep.or_insert().cycles.other_deadline();
                 rt.motion
                     .arm_loop_wake(wake, now + wait * rt.time_scale as f64);
             }

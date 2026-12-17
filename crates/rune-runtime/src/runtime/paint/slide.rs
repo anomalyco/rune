@@ -11,6 +11,7 @@
 //! returns `Err` so the host runs an ordinary frame.
 
 use std::ops::Range;
+use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
 
@@ -346,7 +347,7 @@ impl paint_state::PaintState {
 
     /// Paint reached node `i`: a window whose subtree it has passed is complete.
     #[doc(hidden)] pub fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32) {
-        let c = &mut self.keep.cycles;
+        let c = &mut self.keep.or_insert().cycles;
         c.opened = (i, instances_len);
         // A subtree paints in one run, in tree order or the layers' (`update_layer_paint_order`),
         // as long as nothing in it is lifted or raised out to paint later.
@@ -380,7 +381,7 @@ impl paint_state::PaintState {
         let ow = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let ow = [ow.x, ow.y];
         let here = Anchor { node: n.id, rect, offset: ow, k, s, size: [grid(n.local.w, s), grid(n.local.h, s)], y: [r[1], r[3]] };
-        let c = &mut self.keep.cycles;
+        let c = &mut self.keep.or_insert().cycles;
         let kept = c.anchors.iter().copied().find(|a| a.node == here.node && (a.k, a.s, a.size, a.y) == (here.k, here.s, here.size, here.y)
             && { let p = pose_rect(a, ow); [0, 2].iter().all(|&e| (p[e] - exact[e]).abs() <= 1.0 / 64.0 + 1e-4) });
         let a = kept.unwrap_or(here);
@@ -413,7 +414,7 @@ impl paint_state::PaintState {
         let vp = [0.0, 0.0, viewport.0 * s, viewport.1 * s];
         let (counter, end, f) = match self.slide_fits(nodes, motion, scene, instances_len, root_inh, i, r, outer[0], vp) {
             Ok(fits) => fits,
-            Err(why) => { self.keep.cycles.missed = Some(why); return; }
+            Err(why) => { self.keep.or_insert().cycles.missed = Some(why); return; }
         };
         let n = &nodes[i];
         let off = |j: usize| scene.get(nodes[j].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
@@ -440,8 +441,8 @@ impl paint_state::PaintState {
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         let counter_has_rewind_target = nodes[counter..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
         // Posed from its anchor (`slide_anchor`, this paint's), else from this paint's own rect.
-        let (rect, offset, y) = match self.keep.cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
-        let c = &mut self.keep.cycles;
+        let (rect, offset, y) = match self.keep.or_init().cycles.anchor { Some((j, a)) if j == i => (a.rect, a.offset, a.y), _ => (rect, [ow.x, ow.y], [r[1], r[3]]) };
+        let c = &mut self.keep.or_insert().cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
         let slide = Slide {
@@ -498,7 +499,7 @@ impl paint_state::PaintState {
         clip: [f32; 4],
         vp: [f32; 4],
     ) -> Result<(usize, usize, [f32; 4]), &'static str> {
-        let c = &self.keep.cycles;
+        let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }
@@ -538,9 +539,9 @@ impl paint_state::PaintState {
 
     /// The open window's subtree is painted: its instances, and what each node under it showed.
     #[doc(hidden)] pub fn close_slide(&mut self, len: usize, s: f32) {
-        let Some(k) = self.keep.cycles.open.take() else { return };
+        let Some(k) = self.keep.or_insert().cycles.open.take() else { return };
         let (drawn, seen) = (&self.drawn, &self.seen);
-        let c = &mut self.keep.cycles;
+        let c = &mut self.keep.or_insert().cycles;
         let sl = &mut c.slides[k];
         sl.instances.end = len;
         let shown_start = c.slide_shown.len();
@@ -610,13 +611,13 @@ impl paint_state::PaintState {
             let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
             Ok([x * n.local.w, y * n.local.h])
         };
-        let count = self.keep.cycles.slides.len();
-        self.keep.cycles.slide_poses.clear();
+        let count = self.keep.or_init().cycles.slides.len();
+        self.keep.or_insert().cycles.slide_poses.clear();
         for k in 0..count {
             if !self.slide_checked(k, instances) {
                 return Err("a slide drew otherwise");
             }
-            let c = &self.keep.cycles;
+            let c = &self.keep.or_init().cycles;
             let sl = &c.slides[k];
             let pose = match sl.kind {
                 SlideKind::Counter { counter, net, counter_has_rewind_target, .. } => {
@@ -640,14 +641,14 @@ impl paint_state::PaintState {
                     SlidePose::Marquee { target_snap, ow_x: ow[0] }
                 }
             };
-            self.keep.cycles.slide_poses.push(pose);
+            self.keep.or_insert().cycles.slide_poses.push(pose);
         }
         Ok(())
     }
 
     /// Slide `k`'s instances are what its record says: verified once per paint.
     fn slide_checked(&mut self, k: usize, instances: &[Instance]) -> bool {
-        let c = &self.keep.cycles;
+        let c = &self.keep.or_init().cycles;
         let sl = &c.slides[k];
         if let Some(ok) = sl.checked { return ok; }
         let range = sl.instances.clone();
@@ -663,13 +664,13 @@ impl paint_state::PaintState {
                 marquee::checked(sl, &instances[range], &c.slide_glyphs[sl.glyphs.clone()], fade_exact, fade_text)
             }
         };
-        self.keep.cycles.slides[k].checked = Some(ok);
+        self.keep.or_insert().cycles.slides[k].checked = Some(ok);
         ok
     }
 
     /// Writes each slide's computed pose into `predicted` for `RUNE_LOOP_CHECK=1`.
     #[doc(hidden)] pub fn predict_slides(&self, predicted: &mut [Instance]) {
-        let c = &self.keep.cycles;
+        let c = &self.keep.or_init().cycles;
         for (sl, &pose) in c.slides.iter().zip(&c.slide_poses) {
             match (pose, &sl.kind) {
                 (SlidePose::Counter { clip, fade, .. }, SlideKind::Counter { .. }) => {
@@ -701,7 +702,7 @@ impl paint_state::PaintState {
         patched: &mut Vec<u32>,
         scene_offset_current: bool,
     ) {
-        let keep = &mut self.keep;
+        let keep = self.keep.or_insert();
         let drawn = &mut self.drawn;
         let inh_scratch = &self.inh_scratch;
         let seen = &self.seen;

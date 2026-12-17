@@ -5,6 +5,7 @@
 //! register spills, machine-code size, and unwind tables while keeping the steady-state fast path
 //! dense in the instruction cache.
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::paint::inh::quantize_px_f64;
 
 #[derive(Clone, Copy)]
@@ -115,11 +116,15 @@ impl NodeLoopSample {
     if let Some(target) = p_scale_target {
         paint
             .static_scales
+            .or_insert()
             .insert(node_id, ScaleSettle::Still(target));
         false
-    } else if tracked_scale != 1.0 || has_live_scale || paint.static_scales.contains_key(&node_id) {
+    } else if tracked_scale != 1.0
+        || has_live_scale
+        || paint.static_scales.get().is_some_and(|scales| scales.contains_key(&node_id))
+    {
         pose::step_static_scale(
-            &mut paint.static_scales,
+            paint.static_scales.or_insert(),
             &mut paint.scale_frame,
             node_id,
             tracked_scale,

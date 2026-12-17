@@ -9,6 +9,8 @@
 //!    instantaneous release, outer clip/viewport/soft-fade/rounded-corner crossings, offscreen
 //!    siblings, and child with concurrent own hover/opacity/offset spring while sibling cards reuse.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::Instance;
 use crate::text::outline::Support;
 use crate::{Color, Cx, El, Env, FontSmoothing, Runtime, Spring, TextStyle, col, el, row, text};
@@ -50,7 +52,7 @@ pub(super) fn make_triple<S: Clone + 'static>(
 pub(super) fn step_triple<S: 'static>(rts: &mut [Runtime<S>; 3], dt: f64) -> bool {
     rts[0].frame(dt);
     let moving = rts[1].frame(dt);
-    rts[2].paint.keep.off_once = true;
+    rts[2].paint.keep.or_insert().off_once = true;
     rts[2].frame(dt);
     moving
 }
@@ -215,7 +217,7 @@ fn suite1_horizontal_spring_panel_slide_markdown_parity_and_picking() {
         }
         assert!(picked, "scale={scale}: mid-flight click did not execute");
         assert!(
-            rts[1].paint.keep.stats.shifted_hits > 0,
+            rts[1].paint.keep.or_init().stats.shifted_hits > 0,
             "scale={scale}: expected shifted_hits > 0 during 62-frame horizontal spring slide"
         );
     }
@@ -280,7 +282,7 @@ fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
             false,
         );
         for step in 1..=8 {
-            let before = rts[1].paint.keep.stats.shifted_hits;
+            let before = rts[1].paint.keep.or_init().stats.shifted_hits;
             for r in &mut rts {
                 r.update(|s, _| s.left_w += 8.0);
             }
@@ -288,7 +290,7 @@ fn suite2_motion_snaps_and_discrete_splitter_integer_steps() {
             let label = format!("suite2-discrete scale={scale} step={step}");
             assert_triple_parity(&rts, &label);
             assert!(
-                rts[1].paint.keep.stats.shifted_hits > before,
+                rts[1].paint.keep.or_init().stats.shifted_hits > before,
                 "{label}: every discrete integer splitter step must reuse via shifted_hits"
             );
         }
@@ -370,9 +372,9 @@ fn suite3_gliding_snap_parent_retention_past_keep_120_and_reverse_retarget() {
         step_triple(&mut rts, 1.0 / 120.0);
         assert_triple_parity(&rts, &format!("suite3-forward step={step}"));
     }
-    assert!(rts[1].paint.keep.stats.shifted_hits > 0, "suite3: expected layout-shift reuse past 140 frames");
+    assert!(rts[1].paint.keep.or_init().stats.shifted_hits > 0, "suite3: expected layout-shift reuse past 140 frames");
     assert!(
-        rts[1].paint.pixel_snap.node_gliding(parent_id),
+        rts[1].paint.pixel_snap.or_init().node_gliding(parent_id),
         "suite3: gliding snap_parent must remain alive past KEEP=120 frames"
     );
 
@@ -435,7 +437,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
     let mut frac_steps = 0usize;
     for step in 1..=25 {
         let prev_x = atlas_rts[1].paint.drawn[text_idx][0];
-        let before_hits = atlas_rts[1].paint.keep.stats.shifted_hits;
+        let before_hits = atlas_rts[1].paint.keep.or_init().stats.shifted_hits;
         step_triple(&mut atlas_rts, 1.0 / 60.0);
         let label = format!("suite4a-atlas step={step}");
         assert_triple_parity(&atlas_rts, &label);
@@ -443,7 +445,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
         if ddx != ddx.trunc() {
             frac_steps += 1;
             assert_eq!(
-                atlas_rts[1].paint.keep.stats.shifted_hits, before_hits,
+                atlas_rts[1].paint.keep.or_init().stats.shifted_hits, before_hits,
                 "{label}: fractional HAS_ATLAS_GLYPH step must fail closed (shifted_hits delta == 0)"
             );
         }
@@ -491,7 +493,7 @@ fn suite4_fail_closed_subpixel_atlas_and_fractional_target() {
         assert_triple_parity(&frac_rts, &format!("suite4b-frac step={step}"));
     }
     assert_eq!(
-        frac_rts[1].paint.keep.stats.shifted_hits, 0,
+        frac_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
         "suite4b: fractional 300.0 -> 300.37 pt width change must fail closed with 0 shifted_hits"
     );
 }
@@ -528,7 +530,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     assert_triple_parity(&oc_rts, "suite4-offcenter-snap-parent");
     assert_eq!(oc_rts[1].instances.last().unwrap().rect[2], 40.0, "off-center 40 px child must repaint at 40 px width");
     assert_eq!(
-        oc_rts[1].paint.keep.stats.shifted_hits, 0,
+        oc_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
         "child moving relative to stationary framing parent must fail closed with 0 shifted_hits"
     );
 
@@ -567,7 +569,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     assert_triple_parity(&pr_rts, "suite4-press-down");
 
     // Release pointer AND shift by +8 pt in the same frame: must fail closed (no stale red fill).
-    let hits_before_release = pr_rts[1].paint.keep.stats.shifted_hits;
+    let hits_before_release = pr_rts[1].paint.keep.or_init().stats.shifted_hits;
     for rt in &mut pr_rts {
         rt.pointer_up(cx, cy);
         rt.update(|s, _| s.shift_x += 8.0);
@@ -575,7 +577,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     step_triple(&mut pr_rts, 1.0 / 60.0);
     assert_triple_parity(&pr_rts, "suite4-press-release-shift");
     assert_eq!(
-        pr_rts[1].paint.keep.stats.shifted_hits, hits_before_release,
+        pr_rts[1].paint.keep.or_init().stats.shifted_hits, hits_before_release,
         "instantaneous press_fill release while shifting must fail closed (shifted_hits delta == 0)"
     );
 
@@ -586,7 +588,7 @@ fn suite4_fail_closed_offcenter_snap_parent_and_press_fill_release() {
     step_triple(&mut pr_rts, 1.0 / 60.0);
     assert_triple_parity(&pr_rts, "suite4-post-release-shift");
     assert!(
-        pr_rts[1].paint.keep.stats.shifted_hits > hits_before_release,
+        pr_rts[1].paint.keep.or_init().stats.shifted_hits > hits_before_release,
         "unpressed shift after release must resume layout-shift reuse"
     );
 }
@@ -640,7 +642,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
         assert_triple_parity(&straddle_rts, &format!("suite4c-straddle step={step}"));
     }
     assert_eq!(
-        straddle_rts[1].paint.keep.stats.shifted_hits, 0,
+        straddle_rts[1].paint.keep.or_init().stats.shifted_hits, 0,
         "suite4c: card straddling outer clip/soft-fade/rounded corner must fail closed with 0 shifted_hits"
     );
 
@@ -779,7 +781,7 @@ fn suite4_fail_closed_clips_fades_rounded_offscreen_and_concurrent_child_spring(
         assert_triple_parity(&conc_rts, &format!("suite4e-concurrent step={step}"));
     }
     assert!(
-        conc_rts[1].paint.keep.stats.shifted_hits > 0,
+        conc_rts[1].paint.keep.or_init().stats.shifted_hits > 0,
         "suite4e: sibling cards must still reuse via layout_shift while anim-child runs its own spring"
     );
 }
@@ -819,7 +821,7 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
     step_triple(&mut rts, 1.0 / 60.0);
     assert_triple_parity(&rts, "suite4-1.5x-140pt-hit-right-edge");
     assert!(
-        rts[1].paint.keep.stats.shifted_hits > 0,
+        rts[1].paint.keep.or_init().stats.shifted_hits > 0,
         "1.5x 140pt button integer-pixel move (181px -> 193px) must reuse via layout_shift"
     );
     let btn_idx = node_idx(&rts[1], "btn-140");
@@ -933,7 +935,7 @@ fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
     }
 
     // 2. Resize settled `.growth(..)` virtual list: right-aligned badges shift horizontally via LayoutShift.
-    let hits_before = rts[1].paint.keep.stats.shifted_hits;
+    let hits_before = rts[1].paint.keep.or_init().stats.shifted_hits;
     for (step, w) in [(0, 1280.0), (1, 960.0)] {
         for r in &mut rts {
             r.set_viewport((w, 400.0), 2.0);
@@ -942,7 +944,7 @@ fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
         assert_triple_parity(&rts, &format!("virt-growth-resize step={step} w={w}"));
     }
     assert!(
-        rts[1].paint.keep.stats.shifted_hits > hits_before,
+        rts[1].paint.keep.or_init().stats.shifted_hits > hits_before,
         "settled .growth(..) virtual list resize must reuse horizontally shifted badges via LayoutShift"
     );
 

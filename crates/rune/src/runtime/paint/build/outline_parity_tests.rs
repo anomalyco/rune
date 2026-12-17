@@ -2,6 +2,8 @@
 //! `[1.0, 1.25, 1.5, 2.0]` exercising all cold-outlined paint, layer, primitive, and observer
 //! boundaries from #8077.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::color_matrix::ColorMatrix;
 use crate::render::Instance;
 use crate::{
@@ -238,7 +240,7 @@ fn outlined_paint_and_motion_preserve_bit_exact_instances_and_first_frame_observ
                         fresh: &mut Runtime<KitchenSinkState>,
                         dt: f64,
                         label: &str| {
-            fresh.core_mut().paint.keep.off_once = true;
+            fresh.core_mut().paint.keep.or_insert().off_once = true;
             strict.frame(dt);
             copy.frame(dt);
             fresh.frame(dt);

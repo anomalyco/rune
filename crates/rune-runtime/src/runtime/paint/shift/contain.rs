@@ -2,6 +2,7 @@
 //! `snap_layer` verification for `PaintKeep` horizontal integer-pixel rigid shift reuse.
 
 use crate::el::PaintContain;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::rect::intersect;
 
 use super::super::reclip::{inset_fade_safe, safe_with_old};
@@ -371,7 +372,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         && (pcold.snap_layer != old_entering_cold.snap_layer
             || pinh.scale_motion != ScaleMotion::Still
             || (sr.contain & CONTAIN_SELF) != 0
-            || !rt.paint.pixel_snap.layer_horizontal_shift_ok(pcold.snap_layer, ddx_px))
+            || !rt.paint.pixel_snap.or_init().layer_horizontal_shift_ok(pcold.snap_layer, ddx_px))
     {
         return None;
     }
@@ -517,7 +518,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     {
         return false;
     }
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let len = (k.end[i] as usize).saturating_sub(i);
     if len == 0 || o + len > k.drawn.len() || o + len > k.seen.len() {
         return false;

@@ -70,10 +70,10 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         &mut self,
         cap: &crate::present::OpenRetainedCapture,
     ) {
-        let Some(k) = self.paint.keep.cycles.open else {
+        let Some(k) = self.paint.keep.or_init().cycles.open else {
             return;
         };
-        let sl_window = self.paint.keep.cycles.slides[k].window;
+        let sl_window = self.paint.keep.or_init().cycles.slides[k].window;
         let inside_cap = if sl_window == cap.node_index {
             !cap.fixed_viewport_box
         } else {
@@ -89,7 +89,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
     /// same-fingerprint recomposition (`SetTranslation`, `SetClip`, `SetOpacity`) invalidated the
     /// stationary `Direct` pose or tightened `outer_clip_px` onto the slide's instances.
     fn retained_slides_pose_valid(&self) -> bool {
-        let slides = &self.paint.keep.cycles.slides;
+        let slides = &self.paint.keep.or_init().cycles.slides;
         if slides.is_empty() || !self.paint.has_active_retained_layers() {
             return true;
         }
@@ -267,7 +267,7 @@ impl PaintCycleStepRetainedCoreExt for RuntimeCore {
         };
 
         let instances = &self.instances;
-        let cycles = &mut self.paint.keep.cycles;
+        let cycles = &mut self.paint.keep.or_insert().cycles;
         let mut ok = true;
         for s in &mut cycles.slots {
             ok &= CyclePaint::map_slot_kind(&mut s.kind, |at| map_for(s.node, at));

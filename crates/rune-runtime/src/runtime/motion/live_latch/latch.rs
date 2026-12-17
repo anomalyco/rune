@@ -164,7 +164,7 @@ impl timer_wake::FrameState {
                 }
                 if node_text_changed {
                     mutated = true;
-                    node.epoch = crate::runtime::paint_keep::next_epoch();
+                    node.epoch = crate::runtime::paint::state::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
                     }

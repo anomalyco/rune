@@ -19,14 +19,17 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     /// currently recorded `CyclePaint::slides` subtrees (always true when both are empty).
     #[inline]
     fn quiet_scene_and_moved_clean(&self) -> bool {
-        let slides = &self.paint.keep.cycles.slides;
+        let Some(keep) = self.paint.keep.get() else {
+            return self.scene.changed().is_empty();
+        };
+        let slides = &keep.cycles.slides;
         if slides.is_empty() {
-            return self.scene.changed().is_empty() && self.paint.keep.moved.is_empty();
+            return self.scene.changed().is_empty() && keep.moved.is_empty();
         }
         let nodes = &self.tree.nodes;
         let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
         self.scene.changed().iter().all(|p| only_slides(p.node))
-            && self.paint.keep.moved.iter().copied().all(only_slides)
+            && keep.moved.iter().copied().all(only_slides)
     }
 
     /// Whether the last completed paint pass recorded an in-place hard-blinking caret slot.
@@ -34,9 +37,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     fn has_hard_caret_slot(&self) -> bool {
         self.paint
             .keep
-            .cycles
-            .caret_pulse
-            .as_ref()
+            .get()
+            .and_then(|keep| keep.cycles.caret_pulse.as_ref())
             .is_some_and(CaretPulseSlot::is_hard)
     }
 
@@ -48,7 +50,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if !self.paint.fast.had_painted_loop {
             return false;
         }
-        let keep = &self.paint.keep.cycles;
+        let Some(paint_keep) = self.paint.keep.get() else {
+            return self.motion.loops_active();
+        };
+        let keep = &paint_keep.cycles;
         if self.motion.loops_active() || keep.dot_cycle_count > 0 {
             return true;
         }
@@ -72,7 +77,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     /// wake is pending; any real `Live::set` / active track immediately fails closed.
     #[inline]
     fn has_active_quiet_track_conflict(&self) -> bool {
-        let track_slots = &self.paint.keep.cycles.track_slots;
+        let track_slots = &self.paint.keep.or_init().cycles.track_slots;
         if track_slots.is_empty() {
             return false;
         }
@@ -92,13 +97,16 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     /// `CyclePaint::slides` subtrees (always true when empty).
     #[inline]
     fn quiet_moved_clean(&self) -> bool {
-        let slides = &self.paint.keep.cycles.slides;
+        let Some(keep) = self.paint.keep.get() else {
+            return true;
+        };
+        let slides = &keep.cycles.slides;
         if slides.is_empty() {
-            return self.paint.keep.moved.is_empty();
+            return keep.moved.is_empty();
         }
         let nodes = &self.tree.nodes;
         let only_slides = |id: NodeId| slides.iter().any(|sl| sl.owns_subtree_id(nodes, id));
-        self.paint.keep.moved.iter().copied().all(only_slides)
+        keep.moved.iter().copied().all(only_slides)
     }
 
     /// Whether any painted [`crate::render::ElementShaderDraw`] lacks a unique owning mounted
@@ -109,8 +117,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if draws.is_empty() {
             return false;
         }
-        let recs = &self.paint.keep.recs;
-        if !self.paint.keep.is_recording()
+        let recs = &self.paint.keep.or_init().recs;
+        if !self.paint.keep.or_init().is_recording()
             || self.paint.has_active_retained_layers()
             || recs.len() != self.tree.nodes.len()
         {
@@ -135,7 +143,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             }
             // In DFS pre-order, the highest-index node whose base-stream instance span contains
             // `layer_idx` is the exact innermost owner that emitted that layer marker.
-            let extras = &self.paint.keep.rec_extras;
+            let extras = &self.paint.keep.or_init().rec_extras;
             let Some(owner) = recs.iter().enumerate().rev().find_map(|(i, rec)| {
                 let inst = rec.inst(extras);
                 (rec.capture_slot() == 0 && inst[0] <= layer_idx && layer_idx < inst[1])
@@ -167,7 +175,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     /// retained-layer conflicts, no unrecorded hard-blink caret toggle due at `self.clock`, and
     /// every active slot intact and ready for in-place patching.
     fn quiet_loop_slots_eligible(&self) -> bool {
-        let keep = &self.paint.keep.cycles;
+        let Some(paint_keep) = self.paint.keep.get() else {
+            return false;
+        };
+        let keep = &paint_keep.cycles;
         let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
         let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
         if self.paint.is_snapshot()
@@ -274,7 +285,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         let wall = self.clock;
         let t = self.t;
-        let has_icons = !self.paint.keep.cycles.icons.is_empty();
+        let has_icons = !self.paint.keep.or_init().cycles.icons.is_empty();
         let has_caret_pulse = self.edit.caret_blink.is_pulsing();
         let rewind_active = self.motion.rewind_recording();
         // Validate every fallible pose and splice plan before mutating `self.instances` or any
@@ -303,7 +314,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
-        let mut patched = std::mem::take(&mut self.paint.keep.cycles.quiet_patched);
+        let mut patched = std::mem::take(&mut self.paint.keep.or_insert().cycles.quiet_patched);
         patched.clear();
         self.sample_cycle_slots_with(&mut patched, false);
         self.apply_rotations_with(&turns, &mut patched, false);
@@ -326,13 +337,13 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if let Some(sp) = shape_plan {
             self.apply_loop_shape_splices(sp);
         }
-        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+        for range in &self.paint.keep.or_init().cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);
         }
         if spliced_shape {
             // Advance `cycles.paint` so `Renderer::arm_cycle`'s `(paint, size)` cull cache never
             // reuses pre-splice geometry when a spliced shape moves into a cycle's dirty region.
-            self.paint.keep.cycles.bump_paint();
+            self.paint.keep.or_insert().cycles.bump_paint();
         }
         self.paint.icon_anim_wake = icon_wake;
         self.rearm_loop_wake(icon_wake);
@@ -348,9 +359,9 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         }
         rune_core::sort::sort_u32(&mut patched);
         patched.dedup();
-        if self.paint.keep.moved.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut self.paint.keep.moved, |a, b| a.0 < b.0);
-            self.paint.keep.moved.dedup();
+        if self.paint.keep.or_init().moved.len() > 1 {
+            rune_core::sort::small_sort_unstable_by(&mut self.paint.keep.or_insert().moved, |a, b| a.0 < b.0);
+            self.paint.keep.or_insert().moved.dedup();
         }
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
@@ -361,7 +372,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             self.sync_quiet_idle_upload_prefix(&patched, pre);
         }
         patched.clear();
-        self.paint.keep.cycles.quiet_patched = patched;
+        self.paint.keep.or_insert().cycles.quiet_patched = patched;
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         let mut sources = 0u16;
         if self.motion.loops_active() {

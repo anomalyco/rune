@@ -1,6 +1,8 @@
 //! Unit tests for quiet-frame focused-caret veto fix (hard blink) and quiet loop + pulsing caret
 //! + fixed-arity `El::shape_with_rev` co-splicing.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -380,10 +382,10 @@ fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
     assert!(checked.frame(0.0));
     assert!(checked.core().has_active_retained_layers());
     assert!(
-        !checked.core().paint.keep.cycles.retained_conflict,
+        !checked.core().paint.keep.or_init().cycles.retained_conflict,
         "stationary Direct retained Slide must not set retained_conflict"
     );
-    assert!(!checked.core().paint.keep.cycles.slides.is_empty());
+    assert!(!checked.core().paint.keep.or_init().cycles.slides.is_empty());
 
     let step_dt = 1.0 / 30.0;
     for step in 1..=4 {
@@ -415,7 +417,7 @@ fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
     );
     live.wall_start = Some(crate::time::now());
     assert!(live.frame(0.0));
-    let slide_range = live.core().paint.keep.cycles.slides[0].instances.clone();
+    let slide_range = live.core().paint.keep.or_init().cycles.slides[0].instances.clone();
     assert!(!slide_range.is_empty());
     let before_hash = live
         .core()
@@ -489,7 +491,7 @@ fn retained_direct_slide_mirrors_in_place_and_non_direct_fails_closed() {
         assert!(rt.frame(0.0));
         assert!(rt.core().has_active_retained_layers());
         assert!(
-            rt.core().paint.keep.cycles.retained_conflict,
+            rt.core().paint.keep.or_init().cycles.retained_conflict,
             "{label}: non-stationary or non-Direct retained Slide must fail closed"
         );
         assert_eq!(

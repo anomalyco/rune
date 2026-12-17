@@ -1,6 +1,8 @@
 //! Unit tests for quiet-repaint `VersionedShapeSlot` splicing under tree-order, kept
 //! `DotCycle` slots (GPU and CoreAnimation), `paint_cycle_tick`, and hover interaction promotion.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -242,7 +244,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
         rt.core_mut().paint.set_native_dot_cycles(native_ca);
         rt.core_mut().set_paint_keep_force_copy(true);
         rt.frame(0.0);
-        assert!(!rt.core().paint.keep.dot_cycles.is_empty());
+        assert!(!rt.core().paint.keep.or_init().dot_cycles.is_empty());
         assert!(!rt.core().paint.fast.had_painted_loop);
 
         // Zero-shift splice beside disjoint kept DotCycle succeeds cleanly.
@@ -322,7 +324,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
     rt_z.core_mut().paint.set_native_dot_cycles(true);
     rt_z.core_mut().set_paint_keep_force_copy(true);
     rt_z.frame(0.0);
-    let before_after_inst = match &rt_z.core().paint.keep.dot_cycles[0].kind {
+    let before_after_inst = match &rt_z.core().paint.keep.or_init().dot_cycles[0].kind {
         crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind::Ca(c) => c.after_instance,
         _ => panic!("expected CA dot_cycle candidate"),
     };
@@ -330,7 +332,7 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
     rev_z.set(1);
     assert!(rt_z.core_mut().repaint_dirty_versioned_shapes());
     assert!(rt_z.core().last_repaint_spliced());
-    let after_after_inst = match &rt_z.core().paint.keep.dot_cycles[0].kind {
+    let after_after_inst = match &rt_z.core().paint.keep.or_init().dot_cycles[0].kind {
         crate::runtime::paint_keep::cycle::dot_cycle::KeptDotKind::Ca(c) => c.after_instance,
         _ => panic!("expected CA dot_cycle candidate"),
     };
@@ -553,7 +555,7 @@ fn quiet_promotion_splices_and_preserves_keep_across_real_hover_interaction() {
         });
         assert!(r.core().paint.fast.last_build_interaction);
     }
-    full_ref.core_mut().paint.keep.off_once = true;
+    full_ref.core_mut().paint.keep.or_insert().off_once = true;
     assert!(rt2.core_mut().repaint_dirty_versioned_shapes());
     assert!(full_ref.core_mut().repaint_dirty_versioned_shapes());
     assert!(!rt2.core().last_repaint_spliced());

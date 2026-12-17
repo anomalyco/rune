@@ -177,7 +177,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
             && let Some(pixels) = self.text.color_icon_scaled_source(ic, px, color, icon_one_color, stroke_scale)
         {
             if rotating {
-                self.paint.keep.cycles.note_missed("a rotation on a colour icon");
+                self.paint.keep.or_insert().cycles.note_missed("a rotation on a colour icon");
             }
             if let Some(image) = self.images.place(pixels, [drawn, drawn]) {
                 self.instances.push(Instance {
@@ -199,9 +199,9 @@ impl PaintContentIconCoreExt for RuntimeCore {
             };
             if rotating {
                 if b.rot_eligible && !self.scene.store().is_animating(node_id, P_ICON_TURN) {
-                    self.paint.keep.cycles.record_rotation(i, node_id, self.instances.len(), base_turn, inst.rect, inst.uv);
+                    self.paint.keep.or_insert().cycles.record_rotation(i, node_id, self.instances.len(), base_turn, inst.rect, inst.uv);
                 } else if b.rot_in_layer {
-                    self.paint.keep.cycles.note_missed("a rotation in a layer");
+                    self.paint.keep.or_insert().cycles.note_missed("a rotation in a layer");
                 }
             }
             self.push_icon(inst);
@@ -236,7 +236,7 @@ impl WakeClock {
         let WakeClock { live_visible, clock, time_scale, now } = self;
         if live_visible && time_scale > 0.0 {
             let wake = clock + (at - now).max(0.0) / time_scale as f64;
-            paint.keep.cycles.other_deadline();
+            paint.keep.or_insert().cycles.other_deadline();
             motion.arm_image_wake(wake, at);
         }
     }
@@ -374,7 +374,7 @@ impl IconPaint<'_> {
             paint.icon_aprons.push(apron_key(&inst));
         }
         if !matches!(anim.state, crate::text::AnimState::Finished) {
-            paint.keep.cycles.record_icon(super::super::keep::cycle::IconSlot {
+            paint.keep.or_insert().cycles.record_icon(super::super::keep::cycle::IconSlot {
                 at: slot_index,
                 node_id,
                 scope_id,

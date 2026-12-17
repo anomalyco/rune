@@ -140,7 +140,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         let nodes_gen = self.tree.nodes_gen();
         let hit = self
             .paint
-            .keep
+            .keep.or_init()
             .retained
             .close_ineligible
             .iter()
@@ -156,7 +156,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         if let Some(saved_key) = self.chrome_memo_key_for(id)
             && saved_key != self.scroll_chrome_memo_key(node_index)
         {
-            for slot in &mut self.paint.keep.retained.close_ineligible {
+            for slot in &mut self.paint.keep.or_insert().retained.close_ineligible {
                 if slot.is_some_and(|e| e.id == id) {
                     *slot = None;
                 }
@@ -190,7 +190,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
             traits,
             reason,
         });
-        let slots = &mut self.paint.keep.retained.close_ineligible;
+        let slots = &mut self.paint.keep.or_insert().retained.close_ineligible;
         if let Some(slot) = slots.iter_mut().find(|s| s.is_some_and(|e| e.id == id)) {
             *slot = entry;
             return;
@@ -304,7 +304,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         memoize: bool,
     ) {
         if cap.cycles_active {
-            self.paint.keep.cycles.end_retained_capture(false);
+            self.paint.keep.or_insert().cycles.end_retained_capture(false);
         }
         let node_index = cap.node_index;
         if memoize && !self.subtree_has_transient_layer_motion(node_index) {
@@ -383,9 +383,9 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
         if self.hit.drop_hits.len() != hits_before[4] {
             dropped_mask |= RANGE_DROP;
         }
-        let open_unpainted_start = self.paint.keep.retained.open_unpainted_start;
-        if self.paint.keep.recording && !self.paint.keep.in_lifted {
-            let hi = self.paint.keep.hi.min(self.paint.keep.recs.len());
+        let open_unpainted_start = self.paint.keep.or_init().retained.open_unpainted_start;
+        if self.paint.keep.or_init().recording && !self.paint.keep.or_init().in_lifted {
+            let hi = self.paint.keep.or_init().hi.min(self.paint.keep.or_init().recs.len());
             if intact {
                 let inh_hi = hi.min(self.paint.inh_scratch.len());
                 for k in node_index..inh_hi {
@@ -404,21 +404,21 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                     }
                 }
             }
-            if let Some(root_rec) = self.paint.keep.recs.get_mut(node_index) {
+            if let Some(root_rec) = self.paint.keep.or_insert().recs.get_mut(node_index) {
                 root_rec.set_keep(false);
             }
             let start_node = node_index.saturating_add(1);
             if start_node < hi {
                 let unpainted_start = open_unpainted_start
-                    .min(self.paint.keep.retained.cur_unpainted.len());
+                    .min(self.paint.keep.or_init().retained.cur_unpainted.len());
                 // Walk in reverse DFS post-order so child failures propagate upward to parents in
                 // O(subtree) without reading `PaintRec::end` (which `keep_end` populates later).
                 for j in (start_node..hi).rev() {
-                    let rec = self.paint.keep.recs[j];
+                    let rec = self.paint.keep.or_init().recs[j];
                     if rec.capture_slot() != ACTIVE_CAPTURE_SLOT {
                         continue;
                     }
-                    let rec_inst = rec.inst(&self.paint.keep.rec_extras);
+                    let rec_inst = rec.inst(&self.paint.keep.or_init().rec_extras);
                     let mut keep_ok = intact
                         && rec.keep()
                         && (rec.range_mask & dropped_mask) == 0
@@ -437,7 +437,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                             || n.vis.clip_corners.is_some()
                             || n.vis.clip.is_some()
                             || has_dot
-                            || self.paint.keep.retained.cur_unpainted[unpainted_start..]
+                            || self.paint.keep.or_init().retained.cur_unpainted[unpainted_start..]
                                 .iter()
                                 .any(|u| u.node as usize == j)
                         {
@@ -482,19 +482,19 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
                             }
                         }
                     }
-                    let slot_rec = &mut self.paint.keep.recs[j];
+                    let slot_rec = &mut self.paint.keep.or_insert().recs[j];
                     slot_rec.set_capture_slot(BASE_CAPTURE_SLOT);
                     slot_rec.set_keep(keep_ok);
                     if !keep_ok
                         && let Some(p) = self.tree.nodes[j].parent()
                         && p >= start_node
                     {
-                        self.paint.keep.recs[p].set_keep(false);
+                        self.paint.keep.or_insert().recs[p].set_keep(false);
                     }
                 }
             }
         }
-        let ret = &mut self.paint.keep.retained;
+        let ret = &mut self.paint.keep.or_insert().retained;
         if early_fallback_none {
             ret.cur_unpainted.truncate(ret.open_unpainted_start);
         }

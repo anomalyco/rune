@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, El, Env, LiveText, LoopSpec, Runtime, TextStyle, col, el, row, text};
 
@@ -77,16 +79,16 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.frame(dt);
 
     // Between ticks: every unchanged LiveText cell is fit, clean, and copied by PaintKeep.
-    assert!(rt.core().paint.keep.on, "paint keep must be active on animating frames");
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must find zero mismatches");
+    assert!(rt.core().paint.keep.or_init().on, "paint keep must be active on animating frames");
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0, "debug keep_check must find zero mismatches");
     for k in ["cells", "cell_a", "plain_a", "cell_b", "plain_b", "wrapped", "trunc", "clamped", "rounded_box", "rounded"] {
         let i = idx_of(&rt, k);
-        assert!(rt.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
-        assert!(rt.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
+        assert!(rt.core().paint.keep.or_init().scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(rt.core().paint.keep.or_init().scan_flag(i, SCAN_CLEAN), "{k} must be clean when unchanged");
     }
     let cells_idx = idx_of(&rt, "cells");
-    let cells_subtree = rt.core().paint.keep.end[cells_idx] as usize - cells_idx;
-    assert_eq!(rt.core().paint.keep.kept, cells_subtree, "entire cells subtree including LiveText nodes must be copied");
+    let cells_subtree = rt.core().paint.keep.or_init().end[cells_idx] as usize - cells_idx;
+    assert_eq!(rt.core().paint.keep.or_init().kept, cells_subtree, "entire cells subtree including LiveText nodes must be copied");
 
     // Mutate only plain_a: it must repaint on this very frame while plain_b stays copied.
     let before_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
@@ -95,11 +97,11 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.frame(dt);
 
     assert_eq!(rt.stats.commits, commits, "LiveText::set must not trigger a commit");
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0, "debug keep_check must stay clean after LiveText update");
-    assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN), "updated LiveText must repaint");
-    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_b"), SCAN_CLEAN), "unchanged sibling LiveText must stay clean");
-    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN), "unchanged sibling cell must stay clean");
-    assert!(rt.core().paint.keep.kept >= 7, "unchanged sibling cells must still be copied");
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0, "debug keep_check must stay clean after LiveText update");
+    assert!(!rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN), "updated LiveText must repaint");
+    assert!(rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "plain_b"), SCAN_CLEAN), "unchanged sibling LiveText must stay clean");
+    assert!(rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN), "unchanged sibling cell must stay clean");
+    assert!(rt.core().paint.keep.or_init().kept >= 7, "unchanged sibling cells must still be copied");
 
     let after_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
     assert_ne!(before_bytes, after_bytes, "updated LiveText must emit new glyph quads on that very frame");
@@ -124,7 +126,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     );
     // A second build in the same frame forces a full fresh paint (paint keep off) on the same atlas.
     rt.core_mut().build();
-    assert!(!rt.core().paint.keep.on);
+    assert!(!rt.core().paint.keep.or_init().on);
     assert_eq!(
         after_bytes,
         bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
@@ -142,10 +144,10 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
 
     // Next frame with no LiveText changes copies the full cells subtree again.
     rt.frame(dt);
-    assert!(rt.core().paint.keep.on);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN));
-    assert_eq!(rt.core().paint.keep.kept, cells_subtree);
+    assert!(rt.core().paint.keep.or_init().on);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+    assert!(rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "plain_a"), SCAN_CLEAN));
+    assert_eq!(rt.core().paint.keep.or_init().kept, cells_subtree);
 
     // Mutate wrapped, truncated, clamped, and rounded-clip LiveText nodes to overflowing strings.
     let w_long = "A long live caption that wraps across several lines inside its fixed box";
@@ -158,12 +160,12 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     rt.state.rounded.set(r_long);
     rt.frame(dt);
     assert_eq!(rt.stats.commits, commits);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     for k in ["wrapped", "trunc", "clamped", "rounded"] {
-        assert!(!rt.core().paint.keep.scan_flag(idx_of(&rt, k), SCAN_CLEAN), "{k} must repaint on update");
+        assert!(!rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, k), SCAN_CLEAN), "{k} must repaint on update");
     }
-    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_a"), SCAN_CLEAN));
-    assert!(rt.core().paint.keep.scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN));
+    assert!(rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "cell_a"), SCAN_CLEAN));
+    assert!(rt.core().paint.keep.or_init().scan_flag(idx_of(&rt, "cell_b"), SCAN_CLEAN));
 
     let mut fresh2 = make_rt("987.65 bar", "200.00 bar", w_long, t_long, c_long, r_long);
     fresh2.frame(0.0);
@@ -177,7 +179,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     );
     let updated_bytes = bytemuck::cast_slice::<Instance, u8>(&rt.core().instances).to_vec();
     rt.core_mut().build();
-    assert!(!rt.core().paint.keep.on);
+    assert!(!rt.core().paint.keep.or_init().on);
     assert_eq!(
         updated_bytes,
         bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
@@ -186,9 +188,9 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
 
     // And the following unchanged frame copies all of them again with zero keep_check mismatches.
     rt.frame(dt);
-    assert!(rt.core().paint.keep.on);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 0);
-    assert_eq!(rt.core().paint.keep.kept, cells_subtree);
+    assert!(rt.core().paint.keep.or_init().on);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+    assert_eq!(rt.core().paint.keep.or_init().kept, cells_subtree);
 }
 
 #[test]
@@ -278,7 +280,7 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
                 for f in 0..180 {
                     rt_dbg.frame(1.0 / 120.0);
                     assert_eq!(
-                        rt_dbg.core().paint.keep.check_mismatches,
+                        rt_dbg.core().paint.keep.or_init().check_mismatches,
                         0,
                         "sticky_shut={sticky_shut} drop_steps={drop_steps} virtualized={virtualized} frame={f}: debug keep_check mismatch"
                     );
@@ -287,10 +289,10 @@ fn held_header_after_dropping_sticky_never_copies_stale_paint() {
                 // 2. Release-like mode (force_copy = true) must match a full unskipped paint bit-for-bit.
                 let mut rt_copy = setup();
                 let mut rt_fresh = setup();
-                rt_copy.core_mut().paint.keep.force_copy = true;
+                rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
                 for f in 0..180 {
                     rt_copy.frame(1.0 / 120.0);
-                    rt_fresh.core_mut().paint.keep.off_once = true;
+                    rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
                     rt_fresh.frame(1.0 / 120.0);
                     let a = bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances);
                     let b = bytemuck::cast_slice::<Instance, u8>(&rt_fresh.core().instances);
@@ -343,31 +345,31 @@ fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
 
     let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    assert!(!rt.core().paint.keep.strict_check);
+    assert!(!rt.core().paint.keep.or_init().strict_check);
     rt.set_paint_keep_strict(true);
-    assert!(rt.core().paint.keep.strict_check);
+    assert!(rt.core().paint.keep.or_init().strict_check);
     rt.set_paint_keep_strict(false);
-    assert!(!rt.core().paint.keep.strict_check);
+    assert!(!rt.core().paint.keep.or_init().strict_check);
 
     // With allow_check_mismatch, both unshifted and scroll-shifted mismatches increment the unified counter without panicking.
-    rt.core_mut().paint.keep.allow_check_mismatch = true;
-    rt.core_mut().paint.keep.record_mismatch(false, "root/a", &["instances"]);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 1);
-    assert_eq!(rt.core().paint.keep.verify_mismatches, 0);
+    rt.core_mut().paint.keep.or_insert().allow_check_mismatch = true;
+    rt.core_mut().paint.keep.or_insert().record_mismatch(false, "root/a", &["instances"]);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 1);
+    assert_eq!(rt.core().paint.keep.or_init().verify_mismatches, 0);
     assert_eq!(rt.paint_keep_mismatches(), 1);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 1);
 
-    rt.core_mut().paint.keep.record_mismatch(true, "root/b", &["drawn rects", "hits"]);
-    assert_eq!(rt.core().paint.keep.check_mismatches, 1);
-    assert_eq!(rt.core().paint.keep.verify_mismatches, 1);
+    rt.core_mut().paint.keep.or_insert().record_mismatch(true, "root/b", &["drawn rects", "hits"]);
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 1);
+    assert_eq!(rt.core().paint.keep.or_init().verify_mismatches, 1);
     assert_eq!(rt.paint_keep_mismatches(), 2);
     assert_eq!(rt.core().paint.keep_check_mismatches(), 2);
 
     // With allow_check_mismatch off and strict mode on, both plain and scroll mismatches panic with the diagnostic.
-    rt.core_mut().paint.keep.allow_check_mismatch = false;
+    rt.core_mut().paint.keep.or_insert().allow_check_mismatch = false;
     rt.set_paint_keep_strict(true);
     let plain_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rt.core_mut().paint.keep.record_mismatch(false, "root/a", &["instances"]);
+        rt.core_mut().paint.keep.or_insert().record_mismatch(false, "root/a", &["instances"]);
     }))
     .expect_err("plain mismatch must panic in strict mode");
     let plain_msg = plain_panic
@@ -382,7 +384,7 @@ fn record_mismatch_counts_both_plain_and_scroll_and_enforces_strict_policy() {
     assert_eq!(rt.paint_keep_mismatches(), 3);
 
     let scroll_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rt.core_mut().paint.keep.record_mismatch(true, "root/b", &["drawn rects", "hits"]);
+        rt.core_mut().paint.keep.or_insert().record_mismatch(true, "root/b", &["drawn rects", "hits"]);
     }))
     .expect_err("scroll mismatch must panic in strict mode");
     let scroll_msg = scroll_panic
@@ -459,10 +461,10 @@ fn exiting_child_in_tree_order_never_leaks_ghost_instances_after_unmount() {
     //    on every frame, including the frame right after the exiting child unmounts.
     let mut rt_copy = make();
     let mut rt_fresh = make();
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
     for f in 0..40 {
         rt_copy.frame(1.0 / 60.0);
-        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
         let a = bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances);
         let b = bytemuck::cast_slice::<Instance, u8>(&rt_fresh.core().instances);
@@ -536,14 +538,14 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
     // 2. Release-mode keep copy + scroll shift must match fresh paint byte-for-byte.
     let mut rt_copy = Runtime::new(0u32, view, (320.0, 200.0), Env::new(true, 1.0));
     let mut rt_fresh = Runtime::new(0u32, view, (320.0, 200.0), Env::new(true, 1.0));
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
     rt_copy.frame(0.0);
     rt_fresh.frame(0.0);
     for step in 1..=6 {
         rt_copy.update(|t, _| *t = step);
         rt_fresh.update(|t, _| *t = step);
         rt_copy.frame(1.0 / 60.0);
-        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances),
@@ -553,7 +555,7 @@ fn inh_stays_compact_and_cold_handles_stay_consistent_across_keep_and_scroll() {
         rt_copy.wheel(160.0, 80.0, -40.0);
         rt_fresh.wheel(160.0, 80.0, -40.0);
         rt_copy.frame(1.0 / 60.0);
-        rt_fresh.core_mut().paint.keep.off_once = true;
+        rt_fresh.core_mut().paint.keep.or_insert().off_once = true;
         rt_fresh.frame(1.0 / 60.0);
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&rt_copy.core().instances),
@@ -587,16 +589,16 @@ fn inner_clip_under_scroll_fade_and_children_of_hover_group_shift_copy_bit_exact
         r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, 30.0); false });
         r.frame(1.0 / 60.0);
     }
-    copy.paint.keep.force_copy = true;
+    copy.paint.keep.or_insert().force_copy = true;
     for y in [42.0f32, 68.5, 96.0] {
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.update_if(|_, tx| { tx.scroll_to_instant("scroll", 0.0, y); false });
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
-        assert!(copy.paint.keep.last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.last_kept);
+        assert!(copy.paint.keep.or_init().last_kept >= 6, "y={y}: inner-clipped children inside hover_group + scroll_fade must shift-copy (kept={})", copy.paint.keep.or_init().last_kept);
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.instances),
             bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
@@ -734,7 +736,7 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
@@ -756,17 +758,17 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.scan_flag(child, SCAN_CLEAN),
+            strict.core().paint.keep.or_init().scan_flag(child, SCAN_CLEAN),
             expect_clean,
             "step {step} dissolving={dissolving}: clean mismatch"
         );
         #[cfg(debug_assertions)]
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} dissolving={dissolving}");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "step {step} dissolving={dissolving}");
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
             bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
@@ -792,7 +794,7 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.frame(0.0);
@@ -816,7 +818,7 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         let root = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("root")).unwrap();
@@ -827,12 +829,12 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         );
         let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
         assert_eq!(
-            strict.core().paint.keep.scan_flag(kept, SCAN_CLEAN),
+            strict.core().paint.keep.or_init().scan_flag(kept, SCAN_CLEAN),
             expect_clean,
             "step {step} alpha={alpha}: clean mismatch"
         );
         #[cfg(debug_assertions)]
-        assert_eq!(strict.core().paint.keep.check_mismatches, 0, "step {step} alpha={alpha}");
+        assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "step {step} alpha={alpha}");
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
             bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
@@ -871,7 +873,7 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let dt = 1.0 / 60.0;
     for r in [&mut strict, &mut copy, &mut fresh] {
@@ -885,9 +887,9 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     };
     let live_i = idx_of(&strict, "live_cjk");
     let stat_i = idx_of(&strict, "static_cjk");
-    assert!(strict.core().paint.keep.on, "PaintKeep must be active on steady frames");
-    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
-    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
+    assert!(strict.core().paint.keep.or_init().on, "PaintKeep must be active on steady frames");
+    assert!(strict.core().paint.keep.or_init().scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
+    assert!(strict.core().paint.keep.or_init().scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
 
     let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
     let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
@@ -910,7 +912,7 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     let relayouts0 = strict.stats.relayouts;
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
 
     assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
@@ -919,7 +921,7 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     assert_ne!(strict.core().tree.nodes[live_i].text_layout().unwrap().address(), live_layout0.address());
     assert_ne!(strict.core().tree.nodes[stat_i].text_layout().unwrap().address(), stat_layout0.address());
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
     assert_eq!(
         bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
         bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
@@ -929,13 +931,13 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     // Next steady frame resumes copying the newly painted sidebar cleanly.
     strict.frame(dt);
     copy.frame(dt);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(dt);
-    assert!(strict.core().paint.keep.on);
-    assert!(strict.core().paint.keep.scan_flag(live_i, SCAN_CLEAN));
-    assert!(strict.core().paint.keep.scan_flag(stat_i, SCAN_CLEAN));
+    assert!(strict.core().paint.keep.or_init().on);
+    assert!(strict.core().paint.keep.or_init().scan_flag(live_i, SCAN_CLEAN));
+    assert!(strict.core().paint.keep.or_init().scan_flag(stat_i, SCAN_CLEAN));
     #[cfg(debug_assertions)]
-    assert_eq!(strict.core().paint.keep.check_mismatches, 0, "zero PaintKeep mismatches after settling");
+    assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "zero PaintKeep mismatches after settling");
     assert_eq!(
         bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
         bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
@@ -968,19 +970,19 @@ fn effective_vp_changed_edges_reuses_fixed_clip_sidebar_across_viewport_resize()
     let (mut strict, mut copy, mut fresh) = (make(), make(), make());
     #[cfg(debug_assertions)]
     strict.set_paint_keep_strict(true);
-    copy.core_mut().paint.keep.force_copy = true;
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
     for r in [&mut strict, &mut copy, &mut fresh] { r.frame(0.0); }
 
     for &(w, expect_kept) in &[(500.0f32, true), (320.0, true), (80.0, false)] {
         for r in [&mut strict, &mut copy, &mut fresh] { r.set_viewport((w, 200.0), 1.0); }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         #[cfg(debug_assertions)]
         {
-            assert_eq!(strict.core().paint.keep.check_mismatches, 0, "w={w}: check mismatch");
-            assert_eq!(strict.core().paint.keep.verify_mismatches, 0, "w={w}: verify mismatch");
+            assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "w={w}: check mismatch");
+            assert_eq!(strict.core().paint.keep.or_init().verify_mismatches, 0, "w={w}: verify mismatch");
         }
         assert_eq!(
             bytemuck::cast_slice::<Instance, u8>(&copy.core().instances),
@@ -988,7 +990,7 @@ fn effective_vp_changed_edges_reuses_fixed_clip_sidebar_across_viewport_resize()
             "w={w}: copy must match fresh paint byte-for-byte",
         );
         if expect_kept {
-            assert!(copy.core().paint.keep.last_kept >= 2, "w={w}: fixed-clip sidebar children must reuse PaintKeep");
+            assert!(copy.core().paint.keep.or_init().last_kept >= 2, "w={w}: fixed-clip sidebar children must reuse PaintKeep");
         }
     }
 }

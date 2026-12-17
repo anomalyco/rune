@@ -243,7 +243,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
         // When `row_phase_pt == 0.0` (e.g. a reversed fold whose prefix cancelled back to zero while
         // `row_dy` still settles) under an unpinned viewport, keep inheriting the viewport's glide
         // unless this row already owns an active track that needs to settle cleanly.
-        if row_phase_pt == 0.0 && aim_y.is_none() && !self.paint.pixel_snap.has_active_rigid(node_id) {
+        if row_phase_pt == 0.0 && aim_y.is_none() && !self.paint.pixel_snap.or_init().has_active_rigid(node_id) {
             return;
         }
         let anc_cancelled = anc_had_phase || (aim_y.is_some() && anc_had_dy);
@@ -270,19 +270,19 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
             let rem_screen_pt = (exact_now - aim) - cum_row_dy;
             if rem_screen_pt.abs() * s64 <= f64::from(pixel_snap::RIGID_EPS) {
                 if !masked && !own_rigid {
-                    if !snap_to_px && self.paint.pixel_snap.has_active_rigid(node_id) {
-                        let (corr, gliding) = self.paint.pixel_snap.rigid_glide_targeted(
+                    if !snap_to_px && self.paint.pixel_snap.or_init().has_active_rigid(node_id) {
+                        let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide_targeted(
                             node_id, row_raw, [false, false], [false, false], [false, false], [None, None], true,
                         );
                         (pc.rigid_corr[1], pc.rigid_gliding[1]) = (corr[1], gliding[1]);
                         return;
                     }
-                    self.paint.pixel_snap.rest_rigid(node_id, row_raw);
+                    self.paint.pixel_snap.or_insert().rest_rigid(node_id, row_raw);
                 }
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (0.0, false);
             } else if snap_to_px {
                 if !masked && !own_rigid {
-                    self.paint.pixel_snap.rest_rigid(node_id, row_raw);
+                    self.paint.pixel_snap.or_insert().rest_rigid(node_id, row_raw);
                 }
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (0.0, false);
             } else if !masked && !own_rigid {
@@ -290,25 +290,25 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
                     + f64::from(pc.snap_phase)
                     + pc.snap_phase_err;
                 let target_raw_y = target_px.is_finite().then(|| quantize_px_f64(target_px));
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_targeted(
+                let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide_targeted(
                     node_id, row_raw, [false, true], [false, false], [false, true], [None, target_raw_y], true,
                 );
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (corr[1], gliding[1]);
             }
         } else if snap_to_px {
             if !masked && !own_rigid {
-                self.paint.pixel_snap.rest_rigid(node_id, row_raw);
+                self.paint.pixel_snap.or_insert().rest_rigid(node_id, row_raw);
             }
             (pc.rigid_corr[1], pc.rigid_gliding[1]) = (0.0, false);
         } else if !masked && !own_rigid {
             let moving_y = scroll_driven || cum_row_dy.abs() > 1e-4;
-            if moving_y || direct_y || self.paint.pixel_snap.has_active_rigid(node_id) {
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide_scroll(
+            if moving_y || direct_y || self.paint.pixel_snap.or_init().has_active_rigid(node_id) {
+                let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide_scroll(
                     node_id, row_raw, [false, moving_y], [false, direct_y], [false, false], [false, false], [None, None], true,
                 );
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (corr[1], gliding[1]);
             } else {
-                self.paint.pixel_snap.rest_rigid(node_id, row_raw);
+                self.paint.pixel_snap.or_insert().rest_rigid(node_id, row_raw);
                 (pc.rigid_corr[1], pc.rigid_gliding[1]) = (0.0, false);
             }
         }

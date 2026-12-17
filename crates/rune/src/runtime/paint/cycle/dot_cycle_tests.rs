@@ -1,6 +1,8 @@
 //! Cross-platform unit tests for single-element [`DotCycle`] painting, `PaintKeep` copy &
 //! clock re-sampling, `loop_step` parity, and macOS Core Animation offload eligibility / fallback.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{BlendMode, Color, Cx, Cycle, Direction, DotCycle, DotCycleDot, El, Env, Runtime, col, el, row, text};
 use crate::render::KIND_RECT;
 
@@ -94,9 +96,9 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
     rt.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt.frame(0.25);
     assert!(
-        rt.core().paint.keep.last_kept >= 27,
+        rt.core().paint.keep.or_init().last_kept >= 27,
         "all 9 unchanged rows (27 nodes) must be copied by PaintKeep, got {}",
-        rt.core().paint.keep.last_kept
+        rt.core().paint.keep.or_init().last_kept
     );
     let dots_t25 = gpu_dot_instances(&rt);
     assert_eq!(dots_t25.len(), 250);
@@ -121,9 +123,9 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
     rt_verify.frame(0.0);
     rt_verify.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt_verify.frame(0.25);
-    assert!(rt_verify.core().paint.keep.last_kept >= 27);
+    assert!(rt_verify.core().paint.keep.or_init().last_kept >= 27);
     #[cfg(debug_assertions)]
-    assert_eq!(rt_verify.core().paint.keep.check_mismatches, 0);
+    assert_eq!(rt_verify.core().paint.keep.or_init().check_mismatches, 0);
 
     // 3. Core Animation offload path (`native_dot_cycles = true`): all 9 unchanged rows copy cleanly,
     //    all 10 spinners remain offloaded with 0 GPU dot instances and 0 loop wakes.
@@ -137,7 +139,7 @@ fn paint_keep_copies_unchanged_rows_with_dot_cycle_spinners_and_resamples_dots()
 
     rt_ca.update(|s, _| s.labels[4] = "Row 4 updated".into());
     rt_ca.frame(0.25);
-    assert!(rt_ca.core().paint.keep.last_kept >= 27);
+    assert!(rt_ca.core().paint.keep.or_init().last_kept >= 27);
     assert_eq!(rt_ca.core().paint.host_dot_cycles().len(), 10);
     assert!(gpu_dot_instances(&rt_ca).is_empty());
     assert_eq!(rt_ca.wake_deadline(), None);
@@ -459,7 +461,7 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
     rt.update(|s, _| s.label = "v2");
     fresh.update(|s, _| s.label = "v2");
     rt.frame(0.25);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(0.25);
 
     assert!(rt.core().paint.host_dot_cycles().is_empty());
@@ -841,7 +843,7 @@ fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp
     let mut gpu_fresh = Runtime::new(true, overlapped_partial_scroll_fade_view, (260.0, 48.0), Env::new(true, 2.0));
     gpu_fresh.frame(0.0);
     gpu_fresh.update(|_, tx| tx.scroll_to_instant("strip", 5.0, 0.0));
-    gpu_fresh.core_mut().paint.keep.off_once = true;
+    gpu_fresh.core_mut().paint.keep.or_insert().off_once = true;
     gpu_fresh.frame(1.0 / 60.0);
 
     assert!(ca_fb.core().paint.host_dot_cycles().is_empty());

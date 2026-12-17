@@ -1,5 +1,6 @@
 //! Clocks, timer wake deadlines, viewport updates and native window focus transitions.
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 impl RuntimeCore {
     /// Clock seconds now: the wall clock in a window (input arrives between frames), the
@@ -113,8 +114,12 @@ impl RuntimeCore {
             fast.invalidate_idle();
         }
         self.paint.text_rows.clear();
-        self.paint.text_quads.clear();
-        self.paint.gradient_glyphs.clear();
+        if let Some(text_quads) = self.paint.text_quads.get_mut() {
+            text_quads.clear();
+        }
+        if let Some(gradient_glyphs) = self.paint.gradient_glyphs.get_mut() {
+            gradient_glyphs.clear();
+        }
         if self.text.has_masks() {
             self.text.release_masks_keeping_backing();
         } else {

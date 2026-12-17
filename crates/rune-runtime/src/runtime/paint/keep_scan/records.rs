@@ -138,7 +138,7 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
         shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     ) {
         let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if delta != 0 {
             for (r_idx, rec) in k.recs.iter_mut().enumerate() {
                 if rec.capture_slot() != 0 { continue; }
@@ -205,7 +205,7 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
-            self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
+            self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
             self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
         } else { return None; };
@@ -223,17 +223,17 @@ pub(crate) trait PaintKeepScanRecords2CoreExt {
 impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
     /// Debug builds: subtree `r` painted what its copy from the last paint would have.
     fn keep_check(&mut self, r: usize) {
-        if self.keep_atlas_stamp() != self.paint.keep.atlas_stamp { return; }
-        let o = self.paint.keep.verify[r] as usize;
-        if let Some(plan) = self.paint.keep.verify_shift[r] {
+        if self.keep_atlas_stamp() != self.paint.keep.or_init().atlas_stamp { return; }
+        let o = self.paint.keep.or_init().verify[r] as usize;
+        if let Some(plan) = self.paint.keep.or_init().verify_shift[r] {
             shift::check_shifted(self, r, o, plan);
             return;
         }
-        if let Some(plan) = self.paint.keep.verify_layout_shift.get(r).copied().flatten() {
+        if let Some(plan) = self.paint.keep.or_init().verify_layout_shift.get(r).copied().flatten() {
             super::layout_shift::check_layout_shifted(self, r, o, plan);
             return;
         }
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let (now, was) = (k.recs[r], k.prev[o]);
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
@@ -250,7 +250,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
 
     /// Debug builds: compares rebased hit/wheel/help/drop slices in place (zero allocation).
     fn check_kept_hits(&self, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, rect_eq: impl Fn([f32; 4], [f32; 4]) -> bool) {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let (now_hits, was_hits) = (now.hits(&k.rec_extras), was.hits(&k.prev_rec_extras));
@@ -267,7 +267,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
     /// `keep_check` and `shift::check_shifted`, then records any mismatch.
     fn check_kept_common_tails(&mut self, r: usize, now: PaintRec, was: PaintRec, differ: &mut Vec<&'static str>, shifted: bool, allow_image_race: bool) {
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         if self.track_marks && self.marks.get(range(now.inst(&k.rec_extras))) != prev_paint_slices(&self.paint, was).marks { differ.push("marks"); }
         if now.glyphs(&k.rec_extras) != was.glyphs(&k.prev_rec_extras) { differ.push("glyph count"); }
         if k.pages[range(now.pages(&k.rec_extras))] != k.prev_pages[range(was.pages(&k.prev_rec_extras))] { differ.push("atlas pages"); }
@@ -275,7 +275,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         if k.images[range(now.images(&k.rec_extras))] != k.prev_images[range(was_images)] { differ.push("held images"); }
         if !differ.is_empty() && !(allow_image_race && self.held_images_raced(was_images, differ)) {
             let path = self.tree.nodes[r].path.as_str();
-            self.paint.keep.record_mismatch(shifted, path, differ);
+            self.paint.keep.or_insert().record_mismatch(shifted, path, differ);
         }
     }
 
@@ -293,7 +293,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let prev_inst = prev_paint_slices(&self.paint, was).instances;
         let resampled = self.resampled_was_instances_for_shift(o, len, was.inst_start, prev_inst);
         let kept = resampled.as_deref().unwrap_or(prev_inst);
-        let now_inst = now.inst(&self.paint.keep.rec_extras);
+        let now_inst = now.inst(&self.paint.keep.or_init().rec_extras);
         let painted = &self.instances[now_inst[0] as usize..now_inst[1] as usize];
         if painted.len() != kept.len() { return false; }
         let has_inner = (sp.flags & shift::INNER_CLIP) != 0;
@@ -332,7 +332,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         pow2: bool,
         differ: &mut Vec<&'static str>,
     ) {
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let eq_node = |id: NodeId, a: [f32; 4], b: [f32; 4], for_hit: bool| {
@@ -364,7 +364,7 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let imgs = was_images[0] as usize..was_images[1] as usize;
         !imgs.is_empty() && differ.contains(&"held images")
             && differ.iter().all(|&d| matches!(d, "held images" | "instances" | "marks"))
-            && !self.paint.keep.prev_images[imgs].iter().all(|h| self.images.can_hold(h))
+            && !self.paint.keep.or_init().prev_images[imgs].iter().all(|h| self.images.can_hold(h))
     }
 }
 

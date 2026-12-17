@@ -4,6 +4,8 @@
 //! `ScrollSlot`/`OpacityTrackSlot` settling, and finished `El::loop_times` / counter-slide pairs /
 //! `reduced_motion` held-still loops plus `loop_step` missed-drawable `dirty_since_build` safety).
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -423,9 +425,9 @@ fn dormant_live_tween_and_10fps_dot_cycle_keep_quiet_polls_zero_patch_and_quanti
     let mut presented = None;
     Presented::record(&mut presented, &fast, &cfg, false);
 
-    assert!(!fast.core().paint.keep.cycles.track_slots.is_empty());
+    assert!(!fast.core().paint.keep.or_init().cycles.track_slots.is_empty());
     assert_eq!(fast.core().motion.anim_sources() & (AnimSource::TRACKS | AnimSource::LIVE), 0);
-    assert_eq!(fast.core().paint.keep.cycles.dot_cycle_count, 1);
+    assert_eq!(fast.core().paint.keep.or_init().cycles.dot_cycle_count, 1);
     assert!(fast.core().has_hard_caret_slot());
 
     let (build0, paint0) = (fast.core().tree.build_gen, fast.core().paint_count());
@@ -516,7 +518,7 @@ fn paused_time_scale_zero_dot_cycle_does_not_arm_wake_on_quiet_polls() {
     };
 
     let (mut fast, mut reference) = (make(), make());
-    assert_eq!(fast.core().paint.keep.cycles.dot_cycle_count, 1);
+    assert_eq!(fast.core().paint.keep.or_init().cycles.dot_cycle_count, 1);
     assert_eq!(fast.core().ambient, None, "paused time_scale(0.0) DotCycle sets no ambient period");
     let wake0 = fast.wake_deadline().expect("focused hard caret wake");
     assert!((wake0 - 2.0).abs() < 1e-6, "only 2.0 s hard caret wake should be armed, got {wake0}");
@@ -576,7 +578,7 @@ fn production_scroll_slot_and_opacity_track_loop_step_settle_with_zero_extra_pol
     };
 
     let (mut scroll_fast, mut scroll_ref) = (make_scroll(), make_scroll());
-    assert!(!scroll_fast.core().paint.keep.cycles.scrolls.is_empty());
+    assert!(!scroll_fast.core().paint.keep.or_init().cycles.scrolls.is_empty());
     assert!(scroll_fast.core().has_active_scroll_coast());
     assert!(!scroll_fast.core().quiet_loop_slots_eligible());
 
@@ -639,7 +641,7 @@ fn production_scroll_slot_and_opacity_track_loop_step_settle_with_zero_extra_pol
     };
 
     let (mut op_rt, mut op_ref) = (make_op(), make_op());
-    assert!(!op_rt.core().paint.keep.cycles.track_slots.is_empty());
+    assert!(!op_rt.core().paint.keep.or_init().cycles.track_slots.is_empty());
 
     let (mut op_now, mut op_fast_steps) = (1.0 + DT_60, 0usize);
     for _ in 0..30 {
@@ -728,8 +730,8 @@ fn finished_loops_counter_slide_pair_reduced_motion_and_dirty_since_build_safety
         rt.set_live_visible(true);
         assert!(rt.frame(0.0));
     }
-    assert_eq!(pair.core().paint.keep.cycles.slides.len(), 1);
-    assert_eq!(pair.core().paint.keep.cycles.drawn_loops.len(), 2);
+    assert_eq!(pair.core().paint.keep.or_init().cycles.slides.len(), 1);
+    assert_eq!(pair.core().paint.keep.or_init().cycles.drawn_loops.len(), 2);
 
     let mut t_pair = 0.0;
     for _ in 0..20 {
@@ -812,9 +814,9 @@ fn finished_loops_counter_slide_pair_reduced_motion_and_dirty_since_build_safety
     attach_manual_clock(&mut step_rt, 0.0);
     step_rt.set_live_visible(true);
     step_rt.frame(0.0);
-    assert_eq!(step_rt.core().paint.keep.cycles.slots.len(), 1);
-    assert_eq!(step_rt.core().paint.keep.cycles.dot_cycles.len(), 1);
-    assert_eq!(step_rt.core().paint.keep.cycles.rotations.len(), 1);
+    assert_eq!(step_rt.core().paint.keep.or_init().cycles.slots.len(), 1);
+    assert_eq!(step_rt.core().paint.keep.or_init().cycles.dot_cycles.len(), 1);
+    assert_eq!(step_rt.core().paint.keep.or_init().cycles.rotations.len(), 1);
 
     let mut patched_1 = Vec::new();
     let core = step_rt.core_mut();

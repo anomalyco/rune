@@ -63,9 +63,9 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         !self.paint.host_dot_cycles.is_empty()
             && !self.motion.loops_active()
             && self.motion.loops_is_empty()
-            && self.paint.keep.cycles.dot_cycle_count == 0
-            && self.paint.keep.cycles.dot_cycles.is_empty()
-            && self.paint.keep.cycles.icons.is_empty()
+            && self.paint.keep.or_init().cycles.dot_cycle_count == 0
+            && self.paint.keep.or_init().cycles.dot_cycles.is_empty()
+            && self.paint.keep.or_init().cycles.icons.is_empty()
             && !self.paint.animated_icons()
     }
 

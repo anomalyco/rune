@@ -2,6 +2,7 @@
 //! `Tx::scroll_to_y`: moving a viewport to an offset its app picked, gliding there or at once;
 //! and `Tx::scroll_key_to`, landing an element at a height in its viewport.
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::scroll_mode::{self as mode, Event as ModeEvent};
 
 #[doc(hidden)] pub use rune_el::runtime::scroll_offset::{ScrollKeyAnchor, ScrollRequest};
@@ -33,7 +34,9 @@ impl RuntimeCore {
                 st.spring = None;
                 st.x.motion = XMotion::Rest;
             }
-            self.paint.pixel_snap.snap_rigid(id);
+            if let Some(snap) = self.paint.pixel_snap.get_mut() {
+                snap.snap_rigid(id);
+            }
             let viewport = self.tree.nodes[i].path.as_str();
             self.scroll.requests.step(requests::Event::Stop { viewport });
         }
@@ -236,8 +239,10 @@ impl RuntimeCore {
             self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
         }
         self.materialize_eager_scroll_culls();
-        for &(id, _, _, _, _) in &jumps {
-            self.paint.pixel_snap.snap_rigid(id);
+        if let Some(snap) = self.paint.pixel_snap.get_mut() {
+            for &(id, _, _, _, _) in &jumps {
+                snap.snap_rigid(id);
+            }
         }
         if let Some((id, moved, new_off)) = pose_vp.and_then(|id| {
             let st = self.scroll.scrolls.get(&id)?;

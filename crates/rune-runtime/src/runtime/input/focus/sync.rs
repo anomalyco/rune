@@ -1,6 +1,7 @@
 //! Focus reconciliation across commits: the modal scope, requested focus and follows.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 /// Returns whether any node in `nodes` has `n.path == path` and satisfies `pred(j, n)`.
 /// Probes `path_ids` + `node_index` in O(1) for confirmed hits (and unique-index negatives),
@@ -512,7 +513,9 @@ impl RuntimeCore {
         self.nodes_replaced();
         let after_swap_gen = self.tree.nodes_gen();
         self.commit.a11y_reused.on_identity_gen(before_swap_gen, after_swap_gen);
-        self.paint.keep.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
+        if let Some(keep) = self.paint.keep.get_mut() {
+            keep.on_identity_nodes_gen(before_swap_gen, after_swap_gen);
+        }
         if summary_ready {
             self.commit.advance_summary_gen(after_swap_gen, true);
         }

@@ -52,7 +52,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
         };
         let had_lazy_rearm = bridge.wants_lazy_pose_arm();
         let keep_rearm = self.should_preserve_gesture_rearm_on_empty(&bridge, had_lazy_rearm);
-        let preserve_scroll = std::mem::take(&mut self.paint.keep.retained.preserve_scroll_on_next_commit);
+        let preserve_scroll = std::mem::take(&mut self.paint.keep.or_insert().retained.preserve_scroll_on_next_commit);
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
@@ -190,7 +190,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
             let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
             let has_unquantized_tri = has_triangle
                 && (self.paint.fast.retained_unquantized_tri
-                    || self.paint.keep.subtree_shift_vis_cleared(cap.node_index)
+                    || self.paint.keep.or_init().subtree_shift_vis_cleared(cap.node_index)
                     || self.subtree_has_unquantized_shape_ops(cap.node_index));
             let bounds = PresentRect::new(
                 cap.base_bounds.x + pose.translation.x,
@@ -200,8 +200,8 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
             );
             let scroll_key = rune_motion::NodeId(cap.root_node.0 | (1u64 << 63));
             let fade_margin = if is_frac
-                || self.paint.pixel_snap.has_active_rigid(cap.root_node)
-                || self.paint.pixel_snap.has_active_rigid(scroll_key)
+                || self.paint.pixel_snap.or_init().has_active_rigid(cap.root_node)
+                || self.paint.pixel_snap.or_init().has_active_rigid(scroll_key)
             {
                 1.5
             } else {
@@ -247,7 +247,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                 || (has_shift && has_unquantized_tri)
                 || (is_frac
                     && (has_atlas_glyph
-                        || self.paint.pixel_snap.easing()
+                        || self.paint.pixel_snap.or_init().easing()
                         || has_unshiftable_shape
                         || needs_retry_for_rigid)))
                 && let Some(bridge) = self.paint.present.as_deref_mut()
@@ -267,7 +267,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                 // static vector layers crossing half-pixel edges (e.g. 0.49 -> 0.51 px) ease
                 // smoothly and match fresh paint coordinates instead of snap-jumping 1 px.
                 if pose.translation != rune_motion::Vec2::ZERO
-                    || self.paint.pixel_snap.has_active_rigid(cap.root_node)
+                    || self.paint.pixel_snap.or_init().has_active_rigid(cap.root_node)
                 {
                     let raw = [
                         pixel_snap::quantize_px(pose.translation.x * s),
@@ -279,15 +279,15 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                         .as_deref()
                         .and_then(|b| b.latest_frame())
                         .is_some_and(|f| f.layer(cap.spec.id).is_some_and(|l| l.has_active_motion));
-                    if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(cap.root_node)
+                    if was_eligible_moving && !self.paint.pixel_snap.or_init().has_rigid_track(cap.root_node)
                     {
-                        self.paint.pixel_snap.seed_moving_rigid(cap.root_node, raw);
+                        self.paint.pixel_snap.or_insert().seed_moving_rigid(cap.root_node, raw);
                     }
                     let moving = [
                         pose.has_active_motion && pose.translation.x != 0.0,
                         pose.has_active_motion && pose.translation.y != 0.0,
                     ];
-                    let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                    let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide(
                         cap.root_node,
                         raw,
                         moving,
@@ -312,7 +312,7 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
                     pose.has_active_motion && pose.scroll_delta.x != 0.0,
                     pose.has_active_motion && pose.scroll_delta.y != 0.0,
                 ];
-                let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                let (corr, gliding) = self.paint.pixel_snap.or_insert().rigid_glide(
                     scroll_key,
                     raw,
                     moving,

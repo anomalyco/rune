@@ -2,6 +2,8 @@
 //! and `loop_step_checked` parity under atlas-only font smoothing (`FontSmoothing::On`) vs
 //! continuous sub-pixel outline gliding under `FontSmoothing::WindfoilChromium`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::TEST_SCROLL_PIXEL_SNAP;
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::text::outline::Support;
@@ -86,7 +88,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
             glyphs.iter().all(|g| g.radii[3] == 0.0),
             "FontSmoothing::On step={step} must stay on Emit::Atlas"
         );
-        let shifted = atlas_rt.paint_keep_last_kept().saturating_sub(atlas_rt.paint.keep.unshifted_kept);
+        let shifted = atlas_rt.paint_keep_last_kept().saturating_sub(atlas_rt.paint.keep.or_init().unshifted_kept);
         // Only 1 of the 10 rows (2 nodes) starts offscreen, so >= 4 shifted nodes proves visible
         // text rows shift-copied cleanly under strict self-check.
         if y != prev_y && shifted >= 4 {
@@ -100,7 +102,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
         "FontSmoothing::On snapped scroll must shift-copy visible rows (got {visible_shift_frames})"
     );
     assert!(
-        atlas_rt.paint.keep.stats.shifted_hits > 0,
+        atlas_rt.paint.keep.or_init().stats.shifted_hits > 0,
         "FontSmoothing::On snapped scroll must record PaintKeep shifted_hits"
     );
 

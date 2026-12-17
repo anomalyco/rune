@@ -322,11 +322,12 @@ impl PaintKeepCoreExt for RuntimeCore {
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
     fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
-        let retry_pass = std::mem::take(&mut self.paint.keep.in_retry);
-        self.paint.keep.reset_pass_telemetry();
-        self.paint.keep.frame_paint_passes = self.paint.keep.frame_paint_passes.saturating_add(1);
-        let second = !retry_pass && self.paint.keep.painted == self.paint.keep.frame;
-        self.paint.keep.painted = self.paint.keep.frame;
+        let k = self.paint.keep.or_insert();
+        let retry_pass = std::mem::take(&mut k.in_retry);
+        k.reset_pass_telemetry();
+        k.frame_paint_passes = k.frame_paint_passes.saturating_add(1);
+        let second = !retry_pass && k.painted == k.frame;
+        k.painted = k.frame;
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
         // excluded per-node (lifted subtrees + ancestors) so Pass-0 sibling subtrees keep cleanly.
         let flying = !self.motion.flying.is_empty();
@@ -350,7 +351,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         let is_snap = self.paint.is_snapshot();
         let atlas_stamp = self.keep_atlas_stamp();
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);
         (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
@@ -379,7 +380,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.end.len() == n && k.old.len() == n {
             self.keep_finish_retry_begin(evicted_pages);
-            layout_shift::clear_layout_cand(&mut self.paint.keep.scan_flags);
+            layout_shift::clear_layout_cand(&mut self.paint.keep.or_insert().scan_flags);
             return;
         }
         if !k.recording {
@@ -419,7 +420,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             }
         }
         if has_lifted { scan::prepare_lifted(self, tree_order); }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         let same_topo = if same_topo_known {
             debug_assert!(k.prev.iter().enumerate().all(|(i, r)| r.id == self.tree.nodes[i].id));
             if k.old_identity_len != Some(n) {
@@ -438,9 +439,9 @@ impl PaintKeepCoreExt for RuntimeCore {
         let (prev_plain_own, prev_any_screen_box) = (k.prev_plain_own, k.prev_any_screen_box);
         scan::fill_fits(self, clean_spans_ok && preserve_fits);
         self.prepare_virtual_origins(n);
-        if !self.paint.keep.on {
+        if !self.paint.keep.or_init().on {
             let first_plain_own = (!has_lifted).then(|| scan::compute_plain_own(self)).flatten();
-            let k = &mut self.paint.keep;
+            let k = self.paint.keep.or_insert();
             k.prev_plain_own = first_plain_own;
             k.same_topo.text_fill_gen_at_paint = text_fill_gen;
             if k.track_reasons {
@@ -450,7 +451,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
@@ -458,7 +459,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
         self.reconcile_virtual_origin_steps(n, same_topo);
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
             k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
@@ -470,7 +471,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let (mut clean_idx, mut i) = (0usize, 0usize);
         while i < n {
             if let Some(default_own) = fast_clean_own
-                && let Some(&(cs, ce)) = self.paint.keep.same_topo.clean_spans.get(clean_idx)
+                && let Some(&(cs, ce)) = self.paint.keep.or_init().same_topo.clean_spans.get(clean_idx)
                 && cs as usize == i
             {
                 clean_idx += 1;
@@ -480,7 +481,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             }
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
-            let k = &mut self.paint.keep;
+            let k = self.paint.keep.or_insert();
             k.own_at.push(own);
             if fit { k.scan_flags[i] |= SCAN_KEEP; }
             if !reuse_end {
@@ -526,7 +527,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             }
             i += 1;
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
         k.prev_plain_own = (!has_lifted).then_some(scan_ctx.plain_own).flatten();
@@ -551,15 +552,15 @@ impl PaintKeepCoreExt for RuntimeCore {
 
     /// Opens node `i`'s record, before it paints anything.
     fn keep_open(&mut self, i: usize, glyphs: usize) {
-        self.paint.keep.node_unquantized_tri = false;
+        self.paint.keep.or_insert().node_unquantized_tri = false;
         self.paint.slide_node_opens(i, self.instances.len(), self.env.scale);
-        if !self.paint.keep.recording { return; }
-        if self.paint.keep.has_lifted && !self.paint.keep.in_lifted && self.is_lifted_root(i) {
-            debug_assert!(self.paint.keep.open.is_empty(), "keep_close(None) closed Pass 0 before Pass 1");
-            self.paint.keep.in_lifted = true;
+        if !self.paint.keep.or_init().recording { return; }
+        if self.paint.keep.or_init().has_lifted && !self.paint.keep.or_init().in_lifted && self.is_lifted_root(i) {
+            debug_assert!(self.paint.keep.or_init().open.is_empty(), "keep_close(None) closed Pass 0 before Pass 1");
+            self.paint.keep.or_insert().in_lifted = true;
         }
-        if self.paint.keep.in_lifted {
-            let k = &mut self.paint.keep;
+        if self.paint.keep.or_init().in_lifted {
+            let k = self.paint.keep.or_insert();
             let mut rec = PaintRec::default();
             rec.id = self.tree.nodes[i].id;
             rec.epoch = self.tree.nodes[i].epoch;
@@ -568,7 +569,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             k.shift[i] = shift::ShiftRec::default();
             return;
         }
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         if k.page_track.has_mid_frame_reset(&self.text.atlas) {
             if k.on {
                 k.page_track.sync_mid_frame(&self.text.atlas, &k.prev, &k.prev_rec_extras, &k.prev_pages, &k.old, &mut k.scan_flags);
@@ -586,8 +587,8 @@ impl PaintKeepCoreExt for RuntimeCore {
             overlay: self.hit.overlay_hits.len() as u32,
             help: self.hit.help_hits.len() as u32,
             drop: self.hit.drop_hits.len() as u32,
-            pages: self.paint.keep.pages.len() as u32,
-            images: self.paint.keep.images.len() as u32,
+            pages: self.paint.keep.or_init().pages.len() as u32,
+            images: self.paint.keep.or_init().images.len() as u32,
             glyphs: glyphs as u32,
         };
         let rec = PaintRec {
@@ -601,10 +602,10 @@ impl PaintKeepCoreExt for RuntimeCore {
             extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
             inst_len: 0,
             range_mask: 0,
-            flags: (if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
+            flags: (if (self.paint.keep.or_init().scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 })
                 | (if keep { REC_FLAG_KEEP } else { 0 }),
         };
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.recs[i] = rec;
         k.shift[i] = shift::ShiftRec::default();
         k.open.push(i);

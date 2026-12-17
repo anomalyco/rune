@@ -13,6 +13,7 @@
 #[doc(hidden)] pub mod overflow;
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::machine::Attempt;
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -702,8 +703,8 @@ impl RuntimeCore {
         if moved || interrupted_motion {
             self.note_wheel_direct_snap(id, true, before, delta, phased);
         }
-        if moved && notch {
-            self.paint.pixel_snap.snap_rigid_x(id);
+        if moved && notch && let Some(snap) = self.paint.pixel_snap.get_mut() {
+            snap.snap_rigid_x(id);
         }
         self.wheel_input_begins();
         let new_offset = self

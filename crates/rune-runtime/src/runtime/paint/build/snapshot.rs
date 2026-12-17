@@ -326,8 +326,8 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
                 self.core.paint.fast.snapshot = None;
-                self.core.paint.keep.off_once = true;
-                self.core.paint.keep.cycles.begin(0);
+                self.core.paint.keep.or_insert().off_once = true;
+                self.core.paint.keep.or_insert().cycles.begin(0);
                 self.core.paint.fast.headless_geom_only = true;
                 if self.completed {
                     self.core.paint.fast.invalidate_upload_prefix();

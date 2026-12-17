@@ -226,7 +226,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     /// Records rigid-scroll slots for active scroll viewports right after `keep_end`.
     fn record_scroll_slots(&mut self, vp: [f32; 4]) {
-        if !self.paint.keep.recording || self.reduced_motion
+        if !self.paint.keep.or_init().recording || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
         {
@@ -236,9 +236,12 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
         if lists.scrolls.is_empty() { return; }
         let s = self.env.scale;
         let pow2 = is_pow2_scale(s);
-        let (mut recorded, mut pool) = (std::mem::take(&mut self.paint.keep.cycles.scrolls), std::mem::take(&mut self.paint.keep.cycles.scroll_pool));
+        let (mut recorded, mut pool) = {
+            let cycles = &mut self.paint.keep.or_insert().cycles;
+            (std::mem::take(&mut cycles.scrolls), std::mem::take(&mut cycles.scroll_pool))
+        };
         recorded.clear();
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let store = self.scene.store();
         let has_active_tracks = store.active_len() > 0;
         let mut above_deps: Option<Vec<usize>> = None;
@@ -466,7 +469,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 check_inst, painted_base, base_clip_ids, base_cold_ids, invalidated_keep: false,
             });
         }
-        let cyc = &mut self.paint.keep.cycles;
+        let cyc = &mut self.paint.keep.or_insert().cycles;
         cyc.scrolls = recorded;
         cyc.scroll_pool = pool;
         cyc.scroll_base_inh_clips_len = self.paint.inh_clips.len();
@@ -476,7 +479,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
-        if self.paint.keep.cycles.scrolls.is_empty() || self.motion.has_rewind()
+        if self.paint.keep.or_init().cycles.scrolls.is_empty() || self.motion.has_rewind()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
@@ -484,8 +487,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             return Err("motion: a scroll");
         }
         let lists = self.node_lists();
-        let slots = &self.paint.keep.cycles.scrolls;
-        let track_slots = &self.paint.keep.cycles.track_slots;
+        let slots = &self.paint.keep.or_init().cycles.scrolls;
+        let track_slots = &self.paint.keep.or_init().cycles.track_slots;
         let scale_f64 = f64::from(self.env.scale);
         let land_wheels = !self.wheel_glides();
         let commit_gen = self.commit.commit_gen();
@@ -637,7 +640,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
     }
 
     fn predict_scroll_steps(&self, steps: &[ScrollStep], predicted: &mut [Instance]) {
-        let slots = &self.paint.keep.cycles.scrolls;
+        let slots = &self.paint.keep.or_init().cycles.scrolls;
         for step in steps {
             let sl = &slots[step.slot_idx];
             if step.step_x != 0.0 || step.step_y != 0.0 {
@@ -647,12 +650,12 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
     }
 
     fn apply_scroll_steps(&mut self, steps: &[ScrollStep], patched: &mut Vec<u32>) {
-        let cyc = &self.paint.keep.cycles;
+        let cyc = &self.paint.keep.or_init().cycles;
         let (base_clips_len, base_cold_len, base_sticky_len) =
             (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len);
         for step in steps {
             let (node, node_id, end, inst, hits, wheel, overlay, help, drop_r, vp_clip, vp_pclip, flags, s, need_inval, base, base_clip_ids, base_cold_ids) = {
-                let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
+                let sl = &mut self.paint.keep.or_insert().cycles.scrolls[step.slot_idx];
                 sl.applied_drawn = [step.next_drawn_x, step.next_drawn_y];
                 sl.applied_snap = step.target_snap;
                 if let Some((_, _, ref mut r)) = sl.check_inst { r[0] += step.step_x; r[1] += step.step_y; }
@@ -677,7 +680,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 self.note_hand_scroll_frame(node_id, self.clock);
                 let due = self.earliest_retained_scroll_hold_due(self.clock); self.wake_for_scroll_hold(due);
             }
-            self.paint.pixel_snap.advance_rigid_raw(node_id, step.next_raw);
+            self.paint.pixel_snap.or_insert().advance_rigid_raw(node_id, step.next_raw);
             let (has_inner, has_layer, has_round, has_hover) =
                 ((flags & INNER_CLIP) != 0, (flags & HAS_LAYER) != 0, (flags & INNER_ROUND) != 0, (flags & INNER_HOVER) != 0);
             if step.step_x != 0.0 || step.step_y != 0.0 {
@@ -708,8 +711,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 if update_sticky_frame && base.is_some() { self.scroll.sticky_frame.truncate_frames(base_sticky_len); }
                 let mut layer_end = 0usize;
                 for (d, j) in (node + 1..end).enumerate() {
-                    if has_layer && (self.paint.keep.shift[j].flags & SELF_LAYER) != 0 {
-                        layer_end = layer_end.max(self.paint.keep.recs[j].end as usize);
+                    if has_layer && (self.paint.keep.or_init().shift[j].flags & SELF_LAYER) != 0 {
+                        layer_end = layer_end.max(self.paint.keep.or_init().recs[j].end as usize);
                     }
                     let mut h = self.paint.inh_scratch[j];
                     if let Some(ref b) = base {
@@ -791,9 +794,9 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     vh.rigid[1] = shift_offset(vh.rigid[1], step.ddy, s, pow2);
                 }
             }
-            let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
+            let sl = &mut self.paint.keep.or_insert().cycles.scrolls[step.slot_idx];
             (sl.painted_base, sl.base_clip_ids, sl.base_cold_ids) = (base, base_clip_ids, base_cold_ids);
-            if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
+            if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
         }
     }
 }

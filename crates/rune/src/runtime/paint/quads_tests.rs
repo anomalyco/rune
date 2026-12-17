@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{
     Color, Cx, El, Env, Runtime, ScrollFade, ScrollSpec, Span, TextStyle, col, rich, row, text,
@@ -35,7 +37,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
     for scale in [1.0, 2.0] {
         let mut cached = Runtime::new(Pos { x: 8.0, y: 12.0 }, view, (400.0, 240.0), Env::new(true, scale));
         let mut uncached = Runtime::new(Pos { x: 8.0, y: 12.0 }, view, (400.0, 240.0), Env::new(true, scale));
-        uncached.paint.text_quads.set_limits(0, 0);
+        uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
         cached.frame(0.0);
         uncached.frame(0.0);
@@ -57,7 +59,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
                 p.y = ny;
                 tx.instant();
             });
-            cached.paint.keep.off_once = true;
+            cached.paint.keep.or_insert().off_once = true;
             cached.frame(1.0 / 120.0);
 
             uncached.update(|p, tx| {
@@ -65,7 +67,7 @@ fn translated_unclipped_text_hits_quads_and_matches_uncached() {
                 p.y = ny;
                 tx.instant();
             });
-            uncached.paint.keep.off_once = true;
+            uncached.paint.keep.or_insert().off_once = true;
             uncached.frame(1.0 / 120.0);
 
             let cur_first = cached.instances.iter().find(|i| i.params[1] == KIND_GLYPH).expect("glyph").rect;
@@ -138,7 +140,7 @@ fn translated_clipped_and_faded_text_hits_quads_and_matches_uncached() {
 
     let mut cached = Runtime::new((), scroll_view, (340.0, 220.0), Env::new(true, 2.0));
     let mut uncached = Runtime::new((), scroll_view, (340.0, 220.0), Env::new(true, 2.0));
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     for r in [&mut cached, &mut uncached] {
         for _ in 0..30 {
@@ -155,11 +157,11 @@ fn translated_clipped_and_faded_text_hits_quads_and_matches_uncached() {
         let dy = if step < 16 { -4.0 } else { 4.0 };
         let copies_before = cached.paint.quads_copied();
         cached.wheel(100.0, 80.0, dy);
-        cached.paint.keep.off_once = true;
+        cached.paint.keep.or_insert().off_once = true;
         cached.frame(1.0 / 120.0);
 
         uncached.wheel(100.0, 80.0, dy);
-        uncached.paint.keep.off_once = true;
+        uncached.paint.keep.or_insert().off_once = true;
         uncached.frame(1.0 / 120.0);
 
         assert!(
@@ -195,7 +197,7 @@ fn fractional_device_pixel_shift_refreshes_phase_and_matches_uncached() {
 
     let mut cached = Runtime::new(4.0f32, view, (300.0, 120.0), Env::new(true, 1.5));
     let mut uncached = Runtime::new(4.0f32, view, (300.0, 120.0), Env::new(true, 1.5));
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
 
     cached.frame(0.0);
     uncached.frame(0.0);
@@ -207,13 +209,13 @@ fn fractional_device_pixel_shift_refreshes_phase_and_matches_uncached() {
         *x = 5.0;
         tx.instant();
     });
-    cached.paint.keep.off_once = true;
+    cached.paint.keep.or_insert().off_once = true;
     cached.frame(1.0 / 120.0);
     uncached.update(|x, tx| {
         *x = 5.0;
         tx.instant();
     });
-    uncached.paint.keep.off_once = true;
+    uncached.paint.keep.or_insert().off_once = true;
     uncached.frame(1.0 / 120.0);
     assert_eq!(cached.paint.quads_copied(), copies_before, "0.5 px phase change must not reuse old phase");
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
@@ -224,13 +226,13 @@ fn fractional_device_pixel_shift_refreshes_phase_and_matches_uncached() {
         *x = 7.0;
         tx.instant();
     });
-    cached.paint.keep.off_once = true;
+    cached.paint.keep.or_insert().off_once = true;
     cached.frame(1.0 / 120.0);
     uncached.update(|x, tx| {
         *x = 7.0;
         tx.instant();
     });
-    uncached.paint.keep.off_once = true;
+    uncached.paint.keep.or_insert().off_once = true;
     uncached.frame(1.0 / 120.0);
     assert_eq!(cached.paint.quads_copied(), copies_mid + 1, "+3.0 px shift at same phase hits TextQuads");
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
@@ -247,22 +249,22 @@ fn overwriting_text_quads_reuses_instance_buffer_capacity() {
     let mut rt = Runtime::new(10u32, view, (300.0, 100.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let node_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reading")).unwrap().id;
-    let (ptr0, cap0) = rt.paint.text_quads.instance_ptr_and_cap(node_id, 0).expect("cached entry");
+    let (ptr0, cap0) = rt.paint.text_quads.or_init().instance_ptr_and_cap(node_id, 0).expect("cached entry");
     assert!(cap0 >= 14);
 
     for step in 11..=20u32 {
         rt.update(|v, _| *v = step);
         rt.frame(step as f64 / 120.0);
-        let (ptr, cap) = rt.paint.text_quads.instance_ptr_and_cap(node_id, 0).expect("cached entry");
+        let (ptr, cap) = rt.paint.text_quads.or_init().instance_ptr_and_cap(node_id, 0).expect("cached entry");
         assert_eq!(ptr, ptr0, "step={step}: Vec<Instance> buffer pointer reused across overwrite");
         assert_eq!(cap, cap0, "step={step}: Vec<Instance> capacity preserved across overwrite");
     }
 
     // Tightening max_bytes below the entry's updated cost drops it cleanly with zero byte drift.
-    let small_cap_limit = rt.paint.text_quads.bytes() - 1;
-    rt.paint.text_quads.set_limits(8, small_cap_limit);
-    assert_eq!(rt.paint.text_quads.len(), 0);
-    assert_eq!(rt.paint.text_quads.bytes(), 0);
+    let small_cap_limit = rt.paint.text_quads.or_init().bytes() - 1;
+    rt.paint.text_quads.or_insert().set_limits(8, small_cap_limit);
+    assert_eq!(rt.paint.text_quads.or_init().len(), 0);
+    assert_eq!(rt.paint.text_quads.or_init().bytes(), 0);
 }
 
 /// Scrolling low-bearing underscore glyphs (`"___"`, whose top sits >4 px below the baseline at
@@ -293,7 +295,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
 
     let mut cached = Runtime::new(y0_pt, y_view, (240.0, 240.0), Env::new(true, 2.0));
     let mut uncached = Runtime::new(y0_pt, y_view, (240.0, 240.0), Env::new(true, 2.0));
-    uncached.paint.text_quads.set_limits(0, 0);
+    uncached.paint.text_quads.or_insert().set_limits(0, 0);
     cached.frame(0.0);
     uncached.frame(0.0);
     assert_eq!(instance_bytes(&cached), instance_bytes(&uncached));
@@ -303,7 +305,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
             *y = y1_pt;
             tx.instant();
         });
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 120.0);
     }
     assert_eq!(
@@ -325,7 +327,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
 
     let mut cx_cached = Runtime::new(60.25f32, x_view, (300.0, 120.0), Env::new(true, 2.0));
     let mut cx_uncached = Runtime::new(60.25f32, x_view, (300.0, 120.0), Env::new(true, 2.0));
-    cx_uncached.paint.text_quads.set_limits(0, 0);
+    cx_uncached.paint.text_quads.or_insert().set_limits(0, 0);
     cx_cached.frame(0.0);
     cx_uncached.frame(0.0);
     assert_eq!(instance_bytes(&cx_cached), instance_bytes(&cx_uncached));
@@ -337,7 +339,7 @@ fn underscore_zero_crossing_at_2x_and_centered_wrap_overflow_match_uncached() {
                 *x = nx;
                 tx.instant();
             });
-            rt.paint.keep.off_once = true;
+            rt.paint.keep.or_insert().off_once = true;
             rt.frame(1.0 / 120.0);
         }
         assert_eq!(

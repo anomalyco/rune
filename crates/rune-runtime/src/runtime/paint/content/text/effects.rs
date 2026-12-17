@@ -1,6 +1,7 @@
 //! Per-piece glyph outline stroke and drop-shadow emission, painted behind normal glyph fills.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub struct EffectPiece<'a> {
     #[doc(hidden)] pub node_id: NodeId,
@@ -125,7 +126,7 @@ fn emit_effect_pass(
         };
         let (x1, y1) = (x0 + q.rect[2] * zoom, y0 + q.rect[3] * zoom);
         let out = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
-        paint.keep.cycles.glyph([x0, y0, x1, y1], !out);
+        paint.keep.or_insert().cycles.glyph([x0, y0, x1, y1], !out);
         if out {
             continue;
         }

@@ -449,8 +449,8 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             && !a.skip_paint
             && a.loop_vis
             && a.base_opacity > 0.0
-            && self.paint.keep.cycles.open.is_none()
-            && !self.paint.keep.cycles.has_open_cycle()
+            && self.paint.keep.or_init().cycles.open.is_none()
+            && !self.paint.keep.or_init().cycles.has_open_cycle()
             && a.pmod_paint_opacity > 0.0
             && a.loop_value.is_some_and(|v| v > 0.0)
             && n.vis.layer_opacity == 1.0
@@ -494,7 +494,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             let paint_scale = a.base_own * a.pmod_paint_opacity;
             let ink = blend::flat_base(a.resolved_fill, a.srgb, true);
             let ink_opaque = blend::flat_base(a.resolved_fill, a.srgb, false);
-            self.paint.keep.cycles.record(
+            self.paint.keep.or_insert().cycles.record(
                 a.i,
                 self.instances.len(),
                 curve,

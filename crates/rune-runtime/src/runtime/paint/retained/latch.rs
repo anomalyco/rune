@@ -714,7 +714,7 @@ impl PaintRetainedLatchCoreExt for RuntimeCore {
     #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
         if !used() {
-            return self.paint.keep.recs[owner].capture_slot();
+            return self.paint.keep.or_init().recs[owner].capture_slot();
         }
         self.retained_unmark_owner_slot_impl(owner)
     }

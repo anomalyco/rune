@@ -3,6 +3,7 @@
 //! snapped `ShiftRec::{bounds, cull}` matching `shift::note_painted`.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct SlackTextPatch {
@@ -113,7 +114,7 @@ use super::*;
     if full_w > 0.0 && (laid_out <= 0.0 || full_w > laid_out.min(old_box_w).min(new_box_w)) {
         return None;
     }
-    if rt.paint.pixel_snap.node_gliding(n.id)
+    if rt.paint.pixel_snap.or_init().node_gliding(n.id)
         || old_ent_sp.is_some_and(|sp| sp.left_moving())
         || pcold.snap_parent.is_some_and(|sp| sp.left_moving())
     {
@@ -203,7 +204,7 @@ use super::*;
     let bleed = spec.paint_bleed_pt() * s;
     let m = pcold.blur * s * 3.0 + bleed + 2.0;
     let new_cull = [sr0[0] - m, sr0[1] - m, sr0[2] + m, sr0[3] + m];
-    let cur_vp = rt.paint.keep.vp;
+    let cur_vp = rt.paint.keep.or_init().vp;
     if !(vis_clip[2] > vis_clip[0]
         && vis_clip[3] > vis_clip[1]
         && sr0[2] >= vis_clip[0].max(cur_vp[0]) - m
@@ -255,7 +256,7 @@ use super::*;
         text_y1_hi.max(text_y0_hi + full_h) + pad_y,
     ];
 
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let prev_inst = r.inst(&k.prev_rec_extras);
     let mut inst_bounds: Option<[f32; 4]> = None;
     if prev_inst[0] < prev_inst[1] {

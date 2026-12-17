@@ -257,7 +257,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             return false;
         }
         if self.try_splice_dirty_versioned_shapes() {
-            self.paint.keep.record_shape_splice();
+            self.paint.keep.or_insert().record_shape_splice();
             return true;
         }
         let was_idle = self.paint.fast.idle_stamp.is_some();
@@ -274,10 +274,10 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 .record_moved(self.scene.paint_changed()[prev_changed..].iter().copied());
         }
         self.paint.advance_keep_frame();
-        self.paint.keep.frame_hits = 0;
-        self.paint.keep.frame_misses = 0;
-        self.paint.keep.frame_unshifted_hits = 0;
-        self.paint.keep.record_double_build_shape();
+        self.paint.keep.or_insert().frame_hits = 0;
+        self.paint.keep.or_insert().frame_misses = 0;
+        self.paint.keep.or_insert().frame_unshifted_hits = 0;
+        self.paint.keep.or_insert().record_double_build_shape();
         let build_anim = self.build();
         if !self.motion.flights().is_empty() {
             let _ = self.paint.draw_text_flights(
@@ -374,7 +374,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.leaf_splice_info(i) else {
+            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
             let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
@@ -523,12 +523,12 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             }
         }
         self.clear_versioned_shape_frame_revs();
-        self.paint.keep.cycles.begin(self.commit.commits);
+        self.paint.keep.or_insert().cycles.begin(self.commit.commits);
         self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), false, false, false);
         let total = self.tree.nodes.len();
         let misses = patches.len().min(total);
-        self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;
-        self.paint.keep.frame_misses = misses.min(u32::MAX as usize) as u32;
+        self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
+        self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
         if self.has_dirty_active_shape() {
@@ -618,7 +618,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if let Some(shape) = resolved.as_deref() {
                 let flags = crate::runtime::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
                 if flags.unquantized_tri {
-                    self.paint.keep.node_unquantized_tri = true;
+                    self.paint.keep.or_insert().node_unquantized_tri = true;
                     if self.paint.has_open_retained_capture() {
                         self.paint.fast.retained_unquantized_tri = true;
                     }

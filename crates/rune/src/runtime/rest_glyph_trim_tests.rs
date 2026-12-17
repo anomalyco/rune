@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, el, text};
 
 #[test]
@@ -125,7 +127,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
     rt.frame(0.0);
 
     // Warm TextQuads on page 0.
-    rt.paint.keep.off_once = true;
+    rt.paint.keep.or_insert().off_once = true;
     rt.frame(1.0 / 60.0);
     let hits_before = rt.paint.quads_copied();
     assert!(hits_before >= 2, "expected page-0 TextQuads hits, got {hits_before}");
@@ -140,7 +142,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
 
     // Two frames touching only page 0 leave overflow page 1 `Use::Idle`.
     for _ in 0..2 {
-        rt.paint.keep.off_once = true;
+        rt.paint.keep.or_insert().off_once = true;
         rt.frame(1.0 / 60.0);
     }
     let hits_before_trim = rt.paint.quads_copied();
@@ -153,7 +155,7 @@ fn text_quads_per_page_validation_keeps_page0_warm_across_page1_reclaim() {
         "ColdTrim must evict and pop trailing Use::Idle overflow page 1"
     );
 
-    rt.paint.keep.off_once = true;
+    rt.paint.keep.or_insert().off_once = true;
     rt.frame(1.0 / 60.0);
     assert!(
         rt.paint.quads_copied() >= hits_before_trim + 2,
@@ -235,7 +237,7 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     rt.core_mut().trim_after_view_close();
     assert_eq!(rt.text.atlas.page_count(), 1);
     assert_ne!(rt.paint_count(), paint_cycle_before, "reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key(), "reclaim must invalidate PaintKeep");
+    assert!(rt.core().paint.keep.or_init().off_once && !rt.core().paint.keep.or_init().has_key(), "reclaim must invalidate PaintKeep");
     assert!(rt.core().paint.fast.idle_stamp.is_none(), "reclaim must invalidate IdlePaintStamp");
     assert!(rt.core().commit.dirty, "reclaim must mark runtime dirty so LoopOnly rebuilds UVs");
 
@@ -261,7 +263,7 @@ fn reclaim_idle_pages_invalidates_paint_keep_cycles_and_idle_stamp_for_loop_only
     rt.core_mut().rest();
     assert_eq!(rt.text.atlas.page_count(), 1);
     assert_ne!(rt.paint_count(), paint_cycle_before_rest, "rest reclaim must bump cycles.paint");
-    assert!(rt.core().paint.keep.off_once && !rt.core().paint.keep.has_key());
+    assert!(rt.core().paint.keep.or_init().off_once && !rt.core().paint.keep.or_init().has_key());
     assert!(rt.core().paint.fast.idle_stamp.is_none());
     assert!(rt.core().commit.dirty);
 

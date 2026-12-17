@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -252,7 +254,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     });
     assert!(rt_b.frame(1.0 / 120.0), "launched flight starts animating");
     assert!(!rt_b.core().motion.flying.is_empty(), "flight must be airborne");
-    assert!(!rt_b.core().paint.keep.is_recording(), "flying frame must be non-recording");
+    assert!(!rt_b.core().paint.keep.or_init().is_recording(), "flying frame must be non-recording");
     let (shared_id_b, shared_epoch_b) = rt_b
         .core()
         .tree

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 
 fn quad(kind: f32, p0: f32, p2: f32) -> Instance {
@@ -205,7 +207,7 @@ fn scroll_paint_keep_fractional_scales_zero_mismatches() {
     let mut results = Vec::new();
     for scale in [1.0f32, 1.1, 1.25, 1.5, 1.75, 2.0, 2.25] {
         let mut rt = Runtime::new(S, view, (400.0, 1400.0), Env::new(true, scale));
-        rt.core_mut().paint.keep.allow_check_mismatch = true;
+        rt.core_mut().paint.keep.or_insert().allow_check_mismatch = true;
         rt.set_paint_keep_strict(false);
         rt.frame(0.0);
         rt.frame(0.016);

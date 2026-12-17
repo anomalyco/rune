@@ -15,7 +15,7 @@ impl PaintRetainedCoverageTextCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn record_captured_text_coverage_impl(&mut self, leaf: &TextLeaf) {
-        let (present, keep) = (&mut self.paint.present, &mut self.paint.keep);
+        let (present, keep) = (&mut self.paint.present, self.paint.keep.or_insert());
         let Some(cap) = present.as_deref_mut().and_then(|p| p.open_capture.as_mut()) else {
             return;
         };

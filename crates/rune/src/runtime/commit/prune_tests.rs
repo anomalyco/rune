@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use super::prune::REVEALS_KEPT;
 use crate::{Env, GrowthSpec, ScrollSpec, col, el, text};
@@ -105,7 +107,7 @@ fn resident_caches_and_node_flags_clear_when_exit_finishes() {
     assert!(rt.tree.has_sticky, "sticky header sets has_sticky");
     assert!(rt.tree.has_cache, "cached header sets has_cache");
     // Simulate a resident GPU cache entry with no CPU-side node_caches entry.
-    rt.paint.node_caches.clear();
+    rt.paint.node_caches.or_insert().clear();
     rt.text.atlas.resident_caches.insert(hdr_id.0, 42);
 
     rt.update(|on, _| *on = false);

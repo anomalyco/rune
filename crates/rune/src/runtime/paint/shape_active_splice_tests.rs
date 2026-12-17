@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -193,10 +195,10 @@ fn active_shape_only_splice_skips_build_for_fixed_len_live_shape_and_live_rev_wi
     // 5. Subsequent PaintKeep strict_check verifies zero bookkeeping drift after splices.
     #[cfg(debug_assertions)]
     {
-        rt.core_mut().paint.keep.strict_check = true;
+        rt.core_mut().paint.keep.or_insert().strict_check = true;
         rt.core_mut().invalidate();
         assert!(!rt.frame(1.0 / 60.0));
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     }
 }
 
@@ -351,7 +353,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
     while !done.load(Ordering::Acquire) {
         rt.frame(1.0 / 120.0);
         #[cfg(debug_assertions)]
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     }
     writer.join().unwrap();
     for _ in 0..4 {
@@ -360,7 +362,7 @@ fn guard1_concurrent_rev_bump_and_shape_replacement_triggers_race_rewake_with_ze
         }
         rt.frame(1.0 / 120.0);
         #[cfg(debug_assertions)]
-        assert_eq!(rt.core().paint.keep.check_mismatches, 0);
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     }
     assert!(rt.core().rests());
     assert!(!rt.core().has_dirty_active_shape());
@@ -580,7 +582,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         hrt.frame(0.0);
         let cache_sig0 = matches!(hazard, Hazard::Cached).then(|| {
             let cid = hrt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
-            let sig = hrt.core().paint.node_caches[&cid].signature;
+            let sig = hrt.core().paint.node_caches.or_init()[&cid].signature;
             hrt.core_mut().text.atlas.resident_caches.insert(cid.0, sig);
             (cid, sig)
         });
@@ -591,7 +593,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         assert_eq!(hrt.core().paint.fast.active_shape_splices, 0, "hazard must fail closed");
         assert!(hrt.core().tree.build_gen > b_before, "hazard must run full build()");
         if let Some((cid, sig0)) = cache_sig0 {
-            assert_ne!(hrt.core().paint.node_caches[&cid].signature, sig0, "El::cache must invalidate");
+            assert_ne!(hrt.core().paint.node_caches.or_init()[&cid].signature, sig0, "El::cache must invalidate");
         }
         let mut fresh = Runtime::new(HzSt { ls: LiveShape::new(next), hazard }, hz_view, (160.0, 60.0), Env::new(true, 1.0));
         fresh.core_mut().track_marks = true;

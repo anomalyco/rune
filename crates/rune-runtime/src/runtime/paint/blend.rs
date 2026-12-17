@@ -2,6 +2,7 @@
 //! the font smoothing mode, and the per-glyph instances they shape.
 
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::text::FontSmoothing;
 
 impl state::PaintState {
@@ -63,7 +64,9 @@ impl RuntimeCore {
             return;
         }
         self.paint.fast.invalidate_idle();
-        self.paint.keep.off_once = true;
+        if let Some(keep) = self.paint.keep.get_mut() {
+            keep.off_once = true;
+        }
         if paused {
             self.paint.fast.image_resume_pending = false;
             self.motion.clear_image_wake();
@@ -250,7 +253,7 @@ impl RuntimeCore {
     /// shading `instances[0]`.
     #[inline]
     fn first_opaque_ground_fill(&self, target: [f32; 2]) -> Option<[f32; 4]> {
-        if self.paint.keep.built_srgb_blend != Some(self.paint.srgb_blend) {
+        if self.paint.keep.get().and_then(|keep| keep.built_srgb_blend) != Some(self.paint.srgb_blend) {
             return None;
         }
         let w = target[0].round();

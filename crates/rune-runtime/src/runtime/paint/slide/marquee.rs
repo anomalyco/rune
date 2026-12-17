@@ -2,6 +2,7 @@
 //! `CyclePaint::loop_step` (split from `slide.rs`).
 
 use crate::render::Kind;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::anchor::boundary_index_live;
 use crate::runtime::key_index::KeyIndex;
 
@@ -298,13 +299,13 @@ impl paint_state::PaintState {
         let end = match self.marquee_fits(nodes, anchors, motion, scene, instances_len, s, pinh, pcold, i, pose_ok, clip) {
             Ok(end) => end,
             Err(why) => {
-                self.keep.cycles.missed = Some(why);
+                self.keep.or_insert().cycles.missed = Some(why);
                 return;
             }
         };
         let ow = scene.get(nodes[i].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         if !ow.x.is_finite() || !ow.y.is_finite() || (ow.x * s).abs() >= MAX_MARQUEE_PX {
-            self.keep.cycles.missed = Some("a marquee out of range");
+            self.keep.or_insert().cycles.missed = Some("a marquee out of range");
             return;
         }
         let painted_snap = snap_slide_px(ow.x, s);
@@ -312,7 +313,7 @@ impl paint_state::PaintState {
         let fade_exact = crate::render::pack_fade(fade, fade_origin, clip);
         let fade_text = crate::render::pack_fade(fade, clip, clip);
         let has_rewind_target = nodes[i..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
-        let c = &mut self.keep.cycles;
+        let c = &mut self.keep.or_insert().cycles;
         let glyph_start = c.slide_glyphs.len();
         let shown_start = c.slide_shown.len();
         c.open = Some(c.slides.len());
@@ -347,7 +348,7 @@ impl paint_state::PaintState {
         pose_ok: bool,
         clip: [f32; 4],
     ) -> Result<usize, &'static str> {
-        let c = &self.keep.cycles;
+        let c = &self.keep.or_init().cycles;
         if !motion.flying.is_empty() { return Err("a slide while something flies"); }
         if c.open.is_some() { return Err("a slide inside a slide"); }
         if c.open_cycle.is_some() { return Err("a slide inside a cycle"); }

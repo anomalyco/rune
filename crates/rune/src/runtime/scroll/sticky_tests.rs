@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Align, Live, Side, col, el, row};
 
@@ -233,7 +235,7 @@ fn cached_section_with_sticky_descendant_stays_live_on_scroll() {
     rt.frame(0.0);
     let cached = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cached")).unwrap();
     assert!(rt.paint.cache_live_scratch[cached], "sticky contents must not reuse a frozen raster");
-    assert!(!rt.paint.node_caches.contains_key(&rt.tree.nodes[cached].id));
+    assert!(!rt.paint.node_caches.or_init().contains_key(&rt.tree.nodes[cached].id));
     let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
     assert_eq!(h.rect[1], 0.0);
     assert_eq!(h.stuck, 100.0);

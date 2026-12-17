@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::ScrollSpec;
 use crate::render::Instance;
 use crate::{Color, Cx, El, Env, Link, LinkPaint, Runtime, col, el, row, text};
@@ -188,7 +190,7 @@ fn steady_state_paint_keep_with_sticky_clips_and_hover_matches_fresh_paint() {
         rt.update(|_, tx| tx.scroll_to_y("list", 40.0));
     }
     copy.frame(DT);
-    fresh.core_mut().paint.keep.off_once = true;
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
     fresh.frame(DT);
 
     // Sweep hover across multiple cards so PaintKeep copies untouched sibling subtrees with
@@ -198,7 +200,7 @@ fn steady_state_paint_keep_with_sticky_clips_and_hover_matches_fresh_paint() {
         copy.pointer_move(80.0, y);
         fresh.pointer_move(80.0, y);
         copy.frame(DT);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(DT);
         assert_eq!(copy.paint_keep_mismatches(), 0, "step={step}: zero PaintKeep mismatches");
         assert!(copy.paint_keep_last_kept() >= 40, "step={step}: untouched cards must keep-copy");

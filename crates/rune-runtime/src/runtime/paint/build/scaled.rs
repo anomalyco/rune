@@ -329,7 +329,7 @@ impl<'a> ScaledGuard<'a> {
         let marks = std::mem::take(&mut core.marks);
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.pending_shape_slot.take();
-        let caret_pulse = core.paint.keep.cycles.caret_pulse.take();
+        let caret_pulse = core.paint.keep.get_mut().and_then(|keep| keep.cycles.caret_pulse.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
         let isolated_scale_ratio = core.paint.fast.isolated_scale_ratio.replace(ratio);
@@ -359,7 +359,9 @@ impl<'a> ScaledGuard<'a> {
         // so repeated scaled repaints hit warm grayscale glyph quads and always swap back on drop.
         std::mem::swap(&mut guard.core.paint.text_quads, &mut guard.core.paint.isolated_text_quads);
         guard.text_quads_swapped = true;
-        guard.core.paint.text_quads.begin_frame();
+        if let Some(text_quads) = guard.core.paint.text_quads.get_mut() {
+            text_quads.begin_frame();
+        }
         if is_window_scope {
             // Window-scope walks visit every ancestor before its descendants, so swapping
             // `inh_scratch` with `isolated_inh_scratch` isolates inheritance in O(1) without
@@ -403,7 +405,11 @@ impl Drop for ScaledGuard<'_> {
         }
         self.core.paint.text_rows = std::mem::take(&mut self.text_rows);
         self.core.paint.fast.pending_shape_slot = self.pending_shape_slot;
-        self.core.paint.keep.cycles.caret_pulse = self.caret_pulse.take();
+        if let Some(caret_pulse) = self.caret_pulse.take() {
+            self.core.paint.keep.or_insert().cycles.caret_pulse = Some(caret_pulse);
+        } else if let Some(keep) = self.core.paint.keep.get_mut() {
+            keep.cycles.caret_pulse = None;
+        }
         self.core.paint.node_image = self.node_image;
         self.core.paint.caret_blink_seen = self.caret_blink_seen;
         if let Some(scroll) = self.input_scroll.take() {

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::text::BrokenParagraph;
 use crate::text::TextSystem;
@@ -135,8 +137,8 @@ fn a_changing_text_replaces_its_previous_quads() {
         rt.update(|s, _| *s = step);
         rt.frame((step as f64 + 1.0) / 120.0);
     }
-    assert!(rt.paint.text_quads.len() <= 2, "expected at most one entry per text node, got {}", rt.paint.text_quads.len());
-    assert!(rt.paint.text_quads.bytes() <= paint::quads::MAX_TEXT_QUAD_BYTES, "tracked bytes stay within budget");
+    assert!(rt.paint.text_quads.or_init().len() <= 2, "expected at most one entry per text node, got {}", rt.paint.text_quads.or_init().len());
+    assert!(rt.paint.text_quads.or_init().bytes() <= paint::quads::MAX_TEXT_QUAD_BYTES, "tracked bytes stay within budget");
     assert!(rt.paint.quads_copied() > copies, "still sibling still copies its quads across commits");
 
     let mut fresh = Runtime::new(40u32, label, (400.0, 200.0), Env::new(true, 2.0));
@@ -170,8 +172,8 @@ fn a_changing_live_text_replaces_its_previous_quads() {
         rt.state.reading.set(format!("{step}.25 bar"));
         rt.frame((step as f64 + 1.0) / 120.0);
     }
-    assert!(rt.paint.text_quads.len() <= 2, "expected at most one entry per node, got {}", rt.paint.text_quads.len());
-    assert!(rt.paint.text_quads.bytes() <= paint::quads::MAX_TEXT_QUAD_BYTES, "tracked bytes stay within budget");
+    assert!(rt.paint.text_quads.or_init().len() <= 2, "expected at most one entry per node, got {}", rt.paint.text_quads.or_init().len());
+    assert!(rt.paint.text_quads.or_init().bytes() <= paint::quads::MAX_TEXT_QUAD_BYTES, "tracked bytes stay within budget");
 
     let mut fresh = Runtime::new(
         LiveState { reading: crate::LiveText::new("40.25 bar") },
@@ -200,7 +202,7 @@ fn multi_paragraph_field_caches_each_visible_paragraph() {
 
     let mut rt = Runtime::new((), multi, (400.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    assert_eq!(rt.paint.text_quads.len(), 3, "each paragraph keeps its own quad cache slot");
+    assert_eq!(rt.paint.text_quads.or_init().len(), 3, "each paragraph keeps its own quad cache slot");
     let copies = rt.paint.quads_copied();
     // Force a paint pass without changing the text so paint_content runs again.
     rt.invalidate();
@@ -221,27 +223,27 @@ fn entry_and_byte_caps_evict_least_recently_used_quads() {
     }
 
     let mut rt = Runtime::new(12usize, many, (400.0, 800.0), Env::new(true, 2.0));
-    rt.paint.text_quads.set_limits(4, usize::MAX);
+    rt.paint.text_quads.or_insert().set_limits(4, usize::MAX);
     rt.frame(0.0);
-    assert!(rt.paint.text_quads.len() <= 4, "entry cap enforced: got {}", rt.paint.text_quads.len());
-    assert!(rt.paint.text_quads.len() >= 1, "cache retains newest entries within entry cap");
+    assert!(rt.paint.text_quads.or_init().len() <= 4, "entry cap enforced: got {}", rt.paint.text_quads.or_init().len());
+    assert!(rt.paint.text_quads.or_init().len() >= 1, "cache retains newest entries within entry cap");
 
     // Measure a single cached entry's footprint, then set a byte cap holding at most two entries.
-    let single_bytes = rt.paint.text_quads.bytes() / rt.paint.text_quads.len();
+    let single_bytes = rt.paint.text_quads.or_init().bytes() / rt.paint.text_quads.or_init().len();
     let two_cap = single_bytes * 2 + single_bytes / 2;
-    rt.paint.text_quads.set_limits(usize::MAX, two_cap);
+    rt.paint.text_quads.or_insert().set_limits(usize::MAX, two_cap);
     rt.invalidate();
     rt.frame(1.0 / 120.0);
-    assert!(rt.paint.text_quads.bytes() <= two_cap, "byte cap enforced: {} > {}", rt.paint.text_quads.bytes(), two_cap);
-    assert!(rt.paint.text_quads.len() <= 2, "byte cap bounded entry count to {}", rt.paint.text_quads.len());
+    assert!(rt.paint.text_quads.or_init().bytes() <= two_cap, "byte cap enforced: {} > {}", rt.paint.text_quads.or_init().bytes(), two_cap);
+    assert!(rt.paint.text_quads.or_init().len() <= 2, "byte cap bounded entry count to {}", rt.paint.text_quads.or_init().len());
 
     // A single entry larger than the budget is not cached and never pushes bytes past the cap.
     let tiny_cap = single_bytes / 2;
-    rt.paint.text_quads.set_limits(16, tiny_cap);
+    rt.paint.text_quads.or_insert().set_limits(16, tiny_cap);
     rt.invalidate();
     rt.frame(2.0 / 120.0);
-    assert_eq!(rt.paint.text_quads.len(), 0, "oversized entries are skipped");
-    assert_eq!(rt.paint.text_quads.bytes(), 0, "byte count stays zero when all entries exceed cap");
+    assert_eq!(rt.paint.text_quads.or_init().len(), 0, "oversized entries are skipped");
+    assert_eq!(rt.paint.text_quads.or_init().bytes(), 0, "byte count stays zero when all entries exceed cap");
 }
 
 /// Unmounted text nodes stop touching their entries and are reclaimed by the 64-frame sweep along
@@ -258,8 +260,8 @@ fn unused_entries_are_pruned_after_64_frames() {
 
     let mut rt = Runtime::new(4usize, rows, (400.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    assert_eq!(rt.paint.text_quads.len(), 4);
-    let four_bytes = rt.paint.text_quads.bytes();
+    assert_eq!(rt.paint.text_quads.or_init().len(), 4);
+    let four_bytes = rt.paint.text_quads.or_init().bytes();
     assert!(four_bytes > 0);
 
     rt.update(|n, _| *n = 1);
@@ -267,6 +269,6 @@ fn unused_entries_are_pruned_after_64_frames() {
         rt.invalidate();
         rt.frame(f as f64 / 120.0);
     }
-    assert_eq!(rt.paint.text_quads.len(), 1, "unmounted nodes pruned after 64 unused frames");
-    assert!(rt.paint.text_quads.bytes() > 0 && rt.paint.text_quads.bytes() < four_bytes, "tracked bytes decreased after prune");
+    assert_eq!(rt.paint.text_quads.or_init().len(), 1, "unmounted nodes pruned after 64 unused frames");
+    assert!(rt.paint.text_quads.or_init().bytes() > 0 && rt.paint.text_quads.or_init().bytes() < four_bytes, "tracked bytes decreased after prune");
 }

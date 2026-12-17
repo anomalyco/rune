@@ -1,5 +1,6 @@
 //! Scroll momentum decay, virtual-list extent/origin helpers, and per-frame scroll stepping.
 use super::*;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::scroll_mode::{self, Event as ModeEvent};
 
 /// Scroll momentum decay (iOS normal: 0.998 per ms).
@@ -322,8 +323,11 @@ impl RuntimeCore {
                 }
                 self.scroll.scroll_motion_frame = frame_id;
                 if !active {
-                    if was_touch_coast && self.pointer.touch_scroll().is_none() {
-                        self.paint.pixel_snap.snap_rigid_y(id);
+                    if was_touch_coast
+                        && self.pointer.touch_scroll().is_none()
+                        && let Some(snap) = self.paint.pixel_snap.get_mut()
+                    {
+                        snap.snap_rigid_y(id);
                     }
                     if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                         st.user_scrolling = st.user_direct

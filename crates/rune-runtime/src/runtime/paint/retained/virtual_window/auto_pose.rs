@@ -99,7 +99,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
         let nodes_gen = self.tree.nodes_gen();
         let hit = self
             .paint
-            .keep
+            .keep.or_init()
             .retained
             .close_ineligible
             .iter()
@@ -125,7 +125,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
     fn viewport_has_unboxed_shape(&self, vp_idx: usize) -> bool {
         if let Some(recorded) = self
             .paint
-            .keep
+            .keep.or_init()
             .recorded_unboxed_shape(vp_idx, self.tree.nodes_gen())
         {
             return recorded;

@@ -2,6 +2,8 @@
 //! half-pixel retarget convergence, observer-independent user-scroll detection, and one-shot
 //! `give_way` final-step `AnchorShift` scoping.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::{Glides, RIGID_EPS};
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::{Color, Cx, El, Env, Runtime, WheelEvent, col, el, row, text};
@@ -435,7 +437,7 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
 
     let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
     let scroll_id = rt.tree.nodes[scroll_idx].id;
-    assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
+    assert!(rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
     // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
@@ -447,7 +449,7 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let (y_driven, reflow_only_y, hold_corr_y, _) = rt.core().debug_scroll_rigid_motion_y(scroll_idx, st);
     assert!(!y_driven && !reflow_only_y && !hold_corr_y, "direct wheel clears hold_corr_y without setting y_driven");
     assert!(
-        rt.core().paint.pixel_snap.has_active_rigid(scroll_id),
+        rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id),
         "matching-phase direct wheel interrupting held collapse must keep RigidGlide active"
     );
 }
@@ -560,7 +562,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
         let final_offset = rt.core().scroll.scrolls[&scroll_id].offset;
         assert!((final_offset - 489.0).abs() < 0.05, "scale={scale}: landed at {final_offset}");
         assert!(
-            !rt.core().paint.pixel_snap.easing(),
+            !rt.core().paint.pixel_snap.or_init().easing(),
             "scale={scale}: target-locked bottom-clamped settle must not schedule RIGID_SETTLE easing"
         );
     }
@@ -761,7 +763,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 if settle_frame.is_none() && !rt.animating && f > 5 {
                     settle_frame = Some(f);
                     assert!(
-                        !rt.core().paint.pixel_snap.easing(),
+                        !rt.core().paint.pixel_snap.or_init().easing(),
                         "scale={scale} hz={hz} f={f}: settle must not schedule RIGID_SETTLE"
                     );
                 }

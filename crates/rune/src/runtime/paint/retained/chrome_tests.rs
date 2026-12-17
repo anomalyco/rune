@@ -2,6 +2,8 @@
 //! `PaintKeep`-off fallback span tracking, discarded-frame event-time input rollback, late GPU
 //! rejection reconciliation, and descendant `scroll_chrome` blocking.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -233,7 +235,7 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
 
     // Force `PaintKeep::recording == false` (`off_once = true`) and rebuild to verify
     // `bridge.chrome_paint_spans` proves the exact suffix slot without `PaintKeep::recs`.
-    rt.core_mut().paint.keep.off_once = true;
+    rt.core_mut().paint.keep.or_insert().off_once = true;
     rt.core_mut().build();
     let arm_plan = rt
         .present_arm_pose_headless([390, 285])
@@ -244,7 +246,7 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
     // `.raise()` sibling leaving `keep.in_lifted == true` after Pass 1!
     rt.core_mut().build();
     assert!(
-        rt.core().paint.keep.in_lifted,
+        rt.core().paint.keep.or_init().in_lifted,
         "Pass 1 ran for raised sibling"
     );
     let _ = rt
@@ -264,12 +266,12 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
 
     // Repeated pointer moves at the same presented frame must be an O(1) no-op (zero unbounded
     // `keep.moved` growth).
-    let moved_before = rt.core().paint.keep.moved.len();
+    let moved_before = rt.core().paint.keep.or_init().moved.len();
     for step in 0..10 {
         rt.pointer_move(40.0 + step as f32, 60.0);
     }
     assert_eq!(
-        rt.core().paint.keep.moved.len(),
+        rt.core().paint.keep.or_init().moved.len(),
         moved_before,
         "repeated pointer moves at unchanged presented frame must not push to keep.moved"
     );
@@ -537,7 +539,7 @@ fn uncertifiable_scroll_chrome_routes_directly_to_passthrough_without_retry() {
         .position(|n| n.key.as_deref() == Some("vp"))
         .expect("vp node");
     assert_eq!(
-        rt.core().paint.keep.recs[vp_idx].capture_slot(),
+        rt.core().paint.keep.or_init().recs[vp_idx].capture_slot(),
         super::keep::BASE_CAPTURE_SLOT,
         "passthrough scrollport must stay on BASE_CAPTURE_SLOT = 0"
     );
@@ -606,7 +608,7 @@ fn uncertified_scroll_chrome_memoizes_fallback_with_zero_repeated_retries() {
     assert!(
         rt.core()
             .paint
-            .keep
+            .keep.or_init()
             .retained
             .close_ineligible
             .iter()

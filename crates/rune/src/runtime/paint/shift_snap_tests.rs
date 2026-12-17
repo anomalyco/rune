@@ -1,6 +1,8 @@
 //! Regression tests for whole-pixel scroll snapping under `outline_gliding == false` (low-tier
 //! adapters) and live `own_paints` evaluation inside `soft_fade_isolate`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_RECT};
 use crate::text::outline::Support;
 use crate::{
@@ -85,7 +87,7 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
             "step={step}: outline_gliding=false scroll must stay on Emit::Atlas"
         );
         assert_eq!(
-            rt.paint.text_quads.glide_len(),
+            rt.paint.text_quads.or_init().glide_len(),
             0,
             "step={step}: whole-pixel scroll must not allocate non-zero TextQuads glide phases"
         );
@@ -130,9 +132,9 @@ fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glid
 
     let mut saw_glide_phase = false;
     for _ in 0..24 {
-        side.paint.keep.off_once = true;
+        side.paint.keep.or_insert().off_once = true;
         side.frame(1.0 / 120.0);
-        if side.paint.text_quads.glide_len() > 0 {
+        if side.paint.text_quads.or_init().glide_len() > 0 {
             saw_glide_phase = true;
         }
         assert_eq!(side.paint_keep_mismatches(), 0);

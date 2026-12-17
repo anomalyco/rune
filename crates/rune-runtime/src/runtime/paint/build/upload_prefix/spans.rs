@@ -310,7 +310,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         retained_slot: Option<(usize, usize, bool)>,
     ) -> PrefixExclusionRanges {
         let mut out = PrefixExclusionRanges::EMPTY;
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let mut note = |idx: u32| {
             let i = idx as usize;
             if coord_shift > 0
@@ -415,7 +415,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         if win_end.saturating_sub(win_start) < MIN_CLEAN_SPAN_INSTANCES {
             return (out_spans, 0, false);
         }
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let Some(root_first) = self.first_paint_child(tree_order, None, n) else {
             return (out_spans, 0, false);
         };
@@ -679,7 +679,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         if post_comp_end.saturating_sub(post_comp_start) < MIN_CLEAN_SPAN_INSTANCES {
             return;
         }
-        let k = &self.paint.keep;
+        let k = self.paint.keep.or_init();
         let post_base_start = post_comp_start - inserted;
         let post_base_cap = if k.has_lifted {
             k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize)

@@ -2,6 +2,8 @@
 //! `VersionedShapeSlot` splicing inside `RuntimeCore::loop_step`, `paint_at_scale` isolation,
 //! semi-transparent keyed-cycle fallback, and HiDPI / `pixel_snap(false)` slide `Rewind` parity.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -134,7 +136,7 @@ fn caret_pulse_runs_on_loop_step_bit_exact_and_isolates_paint_at_scale() {
         "paint_at_scale must succeed"
     );
     assert!(
-        fast.core().paint.keep.cycles.caret_pulse.is_some(),
+        fast.core().paint.keep.or_init().cycles.caret_pulse.is_some(),
         "paint_at_scale must never clear or overwrite live CaretPulseSlot"
     );
     for step in 1..=6u32 {
@@ -554,7 +556,7 @@ fn arm_loop_inline_recovers_after_missed_drawable_shape_splice() {
         ref_rt.frame(0.0);
         for &(clk, t) in steps {
             ref_rt.core_mut().set_loop_check_clock(clk);
-            ref_rt.core_mut().paint.keep.cycles.check_t = Some(t);
+            ref_rt.core_mut().paint.keep.or_insert().cycles.check_t = Some(t);
             ref_rt.frame(DT);
         }
         assert_eq!(

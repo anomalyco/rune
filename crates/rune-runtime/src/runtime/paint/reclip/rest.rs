@@ -4,6 +4,7 @@
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::keep::PaintKeep;
+use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::paint::state::PaintState;
 
 /// Byte threshold (`128 KiB`) where system allocators (notably Darwin `libmalloc`'s
@@ -352,12 +353,24 @@ impl PaintState {
                 { 0 }
             }
             + win_mat + self.paint_rank.as_ref().map_or(0, vb)
-            + mb(&self.icon_anim_clocks) + mb(&self.edge_top) + mb(&self.static_scales)
-            + mb(&self.last_anchor_targets) + mb(&self.node_caches) + mb(&self.text_rows)
+            + mb(&self.icon_anim_clocks) + mb(&self.edge_top)
+            + self.pixel_snap.get().map_or(0, std::mem::size_of_val)
+            + self.static_scales.get().map_or(0, |m| {
+                std::mem::size_of_val(m).saturating_add(mb(m))
+            })
+            + mb(&self.last_anchor_targets)
+            + self.node_caches.get().map_or(0, |m| {
+                std::mem::size_of_val(m).saturating_add(mb(m))
+            })
+            + mb(&self.text_rows)
+            + self.text_quads.get().map_or(0, std::mem::size_of_val)
+            + self.isolated_text_quads.get().map_or(0, std::mem::size_of_val)
             + self.fast().map_or(0, |fast| {
                 std::mem::size_of_val(fast).saturating_add(fast.retained_bytes())
             })
-            + self.gradient_glyphs.retained_bytes()
+            + self.gradient_glyphs.get().map_or(0, |g| {
+                std::mem::size_of_val(g).saturating_add(g.retained_bytes())
+            })
             + unresolved_tbl + unresolved_str
     }
 
@@ -366,10 +379,16 @@ impl PaintState {
     /// (`RuntimeCore::release_hidden`).
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         use crate::runtime::paint::state::BitVec;
-        self.keep.release_hidden();
-        self.text_quads.clear();
+        if let Some(keep) = self.keep.get_mut() {
+            keep.release_hidden();
+        }
+        if let Some(quads) = self.text_quads.get_mut() {
+            quads.clear();
+        }
         self.clear_isolated_caches();
-        self.gradient_glyphs.clear();
+        if let Some(glyphs) = self.gradient_glyphs.get_mut() {
+            glyphs.clear();
+        }
         if let Some(fast) = self.fast_mut() {
             fast.release_hidden();
         }
@@ -544,9 +563,13 @@ impl PaintState {
     if let Some(rank) = ps.paint_rank.as_mut() {
         shrink_live_vec(rank, 64, idle_rest);
     }
-    shrink_map(&mut ps.node_caches, 16);
+    if let Some(node_caches) = ps.node_caches.get_mut() {
+        shrink_map(node_caches, 16);
+    }
     shrink_map(&mut ps.text_rows, 16);
-    shrink_map(&mut ps.static_scales, 16);
+    if let Some(static_scales) = ps.static_scales.get_mut() {
+        shrink_map(static_scales, 16);
+    }
     shrink_map(&mut ps.icon_anim_clocks, 16);
     shrink_map(&mut ps.last_anchor_targets, 16);
     ps.unresolved_anchor_warnings.retain(|(path, _)| {
@@ -559,21 +582,30 @@ impl PaintState {
         ps.unresolved_anchor_warnings.remove(&victim);
     }
     shrink_set(&mut ps.unresolved_anchor_warnings, 16);
-    ps.pixel_snap.rest(&tree.node_index);
-    if idle_rest {
-        ps.text_quads.rest(true, |id| {
-            tree.node_index.get(&id).is_some_and(|&i| ps.seen.get(i).copied().unwrap_or(false))
-        });
-    } else {
-        ps.text_quads.trim_unused(
-            |id| tree.node_index.contains_key(&id),
-            |id| tree.node_index.get(&id).is_some_and(|&i| ps.seen.get(i).copied().unwrap_or(false)),
-        );
+    if let Some(pixel_snap) = ps.pixel_snap.get_mut() {
+        pixel_snap.rest(&tree.node_index);
     }
-    ps.gradient_glyphs.rest();
+    if let Some(text_quads) = ps.text_quads.get_mut() {
+        let seen = &ps.seen;
+        if idle_rest {
+            text_quads.rest(true, |id| {
+                tree.node_index.get(&id).is_some_and(|&i| seen.get(i).copied().unwrap_or(false))
+            });
+        } else {
+            text_quads.trim_unused(
+                |id| tree.node_index.contains_key(&id),
+                |id| tree.node_index.get(&id).is_some_and(|&i| seen.get(i).copied().unwrap_or(false)),
+            );
+        }
+    }
+    if let Some(gradient_glyphs) = ps.gradient_glyphs.get_mut() {
+        gradient_glyphs.rest();
+    }
     if let Some(fast) = ps.fast_mut() {
         fast.rest(idle_rest, tree);
     }
-    let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
-    ps.keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
+    if let Some(keep) = ps.keep.get_mut() {
+        let live_side = (ps.inh_clips.len(), ps.inh_cold.len(), live_sticky_frames, ps.inh_mods.len());
+        keep.rest_with_side_tables(live_nodes, live_inst, live_hits, live_marks, live_side, idle_rest);
+    }
 }

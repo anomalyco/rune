@@ -60,12 +60,14 @@ fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool 
 impl state::PaintState {
     #[inline]
     #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool {
-        self.keep.moved.is_empty() && self.idle_paint_state_ready_ignoring_moved()
+        self.keep.get().is_none_or(|keep| keep.moved.is_empty())
+            && self.idle_paint_state_ready_ignoring_moved()
     }
 
     #[inline]
     #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
-        (!self.keep.off_once || (self.fast.headless_step && self.fast.headless_geom_only))
+        (self.keep.get().is_none_or(|keep| !keep.off_once)
+            || (self.fast.headless_step && self.fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self
@@ -73,7 +75,7 @@ impl state::PaintState {
                 .iter()
                 .all(|d| d.textures.iter().all(|t| t.page.is_none()))
             && self.scale_frame.is_none()
-            && !self.pixel_snap.easing()
+            && self.pixel_snap.get().is_none_or(|snap| !snap.easing())
     }
 
     #[inline]
@@ -91,16 +93,17 @@ impl state::PaintState {
 
     #[inline(always)]
     #[doc(hidden)] pub fn keep_off_once(&self) -> bool {
-        self.keep.off_once
+        self.keep.get().is_some_and(|keep| keep.off_once)
     }
     #[inline(always)]
     #[doc(hidden)] pub fn advance_keep_frame(&mut self) {
-        self.keep.frame += 1;
+        self.keep.or_insert().frame += 1;
     }
     #[inline]
     #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) {
-        self.keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
-        self.keep.frame_misses = 0;
+        let keep = self.keep.or_insert();
+        keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
+        keep.frame_misses = 0;
     }
 
     #[inline]
@@ -347,31 +350,32 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         _sel: &[(usize, usize, usize)],
         _marks: &[(usize, usize, usize)],
     ) {
-        self.paint.keep.frame_paint_passes = self.paint.keep.frame_paint_passes.saturating_add(1);
-        self.paint.keep.off_once = false;
+        let k = self.paint.keep.or_insert();
+        k.frame_paint_passes = k.frame_paint_passes.saturating_add(1);
+        k.off_once = false;
     }
 
     #[inline(always)]
     fn keep_open(&mut self, _i: usize, _glyphs: usize) {
-        self.paint.keep.node_unquantized_tri = false;
+        self.paint.keep.or_insert().node_unquantized_tri = false;
     }
 
     #[inline]
     fn keep_swap(&mut self) {
-        self.paint.keep.cycles.begin(self.commit.commits);
+        self.paint.keep.or_insert().cycles.begin(self.commit.commits);
         self.instances.clear();
         if self.track_marks {
             self.marks.clear();
         } else if self.marks.capacity() > 0 {
             self.marks = Vec::new();
         }
-        self.paint.keep.retained.swap();
+        self.paint.keep.or_insert().retained.swap();
     }
 
     #[cold]
     #[inline(never)]
     fn keep_reset_retry(&mut self) {
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.cycles.begin(self.commit.commits);
         k.retained.clear_cur();
         k.node_unquantized_tri = false;
@@ -387,7 +391,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         _shift_node: Option<ShiftNode>,
     ) {
         self.paint.node_image = NodeImage::None;
-        self.paint.keep.node_unquantized_tri = false;
+        self.paint.keep.or_insert().node_unquantized_tri = false;
         self.paint.fast.node_unshiftable_shape = false;
     }
 
@@ -404,7 +408,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     #[inline]
     fn keep_end(&mut self) {
         let n = self.tree.nodes.len();
-        let k = &mut self.paint.keep;
+        let k = self.paint.keep.or_insert();
         k.moved.clear();
         k.frame_misses = k
             .frame_misses
@@ -570,7 +574,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         );
         self.arm_dot_cycle_wake(&spec, wakes, node_time_scale, None);
         if wakes {
-            self.paint.keep.cycles.dot_cycle_count += 1;
+            self.paint.keep.or_insert().cycles.dot_cycle_count += 1;
         }
     }
 
@@ -610,7 +614,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline]
     fn quiet_scene_and_moved_clean(&self) -> bool {
-        self.scene.changed().is_empty() && self.paint.keep.moved.is_empty()
+        self.scene.changed().is_empty() && self.paint.keep.get().is_none_or(|keep| keep.moved.is_empty())
     }
     #[inline(always)]
     fn has_hard_caret_slot(&self) -> bool {
@@ -622,7 +626,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     }
     #[inline]
     fn quiet_moved_clean(&self) -> bool {
-        self.paint.keep.moved.is_empty()
+        self.paint.keep.get().is_none_or(|keep| keep.moved.is_empty())
     }
     #[inline]
     fn has_dynamic_or_unowned_element_shader(&self) -> bool {
@@ -644,7 +648,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline]
     fn cycle_paint(&self) -> (u64, Vec<u32>) {
-        (self.paint.keep.cycles.paint, Vec::new())
+        (self.paint.keep.get().map_or(0, |keep| keep.cycles.paint), Vec::new())
     }
     #[inline(always)]
     fn cycle_shape_spliced(&self) -> bool {
@@ -652,7 +656,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     }
     #[inline(always)]
     fn paint_count(&self) -> u64 {
-        self.paint.keep.cycles.paint
+        self.paint.keep.get().map_or(0, |keep| keep.cycles.paint)
     }
     #[inline]
     fn instances_digest_key(&self) -> (u64, u64, u64, usize) {

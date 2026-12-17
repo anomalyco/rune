@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Env, Runtime, ScrollSpec, col, el};
 
@@ -44,7 +46,7 @@ fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
         let mut fresh = Runtime::new((), view, (240.0, 200.0), Env::new(true, scale));
         #[cfg(debug_assertions)]
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
 
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
@@ -55,11 +57,11 @@ fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: strict mismatch");
-        assert!(copy.paint.keep.last_kept > 0, "scale={scale}: off-screen dot should shift-copy");
+        assert!(copy.paint.keep.or_init().last_kept > 0, "scale={scale}: off-screen dot should shift-copy");
         assert_drawn_and_instances_match(&copy, &fresh, &format!("repro3263 scale={scale}"));
 
         if (scale - 4.0 / 3.0).abs() < 1e-6 {
@@ -103,7 +105,7 @@ fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
         let mut fresh = Runtime::new((), view, (240.0, 200.0), Env::new(true, scale));
         #[cfg(debug_assertions)]
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
         }
@@ -119,9 +121,9 @@ fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
             }
             strict.frame(1.0 / 60.0);
             copy.frame(1.0 / 60.0);
-            fresh.paint.keep.off_once = true;
+            fresh.paint.keep.or_insert().off_once = true;
             fresh.frame(1.0 / 60.0);
-            max_kept = max_kept.max(copy.paint.keep.last_kept);
+            max_kept = max_kept.max(copy.paint.keep.or_init().last_kept);
             assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict mismatch");
             assert_drawn_and_instances_match(&copy, &fresh, &format!("multi-step scale={scale} step={step}"));
         }
@@ -171,7 +173,7 @@ fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
         let mut fresh = Runtime::new((), view, (240.0, 200.0), Env::new(true, scale));
         #[cfg(debug_assertions)]
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
             r.update_if(|_, tx| {
@@ -181,11 +183,11 @@ fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: strict mismatch");
-        assert!(copy.paint.keep.last_kept >= 4, "scale={scale}: mixed off-screen subtree should shift-copy");
+        assert!(copy.paint.keep.or_init().last_kept >= 4, "scale={scale}: mixed off-screen subtree should shift-copy");
         assert_drawn_and_instances_match(&copy, &fresh, &format!("mixed scale={scale}"));
 
         // Verify snapped child stays on 1/64 px grid while unsnapped descendants do not at 4/3 scale.
@@ -233,7 +235,7 @@ fn onscreen_pixel_snap_false_and_snapped_companions_match_fresh() {
         let mut fresh = Runtime::new((), view, (240.0, 400.0), Env::new(true, scale));
         #[cfg(debug_assertions)]
         strict.set_paint_keep_strict(true);
-        copy.paint.keep.force_copy = true;
+        copy.paint.keep.or_insert().force_copy = true;
         for r in [&mut strict, &mut copy, &mut fresh] {
             r.frame(0.0);
             r.update_if(|_, tx| {
@@ -243,11 +245,11 @@ fn onscreen_pixel_snap_false_and_snapped_companions_match_fresh() {
         }
         strict.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.paint.keep.off_once = true;
+        fresh.paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
         assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale}: strict mismatch");
-        assert!(copy.paint.keep.last_kept >= 1, "scale={scale}: onscreen snapped companion should shift-copy");
+        assert!(copy.paint.keep.or_init().last_kept >= 1, "scale={scale}: onscreen snapped companion should shift-copy");
         assert_drawn_and_instances_match(&copy, &fresh, &format!("onscreen companions scale={scale}"));
     }
 }

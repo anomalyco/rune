@@ -459,8 +459,8 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                 continuous, mirror_x, mark: p.mark, wakes, node_time_scale, spec,
             };
             self.paint.ca_dot_candidates.push(cand.clone());
-            if self.paint.keep.recording && !self.paint.keep.in_lifted {
-                self.paint.keep.dot_cycles.push(KeptDotCycle { node: p.i, kind: KeptDotKind::Ca(cand) });
+            if self.paint.keep.or_init().recording && !self.paint.keep.or_init().in_lifted {
+                self.paint.keep.or_insert().dot_cycles.push(KeptDotCycle { node: p.i, kind: KeptDotKind::Ca(cand) });
             }
             return;
         }
@@ -476,8 +476,8 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
         let stable = count == spec.dots.len() && all_dots_emitted_stably(&spec, spec.color, p.o);
         let steppable = stable && wakes && !p.in_cache && !p.skip_paint && !p.isolate
             && p.turn_index == 0 && p.direct_shape_turn.is_none() && p.cover.is_none() && no_filter
-            && self.paint.keep.cycles.open.is_none() && !self.paint.keep.cycles.has_open_cycle();
-        if wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
+            && self.paint.keep.or_init().cycles.open.is_none() && !self.paint.keep.or_init().cycles.has_open_cycle();
+        if wakes { self.paint.keep.or_insert().cycles.dot_cycle_count += 1; }
         let sampled_clock_bits = spec.sample_clock(self.clock).to_bits();
         let slot = (count > 0).then(|| DotCycleSlot {
             node: p.i, first_inst, count, spec, color: spec.color, scale: p.o, srgb,
@@ -485,15 +485,15 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
             sampled_clock_bits,
             reduced_motion: self.reduced_motion,
         });
-        if steppable && let Some(s) = slot { self.paint.keep.cycles.dot_cycles.push(s); }
-        if self.paint.keep.recording && !self.paint.keep.in_lifted {
+        if steppable && let Some(s) = slot { self.paint.keep.or_insert().cycles.dot_cycles.push(s); }
+        if self.paint.keep.or_init().recording && !self.paint.keep.or_init().in_lifted {
             if let Some(s) = slot.filter(|_| stable && no_filter) {
-                self.paint.keep.dot_cycles.push(KeptDotCycle {
+                self.paint.keep.or_insert().dot_cycles.push(KeptDotCycle {
                     node: p.i,
                     kind: KeptDotKind::Gpu(KeptGpuDot { slot: s, wakes, node_time_scale, steppable }),
                 });
             } else if wakes {
-                self.paint.keep.recs[p.i].set_keep(false);
+                self.paint.keep.or_insert().recs[p.i].set_keep(false);
             }
         }
     }
@@ -502,11 +502,11 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
     fn keep_copy_dot_cycles(
         &mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2],
     ) {
-        let prev_len = self.paint.keep.prev_dot_cycles.len();
+        let prev_len = self.paint.keep.or_init().prev_dot_cycles.len();
         if prev_len == 0 { return; }
         let end_o = o + len;
         for idx in 0..prev_len {
-            let kd = &self.paint.keep.prev_dot_cycles[idx];
+            let kd = &self.paint.keep.or_init().prev_dot_cycles[idx];
             if kd.node < o || kd.node >= end_o { continue; }
             let new_node = i + (kd.node - o);
             let kind = kd.kind.clone();
@@ -522,9 +522,9 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                         g.slot.reduced_motion = self.reduced_motion;
                     }
                     self.arm_dot_cycle_wake(&g.slot.spec, g.wakes, g.node_time_scale, None);
-                    if g.wakes { self.paint.keep.cycles.dot_cycle_count += 1; }
-                    if g.steppable { self.paint.keep.cycles.dot_cycles.push(g.slot); }
-                    self.paint.keep.dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Gpu(g) });
+                    if g.wakes { self.paint.keep.or_insert().cycles.dot_cycle_count += 1; }
+                    if g.steppable { self.paint.keep.or_insert().cycles.dot_cycles.push(g.slot); }
+                    self.paint.keep.or_insert().dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Gpu(g) });
                 }
                 KeptDotKind::Ca(mut cand) => {
                     cand.node = new_node;
@@ -537,7 +537,7 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                     cand.visible_edges[2] += shift_px[0];
                     cand.visible_edges[3] += shift_px[1];
                     self.paint.ca_dot_candidates.push(cand.clone());
-                    self.paint.keep.dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Ca(cand) });
+                    self.paint.keep.or_insert().dot_cycles.push(KeptDotCycle { node: new_node, kind: KeptDotKind::Ca(cand) });
                 }
             }
         }
@@ -594,13 +594,13 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
     fn resampled_was_instances_for_shift(
         &self, o: usize, len: usize, was_inst0: u32, was_insts: &[Instance],
     ) -> Option<Vec<Instance>> {
-        if self.paint.keep.prev_dot_cycles.is_empty() { return None; }
+        if self.paint.keep.or_init().prev_dot_cycles.is_empty() { return None; }
         let end_o = o + len;
-        let has_gpu = self.paint.keep.prev_dot_cycles.iter()
+        let has_gpu = self.paint.keep.or_init().prev_dot_cycles.iter()
             .any(|kd| kd.node >= o && kd.node < end_o && matches!(kd.kind, KeptDotKind::Gpu(_)));
         if !has_gpu { return None; }
         let mut resampled = was_insts.to_vec();
-        for kd in &self.paint.keep.prev_dot_cycles {
+        for kd in &self.paint.keep.or_init().prev_dot_cycles {
             if kd.node < o || kd.node >= end_o { continue; }
             if let KeptDotKind::Gpu(g) = &kd.kind {
                 let rel = g.slot.first_inst - was_inst0 as usize;
@@ -680,16 +680,16 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
                 for ds in &mut self.paint.layer_drop_shadows { ds.shift_instances_from(at as u32, count as u32); }
                 for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
                 for eb in &mut self.paint.effect_backdrops { if eb.at as usize >= at { eb.at += count as u32; } }
-                self.paint.keep.cycles.shift_after(at, count);
+                self.paint.keep.or_insert().cycles.shift_after(at, count);
                 self.paint.shift_selection_rect_indices_from(at, count);
-                self.paint.keep.off_once = true;
-                self.paint.keep.recording = false;
-                self.paint.keep.dot_cycles.clear();
+                self.paint.keep.or_insert().off_once = true;
+                self.paint.keep.or_insert().recording = false;
+                self.paint.keep.or_insert().dot_cycles.clear();
                 let stable = count == cand.spec.dots.len() && all_dots_emitted_stably(&cand.spec, cand.color, cand.opacity);
                 if cand.wakes {
-                    self.paint.keep.cycles.dot_cycle_count += 1;
+                    self.paint.keep.or_insert().cycles.dot_cycle_count += 1;
                     if stable {
-                        self.paint.keep.cycles.dot_cycles.push(DotCycleSlot {
+                        self.paint.keep.or_insert().cycles.dot_cycles.push(DotCycleSlot {
                             node: cand.node, first_inst: at, count, spec: cand.spec,
                             color: cand.color, scale: cand.opacity, srgb: cand.srgb, first_rect,
                             sampled_clock_bits: cand.spec.sample_clock(self.clock).to_bits(),

@@ -262,8 +262,8 @@ impl paint_state::PaintState {
         folded: bool,
         unscaled: Option<([Instance; 8], usize)>,
     ) {
-        let Some(ot) = self.keep.cycles.open_track.take() else { return };
-        let c = &self.keep.cycles;
+        let Some(ot) = self.keep.or_insert().cycles.open_track.take() else { return };
+        let c = &self.keep.or_init().cycles;
         let now_counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
@@ -325,7 +325,7 @@ impl paint_state::PaintState {
                 && descendants.iter().all(|&(j, op_scale, _, _)| {
                     !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
                 }));
-        self.keep.cycles.track_slots.push(OpacityTrackSlot {
+        self.keep.or_insert().cycles.track_slots.push(OpacityTrackSlot {
             node: ot.node, node_id: ot.node_id, end: ot.end, source: ot.source,
             layer_opacity: ot.layer_opacity, pinh_paint_opacity: ot.pinh_paint_opacity,
             pinh_opacity: ot.pinh_opacity, hairline_alpha: 1.0, fold_scale: 1.0,
@@ -352,16 +352,16 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.cycles.open_cycle.is_some() {
-            self.paint.keep.cycles.disqualify_open("a cycle with a nested track");
+        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+            self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
-        if let Some(ot) = self.paint.keep.cycles.open_track.as_mut() {
+        if let Some(ot) = self.paint.keep.or_insert().cycles.open_track.as_mut() {
             if ot.node != info.node { ot.disqualified = true; }
             return;
         }
         if self.reduced_motion || !info.visible || !info.loop_vis || info.blocked_layer
-            || self.paint.keep.cycles.open.is_some() || !self.motion.flying.is_empty()
+            || self.paint.keep.or_init().cycles.open.is_some() || !self.motion.flying.is_empty()
             || !self.scene.exiting().is_empty() || n.vis.paint_alpha != 1.0
             || n.vis.layer_opacity <= 0.0 || node_blocks_cycle(n)
         {
@@ -376,12 +376,12 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             return;
         }
         let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
-        let c = &self.paint.keep.cycles;
+        let c = &self.paint.keep.or_init().cycles;
         let counts = [
             c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
-        self.paint.keep.cycles.open_track = Some(OpenTrackLayer {
+        self.paint.keep.or_insert().cycles.open_track = Some(OpenTrackLayer {
             node: info.node, node_id: n.id, end, layer_start: info.layer_start, source,
             layer_opacity: n.vis.layer_opacity, pinh_paint_opacity: info.pinh_paint_opacity,
             pinh_opacity: info.pinh_opacity, painted_v: raw_v, counts, rect: info.rect, disqualified: false,
@@ -394,17 +394,17 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if end != info.node + 1 { return; }
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.cycles.open_cycle.is_some() {
-            self.paint.keep.cycles.disqualify_open("a cycle with a nested track");
+        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+            self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
-        if let Some(ot) = self.paint.keep.cycles.open_track.as_mut() {
+        if let Some(ot) = self.paint.keep.or_insert().cycles.open_track.as_mut() {
             if ot.node != info.node { ot.disqualified = true; }
             return;
         }
-        if !info.eligible || self.reduced_motion || self.paint.keep.cycles.open.is_some()
+        if !info.eligible || self.reduced_motion || self.paint.keep.or_init().cycles.open.is_some()
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
-            || self.paint.node_animated_icon || self.paint.keep.cycles.icons.len() != info.icon_start
+            || self.paint.node_animated_icon || self.paint.keep.or_init().cycles.icons.len() != info.icon_start
             || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n).is_some() || has_presented_3d(&self.scene, n)
             || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
@@ -450,7 +450,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if !pinh_opacity.is_finite() { return; }
         let has_rewind_target = n.key.is_some() || n.trace_name.is_some();
         let rewind_exact = !has_rewind_target || pinh_opacity == 1.0;
-        self.paint.keep.cycles.track_slots.push(OpacityTrackSlot {
+        self.paint.keep.or_insert().cycles.track_slots.push(OpacityTrackSlot {
             node: info.node, node_id: n.id, end, source, layer_opacity: 1.0,
             pinh_paint_opacity: info.pinh_paint_opacity, pinh_opacity, hairline_alpha: info.hairline_alpha,
             fold_scale: 1.0, from_folded_layer: false, must_stay_isolated: false,
@@ -461,7 +461,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
 
     #[inline]
     fn has_live_opacity_slots(&self) -> bool {
-        self.paint.keep.cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveTween)
+        self.paint.keep.or_init().cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveTween)
     }
 
     fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str> {
@@ -490,7 +490,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let running = self.scene.store().running();
         if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
         if running || has_track_src {
-            let slots = &self.paint.keep.cycles.track_slots;
+            let slots = &self.paint.keep.or_init().cycles.track_slots;
             if self.frame.live_size_springs
                 || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || slots.is_empty()
             {
@@ -525,7 +525,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                 return Err("a live value");
             }
             let lists = self.node_lists();
-            let slots = &self.paint.keep.cycles.track_slots;
+            let slots = &self.paint.keep.or_init().cycles.track_slots;
             for &i in &lists.live {
                 let node = &self.tree.nodes[i];
                 if let Some(lt) = node.text().and_then(|t| t.cold.live.as_ref())
@@ -565,7 +565,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty()) && self.tree.has_drawn_layout() {
             let lists = self.node_lists();
-            let slots = &self.paint.keep.cycles.track_slots;
+            let slots = &self.paint.keep.or_init().cycles.track_slots;
             if !lists.on_visible.is_empty() {
                 for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
                     let s = &slots[idx];
@@ -578,7 +578,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
             && self.motion.rewind_recording()
         {
-            let slots = &self.paint.keep.cycles.track_slots;
+            let slots = &self.paint.keep.or_init().cycles.track_slots;
             for &(idx, _) in plan.track_updates.iter().chain(&plan.live_updates) {
                 if slots[idx].has_rewind_target && !slots[idx].rewind_exact {
                     return Err("rewind: keyed opacity");
@@ -589,7 +589,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]) {
-        let slots = &self.paint.keep.cycles.track_slots;
+        let slots = &self.paint.keep.or_init().cycles.track_slots;
         for &(idx, v) in plan.track_updates.iter().chain(&plan.live_updates) {
             slots[idx].apply(v, predicted);
         }
@@ -608,7 +608,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     break;
                 }
                 let (node_idx, node_id) = {
-                    let s = &self.paint.keep.cycles.track_slots[idx];
+                    let s = &self.paint.keep.or_init().cycles.track_slots[idx];
                     (s.node, s.node_id)
                 };
                 let mut v_commit = None;
@@ -619,7 +619,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                             let (op, act) = bound.read(&self.frame.live_clock, wall);
                             if let Some(op) = op {
                                 let v_actual = decode_opacity_op(op);
-                                if act && self.paint.keep.cycles.track_slots[idx].accepts(v_actual) {
+                                if act && self.paint.keep.or_init().cycles.track_slots[idx].accepts(v_actual) {
                                     v_commit = Some(v_actual);
                                     active_now = true;
                                 } else {
@@ -662,7 +662,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             self.paint.record_moved(self.scene.paint_changed().iter().copied());
         }
         for &(idx, v) in &plan.track_updates {
-            let id = self.paint.keep.cycles.track_slots[idx].node_id;
+            let id = self.paint.keep.or_init().cycles.track_slots[idx].node_id;
             let actual = self.scene.get(id, rune_motion::prop::OPACITY).map_or(v, |x| x.clamp(0.0, 1.0));
             debug_assert_eq!(actual.to_bits(), v.to_bits(), "sample_if_moving_at must match tick bit-for-bit");
             self.apply_single_opacity_slot(idx, actual, patched);
@@ -680,7 +680,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn apply_single_opacity_slot(&mut self, idx: usize, v: f32, patched: &mut Vec<u32>) {
-        let s = &mut self.paint.keep.cycles.track_slots[idx];
+        let s = &mut self.paint.keep.or_insert().cycles.track_slots[idx];
         s.apply(v, &mut self.instances);
         s.push_indices(patched);
         let (node, end, pinh_op, scales_po, pinh_po, hit_sc) =
@@ -692,13 +692,13 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             if scales_po { m.paint_opacity = (v * pinh_po).clamp(0.0, 1.0); }
             m.hit_opacity = (v * hit_sc).clamp(0.0, 1.0);
         });
-        let desc_len = self.paint.keep.cycles.track_slots[idx].descendants.len();
+        let desc_len = self.paint.keep.or_init().cycles.track_slots[idx].descendants.len();
         for di in 0..desc_len {
-            let (child, op_scale, hit_scale, _) = self.paint.keep.cycles.track_slots[idx].descendants[di];
+            let (child, op_scale, hit_scale, _) = self.paint.keep.or_init().cycles.track_slots[idx].descendants[di];
             self.paint.inh_scratch[child].opacity = (v * op_scale).clamp(0.0, 1.0);
             self.paint.update_inh_mod_at_anim(child, |m| m.hit_opacity = (v * hit_scale).clamp(0.0, 1.0));
         }
-        if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
+        if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
     }
 }
 

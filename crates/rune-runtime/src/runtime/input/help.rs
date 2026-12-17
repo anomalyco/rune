@@ -17,6 +17,8 @@
 //! the pointer leaves. The look's fade (`HelpLook::fade`) plays as the tooltip opens and
 //! closes, the closing one fading out under the next.
 use super::*;
+#[cfg(any(test, feature = "test-helpers"))]
+use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod cut;
 #[doc(hidden)] pub mod draw;
@@ -428,7 +430,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn clear_help_hits(&mut self) {
         self.hit.clear_help_hits();
-        self.paint.keep.off_once = true;
+        self.paint.keep.or_insert().off_once = true;
     }
 
     /// A press or key: hide the tooltip, fading out, until the pointer leaves its element.

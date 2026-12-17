@@ -159,10 +159,10 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 piece.end.saturating_sub(piece.start)
             };
             let whole_piece = layout_id
-                .is_some_and(|id| !self.paint.text_quads.is_whole_uncacheable(id))
-                && self.paint.text_quads.is_enabled()
+                .is_some_and(|id| !self.paint.text_quads.or_init().is_whole_uncacheable(id))
+                && self.paint.text_quads.or_init().is_enabled()
                 && tabular.is_none()
-                && self.paint.keep.cycles.open.is_none()
+                && self.paint.keep.or_init().cycles.open.is_none()
                 && em * s * raster <= max_em_px
                 && shown[0] <= clip[1]
                 && shown[1] >= clip[3]
@@ -220,8 +220,8 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 let instances = &mut self.instances;
                 let paint = &mut self.paint;
                 let (text_quads, keep, pages_scratch, page_gens_ref) = (
-                    &mut paint.text_quads,
-                    &mut paint.keep,
+                    paint.text_quads.or_insert(),
+                    paint.keep.or_insert(),
                     &mut paint.pages_scratch,
                     &paint.cached_page_gens,
                 );
@@ -276,7 +276,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 None
             };
             if let Some(cspans) = color_spans {
-                let cap_before = self.paint.text_quads.piece_color_scratch_cap();
+                let cap_before = self.paint.text_quads.or_init().piece_color_scratch_cap();
                 let drawn = slice_piece_color_spans(
                     &piece,
                     cspans,
@@ -289,10 +289,10 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         }
                         None => (start, end),
                     },
-                    self.paint.text_quads.piece_color_scratch_mut(),
+                    self.paint.text_quads.or_insert().piece_color_scratch_mut(),
                 );
                 self.text.set_glyph_color_inks(color, drawn);
-                self.paint.text_quads.note_piece_color_scratch_cap(cap_before);
+                self.paint.text_quads.or_insert().note_piece_color_scratch_cap(cap_before);
             } else {
                 let spans = drawn_spans.as_deref().unwrap_or_else(|| {
                     if use_scratch { self.paint.piece_spans_scratch.as_slice() } else { spec.spans.as_slice() }
@@ -304,7 +304,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 && !growing
                 && opening.is_none()
                 && wrap.is_none()
-                && self.paint.keep.cycles.open.is_none()
+                && self.paint.keep.or_init().cycles.open.is_none()
                 && tabular.is_none()
                 && run_advance.is_none()
                 && zoom_est > 1e-4
@@ -339,11 +339,13 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
             };
             self.paint.glyph_scratch.clear();
             self.text.set_glide(glide);
-            if has_grad {
-                self.paint.text_quads.remove(n.id, piece.index);
+            if has_grad && let Some(text_quads) = self.paint.text_quads.get_mut() {
+                text_quads.remove(n.id, piece.index);
             }
             if has_fx {
-                self.paint.text_quads.remove(n.id, piece.index);
+                if let Some(text_quads) = self.paint.text_quads.get_mut() {
+                    text_quads.remove(n.id, piece.index);
+                }
                 if !lands {
                     let ep = effects::EffectPiece {
                         node_id: n.id,
@@ -383,8 +385,8 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 }
                 tk / raster
             } else {
-                if secret {
-                    self.paint.text_quads.remove(n.id, piece.index);
+                if secret && let Some(text_quads) = self.paint.text_quads.get_mut() {
+                    text_quads.remove(n.id, piece.index);
                 }
                 if let Some(tab) = tabular {
                     self.text.glyphs_for_tabular(tab, r_origin, raster, bytes, band.clone(), &mut self.paint.glyph_scratch);
@@ -440,7 +442,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
             let cacheable = quads.is_some()
                 && all_alpha_atlas
-                && self.paint.text_quads.can_admit_instances(self.paint.glyph_scratch.len());
+                && self.paint.text_quads.or_init().can_admit_instances(self.paint.glyph_scratch.len());
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -449,7 +451,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 if piece.is_whole() && n.elided.is_none() {
                     cspans
                 } else {
-                    self.paint.text_quads.piece_color_scratch()
+                    self.paint.text_quads.or_init().piece_color_scratch()
                 }
             });
             let spans = drawn_spans.as_deref().unwrap_or_else(|| {
@@ -466,7 +468,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
             let plain_alpha_glyphs = !lands && all_alpha_atlas;
             let counter_cull = if plain_alpha_glyphs {
                 self.paint
-                    .keep
+                    .keep.or_init()
                     .cycles
                     .open_counter_outer_clip(self.paint.glyph_scratch.len())
                     .map(|outer| [outer[0], clip[1], outer[2], clip[3]])
@@ -535,7 +537,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                 };
                 let (x1, y1) = (x0 + q.rect[2] * zoom, y0 + q.rect[3] * zoom);
                 let out = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
-                self.paint.keep.cycles.glyph_with([x0, y0, x1, y1], !out, outer_culled);
+                self.paint.keep.or_insert().cycles.glyph_with([x0, y0, x1, y1], !out, outer_culled);
                 if cacheable {
                     if x_cull_band.is_some() && out {
                         continue;
@@ -624,7 +626,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         clip,
                         fade,
                         &self.text,
-                        &mut self.paint.gradient_glyphs,
+                        self.paint.gradient_glyphs.or_insert(),
                         &mut self.images,
                     ) {
                         self.instances.push(zoom_glyph(inst, origin, r_origin, zoom));
@@ -666,7 +668,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                         && self.text.emit_key_alpha_atlas() == emit_key
                         && pages_intact;
                     if whole_piece && !complete {
-                        self.paint.text_quads.mark_whole_uncacheable(layout_id);
+                        self.paint.text_quads.or_insert().mark_whole_uncacheable(layout_id);
                     }
                     let quarter_pens = quads::quarter_pens_mode(&mut self.text);
                     let (lead, min_half_dist, dyadic_pens) = quads::band_pen_metrics_in_x(
@@ -681,15 +683,17 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
                     let meta = quads::QuadMeta { key, origin, cull, bounds, margin, lead, min_half_dist, dyadic_pens, ltr_unindented };
                     let window = if x_cull_band.is_some() { cull_clip } else { quads::UNWINDOWED_CLIP };
                     let src = if any_culled { &self.paint.quad_inst_scratch[..] } else { &self.instances[start..] };
-                    self.paint.text_quads.insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, window, complete, src, &self.paint.pages_scratch, page_gens_after);
+                    self.paint.text_quads.or_insert().insert_glided_with_pages(node, piece_index, glide_key, layout_id, meta, window, complete, src, &self.paint.pages_scratch, page_gens_after);
                 } else {
                     if whole_piece {
-                        self.paint.text_quads.mark_whole_uncacheable(layout_id);
+                        self.paint.text_quads.or_insert().mark_whole_uncacheable(layout_id);
                     }
-                    if all_alpha_atlas {
-                        self.paint.text_quads.remove_glided(node, piece_index, glide_key);
-                    } else {
-                        self.paint.text_quads.remove(node, piece_index);
+                    if let Some(text_quads) = self.paint.text_quads.get_mut() {
+                        if all_alpha_atlas {
+                            text_quads.remove_glided(node, piece_index, glide_key);
+                        } else {
+                            text_quads.remove(node, piece_index);
+                        }
                     }
                 }
             }

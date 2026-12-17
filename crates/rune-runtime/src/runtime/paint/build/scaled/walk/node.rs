@@ -70,7 +70,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         if self.scene.store().active_len() != 0 {
             return None;
         }
-        let end = subtree_end_fast(&self.tree.nodes, &self.paint.keep.recs, i);
+        let end = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
         if end <= i + 1 {
             return None;
         }

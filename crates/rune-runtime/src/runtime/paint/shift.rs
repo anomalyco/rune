@@ -3,6 +3,7 @@
 //! rects, inherited scratch and sticky frames) instead of walking and painting its descendants.
 
 use std::hash::Hasher;
+use crate::runtime::paint::PaintSlotExt;
 
 use super::*;
 use crate::runtime::rect::{inset_edge, union};
@@ -237,7 +238,7 @@ impl Default for ShiftRec {
     inh_full: u64,
     inh_base: u64,
 ) -> Option<ShiftPlan> {
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let r = k.prev[o];
     let sr = k.prev_shift[o];
     let sr_origin = k.prev_origin_of(sr);
@@ -673,7 +674,7 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.end[i] as usize]) {
+    if !y_outside && has_x_expanding_text(&rt.tree.nodes[i..rt.paint.keep.or_init().end[i] as usize]) {
         return false;
     }
     true
@@ -687,7 +688,7 @@ fn offscreen_still_hidden(
     (pinh_clip, vis_clip): ([f32; 4], [f32; 4]),
     pcold: &InhCold,
 ) -> bool {
-    let k = &rt.paint.keep;
+    let k = rt.paint.keep.or_init();
     let (r, sr) = (k.prev[o], k.prev_shift[o]);
     let (prev_vp, cur_vp) = (k.prev_vp, k.vp);
     let prev_h = k.inh[o];

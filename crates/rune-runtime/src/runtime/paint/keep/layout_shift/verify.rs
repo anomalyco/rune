@@ -36,7 +36,7 @@ use super::*;
 
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn check_layout_shifted(rt: &mut RuntimeCore, r: usize, o: usize, plan: LayoutShiftPlan) {
-    let (s, k, pow2, sp) = (rt.env.scale, &rt.paint.keep, shift::is_pow2_scale(rt.env.scale), plan.sp);
+    let (s, k, pow2, sp) = (rt.env.scale, rt.paint.keep.or_init(), shift::is_pow2_scale(rt.env.scale), plan.sp);
     let (now, was, len) = (k.recs[r], k.prev[o], k.end[r] as usize - r);
     let mut differ = Vec::new();
     if sp.mode == shift::ShiftMode::Offscreen {

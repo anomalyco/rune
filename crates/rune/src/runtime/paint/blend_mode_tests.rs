@@ -1,6 +1,8 @@
 //! Deterministic unit, `cpu_boot` pixel-parity, `wgpu::BlendState` preset, `PaintKeep`
 //! invalidation, and headless GPU offscreen tests for [`BlendMode`] and [`El::blend_mode`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use std::f32::consts::FRAC_PI_2;
 use std::mem::{align_of, size_of};
 
@@ -49,13 +51,13 @@ fn assert_rgba_near(actual: [u8; 4], expected: [u8; 4], tol: u8, label: &str) {
 fn enable_strict_keep<S: 'static>(_rt: &mut Runtime<S>) {
     #[cfg(debug_assertions)]
     {
-        _rt.core_mut().paint.keep.strict_check = true;
+        _rt.core_mut().paint.keep.or_insert().strict_check = true;
     }
 }
 
 fn assert_no_keep_mismatches<S: 'static>(_rt: &Runtime<S>) {
     #[cfg(debug_assertions)]
-    assert_eq!(_rt.core().paint.keep.check_mismatches, 0);
+    assert_eq!(_rt.core().paint.keep.or_init().check_mismatches, 0);
 }
 
 /// Evaluates a fixed-function [`wgpu::BlendComponent`] on a channel, verifying algebra against

@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::el::ScrollSpec;
 use crate::{Align, Anim, Color, Cx, El, Env, Icon, Live, Runtime, Side, Spring, TextStyle, col, el, icon, row, text};
@@ -272,7 +274,7 @@ fn idle_offset_copied_by_paint_keep_over_120_frames_reverses_without_jump() {
     }
 
     let mut rt = Runtime::new(S { off: 10.2, tick: 0 }, view, (120.0, 80.0), Env::new(true, 1.25));
-    rt.paint.keep.force_copy = true;
+    rt.paint.keep.or_insert().force_copy = true;
     rt.frame(0.0);
     for t in 1..=150 {
         rt.state.tick = t;
@@ -540,7 +542,7 @@ fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
         for _ in 0..8 {
             rt.wheel(100.0, 180.0, -0.37);
             rt.frame(1.0 / 60.0);
-            reused |= rt.paint.keep.last_kept > 0;
+            reused |= rt.paint.keep.or_init().last_kept > 0;
         }
         assert!(reused, "scale={scale}: expected PaintKeep reuse inside split-second inner scroll");
         assert_eq!(rt.paint_keep_mismatches(), 0, "scale={scale}: PaintKeep mismatch in split-second scroll");

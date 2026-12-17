@@ -1,5 +1,7 @@
 //! Regression tests for overlay native input region collection in `register_node_hits`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, Transition, col, el, memo, text};
 
 #[test]
@@ -235,7 +237,7 @@ fn paint_keep_matches_fresh_for_hit_panel_across_modal_lifecycle() {
     let mut rt_copy = make();
     let mut rt_fresh = make();
     rt_dbg.set_paint_keep_strict(true);
-    rt_copy.core_mut().paint.keep.force_copy = true;
+    rt_copy.core_mut().paint.keep.or_insert().force_copy = true;
 
     let step = |dbg: &mut Runtime<State>,
                 copy: &mut Runtime<State>,
@@ -243,7 +245,7 @@ fn paint_keep_matches_fresh_for_hit_panel_across_modal_lifecycle() {
                 label: &str| {
         dbg.frame(1.0 / 60.0);
         copy.frame(1.0 / 60.0);
-        fresh.core_mut().paint.keep.off_once = true;
+        fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
         assert_eq!(dbg.paint_keep_mismatches(), 0, "{label}: strict keep_check mismatch");
         assert_eq!(copy.core().hit.hits, fresh.core().hit.hits, "{label}: hits differ");
@@ -276,7 +278,7 @@ fn paint_keep_matches_fresh_for_hit_panel_across_modal_lifecycle() {
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, "modal-edit");
         assert_eq!(rt_copy.hit_regions(), &[[0.0, 0.0, 360.0, 240.0]]);
         assert!(
-            rt_copy.core().paint.keep.last_kept >= 2,
+            rt_copy.core().paint.keep.or_init().last_kept >= 2,
             "unchanged memoized .hit() panel should be copied while modal updates",
         );
     }
