@@ -437,9 +437,9 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     let scroll_id = rt.tree.nodes[scroll_idx].id;
     assert!(rt.core().paint.pixel_snap.has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
-    // Interrupt with a non-notched direct wheel scroll of 80.0 pt (exact 100.0 px @ 1.25x,
+    // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
     // preserving the sub-pixel phase) while unpinning the viewport: direct_hint keeps it gliding.
-    rt.wheel(150.0, 160.0, 80.0);
+    rt.wheel(150.0, 160.0, 160.0);
     rt.frame(1.0 / 60.0);
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "upward wheel delta must unpin stick_bottom");
@@ -627,7 +627,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             .child(after);
         let content = col()
             .w_full()
-            .child(el().key("before").w_full().h(s.before_h))
+            .child(el().key("before").w_full().h(s.before_h).instant_changes())
             .child(stack);
         col()
             .key("scroll")

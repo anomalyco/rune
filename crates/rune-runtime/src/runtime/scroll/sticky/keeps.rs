@@ -327,7 +327,10 @@ impl RuntimeCore {
                             })
                     }
                 });
-            if delta.abs() < deadband {
+            // Keep the device-pixel deadband only for active `giving` / `hold_clamped` keeps so
+            // stationary anchors do not emit sub-`1/64 pt` `SnapPhase::AnchorShift` jumps.
+            let cutoff = if giving || hold_clamped { deadband } else { 1.0 / 64.0 };
+            if delta.abs() < cutoff {
                 // An explicit `Tx::keep_on_screen` whose fold gave way has exhausted all slack
                 // below the viewport; re-arm `stick_bottom` if `step_scroll` already clamped
                 // `offset` onto `st.max` (setting `let_down`) right at `k.was`.
