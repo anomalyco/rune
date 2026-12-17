@@ -11,14 +11,20 @@ use crate::Kit;
 /// [`Switch`](crate::Switch), [`Link`](crate::Link), [`SegmentedControl`](crate::SegmentedControl),
 /// [`TextInput`](crate::TextInput) action buttons, [`Slider`](crate::Slider),
 /// [`RangeSlider`](crate::RangeSlider), [`ShortcutRecorder`](crate::ShortcutRecorder),
-/// [`ColorPicker`](crate::ColorPicker), and [`DatePicker`](crate::DatePicker) controls (as well as
-/// custom elements painted with [`ButtonSkin::paint`](crate::ButtonSkin::paint)).
+/// [`ColorPicker`](crate::ColorPicker), [`DatePicker`](crate::DatePicker),
+/// [`Select`](crate::Select), [`Accordion`](crate::Accordion), [`Collapsible`](crate::Collapsible),
+/// [`ListRow`](crate::ListRow), `WheelPicker`, [`SplitView`](crate::SplitView),
+/// [`SplitPane`](crate::SplitPane), [`TabStrip`](crate::TabStrip), and
+/// [`DiffView`](crate::diff::DiffView)
+/// controls (as well as custom elements painted with [`ButtonSkin::paint`](crate::ButtonSkin::paint)).
 ///
 /// Defaults to `width: 2.0, offset: 2.0` (a 2-point ring sitting 2 points outside the control's
 /// edge) unless a control defines its own inset/tighter default when `Kit::metrics.focus_ring` is
-/// `None` (`2.0, -2.0` on `SegmentedControl` and `TextInput` action buttons; `2.0, 1.0` on
-/// `DatePicker` day cells). Set `offset: -width` (for example [`FocusRingMetrics::inset`]) for an
-/// inset ring that stays visible inside clipped toolbars and split panes.
+/// `None` (`1.0, -1.0` on `SelectAppearance::Field`; `2.0, -2.0` on `SegmentedControl`,
+/// `TextInput` action buttons, `Accordion`, `ListRow`, `SplitView`, `SplitPane`, `TabStrip`, and
+/// `DiffView`; `2.0, 1.0` on `DatePicker` day cells). Set `offset: -width` (for example
+/// [`FocusRingMetrics::inset`]) for an inset ring that stays visible inside clipped toolbars and
+/// split panes.
 ///
 /// ```
 /// # use rune_kit_core::{Button, FocusRingMetrics, Kit};

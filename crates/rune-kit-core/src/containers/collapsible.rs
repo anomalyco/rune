@@ -62,6 +62,14 @@ fn header_metrics(k: &Kit, size: Option<ControlSize>) -> HeaderMetrics {
     HeaderMetrics { height, gap, arrow_size, arrow_box, font }
 }
 
+#[derive(Clone, Copy, Default)]
+enum FocusRingOverride {
+    #[default]
+    Default,
+    Inset,
+    Custom(f32, f32),
+}
+
 pub struct Collapsible {
     title: String,
     key: Option<String>,
@@ -81,7 +89,7 @@ pub struct Collapsible {
     header_fill: Option<Color>,
     hover_fill: Option<Color>,
     radius: Option<f32>,
-    focus_ring: Option<(f32, f32)>,
+    focus_ring: FocusRingOverride,
     size: Option<ControlSize>,
     leading: Vec<El>,
     inline_trailing: Vec<El>,
@@ -118,7 +126,7 @@ impl Collapsible {
             header_fill: None,
             hover_fill: None,
             radius: None,
-            focus_ring: None,
+            focus_ring: FocusRingOverride::Default,
             size: None,
             leading: Vec::new(),
             inline_trailing: Vec::new(),
@@ -240,14 +248,17 @@ impl Collapsible {
     pub fn focus_ring(mut self, width: f32, offset: f32) -> Self {
         let width = crate::tokens::metrics::non_neg(width);
         let offset = if offset.is_finite() { offset } else { 0.0 };
-        self.focus_ring = Some((width, offset));
+        self.focus_ring = FocusRingOverride::Custom(width, offset);
         self
     }
     /// Draws the trigger's keyboard focus ring inset inside its bounds (`offset = -width`, default
-    /// `(2.0, -2.0)`) so clipped containers do not trim it.
+    /// from [`Kit::metrics`](crate::Kit::metrics), or `(2.0, -2.0)`) so clipped containers do not
+    /// trim it.
     pub fn focus_ring_inset(mut self) -> Self {
-        let w = self.focus_ring.map_or(2.0, |(w, _)| w);
-        self.focus_ring = Some((w, -w));
+        self.focus_ring = match self.focus_ring {
+            FocusRingOverride::Custom(w, _) => FocusRingOverride::Custom(w, -w),
+            FocusRingOverride::Default | FocusRingOverride::Inset => FocusRingOverride::Inset,
+        };
         self
     }
     /// Adds leading content inside the trigger row before the title, such as a status spinner,
@@ -422,7 +433,17 @@ impl Collapsible {
                 trigger_base = k.apply_hover_motion(trigger_base.hover_fill(hv));
             }
         }
-        let (ring_w, ring_off) = self.focus_ring.unwrap_or((2.0, 2.0));
+        let (ring_w, ring_off) = match self.focus_ring {
+            FocusRingOverride::Default => {
+                let fr = k.focus_ring_metrics();
+                (fr.width, fr.offset)
+            }
+            FocusRingOverride::Inset => {
+                let fr = k.focus_ring_metrics();
+                (fr.width, -fr.width)
+            }
+            FocusRingOverride::Custom(w, off) => (w, off),
+        };
         let trigger_el = trigger_base.radius(header_radius).child(inner.a11y_hidden());
         let trigger_el = if ring_w > 0.0 {
             k.focus_ring(trigger_el, ring_w, ring_off)

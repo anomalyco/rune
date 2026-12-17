@@ -11,7 +11,7 @@ use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, Tex
 
 use super::state::{Annotation, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
-use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
+use crate::{FindHighlightColors, FocusRingMetrics, Kit, ScrollBar, ScrollBarStyle};
 
 mod actions;
 mod chrome;
@@ -527,7 +527,8 @@ impl View {
             root.grow(1.0).min_h(0.0).child(scroll)
         };
         if self.focusable {
-            root = self.bind.bind_root_key(root.focusable(true).focus_ring(2.0, -2.0, self.look.focus), root_key);
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+            root = self.bind.bind_root_key(root.focusable(true).focus_ring(fr.width, fr.offset, self.look.focus), root_key);
         }
         if let Some(ck) = st.cursor_key() {
             root = root.active_descendant(ck);

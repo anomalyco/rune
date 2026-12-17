@@ -14,7 +14,7 @@
 
 use rune::{Color, El, IntoPressHandler, TextStyle, col, icon, row, text};
 
-use crate::{Acts, ControlSize, Kit, State, nonblank};
+use crate::{Acts, ControlSize, FocusRingMetrics, Kit, State, nonblank};
 
 type TitleRender = Box<dyn FnOnce(TextStyle, Color) -> El>;
 
@@ -310,7 +310,8 @@ impl ListRow {
                 .disabled(!enabled);
             let trigger = apply_a11y_text(trigger, label.as_deref(), description.as_deref());
             let trigger = if enabled { trigger.press_on_return() } else { trigger };
-            let trigger = k.focus_ring_state(trigger, 2.0, -2.0, self.state == State::Focus && enabled);
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+            let trigger = k.focus_ring_state(trigger, fr.width, fr.offset, self.state == State::Focus && enabled);
             let mut trigger = k.overlay_state(trigger, self.state, self.state == State::Hover, enabled);
             if let Some(lead) = leading_el {
                 trigger = trigger.child(lead);
@@ -363,7 +364,8 @@ impl ListRow {
         let base = if interactive {
             let base = base.focusable(enabled);
             let base = if enabled { base.press_on_return() } else { base };
-            k.focus_ring_state(base, 2.0, -2.0, self.state == State::Focus && enabled)
+            let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
+            k.focus_ring_state(base, fr.width, fr.offset, self.state == State::Focus && enabled)
         } else {
             base
         };
