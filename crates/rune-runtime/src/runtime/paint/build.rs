@@ -527,7 +527,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
                 self.paint.pixel_snap.layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
-            let r_paint_exact = sp.r_paint_exact;
+            let mut r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
                 self.paint.pixel_snap.layer_with_shift(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold_snap.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
@@ -546,7 +546,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                         row_h, exact_snap, unscaled, is_flight, flight_dest_none: flight_dest.is_none(),
                         has_children, rest, size_frac, off_d_rest, off_d_now, off_travel,
                         parent_off_shift, parent_off_travel, pinh: &pinh, pcold: pcold_snap, s, rigid, eff_shift,
-                        r_paint_exact, sp_unscaled_px: sp.unscaled_px, raw_edges, press_off_by,
+                        r_paint_exact: &mut r_paint_exact, sp_unscaled_px: sp.unscaled_px, raw_edges, press_off_by,
                         frac_rest_edges, self_origin_px, self_delta_px, cap_thin, snap_layer, sc, marquee_snap,
                     },
                 )

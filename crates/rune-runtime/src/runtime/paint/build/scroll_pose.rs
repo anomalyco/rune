@@ -427,7 +427,7 @@ fn snap_if_grid_f64(v: f64) -> f64 {
 }
 
 #[inline]
-fn apply_size_frac_y64(y0: f64, y1: f64, origin: Option<[f32; 2]>, frac: Option<f32>) -> (f64, f64) {
+pub(super) fn apply_size_frac_y64(y0: f64, y1: f64, origin: Option<[f32; 2]>, frac: Option<f32>) -> (f64, f64) {
     let Some(f) = frac else { return (y0, y1) };
     let o = f64::from(origin.map_or(0.5, |p| p[1]));
     let span = y1 - y0;
@@ -754,7 +754,7 @@ fn resolve_scroll_pose_y_active(
     } else {
         (b_rigid_px + 0.5).floor()
     };
-    let by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
+    let mut by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
     let u1_rest = if b_cold.in_scroll {
         let y0_rest = match rest {
             Some(rr) => scene
@@ -766,6 +766,13 @@ fn resolve_scroll_pose_y_active(
             },
         };
         let s64 = f64::from(scale);
+        if rest.is_some()
+            && exact_override.is_none()
+            && let Some(y0_now) = scene.exact_y_f64(id)
+        {
+            let dy_px = (y0_now - y0_rest) * s64;
+            if dy_px.is_finite() { by_y = quantize_px_f64(dy_px); }
+        }
         let free_dy = (f64::from(pinh.dy) + b_cold.scroll_dy_err)
             - (f64::from(pinh.rigid[1]) + b_cold.scroll_rigid_err);
         quantize_px_f64(

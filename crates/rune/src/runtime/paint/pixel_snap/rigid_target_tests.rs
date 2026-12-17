@@ -627,7 +627,7 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
             .child(after);
         let content = col()
             .w_full()
-            .child(el().key("before").w_full().h(s.before_h).instant_changes())
+            .child(el().key("before").w_full().h(s.before_h))
             .child(stack);
         col()
             .key("scroll")

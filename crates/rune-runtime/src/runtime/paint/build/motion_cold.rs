@@ -5,6 +5,7 @@
 //! register spills, machine-code size, and unwind tables while keeping the steady-state fast path
 //! dense in the instruction cache.
 use super::*;
+use crate::runtime::paint::inh::quantize_px_f64;
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct NodeLoopSample {
@@ -51,7 +52,7 @@ impl NodeLoopSample {
     #[doc(hidden)] pub s: f32,
     #[doc(hidden)] pub rigid: [f32; 2],
     #[doc(hidden)] pub eff_shift: [f32; 2],
-    #[doc(hidden)] pub r_paint_exact: [f32; 4],
+    #[doc(hidden)] pub r_paint_exact: &'a mut [f32; 4],
     #[doc(hidden)] pub sp_unscaled_px: [f32; 4],
     #[doc(hidden)] pub raw_edges: [f32; 4],
     #[doc(hidden)] pub press_off_by: [f32; 2],
@@ -314,8 +315,51 @@ impl NodeLoopSample {
             a.pcold.snap_phase_exact,
             a.s,
         );
+        // Quantize scroll-subtree vertical displacement separately from `r_rest_paint` so
+        // centered children whose resting top differs by half a 1/64 px quantum share the exact
+        // same `by0` instead of straddling a rounding boundary during motion.
+        if a.pcold.in_scroll
+            && a.s > 0.0
+            && a.s.is_finite()
+            && let Some((exact_now, now_y64, _)) = scene.exact_scroll_pose(n.id)
+        {
+            let h_now = if growth_row { f64::from(a.row_h) } else { f64::from(exact_now.h) };
+            let h_rest = f64::from(exact_rest.h);
+            let s64 = f64::from(a.s);
+            let (dy0, dy1) = if a.size_frac[1].is_none() && rf[1].is_none() {
+                let dy0 = now_y64 - rest_y64;
+                (dy0, dy0 + (h_now - h_rest))
+            } else {
+                let (ny0, ny1) = scroll_pose::apply_size_frac_y64(
+                    now_y64,
+                    now_y64 + h_now,
+                    n.vis.origin,
+                    a.size_frac[1],
+                );
+                let (ry0, ry1) = scroll_pose::apply_size_frac_y64(
+                    rest_y64,
+                    rest_y64 + h_rest,
+                    n.vis.origin,
+                    rf[1],
+                );
+                (ny0 - ry0, ny1 - ry1)
+            };
+            let dy0_px = dy0 * s64;
+            let dy1_px = dy1 * s64;
+            let h_now_px = h_now * s64;
+            if dy0_px.is_finite() && dy1_px.is_finite() && (!growth_row || h_now_px.is_finite()) {
+                let by0 = quantize_px_f64(dy0_px);
+                let y0_px = r_rest_paint[1] + by0;
+                a.r_paint_exact[1] = y0_px;
+                a.r_paint_exact[3] = if growth_row {
+                    y0_px + quantize_px_f64(h_now_px)
+                } else {
+                    r_rest_paint[3] + quantize_px_f64(dy1_px)
+                };
+            }
+        }
         Some(pixel_snap::motion_from_px(
-            a.r_paint_exact,
+            *a.r_paint_exact,
             r_rest_paint,
             rest_key,
             growth_row,
@@ -347,7 +391,7 @@ impl NodeLoopSample {
         }
         frac_applied = true;
         Some(pixel_snap::motion_from_px(
-            a.r_paint_exact,
+            *a.r_paint_exact,
             rest_pt.map(snap_px),
             rest_key,
             growth_row,
@@ -362,7 +406,7 @@ impl NodeLoopSample {
         motion
     };
     let raw = if a.unscaled {
-        a.r_paint_exact
+        *a.r_paint_exact
     } else {
         a.sp_unscaled_px
     };
@@ -382,7 +426,7 @@ impl NodeLoopSample {
     pixel_snap.snapped(
         n.id,
         motion,
-        (a.r_paint_exact, raw),
+        (*a.r_paint_exact, raw),
         snap_ctx,
         (a.snap_layer, a.sc),
         a.pcold.snap_parent.filter(|_| !a.marquee_snap),
