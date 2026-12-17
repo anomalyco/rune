@@ -659,8 +659,8 @@ impl RuntimeCore {
                     let axis = if horizontal { 0 } else { 1 };
                     st.clear_fling_axis(axis);
                     if !horizontal { st.mode = st.mode.to_rest(); }
-                    st.moved();
                     if moved {
+                        st.moved();
                         st.note_source(crate::ScrollSource::Direct);
                     }
                     if moved && track_hand {

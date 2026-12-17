@@ -186,7 +186,7 @@ pub use input::help_look::HelpLook;
 #[doc(hidden)] pub use input::titlebar::{DragHit, DragHitKind, drag_hit_at};
 pub use input::touch::TouchPhase;
 #[cfg_attr(not(target_arch = "wasm32"), allow(unused_imports))]
-#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy};
+#[doc(hidden)] pub use input::touch::{TouchHoldCommand, TouchHoldPolicy, TouchPanPose};
 #[cfg(any(target_os = "linux", any(test, feature = "test-helpers")))]
 use input::primary_selection;
 use input::{

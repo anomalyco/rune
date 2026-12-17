@@ -203,6 +203,9 @@ impl Running {
                     None => (self.app.rt().now_clock(), performance_now()),
                 };
                 let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
+                let pan_pose_before = (is_finger && matches!(touch.phase, TouchPhase::Moved))
+                    .then(|| self.app.rt().touch_pan_pose(touch.id))
+                    .flatten();
                 let was_select_drag = self.app.rt().touch_in_select_drag();
                 let (tx, ty) = web_math::viewport_keyboard::scale_winit_physical_point(
                     (touch.location.x, touch.location.y),
@@ -259,6 +262,16 @@ impl Running {
                     touch_scroll_only = plan.scroll_only
                         && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
                 } else {
+                    if web_math::focus_policy::should_skip_noop_web_touch_move(
+                        matches!(touch.phase, TouchPhase::Moved),
+                        is_finger,
+                        pan_pose_before,
+                        pan_pose_before.and_then(|_| self.app.rt().touch_pan_pose(touch.id)),
+                        was_select_drag,
+                        touch_select_active,
+                    ) {
+                        return false;
+                    }
                     touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 }
             }

@@ -7,6 +7,8 @@
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::input::host_events::WebActivate;
 use crate::runtime::RuntimeCore;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::runtime::TouchPanPose;
 
 /// Resolves whether host-focus preservation is active for a web canvas: disabled in
 /// `App::web_document` mode because the canvas already uses `tabindex="-1"`, never auto-focuses
@@ -107,6 +109,23 @@ pub(crate) fn plan_web_touch_end(
         immediate: !pure_scroll_lift,
         scroll_only: pure_scroll_lift,
     }
+}
+
+/// Whether a web `TouchPhase::Moved` event stayed on the exact same active single-finger scroll
+/// pan with zero visibly observable state change (for example, dragging sideways across a
+/// vertical-only list or pushing into a clamped non-rubber-banding edge) and may return `false`
+/// from `window_input` without marking `frame_touch` or requesting a redraw.
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+pub(crate) fn should_skip_noop_web_touch_move(
+    is_move: bool,
+    is_finger: bool,
+    before: Option<TouchPanPose>,
+    after: Option<TouchPanPose>,
+    was_select_drag: bool,
+    touch_select_active: bool,
+) -> bool {
+    is_move && is_finger && !was_select_drag && !touch_select_active && before.is_some() && before == after
 }
 
 /// Whether a deferred (non-immediate) web touch event must call `sync_click_through_state()`
