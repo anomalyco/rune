@@ -459,6 +459,13 @@ impl RuntimeCore {
     /// a text field, `"text"` on selectable text alone, `""` on nothing of Rune's.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn secondary_claim(&self) -> &'static str {
+        match self.secondary_claim_web() { "app_field" => "app", claim => claim }
+    }
+
+    /// Like [`Self::secondary_claim`], returning `"app_field"` when an app-owned menu claims a
+    /// text field so `Shift+Right-click` on web can arm the hidden field for native browser paste.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[doc(hidden)] pub fn secondary_claim_web(&self) -> &'static str {
         if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
             return "app";
         }
@@ -486,7 +493,7 @@ impl RuntimeCore {
         {
             let on_pill = input.on_pill_secondary.is_some()
                 && self.pointer.pos.and_then(|(x, y)| self.input_pill_at(i, x, y)).is_some();
-            return if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) { "app" } else { "field" };
+            return if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) { "app_field" } else { "field" };
         }
         "text"
     }

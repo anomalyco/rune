@@ -11843,15 +11843,15 @@ test('appIme paste targeting an a11y mirror button or text node delivers text, h
             assert.deepEqual(events, []);
         }
 
-        // 8. When appIme is off or a built-in Rune field owns focus, pastes targeting a11y mirror buttons are ignored.
+        // 8. A focused built-in Rune field receives non-editable a11y mirror paste once, while idle ignores it.
         doc.activeElement = h.textarea;
         bridge.sync(h, 'editor', 'hello', 0, 5, 5, false);
         events.length = 0;
-        const { ev: builtInPaste, isPrevented: builtInPrevented } = makePasteEvent(btn, 'ignored built-in');
+        const { ev: builtInPaste, isPrevented: builtInPrevented } = makePasteEvent(btn, 'built-in paste');
         h.a11y.dispatchEvent(builtInPaste);
         doc.dispatchEvent(builtInPaste);
-        assert.equal(builtInPrevented(), false);
-        assert.deepEqual(events, []);
+        assert.equal(builtInPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'built-in paste', html: '', image: false, files: [] }]);
 
         bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false);
         events.length = 0;
@@ -13453,5 +13453,244 @@ test('syncA11y applies item.lg (including empty reset) and wraps span_lang runs'
         assert.equal(reset.getAttribute('lang'), null);
     } finally {
         bridge.destroy(h);
+    }
+});
+test('focused Rune fields receive native document/a11y/canvas paste, non-Latin KeyV and Shift+Insert stay un-prevented, and Shift+right-click arms app_field', () => {
+    const makePaste = (target, text, html = '', files = [], items = []) => {
+        let prevented = false;
+        const ev = {
+            type: 'paste',
+            target,
+            defaultPrevented: false,
+            clipboardData: {
+                getData: mime => (mime === 'text/plain' ? text : mime === 'text/html' ? html : ''),
+                items,
+                files,
+            },
+            preventDefault() {
+                prevented = true;
+                this.defaultPrevented = true;
+            },
+        };
+        return { ev, isPrevented: () => prevented };
+    };
+
+    const { doc, win, body, canvas, events, h } = setup();
+    let winitBubbleKeys = [];
+    // Simulate rune-window's bubble-phase canvas keydown listener.
+    canvas.addEventListener('keydown', ev => { winitBubbleKeys.push(ev.key); });
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'button', p: '#0/btn', r: [0, 0, 80, 24], t: 'Btn' },
+        ]));
+        const btn = h.a11yNodes.get('button:#0/btn');
+
+        // 1. Focused textarea with DOM focus on canvas or body receives document paste via clipboardData.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        canvas.focus();
+        events.length = 0;
+        const pCanvas = makePaste(canvas, 'from-canvas', '<b>from-canvas</b>');
+        doc.dispatchEvent(pCanvas.ev);
+        assert.equal(pCanvas.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'from-canvas', html: '<b>from-canvas</b>', image: false, files: [] }]);
+
+        doc.activeElement = body;
+        events.length = 0;
+        const pBody = makePaste(body, 'from-body');
+        doc.dispatchEvent(pBody.ev);
+        assert.equal(pBody.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'from-body', html: '', image: false, files: [] }]);
+
+        // 2. Single-line input and password fields: ownsPaste uses h.field; password strips html/image/files.
+        bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email');
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.input);
+        events.length = 0;
+        const pInputBtn = makePaste(btn, 'a@b.c');
+        h.a11y.dispatchEvent(pInputBtn.ev);
+        doc.dispatchEvent(pInputBtn.ev);
+        assert.equal(pInputBtn.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'a@b.c', html: '', image: false, files: [] }]);
+
+        bridge.sync(h, 'secret', '', 0, 0, 0, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.password);
+        events.length = 0;
+        const fakeFile = { name: 'a.png', type: 'image/png', size: 4 };
+        const pPw = makePaste(btn, 's3cr3t', '<i>s3cr3t</i>', [fakeFile], [{ kind: 'file', type: 'image/png', getAsFile: () => fakeFile }]);
+        h.a11y.dispatchEvent(pPw.ev);
+        doc.dispatchEvent(pPw.ev);
+        assert.equal(pPw.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 's3cr3t', html: '', image: false, files: [] }]);
+
+        // 3. Pasting directly on h.field and bubbling to document delivers exactly once.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        bridge.activate(h);
+        events.length = 0;
+        const pDirect = makePaste(h.textarea, 'once');
+        h.textarea.dispatchEvent(pDirect.ev);
+        doc.dispatchEvent(pDirect.ev);
+        assert.equal(pDirect.isPrevented(), true);
+        assert.deepEqual(events, [{ kind: 'paste', text: 'once', html: '', image: false, files: [] }]);
+
+        // 4. Paste chords (Ctrl/Cmd+V, Shift+V, Shift+Insert, non-Latin KeyV, Dvorak Period='v')
+        //    stay un-prevented on field & canvas and stop before rune-window's bubble listener.
+        const pasteChords = [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'м', code: 'KeyV', ctrlKey: true },
+            { key: 'ω', code: 'KeyV', ctrlKey: true },
+            { key: 'ر', code: 'KeyV', metaKey: true },
+            { key: 'v', code: 'Period', ctrlKey: true },
+        ];
+        for (const chord of pasteChords) {
+            events.length = 0;
+            winitBubbleKeys = [];
+            bridge.syncAutoscroll(h, true);
+            bridge.syncAutoscroll(h, false);
+            assert.equal(dispatchKeydown(h.textarea, chord), false, `textarea must not prevent ${JSON.stringify(chord)}`);
+            assert.equal(h.suppressMiddlePaste, false, `textarea must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
+            assert.deepEqual(events, []);
+
+            canvas.focus();
+            bridge.syncAutoscroll(h, true);
+            bridge.syncAutoscroll(h, false);
+            assert.equal(dispatchKeydown(canvas, chord), false, `canvas must not prevent ${JSON.stringify(chord)}`);
+            assert.equal(h.suppressMiddlePaste, false, `canvas must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
+            assert.deepEqual(winitBubbleKeys, [], `canvas paste chord must stop before bubble listener: ${JSON.stringify(chord)}`);
+        }
+
+        // 5. Shift+Insert in appIme also stays un-prevented without forwarding Insert.
+        bridge.sync(h, '', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', true);
+        bridge.activate(h);
+        events.length = 0;
+        assert.equal(dispatchKeydown(h.textarea, { key: 'Insert', code: 'Insert', shiftKey: true }), false);
+        assert.deepEqual(events, []);
+
+        // 6. Autoscroll active or idle (no field/appIme) still routes Ctrl+V to bubble & prevents default.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        canvas.focus();
+        bridge.syncAutoscroll(h, true);
+        winitBubbleKeys = [];
+        assert.equal(dispatchKeydown(canvas, { key: 'v', code: 'KeyV', ctrlKey: true }), true);
+        assert.deepEqual(winitBubbleKeys, ['v']);
+        bridge.syncAutoscroll(h, false);
+
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        winitBubbleKeys = [];
+        assert.equal(dispatchKeydown(canvas, { key: 'v', code: 'KeyV', ctrlKey: true }), true);
+        assert.deepEqual(winitBubbleKeys, ['v']);
+
+        // 7. Non-paste chords: Dvorak 'k' on KeyV, Ctrl+Alt+V, Ctrl+Meta+V, Ctrl+Insert, and AltGraph.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        bridge.activate(h);
+        const nonPaste = [
+            { label: 'Dvorak Ctrl+K (KeyV)', key: 'k', code: 'KeyV', ctrlKey: true },
+            { label: 'Ctrl+Alt+V', key: 'v', code: 'KeyV', ctrlKey: true, altKey: true },
+            { label: 'Ctrl+Meta+V', key: 'v', code: 'KeyV', ctrlKey: true, metaKey: true },
+            { label: 'Ctrl+Insert', key: 'Insert', code: 'Insert', ctrlKey: true },
+        ];
+        for (const { label, ...chord } of nonPaste) {
+            events.length = 0;
+            winitBubbleKeys = [];
+            assert.equal(dispatchKeydown(h.textarea, chord), true, `textarea must prevent ${label}`);
+            assert.equal(events.length, 1, `textarea must forward ${label}`);
+            assert.equal(dispatchKeydown(canvas, chord), true, `canvas must prevent ${label}`);
+            assert.deepEqual(winitBubbleKeys, [chord.key], `canvas must pass ${label} to bubble listener`);
+        }
+        // AltGraph+V lets the browser type the glyph in a focused field and passes through canvas bubble (never paste).
+        const altGr = { key: 'v', code: 'KeyV', ctrlKey: true, altKey: true, getModifierState: m => m === 'AltGraph' };
+        events.length = 0;
+        winitBubbleKeys = [];
+        bridge.syncAutoscroll(h, true);
+        bridge.syncAutoscroll(h, false);
+        assert.equal(dispatchKeydown(h.textarea, altGr), false, 'AltGraph+V stays un-prevented so the character types');
+        assert.equal(h.suppressMiddlePaste, true, 'AltGraph+V must not clear suppressMiddlePaste');
+        assert.equal(dispatchKeydown(canvas, altGr), true, 'canvas AltGraph+V is not treated as paste');
+        assert.deepEqual(winitBubbleKeys, ['v']);
+        assert.equal(h.suppressMiddlePaste, true);
+
+        // 8. Unrelated host editable elements are never stolen even when h.key is active.
+        const hostInput = doc.createElement('input');
+        const hostCe = doc.createElement('div');
+        hostCe.setAttribute('contenteditable', 'true');
+        body.append(hostInput, hostCe);
+        for (const hostEl of [hostInput, hostCe]) {
+            doc.activeElement = hostEl;
+            events.length = 0;
+            const pHost = makePaste(hostEl, 'host');
+            doc.dispatchEvent(pHost.ev);
+            assert.equal(pHost.isPrevented(), false);
+            assert.deepEqual(events, []);
+            const pBtnWhileHost = makePaste(btn, 'host-active');
+            h.a11y.dispatchEvent(pBtnWhileHost.ev);
+            assert.equal(pBtnWhileHost.isPrevented(), false);
+            assert.deepEqual(events, []);
+        }
+
+        // 9. Secondary claim 'app_field': plain right-click stays Rune's; Shift+right-click arms h.field;
+        //    non-field 'app' with Shift+right-click stays browser 'text' without arming h.field.
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        events.length = 0;
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: false });
+        assert.equal(h.menu, 'rune');
+        assert.equal(Boolean(h.fieldArmed), false);
+        assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), []);
+
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, true);
+        assert.equal(h.field.style.pointerEvents, 'auto');
+        assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), [{ kind: 'secondary_browser' }]);
+
+        events.length = 0;
+        bridge.syncSecondary(h, 'app');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, false);
+        assert.equal(h.field.style.pointerEvents, 'none');
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 10. Automation mode: mirror button respects h.key paste chords (including Cyrillic KeyV) and
+    //     mirror textbox is never hijacked by document/a11y paste while accepting non-Latin KeyV.
+    const prevAuto = globalThis.RUNE_AUTOMATION;
+    globalThis.RUNE_AUTOMATION = true;
+    const auto = setup();
+    try {
+        bridge.sync(auto.h, '#0/tb', '', 0, 0, 0, false);
+        bridge.syncA11y(auto.h, JSON.stringify([
+            { k: 'button', p: '#0/ab', r: [0, 0, 80, 24], t: 'B' },
+            { k: 'textbox', g: 'input', p: '#0/tb', r: [0, 30, 120, 24], o: 'textbox', t: 'Field', v: '' },
+        ]));
+        const ab = auto.h.a11yNodes.get('button:#0/ab');
+        const tb = auto.h.a11yNodes.get('input:#0/tb');
+        auto.events.length = 0;
+
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'v', code: 'KeyV', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'м', code: 'KeyV', ctrlKey: true }), false);
+        assert.deepEqual(auto.events, []);
+
+        assert.equal(dispatchKeydown(tb, { key: 'м', code: 'KeyV', ctrlKey: true }), false);
+        assert.equal(dispatchKeydown(tb, { key: 'k', code: 'KeyV', ctrlKey: true }), true);
+        assert.equal(auto.events.length, 1);
+        assert.equal(auto.events[0].key, 'k');
+
+        auto.events.length = 0;
+        const pTb = makePaste(tb, 'native-mirror');
+        auto.h.a11y.dispatchEvent(pTb.ev);
+        auto.doc.dispatchEvent(pTb.ev);
+        assert.equal(pTb.isPrevented(), false);
+        assert.deepEqual(auto.events, []);
+    } finally {
+        bridge.destroy(auto.h);
+        if (prevAuto === undefined) delete globalThis.RUNE_AUTOMATION;
+        else globalThis.RUNE_AUTOMATION = prevAuto;
     }
 });

@@ -540,7 +540,7 @@ impl Running {
                     if matches!(out.action, Some(crate::input::host_events::ButtonAction::SecondaryDown))
                         && let Some((rt, _)) = self.in_canvas.manager.focused_rt()
                     {
-                        input::sync_secondary(&self.input.handle, rt.secondary_claim());
+                        input::sync_secondary(&self.input.handle, rt.secondary_claim_web());
                     }
                     if out.focus_text_field {
                         self.sync_input(true);
