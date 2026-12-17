@@ -78,7 +78,9 @@ impl Rise {
         // A zero net drag mustn't restart the original lift.
         let drag = prior.filter(|s| s.spill == 0.0 && (s.drag.is_some() || hand && movement > 0.0))
             .map(|s| (s.drag.unwrap_or(0.0) + if hand { movement } else { movement.min(0.0) }).max(0.0));
-        let guard = (self.top - self.clearance * scale).min(bottom);
+        // Lift the leading edge by the requested clearance. A tall row's
+        // trailing edge is clipped below, not hoisted over the previous row.
+        let guard = self.top - self.clearance * scale;
         // A new aim starts a straight path at u = 0. Continue the remaining
         // section of the bend so a resize can't send it across an earlier row.
         let (progress, cross, dx) = self.crossing(u);
@@ -102,12 +104,9 @@ impl Rise {
             let toward = (destination - from).min(self.clearance * scale);
             y.max(from + toward * step)
         });
-        // Close the editor clip with the free lift, even when a preceding
-        // bubble holds this one down. Changing clips in one tick would make
-        // the whole line disappear if the hand caught the first flight.
-        // Close even a tall source by the last eighth of the lift. Move the
-        // clip edge independently: lifting the row itself farther can carry
-        // a viewport-sized bubble past its destination and back.
+        // Close the clip with the free lift, even if an earlier flight
+        // holds this one down. Finish before the lift settles so a tall
+        // bubble can follow the wheel under the viewport edge.
         let edge = self.top + (bottom - self.top) * (lift * 1.125).min(1.0);
         let spill = (y.min(edge) - bottom).max(0.0).min(prior.map_or(f32::INFINITY, |s| s.spill));
         let y = after.map_or(y, |edge| y.max(edge));
@@ -147,8 +146,11 @@ impl Rise {
         self.across = self.across * (1.0 - u) - delta;
         self.end_x = target_x;
         self.resumed_at = progress;
-        if let Some(last) = &mut self.last { last.offset = [0.0; 2]; }
-        self.previous = None;
+        // Rebase both offsets, keeping the scroll history. A resize can
+        // repaint the same tick; it still needs the preceding hand sample.
+        for s in [&mut self.last, &mut self.previous].into_iter().flatten() {
+            s.offset = [0.0; 2];
+        }
     }
 
     pub(super) fn lead(&self) -> ([f32; 2], [f32; 2]) {

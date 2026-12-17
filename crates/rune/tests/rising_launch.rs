@@ -198,6 +198,26 @@ fn rising_launch_yields_to_wheel() {
 }
 
 #[test]
+fn a_same_tick_resize_keeps_the_wheel_displacement() {
+    let mut run = rising_run();
+    run.act("send", rising_send);
+    run.step_n(15);
+    run.act("wheel", |rt| rt.wheel(100.0, 100.0, 140.0));
+    run.step_n(2);
+    let rt = &mut run.rt;
+    let before = rt.presented("first").unwrap().0;
+    assert!(before[1] > 480.0, "wheel did not pull the row below the list: {before:?}");
+    rt.update(|s, tx| {
+        s.wider = true;
+        tx.animated();
+        tx.motion(rune_motion::Spring::new(0.36, 0.0));
+    });
+    rt.frame(0.0);
+    let after = rt.presented("first").unwrap().0;
+    assert!((after[1] - before[1]).abs() < 0.02, "lost the wheel on repaint: {before:?} -> {after:?}");
+}
+
+#[test]
 fn rising_launch_retargets_from_drawn_position() {
     let mut run = rising_run();
     run.act("send", rising_send);
@@ -367,6 +387,18 @@ fn follow_up(gap: usize, leading: f32, wheel: Option<(usize, f32)>, height: f32)
         }
     }
     if wheel.is_some() { assert_eq!(rt.scroll_at_bottom("list"), Some(false)); return; }
+    // The flight lands on a growing row. A tall row can take longer
+    // than the flight to open; it must keep following the stack.
+    if height > 480.0 {
+        let mut y = rt.presented("second/bubble").unwrap().0[1];
+        for _ in 0..480 {
+            rt.frame(tick);
+            let next = rt.presented("second/bubble").unwrap().0[1];
+            assert!(next <= y + 0.02, "dropped after landing: {y} -> {next}");
+            y = next;
+            if (y + height + 86.0 - 555.0).abs() < 0.1 { break; }
+        }
+    }
     let last = rt.presented("second/bubble").unwrap().0;
     assert!((last[1] + height + 86.0 - 555.0).abs() < 0.1, "missed landing {last:?}");
 }
