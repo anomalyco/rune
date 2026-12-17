@@ -12,12 +12,12 @@ use crate::split::abi::{SPLIT_POINTS_SECTION, is_valid_build_id};
 use crate::split::emit::{read_build_id, strip_build_id_section};
 use crate::split::manifest::{
     SplitManifest, chunk_filename_with_tag, finalize_manifest_dir, finalize_manifest_dir_with_tag,
-    format_chunk_filename, validate_chunk_tag,
+    format_chunk_filename, rename_if_changed, validate_chunk_tag,
 };
 use crate::split::patch::{
     DeferredFuncOffsetPatch, PatchMaps, apply_deferred_func_offsets, encode_uleb128_u32_padded5,
-    patch_code_relocs, patch_data_relocs, write_custom_section, write_section, write_sleb128_i64,
-    write_str, write_uleb128_u32,
+    patch_code_relocs, patch_data_relocs, read_uleb128_u32, write_custom_section, write_section,
+    write_sleb128_i64, write_str, write_uleb128_u32,
 };
 use crate::split::reloc::{
     BodyReloc, DataReloc, LinkingSymbol, ParsedData, ParsedDataKind, parse_wasm_module,
@@ -636,4 +636,142 @@ fn attach_relocs_rejects_unmapped_code_and_data_relocs() {
     assert!(no_code.message.contains("outside any function body"), "{}", no_code.message);
     let no_data = parse_wasm_module(&build(false, None, Some(&[(2, 0, 0, None)]))).unwrap_err();
     assert!(no_data.message.contains("outside any data segment payload"), "{}", no_data.message);
+}
+
+#[test]
+fn manifest_from_json_rejects_drive_relative_and_control_char_filenames() {
+    let fixture = build_dual_variant_fixture();
+    let out = split_wasm_bytes(&fixture, false).unwrap();
+    let valid_json = out.manifest.to_json_string().unwrap();
+    let shared_file = out.manifest.shared.as_ref().unwrap().file.clone();
+    let chunk_file = out.manifest.chunks[0].file.clone();
+
+    let bad_names = [
+        ("drive-relative", r#""C:outside.wasm""#),
+        ("ads-colon", r#""stream:data.wasm""#),
+        ("nul-byte", r#""bad\u0000.wasm""#),
+        ("newline", r#""bad\n.wasm""#),
+        ("del", r#""bad\u007f.wasm""#),
+        ("c1-control", r#""bad\u0085.wasm""#),
+        ("slash", r#""sub/bad.wasm""#),
+        ("backslash", r#""sub\\bad.wasm""#),
+        ("parent", r#""..\\bad.wasm""#),
+        ("dotdot-inline", r#""a..b.wasm""#),
+        ("dotdot", r#""..""#),
+        ("dot", r#"".""#),
+        ("empty", r#""""#),
+    ];
+
+    for (label, json_lit) in bad_names {
+        for (field, needle) in [
+            ("main", r#""main.wasm""#.to_string()),
+            ("shared", format!("\"{shared_file}\"")),
+            ("chunk", format!("\"{chunk_file}\"")),
+        ] {
+            let mutated = valid_json.replacen(&needle, json_lit, 1);
+            assert_ne!(mutated, valid_json, "expected {field} placeholder for {label}");
+            let err = SplitManifest::from_json_str(&mutated).unwrap_err();
+            assert!(err.message.contains("unsafe filename"), "{field} {label}: {}", err.message);
+        }
+    }
+}
+
+#[test]
+fn rename_if_changed_preserves_contents_on_case_only_rename_and_updates_casing() {
+    let tmp = TempDir::new("case-rename");
+    let dir = tmp.path();
+    let payload = b"\x00asm\x01\x00\x00\x00case-only-payload";
+
+    fs::write(dir.join("Alpha.ABCDEF012345.wasm"), payload).unwrap();
+    rename_if_changed(dir, "Alpha.ABCDEF012345.wasm", "alpha.abcdef012345.wasm")
+        .expect("case-only rename should succeed without deleting source");
+    assert_eq!(fs::read(dir.join("alpha.abcdef012345.wasm")).unwrap(), payload);
+
+    let entries: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["alpha.abcdef012345.wasm".to_string()]);
+
+    // Identical name is a no-op that preserves file bytes.
+    rename_if_changed(dir, "alpha.abcdef012345.wasm", "alpha.abcdef012345.wasm").unwrap();
+    assert_eq!(fs::read(dir.join("alpha.abcdef012345.wasm")).unwrap(), payload);
+
+    // Non-case-only replacement swaps contents and leaves only the destination entry.
+    let updated = b"\x00asm\x01\x00\x00\x00replaced-payload";
+    fs::write(dir.join("alpha.999999999999.wasm"), updated).unwrap();
+    rename_if_changed(dir, "alpha.999999999999.wasm", "alpha.abcdef012345.wasm")
+        .expect("distinct-name replacement should succeed");
+    assert_eq!(fs::read(dir.join("alpha.abcdef012345.wasm")).unwrap(), updated);
+
+    let entries_after: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries_after, vec!["alpha.abcdef012345.wasm".to_string()]);
+
+    // Missing source fails without removing an existing destination file.
+    assert!(rename_if_changed(dir, "missing.wasm", "alpha.abcdef012345.wasm").is_err());
+    assert_eq!(fs::read(dir.join("alpha.abcdef012345.wasm")).unwrap(), updated);
+
+    // Non-ASCII 1-to-1 simple uppercase rename preserves bytes and updates casing.
+    let unicode_dir = dir.join("unicode");
+    fs::create_dir_all(&unicode_dir).unwrap();
+    fs::write(unicode_dir.join("CAF\u{00c9}.wasm"), payload).unwrap();
+    rename_if_changed(&unicode_dir, "CAF\u{00c9}.wasm", "caf\u{00e9}.wasm")
+        .expect("unicode case-only rename should succeed");
+    assert_eq!(fs::read(unicode_dir.join("caf\u{00e9}.wasm")).unwrap(), payload);
+    let unicode_entries: Vec<String> = fs::read_dir(&unicode_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(unicode_entries.len(), 1);
+    assert!(unicode_entries[0].starts_with("caf"), "unexpected casing: {unicode_entries:?}");
+
+    // On case-sensitive filesystems, a case-variant source still replaces a distinct target.
+    let pair_dir = dir.join("pair");
+    fs::create_dir_all(&pair_dir).unwrap();
+    fs::write(pair_dir.join("Beta.wasm"), b"old").unwrap();
+    let is_case_sensitive =
+        fs::OpenOptions::new().write(true).create_new(true).open(pair_dir.join("beta.wasm")).is_ok();
+    if is_case_sensitive {
+        fs::write(pair_dir.join("Beta.wasm"), b"new").unwrap();
+        rename_if_changed(&pair_dir, "Beta.wasm", "beta.wasm").unwrap();
+        assert_eq!(fs::read(pair_dir.join("beta.wasm")).unwrap(), b"new");
+        assert!(!pair_dir.join("Beta.wasm").exists());
+    }
+}
+
+#[test]
+fn read_uleb128_u32_accepts_u32_max_and_rejects_fifth_byte_overflow() {
+    assert_eq!(read_uleb128_u32(&[0x00], 0).unwrap(), (0, 1));
+    assert_eq!(read_uleb128_u32(&[0x80, 0x80, 0x80, 0x80, 0x00], 0).unwrap(), (0, 5));
+    assert_eq!(read_uleb128_u32(&encode_uleb128_u32_padded5(u32::MAX), 0).unwrap(), (u32::MAX, 5));
+    assert_eq!(read_uleb128_u32(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], 0).unwrap(), (u32::MAX, 5));
+    assert_eq!(
+        read_uleb128_u32(&[0xAA, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0xBB], 1).unwrap(),
+        (u32::MAX, 6)
+    );
+
+    for overflow in [
+        [0x80, 0x80, 0x80, 0x80, 0x10].as_slice(),
+        [0xFF, 0xFF, 0xFF, 0xFF, 0x10].as_slice(),
+        [0xFF, 0xFF, 0xFF, 0xFF, 0x7F].as_slice(),
+        [0x80, 0x80, 0x80, 0x80, 0x80, 0x00].as_slice(),
+    ] {
+        let err = read_uleb128_u32(overflow, 0).unwrap_err();
+        assert!(
+            err.message.contains("overflow"),
+            "expected overflow for {overflow:02X?}, got: {}",
+            err.message
+        );
+    }
+
+    let wasm_overflow_sec = [
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00, // WASM header
+        0x00, // custom section id
+        0x80, 0x80, 0x80, 0x80, 0x10, // section length = 2^32 (overflow)
+    ];
+    let err = strip_build_id_section(&wasm_overflow_sec).unwrap_err();
+    assert!(err.message.contains("overflow"), "unexpected error: {}", err.message);
 }

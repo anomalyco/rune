@@ -505,7 +505,7 @@ pub(crate) fn read_uleb128_u32(bytes: &[u8], mut pos: usize) -> Result<(u32, usi
             .get(pos)
             .ok_or_else(|| CliError::new("unexpected EOF reading LEB128"))?;
         pos += 1;
-        if shift >= 35 {
+        if shift >= 35 || (shift == 28 && (byte & 0xF0) != 0) {
             return Err(CliError::new("LEB128 u32 overflow"));
         }
         result |= ((byte & 0x7F) as u32) << shift;

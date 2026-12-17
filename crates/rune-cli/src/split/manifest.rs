@@ -1,9 +1,11 @@
 //! Deterministic BLAKE3 content hashing, JSON manifest schema, and `--finalize-manifest`.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::blake3;
 use rune_json::{Node, Value};
@@ -438,27 +440,122 @@ pub fn resolve_manifest_path(out_dir: &Path, manifest_override: Option<&Path>) -
     }
 }
 
-fn rename_if_changed(dir: &Path, old_file: &str, new_file: &str) -> Result<(), CliError> {
+static RENAME_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn rename_if_changed(
+    dir: &Path,
+    old_file: &str,
+    new_file: &str,
+) -> Result<(), CliError> {
     if old_file == new_file {
         return Ok(());
     }
     let old_path = dir.join(old_file);
     let new_path = dir.join(new_file);
-    if new_path.exists() {
-        fs::remove_file(&new_path).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to replace existing chunk {}: {err}",
-                new_path.display()
-            ))
-        })?;
+    if is_case_only_rename(&old_path, &new_path) {
+        return rename_case_only(dir, &old_path, &new_path);
     }
-    fs::rename(&old_path, &new_path).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to rename chunk {} -> {}: {err}",
-            old_path.display(),
-            new_path.display()
-        ))
-    })
+    if let Err(err) = fs::rename(&old_path, &new_path) {
+        #[cfg(windows)]
+        if err.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(&old_path).is_ok() {
+            fs::remove_file(&new_path).map_err(|rm_err| {
+                error_fmt(format_args!(
+                    "failed to replace existing chunk {}: {rm_err}",
+                    new_path.display()
+                ))
+            })?;
+            return fs::rename(&old_path, &new_path)
+                .map_err(|retry_err| rename_err(&old_path, &new_path, retry_err));
+        }
+        return Err(rename_err(&old_path, &new_path, err));
+    }
+    Ok(())
+}
+
+fn rename_case_only(dir: &Path, old_path: &Path, new_path: &Path) -> Result<(), CliError> {
+    #[cfg(unix)]
+    if !is_same_inode(old_path, new_path) {
+        return fs::rename(old_path, new_path).map_err(|err| rename_err(old_path, new_path, err));
+    }
+    let parent = old_path.parent().unwrap_or(dir);
+    let temp_path = unique_rename_temp_path(parent)?;
+    fs::rename(old_path, &temp_path).map_err(|err| rename_err(old_path, new_path, err))?;
+    if let Err(err) = fs::rename(&temp_path, new_path) {
+        fs::rename(&temp_path, old_path).ok();
+        return Err(rename_err(old_path, new_path, err));
+    }
+    #[cfg(unix)]
+    if is_same_inode(&temp_path, new_path) {
+        fs::remove_file(&temp_path).ok();
+    }
+    Ok(())
+}
+
+fn unique_rename_temp_path(dir: &Path) -> Result<PathBuf, CliError> {
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = RENAME_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".rune-rename-{pid}-{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => {
+                return Err(error_fmt(format_args!(
+                    "failed to stage rename temp file {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(error_fmt(format_args!(
+        "failed to allocate unique rename temp file in {}",
+        dir.display()
+    )))
+}
+
+fn is_case_only_rename(old_path: &Path, new_path: &Path) -> bool {
+    if old_path.parent() != new_path.parent() {
+        return false;
+    }
+    let (Some(old_name), Some(new_name)) = (
+        old_path.file_name().and_then(OsStr::to_str),
+        new_path.file_name().and_then(OsStr::to_str),
+    ) else {
+        return false;
+    };
+    old_name != new_name && eq_simple_uppercase(old_name, new_name)
+}
+
+fn simple_uppercase(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(single), None) => single,
+        _ => ch,
+    }
+}
+
+fn eq_simple_uppercase(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars().map(simple_uppercase).eq(b.chars().map(simple_uppercase))
+}
+
+#[cfg(unix)]
+fn is_same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(meta_a), Ok(meta_b)) => meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino(),
+        _ => false,
+    }
+}
+
+fn rename_err(old_path: &Path, new_path: &Path, err: io::Error) -> CliError {
+    error_fmt(format_args!(
+        "failed to rename chunk {} -> {}: {err}",
+        old_path.display(),
+        new_path.display()
+    ))
 }
 
 fn read_wasm_file(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -539,6 +636,8 @@ fn validate_relative_filename(name: &str) -> Result<String, CliError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
         || name == "."
         || name == ".."
         || name.contains("..")
