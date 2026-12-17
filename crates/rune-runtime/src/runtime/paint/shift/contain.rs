@@ -71,36 +71,35 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
         && f32_same(old_corr[1], new_corr[1])
 }
 
-/// Verifies `sr_base` matches `new_base` up to XOR transitions of `growth_bottom` and (when
-/// `allow_rigid_transition` is true, for `ShiftMode::Offscreen`) `(rigid_gliding, rigid_corr)`.
+/// Verifies `sr_base` matches `new_base` for a `ShiftMode::Offscreen` candidate, first trying the
+/// exact `match_growth_bottom_base` check (so unchanged `apply_row_pose` glide overrides stay
+/// matched without comparing against the parent) and otherwise accepting an XOR transition of
+/// `(rigid_gliding, rigid_corr)`.
 /// Returns `(growth_bottom_changed, rigid_glide_changed, combined_base_xor)`.
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-#[doc(hidden)] pub fn match_shift_base(
+#[doc(hidden)] pub fn match_offscreen_shift_base(
     sr_base: u64,
     new_base: u64,
     old_gb: Option<f32>,
     new_gb: Option<f32>,
     old_rigid: ([bool; 2], [f32; 2]),
     new_rigid: ([bool; 2], [f32; 2]),
-    allow_rigid_transition: bool,
 ) -> Option<(bool, bool, u64)> {
-    let rigid_changed = !rigid_glide_eq(old_rigid.0, old_rigid.1, new_rigid.0, new_rigid.1);
-    if rigid_changed && !allow_rigid_transition {
+    if let Some((gb_changed, gb_xor)) = match_growth_bottom_base(sr_base, new_base, old_gb, new_gb) {
+        return Some((gb_changed, false, gb_xor));
+    }
+    if rigid_glide_eq(old_rigid.0, old_rigid.1, new_rigid.0, new_rigid.1) {
         return None;
     }
     let gb_changed = !opt_f32_bits_eq(old_gb, new_gb);
     let gb_xor = if gb_changed { mix_growth_bottom(old_gb) ^ mix_growth_bottom(new_gb) } else { 0 };
-    let rigid_xor = if rigid_changed {
-        let mask = crate::runtime::paint::inh::rigid_glide_mask(old_rigid.0, old_rigid.1)
-            ^ crate::runtime::paint::inh::rigid_glide_mask(new_rigid.0, new_rigid.1);
-        if mask == 0 { return None; }
-        mask
-    } else {
-        0
-    };
+    let rigid_xor = crate::runtime::paint::inh::rigid_glide_mask(old_rigid.0, old_rigid.1)
+        ^ crate::runtime::paint::inh::rigid_glide_mask(new_rigid.0, new_rigid.1);
+    if rigid_xor == 0 {
+        return None;
+    }
     let base_xor = gb_xor ^ rigid_xor;
-    ((sr_base ^ base_xor) == new_base).then_some((gb_changed, rigid_changed, base_xor))
+    ((sr_base ^ base_xor) == new_base).then_some((gb_changed, true, base_xor))
 }
 
 /// True when an offscreen subtree inherits `(rigid_gliding, rigid_corr)` directly from its parent

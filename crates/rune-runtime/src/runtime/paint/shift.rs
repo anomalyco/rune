@@ -254,12 +254,18 @@ impl Default for ShiftRec {
         None => (pinh_clip, pinh_paint_clip, &InhCold::DEFAULT),
     };
     let is_offscreen = (sr.flags & ANY_SEEN) == 0;
-    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = contain::match_shift_base(
-        sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
-        (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
-        (pcold.rigid_gliding, pcold.rigid_corr),
-        is_offscreen,
-    )?;
+    let (growth_bottom_changed, rigid_glide_changed, growth_bottom_base_xor) = if is_offscreen {
+        contain::match_offscreen_shift_base(
+            sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
+            (old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr),
+            (pcold.rigid_gliding, pcold.rigid_corr),
+        )?
+    } else {
+        let (gb_changed, gb_xor) = contain::match_growth_bottom_base(
+            sr.inh_base, inh_base, old_entering_cold.growth_bottom, pcold.growth_bottom,
+        )?;
+        (gb_changed, false, gb_xor)
+    };
     let pmod = rt.paint.inh_mod_of(pinh);
     if pmod.scale != 1.0
         || pcold.anchor != pcold.anchor_to
