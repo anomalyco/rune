@@ -646,3 +646,201 @@ fn surface_counts_failed_saturates_at_u64_max() {
     };
     assert_eq!(counts.failed(), u64::MAX);
 }
+
+#[test]
+fn prefetch_hint_sanitizes_non_finite_inverted_and_overflowing_inputs() {
+    let id = RetainedLayerId(1);
+    let range = PopulatedRange::new(0.0, 100.0, 0.0, 200.0);
+    let v = Vec2::new;
+    let check = |r: PopulatedRange, off: Vec2, vel: Vec2, vp: Vec2, h: f32| {
+        let hint = r.prefetch_hint(id, off, vel, vp, h).unwrap();
+        assert!(hint.desired_min_x.is_finite() && hint.desired_max_x.is_finite());
+        assert!(hint.desired_min_y.is_finite() && hint.desired_max_y.is_finite());
+        assert!(hint.desired_min_x <= hint.desired_max_x);
+        assert!(hint.desired_min_y <= hint.desired_max_y);
+        hint
+    };
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(range.prefetch_hint(id, v(bad, 0.0), v(50.0, 50.0), v(50.0, 50.0), 1.0), None);
+        assert_eq!(range.prefetch_hint(id, v(0.0, bad), v(50.0, 50.0), v(50.0, 50.0), 1.0), None);
+        assert_eq!(range.prefetch_hint(id, Vec2::ZERO, v(bad, f32::NAN), Vec2::ZERO, 1.0), None);
+        for vel in [Vec2::ZERO, v(10.0, 0.0), v(f32::INFINITY, 0.0)] {
+            assert_eq!(range.prefetch_hint(id, Vec2::ZERO, vel, v(50.0, 50.0), bad), None);
+        }
+    }
+    assert_eq!(range.prefetch_hint(id, Vec2::ZERO, v(100.0, 0.0), Vec2::ZERO, 0.0), None);
+    assert_eq!(range.prefetch_hint(id, Vec2::ZERO, v(100.0, 0.0), Vec2::ZERO, -0.5), None);
+
+    let one_axis = check(range, Vec2::ZERO, v(f32::INFINITY, 500.0), v(50.0, 100.0), 1.0);
+    assert_eq!(one_axis.velocity, v(0.0, 500.0));
+    assert_eq!(
+        (one_axis.desired_min_x, one_axis.desired_max_x, one_axis.desired_min_y, one_axis.desired_max_y),
+        (0.0, 100.0, 0.0, 600.0)
+    );
+
+    let inv_y = PopulatedRange { min_x: 100.0, max_x: 10.0, min_y: f32::NAN, max_y: f32::INFINITY };
+    let h_y = check(inv_y, Vec2::ZERO, v(0.0, 50.0), v(40.0, 40.0), 1.0);
+    assert_eq!((h_y.desired_min_x, h_y.desired_max_x, h_y.desired_min_y, h_y.desired_max_y), (100.0, 100.0, 0.0, 90.0));
+
+    let inv_x = PopulatedRange { min_x: f32::NEG_INFINITY, max_x: f32::NAN, min_y: 500.0, max_y: 100.0 };
+    let h_x = check(inv_x, Vec2::ZERO, v(-10.0, 0.0), v(40.0, 40.0), 1.0);
+    assert_eq!((h_x.desired_min_x, h_x.desired_max_x, h_x.desired_min_y, h_x.desired_max_y), (-10.0, 30.0, 500.0, 500.0));
+
+    let h_pos = check(PopulatedRange::vertical(0.0, 100.0), Vec2::ZERO, v(0.0, f32::MAX), v(100.0, 100.0), 10.0);
+    assert_eq!((h_pos.desired_min_y, h_pos.desired_max_y), (0.0, f32::MAX));
+
+    let h_neg = check(PopulatedRange::horizontal(-100.0, 100.0), v(-f32::MAX, 0.0), v(-f32::MAX, 0.0), v(100.0, 100.0), 2.0);
+    assert_eq!((h_neg.desired_min_x, h_neg.desired_max_x), (-f32::MAX, 100.0));
+
+    let h_vp_ovf = check(PopulatedRange::horizontal(0.0, 100.0), v(f32::MAX * 0.75, 0.0), v(2.0, 0.0), v(f32::MAX * 0.75, 50.0), 1.0);
+    assert_eq!(h_vp_ovf.desired_max_x, f32::MAX);
+
+    let h_vp_bad = check(PopulatedRange::vertical(0.0, 100.0), v(0.0, 90.0), v(0.0, 20.0), v(f32::INFINITY, f32::NAN), 1.0);
+    assert_eq!(h_vp_bad.desired_max_y, 110.0);
+
+    let h_vp_neg = check(PopulatedRange::vertical(0.0, 100.0), v(0.0, 90.0), v(0.0, 20.0), v(-50.0, -50.0), 1.0);
+    assert_eq!(h_vp_neg.desired_max_y, 110.0);
+
+    assert_eq!(
+        PopulatedRange::horizontal(0.0, f32::MAX)
+            .prefetch_hint(id, v(f32::MAX, 0.0), v(100.0, 0.0), v(f32::MAX, 0.0), 10.0),
+        None
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GateRelease(std::sync::Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for GateRelease {
+    fn drop(&mut self) {
+        let mut st = rune_core::sync::lock_unpoisoned(&self.0.0);
+        st.1 = true;
+        self.0.1.notify_all();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_gated_cap1_presenter() -> (super::threaded::ThreadedPresenter, GateRelease) {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::threaded::{ThreadedPacing, ThreadedPresenter};
+    use super::types::FrameId;
+
+    let vp = PresentRect::new(0.0, 0.0, 200.0, 200.0);
+    let cfg = PresenterConfig::default()
+        .with_channel_capacity(1)
+        .with_present_lead_s(0.0);
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let gate_w = Arc::clone(&gate);
+    let presenter = ThreadedPresenter::spawn_with(
+        cfg,
+        vp,
+        1.0,
+        ThreadedPacing::Manual,
+        Some(Box::new(move |frame| {
+            if frame.frame_id == FrameId(1) {
+                let mut st = rune_core::sync::lock_unpoisoned(&gate_w.0);
+                st.0 = true;
+                gate_w.1.notify_all();
+                while !st.1 {
+                    st = gate_w.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        })),
+    )
+    .unwrap();
+    // Bound after `presenter` so reverse drop order unblocks the worker before `join()` on panic.
+    let release = GateRelease(gate);
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![simple_card_desc(1, 10, 0.0, vp)],
+    );
+    presenter.submit_snapshot(snap, 0.0).unwrap();
+    {
+        let mut st = rune_core::sync::lock_unpoisoned(&release.0.0);
+        while !st.0 {
+            st = release.0.1.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    (presenter, release)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn translate_patch(seq: u64, x: f32) -> ScenePatch {
+    ScenePatch::new(seq, SceneGeneration(seq + 1), SurfaceGeneration(1), DeviceGeneration(1))
+        .with_property(PropertyUpdate::SetTranslation {
+            id: RetainedLayerId(1),
+            target: Vec2::new(x, 0.0),
+            spring: None,
+        })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threaded_submit_patch_coalesce_preserves_monotonic_finite_timestamp() {
+    use super::types::FrameId;
+
+    let run_case = |times: &[f64]| -> (FrameId, SceneGeneration, f64) {
+        let (mut presenter, gate_release) = spawn_gated_cap1_presenter();
+        for (i, &t) in times.iter().enumerate() {
+            let seq = (i + 1) as u64;
+            presenter.submit_patch(translate_patch(seq, seq as f32), t).unwrap();
+        }
+        drop(gate_release);
+        assert!(presenter.sync());
+        let frame = presenter.latest_frame().unwrap();
+        let out = (frame.frame_id, frame.scene_gen, frame.timing.sample_time_s);
+        presenter.shutdown();
+        out
+    };
+
+    assert_eq!(run_case(&[0.5, 0.25]), (FrameId(2), SceneGeneration(3), 0.5));
+    assert_eq!(run_case(&[0.25, 0.75]), (FrameId(2), SceneGeneration(3), 0.75));
+    assert_eq!(
+        run_case(&[0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+        (FrameId(2), SceneGeneration(5), 0.5)
+    );
+    assert_eq!(run_case(&[f64::NAN, 0.375]), (FrameId(2), SceneGeneration(3), 0.375));
+    assert_eq!(run_case(&[f64::INFINITY, 0.125]), (FrameId(2), SceneGeneration(3), 0.125));
+    assert_eq!(run_case(&[f64::NAN, f64::NEG_INFINITY]), (FrameId(2), SceneGeneration(3), 0.0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threaded_advance_to_ignores_non_finite_without_waking_and_reports_disconnected() {
+    use super::threaded::SubmitError;
+    use super::types::FrameId;
+
+    let (mut presenter, gate_release) = spawn_gated_cap1_presenter();
+    // Fill cap=1; non-finite advance_to must not enqueue a tail barrier blocking coalescing.
+    assert_eq!(presenter.submit_patch(translate_patch(1, 10.0), 0.125), Ok(()));
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(presenter.advance_to(bad), Ok(()));
+    }
+    assert_eq!(presenter.submit_patch(translate_patch(2, 20.0), 0.25), Ok(()));
+    drop(gate_release);
+    assert!(presenter.sync());
+    let frame = presenter.latest_frame().unwrap();
+    assert_eq!((frame.frame_id, frame.scene_gen, frame.timing.sample_time_s), (FrameId(2), SceneGeneration(3), 0.25));
+
+    // Idle non-finite advance_to must neither enqueue work nor wake the worker thread.
+    let wakeups = presenter.worker_wakeups();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(presenter.advance_to(bad), Ok(()));
+    }
+    assert_eq!(presenter.worker_wakeups(), wakeups);
+    assert!(presenter.sync());
+    assert_eq!(presenter.worker_wakeups(), wakeups + 1);
+
+    presenter.shutdown();
+    for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0] {
+        assert_eq!(presenter.advance_to(t), Err(SubmitError::Disconnected));
+    }
+}
