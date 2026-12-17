@@ -14,6 +14,11 @@ impl RuntimeCore {
         self.reduced_motion
     }
 
+    #[inline]
+    pub(super) fn scroll_tell_pending(&self) -> bool {
+        self.scroll.tell_followups & SCROLL_TELL_PENDING != 0
+    }
+
     /// Effective animation time scale from the last commit (`1.0` by default, configured via
     /// [`Cx::time_scale`] in `0.0..=8.0`).
     #[inline]
@@ -407,22 +412,25 @@ impl RuntimeCore {
         if told_scroll {
             let scroll_tell_dirtied = (!dirty_before_tell && self.commit.dirty)
                 || (reads_held_before_tell && !self.view_reads_unchanged());
-            let pending_dirty = if scroll_tell_dirtied && self.layout_feedback_open() {
-                self.recommit_after_scroll_tell_cold(app, completions_queued, &mut sources, &mut waits, &mut animating)
+            let (ran_recommit, pending_dirty) = if scroll_tell_dirtied && self.layout_feedback_open() {
+                (true, self.recommit_after_scroll_tell_cold(app, completions_queued, &mut sources, &mut waits, &mut animating))
             } else {
                 self.sync_scroll_updates(app, completions_queued, &mut sources, &mut waits, &mut animating);
-                scroll_tell_dirtied
+                (false, scroll_tell_dirtied)
             };
             if pending_dirty {
                 let count = self.scroll.tell_followups & !SCROLL_TELL_PENDING;
                 if count < SCROLL_TELL_CAP {
                     self.scroll.tell_followups = SCROLL_TELL_PENDING | (count + 1);
-                    self.commit.dirty = true;
+                    if ran_recommit || !dirty_before_tell {
+                        self.commit.dirty = false;
+                    }
                     scroll_tell_followup = true;
                 }
-            } else {
-                self.scroll.tell_followups = 0;
             }
+        }
+        if !scroll_tell_followup && !self.scroll_tell_pending() {
+            self.scroll.tell_followups = 0;
         }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
@@ -686,7 +694,7 @@ impl RuntimeCore {
                 ..Tx::default()
             };
             self.commit
-                .set_state_unchanged(!self.commit.dirty && self.commit.commits > 0);
+                .set_state_unchanged(!self.commit.dirty && !self.scroll_tell_pending() && self.commit.commits > 0);
             let tracing = self.tracing();
             self.motion.capture_flights(
                 &self.tree,
@@ -732,7 +740,7 @@ impl RuntimeCore {
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
-        let scroll_tell_pending = self.scroll.tell_followups & SCROLL_TELL_PENDING != 0;
+        let scroll_tell_pending = self.scroll_tell_pending();
         let animating = ((motion_anim || extra) && self.time_scale > 0.0)
             || self.text.has_retired_paragraphs()
             || scroll_tell_pending;

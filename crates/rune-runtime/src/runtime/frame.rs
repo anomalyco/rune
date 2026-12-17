@@ -90,6 +90,7 @@ impl RuntimeCore {
     /// one asked for a scroll or text flight that waits for the next frame.
     #[doc(hidden)] pub fn needs_commit(&self) -> bool {
         self.commit.dirty
+            || self.scroll_tell_pending()
             || self.frame.pending.frame_work()
             || self.patch_pending()
             || self.commit.retained.has_pending_live()
@@ -101,6 +102,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn needs_commit_excluding_pose_scroll(&self) -> bool {
         self.commit.dirty
+            || self.scroll_tell_pending()
             || (self.frame.pending.frame_work()
                 && !self.frame.pending.is_only_instant_vertical_scroll_offsets())
             || self.patch_pending()

@@ -310,13 +310,15 @@ impl RuntimeCore {
                 }
             }
             let retained_routed = routed && self.commit.retained.prune_and_has_live();
+            let scroll_tell = self.scroll_tell_pending();
+            let dirty = self.commit.dirty || scroll_tell;
             // Both callbacks see ordinary &mut S. Observe the poll's tree now, without drawing it
             // or advancing time. A key already needed this same routing boundary.
             let split = self.motion.motion_needs_cause()
                 && *why & CommitWhy::POLL != 0
                 && (input || routed);
             if split
-                || (*ran || self.commit.dirty || retained_routed || !tx.reveals_asked().is_empty())
+                || (*ran || dirty || retained_routed || !tx.reveals_asked().is_empty())
                     && routed
             {
                 if split {
@@ -324,10 +326,10 @@ impl RuntimeCore {
                     self.latch_requests(app, tx);
                     deferred.restore_into(tx);
                 }
-                if *ran || self.commit.dirty || retained_routed {
+                if *ran || dirty || retained_routed {
                     if retained_routed
                         && !*ran
-                        && !self.commit.dirty
+                        && !dirty
                         && !self.commit.is_settling()
                         && !*ran_layout
                     {
@@ -354,9 +356,17 @@ impl RuntimeCore {
                         }
                         commit::PendingSettle::None => {}
                     }
+                    let other_work = *ran
+                        || self.commit.dirty
+                        || self.commit.relayout
+                        || self.commit.is_settling()
+                        || retained_routed;
+                    let saved_scroll_tell_tx = (tx.commit, tx.preserve_scroll_slack);
+                    let snapped_scroll_tell =
+                        super::step::apply_pure_deferred_scroll_tell(tx, scroll_tell, other_work);
                     self.settled |= tx.commit.lands();
                     #[cfg(debug_assertions)]
-                    if *ran_other || self.commit.dirty || *ran_layout {
+                    if *ran_other || dirty || *ran_layout {
                         self.frame.clear_live_check();
                     }
                     self.capture_highlight_read_anchors(tx);
@@ -370,10 +380,21 @@ impl RuntimeCore {
                     if routed {
                         *why |= CommitWhy::ROUTE;
                     }
-                    if self.commit.dirty {
+                    if dirty {
                         *why |= CommitWhy::DIRTY;
                     }
+                    if scroll_tell {
+                        if other_work {
+                            self.scroll.tell_followups = 0;
+                        } else {
+                            self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
+                            self.count_layout_echo(true, false);
+                        }
+                    }
                     self.commit_for(app, tx, std::mem::take(why));
+                    if snapped_scroll_tell {
+                        (tx.commit, tx.preserve_scroll_slack) = saved_scroll_tell_tx;
+                    }
                     #[cfg(debug_assertions)]
                     {
                         let check = self.frame.take_live_check();
@@ -667,7 +688,7 @@ impl RuntimeCore {
                         ended,
                         &mut c.rt.pointer.drags_open,
                     );
-                    let q = c.rt.hold_files(q, *c.ran || c.rt.commit.dirty);
+                    let q = c.rt.hold_files(q, *c.ran || c.rt.commit.dirty || c.rt.scroll_tell_pending());
                     c.rt.run_action_queue(
                         c.app,
                         q,

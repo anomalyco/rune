@@ -593,13 +593,17 @@ impl RuntimeCore {
             if !st.coast_elastic[1] {
                 let clamped = st.offset.clamp(0.0, st.max);
                 if (clamped - st.offset).abs() > 1e-6 {
-                    // A reader who scrolled up and lands on the content's new end as it shrinks past
-                    // them stays detached: the shrink moved them, not their hand.
-                    if clamped < st.offset && !was_pinned && sp.stick_bottom {
-                        st.let_down = true;
+                    if clamped < st.offset {
+                        // A reader who scrolled up and lands on the content's new end as it shrinks past
+                        // them stays detached: the shrink moved them, not their hand.
+                        if !was_pinned && sp.stick_bottom {
+                            st.let_down = true;
+                        }
+                        // Only trailing max-shrink clamps request same-frame observer sync; negative
+                        // top-overscroll return stays on its existing next-frame cadence.
+                        clamped_offset = true;
                     }
                     st.offset = clamped;
-                    clamped_offset = true;
                     st.note_source(crate::ScrollSource::Programmatic);
                 } else if was_rest
                     && !was_pinned

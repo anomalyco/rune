@@ -301,6 +301,7 @@ fn non_sole_virtual_list_collapse_stays_mounted_with_taller_thumb_on_frame_zero(
         let list = col()
             .key("rows")
             .w_full()
+            .growth(crate::GrowthSpec::default())
             .virtual_overscan(0.0, 0.0)
             .virtual_rows_version(s.version)
             .virtual_rows(
@@ -441,7 +442,10 @@ fn on_scroll_offset_view_reads_shrink_recommits_same_frame_without_looping() {
     rt.frame(0.0);
 
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
-    rt.frame(1.0 / 60.0);
+    // Step past `NUDGE_HOLD` (`2.0 / 60.0`) so the shrink frame isolates shrink wakes.
+    for _ in 0..4 {
+        let _ = rt.frame(1.0 / 60.0);
+    }
     assert!((rt.scroll_offset_f64("scroll").expect("offset").1 - 3300.0).abs() < 0.5);
     assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-99")));
     let thumb_before = rt.state.thumb.get()[3];
@@ -624,10 +628,13 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
 
         let anim2 = rt.frame(1.0 / 60.0);
         assert!(!anim2 && !rt.core().needs_commit(), "follow-up frame must settle cleanly");
+        assert_eq!(rt.core().scroll.tell_followups, 0, "settled follow-up must reset tell_followups");
         assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")));
         assert!(!rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-30")));
         let views_settled = rt.state.views.get();
+        rt.core_mut().scroll.tell_followups = 2;
         assert!(!rt.frame(1.0 / 60.0));
+        assert_eq!(rt.core().scroll.tell_followups, 0, "quiet frame without told_scroll must reset tell_followups");
         assert_eq!(rt.state.views.get(), views_settled);
 
         // Runaway observer unconditionally bumping `Tracked` stops in finite frames and stays quiet.
@@ -647,5 +654,252 @@ fn on_scroll_offset_cascading_shrink_and_exhausted_feedback_recover_without_loop
         let views_stopped = rt.state.views.get();
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.state.views.get(), views_stopped);
+    }
+}
+
+#[test]
+fn negative_top_overscroll_clamp_skips_clamp_pending_and_early_observer_report() {
+    use std::ops::Range;
+    use crate::{Cx, El, Env, GrowthSpec, Runtime, el};
+
+    struct S {
+        fully: Range<usize>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .key("scroll")
+            .size(300.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .key("rows")
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        2,
+                        50.0,
+                        |_: &S, i| format!("r{i}").into(),
+                        |_: &S, _| el().w_full().h(50.0),
+                    )
+                    .virtual_rows_version(0u32)
+                    .on_fully_visible_rows(|s: &mut S, r| {
+                        s.fully = r;
+                        false
+                    }),
+            )
+    }
+
+    let mut rt = Runtime::new(S { fully: 0..0 }, view, (300.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(
+        (0..240).any(|_| !rt.frame(1.0 / 60.0)),
+        "virtual list runtime must settle"
+    );
+    assert_eq!(rt.state.fully, 0..2);
+
+    let scroll_id = rt.node("scroll").expect("scroll node").id;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = -20.0;
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert_eq!(
+        rt.state.fully,
+        0..1,
+        "negative top overscroll clamp must keep observer updates on the next-frame cadence"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.fully, 0..2);
+
+    rt.core_mut().scroll.clamp_pending = false;
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = -20.0;
+    let _ = rt.core_mut().step_scroll(0.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert!(
+        !rt.core().scroll.clamp_pending,
+        "negative top overscroll returning to 0.0 must not set clamp_pending"
+    );
+
+    rt.core_mut().scroll.scrolls.get_mut(&scroll_id).expect("scroll state").offset = 50.0;
+    let _ = rt.core_mut().step_scroll(0.0);
+    assert_eq!(rt.core().scroll.scrolls[&scroll_id].offset, 0.0);
+    assert!(
+        rt.core().scroll.clamp_pending,
+        "trailing max-shrink clamp must set clamp_pending"
+    );
+}
+
+#[test]
+fn deferred_scroll_tell_preserves_coalesced_update_animation_and_snaps_when_pure() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::runtime::CommitWhy;
+    use crate::{Color, Cx, El, Env, Key, KeyEvent, Live, Runtime, ScrollPos, Tracked, Transition, el};
+
+    const ROW_H: f32 = 40.0;
+    const VP_H: f32 = 700.0;
+
+    struct State {
+        custom_h: Live<f32>,
+        scroll_y: Rc<RefCell<Tracked<f32>>>,
+        open: bool,
+        panel_on_scroll: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let h = s.custom_h.get();
+        let count = (h / ROW_H) as usize;
+        let y = **s.scroll_y.borrow();
+        let start = ((y / ROW_H).floor() as isize).max(0) as usize;
+        let end = (((y + VP_H) / ROW_H).ceil() as isize).max(start as isize) as usize;
+        let (start, end) = (start.min(count), end.min(count));
+        let custom = col()
+            .key("custom")
+            .w_full()
+            .h(h)
+            .live_height(&s.custom_h)
+            .children((start..end).map(|i| {
+                el().key(format!("item-{i}")).absolute(0.0, i as f32 * ROW_H).size(240.0, ROW_H)
+            }));
+        let sy = Rc::clone(&s.scroll_y);
+        let vp = col()
+            .key("scroll")
+            .size(240.0, VP_H)
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset(move |pos: ScrollPos| {
+                Tracked::set(&mut *sy.borrow_mut(), pos.offset[1]);
+            })
+            .child(custom);
+        let mut root = col().size(240.0, VP_H).child(vp).child(
+            el().key("target")
+                .absolute(0.0, 0.0)
+                .size(1.0, 1.0)
+                .focusable(true)
+                .on_key(|s: &mut State, ev, _| {
+                    if matches!(ev.key, Key::Text(_)) {
+                        s.open = true;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+        );
+        let overlay = |key| {
+            el().key(key)
+                .absolute(20.0, 20.0)
+                .size(100.0, 40.0)
+                .fill(Color::WHITE)
+                .transition(Transition::opacity())
+        };
+        if s.panel_on_scroll && y > 0.0 && y < 600.0 {
+            root = root.child(overlay("scroll-panel"));
+        }
+        if s.open {
+            root = root.child(overlay("open-panel"));
+        }
+        root
+    }
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Pure,
+        PureWithUnhandledKey,
+        PureWithHandledKey,
+        CoalescedAnimated { needs_cause: bool },
+        CoalescedPlain,
+    }
+
+    for case in [
+        Case::Pure,
+        Case::PureWithUnhandledKey,
+        Case::PureWithHandledKey,
+        Case::CoalescedAnimated { needs_cause: false },
+        Case::CoalescedAnimated { needs_cause: true },
+        Case::CoalescedPlain,
+    ] {
+        let pure_scroll = matches!(case, Case::Pure | Case::PureWithUnhandledKey | Case::PureWithHandledKey);
+        let mut rt = Runtime::new(
+            State {
+                custom_h: Live::new(4000.0),
+                scroll_y: Rc::new(RefCell::new(Tracked::new(0.0))),
+                open: false,
+                panel_on_scroll: pure_scroll,
+            },
+            view,
+            (240.0, VP_H),
+            Env::new(true, 1.0),
+        );
+        if matches!(case, Case::CoalescedAnimated { needs_cause: true }) {
+            rt.core_mut().enable_motion_needs_cause();
+        }
+        rt.core_mut().enable_view_reads();
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 3300.0));
+        if matches!(case, Case::PureWithUnhandledKey | Case::PureWithHandledKey) {
+            rt.update(|_, tx| tx.focus("target", false));
+        }
+        for _ in 0..4 {
+            let _ = rt.frame(1.0 / 60.0);
+        }
+        for _ in 0..8 {
+            rt.core_mut().count_layout_echo(true, false);
+        }
+        assert!(!rt.core().layout_feedback_open());
+
+        let _ = rt.state.custom_h.snap(1200.0);
+        let anim1 = rt.frame(1.0 / 60.0);
+        assert!(anim1 && rt.core().needs_commit());
+        assert!(!rt.core().commit.dirty, "deferred scroll tell must stay separate from commit.dirty");
+        let _ = rt.core_mut().take_commit_why();
+
+        match case {
+            Case::Pure => {}
+            Case::PureWithUnhandledKey => rt.key(KeyEvent::from(Key::Escape)),
+            Case::PureWithHandledKey => rt.key(KeyEvent::from(Key::Text("a".into()))),
+            Case::CoalescedAnimated { .. } => rt.update(|s, tx| {
+                s.open = true;
+                tx.animated();
+            }),
+            Case::CoalescedPlain => rt.update(|s, _| s.open = true),
+        }
+
+        let anim2 = rt.frame(1.0 / 120.0);
+        let why = rt.core_mut().take_commit_why();
+        let opacity = |key| {
+            rt.elements()
+                .iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .expect("panel mounted")
+                .opacity
+        };
+        assert!(rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("item-29")));
+        assert_eq!(rt.core().scroll.tell_followups, 0);
+
+        match case {
+            Case::Pure => {
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pure deferred scroll tell must commit Instant");
+                assert!(!anim2, "pure deferred scroll tell must settle without animating");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pure deferred scroll-tell panel must mount immediately");
+            }
+            Case::PureWithUnhandledKey => {
+                assert_ne!(why & CommitWhy::ROUTE, 0, "queued key must trigger pre-route commit");
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pre-route pure deferred scroll tell must commit Instant");
+                assert!(!anim2, "unhandled key must leave pure deferred scroll tell settled");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pre-route deferred scroll-tell panel must mount immediately");
+                assert!(!rt.core().layout_feedback_open(), "pre-route pure deferred scroll tell must count echo");
+            }
+            Case::PureWithHandledKey => {
+                assert_ne!(why & CommitWhy::ROUTE, 0, "queued key must trigger pre-route commit");
+                assert_ne!(why & CommitWhy::INSTANT, 0, "pre-route pure deferred scroll tell must commit Instant");
+                assert_eq!(opacity("scroll-panel"), 1.0, "pre-route deferred scroll-tell panel must mount immediately");
+                assert!(anim2, "subsequent routed key commit must keep animating");
+                assert!(opacity("open-panel") < 0.9, "routed key commit must not inherit Instant");
+                assert!(rt.core().layout_feedback_open(), "handled key input must reopen feedback");
+            }
+            Case::CoalescedAnimated { .. } | Case::CoalescedPlain => {
+                assert_eq!(why & CommitWhy::INSTANT, 0, "coalesced update must not be forced to Instant");
+                assert!(anim2, "coalesced update must stay animating");
+                assert!(opacity("open-panel") < 0.9, "coalesced update panel must animate in");
+            }
+        }
     }
 }
