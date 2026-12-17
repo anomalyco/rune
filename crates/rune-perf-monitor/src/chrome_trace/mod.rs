@@ -486,13 +486,15 @@ impl ChromeTraceRecorder {
     }
 
     fn take_encoded(&mut self, seq: u64) -> Option<(u64, Option<FrameGpuStats>)> {
+        let mut found = None;
         for k in 0..RECENT_ENCODED_CAP {
             let idx = (self.recent_encoded_next + RECENT_ENCODED_CAP - 1 - k) % RECENT_ENCODED_CAP;
             if self.recent_encoded[idx].is_some_and(|(s, _, _)| s == seq) {
-                return self.recent_encoded[idx].take().map(|(_, ts, gs)| (ts, gs));
+                let entry = self.recent_encoded[idx].take().map(|(_, ts, gs)| (ts, gs));
+                found = found.or(entry);
             }
         }
-        None
+        found
     }
 
     #[inline]

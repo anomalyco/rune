@@ -946,6 +946,9 @@ fn inline_and_duplicate_gpu_times_do_not_emit_duplicate_spans_and_wrap_takes_new
     );
     wrap.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 7, gpu_us: 333 }));
     assert_eq!(wrap.unmatched_gpu_times(), 0);
+    // Duplicate GpuTime must not match the older superseded seq 7 slot left behind at index 10.
+    wrap.observe(FrameObservation::GpuTime(CompletedGpuTime { seq: 7, gpu_us: 444 }));
+    assert_eq!(wrap.unmatched_gpu_times(), 1);
     let wroot = JsonParser::parse(&wrap.snapshot().to_json_string()).expect("valid JSON");
     let wgpu: Vec<&Json> = wroot
         .get("traceEvents")
