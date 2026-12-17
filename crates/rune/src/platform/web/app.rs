@@ -255,235 +255,331 @@ pub(super) fn read_idle_surface_reconfigure_override(
 }
 
 
-impl dyn WebApp + '_ {
-    fn driver<R>(&mut self, f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R) -> R {
-        let mut f = Some(f);
-        let mut out = None;
-        self.with_driver(&mut |core, app| {
-            out = Some(f.take().unwrap()(core, app));
-        });
-        out.unwrap()
+fn driver<R>(
+    web_app: &mut (dyn WebApp + '_),
+    f: impl FnOnce(&mut RuntimeCore, &mut dyn AppDriver) -> R,
+) -> R {
+    let mut f = Some(f);
+    let mut out = None;
+    web_app.with_driver(&mut |core, app| {
+        out = Some(f.take().unwrap()(core, app));
+    });
+    out.unwrap()
+}
+
+/// Extension methods over `rune_host`'s erased [`WebApp`] trait object calling into
+/// `crates/rune`'s `web_math`, `clipboard`, and `rune_runtime_a11y` web extension helpers
+/// without violating the orphan rule (`E0116`).
+pub(super) trait WebAppExt {
+    fn frame(&mut self, dt: f64) -> bool;
+    fn covered_wake(&mut self) -> bool;
+    fn poll_hidden(&mut self) -> bool;
+    fn resting_wake(&mut self) -> Option<bool>;
+    fn apply_app_wake(
+        &mut self,
+        input: super::web_math::raf_wake::WebAppWakeInput,
+        poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
+    ) -> super::web_math::raf_wake::WebAppWakeOutcome;
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64);
+    fn content_height(&mut self) -> f32;
+    fn copy_text(&mut self) -> Option<String>;
+    fn cancel_frame_captures(&mut self, error: crate::CaptureError);
+    fn cancel_after_presented(&mut self);
+    fn apply_init(
+        &mut self,
+        shared: &SharedCore,
+        event: &rune_json::Value,
+        viewport_changed: bool,
+        pointer_changed: bool,
+    ) -> super::web_math::platform_events::InitOutcome;
+    fn set_window_focus(&mut self, focused: bool);
+    fn deliver_gpu_resource_reads(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool;
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
+    fn apply_focus(
+        &mut self,
+        event: &rune_json::Value,
+    ) -> super::web_math::platform_events::FocusChange;
+    fn apply_native_view_focus_events(
+        &mut self,
+        events: Vec<crate::native_view::focus::PlatformFocusEvent>,
+    ) -> bool;
+    fn apply_visibility(
+        &mut self,
+        shared: &SharedCore,
+        event: &rune_json::Value,
+    ) -> super::web_math::platform_events::VisibilityAction;
+    fn apply_url_change(&mut self, url: &str) -> bool;
+    fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool;
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
+    fn pointer_move(&mut self, x: f32, y: f32);
+    fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)>;
+    fn observe_pointer(&mut self, x: f32, y: f32) -> bool;
+    fn observe_physical_pointer(&mut self, x: f64, y: f64) -> bool;
+    fn has_pointer_map(&mut self) -> bool;
+    fn release_off_plane(&mut self, button: crate::PointerButton) -> bool;
+    fn mouse_button(
+        &mut self,
+        input: crate::input::host_events::MouseButtonInput,
+        control_click: &mut bool,
+    ) -> crate::input::host_events::ButtonAction;
+    fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool;
+    fn keyboard(
+        &mut self,
+        event: &rune_window::event::KeyEvent,
+        mods: rune_window::keyboard::ModifiersState,
+    ) -> bool;
+    fn touch_at_with(
+        &mut self,
+        touch: &rune_window::event::Touch,
+        time: f64,
+        telemetry: Option<crate::el::PointerTelemetry>,
+    );
+    fn confirm_touch_hold(&mut self, attempt: crate::machine::Attempt) -> bool;
+    fn host_touch_hold(&mut self, id: u64) -> bool;
+    fn touch_handle_grab(&mut self, handle: crate::TouchSelectionHandle, x: f32, y: f32) -> bool;
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool;
+    fn touch_handle_release(&mut self);
+    fn open_selection_text_menu_at(&mut self, anchor: (f32, f32)) -> bool;
+    fn web_focus_field(&mut self) -> bool;
+    fn web_edit_context(&mut self, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<bool>;
+    fn web_key(&mut self, event: &rune_json::Value) -> bool;
+    fn web_tab_enter(&mut self, backward: bool) -> bool;
+    fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool;
+    fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror);
+    fn web_secure_replace(&mut self, key: &str, text: String);
+    fn web_autofill(&mut self, key: &str, text: String, secure: bool);
+    fn paste_event(
+        &mut self,
+        clipboard: &crate::clipboard::Client,
+        content: crate::ClipboardContent,
+        image: Option<&JsValue>,
+    );
+    fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland>;
+}
+
+impl WebAppExt for dyn WebApp + '_ {
+    fn frame(&mut self, dt: f64) -> bool {
+        driver(self, |rt, app| rt.frame(app, dt))
     }
 
-    pub(super) fn frame(&mut self, dt: f64) -> bool {
-        self.driver(|rt, app| rt.frame(app, dt))
+    fn covered_wake(&mut self) -> bool {
+        driver(self, |rt, app| rt.covered_wake(app))
     }
 
-    pub(super) fn covered_wake(&mut self) -> bool {
-        self.driver(|rt, app| rt.covered_wake(app))
+    fn poll_hidden(&mut self) -> bool {
+        driver(self, |rt, app| rt.poll_hidden(app))
     }
 
-    pub(super) fn poll_hidden(&mut self) -> bool {
-        self.driver(|rt, app| rt.poll_hidden(app))
+    fn resting_wake(&mut self) -> Option<bool> {
+        driver(self, |rt, app| rt.resting_wake(app))
     }
 
-    pub(super) fn resting_wake(&mut self) -> Option<bool> {
-        self.driver(|rt, app| rt.resting_wake(app))
-    }
-
-    pub(super) fn apply_app_wake(
+    fn apply_app_wake(
         &mut self,
         input: super::web_math::raf_wake::WebAppWakeInput,
         poll_scope: impl FnOnce(&mut dyn FnMut() -> Option<bool>) -> Option<bool>,
     ) -> super::web_math::raf_wake::WebAppWakeOutcome {
-        self.driver(|rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
+        driver(self, |rt, app| super::web_math::raf_wake::apply_web_app_wake_with(rt, app, input, poll_scope))
     }
 
-    pub(super) fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
-        self.driver(|rt, app| clock.advance_core(rt, app, at, compositing))
+    fn clock_advance(&mut self, clock: &mut FrameClock, at: Instant, compositing: bool) -> (bool, f64) {
+        driver(self, |rt, app| clock.advance_core(rt, app, at, compositing))
     }
 
-    pub(super) fn content_height(&mut self) -> f32 {
-        self.driver(|rt, app| rt.content_height(app))
+    fn content_height(&mut self) -> f32 {
+        driver(self, |rt, app| rt.content_height(app))
     }
 
-    pub(super) fn copy_text(&mut self) -> Option<String> {
-        self.driver(|rt, app| rt.copy_text(app))
+    fn copy_text(&mut self) -> Option<String> {
+        driver(self, |rt, app| rt.copy_text(app))
     }
 
-    pub(super) fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
-        self.driver(|rt, app| rt.cancel_frame_captures(app, error));
+    fn cancel_frame_captures(&mut self, error: crate::CaptureError) {
+        driver(self, |rt, app| rt.cancel_frame_captures(app, error));
     }
 
-    pub(super) fn cancel_after_presented(&mut self) {
-        self.driver(|rt, app| rt.cancel_after_presented(app));
+    fn cancel_after_presented(&mut self) {
+        driver(self, |rt, app| rt.cancel_after_presented(app));
     }
 
-    pub(super) fn apply_init(
+    fn apply_init(
         &mut self,
         shared: &SharedCore,
         event: &rune_json::Value,
         viewport_changed: bool,
         pointer_changed: bool,
     ) -> super::web_math::platform_events::InitOutcome {
-        self.driver(|rt, app| {
+        driver(self, |rt, app| {
             super::web_math::platform_events::apply_init(rt, app, shared, event, viewport_changed, pointer_changed)
         })
     }
 
-    pub(super) fn set_window_focus(&mut self, focused: bool) {
-        self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
+    fn set_window_focus(&mut self, focused: bool) {
+        driver(self, |rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
-    pub(super) fn deliver_gpu_resource_reads(
+    fn deliver_gpu_resource_reads(
         &mut self,
         usage: Option<crate::render::GpuResourceUsage>,
     ) -> bool {
-        self.driver(|rt, app| rt.deliver_gpu_resource_reads(app, usage))
+        driver(self, |rt, app| rt.deliver_gpu_resource_reads(app, usage))
     }
 
-    pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
-        self.driver(|rt, app| rt.set_network_status(app, status))
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        driver(self, |rt, app| rt.set_network_status(app, status))
     }
 
-    pub(super) fn apply_focus(
+    fn apply_focus(
         &mut self,
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::FocusChange {
-        self.driver(|rt, app| super::web_math::platform_events::apply_focus(rt, app, event))
+        driver(self, |rt, app| super::web_math::platform_events::apply_focus(rt, app, event))
     }
 
-    pub(super) fn apply_native_view_focus_events(
+    fn apply_native_view_focus_events(
         &mut self,
         events: Vec<crate::native_view::focus::PlatformFocusEvent>,
     ) -> bool {
-        self.driver(|rt, app| rt.apply_native_view_focus_events(app, events))
+        driver(self, |rt, app| rt.apply_native_view_focus_events(app, events))
     }
 
-    pub(super) fn apply_visibility(
+    fn apply_visibility(
         &mut self,
         shared: &SharedCore,
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction {
-        self.driver(|rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
+        driver(self, |rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
     }
 
-    pub(super) fn apply_url_change(&mut self, url: &str) -> bool {
-        self.driver(|rt, app| rt.notify_url_change(app, url))
+    fn apply_url_change(&mut self, url: &str) -> bool {
+        driver(self, |rt, app| rt.notify_url_change(app, url))
     }
 
-    pub(super) fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool {
-        self.driver(|rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
+    fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool {
+        driver(self, |rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
     }
 
-    pub(super) fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
-        self.driver(|rt, app| rt.resolve_popup(app, picked))
+    fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError> {
+        driver(self, |rt, app| rt.resolve_popup(app, picked))
     }
 
-    pub(super) fn pointer_move(&mut self, x: f32, y: f32) {
-        self.driver(|rt, app| rt.pointer_move(app, x, y));
+    fn pointer_move(&mut self, x: f32, y: f32) {
+        driver(self, |rt, app| rt.pointer_move(app, x, y));
     }
 
-    pub(super) fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
-        self.driver(|rt, app| rt.map_window_point(app, x, y))
+    fn map_window_point(&mut self, x: f32, y: f32) -> Option<(f32, f32)> {
+        driver(self, |rt, app| rt.map_window_point(app, x, y))
     }
 
-    pub(super) fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
-        self.driver(|rt, app| rt.observe_pointer(app, x, y))
+    fn observe_pointer(&mut self, x: f32, y: f32) -> bool {
+        driver(self, |rt, app| rt.observe_pointer(app, x, y))
     }
 
-    pub(super) fn observe_physical_pointer(&mut self, x: f64, y: f64) -> bool {
-        self.driver(|rt, app| rt.observe_physical_pointer(app, x, y))
+    fn observe_physical_pointer(&mut self, x: f64, y: f64) -> bool {
+        driver(self, |rt, app| rt.observe_physical_pointer(app, x, y))
     }
 
-    pub(super) fn has_pointer_map(&mut self) -> bool {
-        self.driver(|_, app| app.has_pointer_map())
+    fn has_pointer_map(&mut self) -> bool {
+        driver(self, |_, app| app.has_pointer_map())
     }
 
-    pub(super) fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
-        self.driver(|rt, app| rt.release_off_plane(app, button))
+    fn release_off_plane(&mut self, button: crate::PointerButton) -> bool {
+        driver(self, |rt, app| rt.release_off_plane(app, button))
     }
 
-    pub(super) fn mouse_button(
+    fn mouse_button(
         &mut self,
         input: crate::input::host_events::MouseButtonInput,
         control_click: &mut bool,
     ) -> crate::input::host_events::ButtonAction {
-        self.driver(|rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
+        driver(self, |rt, app| crate::input::host_events::mouse_button_core(rt, app, input, control_click))
     }
 
-    pub(super) fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
-        self.driver(|rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
+    fn sync_modifiers(&mut self, mods: &mut rune_window::keyboard::ModifiersState, next: rune_window::keyboard::ModifiersState) -> bool {
+        driver(self, |rt, app| crate::input::host_events::sync_modifiers(rt, app, mods, next))
     }
 
-    pub(super) fn keyboard(
+    fn keyboard(
         &mut self,
         event: &rune_window::event::KeyEvent,
         mods: rune_window::keyboard::ModifiersState,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
+        driver(self, |rt, app| crate::input::host_events::keyboard(rt, app, event, mods, None, false))
     }
 
-    pub(super) fn touch_at_with(
+    fn touch_at_with(
         &mut self,
         touch: &rune_window::event::Touch,
         time: f64,
         telemetry: Option<crate::el::PointerTelemetry>,
     ) {
-        self.driver(|rt, app| {
+        driver(self, |rt, app| {
             let prev = rt.replace_pointer_telemetry(telemetry);
             crate::window::touch_core_at(rt, app, touch, time);
             let _ = rt.replace_pointer_telemetry(prev);
         });
     }
 
-    pub(super) fn confirm_touch_hold(&mut self, attempt: crate::machine::Attempt) -> bool {
-        self.driver(|rt, app| rt.confirm_touch_hold(app, attempt))
+    fn confirm_touch_hold(&mut self, attempt: crate::machine::Attempt) -> bool {
+        driver(self, |rt, app| rt.confirm_touch_hold(app, attempt))
     }
 
-    pub(super) fn host_touch_hold(&mut self, id: u64) -> bool {
-        self.driver(|rt, app| rt.host_touch_hold(app, id))
+    fn host_touch_hold(&mut self, id: u64) -> bool {
+        driver(self, |rt, app| rt.host_touch_hold(app, id))
     }
 
-    pub(super) fn touch_handle_grab(&mut self, handle: crate::TouchSelectionHandle, x: f32, y: f32) -> bool {
+    fn touch_handle_grab(&mut self, handle: crate::TouchSelectionHandle, x: f32, y: f32) -> bool {
         self.rt_mut().touch_handle_grab(handle, x, y)
     }
 
-    pub(super) fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
-        self.driver(|rt, app| rt.touch_handle_drag(app, x, y))
+    fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
+        driver(self, |rt, app| rt.touch_handle_drag(app, x, y))
     }
 
-    pub(super) fn touch_handle_release(&mut self) {
+    fn touch_handle_release(&mut self) {
         self.rt_mut().touch_handle_release();
     }
 
-    pub(super) fn open_selection_text_menu_at(&mut self, anchor: (f32, f32)) -> bool {
-        self.driver(|rt, app| rt.open_selection_text_menu_at(app, anchor))
+    fn open_selection_text_menu_at(&mut self, anchor: (f32, f32)) -> bool {
+        driver(self, |rt, app| rt.open_selection_text_menu_at(app, anchor))
     }
 
-    pub(super) fn web_focus_field(&mut self) -> bool {
-        self.driver(|rt, app| rt.web_focus_field(app))
+    fn web_focus_field(&mut self) -> bool {
+        driver(self, |rt, app| rt.web_focus_field(app))
     }
 
-    pub(super) fn web_edit_context(&mut self, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<bool> {
-        self.driver(|rt, app| rt.web_edit_context(app, mirror))
+    fn web_edit_context(&mut self, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<bool> {
+        driver(self, |rt, app| rt.web_edit_context(app, mirror))
     }
 
-    pub(super) fn web_key(&mut self, event: &rune_json::Value) -> bool {
-        self.driver(|rt, app| rt.web_key(app, event))
+    fn web_key(&mut self, event: &rune_json::Value) -> bool {
+        driver(self, |rt, app| rt.web_key(app, event))
     }
 
-    pub(super) fn web_tab_enter(&mut self, backward: bool) -> bool {
-        self.driver(|rt, app| rt.web_tab_enter(app, backward))
+    fn web_tab_enter(&mut self, backward: bool) -> bool {
+        driver(self, |rt, app| rt.web_tab_enter(app, backward))
     }
 
-    pub(super) fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool {
-        self.driver(|rt, app| rt.web_ime(app, event, mirror))
+    fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool {
+        driver(self, |rt, app| rt.web_ime(app, event, mirror))
     }
 
-    pub(super) fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
-        self.driver(|rt, app| rt.web_edit(app, event, mirror));
+    fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
+        driver(self, |rt, app| rt.web_edit(app, event, mirror));
     }
 
-    pub(super) fn web_secure_replace(&mut self, key: &str, text: String) {
-        self.driver(|rt, app| rt.web_secure_replace(app, key, text));
+    fn web_secure_replace(&mut self, key: &str, text: String) {
+        driver(self, |rt, app| rt.web_secure_replace(app, key, text));
     }
 
-    pub(super) fn web_autofill(&mut self, key: &str, text: String, secure: bool) {
-        self.driver(|rt, app| rt.web_autofill(app, key, text, secure));
+    fn web_autofill(&mut self, key: &str, text: String, secure: bool) {
+        driver(self, |rt, app| rt.web_autofill(app, key, text, secure));
     }
 
-    pub(super) fn paste_event(
+    fn paste_event(
         &mut self,
         clipboard: &crate::clipboard::Client,
         content: crate::ClipboardContent,
@@ -492,14 +588,13 @@ impl dyn WebApp + '_ {
         clipboard.paste_event_core(self.rt_mut(), content, image.map(pasted_image_fn));
     }
 
-    pub(super) fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> {
+    fn take_queued_web_islands(&mut self) -> Vec<super::islands::PendingIsland> {
         self.take_queued_erased_web_islands()
             .into_iter()
             .map(super::islands::PendingIsland::from_queued)
             .collect()
     }
 }
-
 fn pasted_image_fn(handle: &JsValue) -> impl FnOnce() -> js_sys::Promise + '_ {
     move || super::input::pasted_image_promise(handle)
 }

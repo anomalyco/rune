@@ -1,5 +1,6 @@
 //! Per-frame redraw loop and host frame request application.
 
+use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 use rune_window::{event_loop::{ActiveEventLoop, EventLoopProxy}, platform::web::WindowExtWebSys, window::Window};
 use crate::frame::clock::FrameClock;

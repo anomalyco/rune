@@ -1,5 +1,6 @@
 //! Dispatch browser DOM events and commit activation-sensitive input inside its handler.
 
+use crate::platform::web::app::WebAppExt as _;
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use std::sync::Arc;

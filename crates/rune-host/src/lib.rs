@@ -23,6 +23,24 @@ extern crate rune_window as winit;
 pub use rune_runtime::*;
 
 #[doc(hidden)]
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub mod a11y {
+    pub use rune_runtime::a11y::*;
+    pub use rune_runtime::runtime::semantic::host_bridge::env_a11y_disabled;
+    #[cfg(feature = "a11y-tree")]
+    pub use rune_runtime::runtime::semantic::host_bridge::{
+        Actions, Activation, Deactivation, Inbox, Shared,
+    };
+
+    #[doc(hidden)]
+    #[allow(unused_imports)]
+    pub mod tree {
+        pub use rune_runtime::a11y::tree::*;
+        pub use rune_runtime::runtime::semantic::host_bridge::TreeCommitTarget;
+    }
+}
+
+#[doc(hidden)]
 pub mod a11y_host;
 pub mod app;
 pub mod app_drag;
