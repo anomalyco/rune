@@ -24,7 +24,7 @@ impl Layers {
     /// Keeps `t` for a later layer of its size, within `limit`; targets larger than `limit`
     /// drop directly without evicting smaller warm spares, then the least recently used go.
     pub fn park(&mut self, mut t: Target, limit: u64, max_targets: usize) {
-        if Renderer::target_bytes(&t) > limit {
+        if <Renderer as crate::layers::LayersFxExt>::target_bytes(&t) > limit {
             return;
         }
         self.slabs.reset_slot(t.slab_slot.index());
@@ -34,8 +34,8 @@ impl Layers {
     }
 
     pub(crate) fn trim_spare_impl(&mut self, limit: u64, max_targets: usize) {
-        self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
-        let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
+        self.spare.retain(|t| <Renderer as crate::layers::LayersFxExt>::target_bytes(t) <= limit);
+        let mut bytes: u64 = self.spare.iter().map(<Renderer as crate::layers::LayersFxExt>::target_bytes).sum();
         while bytes > limit || self.spare.len() > max_targets {
             let oldest = self
                 .spare
@@ -44,7 +44,7 @@ impl Layers {
                 .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
                 .unwrap()
                 .0;
-            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
+            bytes -= <Renderer as crate::layers::LayersFxExt>::target_bytes(&self.spare.swap_remove(oldest));
         }
     }
 
@@ -201,7 +201,7 @@ impl LayersRestFxExt for crate::Renderer {
         };
         let layer_lines = if let Some(l) = self.layers.fx.layers_ref() {
             [
-                pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
+                pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(<Renderer as crate::layers::LayersFxExt>::target_bytes)),
                 pool(
                     "layer-cache-live",
                     &mut l
@@ -210,13 +210,13 @@ impl LayersRestFxExt for crate::Renderer {
                         .flatten()
                         .filter(|t| t.cache.is_some())
                         .chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target)))
-                        .map(Self::target_bytes),
+                        .map(<Renderer as crate::layers::LayersFxExt>::target_bytes),
                 ),
                 pool(
                     "layer-retained",
-                    &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes),
+                    &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(<Renderer as crate::layers::LayersFxExt>::target_bytes),
                 ),
-                pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
+                pool("layer-spare", &mut l.spare.iter().map(<Renderer as crate::layers::LayersFxExt>::target_bytes)),
             ]
         } else {
             [
@@ -554,7 +554,7 @@ impl LayersRestFxExt for crate::Renderer {
         for (index, t) in fx.targets.iter().enumerate() {
             let Some(t) = t else { continue };
             stats.targets += 1;
-            stats.bytes += Self::target_bytes(t);
+            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
             if matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
             {
                 stats.extra_passes += 1
@@ -564,18 +564,18 @@ impl LayersRestFxExt for crate::Renderer {
         }
         for t in &fx.retained {
             stats.targets += 1;
-            stats.bytes += Self::target_bytes(t);
+            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
         }
         for al in &fx.tiled.active {
             for tile in &al.tiles {
                 stats.targets += 1;
-                stats.bytes += Self::target_bytes(&tile.target);
+                stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&tile.target);
                 stats.extra_passes += usize::from(tile.needs_render);
             }
         }
         for rt in &fx.tiled.retained {
             stats.targets += 1;
-            stats.bytes += Self::target_bytes(&rt.target);
+            stats.bytes += <Renderer as crate::layers::LayersFxExt>::target_bytes(&rt.target);
         }
         stats.bytes += fx.blur_pool.bytes();
         fx.blur_atlas.add_layer_stats(&mut stats);

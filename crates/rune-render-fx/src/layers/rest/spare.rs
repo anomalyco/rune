@@ -99,7 +99,7 @@ impl Layers {
             if stamp.saturating_sub(t.last_used) >= grace_frames {
                 return false;
             }
-            let b = Renderer::target_bytes(t);
+            let b = <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
             let keep = b <= max_bytes;
             if keep {
                 bytes += b;
@@ -114,7 +114,7 @@ impl Layers {
                 .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
                 .expect("non-empty spare pool while over cap")
                 .0;
-            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
+            bytes -= <Renderer as crate::layers::LayersFxExt>::target_bytes(&self.spare.swap_remove(oldest));
         }
     }
 
@@ -125,7 +125,7 @@ impl Layers {
     pub fn trim_spare_to(&mut self, max_targets: usize, max_bytes: u64) {
         let mut bytes: u64 = 0;
         self.spare.retain(|t| {
-            let b = Renderer::target_bytes(t);
+            let b = <Renderer as crate::layers::LayersFxExt>::target_bytes(t);
             let keep = b <= max_bytes;
             if keep {
                 bytes += b;
@@ -140,7 +140,7 @@ impl Layers {
                 .min_by_key(|(_, t)| (t.last_used, std::cmp::Reverse(t.slab_slot.index())))
                 .expect("non-empty spare pool while over cap")
                 .0;
-            bytes -= Renderer::target_bytes(&self.spare.swap_remove(oldest));
+            bytes -= <Renderer as crate::layers::LayersFxExt>::target_bytes(&self.spare.swap_remove(oldest));
         }
     }
 

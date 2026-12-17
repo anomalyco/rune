@@ -7,7 +7,6 @@
 /// Returns `src` with comments, leading/trailing line whitespace, blank lines, and runs of
 /// interior horizontal whitespace removed.
 #[allow(dead_code)]
-#[allow(dead_code)]
 #[doc(hidden)]
 pub fn minify(src: &str) -> String {
     let stripped = strip_block_comments(src);

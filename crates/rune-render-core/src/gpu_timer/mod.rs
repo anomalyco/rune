@@ -581,13 +581,13 @@ impl FrameDrawCounters {
         self.render_passes.store(0, Ordering::Relaxed);
         self.timestamps_written.store(false, Ordering::Relaxed);
     }
-    #[inline] pub(crate) fn add_draws(&self, count: u32) { if count > 0 { self.draw_calls.fetch_add(count, Ordering::Relaxed); } }
-    #[inline] pub(crate) fn add_pass(&self) { self.render_passes.fetch_add(1, Ordering::Relaxed); }
-    #[inline] pub(crate) fn add_passes(&self, count: u32) { if count > 0 { self.render_passes.fetch_add(count, Ordering::Relaxed); } }
-    #[inline] pub(crate) fn mark_timestamps_written(&self) { self.timestamps_written.store(true, Ordering::Relaxed); }
-    #[inline] pub(crate) fn timestamps_written(&self) -> bool { self.timestamps_written.load(Ordering::Relaxed) }
-    #[inline] pub(crate) fn clear_timestamps_written(&self) { self.timestamps_written.store(false, Ordering::Relaxed); }
-    #[inline] pub(crate) fn take_timestamps_written(&self) -> bool { self.timestamps_written.swap(false, Ordering::Relaxed) }
+    #[inline] #[doc(hidden)] pub fn add_draws(&self, count: u32) { if count > 0 { self.draw_calls.fetch_add(count, Ordering::Relaxed); } }
+    #[inline] #[doc(hidden)] pub fn add_pass(&self) { self.render_passes.fetch_add(1, Ordering::Relaxed); }
+    #[inline] #[doc(hidden)] pub fn add_passes(&self, count: u32) { if count > 0 { self.render_passes.fetch_add(count, Ordering::Relaxed); } }
+    #[inline] #[doc(hidden)] pub fn mark_timestamps_written(&self) { self.timestamps_written.store(true, Ordering::Relaxed); }
+    #[inline] #[doc(hidden)] pub fn timestamps_written(&self) -> bool { self.timestamps_written.load(Ordering::Relaxed) }
+    #[inline] #[doc(hidden)] pub fn clear_timestamps_written(&self) { self.timestamps_written.store(false, Ordering::Relaxed); }
+    #[inline] #[doc(hidden)] pub fn take_timestamps_written(&self) -> bool { self.timestamps_written.swap(false, Ordering::Relaxed) }
 
     #[inline]
     pub(crate) fn take(&self) -> FrameDrawStats {

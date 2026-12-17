@@ -4,7 +4,7 @@ use super::drop_shadow::gpu::LayersDropShadowGpuLayerFxExt as _;
 use super::fx_ext::{
     LayersBindingsRebindFxExt as _, LayersBlurAtlasGpuFxExt as _, LayersBlurAtlasPlanFxExt as _,
     LayersBlurAtlasRebindFxExt as _, LayersCutoutFxExt as _, LayersDescriptorFxExt as _,
-    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersMaskFxExt as _,
+    LayersDropShadowGpuFxExt as _, LayersMaskFxExt as _,
     LayersMotionBlurGpuFxExt as _, LayersScanFxExt as _, LayersScanKeepFxExt as _,
     LayersScanReuseFxExt as _, LayersScrollFadeBlurGpuFxExt as _, LayersTilesGpuFxExt as _,
     LayersTilesOverBudgetFxExt as _,

@@ -343,6 +343,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
+    #[allow(clippy::len_without_is_empty)]
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
