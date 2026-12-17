@@ -273,7 +273,7 @@ fn blink_number(raw: &[u8]) -> f32 {
             .unwrap_or(f32::INFINITY * sign)
     };
     let Some(exp_bytes) = exponent.get(1..) else {
-        return if !integer.is_finite() || (number == 0.0 && mantissa_had_nonzero_digit) {
+        return if !integer.is_finite() || (!number.is_normal() && mantissa_had_nonzero_digit) {
             parse_exact()
         } else {
             number
@@ -289,7 +289,7 @@ fn blink_number(raw: &[u8]) -> f32 {
     if !mantissa_had_nonzero_digit {
         return 0.0 * sign;
     }
-    if !integer.is_finite() || number == 0.0 || !(-37..=38).contains(&exp) {
+    if !integer.is_finite() || !number.is_normal() || !(-37..=38).contains(&exp) {
         return parse_exact();
     }
     if exp == 0 {

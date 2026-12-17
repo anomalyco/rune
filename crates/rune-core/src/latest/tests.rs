@@ -742,8 +742,8 @@ fn unwinding_pool_drive_decrements_threads_and_respawns_for_queued_work() {
 
     let limiter = Limiter::new(1);
     let (tx, rx) = mpsc::channel();
-    assert!(limiter.submit_now(Arc::new(PanicDrive)));
-    assert!(limiter.submit_now(Arc::new(SignalDrive(tx))));
+    assert!(limiter.submit_now(1, Arc::new(PanicDrive)));
+    assert!(limiter.submit_now(2, Arc::new(SignalDrive(tx))));
     assert!(
         rx.recv_timeout(Duration::from_secs(2)).is_ok(),
         "DrainGuard must respawn to drain queued task after Drive unwind"

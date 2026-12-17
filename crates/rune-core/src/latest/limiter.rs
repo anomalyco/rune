@@ -24,9 +24,14 @@ pub(crate) struct Limiter {
     refuse: std::sync::atomic::AtomicBool,
 }
 
+struct QueuedTask {
+    epoch: u64,
+    task: Arc<dyn Drive>,
+}
+
 #[derive(Default)]
 struct LimiterState {
-    queue: VecDeque<Arc<dyn Drive>>,
+    queue: VecDeque<QueuedTask>,
     running: usize,
     #[cfg(test)]
     dispatched: usize,
@@ -37,9 +42,9 @@ pub(super) fn shared_limiter() -> Arc<Limiter> {
     LIMITER.get_or_init(|| Limiter::new(MAX_CONCURRENT)).clone()
 }
 
-fn abort_all(tasks: Vec<Arc<dyn Drive>>) {
-    for task in tasks {
-        catch_unwind(AssertUnwindSafe(|| task.abort_queued())).ok();
+fn abort_all(tasks: Vec<QueuedTask>) {
+    for queued in tasks {
+        catch_unwind(AssertUnwindSafe(|| queued.task.abort_queued())).ok();
     }
 }
 
@@ -74,9 +79,9 @@ impl Limiter {
 
     /// Queues `task` and dispatches onto the shared task pool when below `self.max`. Returns
     /// `false` when no slot is active and the task pool refused to spawn.
-    pub(super) fn submit_now(self: &Arc<Self>, task: Arc<dyn Drive>) -> bool {
+    pub(super) fn submit_now(self: &Arc<Self>, epoch: u64, task: Arc<dyn Drive>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.push_back(Arc::clone(&task));
+        state.queue.push_back(QueuedTask { epoch, task: Arc::clone(&task) });
         if state.running >= self.max {
             return true;
         }
@@ -89,6 +94,10 @@ impl Limiter {
         if self.spawn_drain().is_ok() {
             return true;
         }
+        self.rollback_failed_spawn(epoch, &task)
+    }
+
+    pub(super) fn rollback_failed_spawn(&self, epoch: u64, task: &Arc<dyn Drive>) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.running = state.running.saturating_sub(1);
         #[cfg(test)]
@@ -101,7 +110,7 @@ impl Limiter {
         let removed = state
             .queue
             .iter()
-            .position(|queued| Arc::ptr_eq(queued, &task))
+            .position(|queued| queued.epoch == epoch && Arc::ptr_eq(&queued.task, task))
             .and_then(|idx| state.queue.remove(idx));
         let orphaned: Vec<_> = state.queue.drain(..).collect();
         state.queue.shrink_to_fit();
@@ -129,9 +138,9 @@ impl Limiter {
 
     /// Runs a now-due task inline on the current task-pool worker when below `self.max`, or
     /// queues it for an active drainer without spawning another task.
-    pub(super) fn run_due_inline(self: &Arc<Self>, task: Arc<dyn Drive>) {
+    pub(super) fn run_due_inline(self: &Arc<Self>, epoch: u64, task: Arc<dyn Drive>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.queue.push_back(task);
+        state.queue.push_back(QueuedTask { epoch, task });
         if state.running >= self.max {
             return;
         }
@@ -197,7 +206,7 @@ impl Limiter {
             let next = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 match state.queue.pop_front() {
-                    Some(task) => task,
+                    Some(queued) => queued.task,
                     None => {
                         state.running = state.running.saturating_sub(1);
                         if state.running == 0 {
@@ -210,6 +219,14 @@ impl Limiter {
             };
             next.drive(self);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_queued(&self, epoch: u64, running: usize, task: Arc<dyn Drive>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.push_back(QueuedTask { epoch, task });
+        state.running += running;
+        state.dispatched += running;
     }
 
     #[cfg(test)]

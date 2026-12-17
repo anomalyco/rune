@@ -242,14 +242,14 @@ fn drain_guard_aborts_queued_tasks_when_respawn_refused_and_catches_abort_panic(
     let limiter = Limiter::new(1);
     let started = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
-    assert!(limiter.submit_now(Arc::new(GatedPanicDrive {
+    assert!(limiter.submit_now(1, Arc::new(GatedPanicDrive {
         started: Arc::clone(&started),
         release: Mutex::new(Some(rx)),
     })));
     eventually("blocker drive starts", || started.load(Ordering::SeqCst));
 
     let panic_aborts = Arc::new(AtomicUsize::new(0));
-    assert!(limiter.submit_now(Arc::new(PanicAbortDrive(Arc::clone(&panic_aborts)))));
+    assert!(limiter.submit_now(2, Arc::new(PanicAbortDrive(Arc::clone(&panic_aborts)))));
 
     let (waker, wakes) = counter();
     let search = Latest::<u32>::on(limiter.clone(), Some(waker));
@@ -305,4 +305,59 @@ fn abort_queued_ignores_idle_debouncing_and_settled_slots() {
     Drive::abort_queued(Arc::clone(&search.inner));
     assert!(matches!(guard(&search.inner.slot).schedule, Schedule::Idle));
     assert_eq!(search.take(), Some(12));
+}
+
+#[test]
+fn failed_spawn_rollback_does_not_claim_newer_epoch_for_same_slot() {
+    struct AbortCount(Arc<AtomicUsize>);
+    impl Drive for AbortCount {
+        fn drive(self: Arc<Self>, _: &Arc<Limiter>) {}
+        fn on_debounce(self: Arc<Self>, _: u64, _: &Arc<Limiter>) {}
+        fn abort_queued(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Epoch 1 was already consumed and epoch 2 for the same slot is queued with no live drainer
+    // left once `running` drops 1 -> 0: rollback for epoch 1 returns `true` (does not claim
+    // epoch 2 as its own failed submission) and aborts the orphaned epoch 2 task.
+    let limiter = Limiter::new(2);
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let task: Arc<dyn Drive> = Arc::new(AbortCount(Arc::clone(&aborts)));
+    limiter.seed_queued(2, 1, Arc::clone(&task));
+    assert!(limiter.rollback_failed_spawn(1, &task));
+    assert_eq!(aborts.load(Ordering::SeqCst), 1);
+    assert_eq!(limiter.active(), 0);
+
+    // Same scenario with a real `Latest` slot settles the orphaned epoch 2 instead of stranding.
+    let limiter = Limiter::new(2);
+    let search = Latest::<u32>::on(limiter.clone(), None);
+    {
+        let mut slot = guard(&search.inner.slot);
+        let _old = slot.wait(crate::time::now(), Box::new(|| Some(42)));
+        slot.schedule = Schedule::Queued { epoch: 2 };
+    }
+    let task: Arc<dyn Drive> = search.inner.clone();
+    limiter.seed_queued(2, 1, Arc::clone(&task));
+    assert!(limiter.rollback_failed_spawn(1, &task));
+    assert!(!search.is_pending() && !search.has_ready() && !search.is_busy());
+    assert!(matches!(guard(&search.inner.slot).schedule, Schedule::Idle));
+
+    // When another drainer remains active (`running` drops 2 -> 1), epoch 2 stays queued.
+    let limiter = Limiter::new(2);
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let task: Arc<dyn Drive> = Arc::new(AbortCount(Arc::clone(&aborts)));
+    limiter.seed_queued(2, 2, Arc::clone(&task));
+    assert!(limiter.rollback_failed_spawn(1, &task));
+    assert_eq!(aborts.load(Ordering::SeqCst), 0);
+    assert_eq!(limiter.active(), 1);
+
+    // Matching epoch 1 is removed directly and returned as `false` for `handle_submit_failure`.
+    let limiter = Limiter::new(1);
+    let aborts = Arc::new(AtomicUsize::new(0));
+    let task: Arc<dyn Drive> = Arc::new(AbortCount(Arc::clone(&aborts)));
+    limiter.seed_queued(1, 1, Arc::clone(&task));
+    assert!(!limiter.rollback_failed_spawn(1, &task));
+    assert_eq!(aborts.load(Ordering::SeqCst), 0);
+    assert_eq!(limiter.active(), 0);
 }

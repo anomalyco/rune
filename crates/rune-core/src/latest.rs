@@ -225,7 +225,8 @@ impl<T: Send + 'static> Inner<T> {
         };
         let action = match action {
             Action::RetryNow(epoch) => {
-                if limiter.submit_now(Arc::clone(self)) {
+                let task = Arc::clone(self);
+                if limiter.submit_now(epoch, task) {
                     Action::Done
                 } else {
                     let mut slot = guard(&self.slot);
@@ -237,7 +238,8 @@ impl<T: Send + 'static> Inner<T> {
                 }
             }
             Action::RetryAfter(delay, epoch) => {
-                if limiter.submit_after(delay, epoch, Arc::clone(self)) {
+                let task = Arc::clone(self);
+                if limiter.submit_after(delay, epoch, task) {
                     Action::Done
                 } else {
                     let mut slot = guard(&self.slot);
@@ -260,7 +262,7 @@ impl<T: Send + 'static> Inner<T> {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl<T: Send + 'static> Drive for Inner<T> {
     fn on_debounce(self: Arc<Self>, timer_gen: u64, limiter: &Arc<Limiter>) {
-        let reschedule = {
+        let action = {
             let mut slot = guard(&self.slot);
             if !matches!(slot.schedule, Schedule::Debouncing { epoch, .. } if epoch == timer_gen) {
                 return;
@@ -274,21 +276,22 @@ impl<T: Send + 'static> Drive for Inner<T> {
                 let due = job.due;
                 let attempt = job.attempt;
                 slot.schedule = Schedule::Debouncing { epoch: timer_gen, due };
-                Some((due - now, attempt))
+                Err((due - now, attempt))
             } else {
                 let epoch = slot.next_epoch();
                 slot.schedule = Schedule::Queued { epoch };
-                None
+                Ok(epoch)
             }
         };
-        if let Some((delay, attempt)) = reschedule {
-            let task = Arc::clone(&self);
-            if !limiter.submit_after(delay, timer_gen, task) {
-                self.handle_submit_failure(timer_gen, Some(attempt), limiter);
+        match action {
+            Err((delay, attempt)) => {
+                let task = Arc::clone(&self);
+                if !limiter.submit_after(delay, timer_gen, task) {
+                    self.handle_submit_failure(timer_gen, Some(attempt), limiter);
+                }
             }
-            return;
+            Ok(epoch) => limiter.run_due_inline(epoch, self),
         }
-        limiter.run_due_inline(self);
     }
 
     fn drive(self: Arc<Self>, limiter: &Arc<Limiter>) {
@@ -601,12 +604,12 @@ impl<T: Send + 'static> Latest<T> {
             match dispatch {
                 Dispatch::None => {}
                 Dispatch::Now(epoch) => {
-                    if !self.limiter.submit_now(Arc::clone(&self.inner)) {
+                    if !self.limiter.submit_now(epoch, self.inner.clone()) {
                         self.inner.handle_submit_failure(epoch, Some(attempt), &self.limiter);
                     }
                 }
                 Dispatch::After(wait, epoch) => {
-                    if !self.limiter.submit_after(wait, epoch, Arc::clone(&self.inner)) {
+                    if !self.limiter.submit_after(wait, epoch, self.inner.clone()) {
                         self.inner.handle_submit_failure(epoch, Some(attempt), &self.limiter);
                     }
                 }

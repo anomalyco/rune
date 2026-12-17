@@ -461,4 +461,13 @@ fn blink_number_handles_extreme_exponents_overflow_and_tiny_mantissas() {
     let (res, cmds) = record(&format!("M 0 0 L {canceled} 0.01e39"));
     assert_eq!(res, Some(()));
     assert_eq!(cmds, vec![Cmd::Move([0.0, 0.0]), Cmd::Line([1.0, 1e37_f32])]);
+
+    // Subnormal non-zero mantissas with in-range exponents fall back to exact parsing.
+    let (res_sub, cmds_sub) = record("M 0.000000000000000000000000000000000000000000001e38 0");
+    assert_eq!(res_sub, Some(()));
+    let [Cmd::Move([x, y])] = cmds_sub.as_slice() else {
+        panic!("expected single Move command, got {cmds_sub:?}");
+    };
+    assert!((*x - 1e-7).abs() < 1e-12, "expected ~1e-7, got {x}");
+    assert_eq!(*y, 0.0);
 }
