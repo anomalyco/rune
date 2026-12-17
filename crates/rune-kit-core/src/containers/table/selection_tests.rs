@@ -343,3 +343,74 @@ fn escape_when_table_emptied_clears_stale_selection_cursor_and_anchor() {
     assert_eq!(rt.state.table.anchor(), None);
     assert!(find_grid(&rt.accessibility_json()).expect("grid").get("activeDescendant").is_none());
 }
+
+#[test]
+fn non_finite_column_width_and_viewport_reports_settle_as_live_only() {
+    let mut rt = Runtime::new(
+        TableState::new(),
+        |_: &TableState, _| col(),
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.check_live_only(false);
+    rt.frame(0.0);
+
+    // First report inserts normalized 0.0; subsequent NaN/Inf/non-positive reports stay live_only.
+    let mut commits = rt.stats.commits;
+    rt.update(|st, tx| st.report_column_width("name", f32::NAN, false, tx));
+    rt.frame(0.0);
+    assert_eq!(rt.state.laid_out.get("name"), Some(&0.0));
+    assert_eq!(rt.stats.commits, commits + 1);
+    commits = rt.stats.commits;
+
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -12.0, -0.0, 0.0] {
+        rt.update(|st, tx| st.report_column_width("name", bad, false, tx));
+        rt.frame(0.0);
+        assert_eq!(rt.state.laid_out.get("name"), Some(&0.0));
+        assert_eq!(rt.stats.commits, commits, "repeated {bad} width must settle as live_only");
+    }
+
+    rt.update(|st, tx| st.report_column_width("name", 120.0, false, tx));
+    rt.frame(0.0);
+    assert_eq!(rt.state.laid_out.get("name"), Some(&120.0));
+    assert_eq!(rt.stats.commits, commits + 1);
+    commits = rt.stats.commits;
+
+    rt.update(|st, tx| st.report_column_width("name", f32::NAN, false, tx));
+    rt.frame(0.0);
+    assert_eq!(rt.state.laid_out.get("name"), Some(&0.0));
+    assert_eq!(rt.stats.commits, commits + 1);
+    commits = rt.stats.commits;
+
+    rt.update(|st, tx| st.report_column_width("name", f32::NAN, false, tx));
+    rt.frame(0.0);
+    assert_eq!(rt.stats.commits, commits, "second NaN column width must not trigger redraw");
+
+    // Viewport defaults are (0.0, 28.0); non-finite/non-positive reports normalize and stay live_only.
+    for (x, w, h, rh) in [
+        (f32::NAN, f32::INFINITY, f32::NAN, f32::NAN),
+        (f32::NEG_INFINITY, -4.0, f32::INFINITY, f32::NEG_INFINITY),
+        (0.0, 100.0, -5.0, 0.0),
+    ] {
+        rt.update(|st, tx| st.update_viewport(x, w, h, rh, tx));
+        rt.frame(0.0);
+        assert_eq!((rt.state.viewport, rt.state.row_height), (0.0, 28.0));
+        assert_eq!(rt.stats.commits, commits, "normalized default viewport must stay live_only");
+    }
+
+    rt.update(|st, tx| st.update_viewport(0.0, 100.0, 240.0, 32.0, tx));
+    rt.frame(0.0);
+    assert_eq!((rt.state.viewport, rt.state.row_height), (240.0, 32.0));
+    assert_eq!(rt.stats.commits, commits + 1);
+    commits = rt.stats.commits;
+
+    rt.update(|st, tx| st.update_viewport(0.0, 100.0, f32::NAN, f32::NAN, tx));
+    rt.frame(0.0);
+    assert_eq!((rt.state.viewport, rt.state.row_height), (0.0, 28.0));
+    assert_eq!(rt.stats.commits, commits + 1);
+    commits = rt.stats.commits;
+
+    rt.update(|st, tx| st.update_viewport(0.0, 100.0, f32::NAN, f32::NAN, tx));
+    rt.frame(0.0);
+    assert_eq!(rt.stats.commits, commits, "repeated NaN viewport must not trigger redraw");
+}

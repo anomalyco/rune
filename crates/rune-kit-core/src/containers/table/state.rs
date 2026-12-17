@@ -685,6 +685,7 @@ impl TableState {
     }
 
     pub(super) fn report_column_width(&mut self, id: &str, width: f32, live_only: bool, tx: &mut Tx) {
+        let width = if width.is_finite() && width > 0.0 { width } else { 0.0 };
         if self.laid_out.get(id).copied() == Some(width) {
             tx.live_only();
         } else {
@@ -707,6 +708,8 @@ impl TableState {
 
     pub(super) fn update_viewport(&mut self, x: f32, width: f32, height: f32, row_height: f32, tx: &mut Tx) {
         self.columns.set_viewport_bounds(x, width);
+        let height = if height.is_finite() && height > 0.0 { height } else { 0.0 };
+        let row_height = if row_height.is_finite() && row_height > 0.0 { row_height } else { 28.0 };
         if self.viewport == height && self.row_height == row_height {
             tx.live_only();
         }

@@ -129,8 +129,9 @@ fn handle_editor_preview_key<S>(
     hooks: &EditorHooks<S>,
     tx: &mut Tx,
 ) -> bool {
+    let st = (hooks.get)(s);
     let plain_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
-    if !plain_mods || (hooks.get)(s).editing_cell() != Some(coord) {
+    if st.editor().is_composing() || !plain_mods || st.editing_cell() != Some(coord) {
         return false;
     }
     let after = match ev.key {
@@ -148,7 +149,11 @@ fn handle_editor_preview_key<S>(
         if let Some(edit) = out.edit {
             dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
         }
+        let (rows, cols) = ((hooks.len)(s), hooks.vis_cols.len());
+        clamp_selection((hooks.get_mut)(s), rows, cols);
         if out.moved_to != coord
+            && out.moved_to.row < rows
+            && out.moved_to.col < cols
             && let Some(sel) = &hooks.on_select
         {
             sel(s, out.moved_to, tx);
@@ -166,6 +171,22 @@ fn commit_on_editor_leave<S>(s: &mut S, coord: CellCoord, hooks: &EditorHooks<S>
         && let Some(edit) = out.edit
     {
         dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+    }
+}
+
+fn clamp_selection(st: &mut GridEditState, rows: usize, cols: usize) {
+    let tbl = st.table_mut();
+    if rows == 0 || cols == 0 {
+        tbl.clear_cell_selection();
+        tbl.set_focused_row(None);
+        return;
+    }
+    let clamp = |c: CellCoord| CellCoord::new(c.row.min(rows - 1), c.col.min(cols - 1));
+    let cells = tbl.cells_mut();
+    cells.active = cells.active.map(clamp);
+    cells.anchor = cells.anchor.map(clamp);
+    if tbl.focused_row().is_some_and(|r| r >= rows) {
+        tbl.set_focused_row(Some(rows - 1));
     }
 }
 
@@ -197,12 +218,18 @@ fn commit_before_cell_switch<S>(
     };
     if let Some(out) = commit_active_edit(s, GridMove::Stay, false, hooks, None) {
         if preserve_clicked_selection {
+            let (rows, cols) = ((hooks.len)(s), hooks.vis_cols.len());
             let st = (hooks.get_mut)(s);
-            *st.table_mut().cells_mut() = clicked_selection;
-            st.table_mut().set_focused_row(Some(target.row));
+            if target.row < rows && target.col < cols {
+                *st.table_mut().cells_mut() = clicked_selection;
+                st.table_mut().set_focused_row(Some(target.row));
+            }
+            clamp_selection(st, rows, cols);
         }
         if let Some(edit) = out.edit {
             dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
+            let (rows, cols) = ((hooks.len)(s), hooks.vis_cols.len());
+            clamp_selection((hooks.get_mut)(s), rows, cols);
         }
         true
     } else {
@@ -549,6 +576,11 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
             if !commit_before_cell_switch(s, coord, true, &sel_hooks, tx) {
                 return;
             }
+            let (rows, cols) = ((sel_hooks.len)(s), sel_hooks.vis_cols.len());
+            if coord.row >= rows || coord.col >= cols {
+                clamp_selection((sel_hooks.get_mut)(s), rows, cols);
+                return;
+            }
             if let Some(sel) = &sel_hooks.on_select {
                 sel(s, coord, tx);
             }
@@ -721,11 +753,14 @@ pub(super) fn build_editable_grid<S: 'static>(grid: EditableGrid<S>, state: &S, 
                         let text_dbl = cell_text.clone();
                         let edit_dbl = editable_fn.clone();
                         cell_el = cell_el.on_double_press(move |s: &mut S, tx: &mut Tx| {
-                            if !is_cell_editable(s, &dbl_hooks.vis_cols, coord, &edit_dbl) {
-                                return;
-                            }
-                            if !commit_before_cell_switch(s, coord, false, &dbl_hooks, tx)
+                            let valid = |s: &S| {
+                                coord.row < (dbl_hooks.len)(s)
+                                    && is_cell_editable(s, &dbl_hooks.vis_cols, coord, &edit_dbl)
+                            };
+                            if !valid(s)
+                                || !commit_before_cell_switch(s, coord, false, &dbl_hooks, tx)
                                 || (dbl_hooks.get)(s).is_editing()
+                                || !valid(s)
                             {
                                 return;
                             }

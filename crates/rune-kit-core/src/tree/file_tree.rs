@@ -167,23 +167,31 @@ impl FileTree {
             }
         }
         let mut model = TreeModel::new().key(self.key);
+        fn prune_collisions<D>(root: &mut Dir<D>) {
+            // Drop any file colliding with a sibling directory name before compacting merges
+            // single-child folders into `a/b`, so the folder branch always wins cleanly.
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                if !dir.dirs.is_empty() && !dir.files.is_empty() {
+                    if dir.dirs.len() <= 8 {
+                        dir.files.retain(|(name, _)| !dir.dirs.iter().any(|(d, _)| d == name));
+                    } else {
+                        let dir_names: HashSet<&str> = dir.dirs.iter().map(|(d, _)| d.as_str()).collect();
+                        dir.files.retain(|(name, _)| !dir_names.contains(name.as_str()));
+                    }
+                }
+                for (_, child) in &mut dir.dirs {
+                    stack.push(child);
+                }
+            }
+        }
         fn emit<D>(
             model: &mut TreeModel<FileNode<D>>,
             compact: bool,
             parent: Option<&str>,
             prefix: &str,
-            mut dir: Dir<D>,
+            dir: Dir<D>,
         ) {
-            // Drop any file colliding with a sibling directory name before compacting merges
-            // single-child folders into `a/b`, so the folder branch always wins cleanly.
-            if !dir.dirs.is_empty() && !dir.files.is_empty() {
-                if dir.dirs.len() <= 8 {
-                    dir.files.retain(|(name, _)| !dir.dirs.iter().any(|(d, _)| d == name));
-                } else {
-                    let dir_names: HashSet<&str> = dir.dirs.iter().map(|(d, _)| d.as_str()).collect();
-                    dir.files.retain(|(name, _)| !dir_names.contains(name.as_str()));
-                }
-            }
             for (mut name, mut d) in dir.dirs {
                 let mut path = join(prefix, &name);
                 while compact && d.files.is_empty() && d.dirs.len() == 1 {
@@ -214,6 +222,7 @@ impl FileTree {
             out.push_str(b);
             out
         }
+        prune_collisions(&mut root);
         emit(&mut model, self.compact, None, "", root);
         let dirs_first = self.dirs_first;
         model.sort_by(|a, b| {
