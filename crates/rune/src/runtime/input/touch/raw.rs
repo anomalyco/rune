@@ -407,7 +407,7 @@ impl RuntimeCore {
                             let Some((i, f)) = self.live_touch_handler(&path) else { continue };
                             let (local, size) = self.node_local_and_size(i, x, y);
                             let ev = build_touch_event(id, TouchPhase::Started, local, size, local, (x, y), event_time, ev_telemetry);
-                            if crate::runtime::input::took_tx(f(app.states(), ev, one), one) {
+                            if Tx::took(f(app.states(), ev, one), one) {
                                 if self.is_node_local_only(i) { one.local_only = true; }
                                 self.pointer.touch.raw.insert_route(token, ContactRoute::Claimed(Box::new(ClaimedContact {
                                     id, path: path.into_boxed_str(), start_local: local, last_local: local, last_size: size,

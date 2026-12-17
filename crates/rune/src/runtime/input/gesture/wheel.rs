@@ -576,10 +576,7 @@ impl RuntimeCore {
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
-        let changed = crate::runtime::input::took_tx(
-            f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx),
-            tx,
-        );
+        let changed = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
         finish_gesture_motion(tx, changed, wheel_snaps(ev), prev);
         if changed && self.is_node_local_only(i) {
             tx.local_only = true;
@@ -611,7 +608,7 @@ impl RuntimeCore {
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
-        let took = crate::runtime::input::took_tx(raw && !matches!(route, Some(WheelRoute::Release)), tx);
+        let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
         finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {
             tx.local_only = true;

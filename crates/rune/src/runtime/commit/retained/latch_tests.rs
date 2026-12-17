@@ -115,6 +115,7 @@ fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
         count: u32,
         ext: u32,
         region: RetainedRegion,
+        region2: RetainedRegion,
         unmounted: RetainedRegion,
         root_views: Rc<Cell<usize>>,
     }
@@ -131,6 +132,11 @@ fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
                     })
                     .size(200.0, 24.0),
             )
+            .child(
+                s.region2
+                    .view("r2", |_: &State, _| text("r2").key("cnt2").size(200.0, 20.0))
+                    .size(200.0, 20.0),
+            )
     }
 
     let make = || {
@@ -140,6 +146,7 @@ fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
                 count: 0,
                 ext: 0,
                 region: RetainedRegion::new(),
+                region2: RetainedRegion::new(),
                 unmounted: RetainedRegion::new(),
                 root_views: Rc::clone(&root_views),
             },
@@ -241,4 +248,47 @@ fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
     assert!(!rt.core().commit.dirty);
     rt.frame(1.0 / 60.0);
     assert_eq!(root_views.get(), 6);
+
+    // 8. `live_only` pick read replacing `tx` and dropping `retained_invalidations` dirties root.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, |_: &mut State, _, tx| {
+            *tx = crate::Tx::default();
+            tx.live_only();
+        });
+    });
+    assert!(rt.core().commit.dirty, "pick read dropping retained_invalidations must dirty root");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 7);
+
+    // 9. `live_only` pick read swapping `retained_invalidations` to a different owned region dirties root.
+    let other_owned = rt.state.region2.token();
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, move |_: &mut State, _, tx| {
+            *tx = crate::Tx::default();
+            tx.live_only();
+            tx.invalidate_region(other_owned);
+        });
+    });
+    assert!(rt.core().commit.dirty, "pick read swapping retained_invalidations must dirty root");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 8);
+
+    // 10. `live_only` pick read keeping the requested owned invalidation stays retained-only.
+    rt.update(|s, tx| {
+        s.count += 1;
+        tx.instant();
+        tx.retained_only(s.region.token());
+        tx.element_at(10.0, 10.0, |_: &mut State, _, tx| {
+            tx.live_only();
+        });
+    });
+    assert!(!rt.core().commit.dirty, "live_only pick read keeping token stays retained-only");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 8);
 }

@@ -59,13 +59,19 @@ impl RuntimeCore {
             one.strip_live_only_motion();
         }
         let asked_retained = !live_only && one.take_cold(|cold| &mut cold.retained_only);
-        let tokens_owned = asked_retained
-            && one.cold().is_some_and(|cold| {
-                !cold.retained_invalidations.is_empty()
-                    && cold
-                        .retained_invalidations
-                        .iter()
-                        .all(|t| self.commit.retained.owns_token(t))
+        let asked_tokens = asked_retained
+            .then(|| one.cold())
+            .flatten()
+            .filter(|cold| {
+                !cold.pick_reads.is_empty()
+                    || !cold.highlight_reads.is_empty()
+                    || !cold.gpu_resource_reads.is_empty()
+            })
+            .map(|cold| {
+                cold.retained_invalidations
+                    .iter()
+                    .map(|t| (t.id(), t.pinned_generation()))
+                    .collect::<Vec<_>>()
             });
         let had_cold = one.cold.is_some();
         let pending_picks_before = if had_cold {
@@ -116,10 +122,24 @@ impl RuntimeCore {
             || cold_stale
             || (one.blur && self.kbd.focus.path().is_some())
             || one.pointer_mode_set.is_some_and(|m| m != self.requested_pointer_mode());
+        let _ = one.take_cold(|cold| &mut cold.retained_only);
+        let tokens_owned = asked_retained
+            && !picks_dirtied
+            && one.cold().is_some_and(|cold| {
+                let cur = &cold.retained_invalidations;
+                !cur.is_empty()
+                    && cur.iter().all(|t| self.commit.retained.owns_token(t))
+                    && asked_tokens.as_deref().is_none_or(|req| {
+                        !req.is_empty()
+                            && req.iter().all(|&id| {
+                                cur.iter().any(|t| (t.id(), t.pinned_generation()) == id)
+                            })
+                    })
+            });
         self.latch_after_picks(app, &mut one);
         let retained_pending = self.commit.retained.has_pending_live();
         let latch_dirtied = !dirty_before && self.commit.dirty;
-        let retained_only = tokens_owned && !picks_dirtied && !latch_dirtied;
+        let retained_only = tokens_owned && !latch_dirtied && retained_pending;
         stale |= latch_dirtied || self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);

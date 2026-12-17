@@ -569,6 +569,7 @@ fn drag_end_chains_flags_after_os_text_move() {
         field: crate::TextEdit,
         region: crate::RetainedRegion,
         changes: usize,
+        selections: usize,
         drag_ends: usize,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -581,6 +582,10 @@ fn drag_end_chains_flags_after_os_text_move() {
                     .size(280.0, 24.0)
                     .on_edit(|s: &mut State| &mut s.field)
                     .on_input_change(|s: &mut State, _| s.changes += 1)
+                    .on_input_selection(|s: &mut State, tx: &mut Tx| {
+                        s.selections += 1;
+                        tx.retained_only(s.region.token());
+                    })
                     .on_drag_end(|s: &mut State, _, tx: &mut Tx| {
                         s.drag_ends += 1;
                         tx.retained_only(s.region.token());
@@ -600,6 +605,7 @@ fn drag_end_chains_flags_after_os_text_move() {
             field: crate::TextEdit::new("hello world"),
             region: crate::RetainedRegion::new(),
             changes: 0,
+            selections: 0,
             drag_ends: 0,
         },
         view,
@@ -648,6 +654,7 @@ fn drag_end_chains_flags_after_os_text_move() {
     };
     assert_eq!(rt.state.field.text, "");
     assert_eq!(rt.state.changes, 1);
+    assert_eq!(rt.state.selections, 1);
     assert_eq!(rt.state.drag_ends, 1);
     assert!(res.ran && !res.retained_only, "on_drag_end must not mask OS text deletion");
 
@@ -667,7 +674,7 @@ fn drag_end_chains_flags_after_os_text_move() {
 }
 
 #[test]
-fn took_tx_and_declining_input_handlers_retract_retained_only() {
+fn tx_took_and_declining_input_handlers_retract_retained_only() {
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -676,11 +683,11 @@ fn took_tx_and_declining_input_handlers_retract_retained_only() {
     probe.live_only();
     probe.local_only();
     probe.retained_only(probe_region.token());
-    assert!(!crate::runtime::input::took_tx(false, &mut probe));
+    assert!(!Tx::took(false, &mut probe));
     assert!(!probe.live_only && !probe.local_only);
     assert!(!probe.cold().is_some_and(|c| c.retained_only));
     probe.retained_only(probe_region.token());
-    assert!(crate::runtime::input::took_tx(true, &mut probe));
+    assert!(Tx::took(true, &mut probe));
     assert!(probe.cold().is_some_and(|c| c.retained_only));
 
     struct State {
@@ -691,6 +698,7 @@ fn took_tx_and_declining_input_handlers_retract_retained_only() {
         menu_bar_calls: usize,
         menu_shortcut_calls: usize,
         inner_key: usize,
+        outer_key_declined: usize,
         outer_key: usize,
         inner_back: usize,
         outer_back: usize,
@@ -726,7 +734,12 @@ fn took_tx_and_declining_input_handlers_retract_retained_only() {
                         tx.retained_only(s.region.token());
                         false
                     })
-                    .on_key(|s: &mut State, _, _| {
+                    .on_key(|s: &mut State, _, tx: &mut Tx| {
+                        s.outer_key_declined += 1;
+                        tx.retained_only(s.region.token());
+                        false
+                    })
+                    .chain_on_key(|s: &mut State, _, _| {
                         s.outer_key += 1;
                         true
                     })
@@ -785,6 +798,7 @@ fn took_tx_and_declining_input_handlers_retract_retained_only() {
             menu_bar_calls: 0,
             menu_shortcut_calls: 0,
             inner_key: 0,
+            outer_key_declined: 0,
             outer_key: 0,
             inner_back: 0,
             outer_back: 0,
@@ -838,7 +852,7 @@ fn took_tx_and_declining_input_handlers_retract_retained_only() {
     let views0 = root_views.get();
     rt.key(down);
     rt.frame(1.0 / 60.0);
-    assert_eq!((rt.state.inner_key, rt.state.outer_key), (1, 1));
+    assert_eq!((rt.state.inner_key, rt.state.outer_key_declined, rt.state.outer_key), (1, 1, 1));
     assert_eq!(root_views.get(), views0 + 1, "declined inner on_key must not suppress root rebuild");
 
     assert!(rt.back_gesture(crate::BackGestureEvent::Committed));

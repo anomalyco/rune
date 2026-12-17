@@ -84,6 +84,7 @@ impl RuntimeCore {
         tx.commit = tx.commit.snap(!animate_layout);
         self.edit.caret_follow = true;
         self.edit.caret_blink.activity();
+        let mut ran_cb = false;
         if let Some(change) = change
             && access(app.states())
                 .is_some_and(|e| before_fp != Some(e.text_fingerprint()))
@@ -92,13 +93,18 @@ impl RuntimeCore {
             if let Some(edit) = access(app.states()) {
                 edit.mark_edited();
             }
+            ran_cb = true;
         }
         let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
         if let Some((after_sel, _has_sel)) = after
             && !before_sel.same_carets(&after_sel)
         {
             if let Some(selection_change) = selection_change {
-                selection_change(app.states(), tx);
+                if ran_cb {
+                    tx.chain_step(|tx| selection_change(app.states(), tx));
+                } else {
+                    selection_change(app.states(), tx);
+                }
             }
             #[cfg(any(target_os = "linux", test))]
             if !secure && _has_sel {
