@@ -157,7 +157,7 @@ impl<S: 'static> App<S> {
         /// })
         /// # ;
         /// ```
-        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_render::layers::register_layer_isolation;
+        on_key_capture(f: fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool) => runtime.on_key_capture; rune_core::render_used::mark_layer_isolation;
     }
 
     app_setters! { @opt
@@ -433,7 +433,7 @@ impl<S: 'static> App<S> {
     pub fn prewarm_effects(mut self, effects: impl Into<crate::PrewarmEffects>) -> Self {
         let effects = effects.into();
         if !effects.is_empty() {
-            rune_render::effect_warm::register_for_effects(effects);
+            mark_prewarm_effects(effects);
         }
         self.prewarm_effects = effects;
         self.prewarm_effects_explicit = true;
@@ -599,6 +599,28 @@ fn apply_family_features_slot(
         map.remove(&key);
     } else {
         map.insert(key, feats);
+    }
+}
+
+/// Sets the `rune_core::render_used` latches matching
+/// `rune_render::effect_warm::register_for_effects` so `effect_warm`, `backdrop_blur`, and
+/// `layers` hooks initialize lazily on first use.
+#[inline]
+fn mark_prewarm_effects(effects: crate::PrewarmEffects) {
+    rune_core::render_used::mark_effect_warm();
+    if effects.contains(crate::PrewarmEffects::BACKDROP_BLUR) {
+        rune_core::render_used::mark_backdrop_blur();
+    }
+    let layer = effects.without(crate::PrewarmEffects::BACKDROP_BLUR);
+    if !layer.is_empty() {
+        let shader_layer = layer
+            .without(crate::PrewarmEffects::ISOLATION)
+            .without(crate::PrewarmEffects::PLUS_LIGHTER);
+        if shader_layer.is_empty() {
+            rune_core::render_used::mark_layer_isolation();
+        } else {
+            rune_core::render_used::mark_layer_effects();
+        }
     }
 }
 
