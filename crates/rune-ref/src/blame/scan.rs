@@ -79,16 +79,56 @@ impl Scene {
         while cursor < end {
             let p = &self.primitives[cursor];
             if !all_finite(p) {
+                let raw_kind = p.params[1];
+                let kind = if raw_kind == 8.0 {
+                    8
+                } else if raw_kind == 9.0 {
+                    9
+                } else {
+                    u32::MAX
+                };
                 push_unsupported(
                     &mut unsupported,
                     &mut total_unsupported,
                     &mut unsupported_truncated,
                     cursor,
                     p,
-                    u32::MAX,
+                    kind,
                     UnsupportedReason::NonFinitePrimitive,
                 );
-                cursor += 1;
+                if kind == 8 {
+                    let close = layer::find_layer_close(&self.primitives, cursor, end);
+                    if close >= end {
+                        push_unsupported(
+                            &mut unsupported,
+                            &mut total_unsupported,
+                            &mut unsupported_truncated,
+                            cursor,
+                            p,
+                            kind,
+                            UnsupportedReason::UnbalancedLayer,
+                        );
+                        break;
+                    }
+                    cursor = close + 1;
+                } else {
+                    if kind == 9 {
+                        if depth == 0 {
+                            push_unsupported(
+                                &mut unsupported,
+                                &mut total_unsupported,
+                                &mut unsupported_truncated,
+                                cursor,
+                                p,
+                                kind,
+                                UnsupportedReason::UnbalancedLayer,
+                            );
+                        } else {
+                            depth -= 1;
+                        }
+                    }
+                    cursor += 1;
+                }
                 continue;
             }
 
@@ -152,21 +192,7 @@ impl Scene {
                     cursor = close + 1;
                     continue;
                 }
-                let clip_radii = if matches!(p.params[3], 3.0 | 5.0) {
-                    p.clip_radii.unwrap_or([0.0; 4])
-                } else {
-                    p.clip_radii.unwrap_or(p.border)
-                };
-                let inline = p.params[3] == 0.0
-                    && p.fill[3] == 1.0
-                    && p.params[0] == 0.0
-                    && p.params[2] == 0.0
-                    && shader::pack_clip_radii(p.clip, clip_radii) == 0
-                    && layer::is_scissor_clip(p.clip, p.fade)
-                    && p.radii[3] == 0.0
-                    && p.turn.is_none();
-
-                if inline {
+                if layer::is_inline_layer(p, false) {
                     if depth >= MAX_LAYER_DEPTH {
                         if inside_scissor {
                             push_unsupported(
@@ -366,6 +392,19 @@ impl Scene {
             }
 
             let col = shader::fragment(p, &self.atlas, [sx, sy]);
+            if !col.iter().all(|v| v.is_finite()) {
+                push_unsupported(
+                    &mut unsupported,
+                    &mut total_unsupported,
+                    &mut unsupported_truncated,
+                    cursor,
+                    p,
+                    kind,
+                    UnsupportedReason::NonFinitePrimitive,
+                );
+                cursor += 1;
+                continue;
+            }
             if col[3] > 0.0 {
                 let dst = decode(resolved_rgba);
                 let blended = std::array::from_fn(|c| col[c] + dst[c] * (1.0 - col[3]));
@@ -399,13 +438,19 @@ impl Scene {
         if depth != 0
             && let Some(last_p) = self.primitives.last()
         {
+            let raw_kind = last_p.params[1];
+            let last_kind = if (0.0..=100.0).contains(&raw_kind) && raw_kind.fract() == 0.0 {
+                raw_kind as u32
+            } else {
+                u32::MAX
+            };
             push_unsupported(
                 &mut unsupported,
                 &mut total_unsupported,
                 &mut unsupported_truncated,
                 self.primitives.len().saturating_sub(1),
                 last_p,
-                last_p.params[1] as u32,
+                last_kind,
                 UnsupportedReason::UnbalancedLayer,
             );
         }

@@ -309,3 +309,381 @@ fn blame_pixel_skips_off_pixel_blurred_and_transformed_layers() {
         UnsupportedReason::TransformedLayer
     );
 }
+
+#[test]
+fn blame_pixel_keeps_inline_depth_synced_on_non_finite_layer_delimiters() {
+    // 1. Non-finite layer open inside a valid inline layer skips its matching close instead of
+    //    letting the inner close pop the outer inline depth.
+    let mut bad_open = layer_open(2, NO_CLIP, 1.0, 0.0);
+    bad_open.fill[0] = f32::NAN;
+    let scene_open = Scene {
+        width: 32,
+        height: 32,
+        clear: [0.0; 4],
+        primitives: vec![
+            layer_open(1, [0.0, 0.0, 32.0, 32.0], 1.0, 0.0),
+            bad_open,
+            rect_prim(3, "skipped_child", [0.0, 0.0, 32.0, 32.0], [1.0, 0.0, 0.0, 1.0]),
+            layer_close(2),
+            rect_prim(4, "after_inner", [0.0, 0.0, 32.0, 32.0], [0.0, 1.0, 0.0, 1.0]),
+            layer_close(1),
+        ],
+        atlas: tiny_atlas(),
+    };
+    let attr = scene_open.blame_pixel(8, 8);
+    assert!(!attr.complete);
+    assert_eq!(attr.unsupported.len(), 1);
+    assert_eq!(attr.unsupported[0].reason, UnsupportedReason::NonFinitePrimitive);
+    assert_eq!(attr.unsupported[0].kind, 8);
+    assert_eq!(attr.total_contributors, 1);
+    assert_eq!(attr.last_contributor.unwrap().node, 4);
+
+    // 2. Non-finite layer close still decrements the open inline depth without UnbalancedLayer.
+    let mut bad_close = layer_close(1);
+    bad_close.rect[0] = f32::NAN;
+    let scene_close = Scene {
+        width: 32,
+        height: 32,
+        clear: [0.0; 4],
+        primitives: vec![
+            layer_open(1, [0.0, 0.0, 16.0, 16.0], 1.0, 0.0),
+            rect_prim(2, "inside", [0.0, 0.0, 16.0, 16.0], [0.2, 0.2, 0.2, 1.0]),
+            bad_close.clone(),
+            rect_prim(3, "outside", [0.0, 0.0, 32.0, 32.0], [0.0, 0.0, 1.0, 1.0]),
+        ],
+        atlas: tiny_atlas(),
+    };
+    let attr_close = scene_close.blame_pixel(8, 8);
+    assert!(!attr_close.complete);
+    assert_eq!(attr_close.unsupported.len(), 1);
+    assert_eq!(attr_close.unsupported[0].reason, UnsupportedReason::NonFinitePrimitive);
+    assert_eq!(attr_close.unsupported[0].kind, 9);
+    assert_eq!(attr_close.total_contributors, 2);
+
+    // 3. Unclosed non-finite layer open records both NonFinitePrimitive and UnbalancedLayer and stops.
+    let mut unclosed_open = layer_open(5, NO_CLIP, 1.0, 0.0);
+    unclosed_open.clip[0] = f32::INFINITY;
+    let scene_unclosed = Scene {
+        width: 16,
+        height: 16,
+        clear: [0.0; 4],
+        primitives: vec![
+            unclosed_open,
+            rect_prim(6, "trailing", [0.0, 0.0, 16.0, 16.0], [1.0; 4]),
+        ],
+        atlas: tiny_atlas(),
+    };
+    let attr_unclosed = scene_unclosed.blame_pixel(4, 4);
+    assert_eq!(attr_unclosed.total_contributors, 0);
+    assert_eq!(attr_unclosed.unsupported.len(), 2);
+    assert_eq!(attr_unclosed.unsupported[0].reason, UnsupportedReason::NonFinitePrimitive);
+    assert_eq!(attr_unclosed.unsupported[0].kind, 8);
+    assert_eq!(attr_unclosed.unsupported[1].reason, UnsupportedReason::UnbalancedLayer);
+    assert_eq!(attr_unclosed.unsupported[1].kind, 8);
+
+    // 4. Stray non-finite layer close at depth 0 records both NonFinitePrimitive and UnbalancedLayer.
+    let scene_stray = Scene {
+        width: 16,
+        height: 16,
+        clear: [0.0; 4],
+        primitives: vec![bad_close],
+        atlas: tiny_atlas(),
+    };
+    let attr_stray = scene_stray.blame_pixel(4, 4);
+    assert_eq!(attr_stray.unsupported.len(), 2);
+    assert_eq!(attr_stray.unsupported[0].reason, UnsupportedReason::NonFinitePrimitive);
+    assert_eq!(attr_stray.unsupported[0].kind, 9);
+    assert_eq!(attr_stray.unsupported[1].reason, UnsupportedReason::UnbalancedLayer);
+    assert_eq!(attr_stray.unsupported[1].kind, 9);
+}
+
+#[test]
+fn blame_pixel_rejects_non_finite_shader_output_and_guards_degenerate_uv() {
+    let make_scene = |primitives| Scene {
+        width: 16,
+        height: 16,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // Dashed border with zero or negative dash/gap returns 0 coverage instead of NaN.
+    for uv in [[0.0, 0.0, 0.0, 0.0], [-2.0, 4.0, 0.0, 0.0], [4.0, -2.0, 0.0, 0.0]] {
+        let mut dashed = rect_prim(1, "dash", [0.0, 0.0, 16.0, 16.0], [1.0; 4]);
+        dashed.border = [1.0; 4];
+        dashed.params = [4.0, 10.0, 0.0, 1.0];
+        dashed.uv = uv;
+        let attr = make_scene(vec![dashed]).blame_pixel(1, 1);
+        assert!(attr.complete);
+        assert_eq!(attr.total_contributors, 0);
+    }
+
+    // Radial gradient with uv[2] > 0 and uv[3] <= 0 returns transparent instead of dividing by <= 0.
+    for uv in [[8.5, 8.5, 4.0, 0.0], [8.5, 8.5, 4.0, -2.0]] {
+        let mut radial = rect_prim(2, "radial", [0.0, 0.0, 16.0, 16.0], [1.0; 4]);
+        radial.border = [1.0; 4];
+        radial.params = [0.0, 11.0, 0.0, 1.0];
+        radial.uv = uv;
+        let attr = make_scene(vec![radial]).blame_pixel(8, 8);
+        assert!(attr.complete);
+        assert_eq!(attr.total_contributors, 0);
+    }
+
+    // Shadow cutout hole requires both uv[2] > 0 and uv[3] > 0.
+    let mut base_shadow = rect_prim(3, "shadow", [0.0, 0.0, 16.0, 16.0], [0.5, 0.5, 0.5, 1.0]);
+    base_shadow.params = [0.0, 1.0, 2.0, 0.0];
+    let expected = make_scene(vec![base_shadow.clone()]).blame_pixel(8, 8);
+    assert_eq!(expected.total_contributors, 1);
+    for uv in [[2.0, 2.0, 8.0, 0.0], [2.0, 2.0, 8.0, -4.0]] {
+        let mut shadow = base_shadow.clone();
+        shadow.uv = uv;
+        let attr = make_scene(vec![shadow]).blame_pixel(8, 8);
+        assert!(attr.complete);
+        assert_eq!(attr.resolved_rgba, expected.resolved_rgba);
+        assert_eq!(attr.contributors[0].premul_rgba, expected.contributors[0].premul_rgba);
+    }
+
+    // Finite inputs that overflow shader output to +Inf are recorded as NonFinitePrimitive
+    // instead of poisoning contributor JSON with non-finite floats.
+    let mut overflow = rect_prim(4, "overflow", [0.0, 0.0, 16.0, 16.0], [f32::MAX, 0.0, 0.0, 1.0]);
+    overflow.border = [f32::MAX, 0.0, 0.0, 0.0];
+    overflow.params = [16.0, 0.0, 0.0, 1.0];
+    let attr = make_scene(vec![overflow]).blame_pixel(8, 8);
+    assert!(!attr.complete);
+    assert_eq!(attr.total_contributors, 0);
+    assert!(attr.contributors.is_empty());
+    assert_eq!(attr.unsupported.len(), 1);
+    assert_eq!(attr.unsupported[0].reason, UnsupportedReason::NonFinitePrimitive);
+    assert_eq!(attr.unsupported[0].kind, 0);
+    let encoded = crate::json::to_string(&attr).expect("attribution JSON must serialize");
+    assert!(!encoded.contains("NaN") && !encoded.contains("Infinity"));
+    assert!(rune_json::parse(&encoded).is_ok());
+
+    // Atlas::load uses checked arithmetic and out-of-range glyph UVs stay silent.
+    let huge_atlas = Atlas {
+        width: u32::MAX,
+        height: u32::MAX,
+        data: vec![255],
+    };
+    assert_eq!(huge_atlas.load(0, 0), 1.0);
+    assert_eq!(huge_atlas.load(-1, 0), 0.0);
+    assert_eq!(huge_atlas.load(i32::MAX, i32::MAX), 0.0);
+    let mut glyph = rect_prim(5, "glyph", [0.0, 0.0, 8.0, 8.0], [1.0; 4]);
+    glyph.params = [0.0, 2.0, 0.0, 1.0];
+    glyph.uv = [3e9, 3e9, 4.0, 4.0];
+    let glyph_attr = make_scene(vec![glyph]).blame_pixel(2, 2);
+    assert!(glyph_attr.complete);
+    assert_eq!(glyph_attr.total_contributors, 0);
+}
+
+#[test]
+fn blame_pixel_tracks_off_viewport_blurred_layer_growth_and_huge_target_edges() {
+    // Off-viewport shadow grows by 1 + 3 * 5 = 16 px (right edge -20 -> -4), then the layer
+    // blur pad (1 + 3 * 2 = 7 px) reaches x = 3.0, covering pixel (1, 20) (center 1.5).
+    let mut shadow = rect_prim(11, "offscreen_shadow", [-30.0, 10.0, 10.0, 20.0], [1.0; 4]);
+    shadow.params = [0.0, 1.0, 5.0, 0.0];
+    let blur_scene = Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives: vec![layer_open(10, NO_CLIP, 1.0, 2.0), shadow, layer_close(10)],
+        atlas: tiny_atlas(),
+    };
+    let hit = blur_scene.blame_pixel(1, 20);
+    assert!(!hit.complete);
+    assert_eq!(hit.unsupported.len(), 1);
+    assert_eq!(hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+    assert!(blur_scene.blame_pixel(20, 20).complete);
+
+    // Nested layer delimiters (kinds 8 and 9) and empty-clipped children do not trigger a hit.
+    let mut clipped_empty = rect_prim(22, "empty", [0.0, 0.0, 10.0, 10.0], [1.0; 4]);
+    clipped_empty.clip = [0.0; 4];
+    let empty_blur = Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives: vec![
+            layer_open(20, NO_CLIP, 1.0, 2.0),
+            layer_open(21, NO_CLIP, 1.0, 0.0),
+            layer_close(21),
+            clipped_empty,
+            layer_close(20),
+        ],
+        atlas: tiny_atlas(),
+    };
+    assert!(empty_blur.blame_pixel(1, 1).complete);
+
+    // Visible affine layer beyond i32::MAX still projects via exact f32 target_edges.
+    let mut affine_open = layer_open(30, NO_CLIP, 1.0, 0.0);
+    affine_open.params[3] = 3.0;
+    affine_open.border = [1e-8, 0.0, 0.0, 1.0];
+    let mut far_child = rect_prim(31, "far_child", [3_000_000_000.0, 10.0, 200_000_000.0, 20.0], [1.0; 4]);
+    far_child.clip = [-4e9, -4e9, 4e9, 4e9];
+    let affine_scene = Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives: vec![affine_open, far_child, layer_close(30)],
+        atlas: tiny_atlas(),
+    };
+    let affine_hit = affine_scene.blame_pixel(31, 20);
+    assert!(!affine_hit.complete);
+    assert_eq!(affine_hit.unsupported.len(), 1);
+    assert_eq!(affine_hit.unsupported[0].reason, UnsupportedReason::TransformedLayer);
+    assert!(affine_scene.blame_pixel(21, 20).complete);
+}
+
+#[test]
+fn blame_pixel_off_viewport_blur_respects_nested_layer_clips() {
+    let make_scene = |primitives| Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // A visible rect inside a completely clipped nested layer must not trigger a false LayerBlur.
+    let empty_nested = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [0.0; 4], 1.0, 0.0),
+        rect_prim(3, "hidden", [0.0, 0.0, 32.0, 32.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(empty_nested.blame_pixel(10, 10).complete);
+
+    // Disjoint nested clips yield an empty intersection and skip the inner rect.
+    let disjoint = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        layer_open(3, [-10.0, -10.0, 10.0, 10.0], 1.0, 0.0),
+        rect_prim(4, "disjoint", [-5.0, 10.0, 10.0, 10.0], [1.0; 4]),
+        layer_close(3),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(disjoint.blame_pixel(1, 15).complete);
+
+    // Partial nested clip trims the child away from the viewport; popping restores the outer
+    // clip so a subsequent off-viewport sibling within blur reach (pad = 7) still flags LayerBlur.
+    let partial = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        rect_prim(3, "trimmed", [-60.0, -60.0, 58.0, 80.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(partial.blame_pixel(1, 10).complete);
+
+    let with_sibling = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        rect_prim(3, "trimmed", [-60.0, -60.0, 58.0, 80.0], [1.0; 4]),
+        layer_close(2),
+        rect_prim(4, "sibling", [-4.0, 10.0, 2.0, 20.0], [1.0; 4]),
+        layer_close(1),
+    ]);
+    let sib_hit = with_sibling.blame_pixel(1, 20);
+    assert!(!sib_hit.complete);
+    assert_eq!(sib_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+
+    // Nested transformed layer with a finite parent-space clip is bounded conservatively by that
+    // clip rather than intersecting its local-space child with the parent-space clip.
+    let mut rotated = layer_open(2, [-10.0, 0.0, 0.0, 40.0], 1.0, 0.0);
+    rotated.turn = Some([std::f32::consts::FRAC_PI_2, -10.0, 20.0]);
+    let nested_rot = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        rotated,
+        rect_prim(3, "local_child", [-20.0, 10.0, 10.0, 10.0], [1.0; 4]),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    let rot_hit = nested_rot.blame_pixel(1, 15);
+    assert!(!rot_hit.complete);
+    assert_eq!(rot_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+    assert!(nested_rot.blame_pixel(40, 15).complete);
+}
+
+#[test]
+fn blame_pixel_off_viewport_blur_skips_non_finite_nested_layers() {
+    let make_scene = |primitives| Scene {
+        width: 64,
+        height: 64,
+        clear: [0.0; 4],
+        primitives,
+        atlas: tiny_atlas(),
+    };
+
+    // Non-finite nested layer open is skipped together with its subtree (no false LayerBlur).
+    for mutate in [0usize, 1] {
+        let mut bad_open = layer_open(2, NO_CLIP, 1.0, 0.0);
+        if mutate == 0 {
+            bad_open.fill[0] = f32::NAN;
+        } else {
+            bad_open.clip[0] = f32::NAN;
+        }
+        let scene = make_scene(vec![
+            layer_open(1, NO_CLIP, 1.0, 2.0),
+            bad_open,
+            rect_prim(3, "inside_bad", [0.0, 0.0, 32.0, 32.0], [1.0; 4]),
+            layer_close(2),
+            layer_close(1),
+        ]);
+        assert!(scene.blame_pixel(10, 10).complete, "mutate={mutate}");
+    }
+
+    // Non-finite leaf inside an empty-clipped nested layer is skipped with its enclosing layer.
+    let bad_leaf = rect_prim(3, "nan_leaf", [f32::NAN, 0.0, 10.0, 10.0], [1.0; 4]);
+    let clipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [0.0; 4], 1.0, 0.0),
+        bad_leaf.clone(),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(clipped_bad.blame_pixel(10, 10).complete);
+
+    // Non-finite leaf inside a far finite nested clip stays bounded by that clip.
+    let far_clipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_leaf.clone(),
+        layer_close(2),
+        layer_close(1),
+    ]);
+    assert!(far_clipped_bad.blame_pixel(10, 10).complete);
+
+    // Reachable unclipped non-finite leaf conservatively reports LayerBlur.
+    let unclipped_bad = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        bad_leaf,
+        layer_close(1),
+    ]);
+    let hit = unclipped_bad.blame_pixel(10, 10);
+    assert!(!hit.complete);
+    assert_eq!(hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+
+    // Non-finite nested close still pops the enclosing clip without falsely flagging empty scopes,
+    // and leaves a subsequent reachable sibling able to flag LayerBlur.
+    let mut bad_close = layer_close(2);
+    bad_close.rect[0] = f32::NAN;
+    let close_only = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_close.clone(),
+        layer_close(1),
+    ]);
+    assert!(close_only.blame_pixel(1, 20).complete);
+
+    let close_then_sibling = make_scene(vec![
+        layer_open(1, NO_CLIP, 1.0, 2.0),
+        layer_open(2, [-100.0, -100.0, -50.0, -50.0], 1.0, 0.0),
+        bad_close,
+        rect_prim(4, "sibling", [-4.0, 10.0, 2.0, 20.0], [1.0; 4]),
+        layer_close(1),
+    ]);
+    let sib_hit = close_then_sibling.blame_pixel(1, 20);
+    assert!(!sib_hit.complete);
+    assert_eq!(sib_hit.unsupported[0].reason, UnsupportedReason::LayerBlur);
+}
