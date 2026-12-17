@@ -57,6 +57,74 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
     ((sr_base ^ gb_xor) == new_base).then_some((true, gb_xor))
 }
 
+/// Canonical equality for inherited `(rigid_gliding, rigid_corr)` (matches `f32_same` and
+/// `inh::rigid_glide_mask`, treating `-0.0` and `+0.0` as equal while preserving `NaN` bits).
+#[inline(always)]
+#[doc(hidden)] pub fn rigid_glide_eq(
+    old_gliding: [bool; 2],
+    old_corr: [f32; 2],
+    new_gliding: [bool; 2],
+    new_corr: [f32; 2],
+) -> bool {
+    old_gliding == new_gliding
+        && f32_same(old_corr[0], new_corr[0])
+        && f32_same(old_corr[1], new_corr[1])
+}
+
+/// Verifies `sr_base` matches `new_base` for a `ShiftMode::Offscreen` candidate, first trying the
+/// exact `match_growth_bottom_base` check (so unchanged `apply_row_pose` glide overrides stay
+/// matched without comparing against the parent) and otherwise accepting an XOR transition of
+/// `(rigid_gliding, rigid_corr)`.
+/// Returns `(growth_bottom_changed, rigid_glide_changed, combined_base_xor)`.
+#[inline(always)]
+#[doc(hidden)] pub fn match_offscreen_shift_base(
+    sr_base: u64,
+    new_base: u64,
+    old_gb: Option<f32>,
+    new_gb: Option<f32>,
+    old_rigid: ([bool; 2], [f32; 2]),
+    new_rigid: ([bool; 2], [f32; 2]),
+) -> Option<(bool, bool, u64)> {
+    if let Some((gb_changed, gb_xor)) = match_growth_bottom_base(sr_base, new_base, old_gb, new_gb) {
+        return Some((gb_changed, false, gb_xor));
+    }
+    if rigid_glide_eq(old_rigid.0, old_rigid.1, new_rigid.0, new_rigid.1) {
+        return None;
+    }
+    let gb_changed = !opt_f32_bits_eq(old_gb, new_gb);
+    let gb_xor = if gb_changed { mix_growth_bottom(old_gb) ^ mix_growth_bottom(new_gb) } else { 0 };
+    let rigid_xor = crate::runtime::paint::inh::rigid_glide_mask(old_rigid.0, old_rigid.1)
+        ^ crate::runtime::paint::inh::rigid_glide_mask(new_rigid.0, new_rigid.1);
+    if rigid_xor == 0 {
+        return None;
+    }
+    let base_xor = gb_xor ^ rigid_xor;
+    ((sr_base ^ base_xor) == new_base).then_some((gb_changed, true, base_xor))
+}
+
+/// True when an offscreen subtree inherits `(rigid_gliding, rigid_corr)` directly from its parent
+/// on both frames without containment resets, non-uniform scroll children, or scaled snap layers.
+#[inline(always)]
+#[doc(hidden)] pub fn offscreen_rigid_transition_ok(
+    sr: ShiftRec,
+    cur_parent_cold: &InhCold,
+    old_entering_cold: &InhCold,
+    old_cold: &InhCold,
+    pcold: &InhCold,
+) -> bool {
+    sr.contain == 0
+        && (sr.flags & super::HAS_NON_UNIFORM_SCROLL_CHILD) == 0
+        && pcold.snap_layer == 0
+        && old_entering_cold.snap_layer == 0
+        && old_cold.snap_layer == 0
+        && pcold.rigid_corr[0].is_finite()
+        && pcold.rigid_corr[1].is_finite()
+        && old_cold.rigid_corr[0].is_finite()
+        && old_cold.rigid_corr[1].is_finite()
+        && rigid_glide_eq(cur_parent_cold.rigid_gliding, cur_parent_cold.rigid_corr, pcold.rigid_gliding, pcold.rigid_corr)
+        && rigid_glide_eq(old_entering_cold.rigid_gliding, old_entering_cold.rigid_corr, old_cold.rigid_gliding, old_cold.rigid_corr)
+}
+
 /// True when both `old_gb` and `new_gb` sit strictly below `sr.bounds[3]` (old and shifted)
 /// with a `2.0 px` safety margin, so no `growth_card` inside `sr` clamps on either frame.
 #[inline(always)]
