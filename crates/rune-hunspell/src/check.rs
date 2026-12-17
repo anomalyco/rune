@@ -416,6 +416,8 @@ impl Dictionary {
         stem: &mut String,
         budget: &mut usize,
     ) -> CheckHit {
+        let conds = &self.aff.conditions;
+        let strip_ok = |strip: &str, has_rem: bool| self.aff.fullstrip || strip.is_empty() || has_rem;
         let (p_pri, p_emp) = self.aff.prefixes.candidates(Self::edge_byte(word, true));
         for &pfx in p_pri.iter().chain(p_emp.iter()) {
             if !pfx.cross {
@@ -425,9 +427,11 @@ impl Dictionary {
             if opts.for_suggest && self.aff.is_nosuggest(p_cont) {
                 continue;
             }
-            if !self.strip_rule(word, pfx, true, false, mid) {
-                continue;
-            }
+            let Some(after_p) = word.strip_prefix(self.aff.rule_add(pfx)) else { continue };
+            let pfx_strip = self.aff.rule_strip(pfx);
+            mid.clear();
+            mid.push_str(pfx_strip);
+            mid.push_str(after_p);
             let p_cf = self.aff.is_circumfix(p_cont);
             let p_need = self.aff.is_needaffix(p_cont);
             let (s_pri, s_emp) = self.aff.suffixes.candidates(Self::edge_byte(mid, false));
@@ -447,11 +451,25 @@ impl Dictionary {
                 if opts.for_suggest && self.aff.is_nosuggest(s_cont) {
                     continue;
                 }
-                if !self.strip_rule(mid, sfx, false, true, stem) {
-                    continue;
-                }
-                let p_outer = !p_need && self.aff.conditions.matches_prefix(pfx.cond, mid);
-                let s_outer = !s_need && self.aff.conditions.matches_prefix(pfx.cond, stem);
+                let sfx_add = self.aff.rule_add(sfx);
+                let Some(core) = mid.strip_suffix(sfx_add) else { continue };
+                let sfx_strip = self.aff.rule_strip(sfx);
+                stem.clear();
+                stem.push_str(core);
+                stem.push_str(sfx_strip);
+                let p_outer = !p_need
+                    && strip_ok(sfx_strip, !core.is_empty())
+                    && strip_ok(pfx_strip, !after_p.is_empty())
+                    && conds.matches_suffix_parts(sfx.cond, core, sfx_strip)
+                    && conds.matches_prefix(pfx.cond, mid);
+                let s_outer = !s_need
+                    && stem.starts_with(pfx_strip)
+                    && strip_ok(pfx_strip, stem.len() > pfx_strip.len())
+                    && conds.matches_prefix(pfx.cond, stem)
+                    && word.strip_suffix(sfx_add).is_some_and(|before_s| {
+                        strip_ok(sfx_strip, !before_s.is_empty())
+                            && conds.matches_suffix_parts(sfx.cond, before_s, sfx_strip)
+                    });
                 if !p_outer && !s_outer {
                     continue;
                 }

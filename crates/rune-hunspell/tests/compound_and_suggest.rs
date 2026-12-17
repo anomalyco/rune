@@ -398,3 +398,138 @@ SFX B 0 bb/LX .
     let big = Dictionary::new(&big_aff, &big_dic).expect("big ngram dict");
     assert!(suggest(&big, "alhpa99xx").len() <= MAX_SUGGESTIONS);
 }
+
+#[test]
+fn twofold_pfx_sfx_validates_outer_conditions_and_fullstrip_per_derivation_order() {
+    let cond_aff = "\
+NEEDAFFIX !
+PFX P Y 1
+PFX P 0 un .
+SFX S Y 1
+SFX S 0 s na
+PFX Q Y 1
+PFX Q x u/T .
+PFX R Y 1
+PFX R y w/! .
+SFX T Y 1
+SFX T 0 s xa
+SFX U Y 1
+SFX U 0 s ya
+PFX O Y 1
+PFX O z m .
+SFX Z Y 1
+SFX Z 0 s za
+PFX V Y 1
+PFX V 0 v ay
+PFX K Y 1
+PFX K 0 k/W ay
+SFX W Y 1
+SFX W x y .
+";
+    let cond_dic = "6\na/PS\nxa/Q\nya/RU\nza/OZ\nax/VW\nax/K\n";
+    let cond = Dictionary::new(cond_aff, cond_dic).expect("parse 2-fold condition dict");
+
+    // Outer `SFX` condition satisfied only after inner `PFX` supplies `n` (`a -> una -> unas`).
+    assert!(cond.check("unas"));
+    assert!(!cond.check("as"));
+    // Inner `PFX` invalidates outer `SFX` condition when `s_outer` is forced (no `p_outer` path).
+    assert!(!cond.check("uas"));
+    assert!(!cond.check("was"));
+    // `p_outer` still validates `SFX` on the stem first (`za -> zas -> mas`).
+    assert!(cond.check("mas"));
+    // Outer `PFX` condition satisfied only after inner `SFX` (`ax -> ay -> vay`), not `s_outer`.
+    assert!(cond.check("vay"));
+    assert!(!cond.check("kay"));
+
+    let fs_aff = "\
+PFX A Y 1
+PFX A 0 re .
+SFX B Y 1
+SFX B a y ea
+SFX C Y 1
+SFX C c z/A .
+PFX D Y 1
+PFX D a zo .
+SFX E Y 1
+SFX E b 0 .
+PFX F Y 1
+PFX F d p/G .
+PFX H Y 1
+PFX H e r .
+SFX G Y 1
+SFX G 0 q .
+PFX M Y 1
+PFX M b mb/N .
+SFX N Y 1
+SFX N zz b .
+";
+    let fs_dic = "6\na/AB\nc/C\nab/DE\nd/F\ne/HG\nzz/M\n";
+    let no_full = Dictionary::new(fs_aff, fs_dic).expect("parse no-fullstrip dict");
+    let with_full =
+        Dictionary::new(&format!("FULLSTRIP\n{fs_aff}"), fs_dic).expect("parse fullstrip dict");
+
+    // `s_outer` avoids full-stripping `a` and checks `sfx.cond` (`ea`) on `re + a = rea`.
+    assert!(no_full.check("rey"));
+    assert!(!no_full.check("y"));
+    // `p_outer`-only `c -> z -> rez` full-strips `c` and requires `FULLSTRIP`.
+    assert!(!no_full.check("rez"));
+    assert!(with_full.check("rez"));
+    // `ab -> zob -> zo` stays valid via `s_outer` even though stripping `D` leaves an empty tail.
+    assert!(no_full.check("zo"));
+    assert!(with_full.check("zo"));
+    // `s_outer`-only `d -> p -> pq` full-strips `d` and requires `FULLSTRIP`; `p_outer` passes.
+    assert!(!no_full.check("pq"));
+    assert!(with_full.check("pq"));
+    assert!(no_full.check("rq"));
+    // Overlapping `pfx_add` (`mb`) and `sfx_add` (`b`) must not fabricate `s_outer` on `zz`.
+    assert!(!no_full.check("mb"));
+    assert!(!with_full.check("mb"));
+}
+
+#[test]
+fn ignore_chars_in_affix_conditions_match_before_and_after_ignore_directive() {
+    let rules = "\
+SFX S Y 1
+SFX S 0 s e\u{00AD}
+SFX T Y 1
+SFX T 0 s \u{00AD}\u{064E}
+SFX C Y 1
+SFX C 0 s [a\u{00AD}]
+SFX E Y 1
+SFX E 0 s [\u{00AD}\u{064E}]
+SFX N Y 1
+SFX N 0 s [^\u{00AD}]
+SFX Q Y 1
+SFX Q 0 s a[^\u{00AD}]
+SFX M Y 1
+SFX M 0 s [^\u{00AD}a]
+PFX P Y 1
+PFX P 0 un \u{064E}k\u{00AD}
+";
+    let dic = "14\ncafe\u{00AD}/S\ncar/S\ncat/T\nbeta/C\nbetb/C\ndog/E\nbird/N\npa/Q\npax/Q\na/Q\nla/M\nlb/M\nkind/P\nbind/P\n";
+
+    for aff in [
+        format!("SET UTF-8\nIGNORE \u{00AD}\u{064E}\n{rules}"),
+        format!("SET UTF-8\n{rules}IGNORE \u{00AD}\u{064E}\n"),
+    ] {
+        let dict = Dictionary::new(&aff, dic).expect("parse IGNORE condition dict");
+        assert!(dict.check("cafes"));
+        assert!(dict.check("caf\u{00AD}e\u{064E}s"));
+        assert!(!dict.check("cars"));
+        assert!(dict.check("cats"));
+        assert!(dict.check("ca\u{064E}ts"));
+        assert!(dict.check("betas"));
+        assert!(!dict.check("betbs"));
+        assert!(!dict.check("dogs"));
+        assert!(!dict.check("dog\u{00AD}s"));
+        assert!(dict.check("birds"));
+        assert!(!dict.check("pas"));
+        assert!(dict.check("paxs"));
+        assert!(!dict.check("as"));
+        assert!(!dict.check("las"));
+        assert!(dict.check("lbs"));
+        assert!(dict.check("unkind"));
+        assert!(dict.check("un\u{00AD}k\u{064E}ind"));
+        assert!(!dict.check("unbind"));
+    }
+}
