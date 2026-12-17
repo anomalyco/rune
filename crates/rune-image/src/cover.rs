@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bounded raster image decoding to upright, center-cropped (`object-fit: cover`) square
 //! straight-alpha sRGB RGBA8 pixels.
 
@@ -24,6 +25,25 @@ use crate::{ColorGamut, ImageError, ImageLimits};
 #[inline(never)]
 fn over_budget() -> ImageError {
     ImageError("image exceeds pixel budget".into())
+}
+
+#[cfg(feature = "png")]
+#[inline]
+fn convert_rgb_gamut_to_srgb_in_place(gamut: ColorGamut, rgb: &mut [u8]) {
+    match gamut {
+        ColorGamut::Srgb => {}
+        ColorGamut::DisplayP3 => mips::convert_rgb_p3_to_srgb(rgb),
+        ColorGamut::Bt2020 => mips::convert_rgb_bt2020_to_srgb(rgb),
+    }
+}
+
+#[inline]
+fn convert_rgba_gamut_to_srgb_in_place(gamut: ColorGamut, rgba: &mut [u8]) {
+    match gamut {
+        ColorGamut::Srgb => {}
+        ColorGamut::DisplayP3 => mips::convert_straight_p3_to_srgb(rgba),
+        ColorGamut::Bt2020 => mips::convert_straight_bt2020_to_srgb(rgba),
+    }
 }
 
 /// Decodes a raster image to an upright, center-cropped (`object-fit: cover`) `px × px` square
@@ -222,7 +242,10 @@ fn sensor_center_crop_origin(
 
 /// Row-streamed pre-scaled decode for large non-interlaced PNGs, cropping the exact centered
 /// sensor square `(sx0, sy0, s, s)` directly into `RowDownsampler` (`s × s -> px × px`) while
-/// staying within `limits.max_source_*` and applying pre- or post-IDAT `eXIf` orientation.
+/// staying within `limits.max_source_*`, converting ICC and wide-gamut (`DisplayP3`/`Bt2020`)
+/// scanlines to clamped sRGB before downsampling, validating pre-/post-IDAT `eXIf` chunk framing,
+/// and draining trailing scanlines through `dh` so the full `IDAT` stream and zlib trailer are
+/// verified.
 ///
 /// 16-bit PNG samples are rounded to 8 bits via `(v + 128) / 257` (nearest-integer PNG spec
 /// scaling, matching still PNG decode) rather than truncated to the high byte.
@@ -290,14 +313,18 @@ fn decode_png_for_cover(
         return scaled::ScaledDecodeOutcome::Decoded(Err(over_budget()));
     }
 
-    let cicp = reader.info().cicp.and_then(|c| {
-        icc::cicp_gamut(
-            c.color_primaries,
-            c.transfer_characteristics,
-            c.matrix_coefficients,
-            c.video_full_range,
-        )
-    });
+    let cicp = reader
+        .info()
+        .cicp
+        .and_then(|c| {
+            icc::cicp_gamut(
+                c.color_primaries,
+                c.transfer_characteristics,
+                c.matrix_coefficients,
+                c.video_full_range,
+            )
+        })
+        .or_else(|| icc::png_cicp_gamut(bytes));
     let (gamut, rgb_icc, rgba_icc) = if opaque {
         match icc::classify_rgb(reader.info().icc_profile(), cicp) {
             icc::RgbColorAction::Keep(gamut) => (gamut, None, None),
@@ -310,7 +337,9 @@ fn decode_png_for_cover(
         }
     };
 
-    let orientation = scaled::png_exif_orientation(bytes);
+    let Some(orientation) = scaled::png_exif_orientation_checked(bytes) else {
+        return scaled::ScaledDecodeOutcome::Fallback;
+    };
     let (sx0, sy0) = sensor_center_crop_origin(dw, dh, orientation);
 
     let mut downsampler = match scaled::RowDownsampler::new(s, s, px, px, opaque) {
@@ -325,7 +354,8 @@ fn decode_png_for_cover(
 
     let sx0_u = sx0 as usize;
     let s_u = s as usize;
-    for row_idx in 0..(sy0 + s) {
+    let sy1 = sy0 + s;
+    for row_idx in 0..dh {
         let read_res = if opaque {
             reader.next_row_rgb8(&mut row_buf)
         } else {
@@ -340,18 +370,22 @@ fn decode_png_for_cover(
             }
             Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(map_err(e))),
         }
-        if row_idx < sy0 {
+        if row_idx < sy0 || row_idx >= sy1 {
             continue;
         }
         let slice = &mut row_buf[sx0_u * bpp..(sx0_u + s_u) * bpp];
         let push_res = if opaque {
             if let Some(t) = &rgb_icc {
                 t.apply_rgb(slice);
+            } else {
+                convert_rgb_gamut_to_srgb_in_place(gamut, slice);
             }
             downsampler.push_rgb_row(slice)
         } else {
             if let Some(t) = &rgba_icc {
                 t.apply_rgba(slice);
+            } else {
+                convert_rgba_gamut_to_srgb_in_place(gamut, slice);
             }
             downsampler.push_rgba_row(slice)
         };
@@ -368,7 +402,7 @@ fn decode_png_for_cover(
         Ok(v) => v,
         Err(e) => return scaled::ScaledDecodeOutcome::Decoded(Err(e)),
     };
-    scaled::ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, gamut)))
+    scaled::ScaledDecodeOutcome::Decoded(Ok((w, h, rgba, ColorGamut::Srgb)))
 }
 
 /// Center-crops upright `(w, h)` straight-alpha RGBA8 pixels to `s × s`, converts wide gamuts to
@@ -382,11 +416,7 @@ fn finish_cover(
     limits: ImageLimits,
 ) -> Result<Vec<u8>, ImageError> {
     let (s, mut crop) = center_crop_square(w, h, rgba)?;
-    match gamut {
-        ColorGamut::Srgb => {}
-        ColorGamut::DisplayP3 => mips::convert_straight_p3_to_srgb(&mut crop),
-        ColorGamut::Bt2020 => mips::convert_straight_bt2020_to_srgb(&mut crop),
-    }
+    convert_rgba_gamut_to_srgb_in_place(gamut, &mut crop);
     if s == px {
         Ok(crop)
     } else if s > px {
