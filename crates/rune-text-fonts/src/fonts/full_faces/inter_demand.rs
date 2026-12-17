@@ -282,10 +282,6 @@ impl FontState {
     }
 }
 
-#[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
-    any(test, feature = "test-hooks"),
-))]
 /// Exact inclusive Unicode ranges from `first='...'` in `scripts/web-fonts.sh`, matching the
 /// three bundled `assets/web/first/Inter-{Regular,Medium,SemiBold}.ttf` faces (the same three
 /// weights shipped in `FILES`, subset with `--layout-features='*'`).
@@ -337,9 +333,6 @@ fn is_embedded_inter_first_char(c: char) -> bool {
 ))]
 #[inline]
 fn run_needs_full_inter(text: &str, range: Range<usize>) -> bool {
-    if range.is_empty() {
-        return false;
-    }
     let Some(slice) = text.get(range) else {
         return true;
     };
@@ -349,6 +342,10 @@ fn run_needs_full_inter(text: &str, range: Range<usize>) -> bool {
     slice.chars().any(|c| !is_embedded_inter_first_char(c))
 }
 
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-sans"),
+    any(test, feature = "test-hooks"),
+))]
 fn css_list_names_inter(list: &str) -> bool {
     list.trim().eq_ignore_ascii_case("Inter")
         || crate::fonts::css::FontFamilyName::parse_css_list(list)
@@ -396,7 +393,9 @@ mod tests {
         let covered = "Hello\n\r\tcafé Ω Привет € → ⌘ \u{FFFD}";
         assert!(!run_needs_full_inter(covered, 0..covered.len()));
         assert!(!run_needs_full_inter(covered, 0..0));
-        assert!(!run_needs_full_inter(covered, usize::MAX..0));
+        assert!(!run_needs_full_inter("abc", 0..0));
+        assert!(run_needs_full_inter("é", 1..1));
+        assert!(run_needs_full_inter("abc", 99..99));
         assert!(run_needs_full_inter("abc", 0..99));
         assert!(run_needs_full_inter("a\x0bb", 0..3));
         assert!(run_needs_full_inter("a\x0cb", 0..3));
