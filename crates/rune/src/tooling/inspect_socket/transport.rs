@@ -87,7 +87,7 @@ mod native {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    use serde_json::Value;
+    use rune_json::Value;
 
     use super::super::check_launch_support;
     use super::super::protocol::{ERR_SHUTDOWN, ParsedRequest, error_response, ok_response};
@@ -319,9 +319,10 @@ mod native {
         value: &Value,
         buf: &mut Vec<u8>,
     ) -> std::io::Result<()> {
+        use std::io::Write as _;
+
         buf.clear();
-        serde_json::to_writer(&mut *buf, value)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        write!(buf, "{value}")?;
         buf.push(b'\n');
         writer.write_all(buf)?;
         let res = writer.flush();

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::rewind::capture::PrivacyPolicy;
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
@@ -463,9 +463,9 @@ impl MobileInspectBridge {
                 let result = host.with_rt(&key, |rt| {
                     let revision = rt.commit_generation();
                     state.semantic.observe(rt, &PrivacyPolicy::Strict);
-                    let tree = tree_json_core(rt, rt.clock);
+                    let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(Value::Null);
                     json!({
-                        "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree,
+                        "frame": frame, "revision": revision, "window": &key, "idle": idle, "tree": tree,
                     })
                 });
                 match result {

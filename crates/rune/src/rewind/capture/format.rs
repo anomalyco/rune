@@ -4,7 +4,7 @@
 //! All header counts and payload sizes are validated against hard upper bounds AND against
 //! `payload_len` before allocating payload buffers or decoding arrays.
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 use super::decode::decode_runecap_payload;
 use super::{
@@ -190,38 +190,40 @@ pub(super) const fn semantic_flags_bits(f: &SemanticFlags) -> u32 {
 }
 
 pub(crate) fn semantic_node_to_json(n: &SemanticNode) -> Value {
-    let mut obj = Map::new();
-    obj.insert("id".into(), json!(n.id));
+    let mut obj = Vec::with_capacity(7);
+    obj.push(("id".into(), json!(n.id)));
     if let Some(p) = n.parent {
-        obj.insert("p".into(), json!(p));
+        obj.push(("p".into(), json!(p)));
     }
-    obj.insert("role".into(), json!(n.role));
+    obj.push(("role".into(), json!(&n.role)));
     if let Some(name) = &n.static_name {
-        obj.insert("name".into(), json!(name));
+        obj.push(("name".into(), json!(name)));
     }
-    obj.insert("r".into(), json!(n.rect_q));
-    obj.insert("o".into(), json!(n.opacity_q));
-    obj.insert("f".into(), flags_to_json(&n.flags));
+    obj.push(("r".into(), json!(n.rect_q)));
+    obj.push(("o".into(), json!(n.opacity_q)));
+    obj.push(("f".into(), flags_to_json(&n.flags)));
     Value::Object(obj)
 }
 
 fn flags_to_json(f: &SemanticFlags) -> Value {
-    let mut obj = Map::new();
-    obj.insert("b".into(), json!(semantic_flags_bits(f)));
+    let mut obj = Vec::with_capacity(3);
+    obj.push(("b".into(), json!(semantic_flags_bits(f))));
     if let Some(exp) = f.expanded {
-        obj.insert("exp".into(), json!(exp));
+        obj.push(("exp".into(), json!(exp)));
     }
     if let Some(lvl) = f.level {
-        obj.insert("lvl".into(), json!(lvl));
+        obj.push(("lvl".into(), json!(lvl)));
     }
     Value::Object(obj)
 }
 
-pub(crate) fn semantic_snapshot_to_json(s: &SemanticSnapshot) -> Value {
-    json!({
+pub(crate) fn semantic_snapshot_to_json(s: &SemanticSnapshot) -> serde_json::Value {
+    let value = json!({
         "revision": s.revision,
         "nodes": s.nodes.iter().map(semantic_node_to_json).collect::<Vec<_>>(),
-    })
+    });
+    // Transitional bridge while `rewind::replay::ReplayPlan::to_json` still uses `serde_json`.
+    serde_json::from_str(&value.to_string()).unwrap_or(serde_json::Value::Null)
 }
 
 pub(crate) fn semantic_delta_to_json(d: &SemanticDelta) -> Value {
@@ -231,8 +233,8 @@ pub(crate) fn semantic_delta_to_json(d: &SemanticDelta) -> Value {
         "added": d.added.iter().map(semantic_node_to_json).collect::<Vec<_>>(),
         "updated": d.updated.iter().map(|u| json!({
             "node": semantic_node_to_json(&u.node),
-            "changedFields": u.changed_fields,
+            "changedFields": &u.changed_fields,
         })).collect::<Vec<_>>(),
-        "removed": d.removed,
+        "removed": &d.removed,
     })
 }

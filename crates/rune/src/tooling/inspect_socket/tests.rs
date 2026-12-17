@@ -2,7 +2,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::protocol::{
     ClockMode, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method,
@@ -524,10 +524,15 @@ fn dispatch_raw<S: 'static>(
     (res, dismissed)
 }
 
+fn tree_json(rt: &crate::runtime::RuntimeCore) -> Value {
+    rune_json::parse_owned(&crate::tooling::tree_json_core(rt, rt.clock).to_string())
+        .unwrap_or(Value::Null)
+}
+
 #[test]
 fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     use crate::file_dialog::FileDialogOptions;
-    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::tooling::InspectDismiss;
 
     #[derive(Default)]
     struct State {
@@ -561,7 +566,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.core_mut().take_file_dialog().is_some(), "transition Requested -> Showing");
-    let tree = tree_json_core(rt.core(), rt.core().clock);
+    let tree = tree_json(rt.core());
     assert_eq!(tree["fileDialog"]["kind"], "open");
     assert_eq!(tree["fileDialog"]["title"], "Open Doc");
 
@@ -573,7 +578,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     assert_eq!(res.expect("resolve open_file"), 1);
     assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
     assert!(rt.has_pending_input());
-    assert!(tree_json_core(rt.core(), rt.core().clock).get("fileDialog").is_none());
+    assert!(tree_json(rt.core()).get("fileDialog").is_none());
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.single, Some(Some(PathBuf::from("/abs/doc.md"))));
 
@@ -583,7 +588,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
         tx.open_files(opts, |s: &mut State, res, _| s.many = Some(res.unwrap()));
     });
     rt.frame(1.0 / 60.0);
-    let tree = tree_json_core(rt.core(), rt.core().clock);
+    let tree = tree_json(rt.core());
     assert_eq!(tree["fileDialog"]["kind"], "open");
     assert_eq!(tree["fileDialog"]["multiple"], true);
 
@@ -601,7 +606,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     let cancel = r#"{"jsonrpc":"2.0","id":6,"method":"input","params":{"type":"file-dialog-cancel"}}"#;
     rt.update(|_, tx| tx.save_file(FileDialogOptions::default(), |s: &mut State, res, _| s.saved = Some(res.unwrap())));
     rt.frame(1.0 / 60.0);
-    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "save");
+    assert_eq!(tree_json(rt.core())["fileDialog"]["kind"], "save");
     let (res, dismissed) = dispatch_raw(&mut rt, cancel, no_menu);
     assert_eq!(res.expect("cancel save_file"), 1);
     assert_eq!(dismissed, vec![InspectDismiss::FileDialog]);
@@ -620,7 +625,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
     // 4. Folder dialog + partial-batch dismissal: event 0 dismisses even when event 1 errors.
     rt.update(|_, tx| tx.open_folder(FileDialogOptions::default(), |s: &mut State, res, _| s.folder = Some(res.unwrap())));
     rt.frame(1.0 / 60.0);
-    assert_eq!(tree_json_core(rt.core(), rt.core().clock)["fileDialog"]["kind"], "folder");
+    assert_eq!(tree_json(rt.core())["fileDialog"]["kind"], "folder");
     let (res, dismissed) = dispatch_raw(
         &mut rt,
         r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"events":[{"type":"file-dialog","path":"/abs/dir"},{"type":"file-dialog-cancel"}]}}"#,
@@ -636,7 +641,7 @@ fn inspect_input_resolves_single_multi_and_cancel_file_dialogs() {
 #[test]
 fn inspect_input_resolves_popup_menu_and_native_menu_events() {
     use crate::native_menu::MenuGuard;
-    use crate::tooling::{InspectDismiss, tree_json_core};
+    use crate::tooling::InspectDismiss;
     use crate::{App, AppSpec, MenuItem, PopupItem, PopupMenu, Tx};
 
     #[derive(Default)]
@@ -663,7 +668,7 @@ fn inspect_input_resolves_popup_menu_and_native_menu_events() {
         tx.popup_menu(menu, "anchor", |s: &mut State, picked, _| s.picked.push(picked.map(str::to_owned)));
     });
     rt.frame(1.0 / 60.0);
-    assert!(tree_json_core(rt.core(), rt.core().clock).get("popupMenu").is_some());
+    assert!(tree_json(rt.core()).get("popupMenu").is_some());
 
     // Unknown and disabled items error while keeping the pop-up open.
     for raw in [
@@ -833,7 +838,7 @@ mod unix_roundtrip {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use rune_json::{Value, json};
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
@@ -890,14 +895,14 @@ mod unix_roundtrip {
         client.write_all(b"{bad json\n").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_PARSE);
 
         // 2. Unknown method returns -32601.
         line.clear();
         client.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}\n").unwrap();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["id"], 2);
         assert_eq!(err["error"]["code"], ERR_METHOD_NOT_FOUND);
 
@@ -909,7 +914,7 @@ mod unix_roundtrip {
             c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tree\"}\n").unwrap();
             let mut resp = String::new();
             BufReader::new(c).read_line(&mut resp).unwrap();
-            serde_json::from_str::<Value>(&resp).unwrap()
+            rune_json::parse_owned(&resp).unwrap()
         });
         let incoming = wait_for_request(&server);
         assert!(wakes.load(Ordering::SeqCst) >= 1);
@@ -925,7 +930,7 @@ mod unix_roundtrip {
         client.write_all(&big).ok();
         line.clear();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_INVALID_REQUEST);
 
         // 5. Dropping `server` removes the socket file.

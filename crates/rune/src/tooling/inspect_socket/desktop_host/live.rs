@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 use winit::event_loop::ActiveEventLoop;
 
 use crate::rewind::capture::PrivacyPolicy;
@@ -90,7 +90,7 @@ impl PacedBatch {
         hosts: &mut [Option<Box<dyn AnyHost>>],
         code: i64,
         msg: String,
-        extra: serde_json::Value,
+        extra: rune_json::Value,
     ) {
         finish_paced_drag(hosts, &mut self.active_drag_out);
         cancel_batch_app_drag(self.prior_app_drag);
@@ -102,7 +102,7 @@ impl PacedBatch {
     fn send_immediate_ack(&self, reply: ReplyHandle, frame: u64) {
         reply.send_ok(json!({
             "frame": frame,
-            "window": self.cur_window,
+            "window": &self.cur_window,
             "dispatched": self.dispatched,
             "paced": true,
             "presented": false,
@@ -491,7 +491,7 @@ impl InspectBridge {
             }
 
             if let Some((code, msg)) = failed {
-                let extra = json!({ "window": batch.cur_window });
+                let extra = json!({ "window": &batch.cur_window });
                 batch.abort(hosts, code, msg, extra);
                 continue;
             }
@@ -535,7 +535,7 @@ impl InspectBridge {
                     "paced input timed out after {:.3}s on window {:?}",
                     batch.timeout_secs, batch.cur_window
                 );
-                let extra = json!({ "window": batch.cur_window, "dispatched": batch.dispatched });
+                let extra = json!({ "window": &batch.cur_window, "dispatched": batch.dispatched });
                 batch.abort(hosts, ERR_TIMEOUT, msg, extra);
                 continue;
             }

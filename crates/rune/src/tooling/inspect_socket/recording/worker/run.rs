@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 
 use super::super::path_guard::{PrivateStagingDir, open_new_guarded_file};
 use super::super::{
@@ -52,7 +52,7 @@ impl Drop for WorkerDoneGuard {
             reply.send_err(
                 ERR_RECORDING,
                 "recording worker stopped before record.stop completed",
-                Some(json!({ "window": self.window })),
+                Some(json!({ "window": &self.window })),
             );
         }
     }
@@ -152,7 +152,7 @@ pub(super) fn run_worker(
     };
     let mut guard = ChildGuard(child);
     start_reply.send_ok(json!({
-        "window": window,
+        "window": &window,
         "path": config.path.to_string_lossy(),
         "format": config.format.as_str(),
         "width": size.0,

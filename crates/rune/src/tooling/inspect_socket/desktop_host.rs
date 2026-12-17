@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 use winit::event_loop::ActiveEventLoop;
 
 use crate::rewind::capture::{
@@ -334,7 +334,7 @@ impl InspectBridge {
                 let revision = host.inspect_rt().commit_generation();
                 let (rt, inspect) = host.inspect_rt_and_state_mut();
                 inspect.semantic_or_init::<SemanticTracker>().observe(rt, &PrivacyPolicy::Strict);
-                let tree = tree_json_core(rt, rt.clock);
+                let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(rune_json::Value::Null);
                 reply.send_ok(json!({ "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree }));
             }
             Method::TreeDiff(m) => self.dispatch_tree_diff(hosts, *m, reply),
