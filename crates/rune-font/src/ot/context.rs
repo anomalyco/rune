@@ -693,7 +693,7 @@ fn prev_gid(
         BackCursor::Buf(mut i) => {
             while i > 0 {
                 i -= 1;
-                if !header.should_skip(gdef, glyphs[i].gid) {
+                if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
                     return Some((BackCursor::Buf(i), glyphs[i].gid));
                 }
             }
@@ -727,7 +727,7 @@ fn next_lookahead_gid(
         FwdCursor::Buf(mut i) => {
             i = i.checked_add(1)?;
             while i < glyphs.len() {
-                if !header.should_skip(gdef, glyphs[i].gid) {
+                if !glyphs[i].hidden_ignorable && !header.should_skip(gdef, glyphs[i].gid) {
                     return Some((FwdCursor::Buf(i), glyphs[i].gid));
                 }
                 i += 1;

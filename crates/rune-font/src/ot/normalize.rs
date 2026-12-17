@@ -345,8 +345,9 @@ fn decompose_missing_glyphs(
 /// Unmapped (`.notdef`) glyphs expand to their shortest fully mapped UAX #15 canonical
 /// decomposition (keeping every piece on the source cluster), skipping Hangul syllables and Indic
 /// split matras owned by `complex::preprocess` (plus HarfRust's four Indic letter exclusions).
-/// Whenever any glyph decomposes, contiguous combining marks are stably reordered by modified
-/// combining class (merging clusters only when `cluster_level.is_monotone()`, plus UTR #53
+/// Whenever any glyph decomposes — or unconditionally for Arabic/Syriac runs (which may arrive
+/// already decomposed) — contiguous combining marks are stably reordered by modified combining
+/// class (merging clusters only when `cluster_level.is_monotone()`, plus UTR #53
 /// modifier-combining-mark promotion for Arabic/Syriac) before unmapped-mark composition runs.
 pub(crate) fn normalize_missing_glyphs(
     cmap: &Cmap<'_>,
@@ -360,7 +361,9 @@ pub(crate) fn normalize_missing_glyphs(
         .len()
         .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
         .saturating_add(MAX_GSUB_EXPANSION_BASE);
-    if decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)? {
+    let decomposed = decompose_missing_glyphs(cmap, complex, use_morx, glyphs, scratch, max_len)?;
+    let is_arabic = matches!(complex, ComplexShaper::Arabic { .. });
+    if decomposed || is_arabic {
         let merge = cluster_level.is_monotone();
         let class_of: fn(char) -> u8 = match complex {
             ComplexShaper::Hebrew => hebrew_combining_class,
@@ -369,7 +372,7 @@ pub(crate) fn normalize_missing_glyphs(
             _ => arabic_modified_combining_class,
         };
         sort_marks_by_class_with_merge(glyphs, scratch, class_of, merge)?;
-        if matches!(complex, ComplexShaper::Arabic { .. }) {
+        if is_arabic {
             reorder_arabic_modifier_combining_marks(glyphs, merge);
         }
     }
@@ -419,19 +422,30 @@ pub(crate) fn hide_default_ignorables(cmap: &Cmap<'_>, glyphs: &mut Vec<GlyphInf
         }
         return;
     }
-    glyphs.retain(|g| !(g.hidden_ignorable && g.gid == GlyphId::NOTDEF));
+    glyphs.retain_mut(|g| {
+        if !g.hidden_ignorable {
+            return true;
+        }
+        if g.gid == GlyphId::NOTDEF {
+            return false;
+        }
+        g.x_advance = 0.0;
+        g.y_advance = 0.0;
+        g.x_offset = 0.0;
+        g.y_offset = 0.0;
+        true
+    });
 }
 
-/// Zeroes advances and offsets on default-ignorable glyphs tagged by
-/// [`mark_hidden_default_ignorables`],
-/// matching HarfRust `zero_width_default_ignorables` after positioning.
+/// Zeroes advances and longitudinal (`x`) offsets on default-ignorable glyphs tagged by
+/// [`mark_hidden_default_ignorables`] ahead of attachment resolution, preserving `y_offset` for
+/// horizontal attachment chains (matching HarfRust `zero_width_default_ignorables`).
 pub(crate) fn zero_width_default_ignorables(glyphs: &mut [GlyphInfo]) {
     for g in glyphs {
         if g.hidden_ignorable {
             g.x_advance = 0.0;
             g.y_advance = 0.0;
             g.x_offset = 0.0;
-            g.y_offset = 0.0;
         }
     }
 }

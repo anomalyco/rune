@@ -293,6 +293,33 @@ fn default_ignorables_hidden_with_space_glyph_and_zeroed() {
     assert_eq!(gids(&buf), vec![1, 5, 2]);
     assert_eq!(buf.glyphs()[1].x_offset, 40.0);
     assert_eq!(buf.glyphs()[1].x_advance, 600.0);
+
+    // Space-less font: retained mapped default-ignorable still has y_offset zeroed after GPOS.
+    let mut gp_y = Vec::new();
+    for v in [1u16, 8, 0x0002] {
+        pu16(&mut gp_y, v);
+    }
+    pi16(&mut gp_y, 25);
+    gp_y.extend_from_slice(&cov1(&[9]));
+    let mut ns_tables = base_tables(12, &[('a', 1), ('\u{200D}', 9)], &[]);
+    ns_tables.push((
+        tags::GPOS,
+        build_layout(
+            &[(tags::DIST, &[0])],
+            &[build_lookup(1, 0, None, &[&gp_y])],
+            None,
+        ),
+    ));
+    let ns_bytes = build_sfnt(SFNT_TRUETYPE, ns_tables);
+    let ns_font = FontRef::from_data(&ns_bytes).unwrap();
+    let ns_plan = ShapePlan::new(&ns_font, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    ns_plan.shape(&ns_font, "a\u{200D}", &[], &mut buf).unwrap();
+    assert_eq!(gids(&buf), vec![1, 9]);
+    let z = buf.glyphs()[1];
+    assert_eq!(
+        (z.x_advance, z.y_advance, z.x_offset, z.y_offset),
+        (0.0, 0.0, 0.0, 0.0)
+    );
 }
 
 #[test]
@@ -382,6 +409,32 @@ fn post_gpos_default_ignorable_hiding_preserves_inter_cgj_kern_and_mark() {
     assert_eq!(buf.len(), 3);
     assert_eq!(buf.glyphs()[1].gid, gid_space);
     assert_eq!(buf.glyphs()[1].x_advance, 0.0);
+    assert_eq!(
+        (buf.glyphs()[2].x_offset, buf.glyphs()[2].y_offset),
+        (acute_plain.x_offset, acute_plain.y_offset)
+    );
+
+    // Unmatched variation selector U+FE0F (unclassified GID 0 during GPOS) must also be skipped
+    // during kerning and mark attachment, then swapped to the space glyph.
+    plan.shape(&font, "A\u{FE0F}V", &[], &mut buf).unwrap();
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.glyphs()[0].x_advance, av_adv);
+    assert_eq!(buf.glyphs()[1].gid, gid_space);
+    assert_eq!(
+        (
+            buf.glyphs()[1].x_advance,
+            buf.glyphs()[1].y_advance,
+            buf.glyphs()[1].x_offset,
+            buf.glyphs()[1].y_offset,
+        ),
+        (0.0, 0.0, 0.0, 0.0)
+    );
+
+    no_ccmp
+        .shape(&font, "A\u{FE0F}\u{0301}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.glyphs()[1].gid, gid_space);
     assert_eq!(
         (buf.glyphs()[2].x_offset, buf.glyphs()[2].y_offset),
         (acute_plain.x_offset, acute_plain.y_offset)
@@ -525,6 +578,16 @@ fn cluster_level_characters_preserved_and_arabic_marks_reordered() {
     let gb_a = a_shaper.shape(ub_a, ShapeOptions::new());
     let a_cls: Vec<u32> = gb_a.glyph_infos().iter().map(|i| i.cluster).collect();
     assert_eq!(a_cls, vec![0, 0, 4, 2]);
+
+    // Pre-decomposed Arabic mark sequences (no decomposition triggered) still reorder.
+    p_ltr
+        .shape(&arab, "\u{0627}\u{0654}\u{064E}\u{0651}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![1, 2, 4, 3]);
+    p_ltr
+        .shape(&arab, "\u{0627}\u{064E}\u{0651}", &[], &mut buf)
+        .unwrap();
+    assert_eq!(gids(&buf), vec![1, 4, 3]);
 }
 
 #[test]

@@ -700,7 +700,7 @@ impl ShapePlan {
                     let cls = gdef
                         .as_ref()
                         .map_or(GlyphClass::Unclassified, |gd| gd.glyph_class(g.gid));
-                    if cls != GlyphClass::Mark {
+                    if !g.hidden_ignorable && cls != GlyphClass::Mark {
                         last_non_mark = i as u32;
                     }
                 }
@@ -732,16 +732,27 @@ impl ShapePlan {
             && buf.glyphs.len() >= 2
             && let Some(kern) = tv.kern()?
         {
-            for i in 0..buf.glyphs.len() - 1 {
-                if !is_kern_enabled_at(self.kern_enabled, features, buf.glyphs[i].cluster as usize)
-                    || !is_kern_enabled_at(
-                        self.kern_enabled, features, buf.glyphs[i + 1].cluster as usize,
-                    )
-                {
+            let mut prev: Option<usize> = None;
+            for i in 0..buf.glyphs.len() {
+                if buf.glyphs[i].hidden_ignorable {
                     continue;
                 }
-                let delta = kern.pair_value(buf.glyphs[i].gid, buf.glyphs[i + 1].gid);
-                buf.glyphs[i].x_advance += delta as f32;
+                if let Some(p) = prev
+                    && is_kern_enabled_at(
+                        self.kern_enabled,
+                        features,
+                        buf.glyphs[p].cluster as usize,
+                    )
+                    && is_kern_enabled_at(
+                        self.kern_enabled,
+                        features,
+                        buf.glyphs[i].cluster as usize,
+                    )
+                {
+                    buf.glyphs[p].x_advance +=
+                        kern.pair_value(buf.glyphs[p].gid, buf.glyphs[i].gid) as f32;
+                }
+                prev = Some(i);
             }
         }
 
