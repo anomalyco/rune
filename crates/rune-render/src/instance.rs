@@ -320,28 +320,18 @@ pub fn end_layer_generic<S>(
     start: usize,
     surface_start: usize,
 ) {
+    if start >= instances.len() || surface_start > surfaces.len() {
+        return;
+    }
     let primitives = instances.len() - start - 1;
-    #[cfg(feature = "media")]
     let videos = surfaces.len() - surface_start;
-    #[cfg(not(feature = "media"))]
-    let videos = {
-        let _ = (surfaces, surface_start);
-        0usize
-    };
     let scope = instances[start];
     let unmasked = if primitives == 1 {
         instances[start + 1].clip == NO_CLIP && instances[start + 1].fade == [0; 4]
+    } else if videos == 1 {
+        surfaces[surface_start].clip == NO_CLIP && surfaces[surface_start].fade == [0; 4]
     } else {
-        #[cfg(feature = "media")]
-        if videos == 1 {
-            surfaces[surface_start].clip == NO_CLIP && surfaces[surface_start].fade == [0; 4]
-        } else {
-            true
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            true
-        }
+        true
     };
     let transfer_clip = scope.fade[3] == 0 && unmasked;
     // A lone effect slot or backdrop blur keeps a faded scope: an effect compositor can't take
@@ -366,7 +356,11 @@ pub fn end_layer_generic<S>(
                     || scope.layer_fade_stops().is_some())))
         && (transfer_clip || (scope.clip == NO_CLIP && scope.fade == [0; 4]))
     {
-        let opacity = scope.fill[3];
+        let opacity = if scope.fill[3].is_finite() && scope.fill[3] > 0.0 {
+            scope.fill[3].min(1.0)
+        } else {
+            0.0
+        };
         if primitives == 1 {
             let i = &mut instances[start + 1];
             if transfer_clip {
@@ -375,14 +369,19 @@ pub fn end_layer_generic<S>(
             }
             i.scale_opacity(opacity);
         }
-        #[cfg(feature = "media")]
         if videos == 1 {
+            let surface = &mut surfaces[surface_start];
             if transfer_clip {
-                surfaces[surface_start].clip = scope.clip;
-                surfaces[surface_start].fade = scope.fade;
+                surface.clip = scope.clip;
+                surface.fade = scope.fade;
             }
-            surfaces[surface_start].opacity *= opacity;
-            surfaces[surface_start].before_instance -= 1;
+            // Preserve the sign-bit Smart Invert flag stored on `SurfaceDraw::opacity`, clamp its
+            // magnitude to `0.0..=1.0`, and collapse non-finite opacities to `0.0` so `Inf * 0.0`
+            // never produces `NaN`.
+            let prev = surface.opacity;
+            let mag = if prev.is_finite() { prev.abs().min(1.0) } else { 0.0 };
+            surface.opacity = (mag * opacity).copysign(prev);
+            surface.before_instance = surface.before_instance.saturating_sub(1);
         }
         instances.remove(start);
         if marks.len() > start {

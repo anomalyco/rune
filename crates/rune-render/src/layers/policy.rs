@@ -252,6 +252,16 @@ pub fn step_budget_sync(state: &mut BudgetSync, observed_budget: u64, bpp: u64) 
     }
 }
 
+/// Clamps a layer opacity to `[0.0, 1.0]`, mapping `NaN`, non-finite, and `<= 0.0` values to `0.0`.
+#[inline]
+pub(crate) fn sanitize_layer_opacity(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.min(1.0)
+    } else {
+        0.0
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn spec_isolates(
@@ -292,7 +302,7 @@ pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
                 let parent_flags = stack.last().copied().unwrap_or(0);
                 let parent_hidden = (parent_flags & FLAG_HIDDEN) != 0;
                 let parent_additive = (parent_flags & FLAG_ADDITIVE) != 0;
-                let opacity = i.fill[3].clamp(0.0, 1.0);
+                let opacity = sanitize_layer_opacity(i.fill[3]);
                 let hidden = parent_hidden || opacity == 0.0;
                 let blend = i.layer_blend();
                 let blend_mode = i.layer_blend_mode();

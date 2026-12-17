@@ -257,7 +257,7 @@ pub(super) fn emit_one_page_into(
 /// Returns `(best_width, placed_count)` across up to 12 deduplicated candidate widths using exact
 /// `(placed DESC, bucketed_area ASC, first_candidate ASC)` tie-breaking with zero heap allocations.
 fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
-    if rem.is_empty() {
+    if rem.is_empty() || max_dim == 0 {
         return None;
     }
     if rem.len() == 1 {
@@ -288,7 +288,7 @@ fn best_page_width(rem: &[PackInput], max_dim: u32) -> Option<(u32, usize)> {
     };
     push_cand(sqrt_w);
     for delta in -3i32..=4i32 {
-        let cols = (base_cols as i32 + delta).max(1) as u32;
+        let cols = base_cols.saturating_add_signed(delta).max(1);
         let raw = cols
             .saturating_mul(step_w)
             .saturating_sub(GUTTER)
@@ -400,7 +400,10 @@ pub(super) fn pack_reduced_layout_into(
     out: &mut Vec<(usize, [u32; 2], [u32; 2])>,
 ) -> Option<[u32; 2]> {
     out.clear();
-    if items.is_empty() || max_dim == 0 {
+    if items.is_empty()
+        || max_dim == 0
+        || items.iter().any(|i| i.width > max_dim || i.height > max_dim)
+    {
         return None;
     }
     scratch_sort.clear();
@@ -539,5 +542,32 @@ mod tests {
         assert_eq!(atlas_page_size(Some(have), [768, 768], below, 8192), [768, 768]);
         // Exact-bucket small tile does not thrash.
         assert_eq!(atlas_page_size(Some([64, 64]), [64, 64], 512, 8192), [64, 64]);
+    }
+
+    #[test]
+    fn best_page_width_and_reduced_layout_guard_zero_max_dim_and_oversized() {
+        let one = [PackInput { layer_index: 0, width: 16, height: 16 }];
+        let zero = [PackInput { layer_index: 0, width: 0, height: 0 }];
+        let two = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 16, height: 16 },
+        ];
+        assert_eq!(best_page_width(&one, 0), None);
+        assert_eq!(best_page_width(&zero, 0), None);
+        assert_eq!(best_page_width(&two, 0), None);
+        assert_eq!(pack_reduced_layout(&one, 0), None);
+
+        let mixed_wide = [
+            PackInput { layer_index: 0, width: 16, height: 16 },
+            PackInput { layer_index: 1, width: 129, height: 16 },
+        ];
+        let tall = [PackInput { layer_index: 0, width: 16, height: 129 }];
+        let mut sort = Vec::new();
+        let mut keep = Vec::new();
+        let mut tiles = Vec::new();
+        let mut out = vec![(99, [0, 0], [8, 8])];
+        assert_eq!(pack_reduced_layout_into(&mixed_wide, 128, &mut sort, &mut keep, &mut tiles, &mut out), None);
+        assert!(out.is_empty(), "failed reduced pack must clear stale output");
+        assert_eq!(pack_reduced_layout(&tall, 128), None);
     }
 }

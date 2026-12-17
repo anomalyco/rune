@@ -153,11 +153,19 @@ pub fn slot_scissor(
     bound: Option<[u32; 4]>,
 ) -> Option<([u32; 4], Option<[f32; 4]>)> {
     let c = instance.clip;
-    let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+    if !c.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
     let (mut x0, mut y0) = (edge(c[0].floor(), origin[0], size[0]), edge(c[1].floor(), origin[1], size[1]));
     let (mut x1, mut y1) = (edge(c[2].ceil(), origin[0], size[0]), edge(c[3].ceil(), origin[1], size[1]));
     for [ox, oy, ow, oh] in [outer, bound].into_iter().flatten() {
-        (x0, y0, x1, y1) = (x0.max(ox), y0.max(oy), x1.min(ox + ow), y1.min(oy + oh));
+        (x0, y0, x1, y1) = (
+            x0.max(ox),
+            y0.max(oy),
+            x1.min(ox.saturating_add(ow)),
+            y1.min(oy.saturating_add(oh)),
+        );
     }
     if x1 <= x0 || y1 <= y0 {
         return None;
@@ -366,7 +374,10 @@ impl Renderer {
             let Some((target, inline_clip)) = self.effect_target(at) else { continue };
             let (origin, size) = self.target_frame(target);
             let outer = inline_clip.and_then(|ic| {
-                let edge = |v: f32, o: f32, max: u32| (v - o).clamp(0.0, max as f32) as u32;
+                if !ic.iter().all(|v| v.is_finite()) || !origin.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let edge = |v: f32, o: f32, max: u32| ((v - o).clamp(0.0, max as f32) as u32).min(max);
                 let x0 = edge(ic[0].floor(), origin[0], size[0]);
                 let y0 = edge(ic[1].floor(), origin[1], size[1]);
                 let x1 = edge(ic[2].ceil(), origin[0], size[0]);

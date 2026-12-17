@@ -367,6 +367,32 @@ fn uncoalesced_slots_target_boundaries_and_batch_cap_are_respected() {
 }
 
 #[test]
+fn slot_scissor_rejects_non_finite_clamps_above_2_24_and_saturates_bounds() {
+    let draw = EffectBackdropDraw::bounded(0);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad_clip = effect_inst([10.0, 10.0, 40.0, 40.0], [bad, 0.0, 100.0, 100.0], true, 0.0);
+        assert_eq!(slot_scissor(&bad_clip, None, [0.0, 0.0], [800, 600], None, None), None);
+        assert_eq!(slot_scissor(&bad_clip, Some(&draw), [0.0, 0.0], [800, 600], None, None), None);
+
+        let ok = effect_inst([10.0, 10.0, 40.0, 40.0], NO_CLIP, true, 0.0);
+        assert_eq!(slot_scissor(&ok, None, [bad, 0.0], [800, 600], None, None), None);
+        assert_eq!(slot_scissor(&ok, Some(&draw), [0.0, bad], [800, 600], None, None), None);
+    }
+
+    // `16_777_219u32 as f32` rounds up to `16_777_220.0`; scissor must stay <= `size[0]`.
+    let wide = effect_inst([0.0, 0.0, 20.0, 10.0], [0.0, 0.0, 20_000_000.0, 10.0], false, 0.0);
+    let (sc, _) = slot_scissor(&wide, None, [0.0, 0.0], [16_777_219, 10], None, None).expect("wide");
+    assert_eq!(sc, [0, 0, 16_777_219, 10]);
+
+    // Overflowing `outer` / `bound` extents saturate instead of panicking or wrapping.
+    let ok = effect_inst([0.0, 0.0, 100.0, 100.0], NO_CLIP, false, 0.0);
+    assert_eq!(slot_scissor(&ok, None, [0.0, 0.0], [800, 600], Some([u32::MAX - 5, 0, 20, 10]), None), None);
+    let (sat, _) = slot_scissor(&ok, None, [0.0, 0.0], [800, 600], None, Some([10, 10, u32::MAX, u32::MAX]))
+        .expect("saturated bound");
+    assert_eq!(sat, [10, 10, 790, 590]);
+}
+
+#[test]
 fn instance_size_lock_stays_128_bytes() {
     assert_eq!(std::mem::size_of::<Instance>(), 128);
 }
