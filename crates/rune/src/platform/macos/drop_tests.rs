@@ -381,7 +381,7 @@ fn drag_destination_is_native_on_rune_view_without_isa_subclassing() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let view = std::fs::read_to_string(manifest.join("../rune-window/src/macos/view.rs"))
         .expect("read rune-window macOS view.rs");
-    let drop_rs = std::fs::read_to_string(manifest.join("src/platform/macos/drop.rs"))
+    let drop_rs = std::fs::read_to_string(manifest.join("../rune-host/src/platform/macos/drop.rs"))
         .expect("read platform/macos/drop.rs");
     for sel in [
         "sel!(draggingEntered:)",

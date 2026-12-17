@@ -423,7 +423,7 @@ fn promotion_state_machine_deduplicates_transitions_and_honors_unsupported() {
 
 #[test]
 fn promotion_native_source_uses_linked_common_modes_and_runtime_guards() {
-    let src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
+    let src = concat!(include_str!("../../../rune-host/src/platform/promotion.rs"), include_str!("../../../rune-host/src/platform/promotion/native.rs"));
     assert!(
         src.contains("static NSRunLoopCommonModes: *const AnyObject;"),
         "promotion.rs must link Foundation's NSRunLoopCommonModes extern static"
@@ -591,13 +591,13 @@ fn media_target_time_and_tick_age_conversion() {
 
 #[test]
 fn unified_ca_display_link_source_guards() {
-    let promo_src = concat!(include_str!("promotion.rs"), include_str!("promotion/native.rs"));
+    let promo_src = concat!(include_str!("../../../rune-host/src/platform/promotion.rs"), include_str!("../../../rune-host/src/platform/promotion/native.rs"));
     let link_src = concat!(
-        include_str!("display_link/mod.rs"),
-        include_str!("display_link/backend.rs"),
-        include_str!("display_link/callback.rs"),
-        include_str!("display_link/slots.rs"),
-        include_str!("display_link/timing.rs"),
+        include_str!("../../../rune-host/src/platform/display_link/mod.rs"),
+        include_str!("../../../rune-host/src/platform/display_link/backend.rs"),
+        include_str!("../../../rune-host/src/platform/display_link/callback.rs"),
+        include_str!("../../../rune-host/src/platform/display_link/slots.rs"),
+        include_str!("../../../rune-host/src/platform/display_link/timing.rs"),
     );
     for required in [
         "fn CACurrentMediaTime() -> f64;",

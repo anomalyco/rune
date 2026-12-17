@@ -1,0 +1,153 @@
+[package]
+name = "rune-host"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Desktop and shared host layer (App, window/overlay hosts, OS platform backends, GPU facade, frame pacing, input translation, and desktop accessibility adapters) for Rune."
+
+[lib]
+# Moved `rune` doc examples reference the top-level `rune` facade crate, which `rune-host`
+# cannot depend on without a cycle. CI doc-test filters honor Cargo target `doctest` flags
+# directly (#9167).
+doctest = false
+
+[features]
+default = [
+    "a11y-tree",
+    "accessibility",
+    "cpu-boot",
+    "dbus",
+    "desktop-shell",
+    "devtools",
+    "headless",
+    "json",
+    "layer-effects",
+    "macos-standard-menus",
+    "media",
+    "metal-backend",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "virtual-list",
+    "web-video",
+    "x11",
+]
+a11y-tree = ["dep:rune-a11y", "rune-el/a11y-tree", "rune-runtime/a11y-tree"]
+accessibility = [
+    "a11y-tree",
+    "rune-a11y?/macos",
+    "rune-a11y?/windows",
+    "rune-a11y?/linux",
+    "rune-a11y?/android",
+    "rune-el/accessibility",
+    "rune-runtime/accessibility",
+]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
+cpu-boot = ["dep:rune-cpu-boot"]
+dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
+desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
+devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
+frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile", "rune-runtime/frame-profile"]
+headless = ["rune-el/headless", "rune-runtime/headless"]
+hot = ["devtools", "rune-runtime/hot"]
+json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
+keys-overlay = ["tooling"]
+layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
+macos-background-cursor = ["desktop-shell"]
+macos-standard-menus = ["desktop-shell"]
+media = [
+    "dep:rune-media-surface",
+    "dep:rune-media-av",
+    "rune-el/media",
+    "rune-render/media",
+    "rune-runtime/media",
+]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render/metal-backend"]
+native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
+partial-damage = ["rune-render/partial-damage"]
+png = ["text-full", "dep:rune-codecs", "rune-image/png", "rune-text/png", "rune-transfer/png"]
+retained-paint = ["rune-runtime/retained-paint"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop"]
+# Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
+test-hooks = [
+    "a11y-tree",
+    "dep:rune-codecs",
+    "dep:rune-json",
+    "rune-cpu-boot?/test-hooks",
+    "rune-el/test-helpers",
+    "rune-render/test-hooks",
+    "rune-runtime/test-helpers",
+]
+text-compare = ["png", "json"]
+text-edit = ["text-selection", "rune-el/text-edit", "rune-runtime/text-edit"]
+text-full = ["rune-text/text-full", "rune-runtime/text-full"]
+text-selection = ["rune-runtime/text-selection"]
+tooling = ["devtools", "headless", "rune-el/tooling", "rune-runtime/tooling"]
+virtual-list = ["rune-runtime/virtual-list"]
+# Internal: enabled exclusively by the top-level `rune` crate on `wasm32` so `rune::App::new`
+# triggers `rune::__rune_ensure_el_hooks()` where `wasm-ld` lacks a pre-main `.init_array`
+# constructor. Standalone `rune-host` builds leave it off and fall back to
+# `rune_runtime::runtime::host_hooks::ensure_el_hooks()`.
+wasm-facade-bootstrap = []
+web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
+wgpu-metal-fallback = []
+windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
+x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]
+
+[dependencies]
+bytemuck = { workspace = true }
+procwatch = { workspace = true }
+raw-window-handle = { workspace = true }
+rune-a11y = { workspace = true, default-features = false, optional = true }
+rune-codecs = { workspace = true, default-features = false, optional = true }
+rune-core = { workspace = true }
+rune-cpu-boot = { workspace = true, optional = true }
+rune-el = { workspace = true }
+rune-gpu = { workspace = true }
+rune-image = { workspace = true }
+rune-json = { workspace = true, optional = true }
+rune-media-av = { workspace = true, optional = true }
+rune-media-surface = { workspace = true, optional = true }
+rune-motion = { workspace = true }
+rune-paint = { workspace = true }
+rune-present = { workspace = true, default-features = false }
+rune-render = { workspace = true, default-features = false }
+rune-runtime = { workspace = true }
+rune-staging = { workspace = true }
+rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
+rune-transfer = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = { workspace = true }
+rune-json = { workspace = true }
+rune-window = { workspace = true, features = ["web"] }
+web-sys = { workspace = true, features = ["HtmlCanvasElement", "Window"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rune-objc = { workspace = true, features = ["core-graphics", "foundation", "metal", "quartz-core"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc = { workspace = true, features = ["app-kit", "core-text", "core-video"] }
+rune-window = { workspace = true, features = ["macos"] }
+
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
+rune-unix = { workspace = true }
+rune-wayland = { workspace = true, features = ["wayland"] }
+rune-window = { workspace = true, features = ["wayland", "wayland-dlopen"] }
+rune-x11 = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-win32 = { workspace = true }
+rune-window = { workspace = true, features = ["windows"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune-dbus = { workspace = true, optional = true }
+
+[lints]
+workspace = true

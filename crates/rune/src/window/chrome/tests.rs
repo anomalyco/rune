@@ -15,7 +15,7 @@ fn walk_rs_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn no_direct_window_chrome_actions_bypassing_win_panel_guard() {
-    let host_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window/host");
+    let host_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window/host");
     let forbidden = [
         "titlebar_double_click(&",
         "toggle_maximized(&",
@@ -70,7 +70,7 @@ fn adopted_panel_titlebar_target_drags_panel_and_ignores_double_click() {
 #[test]
 fn no_user_close_path_calls_programmatic_close_directly() {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dirs = ["../rune-runtime/src/runtime/input", "src/window/titlebar", "src/native_menu"];
+    let dirs = ["../rune-runtime/src/runtime/input", "../rune-host/src/window/titlebar", "src/native_menu"];
     let mut bad = Vec::new();
     let mut saw_nested_input = false;
     for rel in dirs {
@@ -101,7 +101,7 @@ fn no_user_close_path_calls_programmatic_close_directly() {
     );
 
     // Native WindowEvent::CloseRequested must route through Host::close_requested, not Host::close.
-    let events_src = std::fs::read_to_string(manifest.join("src/window/host/events/window/mod.rs")).unwrap();
+    let events_src = std::fs::read_to_string(manifest.join("../rune-host/src/window/host/events/window/mod.rs")).unwrap();
     let mut in_close_req = false;
     let mut brace_depth = 0usize;
     let mut saw_close_requested = false;
@@ -152,7 +152,7 @@ fn window_menu_trigger_matches_platform_protocol_requirements() {
 fn gpu_window_create_prepares_renderer_backdrop_placement_and_panel_before_announcing() {
     let create_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/host/create/mod.rs"
+        "/../rune-host/src/window/host/create/mod.rs"
     ))
     .expect("read src/window/host/create/mod.rs");
 
@@ -255,10 +255,10 @@ fn linux_caption_follows_x11_ewmh_actions_tiled_edges_and_controls() {
 fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditional_sync() {
     let chrome_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/chrome.rs"
+        "/../rune-host/src/window/chrome.rs"
     ))
     .expect("read src/window/chrome.rs");
-    let sync_start = chrome_src.find("pub(in crate::window) fn sync_chrome_core(").expect("sync_chrome_core");
+    let sync_start = chrome_src.find("pub fn sync_chrome_core(").expect("sync_chrome_core");
     let sync_body = &chrome_src[sync_start..sync_start + 350];
     let wm_idx = sync_body.find("sync_wm_state_core(").expect("sync_wm_state_core in sync_chrome_core");
     let inner_idx = sync_body.find("sync_chrome_with_wm_state(").expect("sync_chrome_with_wm_state in sync_chrome_core");
@@ -273,7 +273,7 @@ fn sync_chrome_core_reads_wm_state_before_caption_and_x11_paint_skips_unconditio
 
     let paint_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/host/events/paint.rs"
+        "/../rune-host/src/window/host/events/paint.rs"
     ))
     .expect("read src/window/host/events/paint.rs");
     assert!(

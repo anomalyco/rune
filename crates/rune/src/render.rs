@@ -1,395 +1,293 @@
-//! Rune's instanced `wgpu` renderer facade, host GPU device/loss policy, CPU-first painter, and
-//! background warm/prewarm orchestration.
-//!
-//! Window-free GPU drawing, offscreen layer composition, partial-damage tracking, shader/pipeline
-//! caches, and residency accounting live in [`rune_render`]; this module wraps
-//! [`rune_render::RendererCore`] with Rune's optional [`gpu_loss::GpuHost`] attachment and
-//! `Runtime`-facing offscreen/subtree-capture entry points.
+//! Compatibility shim re-exporting [`rune_host::render`] and mounting retained
+//! host-integrated unit tests.
 
-
-mod device;
-mod facade;
-mod gpu_loss;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use gpu_loss::DIAGNOSTIC_TEST_LOCK;
-pub(crate) mod loss_latch;
-mod offscreen;
-#[cfg(target_os = "macos")]
-mod prewarm;
-#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-#[path = "render/warm.rs"]
-mod prewarm;
-#[cfg(target_arch = "wasm32")]
-mod prewarm {
-    pub(super) fn start() {}
-    pub(super) fn discard() {}
-}
-mod surface_setup;
-#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
-mod vulkan_icd;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod warm_machine;
-pub(crate) mod warmup;
-
-pub mod cpu_boot;
-pub(crate) mod gpu_events;
-pub mod residency {
-    pub use rune_render::residency::*;
-
-    #[inline]
-    pub(crate) fn publish_frame_residency_if_enabled(
-        renderer: &super::Renderer,
-        window_id: u64,
-        atlas: &crate::text::Atlas,
-        images: &crate::pixels::ImageAtlas,
-        detail: ResidencyDetail,
-    ) -> Option<ResidencySample> {
-        rune_render::residency::publish_core_frame_residency_if_enabled(
-            &renderer.core,
-            window_id,
-            atlas,
-            images,
-            detail,
-        )
-    }
-}
-pub(crate) mod subtree_readback;
-pub(crate) mod surface_alpha;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod translucency;
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::csd_corners;
-#[cfg(test)]
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_host::render::*;
 #[allow(unused_imports)]
-pub(crate) use rune_render::{
-    BatchBind, breaker, damaged, draw, draw::RunKind, dxbc, effect_warm, fill, outlines, pass,
-    pass::Backdrop, uber_wgsl,
-};
-#[allow(unused_imports)]
-pub(crate) use rune_render::{
-    backdrop_blur, element_shader, instance, layer_blur, layers, metallib, pipelines, pose,
-    shader_check, upload, variant,
-};
-
 #[cfg(test)]
+pub(crate) use prewarm_tests::lock_prewarm_for_test;
+#[cfg(test)]
+#[path = "render/abi_tests.rs"]
 mod abi_tests;
 #[cfg(test)]
+#[path = "render/backdrop_tests.rs"]
 mod backdrop_tests;
 #[cfg(test)]
+#[path = "render/draw_rect_fast_tests.rs"]
 mod draw_rect_fast_tests;
 #[cfg(test)]
+#[path = "render/draw_tests.rs"]
 mod draw_tests;
 #[cfg(test)]
+#[path = "render/draw_triangle_pinned_tests.rs"]
 mod draw_triangle_pinned_tests;
 #[cfg(test)]
+#[path = "render/external_gpu_tests.rs"]
 mod external_gpu_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/block_image_tests.rs"]
 mod block_image_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/image_p3_tests.rs"]
 mod image_p3_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/image_plain_view_tests.rs"]
 mod image_plain_view_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/image_scaled_tests.rs"]
 mod image_scaled_tests;
 #[cfg(test)]
+#[path = "render/image_tests.rs"]
 mod image_tests;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "png"))]
+#[path = "render/image_residency_tests.rs"]
 mod image_residency_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "render/image_upload_offthread_tests.rs"]
 mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;
 #[cfg(test)]
+#[path = "render/opacity_tests.rs"]
 mod opacity_tests;
 #[cfg(test)]
+#[path = "render/prewarm_tests.rs"]
 mod prewarm_tests;
 #[cfg(test)]
+#[path = "render/residency_tests.rs"]
 mod residency_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;
 #[cfg(all(test, not(target_arch = "wasm32"), feature = "media"))]
+#[path = "render/upload_surfaces_tests.rs"]
 mod upload_surfaces_tests;
 #[cfg(test)]
+#[path = "render/vs_clip_tests.rs"]
 mod vs_clip_tests;
 #[cfg(test)]
 #[path = "render/warm_tests.rs"]
 mod warm_tests;
-
 #[cfg(test)]
-pub(crate) use prewarm_tests::lock_prewarm_for_test;
-
-pub use device::{
-    Gpu, clear_gpu_adapter_selector, gpu_adapters, prewarm_gpu, prewarm_gpu_on,
-    set_gpu_adapter_selector, set_gpu_experimental_features, set_gpu_limits,
-    set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
-#[cfg(target_os = "linux")]
-pub(crate) use device::set_linux_display_handle;
-pub(crate) use device::choose_gpu_backend;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use device::discard_prewarm;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use gpu_loss::RecoverWake;
-pub use loss_latch::GpuLossPolicy;
-pub use offscreen::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen, write_png};
-pub(crate) use subtree_readback::SubtreeCapture;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use surface_setup::SurfaceSetupError;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use surface_setup::format_window_setup_error;
-#[cfg(target_os = "windows")]
-pub(crate) use surface_setup::with_wine_hwnd_hint;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use warm_machine::ShutdownOutcome;
-#[cfg(target_os = "linux")]
-pub(crate) use warm_machine::WarmOutcome;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use warmup::{live_surface_gpu, park_gpu, surface_gpu};
-pub use warmup::{prewarm_gpu_with, shutdown_gpu, warm_gpu, warm_gpu_cache, warm_gpu_with};
-#[cfg(target_os = "linux")]
-pub(crate) use warmup::{warm_gpu_made, warm_gpu_then};
-
-pub use rune_core::{Blend, BlendMode};
-#[cfg(test)]
-pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
-pub use rune_render::CLIP_WGSL;
-#[cfg(test)]
-pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
-pub use rune_render::DXBC_PINNED_KINDS;
-#[doc(hidden)]
-pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
-pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
-pub use cpu_boot::{
-    CpuBackdrop, CpuEffectHook, CpuEffectSite, CpuEffectTarget, CpuPixelFormat,
-};
-pub use rune_render::EffectBackdropHook;
-pub use rune_render::EffectHook;
-pub use rune_render::EffectPhase;
-pub use rune_render::EffectSite;
-#[doc(hidden)]
-pub use rune_render::FillDrift;
-pub use rune_render::LayerStats;
-#[doc(hidden)]
-pub use rune_render::BackdropFilterDraw;
-#[doc(hidden)]
-pub use rune_render::EffectBackdropDraw;
-pub use rune_render::MAX_BACKDROP_BLURS;
-#[doc(hidden)]
-pub use rune_render::PINNED_KINDS;
-pub use rune_render::PrewarmEffects;
-pub use rune_render::RenderTier;
-pub use rune_render::RendererKind;
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_vendor = "apple")), allow(unused_imports))]
-pub(crate) use rune_render::backdrop_blur_visible;
-#[doc(hidden)]
-pub use rune_render::builtin_wgsl_hash;
-pub(crate) use rune_render::corner_extent;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::{
-    CopyRingTarget, ScrollBlit, damage_restore_via_copy, damage_supports_scroll_blit,
-    scroll_blit_fits,
-};
-#[cfg(any(target_os = "android", target_os = "linux"))]
-pub(crate) use rune_render::flush_pipeline_cache_async;
-#[cfg(feature = "media")]
-pub(crate) type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
-#[cfg(not(feature = "media"))]
-pub(crate) use rune_render::PaintSurfaceDraw;
-#[cfg(all(feature = "media", any(target_os = "windows", test)))]
-#[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
-pub(crate) use rune_render::isolated_surfaces;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use rune_render::loop_pixel_check_failed;
-#[doc(hidden)]
-pub use rune_render::make_layer_blur;
-#[doc(hidden)]
-pub use rune_render::make_straight_alpha;
-#[cfg(any(feature = "partial-damage", test))]
-pub(crate) use rune_render::occluder_opaque_box_max_area;
-#[doc(hidden)]
-pub use rune_render::pinned_wgsl_blake3;
-#[doc(hidden)]
-pub use rune_render::precompiled_misses;
-#[cfg(feature = "frame-profile")]
-pub(crate) use rune_render::report_pinned;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::backdrop_blur::filter::backdrop_filter_composite_abi_hash;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::backdrop_blur::filter_composite_wgsl;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::affine::source as affine_layer_wgsl;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::blur_atlas::blur_atlas_abi_hash;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::mask::{layer_mask_abi_hash, source as layer_mask_wgsl};
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::cutout::{cutout_abi_hash, source as cutout_wgsl};
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::drop_shadow::{
-    ALPHA_BLUR_WGSL as drop_shadow_alpha_blur_wgsl,
-    composite_source as drop_shadow_composite_wgsl,
-    drop_shadow_alpha_blur_abi_hash,
-    drop_shadow_composite_abi_hash,
-};
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::motion_blur::{motion_blur_abi_hash, source as motion_blur_wgsl};
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::layers::scroll_fade_blur::{
-    composite_source as scroll_fade_blur_composite_wgsl,
-    pass1_source as scroll_fade_blur_pass1_wgsl,
-    scroll_fade_blur_composite_abi_hash,
-    scroll_fade_blur_pass1_abi_hash,
-};
-pub(crate) use rune_render::BlurCohortSlot;
-#[cfg(target_os = "windows")]
-#[doc(hidden)]
-pub use rune_render::uber_shader_identity;
-#[cfg(any(target_os = "android", target_os = "linux"))]
-#[allow(unused_imports)]
-pub(crate) use rune_render::vulkan_shader_fingerprint;
-#[cfg(target_arch = "wasm32")]
-pub(crate) use rune_render::without_pipeline_cache;
-pub use rune_render::{
-    COMPACT_GLYPH_BYTES, COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_MAX_STYLES,
-    COMPACT_STYLE_BLOCK_BYTES, COMPACT_STYLE_ENTRY_BYTES, ClipCurve, CompactGlyphInstance,
-    CompactGlyphRun, CompactGlyphStyle, GLYPH_PACK_SAVED_BYTES_PER_GLYPH, GlyphPackReasonBucket,
-    GlyphPackRejectReasons, GlyphPackStats, GpuResourceBytes, GpuResourceClass, GpuResourceKind,
-    GpuResourceUsage, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
-    KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
-    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, LedgerSummary, LogicalGlyphStats,
-    MIN_COMPACT_GLYPH_RUN, MemoryDomain, NO_CLIP, OwnerResidency, ResidencyLedger, ResourceOwner,
-    SharedAllocation, SharedHandleKey, SplitFailure, UploadPrefixRejectReasons, UploadPrefixStats,
-    WIDE_INSTANCE_BYTES, WindowResidency, classify_logical_instances, mip_chain_bytes,
-    pack_clip_radii, pack_fade, residency_ledger_snapshot, residency_tracking_enabled,
-    set_residency_tracking, texture_logical_bytes, unpack_clip_radii, unpack_fade,
-    window_residency_snapshot,
-};
-#[allow(unused_imports)]
-pub(crate) use rune_render::{
-    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, DropShadowEntry, ElementShaderDraw, ElementShaderTexture, Globals, INSTANCE_WORDS, KeptDraw, LAYER_DROP_SHADOW_PARAM, LAYER_FADE_STOPS_PARAM, LAYER_MASK_PARAM, MAX_DROP_SHADOWS, MAX_SHADER_TEXTURES,
-    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LAYER_SHADER_PARAM, LayerDropShadowDraw, LayerMaskDraw,
-    LayerMotionBlurDraw, LayerScrollFadeBlurDraw, LayerTransform, MAX_CACHE_DIM, MAX_RECTS,
-    MIN_SCROLL_FADE_BLUR_PX, STOP_FADE_BIAS, ScrollFadeBlurEdge, ScrollFadeExemptRange,
-    ShaderError, UploadPrefixProof, affine_bounds, can_tile_cache_bounds, effect_mark,
-    f16_bits_to_f32,
-    homography_bounds_f64, homography_jacobian_2x2, invert_affine_2x3, invert_homography_3x3,
-    mul_homography_3x3, note_pipeline_compiled, pack_u64_f32, perspective_approx_affine,
-    perspective_bounds, shader_consts, supports_clear, tiled_cache_resident, unpack_u64_f32,
-    unturn_point_2x3, unturn_point_3x3, wgpu_pipeline_cache, word,
-};
-#[cfg(feature = "media")]
-#[inline]
-pub(crate) fn end_layer(
-    instances: &mut Vec<Instance>,
-    surfaces: &mut [PaintSurfaceDraw],
-    marks: &mut Vec<u32>,
-    start: usize,
-    surface_start: usize,
-) {
-    rune_render::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
+#[path = "render"]
+pub mod device {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::device::*;
+    #[allow(unused_imports)]
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(test)]
+    #[path = "device_tests.rs"]
+    mod tests;
+    #[cfg(test)]
+    #[path = "device_limits_tests.rs"]
+    mod limits_tests;
+    #[cfg(test)]
+    #[path = "device_adapter_tests.rs"]
+    mod adapter_tests;
+    #[cfg(test)]
+    #[path = "device_power_tests.rs"]
+    mod power_tests;
+    #[cfg(test)]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod policy {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_host::render::device::policy::*;
+        #[allow(unused_imports)]
+        use super::super::prewarm;
+        #[cfg(test)]
+        #[path = "device/experimental_tests.rs"]
+        mod experimental_tests;
+        #[cfg(test)]
+        #[path = "device/policy/linux_gl_tests.rs"]
+        mod linux_gl_policy_tests;
+        #[cfg(test)]
+        #[path = "device/policy/instance_flags_tests.rs"]
+        mod instance_flags_tests;
+    }
 }
-#[cfg(not(feature = "media"))]
-pub(crate) use rune_render::end_layer;
 #[cfg(test)]
-pub(crate) use rune_render::{
-    LAYER_AFFINE_PARAM, LAYER_PERSPECTIVE_PARAM, blend_mode_state, blend_state,
-    translate_homography_3x3,
-};
-
-/// Native Metal backend interop for wrapping caller-owned textures and encoding GPU event waits
-/// and signals without depending directly on `rune-gpu`.
-#[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
-pub mod metal {
-    pub use crate::gpu::metal::{
-        Obj, Owner, raw_device, signal_event_on_finish, texture_from_raw, wait_for_event,
-    };
-}
-
-/// Classifies an attached GPU adapter into [`RenderTier::HardwareGpu`] or
-/// [`RenderTier::SoftwareGpu`] using its actual adapter identity (never OS heuristics or
-/// remote-session transport).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[inline]
-pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> RenderTier {
+#[doc(hidden)]
+#[path = "render"]
+pub mod gpu_loss {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::gpu_loss::*;
+    #[allow(unused_imports)]
+    use super::Gpu;
+    #[allow(unused_imports)]
+    use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
     #[cfg(not(target_arch = "wasm32"))]
-    let software = crate::gpu::pick::is_software_info(info);
-    #[cfg(target_arch = "wasm32")]
-    let software = crate::gpu::fallback::is_software_adapter(info)
-        || crate::gpu::present_policy::is_dx12_warp(info);
-    RenderTier::for_gpu(software)
+    #[allow(unused_imports)]
+    use report::{
+        Printed, format_device_lost_message, install_uncaptured_terminal, log_uncaptured,
+        report_device_lost, should_log_uncaptured,
+    };
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[allow(unused_imports)]
+    use report::{PRINTED, enable_uncaptured_logging_for_test, print_once};
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "gpu_loss_tests.rs"]
+    mod tests;
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "gpu_loss_tap_tests.rs"]
+    mod gpu_loss_tap_tests;
 }
-
-/// Registers cold host services (post-compile glibc heap trim, worker CPU clocks, the Windows
-/// accessibility screen-reader probe, or browser WebGPU JS error scopes) once per process.
-pub(crate) fn ensure_host_services() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        #[cfg(not(target_arch = "wasm32"))]
-        rune_render::register_native_host_services(rune_render::NativeHostServices {
-            post_compile_trim: crate::window::rest::maybe_trim_heap_post_compile,
-            #[cfg(any(unix, windows))]
-            thread_cpu: crate::frame::host_clock::thread_cpu,
-            #[cfg(not(any(unix, windows)))]
-            thread_cpu: || None,
-            #[cfg(any(unix, windows))]
-            cpu_ns: crate::frame::host_clock::cpu_ns,
-            #[cfg(not(any(unix, windows)))]
-            cpu_ns: |_| None,
-            #[cfg(target_os = "windows")]
-            calibrate_cpu_clock: || {
-                let _ = crate::frame::host_clock::cycles_per_ns_waiting();
-            },
-        });
-        #[cfg(all(target_os = "windows", feature = "accessibility"))]
-        crate::a11y_host::register_screen_reader_probe(crate::platform::win32::screen_reader);
-        #[cfg(target_arch = "wasm32")]
-        rune_render::register_web_host_services(rune_render::WebHostServices {
-            push_scopes: crate::platform::target_hooks::web_push_owned_scopes,
-            device_summary: crate::platform::target_hooks::web_device_summary,
-        });
-    });
-}
-
-/// Instanced `wgpu` UI renderer with lazy bounded group layers, partial-damage tracking, and
-/// optional Rune host attachment.
-pub struct Renderer {
-    pub(crate) core: rune_render::RendererCore,
-    /// Host GPU instance, adapter, and callback state attached once per renderer setup.
-    pub(self) gpu_host: Option<gpu_loss::GpuHost>,
-}
-
-impl std::ops::Deref for Renderer {
-    type Target = rune_render::RendererCore;
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &self.core
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "render"]
+pub mod loss_latch {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::loss_latch::*;
+    #[allow(unused_imports)]
+    use std::sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[allow(unused_imports)]
+    use crate::machine::Effects;
+    #[cfg(test)]
+    #[path = "loss_latch_tests.rs"]
+    mod tests;
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod terminal {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_host::render::loss_latch::terminal::*;
+        #[allow(unused_imports)]
+        use std::sync::Arc;
+        #[allow(unused_imports)]
+        use super::{
+            FrameTeardownEffect, FrameTeardownEvent, FrameTeardownState, GpuFailureKind, GpuLossLatch,
+            GpuLossPolicy, WakeGuard,
+        };
+        #[allow(unused_imports)]
+        use crate::render::Gpu;
+        #[cfg(test)]
+        #[path = "loss_latch/terminal_tests.rs"]
+        mod tests;
     }
 }
-
-impl std::ops::DerefMut for Renderer {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.core
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "render"]
+pub mod offscreen {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::offscreen::*;
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "offscreen_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
+#[doc(hidden)]
+#[path = "render"]
+pub mod prewarm {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::prewarm::*;
+    #[allow(unused_imports)]
+    use super::{
+        Gpu, Renderer,
+        loss_latch::{GpuFailureKind, GpuLossLatch},
+        warm_machine::{BuildOutcome, Clock, ShutdownOutcome, SlotHandle, SystemClock, WarmSlot},
+        warmup::WarmRenderer,
+    };
+    #[allow(unused_imports)]
+    use std::sync::{Arc, Mutex, Weak};
+    #[allow(unused_imports)]
+    use std::time::Duration;
+    #[cfg(test)]
+    #[path = "warm_owner_tests.rs"]
+    mod owner_tests;
+    #[cfg(test)]
+    #[doc(hidden)]
+    #[path = "."]
+    pub mod adapter_probe {
+        #[allow(unused_imports, ambiguous_glob_reexports)]
+        pub use rune_host::render::prewarm::adapter_probe::*;
+        #[allow(unused_imports)]
+        use crate::render::device::DisplayDeviceError;
+        #[cfg(test)]
+        #[path = "warm/adapter_probe_tests.rs"]
+        mod tests;
     }
 }
-
-pub(crate) mod runtime_hooks;
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "render"]
+pub mod surface_setup {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::surface_setup::*;
+    #[allow(unused_imports)]
+    use super::Gpu;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(unused_imports)]
+    use super::{Renderer, gpu_events, prewarm};
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[path = "surface_setup_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+#[doc(hidden)]
+#[path = "render"]
+pub mod vulkan_icd {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::vulkan_icd::*;
+    #[allow(unused_imports)]
+    use std::ffi::OsString;
+    #[allow(unused_imports)]
+    use std::path::PathBuf;
+    #[cfg(test)]
+    #[allow(unused_imports)]
+    use discovery::{
+        MAX_MANIFEST_BYTES, MAX_MANIFEST_FILES, OVERRIDE_ENV_VARS, ParsedManifest, has_override_env,
+        icd_prefixes, icd_search_dirs, parse_manifest_json, resolve_library_path,
+        scan_candidate_libraries,
+    };
+    #[cfg(test)]
+    #[path = "vulkan_icd_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "render"]
+pub mod cpu_boot {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::cpu_boot::*;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/cache_tests.rs"]
+    mod cache_tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/conic_tests.rs"]
+    mod conic_tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/effect_backdrop_tests.rs"]
+    mod effect_backdrop_tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/effect_fallback_tests.rs"]
+    mod effect_fallback_tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/shade_tests.rs"]
+    mod shade_tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/tests.rs"]
+    mod tests;
+    #[cfg(all(test, feature = "cpu-boot"))]
+    #[path = "cpu_boot/turn_runtime_tests.rs"]
+    mod turn_runtime_tests;
+}
+#[cfg(test)]
+#[doc(hidden)]
+#[path = "render"]
+pub mod surface_alpha {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::render::surface_alpha::*;
+    #[cfg(test)]
+    #[path = "surface_alpha_inline_tests.rs"]
+    mod tests;
+}

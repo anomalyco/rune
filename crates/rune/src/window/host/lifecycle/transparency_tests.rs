@@ -346,7 +346,7 @@ fn latched_gpu_loss_drops_window_transparent_wake_event() {
 fn create_path_resets_runtime_transparent_when_switching_back_to_opaque() {
     let create_src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/host/create/mod.rs"
+        "/../rune-host/src/window/host/create/mod.rs"
     ))
     .expect("read src/window/host/create/mod.rs");
     assert!(

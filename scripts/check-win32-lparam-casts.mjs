@@ -44,9 +44,9 @@ import { basename, dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOTS = [
-    'crates/rune/src/platform/win32',
-    'crates/rune/src/window/win32',
-    'crates/rune/src/platform/ime',
+    'crates/rune-host/src/platform/win32',
+    'crates/rune-host/src/window/win32',
+    'crates/rune-host/src/platform/ime',
     'crates/rune/src/popup',
     'crates/rune-window/src/win32',
 ];
@@ -67,7 +67,7 @@ const RULES = [
 ];
 const FIX =
     'use std::ptr::with_exposed_provenance{,_mut}::<T>(lparam as usize) and raw place reads and ' +
-    'writes (see crates/rune/src/platform/win32/nccalcsize.rs)';
+    'writes (see crates/rune-host/src/platform/win32/nccalcsize.rs)';
 
 const IDENT = /[A-Za-z0-9_]/;
 

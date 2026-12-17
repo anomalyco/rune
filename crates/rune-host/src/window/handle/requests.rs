@@ -1,0 +1,297 @@
+//! Window requests on [`WindowHandle`]: stacking level, capture exclusion, keep-awake,
+//! position, size, visibility, activation, and raw native handles.
+
+use super::*;
+
+impl NativeWindow {
+    #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        crate::sync::lock_unpoisoned(&self.gpu_adapter_info).as_deref().cloned()
+    }
+}
+
+impl WindowHandle {
+    /// Identity of the live GPU adapter currently backing this window, or `None` when drawing on
+    /// `CpuPainter`, in headless runs, before a GPU attaches, or while the GPU is released or
+    /// lost. Safe to call from any thread.
+    pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
+        self.native.gpu_adapter_info()
+    }
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub fn set_gpu_adapter_info(&self, info: Option<Arc<rune_gpu::AdapterInfo>>) {
+        *crate::sync::lock_unpoisoned(&self.native.gpu_adapter_info) = info;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)] pub fn native_for_test(&self) -> &Arc<NativeWindow> {
+        &self.native
+    }
+    pub fn set_always_on_top(&self, on: bool) { self.send(move |slot| WakeEvent::Level(slot, on)); }
+    /// Sets whether this window is excluded from screen captures, retained across native
+    /// recreation and overriding any creation-time `exclude_from_capture` option.
+    ///
+    /// On Windows, calls `SetWindowDisplayAffinity` with `WDA_EXCLUDEFROMCAPTURE` (`true`) or
+    /// `WDA_NONE` (`false`). On macOS, sets `NSWindow.sharingType` to `NSWindowSharingNone`
+    /// (`true`) or `NSWindowSharingReadOnly` (`false`), or updates a nonactivating panel's
+    /// presence state (applied while shown). On Android, adds or clears
+    /// `WindowManager.LayoutParams.FLAG_SECURE` on the hosting `Activity` window and updates
+    /// `RuneView`'s `SurfaceView.setSecure` flag live without recreating the `Activity` (active
+    /// while any visible in-activity page requests it). Ignored on Linux, iOS, and web.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it does.
+    /// Capture exclusion is native best effort, not a security boundary; on macOS, capture
+    /// clients should also filter [`Self::window_number`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("notes", AppSpec::new("Notes", (480.0, 360.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_exclude_from_capture(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_exclude_from_capture(&self, exclude: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.send(move |slot| WakeEvent::ExcludeFromCapture(slot, exclude));
+        #[cfg(target_arch = "wasm32")]
+        let _ = exclude;
+    }
+    /// Requests (`true`) or releases (`false`) display idle inhibition while this window is
+    /// shown, retained across native window recreation and overriding any creation-time
+    /// [`App::keep_awake`](crate::App::keep_awake) option.
+    ///
+    /// Safe to call from any thread; requests made before the window starts apply once it
+    /// shows. Read the latest requested state immediately with [`Self::keeps_awake`].
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("wall", AppSpec::new("Wall", (1280.0, 720.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_keep_awake(true));
+    /// let _ = spec;
+    /// ```
+    pub fn set_keep_awake(&self, keep_awake: bool) {
+        if self.is_closed() { return; }
+        self.set_keep_awake_state(keep_awake);
+        self.send(move |slot| WakeEvent::KeepAwake(slot, keep_awake));
+    }
+    /// Whether display idle inhibition is currently requested for this window
+    /// ([`App::keep_awake`](crate::App::keep_awake), [`Self::set_keep_awake`], or
+    /// [`crate::Tx::set_keep_awake`]).
+    pub fn keeps_awake(&self) -> bool {
+        self.native.keep_awake.load(Ordering::Acquire) == 2
+    }
+    #[doc(hidden)] pub fn seed_keep_awake(&self, keep_awake: bool) {
+        let encoded = if keep_awake { 2 } else { 1 };
+        self.native.keep_awake.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    #[doc(hidden)] pub fn set_keep_awake_state(&self, keep_awake: bool) {
+        self.native.keep_awake.store(if keep_awake { 2 } else { 1 }, Ordering::Release);
+    }
+    /// Requests (`true`) or releases (`false`) system keyboard shortcut inhibition while this
+    /// window is focused and visible, overriding [`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts).
+    ///
+    /// Safe to call from any thread; read the latest requested toggle immediately with
+    /// [`Self::inhibits_shortcuts`].
+    pub fn set_inhibit_shortcuts(&self, inhibit: bool) {
+        if self.is_closed() { return; }
+        self.set_inhibit_shortcuts_state(inhibit);
+        self.send(move |slot| WakeEvent::InhibitShortcuts(slot, inhibit));
+    }
+    /// Whether system keyboard shortcut inhibition is currently requested for this window
+    /// ([`App::inhibit_shortcuts`](crate::App::inhibit_shortcuts), [`Self::set_inhibit_shortcuts`],
+    /// or [`crate::Tx::set_inhibit_shortcuts`]).
+    pub fn inhibits_shortcuts(&self) -> bool {
+        self.native.inhibit_shortcuts.load(Ordering::Acquire) == 2
+    }
+    #[doc(hidden)] pub fn seed_inhibit_shortcuts(&self, inhibit: bool) {
+        let encoded = if inhibit { 2 } else { 1 };
+        self.native.inhibit_shortcuts.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire).ok();
+    }
+    #[doc(hidden)] pub fn set_inhibit_shortcuts_state(&self, inhibit: bool) {
+        self.native.inhibit_shortcuts.store(if inhibit { 2 } else { 1 }, Ordering::Release);
+    }
+    /// Physical desktop pixels; retained across recreation. On macOS, resolved against connected
+    /// displays' backing scales; for unambiguous mixed-scale moves when physical display rects
+    /// overlap, use [`Self::set_logical_position`]. Unsupported on Wayland.
+    pub fn set_position(&self, position: (i32, i32)) {
+        self.send(move |slot| WakeEvent::Position(slot, position));
+    }
+    /// Outer position in logical desktop points (top-left origin; negative coordinates are valid).
+    /// On macOS this moves the window directly in AppKit global points, unaffected by the
+    /// window's current display scale. Retained across recreation. Unsupported on Wayland.
+    pub fn set_logical_position(&self, position: (f64, f64)) {
+        self.send(move |slot| WakeEvent::LogicalPosition(slot, position));
+    }
+    pub fn place(&self, display: crate::DisplayTarget, placement: crate::OverlayPlacement) {
+        let place = crate::windows::PlaceRequest::new(display, placement);
+        self.send(move |slot| WakeEvent::Place(slot, Box::new(place)));
+    }
+    /// Sets which edge or corner of this window stays fixed when Rune resizes it
+    /// ([`App::resize_anchor`](crate::App::resize_anchor),
+    /// [`Tx::set_resize_anchor`](crate::Tx::set_resize_anchor)). Retained across native window
+    /// recreation.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, ResizeAnchor, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("launcher", AppSpec::new("Launcher", (600.0, 400.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_resize_anchor(ResizeAnchor::Bottom));
+    /// let _ = spec;
+    /// ```
+    pub fn set_resize_anchor(&self, anchor: crate::ResizeAnchor) {
+        self.send(move |slot| WakeEvent::ResizeAnchor(slot, anchor));
+    }
+    /// Updates this window's minimum and maximum content sizes in logical points while it runs
+    /// ([`Tx::set_window_size_limits`](crate::Tx::set_window_size_limits) from outside a handler).
+    ///
+    /// Passing `None` (or non-positive / non-finite axes) for `min` removes the minimum floor;
+    /// passing `None` (or a non-positive / non-finite axis) for `max` removes the maximum cap.
+    /// When `min` exceeds `max` on an axis, `min` clamps to `max`. Requests are delivered in
+    /// order, so a [`Self::resize`] or [`Self::resize_instant`] called next sees the new limits.
+    /// Retained across native window recreation; ignored on web.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (420.0, 560.0), || (), |_, _| el()))
+    ///     .on_created(|handle| {
+    ///         handle.set_size_limits(Some((200.0, 240.0)), None);
+    ///         handle.resize((200.0, 240.0));
+    ///     });
+    /// let _ = spec;
+    /// ```
+    pub fn set_size_limits(&self, min: Option<(f32, f32)>, max: Option<(f32, f32)>) {
+        let limits = crate::window::spec::WindowSizeLimits::new(min, max);
+        self.send(move |slot| WakeEvent::SizeLimits(slot, limits));
+    }
+    /// Constrains this window's content area to `ratio = Some((width, height))`, or clears the
+    /// constraint with `None` (or any non-positive / non-finite ratio). Retained across native
+    /// window recreation.
+    ///
+    /// Enforced during user resizes on macOS (`NSWindow.contentAspectRatio`), Windows
+    /// (`WM_SIZING` content-area adjustment, composing with `min_size`/`max_size`), and X11
+    /// (`WM_NORMAL_HINTS` `PAspect`); Wayland exposes no toplevel aspect-ratio protocol for user
+    /// drags. Programmatic resizes ([`Self::resize`], [`Self::resize_instant`],
+    /// [`crate::Tx::resize_window`]) that overflow the screen's usable area (or `max_size`)
+    /// scale their content area down proportionally at `ratio` without shrinking below
+    /// `min_size`. Safe to call from any thread; requests made before the window starts apply
+    /// once it does. Ignored on iOS, Android, web, and headless runs without a desktop.
+    ///
+    /// ```no_run
+    /// use rune::{AppSpec, WindowSpec, el};
+    ///
+    /// let spec = WindowSpec::new("device", AppSpec::new("Device", (360.0, 780.0), || (), |_, _| el()))
+    ///     .on_created(|handle| handle.set_aspect_ratio(Some((9.0, 19.5))));
+    /// let _ = spec;
+    /// ```
+    pub fn set_aspect_ratio(&self, ratio: Option<(f32, f32)>) {
+        let ratio = crate::window::spec::sanitize_aspect_ratio(ratio);
+        self.send(move |slot| WakeEvent::AspectRatio(slot, ratio));
+    }
+    /// [`crate::Tx::resize_window`] from outside a handler, on `tok::motion::DEFAULT`.
+    pub fn resize(&self, size: (f32, f32)) {
+        self.frame(crate::window::frame::FrameRequest { size: Some(size), animate: true, ..Default::default() });
+    }
+    /// [`crate::Tx::resize_window_instant`] from outside a handler.
+    pub fn resize_instant(&self, size: (f32, f32)) {
+        self.frame(crate::window::frame::FrameRequest { size: Some(size), ..Default::default() });
+    }
+    /// [`crate::Tx::center_window`] from outside a handler.
+    pub fn center(&self) {
+        self.frame(crate::window::frame::FrameRequest { center: true, ..Default::default() });
+    }
+    #[doc(hidden)] pub fn frame(&self, request: crate::window::frame::FrameRequest) {
+        self.send(move |slot| WakeEvent::Frame(slot, request));
+    }
+    /// Show/recreate, or hide while keeping state. A launcher takes keys and reveals cached
+    /// pixels; an ordinary window shows without requesting focus.
+    pub fn set_visible(&self, visible: bool) {
+        let request = if visible { WindowRequest::Show } else { WindowRequest::Hide };
+        self.send(move |slot| WakeEvent::Window(slot, request));
+    }
+    pub fn show(&self) { self.set_visible(true); }
+    pub fn hide(&self) { self.set_visible(false); }
+    /// [`hide`](Self::hide), with the native window off the screen before this returns, so a
+    /// screen grab made next in the same handler doesn't see it. Call it on the UI thread.
+    ///
+    /// On Windows the window hides with DWM's fade turned off (`DWMWA_TRANSITIONS_FORCEDISABLED`
+    /// around `ShowWindow(SW_HIDE)`) and this returns after `DwmFlush`, once DWM has composed a
+    /// frame without it; it blocks for up to one refresh. Elsewhere it is [`hide`](Self::hide).
+    /// Either way the window's host still takes the hide on its next turn (keys released, frames
+    /// stopped), as with [`hide`](Self::hide).
+    pub fn hide_now(&self) {
+        #[cfg(target_os = "windows")]
+        if let Ok(window) = self.window() { crate::platform::win32::hide_now(&window); }
+        self.hide();
+    }
+    /// Focus/activate an already-visible window, restoring it if minimized.
+    /// On Wayland this requests attention; use [`activate`](Self::activate) for compositor-authorized focus.
+    pub fn focus(&self) { self.send(WakeEvent::Focus); }
+    /// Show, restore and activate, creating the window if needed (see `AppHandle::open`).
+    /// A default close destroys its host; use App::keep_running to reopen.
+    /// Windows added with `App::window` always reopen. Requests made before the loop runs
+    /// apply once the window's host starts.
+    pub fn open(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Open(None))); }
+    /// Show, restore and focus the window with an activation token another process forwarded
+    /// (`XDG_ACTIVATION_TOKEN` on Wayland, `DESKTOP_STARTUP_ID` on X11), so the compositor
+    /// lets it take focus (see [`AppHandle::activate`](crate::AppHandle::activate)).
+    /// An empty token or a platform without activation tokens behaves like [`open`](Self::open).
+    pub fn activate(&self, token: impl Into<String>) {
+        let token = Some(token.into()).filter(|t| !t.is_empty());
+        self.send(move |slot| WakeEvent::Window(slot, WindowRequest::Open(token)));
+    }
+    pub fn close(&self) { self.send(|slot| WakeEvent::Window(slot, WindowRequest::Close)); }
+    /// Borrow a raw native handle while alive. Platform thread restrictions still apply;
+    /// do not retain an extracted pointer beyond the callback.
+    pub fn with_raw_handle<R>(&self, f: impl for<'a> FnOnce(crate::raw_window_handle::WindowHandle<'a>) -> R) -> Result<R, String> {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { let _ = f; Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            let window = self.window()?;
+            let handle = window.window_handle().map_err(|e| e.to_string())?;
+            Ok(f(handle))
+        }
+    }
+    /// Borrow the display's raw native handle while the window is alive.
+    ///
+    /// Platform thread restrictions still apply (call on the UI thread). The borrowed
+    /// [`DisplayHandle`](crate::raw_window_handle::DisplayHandle) names winit's native display
+    /// connection (`wl_display` on Wayland, the Xlib display or XCB connection on X11, etc.), so
+    /// protocol objects or event queues attached to the window's surface belong on this display.
+    ///
+    /// The display connection stays alive only while the event loop runs, not after
+    /// [`App::run`](crate::App::run) or [`App::try_run`](crate::App::try_run) returns; closing an
+    /// individual window does not close the shared display while other windows or `keep_running`
+    /// keep the loop alive. Register [`App::on_display_close`](crate::App::on_display_close) to
+    /// destroy foreign proxies or queues bound on this display before the event loop drops windows
+    /// and closes the native display.
+    ///
+    /// Returns `Err("window is closed")` before the native window exists or after it closes, and
+    /// on headless or web runs.
+    ///
+    /// ```no_run
+    /// use rune::{App, AppSpec, el};
+    ///
+    /// App::new(AppSpec::new("Display", (320.0, 200.0), || (), |_, _| el()))
+    ///     .on_window(|window| {
+    ///         let _ = window.with_raw_display_handle(|display| format!("{:?}", display.as_raw()));
+    ///     })
+    ///     .run();
+    /// ```
+    pub fn with_raw_display_handle<R>(
+        &self,
+        f: impl for<'a> FnOnce(crate::raw_window_handle::DisplayHandle<'a>) -> R,
+    ) -> Result<R, String> {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        { let _ = f; Err("window is closed".into()) }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            use crate::raw_window_handle::HasDisplayHandle;
+            let window = self.window()?;
+            let handle = window.display_handle().map_err(|e| e.to_string())?;
+            Ok(f(handle))
+        }
+    }
+}

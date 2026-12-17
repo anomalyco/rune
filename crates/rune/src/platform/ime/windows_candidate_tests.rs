@@ -182,7 +182,7 @@ fn runi_preserves_wm_ime_setcontext_candidate_ui_and_sync_ime_publishes_area_bef
     // RUNI must never intercept WM_IME_SETCONTEXT or strip ISC_SHOWUIALLCANDIDATEWINDOW:
     // Win32's Default IME / TSF CUAS latches candidate-UI visibility for the active context,
     // so stripping it suppresses the candidate window for Microsoft Pinyin, WeType, and others.
-    let win_ime = read_lf("crates/rune/src/platform/ime/windows.rs");
+    let win_ime = read_lf("crates/rune-host/src/platform/ime/windows.rs");
     let win_ime_code: String = win_ime
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -222,9 +222,9 @@ fn runi_preserves_wm_ime_setcontext_candidate_ui_and_sync_ime_publishes_area_bef
     // sync_ime must publish RUNI cursor_area and ime_text BEFORE calling window.set_ime_allowed
     // (which synchronously sends WM_IME_SETCONTEXT / WM_IME_NOTIFY / WM_IME_REQUEST via
     // ImmAssociateContextEx), while still calling window.set_ime_cursor_area AFTER set_ime_allowed.
-    let host_ime = read_lf("crates/rune/src/input/host_events/ime.rs");
+    let host_ime = read_lf("crates/rune-host/src/input/host_events/ime.rs");
     let sync_code: String = host_ime
-        .split("pub(crate) fn sync_ime(")
+        .split("pub fn sync_ime(")
         .nth(1)
         .and_then(|s| s.split("#[cfg(test)]").next())
         .expect("sync_ime body")

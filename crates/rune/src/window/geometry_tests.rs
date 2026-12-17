@@ -149,7 +149,7 @@ fn every_window_open_path_announces_creation_and_samples_geometry() {
         }
     }
 
-    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let mut files = Vec::new();
     walk(&window_dir, &mut files);
 
@@ -369,7 +369,7 @@ fn idle_state_only_transition_delivers_geometry_and_syncs_tx_window_maximized() 
 fn announce_created_syncs_chrome_before_creation_geometry() {
     let geometry_rs = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/src/window/geometry.rs"
+        "/../rune-host/src/window/geometry.rs"
     ))
     .expect("read src/window/geometry.rs");
 
@@ -540,7 +540,7 @@ fn every_window_destroy_path_notifies_window_released() {
         }
     }
 
-    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/window");
+    let window_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune-host/src/window");
     let mut files = Vec::new();
     walk(&window_dir, &mut files);
 
