@@ -626,13 +626,20 @@ impl WaylandTextInputMachine {
         self.commit_serial = serial;
     }
 
-    fn disable_locally(&mut self, window_id: WindowId, events: &mut Vec<(WindowId, Ime)>) {
-        if let WaylandTextInputPhase::Enabled { had_preedit, .. } =
+    fn disable_locally(&mut self, window_id: WindowId, events: &mut Vec<(WindowId, Ime)>) -> bool {
+        let WaylandTextInputPhase::Enabled { had_preedit, .. } =
             std::mem::replace(&mut self.phase, WaylandTextInputPhase::Disabled)
-        {
-            if had_preedit { events.push((window_id, Ime::Preedit(String::new(), None))); }
-            events.push((window_id, Ime::Disabled));
-        }
+        else { return false };
+        if had_preedit { events.push((window_id, Ime::Preedit(String::new(), None))); }
+        events.push((window_id, Ime::Disabled));
+        true
+    }
+
+    fn disable_on_wire(&mut self, window_id: WindowId, step: &mut WaylandTextInputStep) {
+        if !self.disable_locally(window_id, &mut step.events) { return; }
+        self.commit_serial = self.commit_serial.wrapping_add(1);
+        let req = WaylandTextInputRequests { disable: true, commit: true, ..Default::default() };
+        step.requests.push(req);
     }
 
     pub(crate) fn on_enter(
@@ -640,22 +647,28 @@ impl WaylandTextInputMachine {
         cursor_area: Option<(i32, i32, i32, i32)>,
     ) -> WaylandTextInputStep {
         let mut step = WaylandTextInputStep::default();
-        if let Some(prev) = self.focused_window.filter(|&prev| prev != window_id) {
-            self.disable_locally(prev, &mut step.events);
-        }
+        if let Some(prev) = self.focused_window.take() { self.disable_on_wire(prev, &mut step); }
         self.focused_window = Some(window_id);
         let sync = self.sync_for_window(allowed, false, purpose, cursor_area);
-        step.requests = sync.requests;
+        step.requests.extend(sync.requests);
         step.events.extend(sync.events);
         step
     }
 
-    pub(crate) fn on_enter_unknown(&mut self) -> Vec<(WindowId, Ime)> {
+    pub(crate) fn on_enter_unknown(&mut self) -> WaylandTextInputStep {
+        let mut step = WaylandTextInputStep::default();
+        match self.focused_window.take() {
+            Some(prev) => self.disable_on_wire(prev, &mut step),
+            None => self.phase = WaylandTextInputPhase::Disabled,
+        }
+        step
+    }
+
+    pub(crate) fn on_seat_removed(&mut self) -> Vec<(WindowId, Ime)> {
         let mut events = Vec::new();
-        if let Some(prev) = self.focused_window.take() {
-            self.disable_locally(prev, &mut events);
-        } else {
-            self.phase = WaylandTextInputPhase::Disabled;
+        match self.focused_window.take() {
+            Some(prev) => { self.disable_locally(prev, &mut events); }
+            None => self.phase = WaylandTextInputPhase::Disabled,
         }
         events
     }
@@ -664,18 +677,13 @@ impl WaylandTextInputMachine {
         let mut step = WaylandTextInputStep::default();
         if self.focused_window == Some(window_id) {
             self.focused_window = None;
-            self.disable_locally(window_id, &mut step.events);
+            self.disable_on_wire(window_id, &mut step);
         }
         step
     }
 
-    pub(crate) fn on_window_closed(&mut self, window_id: WindowId) -> Vec<(WindowId, Ime)> {
-        let mut events = Vec::new();
-        if self.focused_window == Some(window_id) {
-            self.focused_window = None;
-            self.disable_locally(window_id, &mut events);
-        }
-        events
+    pub(crate) fn on_window_closed(&mut self, window_id: WindowId) -> WaylandTextInputStep {
+        self.on_leave(window_id)
     }
 
     pub(crate) fn sync_for_window(
@@ -724,13 +732,7 @@ impl WaylandTextInputMachine {
                     });
                 }
             }
-        } else if matches!(self.phase, WaylandTextInputPhase::Enabled { .. }) {
-            self.commit_serial = self.commit_serial.wrapping_add(1);
-            self.disable_locally(window_id, &mut step.events);
-            step.requests.push(
-                WaylandTextInputRequests { disable: true, commit: true, ..Default::default() },
-            );
-        }
+        } else { self.disable_on_wire(window_id, &mut step); }
         step
     }
 

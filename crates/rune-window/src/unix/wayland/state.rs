@@ -599,7 +599,7 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                     if let Some(mut seat) = state.seats.remove(&seat_id) {
                         #[cfg(feature = "wayland-full")]
                         if let Some(mut ti) = seat.text_input.take() {
-                            for (wid, ime) in ti.on_enter_unknown() {
+                            for (wid, ime) in ti.on_seat_removed() {
                                 if state.windows.contains_key(&wid) {
                                     state.events_sink.push_window_event(WindowEvent::Ime(ime), wid);
                                 }

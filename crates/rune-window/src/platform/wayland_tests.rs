@@ -251,8 +251,12 @@ fn text_input_machine_rejects_stale_done_across_rapid_disable_enable_and_survive
     assert_eq!(ti.on_done(s_pw), vec![(wid, Ime::Commit("pw".into()))]);
 }
 
+fn disable_req() -> WaylandTextInputRequests {
+    WaylandTextInputRequests { disable: true, commit: true, ..Default::default() }
+}
+
 #[test]
-fn text_input_machine_leave_and_window_closed_emit_zero_wire_requests_and_wrap_serials() {
+fn text_input_machine_leave_and_window_closed_disable_on_wire_and_wrap_serials() {
     let wid = WindowId(21);
     let mut ti = WaylandTextInputMachine::new();
     ti.set_commit_serial_for_test(u32::MAX - 1);
@@ -271,11 +275,11 @@ fn text_input_machine_leave_and_window_closed_emit_zero_wire_requests_and_wrap_s
     ti.on_preedit_string(Some("ok".into()), 0, 2);
     assert_eq!(ti.on_done(u32::MAX), vec![(wid, Ime::Preedit("ok".into(), Some((0, 2))))]);
 
-    // Leave emits Preedit("", None) then Disabled with ZERO wire disable/commit requests.
+    // Leave emits disable + commit, advances commit_serial, and emits Preedit("", None) then Disabled.
     let serial_before_leave = ti.commit_serial();
     let leave = ti.on_leave(wid);
-    assert!(leave.requests.is_empty());
-    assert_eq!(ti.commit_serial(), serial_before_leave);
+    assert_eq!(leave.requests, vec![disable_req()]);
+    assert_eq!(ti.commit_serial(), serial_before_leave.wrapping_add(1));
     assert_eq!(ti.focused_window(), None);
     assert!(!ti.is_enabled());
     assert_eq!(
@@ -283,17 +287,231 @@ fn text_input_machine_leave_and_window_closed_emit_zero_wire_requests_and_wrap_s
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
     );
 
-    // WindowClosed also drops active state and emits Preedit("", None) then Disabled cleanly.
-    let _ = ti.on_enter(wid, true, ImePurpose::Terminal, None);
+    // Direct refocus re-enables immediately; WindowClosed emits disable + commit and clears preedit.
+    let reenter = ti.on_enter(wid, true, ImePurpose::Terminal, None);
+    assert_eq!(reenter.requests.len(), 1);
+    assert!(reenter.requests[0].enable && reenter.requests[0].commit);
+    assert_eq!(reenter.events, vec![(wid, Ime::Enabled)]);
     ti.on_preedit_string(Some("cmd".into()), 0, 3);
     let _ = ti.on_done(ti.commit_serial());
-    let closed_events = ti.on_window_closed(wid);
+    let serial_before_close = ti.commit_serial();
+    let closed = ti.on_window_closed(wid);
+    assert_eq!(closed.requests, vec![disable_req()]);
+    assert_eq!(ti.commit_serial(), serial_before_close.wrapping_add(1));
     assert_eq!(ti.focused_window(), None);
     assert!(!ti.is_enabled());
     assert_eq!(
-        closed_events,
+        closed.events,
         vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
     );
+
+    // Deferred refocus (enter with allowed=false, then sync_for_window(true, false)) re-enables cleanly.
+    let deferred = ti.on_enter(wid, false, ImePurpose::Normal, None);
+    assert!(deferred.requests.is_empty());
+    assert!(deferred.events.is_empty());
+    assert_eq!(ti.focused_window(), Some(wid));
+    assert!(!ti.is_enabled());
+    let synced = ti.sync_for_window(true, false, ImePurpose::Normal, Some((2, 4, 3, 12)));
+    assert_eq!(synced.requests.len(), 1);
+    assert!(synced.requests[0].enable && synced.requests[0].commit);
+    assert_eq!(synced.requests[0].cursor_rectangle, Some((2, 4, 3, 12)));
+    assert_eq!(synced.events, vec![(wid, Ime::Enabled)]);
+    assert!(ti.is_enabled());
+    assert_eq!(ti.commit_serial(), serial_before_close.wrapping_add(2));
+}
+
+#[test]
+fn text_input_machine_refocus_reactivates_and_rejects_stale_done_across_leave() {
+    let wid = WindowId(41);
+    let mut ti = WaylandTextInputMachine::new();
+    ti.set_commit_serial_for_test(u32::MAX - 1);
+
+    let enter1 = ti.on_enter(wid, true, ImePurpose::Normal, Some((10, 20, 4, 18)));
+    assert_eq!(enter1.requests.len(), 1);
+    assert!(enter1.requests[0].enable && enter1.requests[0].commit);
+    let s_enter1 = ti.commit_serial();
+    assert_eq!(s_enter1, u32::MAX);
+    ti.on_preedit_string(Some("vi".into()), 0, 2);
+    assert_eq!(ti.on_done(s_enter1), vec![(wid, Ime::Preedit("vi".into(), Some((0, 2))))]);
+
+    // Leave sends disable + commit so Hyprland/wlroots clears enabled state (wrapping serial to 0).
+    let leave = ti.on_leave(wid);
+    assert_eq!(leave.requests, vec![disable_req()]);
+    assert_eq!(
+        leave.events,
+        vec![(wid, Ime::Preedit(String::new(), None)), (wid, Ime::Disabled)]
+    );
+    let s_leave = ti.commit_serial();
+    assert_eq!(s_leave, 0);
+
+    // Stale Done(s_enter1) and Done(s_leave) are ignored while Disabled.
+    ti.on_commit_string(Some("stale_while_disabled".into()));
+    assert!(ti.on_done(s_enter1).is_empty());
+    assert!(ti.on_done(s_leave).is_empty());
+
+    // Direct refocus enables with a fresh serial; prior Done(s_enter1)/Done(s_leave) remain rejected.
+    let enter2 = ti.on_enter(wid, true, ImePurpose::Normal, Some((10, 20, 4, 18)));
+    assert_eq!(
+        enter2.requests,
+        vec![WaylandTextInputRequests {
+            enable: true,
+            content_type: Some(ImePurpose::Normal),
+            cursor_rectangle: Some((10, 20, 4, 18)),
+            commit: true,
+            ..Default::default()
+        }]
+    );
+    assert_eq!(enter2.events, vec![(wid, Ime::Enabled)]);
+    let s_enter2 = ti.commit_serial();
+    assert_eq!(s_enter2, 1);
+
+    ti.on_commit_string(Some("stale_enter1".into()));
+    assert!(ti.on_done(s_enter1).is_empty());
+    ti.on_commit_string(Some("stale_leave".into()));
+    assert!(ti.on_done(s_leave).is_empty());
+    ti.on_commit_string(Some("tiếng".into()));
+    assert_eq!(ti.on_done(s_enter2), vec![(wid, Ime::Commit("tiếng".into()))]);
+
+    // Deferred refocus after leave also rejects stale serials and accepts the new enable serial.
+    let leave2 = ti.on_leave(wid);
+    assert_eq!(leave2.requests, vec![disable_req()]);
+    let s_leave2 = ti.commit_serial();
+    let deferred = ti.on_enter(wid, false, ImePurpose::Normal, None);
+    assert!(deferred.requests.is_empty() && deferred.events.is_empty());
+    let sync = ti.sync_for_window(true, false, ImePurpose::Normal, None);
+    assert_eq!(sync.requests.len(), 1);
+    assert!(sync.requests[0].enable && sync.requests[0].commit);
+    assert_eq!(sync.events, vec![(wid, Ime::Enabled)]);
+    let s_enter3 = ti.commit_serial();
+    ti.on_commit_string(Some("stale_enter2".into()));
+    assert!(ti.on_done(s_enter2).is_empty());
+    ti.on_commit_string(Some("stale_leave2".into()));
+    assert!(ti.on_done(s_leave2).is_empty());
+    ti.on_commit_string(Some("việt".into()));
+    assert_eq!(ti.on_done(s_enter3), vec![(wid, Ime::Commit("việt".into()))]);
+}
+
+#[test]
+fn text_input_machine_leave_is_idempotent_when_disabled_or_unfocused() {
+    let (w1, w2) = (WindowId(51), WindowId(52));
+    let mut ti = WaylandTextInputMachine::new();
+
+    let _ = ti.on_enter(w1, true, ImePurpose::Normal, None);
+    let s1 = ti.commit_serial();
+
+    // Leaving an unfocused window does not disturb w1 or bump commit_serial.
+    let wrong_leave = ti.on_leave(w2);
+    assert!(wrong_leave.requests.is_empty() && wrong_leave.events.is_empty());
+    assert_eq!(ti.focused_window(), Some(w1));
+    assert!(ti.is_enabled());
+    assert_eq!(ti.commit_serial(), s1);
+
+    // Explicit disable sends disable + commit once; subsequent leave and repeat leave are no-ops.
+    let dis = ti.sync_for_window(false, false, ImePurpose::Normal, None);
+    assert_eq!(dis.requests, vec![disable_req()]);
+    assert_eq!(dis.events, vec![(w1, Ime::Disabled)]);
+    let s_dis = ti.commit_serial();
+    assert_eq!(s_dis, s1.wrapping_add(1));
+
+    let leave_disabled = ti.on_leave(w1);
+    assert!(leave_disabled.requests.is_empty() && leave_disabled.events.is_empty());
+    assert_eq!(ti.focused_window(), None);
+    assert_eq!(ti.commit_serial(), s_dis);
+
+    let leave_again = ti.on_leave(w1);
+    assert!(leave_again.requests.is_empty() && leave_again.events.is_empty());
+    assert_eq!(ti.commit_serial(), s_dis);
+
+    // Closing a focused window while Disabled emits no wire request and leaves serial unchanged.
+    let _ = ti.on_enter(w1, false, ImePurpose::Normal, None);
+    let close_disabled = ti.on_window_closed(w1);
+    assert!(close_disabled.requests.is_empty() && close_disabled.events.is_empty());
+    assert_eq!(ti.focused_window(), None);
+    assert_eq!(ti.commit_serial(), s_dis);
+}
+
+#[test]
+fn text_input_machine_missing_leave_enter_unknown_and_seat_removed() {
+    let (w1, w2) = (WindowId(61), WindowId(62));
+    let mut ti = WaylandTextInputMachine::new();
+
+    // Cross-window enter without leave when next window has ime_allowed = false.
+    let _ = ti.on_enter(w1, true, ImePurpose::Normal, None);
+    ti.on_preedit_string(Some("a".into()), 0, 1);
+    let _ = ti.on_done(ti.commit_serial());
+    let s1 = ti.commit_serial();
+    let switch_off = ti.on_enter(w2, false, ImePurpose::Normal, None);
+    assert_eq!(switch_off.requests, vec![disable_req()]);
+    assert_eq!(
+        switch_off.events,
+        vec![(w1, Ime::Preedit(String::new(), None)), (w1, Ime::Disabled)]
+    );
+    assert_eq!(ti.focused_window(), Some(w2));
+    assert!(!ti.is_enabled());
+    assert_eq!(ti.commit_serial(), s1.wrapping_add(1));
+
+    // Cross-window enter without leave when next window has ime_allowed = true.
+    let _ = ti.on_enter(w1, true, ImePurpose::Normal, None);
+    let s2 = ti.commit_serial();
+    let switch_on = ti.on_enter(w2, true, ImePurpose::Terminal, Some((1, 2, 3, 4)));
+    assert_eq!(
+        switch_on.requests,
+        vec![
+            disable_req(),
+            WaylandTextInputRequests {
+                enable: true,
+                content_type: Some(ImePurpose::Terminal),
+                cursor_rectangle: Some((1, 2, 3, 4)),
+                commit: true,
+                ..Default::default()
+            },
+        ]
+    );
+    assert_eq!(switch_on.events, vec![(w1, Ime::Disabled), (w2, Ime::Enabled)]);
+    assert_eq!(ti.focused_window(), Some(w2));
+    assert!(ti.is_enabled());
+    assert_eq!(ti.commit_serial(), s2.wrapping_add(2));
+
+    // Duplicate same-window enter without leave also resets on the wire and advances min_valid_serial.
+    let s3 = ti.commit_serial();
+    let dup = ti.on_enter(w2, true, ImePurpose::Terminal, None);
+    assert_eq!(dup.requests.len(), 2);
+    assert_eq!(dup.requests[0], disable_req());
+    assert!(dup.requests[1].enable && dup.requests[1].commit);
+    assert_eq!(dup.events, vec![(w2, Ime::Disabled), (w2, Ime::Enabled)]);
+    assert_eq!(ti.commit_serial(), s3.wrapping_add(2));
+    ti.on_commit_string(Some("stale_dup".into()));
+    assert!(ti.on_done(s3).is_empty());
+
+    // Entering an unknown surface disables on the wire and bumps commit_serial.
+    ti.on_preedit_string(Some("x".into()), 0, 1);
+    let _ = ti.on_done(ti.commit_serial());
+    let s4 = ti.commit_serial();
+    let unknown = ti.on_enter_unknown();
+    assert_eq!(unknown.requests, vec![disable_req()]);
+    assert_eq!(
+        unknown.events,
+        vec![(w2, Ime::Preedit(String::new(), None)), (w2, Ime::Disabled)]
+    );
+    assert_eq!(ti.focused_window(), None);
+    assert!(!ti.is_enabled());
+    assert_eq!(ti.commit_serial(), s4.wrapping_add(1));
+    let unknown_again = ti.on_enter_unknown();
+    assert!(unknown_again.requests.is_empty() && unknown_again.events.is_empty());
+    assert_eq!(ti.commit_serial(), s4.wrapping_add(1));
+
+    // Seat removal performs local-only cleanup with zero serial bump before proxy destruction.
+    let _ = ti.on_enter(w1, true, ImePurpose::Normal, None);
+    ti.on_preedit_string(Some("gone".into()), 0, 4);
+    let _ = ti.on_done(ti.commit_serial());
+    let s5 = ti.commit_serial();
+    let removed = ti.on_seat_removed();
+    assert_eq!(removed, vec![(w1, Ime::Preedit(String::new(), None)), (w1, Ime::Disabled)]);
+    assert_eq!(ti.focused_window(), None);
+    assert!(!ti.is_enabled());
+    assert_eq!(ti.commit_serial(), s5);
+    assert!(ti.on_seat_removed().is_empty());
+    assert_eq!(ti.commit_serial(), s5);
 }
 
 #[test]
