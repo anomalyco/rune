@@ -13485,21 +13485,34 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         ]));
         const btn = h.a11yNodes.get('button:#0/btn');
 
-        // 1. Focused textarea with DOM focus on canvas or body receives document paste via clipboardData.
-        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
-        canvas.focus();
-        events.length = 0;
-        const pCanvas = makePaste(canvas, 'from-canvas', '<b>from-canvas</b>');
-        doc.dispatchEvent(pCanvas.ev);
-        assert.equal(pCanvas.isPrevented(), true);
-        assert.deepEqual(events, [{ kind: 'paste', text: 'from-canvas', html: '<b>from-canvas</b>', image: false, files: [] }]);
-
+        // 1. Initial sync with editing == false (body active, domFocused === false) skips focusInput
+        //    and receives document paste via clipboardData without window keydown emitting field_blur.
         doc.activeElement = body;
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        assert.equal(h.domFocused, false);
+        assert.equal(doc.activeElement, body);
         events.length = 0;
+        dispatchKeydown(win, { target: body, key: 'v', code: 'KeyV', ctrlKey: true });
+        assert.deepEqual(events.filter(e => e.kind === 'field_blur'), []);
         const pBody = makePaste(body, 'from-body');
         doc.dispatchEvent(pBody.ev);
         assert.equal(pBody.isPrevented(), true);
-        assert.deepEqual(events, [{ kind: 'paste', text: 'from-body', html: '', image: false, files: [] }]);
+        assert.deepEqual(events.filter(e => e.kind !== 'mods'), [{ kind: 'paste', text: 'from-body', html: '', image: false, files: [] }]);
+
+        // Canvas active with pendingFieldBlur (domFocused === false) also keeps h.key and delivers canvas paste.
+        canvas.focus();
+        h.pendingFieldBlur = true;
+        bridge.sync(h, 'prompt', 'hi', 0, 2, 2, false);
+        assert.equal(h.domFocused, false);
+        assert.equal(doc.activeElement, canvas);
+        events.length = 0;
+        dispatchKeydown(win, { target: canvas, key: 'v', code: 'KeyV', ctrlKey: true });
+        assert.deepEqual(events.filter(e => e.kind === 'field_blur'), []);
+        const pCanvas = makePaste(canvas, 'from-canvas', '<b>from-canvas</b>');
+        doc.dispatchEvent(pCanvas.ev);
+        assert.equal(pCanvas.isPrevented(), true);
+        assert.deepEqual(events.filter(e => e.kind !== 'mods'), [{ kind: 'paste', text: 'from-canvas', html: '<b>from-canvas</b>', image: false, files: [] }]);
+        h.pendingFieldBlur = false;
 
         // 2. Single-line input and password fields: ownsPaste uses h.field; password strips html/image/files.
         bridge.sync(h, 'email', '', 0, 0, 0, false, true, 'email', 'email');
@@ -13533,9 +13546,9 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         assert.equal(pDirect.isPrevented(), true);
         assert.deepEqual(events, [{ kind: 'paste', text: 'once', html: '', image: false, files: [] }]);
 
-        // 4. Paste chords (Ctrl/Cmd+V, Shift+V, Shift+Insert, non-Latin KeyV, Dvorak Period='v')
-        //    stay un-prevented on field & canvas and stop before rune-window's bubble listener.
-        const pasteChords = [
+        // 4. Field paste chords (including Shift+V paste-plain and non-Latin KeyV) stay un-prevented
+        //    on h.textarea; non-macOS canvas capture strictly matches edit_command_on (Ctrl+V & Shift+Insert).
+        const fieldPasteChords = [
             { key: 'v', code: 'KeyV', ctrlKey: true },
             { key: 'v', code: 'KeyV', metaKey: true },
             { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
@@ -13546,21 +13559,40 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
             { key: 'ر', code: 'KeyV', metaKey: true },
             { key: 'v', code: 'Period', ctrlKey: true },
         ];
-        for (const chord of pasteChords) {
+        for (const chord of fieldPasteChords) {
             events.length = 0;
-            winitBubbleKeys = [];
             bridge.syncAutoscroll(h, true);
             bridge.syncAutoscroll(h, false);
             assert.equal(dispatchKeydown(h.textarea, chord), false, `textarea must not prevent ${JSON.stringify(chord)}`);
             assert.equal(h.suppressMiddlePaste, false, `textarea must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
             assert.deepEqual(events, []);
-
-            canvas.focus();
+        }
+        const linuxCanvasPaste = [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true }, // CapsLock (shiftKey=false)
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'м', code: 'KeyV', ctrlKey: true },
+            { key: 'ω', code: 'KeyV', ctrlKey: true },
+            { key: 'v', code: 'Period', ctrlKey: true },
+        ];
+        canvas.focus();
+        for (const chord of linuxCanvasPaste) {
+            winitBubbleKeys = [];
             bridge.syncAutoscroll(h, true);
             bridge.syncAutoscroll(h, false);
             assert.equal(dispatchKeydown(canvas, chord), false, `canvas must not prevent ${JSON.stringify(chord)}`);
             assert.equal(h.suppressMiddlePaste, false, `canvas must clear suppressMiddlePaste for ${JSON.stringify(chord)}`);
             assert.deepEqual(winitBubbleKeys, [], `canvas paste chord must stop before bubble listener: ${JSON.stringify(chord)}`);
+        }
+        // Non-macOS Meta+V and Ctrl+Shift+V are NOT captured on canvas (reach Rune / app shortcuts).
+        for (const appChord of [
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+        ]) {
+            winitBubbleKeys = [];
+            assert.equal(dispatchKeydown(canvas, appChord), true, `linux canvas must not swallow ${JSON.stringify(appChord)}`);
+            assert.deepEqual(winitBubbleKeys, [appChord.key]);
         }
 
         // 5. Shift+Insert in appIme also stays un-prevented without forwarding Insert.
@@ -13648,14 +13680,80 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         assert.equal(h.field.style.pointerEvents, 'auto');
         assert.deepEqual(events.filter(e => e.kind === 'secondary_browser'), [{ kind: 'secondary_browser' }]);
 
+        // Non-field 'app' (or unfocused field B while field A is focused) never arms h.field.
         events.length = 0;
         bridge.syncSecondary(h, 'app');
         win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
         assert.equal(h.menu, 'browser');
         assert.equal(h.fieldArmed, false);
         assert.equal(h.field.style.pointerEvents, 'none');
+
+        // Even if 'app_field' arrives with no focused field (h.key === ''), fall back to 'text' without arming.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.syncSecondary(h, 'app_field');
+        win.dispatchEvent({ type: 'pointerup', target: canvas, pointerType: 'mouse', button: 2, clientX: 40, clientY: 50, shiftKey: true });
+        assert.equal(h.menu, 'browser');
+        assert.equal(h.fieldArmed, false);
+        assert.equal(h.field.style.pointerEvents, 'none');
     } finally {
         bridge.destroy(h);
+    }
+
+    // 9b. macOS canvas capture: only Cmd+V (and non-Latin Cmd+KeyV) is captured; Ctrl+V,
+    //     Shift+Insert, and Cmd+Shift+V pass through to rune-window / Rune.
+    const macCtx = setup({ platform: 'MacIntel' });
+    let macBubble = [];
+    macCtx.canvas.addEventListener('keydown', ev => { macBubble.push(ev.key); });
+    try {
+        macCtx.doc.activeElement = macCtx.body;
+        bridge.sync(macCtx.h, 'prompt', 'hi', 0, 2, 2, false);
+        for (const chord of [
+            { key: 'v', code: 'KeyV', metaKey: true },
+            { key: 'ر', code: 'KeyV', metaKey: true },
+            { key: 'v', code: 'Period', metaKey: true },
+        ]) {
+            macBubble = [];
+            assert.equal(dispatchKeydown(macCtx.canvas, chord), false, `mac canvas must capture ${JSON.stringify(chord)}`);
+            assert.deepEqual(macBubble, []);
+        }
+        for (const appChord of [
+            { key: 'v', code: 'KeyV', ctrlKey: true },
+            { key: 'Insert', code: 'Insert', shiftKey: true },
+            { key: 'V', code: 'KeyV', metaKey: true, shiftKey: true },
+            { key: 'v', code: 'KeyV', metaKey: true, altKey: true },
+        ]) {
+            macBubble = [];
+            assert.equal(dispatchKeydown(macCtx.canvas, appChord), true, `mac canvas must not swallow ${JSON.stringify(appChord)}`);
+            assert.deepEqual(macBubble, [appChord.key]);
+        }
+    } finally {
+        bridge.destroy(macCtx.h);
+    }
+
+    // 9c. preserveHostFocus: body paste stays host's; canvas paste delivers when canvas holds focus.
+    const phf = setup();
+    const phfCanvas = phf.doc.createElement('canvas');
+    phf.body.append(phfCanvas);
+    const phfEvents = [];
+    const phfH = bridge.mount(phfCanvas, msg => phfEvents.push(JSON.parse(msg)), true, false, false, 'data-testid', false, false, true);
+    try {
+        phf.doc.activeElement = phf.body;
+        bridge.sync(phfH, 'prompt', 'hi', 0, 2, 2, false);
+        phfEvents.length = 0;
+        const pHostBody = makePaste(phf.body, 'host-body');
+        phf.doc.dispatchEvent(pHostBody.ev);
+        assert.equal(pHostBody.isPrevented(), false);
+        assert.deepEqual(phfEvents, []);
+
+        phfCanvas.focus();
+        phfEvents.length = 0;
+        const pPhfCanvas = makePaste(phfCanvas, 'rune-canvas');
+        phf.doc.dispatchEvent(pPhfCanvas.ev);
+        assert.equal(pPhfCanvas.isPrevented(), true);
+        assert.deepEqual(phfEvents, [{ kind: 'paste', text: 'rune-canvas', html: '', image: false, files: [] }]);
+    } finally {
+        bridge.destroy(phfH);
+        bridge.destroy(phf.h);
     }
 
     // 10. Automation mode: mirror button respects h.key paste chords (including Cyrillic KeyV) and
@@ -13676,6 +13774,9 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'v', code: 'KeyV', ctrlKey: true }), false);
         assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'м', code: 'KeyV', ctrlKey: true }), false);
         assert.deepEqual(auto.events, []);
+        assert.equal(dispatchKeydown(auto.h.a11y, { target: ab, key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true }), true);
+        assert.equal(auto.events.length, 1);
+        auto.events.length = 0;
 
         assert.equal(dispatchKeydown(tb, { key: 'м', code: 'KeyV', ctrlKey: true }), false);
         assert.equal(dispatchKeydown(tb, { key: 'k', code: 'KeyV', ctrlKey: true }), true);

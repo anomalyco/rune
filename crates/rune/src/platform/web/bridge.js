@@ -131,13 +131,25 @@ function isPlainCopyChord(event) {
     return isPrimaryShortcut(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
 }
 
+function isPasteKeyV(event) {
+    const key = typeof event.key === 'string' ? event.key : '';
+    return key.toLowerCase() === 'v' || (!/^[a-z]$/i.test(key) && event.code === 'KeyV');
+}
+
+// Matches `rune_core::keys::KeyEvent::edit_command_on` so canvas/a11y capture never swallows
+// app shortcuts (macOS Ctrl+V / Shift+Insert, non-macOS Meta+V, or Ctrl/Cmd+Shift+V).
+function isPrimaryPasteChord(event, mac = isMac()) {
+    if (event.getModifierState?.('AltGraph')) return false;
+    if (isPrimaryShortcut(event, mac) && !event.altKey && !event.shiftKey) return isPasteKeyV(event);
+    return !mac && !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
+}
+
+// Broader match for hidden fields, mirror textboxes, and middle-paste clearing so native
+// Ctrl/Cmd+Shift+V (paste plain text) and existing app-IME tests keep working inside fields.
 function isPasteKeyChord(event) {
     if (event.getModifierState?.('AltGraph')) return false;
-    const key = typeof event.key === 'string' ? event.key : '';
-    if (Boolean(event.metaKey) !== Boolean(event.ctrlKey) && !event.altKey) {
-        return key.toLowerCase() === 'v' || (!/^[a-z]$/i.test(key) && event.code === 'KeyV');
-    }
-    return !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && key === 'Insert';
+    if (Boolean(event.metaKey) !== Boolean(event.ctrlKey) && !event.altKey) return isPasteKeyV(event);
+    return !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
 }
 
 function browserShortcut(event, inField = false) {
@@ -1963,7 +1975,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(canvas, 'keydown', event => {
         if (h.disposed || h.syncing || h.autoscroll || event.isComposing || event.keyCode === 229) return;
         if ((!h.key && !isAppImeField(h.field)) || isEditableElement(rawTarget(event))) return;
-        if (!isPasteKeyChord(event)) return;
+        if (!isPrimaryPasteChord(event)) return;
         h.shift = event.shiftKey;
         clearMiddlePasteSuppression(h);
         // Stop before rune-window's bubble listener so the chord never triggers an async
@@ -2254,7 +2266,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
                 const nav = ['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
                 if (!chord && !nav.includes(event.key)) return;
-                if ((h.key || isAppImeField(h.field)) && isPasteKeyChord(event)) return;
+                if (isAppImeField(h.field) ? isPasteKeyChord(event) : (h.key && isPrimaryPasteChord(event))) return;
                 const browser = browserShortcut(event, false);
                 if (!browser) event.preventDefault();
                 h.keyUsed = false;
@@ -4300,7 +4312,7 @@ function armMenu(h, x, y, browser) {
     disarmMenu(h);
     if (h.secondary === 'primary') { h.secondary = ''; h.menu = 'rune'; return false; }
     const claim = h.secondary === 'app_field'
-        ? (browser ? 'field' : 'app')
+        ? (browser ? (h.key ? 'field' : 'text') : 'app')
         : (h.secondary === 'app' && browser ? 'text' : h.secondary);
     h.secondary = '';
     if (claim === 'app') { h.menu = 'rune'; return false; }

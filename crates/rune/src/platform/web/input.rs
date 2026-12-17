@@ -187,6 +187,42 @@ pub(super) fn pasted_image_promise(handle: &JsValue) -> js_sys::Promise {
     pasted_image(handle, crate::clipboard::MAX_IMAGE_BYTES as u32)
 }
 
+/// Extracts text, HTML, and web-file handles from a DOM bridge `paste` event.
+pub(super) fn take_paste_content(event: &mut rune_json::Value) -> crate::ClipboardContent {
+    let text = match event.get_mut("text") {
+        Some(rune_json::Value::String(s)) => std::mem::take(s),
+        _ => String::new(),
+    };
+    let mut content = crate::ClipboardContent::new(text);
+    if let Some(rune_json::Value::String(html)) = event.get_mut("html") && !html.is_empty() {
+        content = content.with_html(std::mem::take(html));
+    }
+    // Claim the page's file handles now, so dropping the paste releases them.
+    content.with_web_files(crate::clipboard::web_file::from_event(&event["files"]))
+}
+
+impl Running {
+    /// Routes a DOM `paste` event to the focused in-canvas window.
+    ///
+    /// In-canvas slots do not own a separate `clipboard::Client` reply queue yet, so text, HTML,
+    /// and file payloads are delivered synchronously without spawning an async PNG decode that
+    /// would drain into the primary runtime; image-only pastes are consumed without replacing text.
+    pub(super) fn in_canvas_paste(&mut self, event: &mut rune_json::Value) -> bool {
+        let content = take_paste_content(event);
+        if event["image"].as_bool() == Some(true) && content.is_empty() {
+            return false;
+        }
+        let clipboard = &self.clipboard;
+        self.in_canvas
+            .manager
+            .with_focused_driver(|rt, app, _| {
+                clipboard.paste_event_core(rt, content, None::<fn() -> js_sys::Promise>);
+                let _ = rt.frame(app, 0.0);
+            })
+            .is_some()
+    }
+}
+
 impl Bridge {
     pub(super) fn new(canvas: &web_sys::HtmlCanvasElement,
         running: std::rc::Weak<RefCell<Option<Running>>>, window: Arc<Window>,
