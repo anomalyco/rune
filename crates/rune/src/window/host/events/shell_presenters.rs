@@ -14,7 +14,12 @@
 #![forbid(unsafe_code)]
 
 use std::cell::OnceCell;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
+
+#[cfg(target_os = "macos")]
+use rune_transfer::clipboard::ClipboardImage;
 
 #[cfg(any(
     test,
@@ -31,6 +36,8 @@ use winit::window::Window;
 use crate::app::Shared;
 use crate::el::used;
 use crate::render::{Gpu, Renderer};
+#[cfg(target_os = "macos")]
+use crate::runtime::hooks::HookSlot;
 use crate::runtime::{AppDriver, RuntimeCore, Waker};
 use crate::window::{AnyHost, WakeEvent};
 
@@ -182,6 +189,8 @@ pub(crate) struct NativeMenuHostHooks {
     pub(crate) adopt_standard_view: fn(),
     #[cfg(target_os = "macos")]
     pub(crate) take_unhandled: fn(Option<&crate::KeyEvent>) -> Option<crate::runtime::Unhandled>,
+    #[cfg(target_os = "macos")]
+    pub(crate) promote_default_menu: fn(&rune_objc::app_kit::NSApplication),
 }
 
 #[cfg(all(
@@ -256,6 +265,19 @@ pub(crate) fn native_menu_list_window(window: &Window) {
     }
     #[cfg(not(feature = "desktop-shell"))]
     let _ = window;
+}
+
+/// Promotes an accessory app's menu bar to winit's default app menu when its Dock icon becomes
+/// visible. No-op when native menus are unregistered.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn native_menu_promote_default_menu(app: &rune_objc::app_kit::NSApplication) {
+    #[cfg(feature = "desktop-shell")]
+    if let Some(h) = NATIVE_MENU_HOST.get() {
+        (h.promote_default_menu)(app);
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    let _ = app;
 }
 
 /// Installs macOS standard Edit/Window menu items on startup; no-op when unregistered.
@@ -536,6 +558,8 @@ pub(crate) const fn virtual_file_dialogs_for(
 pub(crate) struct PopupMenuHostHooks {
     pub(crate) start: fn(Waker),
     pub(crate) new_presenter: fn(Waker) -> Box<dyn PopupMenuPresenter>,
+    #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
+    pub(crate) will_suppress_left_mouse_down: fn(&rune_objc::app_kit::NSEvent) -> bool,
 }
 
 static PENDING_POPUP_TURN: Mutex<Option<Waker>> = Mutex::new(None);
@@ -558,6 +582,29 @@ pub(crate) fn register_popup_menu_host(hooks: PopupMenuHostHooks) {
 #[cfg(all(feature = "desktop-shell", target_os = "windows"))]
 pub(crate) fn pending_popup_turn() -> Option<Waker> {
     crate::sync::lock_unpoisoned(&PENDING_POPUP_TURN).clone()
+}
+
+/// Whether `event` is a left mouse-down that a macOS pop-up menu will suppress. Returns `false`
+/// until pop-up menu hooks are registered or latched by element/API usage.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn popup_menu_will_suppress_left_mouse_down(
+    event: &rune_objc::app_kit::NSEvent,
+) -> bool {
+    #[cfg(feature = "desktop-shell")]
+    {
+        lazy_host(
+            &POPUP_MENU_HOST,
+            used::popup_menu_used,
+            register_popup_menu_default,
+        )
+        .is_some_and(|h| (h.will_suppress_left_mouse_down)(event))
+    }
+    #[cfg(not(feature = "desktop-shell"))]
+    {
+        let _ = event;
+        false
+    }
 }
 
 /// Saves the event loop's modal-turn waker and forwards it to `popup_menu` once active.
@@ -659,10 +706,60 @@ impl PopupMenuPresenter for PopupMenuSlot {
     }
 }
 
+#[cfg(target_os = "macos")]
+static TIFF_TO_PNG_HOOK: HookSlot<fn(&[u8]) -> Option<ClipboardImage>> = HookSlot::new();
+
+/// Registers the macOS TIFF-to-PNG transcoder hook on first file-drop target or clipboard use so
+/// plain apps without drop targets or clipboard usage dead-strip ImageIO TIFF transcoding.
+#[cfg(target_os = "macos")]
+#[inline]
+pub(crate) fn register_tiff_to_png() {
+    if TIFF_TO_PNG_HOOK.get().is_some() {
+        return;
+    }
+    register_tiff_to_png_cold();
+}
+
+#[cfg(target_os = "macos")]
+#[cold]
+#[inline(never)]
+fn register_tiff_to_png_cold() {
+    TIFF_TO_PNG_HOOK.register(rune_transfer::clipboard::tiff_to_png);
+}
+
+/// Transcodes macOS TIFF bytes to PNG through the lazy `TIFF_TO_PNG_HOOK` slot.
+#[cfg(target_os = "macos")]
+pub(crate) fn tiff_to_png_via_hook(tiff: &[u8]) -> Option<ClipboardImage> {
+    if TIFF_TO_PNG_HOOK.get().is_none()
+        && (used::USED_TIFF_TO_PNG.load(Ordering::Relaxed) || used::clipboard_used())
+    {
+        register_tiff_to_png_cold();
+    }
+    if let Some(&convert) = TIFF_TO_PNG_HOOK.get() {
+        convert(tiff)
+    } else {
+        #[cfg(test)]
+        {
+            rune_transfer::clipboard::tiff_to_png(tiff)
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+}
+
 /// Desktop clipboard callbacks registered lazily when `CLIPBOARD_HOOK` activates.
 pub(crate) struct ClipboardHostHooks {
     pub(crate) new_client: fn(Waker) -> Box<dyn ClipboardClient>,
     pub(crate) shutdown: fn(),
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    pub(crate) ensure_host_hooks: fn(),
+    #[cfg(target_os = "windows")]
+    pub(crate) clear_secret_now: fn(),
 }
 
 static CLIPBOARD_HOST: OnceLock<ClipboardHostHooks> = OnceLock::new();
@@ -691,6 +788,40 @@ fn register_clipboard_default() {
 #[inline(always)]
 pub(crate) fn clipboard_hook_registered() -> bool {
     CLIPBOARD_HOST.get().is_some() || used::clipboard_used()
+}
+
+/// Ensures host-owned clipboard callbacks in `rune-transfer` are registered on desktop Unix.
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+#[inline]
+pub(crate) fn clipboard_ensure_host_hooks() {
+    #[cfg(test)]
+    {
+        (ensure_host_for_test(&CLIPBOARD_HOST, register_clipboard_default).ensure_host_hooks)();
+    }
+    #[cfg(not(test))]
+    if let Some(h) = lazy_host(
+        &CLIPBOARD_HOST,
+        used::clipboard_used,
+        register_clipboard_default,
+    ) {
+        (h.ensure_host_hooks)();
+    }
+}
+
+/// Wipes the secret Rune copied last on Windows, if clipboard hooks are registered or latched.
+#[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn clipboard_clear_secret_now() {
+    if let Some(h) = lazy_host(
+        &CLIPBOARD_HOST,
+        used::clipboard_used,
+        register_clipboard_default,
+    ) {
+        (h.clear_secret_now)();
+    }
 }
 
 /// Tears down the shared desktop clipboard worker if clipboard hooks were ever registered.

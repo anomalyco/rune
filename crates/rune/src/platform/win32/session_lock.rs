@@ -169,11 +169,11 @@ fn on_session_change(_hwnd: isize, wparam: usize) {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Some(change) = classify_session_change(wparam) {
             if change == SessionChange::Locked {
-                crate::clipboard::clear_secret_now();
+                crate::overlay::runtime_hooks::shell_presenters::clipboard_clear_secret_now();
             }
             #[cfg(feature = "windows-system-material")]
             if matches!(change, SessionChange::Attached | SessionChange::Detached) {
-                crate::system_material::windows::notify_wm_setting_change();
+                crate::window::shell_hooks::system_material_windows_notify_wm_setting_change();
             }
             if change.should_revalidate_surface() {
                 notify_session_revalidate();

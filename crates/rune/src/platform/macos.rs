@@ -355,7 +355,7 @@ pub(crate) fn set_dock_icon(visible: bool) {
     // SAFETY: `NSThread::is_main_thread()` confirmed main-thread execution above.
     let app = unsafe { NSApplication::shared_application() };
     if visible {
-        crate::native_menu::promote_default_menu(&app);
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_promote_default_menu(&app);
     }
     let _ = app.set_activation_policy(policy);
 }

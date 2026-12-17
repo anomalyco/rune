@@ -20,7 +20,7 @@ use super::win_com::shell::{
     ICustomDestinationList, IObjectArray, IObjectCollection, IPropertyStore, IShellLinkW,
 };
 use super::win_com::{ComGuard, take_out_ptr};
-use crate::jump_list::{JumpItem, JumpList};
+use crate::app::shell_hooks::{JumpItem, JumpList};
 
 /// `PKEY_Title`: an entry's title (a shell link's own name is its target's).
 const TITLE: PROPERTYKEY = PROPERTYKEY {

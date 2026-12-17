@@ -26,7 +26,7 @@ use winit::window::Window;
 
 use crate::machine::{Attempt, Seq};
 use rune_el::open_url::Link;
-use crate::open_url::wayland::ExternalLinkQueue;
+use crate::app::shell_hooks::ExternalLinkQueue;
 use crate::platform::wayland::activation::{State as ActivationState, StartFlush, Wire};
 use crate::platform::wayland::drain_queue;
 use crate::time::Instant;

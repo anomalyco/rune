@@ -25,6 +25,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 #[allow(unused_imports)]
 pub(crate) use rune_el::open_url::Link;
@@ -222,6 +223,189 @@ impl<'a> MaterialFrame<'a> {
         self.scale
     }
 }
+
+/// Core Animation `zPosition` for the drawn UI layer (`CAMetalLayer` on Metal or
+/// `CoreAnimationSink`'s `CALayer` on CPU) so it always composites above `RuneMaterialHost`
+/// (`0.0`) and below `DotCycleLayers` (`1.5`) and `RuneNativeViewHost` (`2.0`).
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub(crate) const CONTENT_LAYER_Z_POSITION: f64 = 1.0;
+
+/// How the shell hosts materials, from `RUNE_SYSTEM_MATERIAL`: unset for native views synced
+/// with the drawable; `legacy` forces the pre-26 `NSVisualEffectView` path; `unsynced` moves
+/// native views outside the drawable's transaction (to compare); `off` draws the fallback.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MaterialMode {
+    #[default]
+    Synced,
+    Legacy,
+    Unsynced,
+    Off,
+}
+
+#[allow(dead_code)]
+impl MaterialMode {
+    pub(crate) fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("legacy") => Self::Legacy,
+            Some("unsynced") => Self::Unsynced,
+            Some("off" | "0") => Self::Off,
+            _ => Self::Synced,
+        }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        Self::parse(rune_core::env::var("RUNE_SYSTEM_MATERIAL").as_deref())
+    }
+}
+
+#[allow(dead_code)]
+mod external_link {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use crate::machine::{Attempt, Seq};
+    use crate::time::Instant;
+
+    /// Bounded wait for `xdg_activation_token_v1.done` before falling back to `xdg-open` without
+    /// a token.
+    pub(crate) const EXTERNAL_TOKEN_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// Maximum concurrent in-flight `xdg_activation_token_v1` requests for external links per
+    /// window.
+    pub(crate) const MAX_IN_FLIGHT: usize = 16;
+
+    struct PendingLink<T> {
+        attempt: Attempt,
+        deadline: Instant,
+        link: T,
+    }
+
+    /// Pure state machine tracking in-flight Wayland `xdg_activation_token_v1` requests for
+    /// external links opened from one window.
+    pub(crate) struct ExternalLinkQueue<T> {
+        seq: Seq,
+        pending: VecDeque<PendingLink<T>>,
+    }
+
+    impl<T> Default for ExternalLinkQueue<T> {
+        fn default() -> Self {
+            Self {
+                seq: Seq::default(),
+                pending: VecDeque::new(),
+            }
+        }
+    }
+
+    /// Inputs driving [`ExternalLinkQueue::step`].
+    pub(crate) enum ExternalLinkEvent<T> {
+        Enqueue {
+            link: T,
+            can_request_token: bool,
+            now: Instant,
+        },
+        TokenStartFailed {
+            attempt: Attempt,
+        },
+        TokenDone {
+            attempt: Attempt,
+            token: String,
+        },
+        Tick {
+            now: Instant,
+        },
+        FlushAll,
+    }
+
+    /// Side effects emitted by [`ExternalLinkQueue::step`] in execution order.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) enum ExternalLinkEffect<T> {
+        RequestToken { attempt: Attempt },
+        DestroyToken { attempt: Attempt },
+        Launch { link: T, token: Option<String> },
+    }
+
+    impl<T> ExternalLinkQueue<T> {
+        pub(crate) fn has_pending(&self) -> bool {
+            !self.pending.is_empty()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn len(&self) -> usize {
+            self.pending.len()
+        }
+
+        pub(crate) fn deadline(&self) -> Option<Instant> {
+            self.pending.iter().map(|entry| entry.deadline).min()
+        }
+
+        #[rustfmt::skip]
+        pub(crate) fn step(&mut self, event: ExternalLinkEvent<T>) -> Vec<ExternalLinkEffect<T>> {
+            let mut effects = Vec::new();
+            match event {
+                ExternalLinkEvent::Enqueue { link, can_request_token, now } => {
+                    if can_request_token && self.pending.len() < MAX_IN_FLIGHT {
+                        let attempt = self.seq.next();
+                        self.pending.push_back(PendingLink { attempt, deadline: now + EXTERNAL_TOKEN_TIMEOUT, link });
+                        effects.push(ExternalLinkEffect::RequestToken { attempt });
+                    } else {
+                        effects.push(ExternalLinkEffect::Launch { link, token: None });
+                    }
+                }
+                ExternalLinkEvent::TokenStartFailed { attempt } => {
+                    if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt)
+                        && let Some(entry) = self.pending.remove(pos)
+                    {
+                        effects.push(ExternalLinkEffect::DestroyToken { attempt });
+                        effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
+                    }
+                }
+                ExternalLinkEvent::TokenDone { attempt, token } => {
+                    if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt)
+                        && let Some(entry) = self.pending.remove(pos)
+                    {
+                        effects.push(ExternalLinkEffect::DestroyToken { attempt });
+                        effects.push(ExternalLinkEffect::Launch {
+                            link: entry.link,
+                            token: (!token.is_empty()).then_some(token),
+                        });
+                    }
+                }
+                ExternalLinkEvent::Tick { now } => {
+                    while self.pending.front().is_some_and(|e| e.deadline <= now)
+                        && let Some(entry) = self.pending.pop_front()
+                    {
+                        effects.push(ExternalLinkEffect::DestroyToken { attempt: entry.attempt });
+                        effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
+                    }
+                    let mut i = 1;
+                    while i < self.pending.len() {
+                        if self.pending[i].deadline <= now
+                            && let Some(entry) = self.pending.remove(i)
+                        {
+                            effects.push(ExternalLinkEffect::DestroyToken { attempt: entry.attempt });
+                            effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                ExternalLinkEvent::FlushAll => {
+                    for entry in self.pending.drain(..) {
+                        effects.push(ExternalLinkEffect::DestroyToken { attempt: entry.attempt });
+                        effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
+                    }
+                }
+            }
+            effects
+        }
+    }
+}
+
+#[allow(unused_imports)]
+pub(crate) use external_link::{
+    EXTERNAL_TOKEN_TIMEOUT, ExternalLinkEffect, ExternalLinkEvent, ExternalLinkQueue, MAX_IN_FLIGHT,
+};
 
 /// Lifecycle events delivered to the callback passed to
 /// [`AppHandle::lock_session`](crate::AppHandle::lock_session).
@@ -938,6 +1122,8 @@ static HOOKS: OnceLock<AppShellHooks> = OnceLock::new();
 static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static CLIPBOARD_WATCH_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+#[cfg(not(target_arch = "wasm32"))]
+static CLIPBOARD_KEEP_ALIVE_HOST: OnceLock<fn(Option<Duration>)> = OnceLock::new();
 static NATIVE_MENU_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the lazy app-shell hook bootstrap callback. The first registration wins.
@@ -985,6 +1171,36 @@ fn get() -> Option<&'static AppShellHooks> {
 fn register_default() -> Option<&'static AppShellHooks> {
     run_bootstrap(&BOOTSTRAP);
     HOOKS.get()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn register_clipboard_set_keep_alive(hook: fn(Option<Duration>)) {
+    CLIPBOARD_KEEP_ALIVE_HOST.get_or_init(|| hook);
+}
+
+#[inline]
+pub(crate) fn clipboard_set_keep_alive(keep_alive: Option<Duration>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(hook) = CLIPBOARD_KEEP_ALIVE_HOST.get() {
+            hook(keep_alive);
+        } else {
+            clipboard_set_keep_alive_cold(keep_alive);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = keep_alive;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn clipboard_set_keep_alive_cold(keep_alive: Option<Duration>) {
+    crate::ensure_el_hooks();
+    rune_runtime::runtime::host_hooks::register_clipboard();
+    if let Some(hook) = CLIPBOARD_KEEP_ALIVE_HOST.get() {
+        hook(keep_alive);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

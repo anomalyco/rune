@@ -40,7 +40,7 @@ use winit::platform::windows::{Win32ChromeHook, Win32Next, WindowExtWindows};
 use crate::runtime::{DragHit, DragHitKind, drag_hit_at};
 use crate::titlebar::{Caption, CaptionButton, CaptionState};
 
-mod menu;
+pub(crate) mod menu;
 mod procedure;
 
 pub(crate) use menu::{has_window_menu, window_menu};

@@ -191,12 +191,12 @@ pub struct App<S: 'static> {
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_power: Option<OnPower<S>>,
-    pub(crate) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
-    pub(crate) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
-    pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
-    pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
+    pub(crate) on_clipboard_change: Option<OnClipboardChange<S>>,
+    pub(crate) on_open_url: Option<OnOpenUrl<S>>,
+    pub(crate) on_open_files: Option<OnOpenFiles<S>>,
+    pub(crate) on_open_args: Option<OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<OnSpotlightOpen<S>>,
-    pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
+    pub(crate) on_share: Option<OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
@@ -624,7 +624,7 @@ impl<S: 'static> App<S> {
     ///     .run();
     /// ```
     pub fn clipboard_keep_alive(self, keep_alive: Option<std::time::Duration>) -> Self {
-        crate::clipboard::set_keep_alive(keep_alive);
+        shell_hooks::clipboard_set_keep_alive(keep_alive);
         self
     }
 
@@ -719,7 +719,9 @@ pub use headless_run::{
 };
 pub(crate) mod shell_hooks;
 pub use shell_hooks::PowerEvent;
-pub(crate) use shell_hooks::{OnPower, OnSpotlightOpen};
+pub(crate) use shell_hooks::{
+    OnClipboardChange, OnOpenArgs, OnOpenFiles, OnOpenUrl, OnPower, OnShare, OnSpotlightOpen,
+};
 mod menu;
 mod shortcuts;
 

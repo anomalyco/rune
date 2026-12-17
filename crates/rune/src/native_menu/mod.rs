@@ -97,8 +97,6 @@ pub(crate) use crate::app::shell_hooks::MenuGuard;
 pub(crate) use hooks::register_native_menu;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 use guard::{bar_state, ensure_default_menu};
-#[cfg(target_os = "macos")]
-pub(crate) use hooks::promote_default_menu;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]

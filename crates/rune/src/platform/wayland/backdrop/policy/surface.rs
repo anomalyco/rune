@@ -5,7 +5,7 @@ use super::{
     supported_mask,
 };
 use crate::WindowBackdrop;
-use crate::system_material::Mode as MaterialMode;
+use crate::app::shell_hooks::MaterialMode;
 
 impl SurfaceBlurTracker {
     #[cfg(test)]

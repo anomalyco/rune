@@ -222,7 +222,7 @@ pub(crate) fn ensure_clipboard_for_display_ptr(display_ptr: usize) {
 /// spawning the clipboard worker, or `false` (leaving `offer`'s `on_lost` notice armed) so the
 /// caller falls back to the clipboard worker when off Wayland, unfocused, or on a dead display.
 pub(crate) fn try_write_focused(offer: &ClipboardOffer, secret: bool) -> bool {
-    crate::clipboard::ensure_host_hooks();
+    crate::overlay::runtime_hooks::shell_presenters::clipboard_ensure_host_hooks();
     CONTROLLERS.try_with(|map| {
         let Ok(mut map) = map.try_borrow_mut() else { return false };
         for controller in map.values_mut() {

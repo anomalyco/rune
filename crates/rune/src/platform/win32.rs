@@ -15,7 +15,7 @@ pub(crate) mod dib;
 pub(crate) mod direct_manipulation;
 mod dpi_drag;
 pub(crate) mod drop_target;
-mod frame;
+pub(crate) mod frame;
 mod hide_now;
 pub(crate) mod input_pane;
 #[cfg(feature = "desktop-shell")]

@@ -9,7 +9,7 @@ mod surface;
 
 use super::region::{BlurRegion, RegionRect};
 use crate::WindowBackdrop;
-use crate::system_material::Mode as MaterialMode;
+use crate::app::shell_hooks::MaterialMode;
 
 /// `ext_background_effect_manager_v1::capability::blur` bit (value 1 in
 /// `staging/ext-background-effect/ext-background-effect-v1.xml`).

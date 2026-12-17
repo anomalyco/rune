@@ -263,7 +263,7 @@ mod core_animation {
                     crate::platform::macos::disable_layer_actions(&layer);
                     let (): () = msg_send![&*layer, setOpaque: objc_bool(!alpha)];
                     let (): () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: NO];
-                    let (): () = msg_send![&*layer, setZPosition: crate::system_material::CONTENT_LAYER_Z_POSITION];
+                    let (): () = msg_send![&*layer, setZPosition: crate::app::shell_hooks::CONTENT_LAYER_Z_POSITION];
                     let bounds: CGRect = msg_send![&*root_layer, bounds];
                     let (): () = msg_send![&*layer, setFrame: bounds];
                     let (): () = msg_send![&*root_layer, addSublayer: &*layer];

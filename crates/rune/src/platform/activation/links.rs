@@ -6,7 +6,7 @@ use rune_wayland::protocol::wl_surface::WlSurface;
 
 use crate::machine::Attempt;
 use rune_el::open_url::Link;
-use crate::open_url::wayland::{ExternalLinkEffect, ExternalLinkEvent};
+use crate::app::shell_hooks::{ExternalLinkEffect, ExternalLinkEvent};
 use crate::platform::wayland::activation::{InputContext, begin_token_request};
 use crate::platform::wayland::drain_queue;
 use crate::time::Instant;
