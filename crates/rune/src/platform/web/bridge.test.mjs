@@ -14008,6 +14008,12 @@ test('IME sync hardening: collapsed reselect ignores direction, unchanged semant
         hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '!', isComposing: true });
         assert.equal(hLive.composing, false, 'sync with changed text clears imeSoftReset');
 
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false, false, 'numeric');
+        assert.equal(hLive.imeSoftReset, false, 'same-field inputMode change clears imeSoftReset');
+
         // Soft reset followed by direct isComposing input (no compositionupdate) re-arms once and ends cleanly.
         bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
         model = '';

@@ -2756,7 +2756,7 @@ export function sync(
     const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
     const nextField = secure ? h.password : (useInput ? h.input : h.textarea);
-    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base) {
+    if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill) {
         h.imeSoftReset = false;
     }
     h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
