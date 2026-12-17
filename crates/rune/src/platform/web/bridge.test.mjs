@@ -13825,3 +13825,212 @@ test('focused Rune fields receive native document/a11y/canvas paste, non-Latin K
         else globalThis.RUNE_AUTOMATION = prevAuto;
     }
 });
+test('IME sync hardening: collapsed reselect ignores direction, unchanged semantics skip DOM writes, compositionend dedups sync, and SwiftKey replacement stays clean', () => {
+    // 1. Collapsed caret reselect with Chromium's selectionDirection === 'none' does not call setSelectionRange.
+    const { events, h } = setup();
+    try {
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        let selCalls = 0;
+        const origSetSel = h.textarea.setSelectionRange.bind(h.textarea);
+        h.textarea.setSelectionRange = (...args) => { selCalls += 1; return origSetSel(...args); };
+        h.textarea.selectionStart = 5;
+        h.textarea.selectionEnd = 5;
+        h.textarea.selectionDirection = 'none';
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(selCalls, 0, 'collapsed caret with selectionDirection="none" must not call setSelectionRange');
+
+        // Non-collapsed selection direction mismatch still calls setSelectionRange.
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 4;
+        h.textarea.selectionDirection = 'forward';
+        bridge.sync(h, 'prompt', 'hello', 0, 4, 1, false);
+        assert.equal(selCalls, 1);
+
+        // 2. Unchanged applyInputSemantics / sync does not call setAttribute, removeAttribute, inputMode, or spellcheck setters.
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        let attrWrites = 0;
+        let attrRemoves = 0;
+        let inputModeWrites = 0;
+        let spellcheckWrites = 0;
+        const origSetAttr = h.textarea.setAttribute.bind(h.textarea);
+        const origRemAttr = h.textarea.removeAttribute.bind(h.textarea);
+        h.textarea.setAttribute = (...args) => { attrWrites += 1; return origSetAttr(...args); };
+        h.textarea.removeAttribute = (...args) => { attrRemoves += 1; return origRemAttr(...args); };
+        let curInputMode = h.textarea.inputMode;
+        Object.defineProperty(h.textarea, 'inputMode', {
+            configurable: true,
+            get: () => curInputMode,
+            set: v => { inputModeWrites += 1; curInputMode = v; },
+        });
+        let curSpellcheck = h.textarea.spellcheck;
+        Object.defineProperty(h.textarea, 'spellcheck', {
+            configurable: true,
+            get: () => curSpellcheck,
+            set: v => { spellcheckWrites += 1; curSpellcheck = v; },
+        });
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false);
+        assert.equal(attrWrites, 0, 'unchanged sync must not call setAttribute');
+        assert.equal(attrRemoves, 0, 'unchanged sync must not call removeAttribute');
+        assert.equal(inputModeWrites, 0, 'unchanged sync must not write inputMode');
+        assert.equal(spellcheckWrites, 0, 'unchanged sync must not write spellcheck');
+
+        // Changed semantics still write.
+        bridge.sync(h, 'prompt', 'hello', 0, 5, 5, false, false, 'search', '', '', false, '', '', '', false, 'send', 'none', 'off');
+        assert.ok(attrWrites >= 3);
+        assert.equal(inputModeWrites, 1);
+        assert.equal(spellcheckWrites, 1);
+
+        // 3. compositionend still sends { kind: 'sync' } when changed() did not trigger an applied sync.
+        bridge.sync(h, 'prompt', '', 0, 0, 0, false);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'hi';
+        h.textarea.setSelectionRange(2, 2, 'none');
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'hi' });
+        assert.deepEqual(events.map(e => e.kind), ['edit', 'sync']);
+    } finally {
+        bridge.destroy(h);
+    }
+
+    // 4. compositionend skips duplicate { kind: 'sync' } when edit already ran cancelIme + sync(),
+    //    and simulated SwiftKey "Anyt" -> "" (empty preedit + soft cancelIme) -> "Anything " ends cleanly.
+    const ctx = setup();
+    const seen = [];
+    let model = '';
+    let hLive;
+    let liveSyncCalls = 0;
+    try {
+        hLive = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'preedit' && ev.text === '' && ev.start === ev.end) {
+                // Simulate runtime soft-reset flushing cancelIme + sync on empty no-op preedit.
+                liveSyncCalls += 1;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, model.length, model.length, false);
+            } else if (ev.kind === 'edit') {
+                model = model.slice(0, ev.start) + ev.text + model.slice(ev.end);
+                liveSyncCalls += 1;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, ev.anchor, ev.focus, false);
+            }
+        }, false, false, false);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        bridge.activate(hLive);
+        seen.length = 0;
+
+        let midAttrWrites = 0;
+        let midSelWrites = 0;
+        const origSetAttr = hLive.textarea.setAttribute.bind(hLive.textarea);
+        const origSetSel = hLive.textarea.setSelectionRange.bind(hLive.textarea);
+        hLive.textarea.setAttribute = (...args) => { midAttrWrites += 1; return origSetAttr(...args); };
+        hLive.textarea.setSelectionRange = (...args) => { midSelWrites += 1; return origSetSel(...args); };
+        hLive.textarea.selectionDirection = 'none';
+
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.value = 'Anyt';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'Anyt' });
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'Anyt', isComposing: true });
+
+        // SwiftKey clears composing span before inserting completion "Anything ".
+        hLive.textarea.value = '';
+        hLive.textarea.selectionStart = 0;
+        hLive.textarea.selectionEnd = 0;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.equal(midAttrWrites, 0, 'empty-preedit resync must not mutate unchanged attributes');
+        assert.equal(midSelWrites, 0, 'empty-preedit resync must not call setSelectionRange on collapsed caret');
+
+        // Subsequent non-empty compositionupdate re-arms h.composing before commit.
+        hLive.textarea.value = 'Anything ';
+        hLive.textarea.selectionStart = 9;
+        hLive.textarea.selectionEnd = 9;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'Anything ' });
+        assert.equal(hLive.composing, true, 'non-empty compositionupdate must restore h.composing after soft cancelIme');
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'Anything ', isComposing: true });
+
+        const syncsBeforeEnd = liveSyncCalls;
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: 'Anything ' });
+        assert.equal(model, 'Anything ');
+        assert.equal(hLive.textarea.value, 'Anything ');
+        assert.equal(hLive.composing, false);
+        assert.equal(liveSyncCalls, syncsBeforeEnd + 1, 'compositionend must not trigger duplicate sync');
+        assert.equal(seen.some(e => e.kind === 'sync'), false, 'compositionend skips redundant sync message when edit already synced');
+        assert.equal(midAttrWrites, 0);
+        assert.equal(midSelWrites, 0);
+
+        // 5. Stray isComposing input or compositionupdate after a completed compositionend
+        //    must NOT re-arm h.composing (prevents resurrecting stuck composing from #8470).
+        hLive.textarea.value = 'Anything !';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '!', isComposing: true });
+        assert.equal(hLive.composing, false, 'stray isComposing input after compositionend must not re-arm');
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: '!' });
+        assert.equal(hLive.composing, false, 'stray compositionupdate after compositionend must not re-arm');
+
+        // Also stays disarmed after compositioncancel, non-composing input, blur, or programmatic text change.
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositioncancel' });
+        hLive.textarea.value = 'x';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'x', isComposing: true });
+        assert.equal(hLive.composing, false, 'must not re-arm after compositioncancel');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', data: 'a', isComposing: false });
+        hLive.textarea.value = 'ab';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'b', isComposing: true });
+        assert.equal(hLive.composing, false, 'non-composing input clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        hLive.textarea.dispatchEvent({ type: 'blur' });
+        hLive.textarea.value = 'z';
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'z' });
+        assert.equal(hLive.composing, false, 'blur clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', 'reset', 0, 5, 5, false);
+        hLive.textarea.value = 'reset!';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '!', isComposing: true });
+        assert.equal(hLive.composing, false, 'sync with changed text clears imeSoftReset');
+
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false, false, 'numeric');
+        assert.equal(hLive.imeSoftReset, false, 'same-field inputMode change clears imeSoftReset');
+
+        // Soft reset followed by direct isComposing input (no compositionupdate) re-arms once and ends cleanly.
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        model = '';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', '', 0, 0, 0, false);
+        hLive.textarea.value = 'ok';
+        hLive.textarea.selectionStart = 2;
+        hLive.textarea.selectionEnd = 2;
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'ok', isComposing: true });
+        assert.equal(hLive.composing, true, 'isComposing input after soft cancelIme re-arms h.composing');
+        assert.equal(hLive.imeSoftReset, false, 're-arm consumes imeSoftReset');
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: 'ok' });
+        assert.equal(hLive.composing, false);
+        assert.equal(model, 'ok');
+    } finally {
+        if (hLive) bridge.destroy(hLive);
+        bridge.destroy(ctx.h);
+    }
+});
