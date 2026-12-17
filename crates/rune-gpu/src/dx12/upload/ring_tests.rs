@@ -1,5 +1,5 @@
-use super::resource::resolve_texture_view_range;
 use super::ring::validate_staged_texture_source_len;
+use super::texture::resolve_texture_view_range;
 use super::{
     PlacedBlock, StagedTextureWritePlan, align_up, can_zero_via_copy, plan_staged_texture_write,
     resolve_texture_copy_plane,
@@ -513,4 +513,91 @@ fn resolve_texture_view_range_enforces_dimension_compatibility_and_single_layer_
             "expected InvalidArgument for dim={dim:?} desc={desc:?}"
         );
     }
+}
+
+#[test]
+fn unpolled_submitted_buffer_copy_drops_sync_state_without_cycle() {
+    use std::sync::{Arc, Mutex, Weak};
+
+    use crate::dx12::{BufferMapState, Dx12Instance};
+    use crate::types::{
+        BufferAsyncError, BufferDescriptor, BufferUsages, CommandEncoderDescriptor,
+        DeviceDescriptor, InstanceFlags, MapMode, RequestAdapterOptions,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_buffer_sync_weak_cycle"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    let sync_weak = Arc::downgrade(&device.sync);
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    let src = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create src buffer");
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .expect("create dst buffer");
+    let staged = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+        .expect("create staged default buffer");
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    queue.write_buffer(&src, 0, &[0xABu8; 64]).expect("stage write_buffer");
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    enc.copy_buffer_to_buffer(&src, 0, &dst, 0, 64).expect("record copy_buffer_to_buffer");
+    queue.submit([enc.finish().expect("finish encoder")]).expect("submit without poll");
+    queue.write_buffer(&src, 0, &[0xCDu8; 64]).expect("stage unsubmitted write_buffer");
+    assert_eq!(Weak::strong_count(&sync_weak), 2);
+
+    // Drop device, queue, and src without polling while dst/staged remain alive; Dx12SyncState
+    // must drop synchronously despite retained in-flight and staged buffer handles.
+    drop((device, queue, src));
+    assert_eq!(Weak::strong_count(&sync_weak), 0);
+
+    assert!(matches!(dst.upgrade_sync(), Err(Dx12Error::DeviceLost(_))));
+    let map_res = Arc::new(Mutex::new(None));
+    let map_res_cb = Arc::clone(&map_res);
+    dst.map_async(MapMode::Read, 0..64, move |res| {
+        *map_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*map_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert_eq!(dst.map_state(), BufferMapState::Unmapped);
+    let submit_map_res = Arc::new(Mutex::new(None));
+    let submit_map_res_cb = Arc::clone(&submit_map_res);
+    dst.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *submit_map_res_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(*submit_map_res.lock().unwrap(), Some(Err(BufferAsyncError)));
+    assert!(staged.unmap().is_ok());
+    assert_eq!(staged.map_state(), BufferMapState::Unmapped);
+    dst.destroy();
+    assert_eq!(dst.map_state(), BufferMapState::Destroyed);
+    drop((dst, staged, instance));
 }

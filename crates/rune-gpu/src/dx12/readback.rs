@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use super::Dx12Error;
-use super::sync::{Dx12SyncState, PendingMapCallback};
+use super::sync::PendingMapCallback;
 use super::upload::{Dx12Buffer, UploadSlice};
 use crate::types;
 
@@ -401,15 +401,19 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
+        let Ok(sync) = self.upgrade_sync() else {
+            callback(Err(types::BufferAsyncError));
+            return;
+        };
         let immediate = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let submission = self
-                .sync
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let submission = sync
                 .fence
                 .last_submitted()
                 .max(self.last_used_serial.load(Ordering::Acquire));
             self.schedule_map_deferred(mode, range, submission, callback)
         };
+        drop(sync);
         if let Some(cb) = immediate {
             cb();
         }
@@ -422,18 +426,24 @@ impl Dx12Buffer {
         range: Range<u64>,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) {
+        let Ok(sync) = self.upgrade_sync() else {
+            callback(Err(types::BufferAsyncError));
+            return;
+        };
         let immediate = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let next_submission = self.sync.fence.last_submitted().saturating_add(1);
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let next_submission = sync.fence.last_submitted().saturating_add(1);
             self.schedule_map_deferred(mode, range, next_submission, callback)
         };
+        drop(sync);
         if let Some(cb) = immediate {
             cb();
         }
     }
 
     /// Schedules a buffer map without invoking any immediate callback under caller locks;
-    /// caller must hold `self.sync.submit_lock` and run any returned callback strictly outside it.
+    /// caller must hold the upgraded `Dx12SyncState::submit_lock` and run any returned callback
+    /// strictly outside it.
     pub(crate) fn schedule_map_deferred(
         &self,
         mode: types::MapMode,
@@ -451,7 +461,10 @@ impl Dx12Buffer {
         if !valid_usage {
             return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
-        let already_done = match self.sync.fence.reached(&self.sync.device) {
+        let Ok(sync) = self.upgrade_sync() else {
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
+        };
+        let already_done = match sync.fence.reached(&sync.device) {
             None => return Some(Box::new(move || callback(Err(types::BufferAsyncError)))),
             Some(done) => done >= submission,
         };
@@ -490,7 +503,6 @@ impl Dx12Buffer {
         if let Some((sub, expected_gen)) = awaiting {
             let map_state = Arc::clone(&self.map_state);
             let pending_map_cb = Arc::clone(&self.pending_map_cb);
-            let sync: Arc<Dx12SyncState> = Arc::clone(&self.sync);
             sync.map_callbacks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -591,8 +603,10 @@ impl Dx12Buffer {
     /// [`Dx12BufferView`] or [`Dx12BufferViewMut`] guard is still alive, and enqueues any
     /// `DEFAULT`-heap `mapped_at_creation` staging slice for GPU copy on the next submit.
     pub fn unmap(&self) -> Result<(), Dx12Error> {
+        let sync = self.upgrade_sync().ok();
         let (cancelled, dropped_staged) = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _submit_guard =
+                sync.as_ref().map(|s| s.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
             let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
             if !leases.is_empty() {
@@ -609,10 +623,12 @@ impl Dx12Buffer {
             let dropped_staged = if let Some(slice) = staged {
                 if *st == BufferMapState::Destroyed {
                     Some(slice)
-                } else {
+                } else if let Some(s) = sync.as_ref() {
                     let copy_len = slice.upload_ref.size;
-                    self.sync.upload_ring.enqueue_staged_buffer_slice(slice, self.clone(), 0, copy_len);
+                    s.upload_ring.enqueue_staged_buffer_slice(slice, self.clone(), 0, copy_len);
                     None
+                } else {
+                    Some(slice)
                 }
             } else {
                 None
@@ -620,6 +636,7 @@ impl Dx12Buffer {
             (cancelled, dropped_staged)
         };
         drop(dropped_staged);
+        drop(sync);
         if let Some(cb) = cancelled {
             cb(Err(types::BufferAsyncError));
         }
@@ -630,8 +647,10 @@ impl Dx12Buffer {
     /// `mapped_at_creation` staging slice without enqueueing it to the upload ring (once no mapped
     /// range views are live), and immediately cancels any pending map callback outside all locks.
     pub(crate) fn destroy_buffer(&self) {
+        let sync = self.upgrade_sync().ok();
         let (cancelled, staged) = {
-            let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _submit_guard =
+                sync.as_ref().map(|s| s.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
             let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
             let leases = self.map_leases.lock().unwrap_or_else(|e| e.into_inner());
             let staged = leases
@@ -643,6 +662,7 @@ impl Dx12Buffer {
             (cancelled, staged)
         };
         drop(staged);
+        drop(sync);
         if let Some(cb) = cancelled {
             cb(Err(types::BufferAsyncError));
         }
