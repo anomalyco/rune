@@ -13,14 +13,14 @@ use std::time::Duration;
 use rune_core::fx::FxHashMap;
 use rune_core::linux_wayland::globals::{GlobalList, registry_queue_init};
 use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
-use rune_core::linux_wayland::{Connection, EventQueue, QueueHandle};
+use rune_core::linux_wayland::{Connection, EventQueue, Proxy, QueueHandle};
 
 use super::{EmitFn, LinuxRevisionGuard, SelectionTracker};
 use crate::clipboard::lock;
 use crate::clipboard::offer::SelectionKind;
 use crate::clipboard::wayland::protocol::{
     DataControlDevice, DataControlHandler, DataControlManager, DataControlOffer, bind_seats,
-    impl_data_control_dispatch, poll_queue,
+    impl_data_control_dispatch, poll_queue, roundtrip_bounded,
 };
 use crate::pipe::drain_queue;
 use crate::pipe::unix::{DoneFlag, SignalOnDrop, StopSignal, THREAD_JOIN_BOUND, join_bounded};
@@ -190,7 +190,9 @@ impl WlWatchState {
         }
         for (_, (seat, dev)) in self.seats.drain() {
             dev.destroy();
-            seat.release();
+            if seat.version() >= 5 {
+                seat.release();
+            }
         }
         self.manager.destroy();
     }
@@ -201,7 +203,9 @@ impl DataControlHandler for WlWatchState {
         let device = self.manager.get_device(&seat, qh, seat_id);
         if let Some((old_seat, old_dev)) = self.seats.insert(seat_id, (seat, device)) {
             old_dev.destroy();
-            old_seat.release();
+            if old_seat.version() >= 5 {
+                old_seat.release();
+            }
         }
     }
 
@@ -213,7 +217,9 @@ impl DataControlHandler for WlWatchState {
         self.tracker.remove_seat(seat_id);
         if let Some((seat, dev)) = self.seats.remove(&seat_id) {
             dev.destroy();
-            seat.release();
+            if seat.version() >= 5 {
+                seat.release();
+            }
         }
     }
 
@@ -238,6 +244,14 @@ enum WlReady {
 }
 
 fn start_wayland(emit: EmitFn) -> WaylandAttempt {
+    start_wayland_with(emit, || Connection::connect_to_env().ok(), Duration::from_secs(2))
+}
+
+fn start_wayland_with(
+    emit: EmitFn,
+    connect: impl FnOnce() -> Option<Connection> + Send + 'static,
+    roundtrip_timeout: Duration,
+) -> WaylandAttempt {
     let Some(wake) = StopSignal::new().map(Arc::new) else {
         return WaylandAttempt::NotRunning;
     };
@@ -250,7 +264,7 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
         .name("rune-wl-clip-watch".into())
         .spawn(move || {
             let _signal = SignalOnDrop(done_signal);
-            let Ok(conn) = Connection::connect_to_env() else {
+            let Some(conn) = connect() else {
                 ready_tx.send(WlReady::NotRunning).ok();
                 return;
             };
@@ -273,8 +287,9 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
                 revision: None,
             };
             bind_seats(&globals, &mut state, &qh);
-            if queue.roundtrip(&mut state).is_err() {
+            if !roundtrip_bounded(&conn, &mut queue, &mut state, roundtrip_timeout) {
                 state.teardown();
+                queue.flush().ok();
                 ready_tx.send(WlReady::NotRunning).ok();
                 return;
             }
@@ -289,7 +304,7 @@ fn start_wayland(emit: EmitFn) -> WaylandAttempt {
     else {
         return WaylandAttempt::NotRunning;
     };
-    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+    match ready_rx.recv_timeout(roundtrip_timeout) {
         Ok(WlReady::DataControl(revision, initial)) => WaylandAttempt::DataControl(
             ThreadWatch {
                 stop,
@@ -491,4 +506,189 @@ fn start_x11(emit: EmitFn) -> Option<(ThreadWatch, u64)> {
         },
         initial,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use rune_core::fx::FxHashMap;
+    use rune_core::linux_wayland::Connection;
+    use rune_core::linux_wayland::globals::registry_queue_init;
+    use rune_core::linux_wayland::protocol::wl_seat::WlSeat;
+
+    use super::{WaylandAttempt, WlWatchState, start_wayland_with};
+    use crate::clipboard::watch::SelectionTracker;
+    use crate::clipboard::wayland::protocol::{
+        DataControlHandler, DataControlManager, bind_seats, roundtrip_bounded,
+    };
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_ne_bytes());
+    }
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        let bytes = s.as_bytes();
+        push_u32(buf, (bytes.len() + 1) as u32);
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    fn send_msg(stream: &mut UnixStream, sender_id: u32, opcode: u16, payload: &[u8]) {
+        let total = 8 + payload.len();
+        let mut msg = Vec::with_capacity(total);
+        push_u32(&mut msg, sender_id);
+        push_u32(&mut msg, ((total as u32) << 16) | u32::from(opcode));
+        msg.extend_from_slice(payload);
+        stream.write_all(&msg).ok();
+    }
+
+    fn u32_at(buf: &[u8], offset: usize) -> u32 {
+        u32::from_ne_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+    }
+
+    fn str_at(buf: &[u8], offset: usize) -> Option<(String, usize)> {
+        let len = u32_at(buf, offset) as usize;
+        let start = offset + 4;
+        let padded = (len + 3) & !3;
+        if len == 0 || start + padded > buf.len() {
+            return None;
+        }
+        Some((String::from_utf8_lossy(&buf[start..start + len - 1]).into_owned(), start + padded))
+    }
+
+    fn spawn_mock_compositor(
+        seat_version: u32,
+        reply_after_first_sync: bool,
+    ) -> Option<(Connection, std::thread::JoinHandle<(usize, usize, bool)>)> {
+        let (client, mut server) = UnixStream::pair().ok()?;
+        let conn = Connection::from_socket(client).ok()?;
+        server.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+        let handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut registries = HashSet::new();
+            let mut seats = HashSet::new();
+            let mut seat_releases = 0usize;
+            let mut syncs = 0usize;
+            let mut disconnected = false;
+            loop {
+                match server.read(&mut tmp) {
+                    Ok(0) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+                let mut pos = 0;
+                while buf.len() - pos >= 8 {
+                    let sender = u32_at(&buf, pos);
+                    let word1 = u32_at(&buf, pos + 4);
+                    let size = (word1 >> 16) as usize;
+                    let opcode = (word1 & 0xffff) as u16;
+                    if size < 8 || buf.len() - pos < size {
+                        break;
+                    }
+                    let payload = &buf[pos + 8..pos + size];
+                    pos += size;
+                    if sender == 1 && opcode == 1 && payload.len() >= 4 {
+                        let reg_id = u32_at(payload, 0);
+                        registries.insert(reg_id);
+                        for (name, iface, ver) in [
+                            (1u32, "ext_data_control_manager_v1", 1u32),
+                            (2u32, "wl_seat", seat_version),
+                        ] {
+                            let mut p = Vec::new();
+                            push_u32(&mut p, name);
+                            push_str(&mut p, iface);
+                            push_u32(&mut p, ver);
+                            send_msg(&mut server, reg_id, 0, &p);
+                        }
+                    } else if sender == 1 && opcode == 0 && payload.len() >= 4 {
+                        syncs += 1;
+                        if syncs == 1 || reply_after_first_sync {
+                            let cb_id = u32_at(payload, 0);
+                            send_msg(&mut server, cb_id, 0, &0u32.to_ne_bytes());
+                            send_msg(&mut server, 1, 1, &cb_id.to_ne_bytes());
+                        }
+                    } else if registries.contains(&sender)
+                        && opcode == 0
+                        && payload.len() >= 8
+                        && let Some((iface, after_str)) = str_at(payload, 4)
+                        && payload.len() >= after_str + 8
+                        && iface == "wl_seat"
+                    {
+                        seats.insert(u32_at(payload, after_str + 4));
+                    } else if seats.contains(&sender) && opcode == 3 {
+                        seat_releases += 1;
+                    }
+                }
+                if pos > 0 {
+                    buf.drain(..pos);
+                }
+            }
+            (seat_releases, syncs, disconnected)
+        });
+        Some((conn, handle))
+    }
+
+    #[test]
+    fn wl_watch_state_guards_seat_release_by_version() {
+        for (version, expected_releases) in [(4u32, 0usize), (5u32, 3usize)] {
+            let Some((conn, server)) = spawn_mock_compositor(version, true) else {
+                return;
+            };
+            let (globals, mut queue) = registry_queue_init::<WlWatchState>(&conn).unwrap();
+            let qh = queue.handle();
+            let manager = DataControlManager::bind(&globals, &qh).unwrap();
+            let mut state = WlWatchState {
+                manager,
+                seats: FxHashMap::default(),
+                pending_offers: FxHashMap::default(),
+                tracker: SelectionTracker::default(),
+                ready: false,
+                emit: Arc::new(|_| {}),
+                revision: None,
+            };
+            bind_seats(&globals, &mut state, &qh);
+            assert!(roundtrip_bounded(&conn, &mut queue, &mut state, Duration::from_secs(1)));
+            let replacement = globals.registry().bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
+            state.add_seat(2, replacement, &qh);
+            state.remove_seat(2);
+            let final_seat = globals.registry().bind::<WlSeat, u32, _>(2, version.min(5), &qh, 2);
+            state.add_seat(2, final_seat, &qh);
+            state.teardown();
+            queue.flush().ok();
+            drop((state, queue, globals, conn));
+            let (seat_releases, _, disconnected) = server.join().unwrap();
+            assert!(disconnected);
+            assert_eq!(seat_releases, expected_releases, "wl_seat v{version}");
+        }
+    }
+
+    #[test]
+    fn start_wayland_bounds_stalled_startup_roundtrip_and_joins() {
+        let Some((conn, server)) = spawn_mock_compositor(4, false) else {
+            return;
+        };
+        let started = rune_core::time::now();
+        let attempt =
+            start_wayland_with(Arc::new(|_| {}), move || Some(conn), Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        assert!(matches!(attempt, WaylandAttempt::NotRunning));
+        assert!(elapsed < Duration::from_secs(1), "stalled startup roundtrip took {elapsed:?}");
+        let (seat_releases, syncs, disconnected) = server.join().unwrap();
+        assert!(disconnected, "watcher thread should exit and close its Wayland socket");
+        assert!(syncs >= 2, "expected initial registry sync plus bounded startup roundtrip");
+        assert_eq!(seat_releases, 0, "wl_seat v4 teardown must not emit opcode-3 release");
+    }
 }

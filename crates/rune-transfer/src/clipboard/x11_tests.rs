@@ -2,9 +2,10 @@ use std::ffi::OsStr;
 
 use super::{
     X11_TEXT_PROBE_ORDER, x11_advertised_metadata_atoms, x11_display_available,
-    x11_encode_string_target, x11_normalize_text_bytes, x11_offered_target_names,
-    x11_reply_type_atom, x11_resolve_target_mime, x11_save_targets_names, x11_selection_atom,
-    x11_should_clear_ownership, x11_should_save_targets, x11_wait_write_reply,
+    x11_encode_string_target, x11_matches_selection_notify, x11_normalize_text_bytes,
+    x11_offered_target_names, x11_reply_type_atom, x11_resolve_target_mime,
+    x11_save_targets_names, x11_selection_atom, x11_should_clear_ownership,
+    x11_should_save_targets, x11_unwatched_incr_windows, x11_wait_write_reply,
 };
 use crate::clipboard::offer::{
     ClipboardOffer, MIME_HTML, MIME_PNG, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, MIME_URI_LIST,
@@ -236,4 +237,60 @@ fn x11_write_wait_cancels_unclaimed_timeout_and_awaits_claimed_reply() {
     handle.join().unwrap();
     assert_eq!(ok, Ok(()));
     assert!(!lost2.load(Ordering::Acquire));
+}
+
+#[test]
+fn selection_notify_matcher_filters_stale_slots_and_distinguishes_rejection() {
+    const WIN: u32 = 10;
+    const CLIP: u32 = 20;
+    const PRIM: u32 = 1;
+    const TGT: u32 = 30;
+    const PROP0: u32 = 40;
+    const PROP1: u32 = 41;
+    const NONE: u32 = 0;
+
+    assert_eq!(
+        x11_matches_selection_notify(WIN, CLIP, TGT, PROP0, WIN, CLIP, TGT, PROP0, NONE),
+        Some(true),
+    );
+    assert_eq!(
+        x11_matches_selection_notify(WIN, CLIP, TGT, NONE, WIN, CLIP, TGT, PROP0, NONE),
+        Some(false),
+    );
+    // Late reply targeting a rotated-away property slot must be ignored.
+    assert_eq!(
+        x11_matches_selection_notify(WIN, CLIP, TGT, PROP1, WIN, CLIP, TGT, PROP0, NONE),
+        None,
+    );
+    // Mismatched target (including NONE rejection), selection, or requestor must be ignored.
+    assert_eq!(
+        x11_matches_selection_notify(WIN, CLIP, TGT + 1, PROP0, WIN, CLIP, TGT, PROP0, NONE),
+        None,
+    );
+    assert_eq!(
+        x11_matches_selection_notify(WIN, CLIP, TGT + 1, NONE, WIN, CLIP, TGT, PROP0, NONE),
+        None,
+    );
+    assert_eq!(
+        x11_matches_selection_notify(WIN, PRIM, TGT, PROP0, WIN, CLIP, TGT, PROP0, NONE),
+        None,
+    );
+    assert_eq!(
+        x11_matches_selection_notify(WIN + 1, CLIP, TGT, PROP0, WIN, CLIP, TGT, PROP0, NONE),
+        None,
+    );
+}
+
+#[test]
+fn unwatched_incr_windows_excludes_self_and_active_windows_and_deduplicates() {
+    const SELF: u32 = 100;
+
+    assert_eq!(
+        x11_unwatched_incr_windows(SELF, [SELF, 200, 201, 200, 202], [201, 300]),
+        vec![200, 202],
+    );
+    assert!(x11_unwatched_incr_windows(SELF, [SELF], []).is_empty());
+    assert!(x11_unwatched_incr_windows(SELF, [], [200]).is_empty());
+    assert!(x11_unwatched_incr_windows(SELF, [200, 200], [200]).is_empty());
+    assert_eq!(x11_unwatched_incr_windows(SELF, [200], []), vec![200]);
 }

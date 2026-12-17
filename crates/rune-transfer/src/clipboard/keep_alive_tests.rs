@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -15,6 +15,8 @@ struct Shared {
     drops: usize,
     clears: usize,
     alive: bool,
+    clear_entered: Option<mpsc::Sender<()>>,
+    clear_release: Option<mpsc::Receiver<()>>,
 }
 
 struct MockBoard {
@@ -56,11 +58,19 @@ impl Backend for MockBoard {
     }
 
     fn clear(&mut self) -> Result<(), String> {
-        let mut s = self.shared.lock().unwrap();
-        s.text.clear();
-        s.revision += 1;
-        s.clears += 1;
-        drop(s);
+        let (entered, release) = {
+            let mut s = self.shared.lock().unwrap();
+            s.text.clear();
+            s.revision += 1;
+            s.clears += 1;
+            (s.clear_entered.take(), s.clear_release.take())
+        };
+        if let Some(tx) = entered {
+            tx.send(()).ok();
+        }
+        if let Some(rx) = release {
+            rx.recv_timeout(Duration::from_secs(2)).ok();
+        }
         self.ownership.set_active(false);
         Ok(())
     }
@@ -346,4 +356,73 @@ fn dead_backend_reopens_transparently_on_next_request() {
     shared.lock().unwrap().alive = false;
     assert_eq!(read_text(&slot2).as_deref(), Some("after-reconnect"));
     assert!(reopened.load(Ordering::SeqCst));
+}
+
+#[test]
+fn secret_clear_now_during_teardown_and_dropped_receiver_keep_in_flight_writes_zero() {
+    // 1. Tracked mutating requests left unconsumed in a dropped receiver—or sent after drop—
+    //    release their RAII in_flight_writes guard without leaking.
+    let (tx, rx) = mpsc::channel();
+    let in_flight = Arc::new(AtomicU64::new(0));
+    let mutation_gen = Arc::new(AtomicU64::new(0));
+    let route = Route::SystemTracked {
+        sender: tx,
+        in_flight_writes: Arc::clone(&in_flight),
+        mutation_gen: Arc::clone(&mutation_gen),
+    };
+    route.send(Request::Clear(None));
+    assert_eq!(in_flight.load(Ordering::Acquire), 1);
+    assert_eq!(mutation_gen.load(Ordering::Acquire), 1);
+    drop(rx);
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    route.send(Request::Clear(None));
+    assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    assert_eq!(mutation_gen.load(Ordering::Acquire), 2);
+
+    // 2. Calling SecretCopy::clear_now() inside the teardown window (while backend clear runs
+    //    after the worker exits its loop) never leaves in_flight_writes elevated.
+    let (slot, shared, _) = make_slot("", false);
+    let (write, handle) = ClipboardWrite::secret("ephemeral".into(), Duration::from_secs(3600));
+    let (woke_tx, woke_rx) = mpsc::channel();
+    let notify = Notify {
+        changed: Arc::default(),
+        wake: Arc::new(move || { woke_tx.send(()).ok(); }),
+    };
+    slot.send_write(write, Some(notify), None);
+    woke_rx.recv_timeout(Duration::from_secs(2)).expect("secret written");
+    assert!(handle.holds());
+    // Wait for the worker loop iteration to drop its write guard before asserting the snapshot.
+    assert_eq!(read_text(&slot).as_deref(), Some("ephemeral"));
+    assert_eq!(slot.ios_write_snapshot(), (0, 1));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    {
+        let mut s = shared.lock().unwrap();
+        s.clear_entered = Some(entered_tx);
+        s.clear_release = Some(release_rx);
+    }
+
+    std::thread::scope(|s| {
+        let shutdown = s.spawn(|| slot.shutdown());
+        entered_rx.recv_timeout(Duration::from_secs(2)).expect("teardown entered clear");
+        handle.clear_now();
+        assert_eq!(
+            slot.ios_write_snapshot().1,
+            2,
+            "clear_now during teardown should dispatch through Route::SystemTracked",
+        );
+        release_tx.send(()).ok();
+        shutdown.join().unwrap();
+    });
+
+    assert!(slot.wait_idle(Duration::from_secs(2)), "worker should finish teardown");
+    assert_eq!(slot.ios_write_snapshot(), (0, 2));
+
+    // A restarted worker must still retire once idle (a leaked counter would pin it alive).
+    slot.set_keep_alive(Some(Duration::from_millis(20)));
+    shared.lock().unwrap().text = "after-teardown".into();
+    assert_eq!(read_text(&slot).as_deref(), Some("after-teardown"));
+    assert!(slot.wait_idle(Duration::from_secs(2)), "restarted worker should retire");
+    assert_eq!(slot.ios_write_snapshot().0, 0);
 }

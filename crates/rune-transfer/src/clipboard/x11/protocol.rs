@@ -42,7 +42,7 @@ pub(super) struct Atoms {
     utf8_string: u32,
     string: u32,
     text: u32,
-    prop_data: u32,
+    prop_data: [u32; 4],
     prop_save: u32,
     prop_ts: u32,
 }
@@ -69,6 +69,7 @@ pub(super) struct X11State {
     atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
     incrs: FxHashMap<(u32, u32), ActiveIncr>,
+    next_prop_slot: usize,
 }
 
 impl X11State {
@@ -110,7 +111,12 @@ impl X11State {
             utf8_string: intern(b"UTF8_STRING")?,
             string: u32::from(AtomEnum::STRING),
             text: intern(b"TEXT")?,
-            prop_data: intern(b"RUNE_CLIPBOARD_DATA")?,
+            prop_data: [
+                intern(b"RUNE_CLIPBOARD_DATA_0")?,
+                intern(b"RUNE_CLIPBOARD_DATA_1")?,
+                intern(b"RUNE_CLIPBOARD_DATA_2")?,
+                intern(b"RUNE_CLIPBOARD_DATA_3")?,
+            ],
             prop_save: intern(b"RUNE_SAVE_TARGETS")?,
             prop_ts: intern(b"RUNE_CLIPBOARD_TS")?,
         };
@@ -131,7 +137,10 @@ impl X11State {
             ("UTF8_STRING", atoms.utf8_string),
             ("STRING", atoms.string),
             ("TEXT", atoms.text),
-            ("RUNE_CLIPBOARD_DATA", atoms.prop_data),
+            ("RUNE_CLIPBOARD_DATA_0", atoms.prop_data[0]),
+            ("RUNE_CLIPBOARD_DATA_1", atoms.prop_data[1]),
+            ("RUNE_CLIPBOARD_DATA_2", atoms.prop_data[2]),
+            ("RUNE_CLIPBOARD_DATA_3", atoms.prop_data[3]),
             ("RUNE_SAVE_TARGETS", atoms.prop_save),
             ("RUNE_CLIPBOARD_TS", atoms.prop_ts),
         ]);
@@ -144,7 +153,14 @@ impl X11State {
             atom_cache,
             owned: None,
             incrs: FxHashMap::default(),
+            next_prop_slot: 0,
         })
+    }
+
+    fn next_read_property(&mut self) -> u32 {
+        let atom = self.atoms.prop_data[self.next_prop_slot];
+        self.next_prop_slot = (self.next_prop_slot + 1) % self.atoms.prop_data.len();
+        atom
     }
 
     pub(super) const fn owned_selection(&self) -> u32 {
@@ -212,7 +228,7 @@ impl X11State {
         if let Some(old) = self.owned.take() {
             old.offer.fire_lost();
         }
-        self.incrs.clear();
+        self.clear_all_incrs();
         let selection = self.owned_selection();
         let ts = self.acquire_timestamp();
         self.conn
@@ -241,7 +257,7 @@ impl X11State {
         if let Some(old) = self.owned.take() {
             old.offer.fire_lost();
         }
-        self.incrs.clear();
+        self.clear_all_incrs();
         self.conn
             .set_selection_owner(x11::NONE, self.owned_selection(), x11::CURRENT_TIME)
             .map_err(|e| e.to_string())?;

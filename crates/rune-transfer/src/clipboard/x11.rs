@@ -299,6 +299,60 @@ pub(crate) const fn x11_should_clear_ownership(
     selection == owned_selection && owner == our_window
 }
 
+/// Classifies an incoming X11 `SelectionNotify` event against an active `ConvertSelection` read.
+///
+/// Returns `None` when the event belongs to another requestor, selection, target, or property slot
+/// (such as a late reply to an earlier timed-out conversion), `Some(false)` when the owner rejected
+/// the matching conversion (`property == none_atom`), and `Some(true)` when `expected_property` was
+/// populated and is ready to read.
+pub(crate) const fn x11_matches_selection_notify(
+    requestor: u32,
+    selection: u32,
+    target: u32,
+    property: u32,
+    expected_requestor: u32,
+    expected_selection: u32,
+    expected_target: u32,
+    expected_property: u32,
+    none_atom: u32,
+) -> Option<bool> {
+    if requestor != expected_requestor
+        || selection != expected_selection
+        || target != expected_target
+    {
+        return None;
+    }
+    if property == none_atom {
+        Some(false)
+    } else if property == expected_property {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Returns deduplicated requestor windows from `removed_windows` that no longer have an active
+/// outgoing `INCR` transfer and therefore should have their event mask reset, excluding
+/// `our_window`.
+pub(crate) fn x11_unwatched_incr_windows(
+    our_window: u32,
+    removed_windows: impl IntoIterator<Item = u32>,
+    remaining_windows: impl IntoIterator<Item = u32>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for window in removed_windows {
+        if window != our_window && !out.contains(&window) {
+            out.push(window);
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let still_active: FxHashSet<u32> = remaining_windows.into_iter().collect();
+    out.retain(|window| !still_active.contains(window));
+    out
+}
+
 /// Incremental (`INCR`) chunk sender for large X11 `SelectionRequest` replies.
 #[derive(Debug, Clone)]
 pub(crate) struct IncrSender {
