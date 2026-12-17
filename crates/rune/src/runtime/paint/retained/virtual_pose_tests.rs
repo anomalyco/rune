@@ -3,6 +3,8 @@
 //! multi-frame budgeted fill settlement, `on_visible_rows` boundary preservation, and fail-closed
 //! rejection of unsupported virtualized configurations.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;

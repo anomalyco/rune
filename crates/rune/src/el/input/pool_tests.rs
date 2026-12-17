@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::el::InputSpec;
 use crate::tooling::test_alloc::{ReleaseCheck, allocs, peak_delta, watch_release};
 use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit, TextStyle, col, el, memo, text, text_input};

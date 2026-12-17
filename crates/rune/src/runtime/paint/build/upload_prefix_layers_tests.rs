@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::render::upload::same;
 use crate::{Color, Cx, El, Env, LiveText, Runtime, TextStyle, col, el, row, text};
 

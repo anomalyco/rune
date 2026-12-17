@@ -2,6 +2,8 @@
 //! hysteresis and `time_scale` scaling), low-velocity sub-pixel settle-tail continuity, and
 //! `loop_step_checked` parity across `slow -> fast` and `fast -> slow` mode transitions.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::{
     FAST_WHEEL_SNAP_ENTER_PX_PER_SEC, FAST_WHEEL_SNAP_EXIT_PX_PER_SEC, TEST_SCROLL_PIXEL_SNAP,
     should_snap_fast_wheel_axis,

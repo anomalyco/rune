@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
 use crate::{Align, Color, Cx, El, Env, ManualClock, Runtime, Tx, col, el};

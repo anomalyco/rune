@@ -255,3 +255,265 @@ pub enum PaintCommand {
         tint: Option<Color>,
     },
 }
+
+// ---------------------------------------------------------------------------
+// Internal cross-crate constructors preserving `#[non_exhaustive]` on the
+// public snapshot types above (`rune-runtime-paint` constructs them without
+// weakening semver guarantees for downstream consumers).
+// ---------------------------------------------------------------------------
+
+#[doc(hidden)]
+pub struct SnapshotFrameFields {
+    pub animating: bool,
+    pub snapshot: FrameSnapshot,
+}
+
+impl SnapshotFrame {
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_fields(f: SnapshotFrameFields) -> Self {
+        Self {
+            animating: f.animating,
+            snapshot: f.snapshot,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct FrameSnapshotFields {
+    pub viewport: [f32; 2],
+    pub device_scale: f32,
+    pub clear_color: Color,
+    pub srgb_blend: bool,
+    pub commands: Vec<PaintCommand>,
+    pub diagnostics: Vec<UnsupportedPaint>,
+}
+
+impl FrameSnapshot {
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_fields(f: FrameSnapshotFields) -> Self {
+        Self {
+            viewport: f.viewport,
+            device_scale: f.device_scale,
+            clear_color: f.clear_color,
+            srgb_blend: f.srgb_blend,
+            commands: f.commands,
+            diagnostics: f.diagnostics,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct UnsupportedPaintFields {
+    pub feature: &'static str,
+    pub element_key: Option<String>,
+}
+
+impl UnsupportedPaint {
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_fields(f: UnsupportedPaintFields) -> Self {
+        Self {
+            feature: f.feature,
+            element_key: f.element_key,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct PaintTextRunFields {
+    pub element_index: Option<usize>,
+    pub key: Option<Arc<str>>,
+    pub line_index: usize,
+    pub display: Arc<str>,
+    pub bytes: std::ops::Range<usize>,
+    pub baseline_origin: [f32; 2],
+    pub style: crate::TextStyle,
+    pub resolved_family: Arc<str>,
+    pub color: Color,
+    pub underline: Option<crate::DecorationStyle>,
+    pub strikethrough: Option<crate::DecorationStyle>,
+    pub overline: Option<crate::DecorationStyle>,
+    pub link_url: Option<Arc<str>>,
+    pub rtl: bool,
+    pub redacted: bool,
+    pub placeholder: bool,
+    pub marker: bool,
+    pub clusters: Vec<PaintCluster>,
+}
+
+impl PaintTextRun {
+    #[doc(hidden)]
+    #[inline]
+    pub fn from_fields(f: PaintTextRunFields) -> Self {
+        Self {
+            element_index: f.element_index,
+            key: f.key,
+            line_index: f.line_index,
+            display: f.display,
+            bytes: f.bytes,
+            baseline_origin: f.baseline_origin,
+            style: f.style,
+            resolved_family: f.resolved_family,
+            color: f.color,
+            underline: f.underline,
+            strikethrough: f.strikethrough,
+            overline: f.overline,
+            link_url: f.link_url,
+            rtl: f.rtl,
+            redacted: f.redacted,
+            placeholder: f.placeholder,
+            marker: f.marker,
+            clusters: f.clusters,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct PaintFillFields {
+    pub element_index: Option<usize>,
+    pub key: Option<Arc<str>>,
+    pub role: &'static str,
+    pub shape: RoundedBox,
+    pub color: Color,
+    pub text_line_index: Option<usize>,
+    pub text_bytes: Option<std::ops::Range<usize>>,
+    pub decoration_style: Option<crate::DecorationStyle>,
+    pub composition_target: bool,
+}
+
+#[doc(hidden)]
+pub struct PaintBorderFields {
+    pub element_index: Option<usize>,
+    pub shape: RoundedBox,
+    pub widths: [f32; 4],
+    pub color: Color,
+    pub dash: Option<[f32; 2]>,
+}
+
+#[doc(hidden)]
+pub struct PaintOutlineFields {
+    pub element_index: Option<usize>,
+    pub shape: RoundedBox,
+    pub width: f32,
+    pub offset: f32,
+    pub color: Color,
+}
+
+#[doc(hidden)]
+pub struct PaintCaretFields {
+    pub element_index: Option<usize>,
+    pub rect: [f32; 4],
+    pub color: Color,
+    pub style: crate::CaretStyle,
+    pub kind: CaretKind,
+    pub line_index: Option<usize>,
+    pub byte_offset: Option<usize>,
+    pub anchor_x: Option<f32>,
+}
+
+#[doc(hidden)]
+pub struct PaintIconFields {
+    pub element_index: Option<usize>,
+    pub rect: [f32; 4],
+    pub name: std::borrow::Cow<'static, str>,
+    pub svg: std::borrow::Cow<'static, str>,
+    pub view_box: [f32; 4],
+    pub tint: Option<Color>,
+    pub rotation: f32,
+}
+
+#[doc(hidden)]
+pub struct PaintImageFields {
+    pub element_index: Option<usize>,
+    pub rect: [f32; 4],
+    pub size_px: [u32; 2],
+    pub rgba8: Arc<[u8]>,
+    pub crop: [f32; 4],
+    pub tint: Option<Color>,
+}
+
+impl PaintCommand {
+    #[doc(hidden)]
+    #[inline]
+    pub fn fill(f: PaintFillFields) -> Self {
+        Self::Fill {
+            element_index: f.element_index,
+            key: f.key,
+            role: f.role,
+            shape: f.shape,
+            color: f.color,
+            text_line_index: f.text_line_index,
+            text_bytes: f.text_bytes,
+            decoration_style: f.decoration_style,
+            composition_target: f.composition_target,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn border(f: PaintBorderFields) -> Self {
+        Self::Border {
+            element_index: f.element_index,
+            shape: f.shape,
+            widths: f.widths,
+            color: f.color,
+            dash: f.dash,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn outline(f: PaintOutlineFields) -> Self {
+        Self::Outline {
+            element_index: f.element_index,
+            shape: f.shape,
+            width: f.width,
+            offset: f.offset,
+            color: f.color,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn caret(f: PaintCaretFields) -> Self {
+        Self::Caret {
+            element_index: f.element_index,
+            rect: f.rect,
+            color: f.color,
+            style: f.style,
+            kind: f.kind,
+            line_index: f.line_index,
+            byte_offset: f.byte_offset,
+            anchor_x: f.anchor_x,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn icon(f: PaintIconFields) -> Self {
+        Self::Icon {
+            element_index: f.element_index,
+            rect: f.rect,
+            name: f.name,
+            svg: f.svg,
+            view_box: f.view_box,
+            tint: f.tint,
+            rotation: f.rotation,
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn image(f: PaintImageFields) -> Self {
+        Self::Image {
+            element_index: f.element_index,
+            rect: f.rect,
+            size_px: f.size_px,
+            rgba8: f.rgba8,
+            crop: f.crop,
+            tint: f.tint,
+        }
+    }
+}

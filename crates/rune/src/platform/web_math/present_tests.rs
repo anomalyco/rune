@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::frame::clock::FrameClock;
 use crate::frame::host_step::{self, Acquire, FrameHost, Gate, Outcome, RenderPrep, StepInfo};

@@ -1,6 +1,8 @@
 //! Strict parity and fail-closed tests for stationary slack-width text leaf reuse on resize.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::Direction;
 use crate::render::Instance;

@@ -1,5 +1,7 @@
 //! White-box runtime tests for `El::virtual_sticky_headers`:
 //! `CommitKind::Remount` fast path, pinned-header reuse, and `PaintKeep` / `PaintShift` parity.
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 

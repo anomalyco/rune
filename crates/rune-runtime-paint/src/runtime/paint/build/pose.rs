@@ -1,0 +1,330 @@
+//! Per-node pose helpers extracted from `build`: sticky and flight inheritance, static-scale
+//! settling, sticky frame bounds, matched-flight cover, and loop wake scheduling.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
+use super::*;
+
+#[inline(always)]
+#[doc(hidden)] pub fn step_static_scale(
+    static_scales: &mut HashMap<NodeId, ScaleSettle>,
+    scale_frame: &mut Option<AnotherFrame>,
+    node_id: NodeId,
+    tracked_scale: f32,
+    t: f64,
+    settled: bool,
+    has_live_scale: bool,
+) -> bool {
+    let seen = static_scales.entry(node_id).or_insert(ScaleSettle::Still(tracked_scale));
+    let moving = matches!(seen.step(tracked_scale, t, settled, 1e-5, true), crate::machine::Effects::One(_));
+    if !has_live_scale && moving {
+        *scale_frame = Some(AnotherFrame);
+    }
+    moving
+}
+
+#[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
+#[doc(hidden)] pub use crate::runtime::motion::tracks::{
+    FlightDest, ancestor_scene_offset, apply_size_frac, flight_rest_delta, interaction_scale,
+    size_frac,
+};
+
+
+/// Target `[w_frac, h_frac]` at rest for `pixel_snap` gliding while a smoothed `live_w_frac` /
+/// `live_h_frac` spring is in flight.
+#[inline(always)]
+#[doc(hidden)] pub fn rest_size_frac(scene: &Scene, n: &Node, cur: [Option<f32>; 2]) -> [Option<f32>; 2] {
+    let store = scene.store();
+    [
+        cur[0].map(|v| store.target(n.id, P_W_FRAC).unwrap_or(v).max(0.0)),
+        cur[1].map(|v| store.target(n.id, P_H_FRAC).unwrap_or(v).max(0.0)),
+    ]
+}
+
+
+/// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
+/// neither fraction is springing or the resting edges already match `cur_edges`.
+#[inline(always)]
+#[doc(hidden)] pub fn frac_rest_edges(
+    scene: &Scene,
+    n: &Node,
+    base_edges: [f32; 4],
+    cur_edges: [f32; 4],
+    cur: [Option<f32>; 2],
+) -> Option<[f32; 4]> {
+    if cur[0].is_none() && cur[1].is_none() {
+        return None;
+    }
+    let store = scene.store();
+    if !(cur[0].is_some() && store.is_animating(n.id, P_W_FRAC))
+        && !(cur[1].is_some() && store.is_animating(n.id, P_H_FRAC))
+    {
+        return None;
+    }
+    let rest_edges = apply_size_frac(base_edges, n.vis.origin, rest_size_frac(scene, n, cur));
+    (rest_edges != cur_edges).then_some(rest_edges)
+}
+
+
+
+/// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
+/// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
+/// records the flight's resting landing edges in screen points.
+#[inline(always)]
+#[doc(hidden)] pub fn flight_frame(
+    scene: &Scene,
+    n: &Node,
+    p: &rune_motion::Presented,
+    own_sc: f32,
+    row_h: f32,
+    dest: FlightDest,
+    rests: Option<&mut Vec<(NodeId, [f32; 4])>>,
+) -> [f32; 4] {
+    let mut cur = p.rect.edges();
+    if row_h >= 0.0 {
+        cur[3] = cur[1] + row_h;
+    }
+    cur[1] += dest.root_dy;
+    cur[3] += dest.root_dy;
+    let delta = flight_rest_delta(scene, n, p.rect, own_sc, row_h, dest.held, dest.dxy, dest.anc_off, dest.root_dy);
+    if let Some(rests) = rests
+        && let Some(end) = scene.path_end(n.id)
+    {
+        let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let mut e = end.translated(own_off).edges();
+        if row_h >= 0.0 {
+            e[3] = e[1] + row_h;
+        }
+        rests.push((n.id, [e[0] + delta[0], e[1] + dest.root_dy + delta[1], e[2] + delta[2], e[3] + dest.root_dy + delta[3]]));
+    }
+    if delta == [0.0; 4] {
+        return cur;
+    }
+    [
+        cur[0] + delta[0] * dest.travel[0],
+        cur[1] + delta[1] * dest.travel[1],
+        cur[2] + delta[2] * dest.travel[0],
+        cur[3] + delta[3] * dest.travel[1],
+    ]
+}
+
+/// Device-pixel pivot for `El::rotate`: during a matched flight, pivot about the flying
+/// rect's own origin so the turned layer tracks `rect_pt` continuously from source to target.
+#[inline(always)]
+#[doc(hidden)] pub fn turn_pivot(flight_dest: Option<FlightDest>, origin: Option<[f32; 2]>, rect_pt: [f32; 4], centre_to: [f32; 2], s: f32) -> [f32; 2] {
+    if flight_dest.is_some() {
+        let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
+        [(rect_pt[0] + ox * (rect_pt[2] - rect_pt[0])) * s, (rect_pt[1] + oy * (rect_pt[3] - rect_pt[1])) * s]
+    } else {
+        [centre_to[0] * s, centre_to[1] * s]
+    }
+}
+
+#[inline(always)]
+#[doc(hidden)] pub fn flight_cover(
+    launches: &flights::Launches,
+    node_id: NodeId,
+    n: &Node,
+    rect_pt: [f32; 4],
+    sc: f32,
+) -> Option<(f32, [f32; 2])> {
+    if launches.launched(node_id) {
+        return None;
+    }
+    let (pw, ph) = (rect_pt[2] - rect_pt[0], rect_pt[3] - rect_pt[1]);
+    use crate::el::motion::FlightFit;
+    let fit = n.vis.flight_fit;
+    let k = match fit {
+        FlightFit::Cover => (pw / n.local.w).max(ph / n.local.h),
+        FlightFit::CropLeading | FlightFit::CropCentered => sc,
+    }.max(1e-3);
+    let x = if fit == FlightFit::CropLeading { 0.0 } else { (pw - n.local.w * k) * 0.5 };
+    Some((k, [x, (ph - n.local.h * k) * 0.5]))
+}
+
+impl PaintBuildPoseCoreExt for RuntimeCore {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_sticky_inh(
+        &mut self,
+        i: usize,
+        node_parent: Option<usize>,
+        p: &rune_motion::Presented,
+        pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
+        pcold_buf: &mut Option<InhCold>,
+        layers: &[(usize, usize, usize)],
+    ) -> f32 {
+        let sticky_y = self.sticky_y_of(i);
+        let sticky_x = self.sticky_x_of(i);
+        if sticky_y.is_none() && sticky_x.is_none() {
+            return 1.0;
+        }
+        self.apply_sticky_inh_active(i, node_parent, p, sticky_y, sticky_x, pinh, pinh_clips, pcold_buf, layers)
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+#[doc(hidden)] pub trait PaintBuildPoseCoreExt {
+    fn apply_sticky_inh(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
+}
+
+
+
+/// Returns `(current, target, animating)` for node `n`'s composed element-state scales
+/// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.
+#[inline]
+#[doc(hidden)] pub fn interaction_scales(scene: &Scene, n: &Node) -> (f32, f32, bool) {
+    let has_press = has_uniform_press_scale(scene, n);
+    let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
+        (c.hover_scale.is_some(), c.group_scale.is_some())
+    });
+    if !has_press && !has_hover && !has_group {
+        return (1.0, 1.0, false);
+    }
+    let store = scene.store();
+    let sample = |on: bool, prop: rune_motion::Prop<f32>| -> (f32, f32, bool) {
+        if !on {
+            return (1.0, 1.0, false);
+        }
+        let cur = scene.get(n.id, prop).unwrap_or(1.0);
+        let anim = store.is_animating(n.id, prop);
+        let end = if anim { store.target(n.id, prop).unwrap_or(cur) } else { cur };
+        (cur, end, anim)
+    };
+    let (pk, pe, pa) = sample(has_press, P_PRESS_SCALE);
+    let (hk, he, ha) = sample(has_hover, P_HOVER_SCALE);
+    let (gk, ge, ga) = sample(has_group, P_GROUP_SCALE);
+    (pk * hk * gk, pe * he * ge, pa || ha || ga)
+}
+
+/// Whether this node's composed resting scale lands at `1.0` (excluding looping/settling scales
+/// and exiting presence scales), so transient `ScaleMotion::Moving` animations settling to `1.0`
+/// can hold resting grid alignment without jumping on `|sc - 1| <= 1e-5` or `Moving -> Still`.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn own_scale_lands_at_one(
+    store: &rune_motion::AnimationStore,
+    id: NodeId,
+    phase: rune_motion::Phase,
+    own_loop_scaling: bool,
+    scale_settling: bool,
+    state_scale_end: f32,
+    static_target: f32,
+    loop_scale: Option<f32>,
+    presence_scales: bool,
+    prop_scale_anim: bool,
+    presented_scale: f32,
+) -> bool {
+    if own_loop_scaling || scale_settling || (presence_scales && matches!(phase, rune_motion::Phase::Exiting { .. })) {
+        return false;
+    }
+    let prop_end = if prop_scale_anim {
+        store.target(id, prop::SCALE).unwrap_or(presented_scale)
+    } else if presence_scales {
+        store.target(id, prop::SCALE).unwrap_or(1.0)
+    } else {
+        presented_scale
+    };
+    let rest_k = static_target * state_scale_end * prop_end * loop_scale.unwrap_or(1.0);
+    (rest_k - 1.0).abs() <= 1e-5
+}
+
+/// How a node's effective scale relates to inherited ancestor user scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum ScreenFit { Scaled, Text, Box }
+
+/// Resolves per-node screen-unit scaling for [`El::screen_box`] and inherited `screen_text`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn resolve_screen_scale(
+    n: &Node,
+    screen_units: crate::el::ScreenScale,
+    is_flight: bool,
+    pinh_scale: f32,
+    own_sc: f32,
+    scale_motion: ScaleMotion,
+    own_scale_motion: ScaleMotion,
+) -> (ScreenFit, f32, f32, ScaleMotion) {
+    resolve_screen_scale_at(n, screen_units, is_flight, pinh_scale, own_sc, scale_motion, own_scale_motion, 1.0)
+}
+
+/// Variant of [`resolve_screen_scale`] for scaled paint passes whose inherited scale includes
+/// `target_ratio = target_scale / env.scale`. Cancels only user zoom (`pinh_scale / target_ratio`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn resolve_screen_scale_at(
+    n: &Node,
+    screen_units: crate::el::ScreenScale,
+    is_flight: bool,
+    pinh_scale: f32,
+    own_sc: f32,
+    scale_motion: ScaleMotion,
+    own_scale_motion: ScaleMotion,
+    target_ratio: f32,
+) -> (ScreenFit, f32, f32, ScaleMotion) {
+    let sc = pinh_scale * own_sc;
+    let eps = 1e-6 * target_ratio;
+    if is_flight || target_ratio <= 0.0 || sc <= eps || pinh_scale <= eps {
+        (ScreenFit::Scaled, own_sc, sc, scale_motion)
+    } else if n.vis.screen_box() {
+        (ScreenFit::Box, own_sc * target_ratio / pinh_scale, own_sc * target_ratio, own_scale_motion)
+    } else if screen_units.screen_text && n.text().is_some() {
+        (ScreenFit::Text, target_ratio / pinh_scale, target_ratio, ScaleMotion::Still)
+    } else {
+        (ScreenFit::Scaled, own_sc, sc, scale_motion)
+    }
+}
+
+/// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).
+/// A slide may sweep wholly outside its clip, so visibility is judged at its resting place; a
+/// counter-sliding child's resting rect already cancels its parent's slide, so we remove only
+/// the net (self + parent) offset and test against the parent window's outer clip.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn loop_visible(
+    nodes: &[Node],
+    scene: &Scene,
+    i: usize,
+    counter_parent: Option<usize>,
+    r: [f32; 4],
+    clip: [f32; 4],
+    pinh_clip: [f32; 4],
+    vp: [f32; 4],
+    filter_margin: f32,
+    s: f32,
+    node_turn: Option<Turn>,
+    direct_shape_turn: bool,
+) -> bool {
+    let n = &nodes[i];
+    let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
+        Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
+            let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            if let Some(p) = counter_parent {
+                let po = scene.get(nodes[p].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                o.x += po.x;
+                o.y += po.y;
+            }
+            ([r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s], None)
+        }
+        Some(rune_motion::LoopKind::Rotation | rune_motion::LoopKind::RotationPaced { .. }) => {
+            let (b, d) = Turn::swept_rotation(r, n.vis.origin);
+            (b, Some(d))
+        }
+        _ => (r, None),
+    };
+    match node_turn {
+        None => clip[2] > clip[0] && clip[3] > clip[1]
+            && home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
+            && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
+        Some(t) if !t.is_singular() => {
+            let lc = if direct_shape_turn { NO_CLIP } else { intersect(pinh_clip, clip) };
+            let sh = swept.map_or_else(|| t.bbox(home), |(c, rad)| t.disk_bbox(c, rad));
+            let oc = t.outer_clip;
+            lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
+                && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
+                && home[3] > lc[1] - filter_margin && home[1] < lc[3] + filter_margin
+                && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
+                && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
+        }
+        Some(_) => false,
+    }
+}

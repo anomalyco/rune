@@ -3,6 +3,8 @@
 //! offload for unrelated elements, while actively animating/dirty/manual retained layers must
 //! immediately disable incompatible fast paths and re-composite with zero stale frames.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;

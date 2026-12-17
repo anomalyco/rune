@@ -1,6 +1,8 @@
 //! Deterministic unit tests for `LoopSpec::slide` `.fps()` pacing, flat `Easing::Piecewise`
 //! dwell sleep, and the translating marquee `CyclePaint::loop_step` fast path (`#4316`).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::{Color, Cx, Easing, El, Env, LoopSpec, Runtime, TextStyle, Tx, el, row, text};
 

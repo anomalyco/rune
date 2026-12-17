@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::super::propagate_placed_subtree;
 use super::{Node, deferred_span_fast_copies, reset_deferred_span_fast_copies};
 use crate::runtime::MRect;

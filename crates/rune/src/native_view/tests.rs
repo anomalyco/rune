@@ -2,6 +2,8 @@
 //! [`NativeViewDraw`], clipping, lifecycle, modals, `El::inert`, Tab order, `El::cache()`,
 //! drag-preview isolation, `Presented` diffing, and struct size invariants.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::collections::HashSet;
 use std::mem::size_of;
 

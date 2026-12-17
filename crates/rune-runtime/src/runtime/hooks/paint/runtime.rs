@@ -15,7 +15,7 @@ use crate::color::Color;
 use crate::flight::TextFlight;
 use crate::native_view::NativeViewDraw;
 use crate::present::{
-    ArmedPoseLayer, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
+    ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
 };
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
 #[cfg(any(
@@ -117,6 +117,35 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn fill_text_near_for(&mut self, action: &Action) { super::fill_text_near_for(self, action) }
     #[inline(always)] #[doc(hidden)] pub fn fill_text_near_node(&mut self, target: usize) { super::fill_text_near_node(self, target) }
     #[inline(always)] #[doc(hidden)] pub fn step_retired_text(&mut self, quiet_skip: bool) -> bool { super::step_retired_text(self, quiet_skip) }
+    #[inline(always)] #[doc(hidden)] pub fn has_dirty_versioned_shape(&self) -> bool { super::has_dirty_versioned_shape(self) }
+    #[inline(always)] #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(&mut self) -> bool { super::repaint_dirty_versioned_shapes(self) }
+    #[inline(always)] #[doc(hidden)] pub fn note_upload_prefix_submitted(&mut self, paint: u64, proof: Option<UploadPrefixProof>, len: usize) { super::note_upload_prefix_submitted(self, paint, proof, len) }
+    #[inline(always)] #[doc(hidden)] pub fn restore_unchanged_upload_prefix(&mut self) { super::restore_unchanged_upload_prefix(self) }
+    #[inline(always)] #[doc(hidden)] pub fn upload_baseline_paint(&self, looped: bool) -> u64 { super::upload_baseline_paint(self, looped) }
+    #[inline(always)] #[doc(hidden)] pub fn instances_digest_key(&self) -> (u64, u64, u64, usize) { super::instances_digest_key(self) }
+    #[inline(always)] #[doc(hidden)] pub fn loop_step_into(&mut self, dt: f64, out: &mut Vec<u32>) -> Result<(), &'static str> { super::loop_step_into(self, dt, out) }
+    #[inline(always)] #[doc(hidden)] pub fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> { super::needs_gpu_element_label(self, why, instance_index) }
+    #[inline(always)] #[doc(hidden)] pub fn wants_pending_pose_arm(&self) -> bool { super::wants_pending_pose_arm(self) }
+    #[inline(always)] #[doc(hidden)] pub fn armed_pose_idle_unchanged(&self) -> bool { super::armed_pose_idle_unchanged(self) }
+    #[inline(always)] #[doc(hidden)] pub fn can_pose_only_frame_ignoring_poll(&self) -> bool { super::can_pose_only_frame_ignoring_poll(self) }
+    #[inline(always)] #[doc(hidden)] pub fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool { super::can_pre_poll_for_pose(self, app_wake_pending) }
+    #[inline(always)] #[doc(hidden)] pub fn clear_retained_pose_chrome_watch(&mut self) { super::clear_retained_pose_chrome_watch(self) }
+    #[inline(always)] #[doc(hidden)] pub fn dirty_images_safe_for_pose_only(&self) -> bool { super::dirty_images_safe_for_pose_only(self) }
+    #[inline(always)] #[doc(hidden)] pub fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) { super::invalidate_armed_pose_from_host(self, reason) }
+    #[inline(always)] #[doc(hidden)] pub fn pre_poll_for_pose(&mut self, app: &mut dyn AppDriver) -> bool { super::pre_poll_for_pose(self, app) }
+    #[inline(always)] #[doc(hidden)] pub fn reconcile_retired_pose_frame(&mut self) { super::reconcile_retired_pose_frame(self) }
+    #[inline(always)] #[doc(hidden)] pub fn record_pose_gate_rejection(&mut self, wheel_only: bool, other_input: bool, runtime_pose: Result<(), PoseRejectReason>, resize_or_moving: bool, comp_or_srgb: bool) { super::record_pose_gate_rejection(self, wheel_only, other_input, runtime_pose, resize_or_moving, comp_or_srgb) }
+    #[inline(always)] #[doc(hidden)] pub fn retire_and_reconcile_failed_pose(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) { super::retire_and_reconcile_failed_pose(self, encoded_frame_id, reason) }
+    #[inline(always)] #[doc(hidden)] pub fn step_retained_pose_only_with_driver(&mut self, app: &mut dyn AppDriver, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason> { super::step_retained_pose_only_with_driver(self, app, target_size_px, atlas_epoch, binding_epoch) }
+    #[inline(always)] #[doc(hidden)] pub fn has_busy_retained_layers(&self) -> bool { super::has_busy_retained_layers(self) }
+    #[inline(always)] #[doc(hidden)] pub fn has_pending_present_confirmations(&self) -> bool { super::has_pending_present_confirmations(self) }
+    #[inline(always)] #[doc(hidden)] pub fn has_uncomposited_retained_frame(&self) -> bool { super::has_uncomposited_retained_frame(self) }
+    #[inline(always)] #[doc(hidden)] pub fn last_composited_present_frame_id(&self) -> Option<FrameId> { super::last_composited_present_frame_id(self) }
+    #[inline(always)] #[doc(hidden)] pub fn retained_present_animating(&self) -> bool { super::retained_present_animating(self) }
+    #[inline(always)] #[doc(hidden)] pub fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> { super::retained_present_wake_deadline(self) }
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
+    #[inline(always)] #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { super::has_active_retained_layers(&self.paint) }
+    #[inline(always)] #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool { super::has_continuous_pose_blocker(self) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]

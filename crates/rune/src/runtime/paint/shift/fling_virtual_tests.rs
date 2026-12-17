@@ -2,6 +2,8 @@
 //! coalescing, and warm zero-allocation tests for `virtual_rows` flings (`#7978`).
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::virtual_list::{SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD};
 use super::{reset_shifted_sibling_bulk_copy_stats, shifted_sibling_bulk_copy_stats};

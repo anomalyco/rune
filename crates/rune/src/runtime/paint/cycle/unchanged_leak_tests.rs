@@ -5,6 +5,8 @@
 //! `reduced_motion` held-still loops plus `loop_step` missed-drawable `dirty_since_build` safety).
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;

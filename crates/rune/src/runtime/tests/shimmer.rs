@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::render::KIND_GLYPH;
 use crate::{Color, TextStyle, text};

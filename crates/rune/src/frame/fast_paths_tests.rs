@@ -2,6 +2,8 @@
 //! zero disabled/legacy-only overhead, CPU-only upload omission, per-runtime producer isolation,
 //! and `.runecap` v1 non-interference.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 

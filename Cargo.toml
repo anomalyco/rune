@@ -40,6 +40,7 @@ members = [
     "crates/rune-render",
     "crates/rune-runtime",
     "crates/rune-runtime-a11y",
+    "crates/rune-runtime-paint",
     "crates/rune-sha",
     "crates/rune-shape",
     "crates/rune-speech",
@@ -163,6 +164,7 @@ default-members = [
     "crates/rune-render",
     "crates/rune-runtime",
     "crates/rune-runtime-a11y",
+    "crates/rune-runtime-paint",
     "crates/rune-shape",
     "crates/rune-spell",
     "crates/rune-svg",
@@ -260,6 +262,7 @@ rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
 rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-runtime-a11y = { path = "crates/rune-runtime-a11y", default-features = false }
+rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
 rune-shape = { path = "crates/rune-shape" }
 rune-speech = { path = "crates/rune-speech" }
@@ -366,6 +369,9 @@ opt-level = 0
 [profile.test.package.rune-runtime-a11y]
 opt-level = 0
 
+[profile.test.package.rune-runtime-paint]
+opt-level = 0
+
 [profile.test.package.rune-host]
 opt-level = 0
 
@@ -416,6 +422,9 @@ opt-level = 0
 [profile.test-quick.package.rune-runtime-a11y]
 opt-level = 0
 
+[profile.test-quick.package.rune-runtime-paint]
+opt-level = 0
+
 [profile.test-quick.package.rune-host]
 opt-level = 0
 
@@ -441,6 +450,9 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-runtime-a11y]
+codegen-units = 16
+
+[profile.release.package.rune-runtime-paint]
 codegen-units = 16
 
 [profile.release.package.rune-host]
@@ -533,6 +545,8 @@ codegen-units = 1
 [profile.release-lean.package.rune-runtime]
 codegen-units = 1
 [profile.release-lean.package.rune-runtime-a11y]
+codegen-units = 1
+[profile.release-lean.package.rune-runtime-paint]
 codegen-units = 1
 [profile.release-lean.package.rune-host]
 codegen-units = 1

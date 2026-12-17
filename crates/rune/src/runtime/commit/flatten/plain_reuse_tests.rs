@@ -2,6 +2,8 @@
 //! preserved `inset_idx`, same-topology `NodeIndex` reuse, and RTL fail-closed placement.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::{Color, Cx, Direction, El, Env, Runtime, ScrollSpec, TextStyle, col, row, text};

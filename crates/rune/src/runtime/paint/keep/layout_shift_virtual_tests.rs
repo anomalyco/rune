@@ -2,6 +2,8 @@
 //! and `2.0x` right-aligned `.px(10.0)` virtual badge `ShiftRec::bounds` clearance.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use std::borrow::Cow;
 

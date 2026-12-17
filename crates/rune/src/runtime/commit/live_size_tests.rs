@@ -2,6 +2,8 @@
 //! relayout, sanitization guards, scroll/growth/overlay/virtual behavior, debug `live_only`
 //! checking, and `PaintKeep` outer-clip reuse across live pane resizes.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

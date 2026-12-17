@@ -6,6 +6,24 @@ pub use rune_runtime::runtime::*;
 #[cfg(not(test))]
 #[allow(unused_imports)]
 #[doc(hidden)]
+pub use rune_runtime_paint::runtime::paint;
+#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::runtime::paint_probe;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::runtime::text_fill;
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_runtime_paint::paint_ext;
+#[cfg(test)]
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_runtime_paint::paint_ext::*;
+#[cfg(not(test))]
+#[allow(unused_imports)]
+#[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web;
 #[cfg(any(target_arch = "wasm32", feature = "headless", test))]
 #[allow(unused_imports)]
@@ -2445,7 +2463,7 @@ pub mod paint {
     #[allow(unused_imports)]
     use super::*;
     #[allow(unused_imports)]
-    pub use rune_runtime::runtime::paint::*;
+    pub use rune_runtime_paint::runtime::paint::*;
     #[path = "paint/grid_reshape_tests.rs"]
     mod grid_reshape_tests;
     #[path = "paint/rigid_snap_tests.rs"]
@@ -2456,7 +2474,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use crate::render::{Instance, KIND_SHADOW, corner_extent};
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::bands::*;
+        pub use rune_runtime_paint::runtime::paint::bands::*;
         #[path = "bands_tests.rs"]
         mod tests;
     }
@@ -2490,9 +2508,9 @@ pub mod paint {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::build::cold;
+        pub use rune_runtime_paint::runtime::paint::build::cold;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::build::*;
+        pub use rune_runtime_paint::runtime::paint::build::*;
         #[path = "paint/build/frame_perf_tests.rs"]
         mod frame_perf_tests;
         #[path = "paint/build/outline_parity_tests.rs"]
@@ -2511,9 +2529,9 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::commit::{flatten, inline, memo_reuse, relayout, text_layout};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::drag_preview::PreparedDragPreview;
+            pub use rune_runtime_paint::runtime::paint::build::drag_preview::PreparedDragPreview;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::drag_preview::*;
+            pub use rune_runtime_paint::runtime::paint::build::drag_preview::*;
             #[path = "paint/build/drag_preview_tests.rs"]
             mod tests;
         }
@@ -2525,9 +2543,9 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::paint::content::clip::{rounded_contains, trim_round_mask};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::layers::cold;
+            pub use rune_runtime_paint::runtime::paint::build::layers::cold;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::layers::*;
+            pub use rune_runtime_paint::runtime::paint::build::layers::*;
             #[path = "paint/build/layers_tests.rs"]
             mod tests;
         }
@@ -2537,9 +2555,9 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::primitives::cold;
+            pub use rune_runtime_paint::runtime::paint::build::primitives::cold;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::primitives::*;
+            pub use rune_runtime_paint::runtime::paint::build::primitives::*;
             #[path = "paint/build/group_paint_tests.rs"]
             mod group_paint_tests;
             #[path = "paint/build/hover_radius_tests.rs"]
@@ -2563,9 +2581,9 @@ pub mod paint {
             use super::*;
             #[cfg(not(feature = "media"))]
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::scaled::ScaledPaint;
+            pub use rune_runtime_paint::runtime::paint::build::scaled::ScaledPaint;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::scaled::*;
+            pub use rune_runtime_paint::runtime::paint::build::scaled::*;
             #[allow(unused_imports)]
             use std::fmt;
             #[path = "paint/build/scaled_rect_tests.rs"]
@@ -2590,7 +2608,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::paint::inh::quantize_px_f64;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::scroll_pose::*;
+            pub use rune_runtime_paint::runtime::paint::build::scroll_pose::*;
             #[path = "paint/build/scroll_pose_tests.rs"]
             mod tests;
             #[doc(hidden)]
@@ -2599,7 +2617,7 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use super::*;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::build::scroll_pose::rigid::*;
+                pub use rune_runtime_paint::runtime::paint::build::scroll_pose::rigid::*;
                 #[path = "paint/build/scroll_pose/rigid_atlas_tests.rs"]
                 mod atlas_tests;
                 #[path = "paint/build/scroll_pose/rigid_tests.rs"]
@@ -2612,11 +2630,11 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::snapshot::layers;
+            pub use rune_runtime_paint::runtime::paint::build::snapshot::layers;
             #[allow(unused_imports)]
             pub use rune_runtime::runtime::paint::build::snapshot::types;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::snapshot::*;
+            pub use rune_runtime_paint::runtime::paint::build::snapshot::*;
             #[path = "paint/build/snapshot/crop_and_run_tests.rs"]
             mod crop_and_run_tests;
             #[path = "paint/build/snapshot/custom_text_tests.rs"]
@@ -2650,7 +2668,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::render::SubtreeCapture;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::build::subtree::*;
+            pub use rune_runtime_paint::runtime::paint::build::subtree::*;
             #[path = "paint/build/subtree_color_filter_tests.rs"]
             mod color_filter_tests;
             #[path = "paint/build/subtree_tests.rs"]
@@ -2665,7 +2683,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use crate::machine::Effects;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::cache_layer::*;
+        pub use rune_runtime_paint::runtime::paint::cache_layer::*;
         #[allow(unused_imports)]
         use std::hash::{Hash, Hasher};
         #[path = "paint/cache_layer_scope_tests.rs"]
@@ -2679,16 +2697,16 @@ pub mod paint {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::content::shape;
+        pub use rune_runtime_paint::runtime::paint::content::shape;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::content::*;
+        pub use rune_runtime_paint::runtime::paint::content::*;
         #[doc(hidden)]
         #[path = "."]
         pub mod shape_patch {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::content::shape_patch::*;
+            pub use rune_runtime_paint::runtime::paint::content::shape_patch::*;
             #[path = "paint/content/shape_patch/dot_cycle_tests.rs"]
             mod dot_cycle_tests;
             #[cfg(not(target_arch = "wasm32"))]
@@ -2705,7 +2723,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::{icon::IconPaint, *};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::content::text::*;
+            pub use rune_runtime_paint::runtime::paint::content::text::*;
             #[path = "paint/content/text/outline_glide_tests.rs"]
             mod outline_glide_tests;
             #[path = "paint/content/text/reveal_tests.rs"]
@@ -2716,7 +2734,7 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use super::*;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::content::text::field::*;
+                pub use rune_runtime_paint::runtime::paint::content::text::field::*;
                 #[path = "paint/content/text/field_tests.rs"]
                 mod tests;
             }
@@ -2749,7 +2767,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::keep::*;
+        pub use rune_runtime_paint::runtime::paint::keep::*;
         #[allow(unused_imports)]
         use std::hash::{Hash, Hasher};
         #[allow(unused_imports)]
@@ -2784,7 +2802,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::frame::stage::PaintKeepMissReason;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::copy::*;
+            pub use rune_runtime_paint::runtime::paint::keep::copy::*;
             #[path = "paint/keep/copy_tests.rs"]
             mod copy_tests;
         }
@@ -2794,9 +2812,9 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::cycle::scroll;
+            pub use rune_runtime_paint::runtime::paint::keep::cycle::scroll;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::cycle::*;
+            pub use rune_runtime_paint::runtime::paint::keep::cycle::*;
             #[allow(unused_imports)]
             use std::convert::Infallible;
             #[path = "paint/cycle/caret_shape_tests.rs"]
@@ -2813,7 +2831,7 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use super::*;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::keep::cycle::quiet::*;
+                pub use rune_runtime_paint::runtime::paint::keep::cycle::quiet::*;
                 #[path = "paint/cycle_quiet_tests.rs"]
                 mod quiet_tests;
                 #[path = "paint/cycle/unchanged_leak_tests.rs"]
@@ -2842,7 +2860,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::rect::intersect;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::layout_shift::*;
+            pub use rune_runtime_paint::runtime::paint::keep::layout_shift::*;
             #[path = "paint/keep/layout_shift/sticky_tests.rs"]
             mod sticky_tests;
             #[path = "paint/keep/layout_shift/xy_tests.rs"]
@@ -2853,7 +2871,7 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use super::*;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::keep::layout_shift::slack_text::*;
+                pub use rune_runtime_paint::runtime::paint::keep::layout_shift::slack_text::*;
                 #[path = "paint/keep/layout_shift/slack_text_bounds_tests.rs"]
                 mod slack_text_bounds_tests;
             }
@@ -2864,7 +2882,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::scan::*;
+            pub use rune_runtime_paint::runtime::paint::keep::scan::*;
             #[path = "paint/keep_scan_tests.rs"]
             mod tests;
             #[doc(hidden)]
@@ -2873,9 +2891,9 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use super::*;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::keep::scan::upload_prefix::retained;
+                pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::retained;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::keep::scan::upload_prefix::*;
+                pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::*;
                 #[path = "paint/build/upload_prefix_layers_tests.rs"]
                 mod upload_prefix_layers_tests;
                 #[path = "paint/build/upload_prefix_tests.rs"]
@@ -2886,7 +2904,7 @@ pub mod paint {
                     #[allow(unused_imports)]
                     use super::*;
                     #[allow(unused_imports)]
-                    pub use rune_runtime::runtime::paint::keep::scan::upload_prefix::certify::*;
+                    pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
                     #[path = "paint/build/upload_prefix/certify_tests.rs"]
                     mod tests;
                 }
@@ -2902,7 +2920,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::rect::{inset_edge, union};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::shift::*;
+            pub use rune_runtime_paint::runtime::paint::keep::shift::*;
             #[allow(unused_imports)]
             use std::hash::Hasher;
             #[path = "paint/shift/contain_tests.rs"]
@@ -2938,7 +2956,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::keep::slide::*;
+            pub use rune_runtime_paint::runtime::paint::keep::slide::*;
             #[allow(unused_imports)]
             use std::ops::Range;
             #[path = "paint/slide_tests.rs"]
@@ -2962,7 +2980,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use rune_motion::{NodeId, Presented, Rect};
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::pixel_snap::*;
+        pub use rune_runtime_paint::runtime::paint::pixel_snap::*;
         #[path = "paint/pixel_snap_layer_tests.rs"]
         mod layer_tests;
         #[path = "paint/rigid_glide_tests.rs"]
@@ -2989,9 +3007,9 @@ pub mod paint {
         #[allow(unused_imports)]
         use crate::text::LayoutId;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::quads::GlyphQuad;
+        pub use rune_runtime_paint::runtime::paint::quads::GlyphQuad;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::quads::*;
+        pub use rune_runtime_paint::runtime::paint::quads::*;
         #[path = "paint/quads/admission_tests.rs"]
         mod admission_tests;
         #[path = "paint/quads_fractional_tests.rs"]
@@ -3018,7 +3036,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::runtime::paint::keep::cycle::CyclePaint;
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::quads::packed::*;
+            pub use rune_runtime_paint::runtime::paint::quads::packed::*;
             #[path = "paint/quads/packed_tests.rs"]
             mod emit_fast_path_tests;
         }
@@ -3040,7 +3058,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use rune_paint::{Kind, NO_CLIP};
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::retained::*;
+        pub use rune_runtime_paint::runtime::paint::retained::*;
         #[allow(unused_imports)]
         use std::sync::Arc;
         #[path = "paint/retained/auto_pose_tests.rs"]
@@ -3081,7 +3099,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::retained::fallback::*;
+            pub use rune_runtime_paint::runtime::paint::retained::fallback::*;
             #[doc(hidden)]
             #[path = "."]
             pub mod traits {
@@ -3098,7 +3116,7 @@ pub mod paint {
                 #[allow(unused_imports)]
                 use rune_motion::NodeId;
                 #[allow(unused_imports)]
-                pub use rune_runtime::runtime::paint::retained::fallback::traits::*;
+                pub use rune_runtime_paint::runtime::paint::retained::fallback::traits::*;
                 #[path = "paint/retained/fallback/traits_tests.rs"]
                 mod tests;
             }
@@ -3121,7 +3139,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use rune_motion::{NodeId, Vec2};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::retained::wheel_pose::*;
+            pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
             #[path = "paint/retained/wheel_pose/tests.rs"]
             mod tests;
             #[path = "paint/retained/wheel_pose/visible_slide_tests.rs"]
@@ -3136,7 +3154,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use crate::runtime::tracks as motion_tracks;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::shadow::*;
+        pub use rune_runtime_paint::runtime::paint::shadow::*;
         #[path = "paint/shadow_tests.rs"]
         mod tests;
     }
@@ -3146,7 +3164,7 @@ pub mod paint {
         #[allow(unused_imports)]
         use super::*;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::paint::shape::*;
+        pub use rune_runtime_paint::runtime::paint::shape::*;
         #[path = "paint/shape_active_splice_isolation_tests.rs"]
         mod active_splice_isolation_tests;
         #[path = "paint/shape_active_splice_tests.rs"]
@@ -3177,7 +3195,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::shape::{LineCap, StrokeStyle};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::shape::dashed::*;
+            pub use rune_runtime_paint::runtime::paint::shape::dashed::*;
             #[path = "paint/shape/dashed_tests.rs"]
             mod tests;
         }
@@ -3191,7 +3209,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::shape::{Gradient, GradientKind};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::shape::gradient::*;
+            pub use rune_runtime_paint::runtime::paint::shape::gradient::*;
             #[allow(unused_imports)]
             use std::cell::{RefCell, RefMut};
             #[path = "paint/shape/gradient_parity_tests.rs"]
@@ -3209,7 +3227,7 @@ pub mod paint {
             #[allow(unused_imports)]
             use crate::shape::{LineCap, LineJoin, StrokeStyle};
             #[allow(unused_imports)]
-            pub use rune_runtime::runtime::paint::shape::stroke::*;
+            pub use rune_runtime_paint::runtime::paint::shape::stroke::*;
             #[allow(unused_imports)]
             use std::cell::{RefCell, RefMut};
             #[allow(unused_imports)]
@@ -4038,7 +4056,7 @@ pub mod text_fill {
     #[allow(unused_imports)]
     use super::*;
     #[allow(unused_imports)]
-    pub use rune_runtime::runtime::text_fill::*;
+    pub use rune_runtime_paint::runtime::text_fill::*;
     #[path = "text_fill_editor_jump_tests.rs"]
     mod editor_jump_tests;
     #[path = "text_fill_evict_tests.rs"]

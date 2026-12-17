@@ -2,6 +2,8 @@
 //! clock re-sampling, `loop_step` parity, and macOS Core Animation offload eligibility / fallback.
 
 #[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
+#[allow(unused_imports)]
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::{BlendMode, Color, Cx, Cycle, Direction, DotCycle, DotCycleDot, El, Env, Runtime, col, el, row, text};
 use crate::render::KIND_RECT;

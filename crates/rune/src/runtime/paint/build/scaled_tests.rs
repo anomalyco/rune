@@ -2,6 +2,8 @@
 //! `Runtime::paint_subtree_at_scale`, `Frame::paint_at_scale`, `Frame::draw_ui_at_scale`,
 //! `Renderer::prepare_scaled`, and `Renderer::draw_scaled_target_range_with` (#4085).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::compose::Frame;
 use crate::render::{Instance, Kind};
 use crate::text::{FontSmoothing, Icon};

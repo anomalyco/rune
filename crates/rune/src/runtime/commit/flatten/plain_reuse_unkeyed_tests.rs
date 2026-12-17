@@ -1,5 +1,7 @@
 //! Parity and shift-diagnostic tests for unkeyed positional plain same-slot reuse.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::{Color, Cx, El, Env, Runtime, TextStyle, col, row, text};
 

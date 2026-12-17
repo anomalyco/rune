@@ -2,6 +2,8 @@
 //! splicing/re-composition (#7307), fallback translation/opacity/truncation (#7308), and
 //! chrome `LayerMotionBlurDraw` pose-gate disjointness (#7309).
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use rune_motion::Vec2;
 use rune_paint::Kind;
 

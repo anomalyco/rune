@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::*;
 use crate::input::host_events::{ButtonAction, WebActivate, web_mouse_activate, web_touch_end_activate};
 use crate::{

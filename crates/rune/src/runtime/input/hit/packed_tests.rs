@@ -1,6 +1,8 @@
 //! Edge-case parity tests for packed 24-byte `HitEntry`, division-free single-slice `SpatialGrid`,
 //! lazy `PickGrid`, and zero-allocation `Picked`.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use super::grid::GRID_THRESHOLD;
 use crate::{Color, Cx, El, Env, Pick, Runtime, Transition, col, el};
 

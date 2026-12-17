@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 #[allow(unused_imports)] use crate::runtime::paint::PaintSlotExt as _;
 use super::super::*;
 use crate::{Color, Cx, El, Env, LoopSpec, Runtime, TextMark, col, el, text};

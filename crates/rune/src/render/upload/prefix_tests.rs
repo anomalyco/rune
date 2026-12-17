@@ -1,6 +1,8 @@
 //! End-to-end `Runtime` + `PaintKeep` + `Uploads` + `Damage` + headless GPU pixel-parity tests
 //! for verified same-offset unchanged GPU prefix skipping.
 
+#[allow(unused_imports)]
+use rune_runtime_paint::paint_ext::*;
 use crate::pixels::Pixels;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::damage::{Damage, GlyphAtlas, Plan};

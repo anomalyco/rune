@@ -5,6 +5,7 @@
 //! entry point returns on one null check with zero allocations, zero extra GPU buffers, and zero
 //! frame-time cost.
 
+use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use super::{
     Running,
     gpu::Draw,
