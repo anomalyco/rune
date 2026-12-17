@@ -966,7 +966,7 @@ mod linux_hardening {
         while !fin.is_finished() && rune_core::time::now() < dl { thread::sleep(Duration::from_millis(5)); }
         assert!(fin.is_finished());
         let ((rel_tx, rel_rx), (arm_tx, arm_rx), (done_tx, done_rx)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
-        let live = thread::spawn(move || { let _ok = rel_rx.recv_timeout(Duration::from_secs(3)).is_ok(); });
+        let live = thread::spawn(move || { let _ok = rel_rx.recv().is_ok(); });
         let (fin_id, live_id) = (fin.thread().id(), live.thread().id());
         let slot = Arc::new(Mutex::new(ConnSlot { active: None, retired: vec![fin, live] }));
         let sw = slot.clone();
