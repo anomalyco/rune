@@ -8,9 +8,9 @@ use rune_core::fx::FxHashMap;
 use super::Scene;
 use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};
 use super::shade::{Clip, has_sides, is_slanted, sides_inner};
-use crate::render::instance::shader_consts;
-use crate::render::layers::is_scissor_clip;
-use crate::render::{Instance, Kind, NO_CLIP, corner_extent, unpack_u64_f32};
+use rune_paint::{
+    Instance, Kind, NO_CLIP, corner_extent, is_scissor_clip, shader_consts, unpack_u64_f32,
+};
 
 mod bounds;
 mod cutout;
@@ -128,7 +128,7 @@ pub(in crate::render) struct Layer {
     /// (may extend outside the window so panning reveals already-rasterized pixels).
     pub edges: [i32; 4],
     pub additive: bool,
-    pub blend_mode: crate::render::BlendMode,
+    pub blend_mode: rune_core::BlendMode,
     /// The round hole its composite cuts (`El::cutout_circle`).
     pub hole: [f32; 4],
     /// A quarter turn (`quarter`): its contents paint upright into a target of their own, and
@@ -162,7 +162,7 @@ pub(in crate::render) fn quarter(i: &Instance) -> Option<([f32; 2], [f32; 2])> {
     if i.is_affine_layer() || i.is_perspective_layer() { return None; }
     let (angle, pivot) = (i.border[1], [i.border[2], i.border[3]]);
     if angle == 0.0 || !angle.is_finite() || !pivot[0].is_finite() || !pivot[1].is_finite()
-        || i.params[3] == 1.0 || i.layer_blend() == crate::render::Blend::PlusLighter
+        || i.params[3] == 1.0 || i.layer_blend() == rune_core::Blend::PlusLighter
     {
         return None;
     }
@@ -242,10 +242,10 @@ fn plan_layers_inner(
             let opacity = if i.fill[3].is_nan() { 0.0 } else { i.fill[3].clamp(0.0, 1.0) };
             let hidden = opacity == 0.0
                 || !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1])
-                || i.layer_transform().is_some_and(crate::render::LayerTransform::is_singular)
+                || i.layer_transform().is_some_and(rune_paint::LayerTransform::is_singular)
                 || parent.is_some_and(|p| plans[p].show == Show::Hidden);
             let cache = i.params[3] == 1.0;
-            let additive = i.layer_blend() == crate::render::Blend::PlusLighter;
+            let additive = i.layer_blend() == rune_core::Blend::PlusLighter;
             let blend_mode = i.layer_blend_mode();
             let isolated = i.layer_isolated();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);

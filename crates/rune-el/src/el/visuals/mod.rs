@@ -38,7 +38,7 @@ pub struct Shadow {
     pub inset: bool,
 }
 
-pub use rune_core::RadialRadius;
+pub use rune_shape::RadialRadius;
 
 /// CSS writes an eased fade as a list of stops: 16 holds the eased gradients Desktop draws.
 #[doc(hidden)] pub const MAX_GRADIENT_STOPS: usize = 16;

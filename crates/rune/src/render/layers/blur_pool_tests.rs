@@ -3,6 +3,11 @@ use crate::render::residency::GpuResourceKind;
 use crate::{Color, Cx, El, Env, Runtime, el};
 
 #[cfg(not(target_arch = "wasm32"))]
+fn blur_atlas_gpu(gpu: Option<Gpu>) -> Option<Gpu> {
+    gpu.filter(|g| !rune_gpu::present_policy::is_dx12_warp(&g.device.adapter_info()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4]) -> Vec<Instance> {
     vec![
         Instance::begin_layer(bounds, NO_CLIP, LayerSpec { blur: sigma, ..Default::default() }),
@@ -33,7 +38,7 @@ fn cached_blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4], node: u64,
 #[test]
 fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_parity() {
     use super::tests::pixels;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     let viewport = (256u32, 256u32);
     let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT_LINEAR);
@@ -124,7 +129,7 @@ fn shared_blur_scratch_pool_and_atlas_batch_mixed_direct_and_reduced_with_pixel_
 #[test]
 fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blur_passes() {
     use super::tests::{pixels, rgba};
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     let viewport = (96u32, 96u32);
     let mut atlas = crate::text::TextSystem::default().atlas;
     let bounds = [24.0, 24.0, 40.0, 32.0];
@@ -219,7 +224,7 @@ fn small_sigma_2d_composite_matches_two_pass_reference_within_1_u8_with_zero_blu
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_release_at_rest() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless_or_noop()) else { return };
     fn grid_view(&(show, count): &(bool, usize), _: &mut Cx<(bool, usize)>) -> El {
         let tr = rune_motion::Transition::scale(0.96)
             .combined(rune_motion::Transition::opacity())
@@ -302,7 +307,7 @@ fn transition_blur_pass_and_state_switches_are_constant_from_n8_to_n256_and_rele
 #[test]
 fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_overlaps() {
     use super::tests::pixels;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     // 10x10 grid of 56x56 cells (16x16 tiles centered at +20 => 40 px gap > 2 * 12 px max 3*sigma
     // halo so neighbours never spill into a tile's solo-comparison cell).
     const CELL: usize = 56;
@@ -400,7 +405,7 @@ fn batched_100_tiles_match_solo_at_reduced_direct_and_small_sigma_and_isolate_ov
 #[test]
 fn oversized_blur_layer_past_atlas_side_falls_back_to_own_target_and_still_blurs() {
     use super::tests::pixels;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     let viewport = (192u32, 192u32);
     let target = Offscreen::with_format(&gpu.device, viewport.0, viewport.1, OFFSCREEN_FORMAT_LINEAR);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -429,7 +434,7 @@ fn oversized_blur_layer_past_atlas_side_falls_back_to_own_target_and_still_blurs
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless_or_noop()) else { return };
     let viewport = (128u32, 128u32);
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     let mut atlas = crate::text::TextSystem::default().atlas;
@@ -505,7 +510,7 @@ fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
-    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless_or_noop()) else { return };
     const EXPLICIT: usize = 16;
     const BURST: usize = 32;
     fn view(show_burst: &bool, _: &mut Cx<bool>) -> El {
@@ -562,7 +567,7 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
 #[test]
 fn real_non_plain_tiles_batch_on_blur_atlas_with_pixel_parity() {
     use super::tests::pixels;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     fn grid(_: &(), _: &mut Cx<()>) -> El {
         el().size(240.0, 140.0).children((0..4usize).map(|i| {
             let x = (i % 2) as f32 * 110.0 + 16.0;
@@ -623,7 +628,7 @@ fn real_non_plain_tiles_batch_on_blur_atlas_with_pixel_parity() {
 fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animation() {
     use super::tests::pixels;
     use std::sync::atomic::Ordering;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     fn view(show: &bool, _: &mut Cx<bool>) -> El {
         let tr = rune_motion::Transition::scale(0.92)
             .combined(rune_motion::Transition::opacity())
@@ -694,7 +699,7 @@ fn cached_sharp_capture_skips_pass_0_across_presence_scale_opacity_sigma_animati
 #[test]
 fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_at_rest() {
     use super::tests::pixels;
-    let Some(gpu) = Gpu::test_headless() else { return };
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless()) else { return };
     fn staggered_grid(show: &bool, _: &mut Cx<bool>) -> El {
         el().size(480.0, 480.0).children(
             show.then(|| {

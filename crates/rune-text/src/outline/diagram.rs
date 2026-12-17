@@ -14,7 +14,7 @@ mod entries;
 use std::collections::HashMap;
 use std::mem::size_of;
 
-use rune_core::shape::{
+use rune_shape::{
     DiagramPathKey, DiagramPathSpec, DiagramPathTransform, PathBackendChoice, PathBudget,
     PathCommand, PathFallbackReason,
 };

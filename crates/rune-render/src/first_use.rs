@@ -68,7 +68,7 @@ impl Renderer {
         #[cfg(any(feature = "layer-effects", test))]
         {
             rune_gpu::register_effects_metallib();
-            let mut p = BlurAtlasPipelines::new(device, &self.bind_layout);
+            let mut p = BlurAtlasPipelines::new_with_key(device, &self.bind_layout, self.uber_key);
             p.ensure_blur(device, self.layer_format());
             p.ensure_for_format(device, self.format);
             p.ensure_for_format(device, self.layer_format());

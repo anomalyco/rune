@@ -23,11 +23,11 @@
 //! Nothing here runs or allocates until it's called: no statics to initialise, no tables.
 
 #[cfg(feature = "cpu-boot")]
-use super::{Instance, Kind};
+use rune_image::pixels::ImageAtlas;
 #[cfg(feature = "cpu-boot")]
-use crate::pixels::ImageAtlas;
+use rune_paint::{Instance, Kind};
 #[cfg(feature = "cpu-boot")]
-use crate::text::{Atlas, FontSmoothing};
+use rune_text::{Atlas, FontSmoothing};
 
 mod needs_gpu;
 pub use needs_gpu::NeedsGpu;
@@ -187,7 +187,7 @@ pub struct Scene<'a> {
     instances: &'a [Instance],
     glyph_pages: SmallPages<std::borrow::Cow<'a, [u8]>, 4>,
     /// The outline store, for glyphs drawn from their outlines (text whose scale moves).
-    outlines: Option<&'a crate::text::outline::OutlineStore>,
+    outlines: Option<&'a rune_text::outline::OutlineStore>,
     images: SmallPages<Image<'a>, 4>,
     size: (u32, u32),
     clear: [f32; 4],
@@ -203,10 +203,12 @@ pub struct Scene<'a> {
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`), matching `Globals::flags[2..4]`.
     fade_stops: [f32; 2],
     /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
+    // Kept on `super::BackdropFilterDraw` until `rune-render` re-exports `rune_paint::BackdropFilterDraw`.
     backdrop_filters: &'a [super::BackdropFilterDraw],
     /// Instance-index offset added before looking up `backdrop_filters` (non-zero in `Scene::part`).
     backdrop_filter_offset: u32,
     /// Sparse bounded/coalesced `El::effect_backdrop` side-table (`Runtime::effect_backdrops`).
+    // Kept on `super::EffectBackdropDraw` until `rune-render` re-exports `rune_paint::EffectBackdropDraw`.
     effect_backdrops: &'a [super::EffectBackdropDraw],
     /// Root window-space instance stream (unchanged in `Scene::part_at` so isolated effect hooks
     /// inspect root window-space `&Instance` and `index`).
@@ -334,7 +336,7 @@ impl<'a> Scene<'a> {
     }
 
     #[inline]
-    pub(super) fn effect_backdrop_at(&self, local_idx: u32) -> Option<&super::EffectBackdropDraw> {
+    pub(super) fn effect_backdrop_at(&self, local_idx: u32) -> Option<rune_paint::EffectBackdropDraw> {
         if self.effect_backdrops.is_empty() {
             return None;
         }
@@ -344,7 +346,7 @@ impl<'a> Scene<'a> {
             .binary_search_by_key(&root_idx, |d| d.at)
             .ok()
             .or_else(|| self.effect_backdrops.iter().position(|d| d.at == root_idx))?;
-        self.effect_backdrops.get(idx)
+        self.effect_backdrops.get(idx).map(|d| rune_paint::EffectBackdropDraw { at: d.at, rect_px: d.rect_px, coalesce: d.coalesce })
     }
 
     #[inline]
@@ -369,7 +371,7 @@ impl<'a> Scene<'a> {
         }
     }
 
-    pub(super) fn backdrop_filter_at(&self, instance: u32) -> Option<crate::color_matrix::ColorMatrix> {
+    pub(super) fn backdrop_filter_at(&self, instance: u32) -> Option<rune_core::color_matrix::ColorMatrix> {
         if self.backdrop_filters.is_empty() {
             return None;
         }
@@ -494,7 +496,7 @@ impl<'a> Scene<'a> {
     fn glyph_needs_gpu(&self, i: &Instance) -> bool {
         if i.radii[3] > 0.0 {
             return self.outlines.is_none()
-                || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32;
+                || i.border[3] == rune_paint::shader_consts::OUTLINE_MODE_SLUG as f32;
         }
         let page = i.params[2];
         if !page.is_finite() || page < 0.0 {
@@ -502,7 +504,7 @@ impl<'a> Scene<'a> {
         }
         self.glyph_pages
             .get(page as usize)
-            .is_none_or(|mask| mask.len() < crate::text::ATLAS_SIZE as usize)
+            .is_none_or(|mask| mask.len() < rune_paint::ATLAS_SIZE as usize)
     }
 
     /// Unrepresentable instance-level hard blockers (`ElementShader`, `LayerMask`, compositor
@@ -510,8 +512,8 @@ impl<'a> Scene<'a> {
     fn hard_instance_needs_gpu_cause(&self) -> Option<(NeedsGpu, Option<usize>)> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
-                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
                 Some(Kind::Effect) if self.compositor && !self.cpu_effects => NeedsGpu::Effect,
                 Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
                 Some(_) => return None,
@@ -541,11 +543,11 @@ impl<'a> Scene<'a> {
         self.instances.iter().enumerate().find_map(|(idx, i)| {
             let why = match i.kind() {
                 Some(Kind::Layer) if i.params[2] != 0.0 => NeedsGpu::LayerBlur,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
-                Some(Kind::Layer) if i.params[3] == super::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM => NeedsGpu::LayerMotionBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM => NeedsGpu::ScrollFadeBlur,
+                Some(Kind::Layer) if i.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM => NeedsGpu::LayerDropShadow,
                 // A general affine, perspective, or non-quarter turn needs the GPU's resampling.
                 Some(Kind::Layer) if i.is_affine_layer() || i.is_perspective_layer() || (i.border[1] != 0.0 && bin::quarter(i).is_none()) => NeedsGpu::TurnedLayer,
                 Some(Kind::Layer) => { depth += 1; return None; }
@@ -698,9 +700,9 @@ fn paint_impl(
 ) -> Result<Report, NeedsGpu> {
     if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
     check_target(scene, target)?;
-    let start = crate::time::now();
+    let start = rune_core::time::now();
     let bins = bin::Bins::of(scene);
-    let binned = crate::time::now();
+    let binned = rune_core::time::now();
     let tiles: Vec<u32> = (0..bins.tile_count() as u32).collect();
     let exec = raster::Spawn(threads.max(1));
     let mut local_effect = effect::CpuEffectScratch::default();
@@ -711,7 +713,7 @@ fn paint_impl(
         effect_hook,
     };
     let mut report = raster::run_with_cache(scene, &bins, target, &tiles, &exec, &exec, ctx);
-    let done = crate::time::now();
+    let done = rune_core::time::now();
     report.bin_ns = ns(binned - start);
     report.raster_ns = ns(done - binned);
     report.total_ns = ns(done - start);

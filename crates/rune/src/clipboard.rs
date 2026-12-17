@@ -157,8 +157,6 @@ struct ClipboardHooks {
     flush_core: fn(&Client, &mut crate::runtime::RuntimeCore),
     #[cfg(not(target_arch = "wasm32"))]
     receive: fn(&Client, &mut crate::runtime::RuntimeCore) -> bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    shutdown: fn(),
     #[cfg(target_os = "windows")]
     clear_secret_now: fn(),
 }
@@ -166,7 +164,16 @@ struct ClipboardHooks {
 static CLIPBOARD_HOOK: crate::runtime::hooks::HookSlot<ClipboardHooks> =
     crate::runtime::hooks::HookSlot::new();
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn new_client_impl(
+    wake: Waker,
+) -> Box<dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient> {
+    let mut client = Client::default();
+    client.connect(wake);
+    Box::new(client)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 fn shutdown_impl() {
     ensure_host_hooks();
     rune_transfer::clipboard::shutdown();
@@ -189,15 +196,18 @@ fn register_clipboard_cold() {
     #[cfg(target_os = "macos")]
     register_tiff_to_png();
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(shutdown_impl);
+    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_host(
+        crate::overlay::runtime_hooks::shell_presenters::ClipboardHostHooks {
+            new_client: new_client_impl,
+            shutdown: shutdown_impl,
+        },
+    );
     CLIPBOARD_HOOK.register(ClipboardHooks {
         flush_memory: flush_memory_impl,
         #[cfg(not(target_arch = "wasm32"))]
         flush_core: Client::flush_core_impl,
         #[cfg(not(target_arch = "wasm32"))]
         receive: Client::receive_core_impl,
-        #[cfg(not(target_arch = "wasm32"))]
-        shutdown: shutdown_impl,
         #[cfg(target_os = "windows")]
         clear_secret_now: rune_transfer::clipboard::clear_secret_now,
     });
@@ -324,14 +334,6 @@ pub fn keep_alive() -> Option<Duration> {
 pub(crate) fn clear_secret_now() {
     if let Some(h) = clipboard_hooks() {
         (h.clear_secret_now)();
-    }
-}
-
-/// Called by the shared event-loop exit path, including overlay-only applications.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shutdown() {
-    if let Some(h) = clipboard_hooks() {
-        (h.shutdown)();
     }
 }
 
@@ -689,6 +691,9 @@ impl Client {
 impl crate::overlay::runtime_hooks::shell_presenters::ClipboardClient for Client {
     #[inline]
     fn flush_core(&self, rt: &mut crate::runtime::RuntimeCore) { Self::flush_core(self, rt); }
+
+    #[inline]
+    fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool { Self::receive_core(self, rt) }
 }
 
 fn deliver(rt: &mut crate::runtime::RuntimeCore, reply: Reply) -> bool {

@@ -15,7 +15,7 @@ default = ["a11y-tree", "accessibility", "animated", "bmp", "cpu-boot", "dbus", 
 # `tooling::set_tree_hook`, and `PassTimings::to_json_value`). On by default and implied by
 # `devtools`, `tooling`, `hot`, and `text-compare`. Disable with `default-features = false`
 # so lean native apps omit `serde_json`, `serde_core`, `itoa`, and `zmij` completely.
-json = ["full-runtime", "dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json"]
+json = ["full-runtime", "dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json", "rune-runtime/json", "rune-vector/json"]
 # Software CPU rasterizer (`render::cpu_boot`, `CpuPainter`): paints CPU-first startup frames
 # before GPU initialization on Windows, Linux, and full-window web pages, provides GPU-less VM
 # and headless fallback, permanent Windows CPU overlays, and synchronous CPU subtree captures.
@@ -424,6 +424,7 @@ rune-present = { workspace = true, default-features = false }
 rune-preview = { workspace = true, optional = true }
 rune-render = { workspace = true, default-features = false }
 rune-runtime = { workspace = true }
+rune-shape = { workspace = true }
 rune-speech = { workspace = true, optional = true }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-split-macro = { workspace = true, optional = true }
@@ -431,6 +432,7 @@ rune-staging = { workspace = true }
 rune-layout = { workspace = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
+rune-vector = { workspace = true }
 raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }
 serde = { workspace = true, optional = true }

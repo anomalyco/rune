@@ -213,7 +213,7 @@ impl Host {
         #[allow(unused_mut)]
         let mut a11y = self.a11y_adapter(&window);
         #[cfg(target_os = "macos")]
-        crate::native_menu::hooks::adopt_standard_view();
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_adopt_standard_view();
         // Apply launch-time restorable state once on initial native creation so later recreations
         // after hide/release do not snap the window back to a stale Space.
         #[cfg(target_os = "macos")]

@@ -2,8 +2,8 @@
 //! geometry) and localized geometry/shape updates (such as live chart bars, progress fills,
 //! shimmers, and moving glyphs/rects) without re-binning or re-hashing the entire viewport.
 
-use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
-use crate::time::Instant;
+use rune_core::time::Instant;
+use rune_paint::{INSTANCE_WORDS, Instance, Kind, word};
 
 use super::super::bin::{self, Layer, TILE_H, TILE_W};
 use super::super::{Report, Scene, Target, damage, raster};
@@ -39,7 +39,7 @@ pub(super) fn glyph_page_mask(scene: &Scene<'_>) -> Option<u64> {
     }
     let mut mask = 0u64;
     for (idx, page) in scene.glyph_pages.iter().enumerate() {
-        if page.len() >= crate::text::ATLAS_SIZE as usize {
+        if page.len() >= rune_paint::ATLAS_SIZE as usize {
             mask |= 1u64 << idx;
         }
     }
@@ -163,7 +163,7 @@ impl CpuPainter {
             !(b[2] > b[0]
                 && b[3] > b[1]
                 && inst.kind() == Some(Kind::BackdropBlur)
-                && inst.params[2] == crate::render::BACKDROP_FILTER_PARAM)
+                && inst.params[2] == rune_paint::BACKDROP_FILTER_PARAM)
                 || damage::instance(scene, &prev.bins, idx, &mut self.image_stamps)
                     == self.each[idx]
         });
@@ -496,7 +496,7 @@ impl CpuPainter {
                 damage::rehash(scene, bins, &self.each, &mut self.flats, t as usize);
             self.peak_flats = self.peak_flats.max(self.flats.len());
         }
-        let hashed = crate::time::now();
+        let hashed = rune_core::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
         let ctx = raster::RunScratch {
             cached: Some(&self.layer_cache),
@@ -523,7 +523,7 @@ impl CpuPainter {
                 ctx,
             )
         };
-        let done = crate::time::now();
+        let done = rune_core::time::now();
         report.raster_ns = super::super::ns(done - hashed);
         report.total_ns = super::super::ns(done - start);
         report.tiles = tiles;

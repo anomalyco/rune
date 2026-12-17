@@ -24,7 +24,7 @@ mod window;
 use composite::Slot;
 pub(crate) use frames::run;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] pub(crate) use overlay::DesktopOverlay;
-pub(crate) use window::{Changes, Member, Window};
+pub(crate) use window::{AnyWindowSpecDesktopExt, Changes, Member, Window};
 
 /// Bound on rounds of windows asking things of each other within one frame.
 const PASSES: usize = 8;

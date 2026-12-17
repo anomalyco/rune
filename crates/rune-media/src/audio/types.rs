@@ -1,9 +1,9 @@
 //! Public value types, events, playback position snapshots, and error types for
 //! [`AudioOutput`](super::AudioOutput).
 
-use super::machine::frames_to_duration;
+pub use crate::clock::AudioPosition;
+
 use std::fmt;
-use std::time::Duration;
 
 /// Sample encoding for interleaved PCM frames in an [`AudioOutput`](super::AudioOutput).
 ///
@@ -119,48 +119,6 @@ pub enum AudioEvent {
     Ended,
     /// The output device was lost unrecoverably (or rebinding failed).
     DeviceLost(String),
-}
-
-/// Monotonic playback position snapshot reported by
-/// [`AudioOutput::position`](super::AudioOutput::position).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AudioPosition {
-    pub(crate) heard_frames: u64,
-    pub(crate) accepted_frames: u64,
-    pub(crate) sample_rate: u32,
-    pub(crate) queued_frames: u64,
-    pub(crate) latency: Duration,
-}
-
-impl AudioPosition {
-    /// Monotonic count of frames heard at the speakers since open or the last
-    /// [`flush`](super::AudioOutput::flush).
-    pub fn heard_frames(&self) -> u64 {
-        self.heard_frames
-    }
-
-    /// Cumulative frames confirmed accepted by the OS output device since open or the last
-    /// [`flush`](super::AudioOutput::flush). Distinct from app-ring acceptance in push mode; rolls
-    /// back to [`heard_frames`](Self::heard_frames) on pause or default output device handoff.
-    pub fn accepted_frames(&self) -> u64 {
-        self.accepted_frames
-    }
-
-    /// Playback time corresponding to [`heard_frames`](Self::heard_frames).
-    pub fn duration(&self) -> Duration {
-        frames_to_duration(self.heard_frames, self.sample_rate)
-    }
-
-    /// Unread frames still buffered in the app push ring waiting to be written to the device
-    /// (always `0` in pull / render callback mode).
-    pub fn queued_frames(&self) -> u64 {
-        self.queued_frames
-    }
-
-    /// Estimated latency of audio already accepted by the device and not yet heard.
-    pub fn latency(&self) -> Duration {
-        self.latency
-    }
 }
 
 /// Error returned when opening an [`AudioOutput`](super::AudioOutput) fails.

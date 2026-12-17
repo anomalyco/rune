@@ -273,7 +273,27 @@ fn ensure_mobile_inspect_hooks() {
 pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
+    #[cfg(any(
+        feature = "desktop-shell",
+        not(any(target_arch = "wasm32", target_os = "android")),
+    ))]
+    crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    crate::window::shell_hooks::register_bootstrap(
+        crate::open_url::instance::ensure_window_shell_hooks,
+    );
     crate::app::tooling_hooks::register_bootstrap(crate::tooling::ensure_registered);
+    #[cfg(all(
+        not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")),
+        any(
+            debug_assertions,
+            feature = "tooling",
+            feature = "hot",
+            feature = "devtools",
+            test,
+        ),
+    ))]
+    crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
     host_hooks::register_platform_bootstrap(ensure_platform);
     host_hooks::register_window_bootstrap(ensure_window);
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

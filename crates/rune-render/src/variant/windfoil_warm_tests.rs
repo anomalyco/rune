@@ -170,11 +170,11 @@ fn coordinator_eviction_cancels_worker_drops_retained_effects_and_drop_joins() {
         warmed_effects: Some(RetainedWarmedEffects {
             format: OFFSCREEN_FORMAT,
             layer_format: OFFSCREEN_FORMAT,
-            effects: WarmedEffects {
+            effects: Box::new(WarmedEffects {
                 reported: wanted,
                 isolation: Some(Err("placeholder".into())),
                 ..WarmedEffects::default()
-            },
+            }),
         }),
     }));
     let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);
@@ -252,7 +252,7 @@ fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate
             ..WarmedEffects::default()
         });
         WarmWorkResult::Published {
-            warmed_effects: Some(RetainedWarmedEffects { format, layer_format, effects: merged }),
+            warmed_effects: Some(RetainedWarmedEffects { format, layer_format, effects: Box::new(merged) }),
         }
     }));
 
@@ -315,11 +315,11 @@ fn chained_warmed_effects_harvest_handles_subset_wanted_and_suppresses_duplicate
         warmed_effects: Some(RetainedWarmedEffects {
             format,
             layer_format,
-            effects: WarmedEffects {
+            effects: Box::new(WarmedEffects {
                 reported: PrewarmEffects::ISOLATION,
                 isolation: Some(Err("already built".into())),
                 ..WarmedEffects::default()
-            },
+            }),
         }),
     }));
     let deadline = rune_core::time::now() + std::time::Duration::from_secs(2);

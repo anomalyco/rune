@@ -241,12 +241,13 @@ pub(crate) fn build_scroll_fade_blur_impl(
 pub(crate) fn build_blur_atlas_impl(
     device: &rune_gpu::Device,
     bind_layout: &rune_gpu::BindGroupLayout,
+    uber_key: crate::pipelines::cache::UberKey,
     format: rune_gpu::TextureFormat,
     layer_format: rune_gpu::TextureFormat,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<layers::blur_atlas::BlurAtlasPipelines> {
     let ba = checked_build(device, || {
-        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, bind_layout);
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new_with_key(device, bind_layout, uber_key);
         ba.ensure_blur(device, layer_format);
         if cancelled() { return None; }
         ba.ensure_for_format(device, format);
@@ -377,7 +378,7 @@ pub(crate) fn run_worker(job: WarmJob, prefer_backdrop_blit: bool) {
             // BlurAtlas (FXC-free); WGSL-only ScrollFade::blur stays behind its own opt-in bit.
             if cancelled() || sender.send(part).is_err() { break; }
             if ok && !cancelled() {
-                let blur_atlas = (lh.build_blur_atlas)(&device, &bind_layout, format, layer_format, &cancelled);
+                let blur_atlas = (lh.build_blur_atlas)(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
                 if !cancelled() && blur_atlas.is_some() {
                     let secondary = WarmedEffects { blur_atlas, ..WarmedEffects::default() };
                     if sender.send(secondary).is_err() { break; }

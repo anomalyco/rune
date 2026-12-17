@@ -43,8 +43,7 @@ use super::cache::LayerCache;
 use super::effect::{self, CpuEffectHook, CpuEffectLayer, CpuEffectScratch};
 use super::shade::{self, Clip};
 use super::{Report, Scene, Target};
-use crate::render::instance::shader_consts;
-use crate::render::{Instance, Kind};
+use rune_paint::{Instance, Kind, shader_consts};
 
 const TILE_PX: usize = (TILE_W * TILE_H) as usize;
 
@@ -165,7 +164,7 @@ pub(super) fn run_with_cache(
                     if at >= phase_tiles.len() { break; }
                     for &t in &phase_tiles[at..(at + chunk).min(phase_tiles.len())] {
                         let t = t as usize;
-                        let began = crate::time::now();
+                        let began = rune_core::time::now();
                         painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
                         if phase == 0 && !bins.covered[t] {
                             painter.surface.fill(painter.tile, clear);
@@ -226,7 +225,7 @@ pub(super) fn run_with_cache(
                     let stride = target.stride;
                     let b = bins.bounds[*at as usize];
                     let shown = effect::tiles_overlap_bounds(&barrier_tiles, bins.cols, b);
-                    let began = crate::time::now();
+                    let began = rune_core::time::now();
                     if shown {
                         blur.compute(*at, rec, scene.size, wide, |x, y| {
                             let off = y as usize * stride + x as usize * 4;
@@ -373,7 +372,7 @@ impl Painter<'_, '_> {
 
     /// Blends premultiplied `c` into pixel `(x, y)` using composite `mode`.
     #[inline]
-    pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: crate::render::BlendMode) {
+    pub(super) fn put_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: rune_core::BlendMode) {
         if self.depth == 0 {
             if mode.preserves_transparent_source() && c[0].max(c[1]).max(c[2]).max(c[3]) * 255.0 <= 0.5 {
                 return;
@@ -594,7 +593,7 @@ impl Painter<'_, '_> {
         let Some(b) = self.blurred.valid_for(self.n) else { return };
         let opacity = unit_opacity(i.fill[3]);
         if opacity <= 0.0 || (self.depth == 0 && blend::steps(opacity) <= 0.0) { return; }
-        let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
+        let filter = (i.params[2] == rune_paint::BACKDROP_FILTER_PARAM)
             .then(|| self.scene.backdrop_filter_at(self.n))
             .flatten();
         let srgb_blend = self.scene.srgb_blend;
@@ -655,7 +654,7 @@ impl Painter<'_, '_> {
         whole: (f32, f32),
         row_alpha: f32,
         opacity: f32,
-        filter: Option<crate::color_matrix::ColorMatrix>,
+        filter: Option<rune_core::color_matrix::ColorMatrix>,
         srgb_blend: bool,
         py: f32,
         y: u32,
@@ -682,7 +681,7 @@ impl Painter<'_, '_> {
         cov: f32,
         steps_cov: f32,
         keep: f32,
-        filter: Option<crate::color_matrix::ColorMatrix>,
+        filter: Option<rune_core::color_matrix::ColorMatrix>,
         srgb_blend: bool,
     ) {
         self.stats.span_px += u64::from(x1 - x0);

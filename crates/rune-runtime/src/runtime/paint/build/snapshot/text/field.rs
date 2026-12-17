@@ -1,6 +1,8 @@
 //! Text field placeholders, selections, composition underlines, spellcheck markers, read-only
 //! selectable marks/selections, and carets for [`Runtime::frame_snapshot`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::carets::{SnapshotCaret, SnapshotCarets, flow_snapshot_caret, geometry_snapshot_caret};
 use super::custom::emit_custom_runs;
 use super::{RunDeco, emit_layout_runs};
@@ -220,9 +222,9 @@ fn emit_snapshot_selection_boxes(
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_text_field(
+    fn snapshot_text_field(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -663,7 +665,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_selectable_text(
+    fn snapshot_selectable_text(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -731,4 +733,10 @@ impl RuntimeCore {
         }
     }
 
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotTextFieldCoreExt {
+    fn snapshot_text_field(&mut self, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, now: f64, o: f32, color: Color, tk: f32, ins: [f32; 4], x0: f32, x1: f32, y0: f32, y1: f32, origin: [f32; 2], glide: [f32; 2], off: [f32; 2], clip: [f32; 4], shown: [f32; 2], input_caret: Option<[f32; 4]>, gliding: bool, read_only: bool, window_focused: bool, masked: Option<&super::redacted::MaskedSnapshotLayout>, carets: &mut SnapshotCarets, selected_ink: &mut Option<(usize, usize, Color)>);
+    fn snapshot_selectable_text(&mut self, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, o: f32, tk: f32, gliding: bool, base_origin: [f32; 2], clip: [f32; 4], window_focused: bool, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], carets: &mut SnapshotCarets, selected_ink: &mut Option<(usize, usize, Color)>);
 }

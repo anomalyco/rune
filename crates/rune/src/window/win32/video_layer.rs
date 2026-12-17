@@ -236,7 +236,7 @@ impl VideoLayers {
         let mut wanted = false;
         let mut kept = Vec::with_capacity(draws.len());
         for (draw_index, d) in draws.iter().enumerate() {
-            let (Some(video), Some(frame)) = (d.surface.video(), d.surface.latest()) else { continue };
+            let (Some(video), Some(frame)) = (crate::video::surface_shared(&d.surface), d.surface.latest()) else { continue };
             let key = d.surface.key();
             if kept.contains(&key) {
                 // Drawn more than once in one frame: already stepped as non-layerable on its first draw.

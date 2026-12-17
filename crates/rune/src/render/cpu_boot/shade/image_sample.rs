@@ -8,8 +8,7 @@
 use super::image::{decode_texel_bytes, image_gamut_from_flags, srgb_tables, wrap_texel};
 use super::super::bin::Solid;
 use super::{clamp01, mix4, scale4, sd_rounded};
-use crate::render::Instance;
-use crate::render::instance::shader_consts;
+use rune_paint::{Instance, shader_consts};
 
 /// Exact integer-coordinate bounds where `f32` arithmetic for `rect` and `edges` is exact.
 const EXACT_INT_ORIGIN_MAX: f32 = 1_048_576.0;
@@ -109,7 +108,7 @@ impl<'p> PreparedImage<'p> {
         if (tinted && i.fill == [0.0; 4]) || (!tinted && i.fill[3] == 0.0) {
             return None;
         }
-        let unit_aligned = crate::render::upload::is_unit_aligned_image(i);
+        let unit_aligned = rune_paint::is_unit_aligned_image(i);
         let nearest_at_centres = flag_nearest || unit_aligned;
         let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
         let lo = [i.uv[0] as i32, i.uv[1] as i32];
@@ -249,7 +248,7 @@ impl<'p> PreparedImage<'p> {
             ];
         }
         let (decoded, _) = self.tables;
-        let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
+        let e = |v: u8| rune_core::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
         [e(px[0]), e(px[1]), e(px[2]), a]
     }
 

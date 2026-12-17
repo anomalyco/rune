@@ -44,6 +44,8 @@ pub(crate) fn register_clipboard_watch() {
 #[cold]
 #[inline(never)]
 fn register_clipboard_watch_cold() {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    crate::overlay::runtime_hooks::shell_presenters::register_clipboard_watch_host(subscribe_boxed);
     CLIPBOARD_WATCH_HOOK.register(subscribe_boxed);
 }
 
@@ -60,53 +62,6 @@ pub fn on_changed(callback: impl Fn() + Send + Sync + 'static) -> ClipboardSubsc
     super::register_clipboard();
     super::ensure_host_hooks();
     rune_transfer::clipboard::on_changed(callback)
-}
-
-/// Event-loop subsystem owning the shared [`ClipboardSubscription`] for live hosts that registered
-/// [`App::on_clipboard_change`](crate::App::on_clipboard_change).
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[derive(Default)]
-pub(crate) struct ClipboardWatch {
-    /// Type-erased `ClipboardSubscription` so dropping an unused `ClipboardWatch` in binaries
-    /// without clipboard watchers never roots `ClipboardSubscription::drop` in `rune-transfer`.
-    subscription: Option<Box<dyn std::any::Any + Send>>,
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-impl ClipboardWatch {
-    /// Starts watching once any live host registers `App::on_clipboard_change`, or drops the
-    /// subscription once none remains.
-    pub(crate) fn sync(
-        &mut self,
-        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
-        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
-    ) {
-        let Some(&subscribe) = CLIPBOARD_WATCH_HOOK.get() else {
-            return;
-        };
-        let needed = hosts
-            .iter()
-            .flatten()
-            .any(|h| !h.finished() && h.has_clipboard_change_hook());
-        if !needed {
-            self.shutdown();
-            return;
-        }
-        if self.subscription.is_some() {
-            return;
-        }
-        let wake_proxy = proxy.clone();
-        self.subscription = Some(subscribe(Box::new(move || {
-            wake_proxy
-                .send_event(crate::window::WakeEvent::ClipboardChange)
-                .ok();
-        })));
-    }
-
-    /// Stops watching before the event loop closes.
-    pub(crate) fn shutdown(&mut self) {
-        self.subscription = None;
-    }
 }
 
 #[cfg(test)]

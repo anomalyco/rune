@@ -78,16 +78,35 @@ enum FrameState {
 /// Decodes a `DevserverMsg::HotReload` JSON payload and returns its [`subsecond::JumpTable`]
 /// when `for_pid` matches `pid`.
 #[doc(hidden)] pub fn decode_hot_reload_patch(text: &str, pid: u32) -> Option<subsecond::JumpTable> {
-    let mut root = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    let reload = root.get_mut("HotReload")?.as_object_mut()?;
-    if reload.get("for_pid").and_then(serde_json::Value::as_u64) != Some(u64::from(pid)) {
+    let root = rune_json::parse_owned(text).ok()?;
+    let reload = root.get("HotReload")?;
+    if reload.get("for_pid").and_then(rune_json::Value::as_u64) != Some(u64::from(pid)) {
         return None;
     }
-    let jump_table = reload.remove("jump_table")?;
+    let jump_table = reload.get("jump_table")?;
     if jump_table.is_null() {
         return None;
     }
-    serde_json::from_value::<subsecond::JumpTable>(jump_table).ok()
+    let lib = std::path::PathBuf::from(jump_table.get("lib")?.as_str()?);
+    let entries = jump_table.get("map")?.as_object()?;
+    let mut map =
+        std::collections::HashMap::with_capacity_and_hasher(entries.len(), Default::default());
+    for (old, new) in entries {
+        let canonical = old == "0"
+            || (old.as_bytes().first().is_some_and(|&b| (b'1'..=b'9').contains(&b))
+                && old.bytes().all(|b| b.is_ascii_digit()));
+        if !canonical {
+            return None;
+        }
+        map.insert(old.parse::<u64>().ok()?, new.as_u64()?);
+    }
+    Some(subsecond::JumpTable {
+        lib,
+        map,
+        aslr_reference: jump_table.get("aslr_reference")?.as_u64()?,
+        new_base_address: jump_table.get("new_base_address")?.as_u64()?,
+        ifunc_count: jump_table.get("ifunc_count")?.as_u64()?,
+    })
 }
 
 /// Reads the HTTP response header block up to and including `\r\n\r\n`, bounding total bytes

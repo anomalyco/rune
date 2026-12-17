@@ -336,7 +336,7 @@ export const layers: Entry[] = [
     code: [
       at("crates/rune/src/render.rs"),
       at("crates/rune/src/shaders/shader.wgsl", "one uber-quad pipeline"),
-      at("crates/rune-core/src/shape.rs", "strokes and fills"),
+      at("crates/rune-shape/src/lib.rs", "strokes and fills"),
     ],
   },
   {

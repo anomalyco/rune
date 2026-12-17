@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;

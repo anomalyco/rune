@@ -4,6 +4,8 @@
 //! of text that never left its moving path, an icon rasterized at whole pixels and stretched to a
 //! zoom's fractional size) shows soft or blocky beside its neighbours; this names it on stderr.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub fn on() -> bool {
@@ -12,12 +14,12 @@ use super::*;
     cfg!(debug_assertions) && *ON.get_or_init(|| std::env::var_os("RUNE_RASTER_CHECK").is_some_and(|v| v != "0"))
 }
 
-impl RuntimeCore {
+impl PaintRasterCheckCoreExt for RuntimeCore {
     /// Paints the frame again with every text's raster path and cached glyph runs forgotten,
     /// and reports the glyphs that differ, then any resting glyph that magnifies its mask.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn check_resting_raster(&mut self) {
+    fn check_resting_raster(&mut self) {
         let settled = glyphs(&self.instances);
         self.text.forget_raster_state();
         self.paint.keep.off_once = true;
@@ -35,6 +37,11 @@ impl RuntimeCore {
             eprintln!("rune: raster check at {:.3} s: {} resting glyphs or icons draw a mask stretched, first (rect, atlas uv) {:?}", self.clock, magnified.len(), &magnified[..magnified.len().min(3)]);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRasterCheckCoreExt {
+    fn check_resting_raster(&mut self);
 }
 
 /// A glyph instance's rect, pen (radii), outline record (border), params and atlas footprint.

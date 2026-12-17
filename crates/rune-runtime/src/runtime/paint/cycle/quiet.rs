@@ -8,15 +8,17 @@
 //! `RuntimeCore::build` walk and full instance-buffer re-scan while staying bit-identical to an
 //! ordinary build.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 const CARET_BLINK_EPS: f64 = 1e-9;
 
-impl RuntimeCore {
+impl PaintCycleQuietCoreExt for RuntimeCore {
     /// Whether `self.scene.changed()` and `self.paint.keep.moved` contain no nodes outside the
     /// currently recorded `CyclePaint::slides` subtrees (always true when both are empty).
     #[inline]
-    #[doc(hidden)] pub fn quiet_scene_and_moved_clean(&self) -> bool {
+    fn quiet_scene_and_moved_clean(&self) -> bool {
         let slides = &self.paint.keep.cycles.slides;
         if slides.is_empty() {
             return self.scene.changed().is_empty() && self.paint.keep.moved.is_empty();
@@ -29,7 +31,7 @@ impl RuntimeCore {
 
     /// Whether the last completed paint pass recorded an in-place hard-blinking caret slot.
     #[inline]
-    #[doc(hidden)] pub fn has_hard_caret_slot(&self) -> bool {
+    fn has_hard_caret_slot(&self) -> bool {
         self.paint
             .keep
             .cycles
@@ -42,7 +44,7 @@ impl RuntimeCore {
     /// actively running (excluding finished finite `El::loop_times` tracks and `reduced_motion`
     /// held-still loops).
     #[inline]
-    #[doc(hidden)] pub fn has_running_painted_loop(&self) -> bool {
+    fn has_running_painted_loop(&self) -> bool {
         if !self.paint.fast.had_painted_loop {
             return false;
         }
@@ -89,7 +91,7 @@ impl RuntimeCore {
     /// Whether `self.paint.keep.moved` contains no nodes outside the currently recorded
     /// `CyclePaint::slides` subtrees (always true when empty).
     #[inline]
-    #[doc(hidden)] pub fn quiet_moved_clean(&self) -> bool {
+    fn quiet_moved_clean(&self) -> bool {
         let slides = &self.paint.keep.cycles.slides;
         if slides.is_empty() {
             return self.paint.keep.moved.is_empty();
@@ -102,7 +104,7 @@ impl RuntimeCore {
     /// Whether any painted [`crate::render::ElementShaderDraw`] lacks a unique owning mounted
     /// static (non-clock, non-`Live`, non-texture) `El::shader` node or fails marker/spec
     /// verification.
-    #[doc(hidden)] pub fn has_dynamic_or_unowned_element_shader(&self) -> bool {
+    fn has_dynamic_or_unowned_element_shader(&self) -> bool {
         let draws = self.paint.element_shaders();
         if draws.is_empty() {
             return false;
@@ -164,7 +166,7 @@ impl RuntimeCore {
     /// SVG icons, and/or a pulsing or hard-blinking caret slot, with zero mixed deadlines, zero
     /// retained-layer conflicts, no unrecorded hard-blink caret toggle due at `self.clock`, and
     /// every active slot intact and ready for in-place patching.
-    #[doc(hidden)] pub fn quiet_loop_slots_eligible(&self) -> bool {
+    fn quiet_loop_slots_eligible(&self) -> bool {
         let keep = &self.paint.keep.cycles;
         let has_caret_pulse_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_pulse);
         let has_caret_hard_slot = keep.caret_pulse.as_ref().is_some_and(CaretPulseSlot::is_hard);
@@ -263,7 +265,7 @@ impl RuntimeCore {
     /// synchronized.
     ///
     /// Returns `Some(animating)` on success, or `None` to fall back cleanly to full `self.build()`.
-    #[doc(hidden)] pub fn try_patch_quiet_loops(
+    fn try_patch_quiet_loops(
         &mut self,
         has_dirty_shapes: bool,
     ) -> Option<bool> {
@@ -376,4 +378,16 @@ impl RuntimeCore {
         self.animating = animating;
         Some(animating)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleQuietCoreExt {
+    fn quiet_scene_and_moved_clean(&self) -> bool;
+    fn has_hard_caret_slot(&self) -> bool;
+    fn has_running_painted_loop(&self) -> bool;
+    fn has_active_quiet_track_conflict(&self) -> bool;
+    fn quiet_moved_clean(&self) -> bool;
+    fn has_dynamic_or_unowned_element_shader(&self) -> bool;
+    fn quiet_loop_slots_eligible(&self) -> bool;
+    fn try_patch_quiet_loops(&mut self, has_dirty_shapes: bool) -> Option<bool>;
 }

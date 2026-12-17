@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 #[cfg(feature = "cpu-boot")]
 use crate::compose::CpuFrame;
@@ -108,7 +108,7 @@ fn snap_settle_pumps_compositor_until_settle_ready_completes() {
         .settle_ready(Duration::from_secs(2), |s| s.pending == 0);
     crate::tooling::headless(app, snap_args(&snap, Some(&tree)));
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 4, "3 drain passes plus 1 final settled pass");
     assert_eq!(json["t"].as_f64(), Some(0.0));
     assert_eq!(json["settle"]["ready"].as_bool(), Some(true));
@@ -146,7 +146,7 @@ fn snap_settle_drives_frame_request_redraw_upload_budget() {
     let raster_before = headless_raster_frame_count();
     crate::tooling::headless(app, snap_args(&snap, Some(&tree)));
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     assert_eq!(headless_raster_frame_count() - raster_before, 4);
     assert_eq!(*dts.lock().unwrap(), vec![0.0, 0.0, 0.0, 0.0]);
@@ -178,7 +178,7 @@ fn snap_settle_does_not_spin_on_always_animating_compositor() {
     let raster_before = headless_raster_frame_count();
     crate::tooling::headless(app, snap_args(&snap, Some(&tree)));
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1, "animating() alone must exit in 1 pass");
     assert_eq!(headless_raster_frame_count() - raster_before, 1);
     assert_eq!(json["settle"]["ready"].as_bool(), Some(true));
@@ -354,7 +354,7 @@ fn snap_settle_caps_overflowing_timeout_when_never_ready() {
         .settle_ready(Duration::MAX, |_| false);
     crate::tooling::headless(app, snap_args(&snap, Some(&tree)));
 
-    let json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), MAX_COMPOSITOR_SETTLE_PASSES + 1);
     assert_eq!(json["settle"]["ready"].as_bool(), Some(false));
     assert_eq!(json["settle"]["timedOut"].as_bool(), Some(true));

@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::super::HeadlessWake;
 use super::super::windows::{HostedWindow, OpenedGuard, WindowPool};

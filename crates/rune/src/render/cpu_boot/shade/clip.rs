@@ -1,7 +1,7 @@
 //! `clip.wgsl` on the CPU: soft-edge fade ramps, custom fade stops, and rounded clip alpha.
 
 use super::{clamp01, sd_rounded};
-use crate::render::{Instance, unpack_clip_radii};
+use rune_paint::{Instance, unpack_clip_radii};
 
 /// `ramp`.
 fn ramp(d: f32, fade: f32) -> f32 {
@@ -81,7 +81,7 @@ impl Clip {
             };
         }
         let half = |w: u32, hi: bool| {
-            crate::render::f16_bits_to_f32((if hi { w >> 16 } else { w }) as u16)
+            rune_paint::f16_bits_to_f32((if hi { w >> 16 } else { w }) as u16)
         };
         let (ts, ys) = if (f[2] & 0x8080_8080) != 0 {
             let lo = (stops[0] + 0.5) as u32;

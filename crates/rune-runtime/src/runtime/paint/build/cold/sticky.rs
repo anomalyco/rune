@@ -1,7 +1,9 @@
 //! Outlined sticky inheritance helpers extracted from `paint/build/cold.rs`.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::super::*;
 
-impl RuntimeCore {
+impl PaintBuildColdStickyCoreExt for RuntimeCore {
     fn exempt_sticky_fade(
         &self,
         i: usize,
@@ -28,7 +30,7 @@ impl RuntimeCore {
 
     /// Pre-scroll vertical rigid translation `(rigid_y, rigid_err, snap_contain_y, outer_scroll)`
     /// for a vertical sticky element pinned to scroll viewport `v`'s edge.
-    #[doc(hidden)] pub fn sticky_pinned_base_y(
+    fn sticky_pinned_base_y(
         &self,
         v: usize,
     ) -> (f32, f64, f32, Option<InhCold>) {
@@ -86,7 +88,7 @@ impl RuntimeCore {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_sticky_inh_at_scale(
+    fn apply_sticky_inh_at_scale(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -111,7 +113,7 @@ impl RuntimeCore {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_sticky_inh_active(
+    fn apply_sticky_inh_active(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -333,4 +335,13 @@ impl RuntimeCore {
         }
         kids_fade
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildColdStickyCoreExt {
+    fn exempt_sticky_fade(&self, i: usize, viewport: Option<usize>, slot: usize, pinh: &Inh, pcold_buf: &mut Option<InhCold>);
+    fn sticky_pinned_base_y(&self, v: usize) -> (f32, f64, f32, Option<InhCold>);
+    fn apply_sticky_inh_at_scale(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], s: f32, scale_ratio: Option<f32>) -> f32;
+    fn apply_sticky_inh_active(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(crate::el::StickyEdge, f32, bool)>, sticky_x: Option<(crate::el::StickyEdge, f32)>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
+    fn apply_sticky_inh_active_at_scale(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, sticky_y: Option<(crate::el::StickyEdge, f32, bool)>, sticky_x: Option<(crate::el::StickyEdge, f32)>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)], s: f32, scale_ratio: Option<f32>) -> f32;
 }

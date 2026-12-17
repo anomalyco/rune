@@ -6,8 +6,6 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables)]
 
-use std::fmt;
-
 #[doc(hidden)] pub use semantic::SemanticRevision;
 pub use audit::{A11yAuditOptions, A11yAuditRule, A11yIssue};
 pub use roles::intern_role;
@@ -124,65 +122,13 @@ impl Announcement {
 }
 
 #[doc(hidden)] pub mod semantic {
-    use super::{NodeId as AkId, fmt};
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    #[doc(hidden)] pub struct SemanticRevision(u64);
-
-    impl SemanticRevision {
-        #[doc(hidden)] pub const NONE: Self = Self(0);
-        #[inline(always)] #[doc(hidden)] pub const fn new(raw: u64) -> Self { Self(raw) }
-    }
-
-    impl fmt::Display for SemanticRevision {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "r{}", self.0) }
-    }
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    #[doc(hidden)] pub enum SemanticActionFence { #[default] Unfenced, Generation(SemanticRevision) }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[doc(hidden)] pub enum SemanticActionRejection {
-        InactiveTree, ResetPending,
-        StaleRevision { requested: SemanticRevision, current: SemanticRevision },
-        NodeUnmounted { target: AkId },
-        Unsupported,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[doc(hidden)] pub struct QueuedActionFence {
-        #[doc(hidden)] pub target: AkId,
-        #[doc(hidden)] pub node_id: rune_motion::NodeId,
-        #[doc(hidden)] pub fence: SemanticActionFence,
-    }
-
-    impl QueuedActionFence {
-        #[inline(always)] #[doc(hidden)] pub const fn is_revisioned(self) -> bool { !matches!(self.fence, SemanticActionFence::Unfenced) }
-    }
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{
+        QueuedActionFence, SemanticActionFence, SemanticActionRejection, SemanticRevision,
+    };
 }
 
 #[doc(hidden)] pub mod covered {
-    use crate::machine::Effects;
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq)]
-    #[doc(hidden)] pub enum State { #[default] Idle, Armed { due: f64 } }
-
-    impl State {
-        #[inline(always)] #[doc(hidden)] pub fn deadline(&self) -> Option<f64> { None }
-        #[inline(always)] #[doc(hidden)] pub fn reset(&mut self) { *self = Self::Idle; }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    #[doc(hidden)] pub enum Event { CoveredWake { now: f64, eligible_dirty: bool }, Reset }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    #[doc(hidden)] pub enum Effect { BuildNow }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn step(state: &mut State, _event: Event) -> Effects<Effect> {
-        *state = State::Idle;
-        Effects::none()
-    }
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::covered::*;
 }
 
 #[doc(hidden)] pub mod throttle {
@@ -197,85 +143,8 @@ impl Announcement {
 }
 
 #[doc(hidden)] pub mod audit {
-    use super::fmt;
+    pub use crate::runtime::semantic::hooks::{A11yAuditOptions, A11yAuditRule, A11yIssue};
     use crate::runtime::semantic::SemanticView;
-
-    /// Accessibility audit rule (no-op when `a11y-tree` is disabled).
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum A11yAuditRule {
-        UnnamedControl, FocusRoleMismatch, SmallTarget, UnnamedImage,
-        LabelInNameMismatch, DuplicateSiblingName, LowTextContrast,
-    }
-
-    impl A11yAuditRule {
-        const fn bit(self) -> u8 {
-            match self {
-                Self::UnnamedControl => 1 << 0,
-                Self::FocusRoleMismatch => 1 << 1,
-                Self::SmallTarget => 1 << 2,
-                Self::UnnamedImage => 1 << 3,
-                Self::LabelInNameMismatch => 1 << 4,
-                Self::DuplicateSiblingName => 1 << 5,
-                Self::LowTextContrast => 1 << 6,
-            }
-        }
-
-        #[inline]
-        pub const fn as_str(self) -> &'static str {
-            match self {
-                Self::UnnamedControl => "unnamed-control",
-                Self::FocusRoleMismatch => "focus-role-mismatch",
-                Self::SmallTarget => "small-target",
-                Self::UnnamedImage => "unnamed-image",
-                Self::LabelInNameMismatch => "label-in-name-mismatch",
-                Self::DuplicateSiblingName => "duplicate-sibling-name",
-                Self::LowTextContrast => "low-text-contrast",
-            }
-        }
-
-        pub fn parse(s: &str) -> Option<Self> {
-            match s {
-                "unnamed-control" => Some(Self::UnnamedControl),
-                "focus-role-mismatch" => Some(Self::FocusRoleMismatch),
-                "small-target" => Some(Self::SmallTarget),
-                "unnamed-image" => Some(Self::UnnamedImage),
-                "label-in-name-mismatch" => Some(Self::LabelInNameMismatch),
-                "duplicate-sibling-name" => Some(Self::DuplicateSiblingName),
-                "low-text-contrast" => Some(Self::LowTextContrast),
-                _ => None,
-            }
-        }
-    }
-
-    impl fmt::Display for A11yAuditRule {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
-    }
-
-    /// One accessibility audit issue (never emitted when `a11y-tree` is disabled).
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct A11yIssue { pub key: Option<String>, pub role: String, pub rule: A11yAuditRule, pub detail: String }
-
-    /// Configuration for [`crate::Runtime::a11y_audit_with`].
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct A11yAuditOptions { rules: u8 }
-
-    impl Default for A11yAuditOptions {
-        #[inline] fn default() -> Self { Self::new() }
-    }
-
-    impl A11yAuditOptions {
-        #[inline] pub fn new() -> Self { Self { rules: (1 << 6) - 1 } }
-        #[inline] pub fn all() -> Self { Self { rules: (1 << 7) - 1 } }
-        #[inline] pub fn enable(mut self, rule: A11yAuditRule) -> Self { self.rules |= rule.bit(); self }
-        #[inline] pub fn disable(mut self, rule: A11yAuditRule) -> Self { self.rules &= !rule.bit(); self }
-        #[inline] pub const fn is_enabled(&self, rule: A11yAuditRule) -> bool { (self.rules & rule.bit()) != 0 }
-        #[inline] pub fn allow_key(self, _key: impl Into<String>) -> Self { self }
-        #[inline] pub fn min_target_size(self, _pt: f32) -> Self { self }
-        #[inline] pub fn with_contrast(self, enabled: bool) -> Self {
-            if enabled { self.enable(A11yAuditRule::LowTextContrast) } else { self.disable(A11yAuditRule::LowTextContrast) }
-        }
-    }
 
     #[inline(always)] #[doc(hidden)] pub fn audit(_view: SemanticView<'_>, _options: &A11yAuditOptions) -> Vec<A11yIssue> { Vec::new() }
     #[inline(always)] #[doc(hidden)] pub fn audit_redacted(_view: SemanticView<'_>, _options: &A11yAuditOptions, _redact_secure: bool) -> Vec<A11yIssue> { Vec::new() }
@@ -287,37 +156,13 @@ impl Announcement {
 
 #[doc(hidden)] pub mod actions {
     use super::semantic::{QueuedActionFence, SemanticActionFence, SemanticActionRejection};
-    use super::{Action as Ak, ActionData, ActionRequest, fmt};
+    use super::{Action as Ak, ActionData, ActionRequest};
     use crate::el::Tx;
     use crate::runtime::AppDriver;
     use crate::runtime::semantic::{SemanticHost, SemanticView};
 
     #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
-
-    #[doc(hidden)] pub struct DelegateAct { #[doc(hidden)] pub proxy: Option<rune_motion::NodeId> }
-
-    #[doc(hidden)] pub enum A11yAct {
-        Focus(Option<usize>),
-        Step(i32),
-        SetValue(rune_core::zeroize::Zeroizing<String>),
-        Delegate(Box<DelegateAct>),
-        CustomAction(String),
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(std::mem::size_of::<A11yAct>() <= 32);
-
-    impl fmt::Debug for A11yAct {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Focus(link) => f.debug_tuple("Focus").field(link).finish(),
-                Self::Step(delta) => f.debug_tuple("Step").field(delta).finish(),
-                Self::SetValue(_) => f.debug_tuple("SetValue").field(&"[redacted]").finish(),
-                Self::Delegate(_) => f.write_str("Delegate"),
-                Self::CustomAction(id) => f.debug_tuple("CustomAction").field(id).finish(),
-            }
-        }
-    }
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, SelectTextAct};
 
     #[inline(always)] #[doc(hidden)] pub fn resolve_custom_action_ids(actions: &[crate::el::CustomA11yAction]) -> Vec<i32> { vec![0; actions.len()] }
     #[inline(always)] #[doc(hidden)] pub fn verify_queued_fence(_view: SemanticView<'_>, _queued: QueuedActionFence) -> bool { false }
@@ -345,15 +190,7 @@ impl Announcement {
     use crate::runtime::Node as RtNode;
     use crate::runtime::semantic::SemanticView;
 
-    #[doc(hidden)] pub struct A11yModalMask {
-        #[doc(hidden)] pub included: Vec<bool>,
-        #[doc(hidden)] pub outer_modal: Vec<bool>,
-        #[doc(hidden)] pub ancestor: Vec<bool>,
-    }
-
-    impl A11yModalMask {
-        #[inline(always)] #[doc(hidden)] pub fn visible(&self, i: usize) -> bool { self.included[i] || self.ancestor[i] }
-    }
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::A11yModalMask;
 
     #[inline(always)] #[doc(hidden)] pub fn acc_author_name<'a>(_n: &'a RtNode, _lookup: impl FnOnce(&str) -> Option<String>) -> Option<Cow<'a, str>> { None }
     #[inline(always)] #[doc(hidden)] pub fn resolve_acc_name<'a, 'b>(_view: SemanticView<'a>, _i: usize, _author: Option<Cow<'b, str>>, _content: Option<Cow<'b, str>>) -> (Option<Cow<'b, str>>, bool) where 'a: 'b { (None, false) }
@@ -385,19 +222,7 @@ impl Announcement {
     use crate::runtime::semantic::SemanticView;
 
     #[doc(hidden)] pub mod runs {
-        #[doc(hidden)] pub struct Line {
-            pub range: std::ops::Range<usize>,
-            pub text: Option<String>,
-            #[doc(hidden)] pub raw_offsets: Option<Vec<usize>>,
-            pub rect: [f32; 4],
-            pub lengths: Vec<u8>,
-            pub positions: Vec<f32>,
-            pub widths: Vec<f32>,
-            pub word_starts: Vec<u8>,
-            pub rtl: bool,
-            pub continues_line: bool,
-            pub spelling_error: bool,
-        }
+        #[doc(hidden)] pub use crate::runtime::semantic::hooks::Line;
 
         #[inline(always)] #[doc(hidden)] pub fn lines(_layout: crate::text::TextFlow<'_>, _content: &str, _pills: &[crate::text::PillChip], _s: f32, _origin: [f32; 2]) -> Vec<Line> { Vec::new() }
         #[inline(always)] #[doc(hidden)] pub fn geometry_lines(_g: &[crate::el::TextGeometryLine], _content: &str, _origin: [f32; 2], _z: f32) -> Vec<Line> { Vec::new() }
@@ -423,18 +248,11 @@ impl Announcement {
 
 #[doc(hidden)]
 pub mod tree {
-    use super::{NodeId as AkId, Role, TreeId, TreeUpdate, UpdateKind};
+    use super::{Role, TreeId, TreeUpdate, UpdateKind};
     use crate::runtime::semantic::{SemanticHost, SemanticView};
-    use rune_motion::NodeId;
-
-    #[doc(hidden)] pub const ROOT: AkId = AkId(1);
-    #[doc(hidden)] pub const TOOLTIP: AkId = AkId(2);
-    #[doc(hidden)] pub const ANNOUNCER: AkId = AkId(3);
-    const SUB: u32 = 16;
-
-    #[inline(always)] #[doc(hidden)] pub fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
-    #[inline(always)] #[doc(hidden)] pub fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (0x8000 + k as u64).min(0xCFFF)) }
-    #[inline(always)] #[doc(hidden)] pub fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
+    #[doc(hidden)] pub use crate::runtime::semantic::hooks::{
+        ANNOUNCER, Changes, ROOT, TOOLTIP, element_id, link_id, split_id,
+    };
 
     #[derive(Default)]
     #[doc(hidden)] pub struct A11yTree;
@@ -444,12 +262,14 @@ pub mod tree {
         #[inline(always)] #[doc(hidden)] pub fn rest(&mut self) {}
     }
 
+    impl crate::runtime::semantic::A11yTreeSlot for A11yTree {
+        #[inline(always)] fn rest(&mut self) {}
+        #[inline(always)] fn as_any(&self) -> &dyn std::any::Any { self }
+        #[inline(always)] fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    }
+
     #[doc(hidden)]
     pub trait TreeCommitTarget {}
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    #[doc(hidden)]
-    pub struct Changes { pub structure: bool, pub moved: bool }
 
     #[derive(Clone, Copy, Default)]
     #[doc(hidden)] pub struct Walk;

@@ -1,6 +1,8 @@
 //! Lazy auto-pose virtual scrollport activation, scrollport-scoped certificate digesting, and
 //! disjoint image-atlas safety checks for GPU pose-only retained scrolling.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Kind;
 
@@ -15,13 +17,13 @@ fn fnv_mix(h: &mut u64, v: u64) {
     *h = h.wrapping_mul(0x0000_0100_0000_01b3);
 }
 
-impl RuntimeCore {
+impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
     /// Computes a scrollport-scoped FNV-1a digest combining scrollport/list node epochs, parent
     /// inherited paint state (`inh_scratch` clip/opacity/scale/transform/effects plus exact
     /// rounded mask and color-matrix coefficients), the ancestor `NodeId` chain (excluding ancestor
     /// subtree epochs so unrelated sibling commits keep the certificate live), and every mounted
     /// descendant's `(id, epoch)` inside `vp_idx`.
-    #[doc(hidden)] pub fn scrollport_scoped_digest(&self, vp_idx: usize, list_idx: usize) -> u64 {
+    fn scrollport_scoped_digest(&self, vp_idx: usize, list_idx: usize) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let vp_node = &self.tree.nodes[vp_idx];
         let list_node = &self.tree.nodes[list_idx];
@@ -144,7 +146,7 @@ impl RuntimeCore {
 
     /// Returns `true` when `vp_idx` is an eligible single vertical `El::scroll` viewport owning
     /// an eligible `virtual_rows` / `virtual_grid` list without an explicit `.retained_layer(...)`.
-    #[doc(hidden)] pub fn is_auto_pose_virtual_viewport(
+    fn is_auto_pose_virtual_viewport(
         &self,
         vp_idx: usize,
     ) -> bool {
@@ -178,7 +180,7 @@ impl RuntimeCore {
     /// Returns the explicit `RetainedLayerSpec` on `idx`, or synthesizes an implicit stationary
     /// vertical scrollport spec when `idx` is the active lazy auto-armed virtual scrollport.
     #[inline]
-    #[doc(hidden)] pub fn retained_layer_spec_for_node(
+    fn retained_layer_spec_for_node(
         &self,
         idx: usize,
     ) -> Option<RetainedLayerSpec> {
@@ -195,7 +197,7 @@ impl RuntimeCore {
 
     /// Lazily activates an implicit retained scrollport for a single scrolling vertical
     /// `virtual_rows` / `virtual_grid` viewport (keeping stationary frames zero-overhead).
-    #[doc(hidden)] pub fn sync_auto_pose_scrollport_for_paint(&mut self) {
+    fn sync_auto_pose_scrollport_for_paint(&mut self) {
         if self.paint.is_snapshot() { return; }
         let h = self.retained_hints();
         let (cg, ng) = (self.commit.commit_gen(), self.tree.nodes_gen());
@@ -294,7 +296,7 @@ impl RuntimeCore {
     /// armed visible or retained instance's sampled texel slot (fail-closed otherwise).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn dirty_images_safe_for_pose_only_impl(&self) -> bool {
+    fn dirty_images_safe_for_pose_only_impl(&self) -> bool {
         let rects = match self.images.dirty_images() {
             crate::pixels::DirtyImages::None => return true,
             crate::pixels::DirtyImages::Whole => return false,
@@ -348,4 +350,15 @@ impl RuntimeCore {
         }
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedVirtualWindowAutoPoseCoreExt {
+    fn scrollport_scoped_digest(&self, vp_idx: usize, list_idx: usize) -> u64;
+    fn close_ineligible_memo_for_auto(&self, vp_idx: usize) -> Option<(LayerTraits, FallbackReason)>;
+    fn viewport_has_unboxed_shape(&self, vp_idx: usize) -> bool;
+    fn is_auto_pose_virtual_viewport(&self, vp_idx: usize) -> bool;
+    fn retained_layer_spec_for_node(&self, idx: usize) -> Option<RetainedLayerSpec>;
+    fn sync_auto_pose_scrollport_for_paint(&mut self);
+    fn dirty_images_safe_for_pose_only_impl(&self) -> bool;
 }

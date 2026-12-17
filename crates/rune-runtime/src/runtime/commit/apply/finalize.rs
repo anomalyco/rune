@@ -475,7 +475,7 @@ impl RuntimeCore {
             return;
         }
         let view = self.semantic_view();
-        let modal_mask = view.active_modal().and_then(|_| crate::a11y::node::modal_mask(view));
+        let modal_mask = view.active_modal().and_then(|_| crate::runtime::semantic::hooks::modal_mask(view));
         let mut candidates: Vec<(NodeId, Option<(u64, usize)>)> = Vec::new();
         for (i, node) in self.tree.nodes[..present_len].iter().enumerate() {
             let Some(ann) = node
@@ -486,7 +486,7 @@ impl RuntimeCore {
             else {
                 continue;
             };
-            let suppressed = !crate::a11y::node::in_tree_visible(view, i)
+            let suppressed = !crate::runtime::semantic::hooks::in_tree_visible(view, i)
                 || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
                     .any(|k| self.tree.nodes[k].inert())
                 || (view.active_modal().is_some()
@@ -498,7 +498,7 @@ impl RuntimeCore {
                 candidates.push((node.id, Some((ann.attempt, i))));
             }
         }
-        let a11y_active = self.host.a11y().is_some();
+        let a11y_active = self.host.a11y_slot().is_some();
         for (id, visible) in candidates {
             match visible {
                 None => self.host.announcement.touch_settled_region(id),

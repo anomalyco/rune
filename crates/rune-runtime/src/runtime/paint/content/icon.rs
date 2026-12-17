@@ -1,5 +1,7 @@
 //! Standalone, inline and animated icon painting and animated-image wake scheduling.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Resting square icon origin on one axis inside a box starting at `lo` with exact extent `span`
@@ -10,8 +12,8 @@ fn icon_on_grid(lo: f32, span: f32, exact: f32, c: f32, shift: f32) -> f32 {
     round(grid(lo - c) + (grid(span) - grid(exact)) * 0.5) + shift
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_leaf_icon(
+impl PaintContentIconCoreExt for RuntimeCore {
+    fn paint_leaf_icon(
         &mut self,
         i: usize,
         b: &LeafBox,
@@ -207,9 +209,15 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn wake_clock(&self, now: f64) -> WakeClock {
+    fn wake_clock(&self, now: f64) -> WakeClock {
         WakeClock { live_visible: self.frame.live.visible(), clock: self.clock, time_scale: self.time_scale, now }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentIconCoreExt {
+    fn paint_leaf_icon(&mut self, i: usize, b: &LeafBox, ic: &crate::text::IconSource, group: f32, text_color: Color);
+    fn wake_clock(&self, now: f64) -> WakeClock;
 }
 
 /// What an animated image's wake reads of the frame: whether the window shows, its clock and

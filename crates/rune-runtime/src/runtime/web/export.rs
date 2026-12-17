@@ -10,6 +10,8 @@ use std::fmt::Write;
 
 use super::*;
 use crate::a11y::roles;
+#[allow(unused_imports)]
+use super::ext::*;
 use crate::runtime::web_a11y::anchor_id;
 
 #[doc(hidden)] pub mod css;
@@ -21,7 +23,7 @@ use crate::runtime::web_a11y::anchor_id;
 #[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use page::page_with_count;
 #[doc(hidden)] pub use page::page_with_limit;
-pub use snapshot::{
+pub use super::hooks::{
     DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
 };
 #[cfg(any(test, feature = "test-helpers"))]
@@ -32,23 +34,8 @@ pub use snapshot::{
 #[doc(hidden)] pub use snapshot::fill_template;
 #[doc(hidden)] pub use snapshot::dispatch_static_html_snapshot;
 
-/// One element of the exported tree, in document order.
-#[derive(Debug, Clone, PartialEq)]
-#[doc(hidden)] pub struct ExportNode {
-    pub path: String,
-    pub depth: usize,
-    pub tag: &'static str,
-    /// Attributes besides `class`, already escaped: ` id="views" href="…"`.
-    pub attrs: Cow<'static, str>,
-    /// Inner HTML for text and shapes; children follow otherwise.
-    pub inner: String,
-    /// CSS declarations, property then value.
-    pub decls: Vec<(&'static str, Cow<'static, str>)>,
-    /// Laid-out width in points, which an image's `sizes` follows across widths.
-    pub width: f32,
-    /// A text element: its children are inline runs, not elements.
-    pub text: bool,
-}
+#[doc(hidden)]
+pub use super::hooks::ExportNode;
 
 const HTML_ESCAPE_LUT: [u8; 256] = {
     let mut lut = [0u8; 256];
@@ -76,13 +63,27 @@ const HTML_ESCAPES: [&str; 6] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"]
     out.push_str(&s[last..]);
 }
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebExportCoreExt {
+    #[cfg(any(any(test, feature = "test-helpers"), feature = "devtools"))]
+    fn export_omitted_counts(&self) -> (usize, usize);
+    fn export_nodes(&self) -> Vec<ExportNode>;
+    fn export_nodes_with_limit(
+        &self,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize>;
+    fn export_stage_nodes(&self) -> Vec<ExportNode>;
+}
+
+impl WebExportCoreExt for RuntimeCore {
     /// Counts visible, non-exiting subtrees whose interactive content is omitted by
     /// [`Self::export_nodes`] because they are non-secure editable text inputs (exported only as
     /// inert layout-box placeholders) or secure elements (excluded entirely):
     /// `(input_subtrees, secure_subtrees)`.
     #[cfg(any(any(test, feature = "test-helpers"), feature = "devtools"))]
-    #[doc(hidden)] pub fn export_omitted_counts(&self) -> (usize, usize) {
+    fn export_omitted_counts(&self) -> (usize, usize) {
         let mut inputs = 0usize;
         let mut secure = 0usize;
         let mut i = 0usize;
@@ -109,7 +110,7 @@ impl RuntimeCore {
     }
 
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
-    #[doc(hidden)] pub fn export_nodes(&self) -> Vec<ExportNode> {
+    fn export_nodes(&self) -> Vec<ExportNode> {
         self.export_subtree_with_options(0, true, None, 0)
             .expect("unbounded export cannot exceed byte limit")
             .0
@@ -121,7 +122,7 @@ impl RuntimeCore {
     ///
     /// When `max_bytes` is `Some(cap)`, aborts early with `Err(running_bytes)` as soon as
     /// `base_bytes` plus the strict minimum serialized HTML length of emitted nodes exceeds `cap`.
-    #[doc(hidden)] pub fn export_nodes_with_limit(
+    fn export_nodes_with_limit(
         &self,
         exclude_secure: bool,
         max_bytes: Option<usize>,
@@ -133,12 +134,44 @@ impl RuntimeCore {
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn export_stage_nodes(&self) -> Vec<ExportNode> {
+    fn export_stage_nodes(&self) -> Vec<ExportNode> {
         self.export_subtree_with_options(self.app_root(), true, None, 0)
             .expect("unbounded export cannot exceed byte limit")
             .0
     }
+}
 
+trait WebExportHelpers {
+    fn export_root_box(&self, root: usize) -> css::RootBox;
+    fn inert_spacer_occupies_flow(&self, i: usize) -> bool;
+    fn is_inert_layout_spacer(&self, i: usize, end: usize) -> bool;
+    fn export_style(&self, i: usize) -> Style;
+    fn export_inert_spacer(
+        &self,
+        i: usize,
+        depth: usize,
+        inline: bool,
+        root_box: css::RootBox,
+    ) -> ExportNode;
+    fn export_subtree_with_options(
+        &self,
+        root: usize,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize>;
+    fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode;
+    fn export_node(
+        &self,
+        i: usize,
+        depth: usize,
+        inline: bool,
+        root_box: css::RootBox,
+        writer: &mut page::BoundedWriter,
+    ) -> Result<ExportNode, usize>;
+}
+
+impl WebExportHelpers for RuntimeCore {
     fn export_root_box(&self, root: usize) -> css::RootBox {
         if self.host.content_sizing.fits_height() || self.host.page.is_some() {
             return css::RootBox::FitHeight;

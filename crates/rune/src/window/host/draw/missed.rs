@@ -18,7 +18,7 @@ static FIRST_OCCLUDED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// unit tests.
 pub(super) struct MissState<'a> {
     pub(super) app: &'a mut dyn super::super::WindowApp,
-    pub(super) clipboard: &'a crate::clipboard::Client,
+    pub(super) clipboard: &'a dyn crate::overlay::runtime_hooks::shell_presenters::ClipboardClient,
     pub(super) reports: &'a mut crate::frame::encoded::FrameReports,
     pub(super) presented: &'a mut Option<Presented>,
     pub(super) backoff: &'a mut Backoff,

@@ -182,6 +182,15 @@ impl Renderer {
         if !isolate
             || self.layers.blur.is_none()
             || !self.breakers.blur_atlas.working()
+            // `Renderer` retains no `Device` handle; `is_dx12_warp` is cached from
+            // `rune_gpu::present_policy::is_dx12_warp(&device.adapter_info())` on
+            // `BlurAtlasPipelines` so `Backend::Noop` (`DeviceType::Cpu`) still plans normally.
+            || self
+                .layers
+                .blur_atlas
+                .pipelines
+                .as_ref()
+                .is_some_and(super::BlurAtlasPipelines::is_dx12_warp)
             || !self.layers.blur_atlas.has_pipelines_for(
                 self.layer_format(),
                 self.format,
@@ -382,8 +391,8 @@ impl Renderer {
             return false;
         };
         let fade_stops = [
-            crate::damaged::f32_bits(self.fade_stops[0]),
-            crate::damaged::f32_bits(self.fade_stops[1]),
+            crate::hash_bits::f32_bits(self.fade_stops[0]),
+            crate::hash_bits::f32_bits(self.fade_stops[1]),
         ];
         if page.format != layer_fmt
             || !page.capture_valid

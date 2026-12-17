@@ -136,7 +136,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub input: bool,
     #[doc(hidden)] pub space_suppressed: bool,
     #[doc(hidden)] pub press_activation: Option<crate::PressActivation>,
-    #[doc(hidden)] pub a11y_fence: Option<crate::a11y::semantic::QueuedActionFence>,
+    #[doc(hidden)] pub a11y_fence: Option<crate::runtime::semantic::QueuedActionFence>,
     #[doc(hidden)] pub mods_snapshot: Option<ModifiersSnapshot>,
 }
 
@@ -286,7 +286,7 @@ impl ActionQueue {
     #[doc(hidden)] pub fn push_a11y(
         &mut self,
         action: Action,
-        fence: crate::a11y::semantic::QueuedActionFence,
+        fence: crate::runtime::semantic::QueuedActionFence,
     ) {
         let at = crate::input::time::current();
         let input = action.is_user_input_by_default() || at.is_some();
@@ -549,8 +549,8 @@ impl IntoIterator for ActionQueue {
         Action::Gesture(_, gesture_dispatch::Gesture::Button { .. }) => "on_button",
         Action::Touch(..) => "on_touch",
         Action::GestureArena(..) => "on_gesture_arena",
-        Action::A11y(_, crate::a11y::actions::A11yAct::Delegate(_)) => "on_a11y_action",
-        Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)) => "a11y_action",
+        Action::A11y(_, crate::runtime::semantic::A11yAct::Delegate(_)) => "on_a11y_action",
+        Action::A11y(_, crate::runtime::semantic::A11yAct::CustomAction(_)) => "a11y_action",
         Action::AppDrag(ev)
             if matches!(
                 **ev,

@@ -6,7 +6,7 @@ use super::super::cache;
 use super::super::shade::Clip;
 use super::segments::{centres, row_segments};
 use super::{Painter, Scratch, TILE_PX, f16x4, hole_alpha, sanitize_layer_rgba, unit_opacity};
-use crate::render::Instance;
+use rune_paint::Instance;
 
 impl Painter<'_, '_> {
     /// A layer drawn to its own target begins: a cleared scratch tile.
@@ -23,7 +23,7 @@ impl Painter<'_, '_> {
     }
 
     /// The innermost layer ends: its tile composited over pixels `r` of its parent, by its
-    /// opacity, clip, hole, and composite [`BlendMode`](crate::render::BlendMode).
+    /// opacity, clip, hole, and composite [`BlendMode`](rune_core::BlendMode).
     pub(super) fn close(&mut self, end: &Instance, r: [u32; 4]) {
         let _ = end;
         if self.depth == 0 { return; }
@@ -68,9 +68,9 @@ impl Painter<'_, '_> {
                 let eff_mode = if !mode.is_normal() {
                     mode
                 } else if parent.additive {
-                    crate::render::BlendMode::PlusLighter
+                    rune_core::BlendMode::PlusLighter
                 } else {
-                    crate::render::BlendMode::Normal
+                    rune_core::BlendMode::Normal
                 };
                 let skip_zero = eff_mode.preserves_transparent_source();
                 for (d, s) in parent.px[at..at + n].iter_mut().zip(&inner[0].px[at..at + n]) {

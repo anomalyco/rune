@@ -1,0 +1,1 @@
+- Fixed a strong-`Arc` reference cycle between `Dx12Buffer` and `Dx12SyncState` by storing `Weak<Dx12SyncState>` on `Dx12Buffer` and upgrading it via `Dx12Buffer::upgrade_sync`, allowing unpolled DX12 submissions and staged uploads to drain and drop cleanly on device teardown.

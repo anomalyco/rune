@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use serde_json::json;
+use rune_json::json;
 
 use super::super::super::try_headless;
 use super::*;
@@ -96,13 +96,13 @@ impl SocketClient {
     }
 
     fn call(&mut self, req: &Value) -> Value {
-        let mut bytes = serde_json::to_vec(req).unwrap();
+        let mut bytes = rune_json::to_vec(req).unwrap();
         bytes.push(b'\n');
         self.writer.write_all(&bytes).unwrap();
         self.writer.flush().unwrap();
         let mut line = String::new();
         self.reader.read_line(&mut line).unwrap();
-        serde_json::from_str(&line)
+        rune_json::parse_owned(&line)
             .unwrap_or_else(|e| panic!("invalid JSON reply {line:?}: {e}"))
     }
 }

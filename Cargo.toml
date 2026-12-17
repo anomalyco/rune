@@ -37,6 +37,7 @@ members = [
     "crates/rune-render",
     "crates/rune-runtime",
     "crates/rune-sha",
+    "crates/rune-shape",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
@@ -50,6 +51,7 @@ members = [
     "crates/rune-unix",
     "crates/rune-update",
     "crates/rune-url",
+    "crates/rune-vector",
     "crates/rune-ref",
     "crates/rune-justify",
     "crates/rune-motion",
@@ -147,10 +149,12 @@ default-members = [
     "crates/rune-preview",
     "crates/rune-render",
     "crates/rune-runtime",
+    "crates/rune-shape",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
     "crates/rune-transfer",
+    "crates/rune-vector",
     "crates/rune-justify",
     "crates/rune-motion",
     "crates/rune-staging",
@@ -233,6 +237,7 @@ rune-register = { path = "crates/rune-register" }
 rune-render = { path = "crates/rune-render", default-features = false }
 rune-runtime = { path = "crates/rune-runtime", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
+rune-shape = { path = "crates/rune-shape" }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
@@ -247,6 +252,7 @@ rune-unicode = { path = "crates/rune-unicode" }
 rune-unix = { path = "crates/rune-unix" }
 rune-update = { path = "crates/rune-update", default-features = false }
 rune-url = { path = "crates/rune-url" }
+rune-vector = { path = "crates/rune-vector", default-features = false }
 rune-webp = { path = "crates/rune-webp" }
 rune-wgsl = { path = "crates/rune-wgsl" }
 rune-win32 = { path = "crates/rune-win32" }
@@ -433,13 +439,15 @@ opt-level = "z"
 opt-level = "z"
 
 # Keep small, compute-dense inner-loop leaf crates at -O3 so motion springs, instance packing,
-# layout, and glyph/path rasterization stay fast while the workspace builds at -Os
-# (and so `[profile.perf]`, which inherits `release`, keeps all four crates at `opt-level = 3`).
+# layout, glyph/path rasterization, and stroke/triangulation stay fast while the workspace builds at -Os
+# (and so `[profile.perf]`, which inherits `release`, keeps all five crates at `opt-level = 3`).
 [profile.release.package.rune-motion]
 opt-level = 3
 [profile.release.package.rune-paint]
 opt-level = 3
 [profile.release.package.rune-layout]
+opt-level = 3
+[profile.release.package.rune-shape]
 opt-level = 3
 [profile.release.package.rune-svg]
 opt-level = 3
@@ -486,6 +494,8 @@ opt-level = "z"
 [profile.release-lean.package.rune-paint]
 opt-level = "z"
 [profile.release-lean.package.rune-layout]
+opt-level = "z"
+[profile.release-lean.package.rune-shape]
 opt-level = "z"
 [profile.release-lean.package.rune-svg]
 opt-level = "z"

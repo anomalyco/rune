@@ -47,7 +47,7 @@ impl<S: 'static> Runtime<S> {
     pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
-            let out = rt.with_scoped_driver(|core, app| core.frame_snapshot(app, dt));
+            let out = rt.with_scoped_driver(|core, app| hooks::paint::frame_snapshot(core, app, dt));
             rt.drain_headless_shared_windows();
             rt.run_headless_on_ready();
             rt.poll_headless_quit_cleanup();
@@ -67,7 +67,7 @@ impl<S: 'static> Runtime<S> {
     pub fn step_headless(&mut self, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
-            let changed = rt.with_scoped_driver(|core, app| core.step_headless(app, dt));
+            let changed = rt.with_scoped_driver(|core, app| hooks::paint::step_headless(core, app, dt));
             rt.drain_headless_shared_windows();
             rt.run_headless_on_ready();
             rt.poll_headless_quit_cleanup();

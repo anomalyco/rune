@@ -1,8 +1,8 @@
 //! Rewrites the precompiled DX12 uber shader (`uber.vs.dxbc`, `uber.fs.dxbc`, the subpixel
 //! variant's `uber.vs-dual.dxbc` and `uber.fs-dual.dxbc`, the fragments pinned to one kind each
 //! (`uber.fs-k0.dxbc`, `-k1`, `-k2`, `-k6`, `-k2-atlas`, `-k7`, `-k8`), and `src/uber/dxbc_hash.rs`), the
-//! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the straight-alpha/blur passes in
-//! `src/uber/pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
+//! compact gray-glyph pass (`glyph_compact.{vs,fs}.dxbc`), and the core/FX passes in
+//! `src/uber/pass_dxbc_hash.rs` and `src/uber/fx_pass_dxbc_hash.rs`, after `shader.wgsl`, `clip.wgsl`, `outline.wgsl`, `glyph_compact.wgsl`, the uber layout or wgpu
 //! changes, without building Rune's unit tests: `cargo run -p rune --example regen_dxbc` on
 //! Windows: the one way to regenerate them, since it writes every file, the pinned fragments and
 //! their hashes (`src/render/uber/dxbc_pinned_hash.rs`) included. It makes the uber pipeline from
@@ -490,11 +490,8 @@ fn main() {
     println!("video.vs.dxbc {} bytes, video.fs.dxbc {} bytes, WGSL {video_wgsl}", video_vs.len(), video_fs.len());
 
     std::fs::write(format!("{render_root}/src/uber/pass_dxbc_hash.rs"), format!(
-        "// Written by `cargo run -p rune --example regen_dxbc` on Windows.\n\
+        "// Written by `cargo run -p rune --example regen_dxbc` on Windows (core passes; FX passes live in `fx_pass_dxbc_hash.rs`).\n\
          pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{alpha_wgsl}\";\n\
-         pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
-         pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
-         pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
          pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
          pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
          pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
@@ -515,14 +512,6 @@ fn main() {
          pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = \"{glyph_lcd_atlas_vs}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = \"{glyph_lcd_atlas_fs}\";\n\
          pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
-         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
-         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
-         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
-         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
-         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_unfaded_wgsl}\";\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_VS_BLAKE3: &str = \"{glyph_compact_unfaded_vs}\";\n\
          pub const GLYPH_COMPACT_UNFADED_DXBC_FS_BLAKE3: &str = \"{glyph_compact_unfaded_fs}\";\n\
@@ -538,7 +527,20 @@ fn main() {
          pub const IMAGE_FAST_DXBC_WGSL_BLAKE3: &str = \"{image_fast_wgsl}\";\n\
          pub const IMAGE_FAST_DXBC_VS_BLAKE3: &str = \"{image_fast_vs_hash}\";\n\
          pub const IMAGE_FAST_DXBC_FS_BLAKE3: &str = \"{image_fast_fs_hash}\";\n\
-         pub const IMAGE_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const IMAGE_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
+    std::fs::write(format!("{render_root}/src/uber/fx_pass_dxbc_hash.rs"), format!(
+        "// Written by `cargo run -p rune --example regen_dxbc` on Windows (FX passes; core passes live in `pass_dxbc_hash.rs`).\n\
+         pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
+         pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
+         pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_wgsl}\";\n\
+         pub const BLUR_ATLAS_DXBC_VS_BLAKE3: &str = \"{blur_atlas_vs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_FS_BLAKE3: &str = \"{blur_atlas_fs_hash}\";\n\
+         pub const BLUR_ATLAS_DXBC_ABI_FNV64: u64 = {blur_atlas_abi:#018x};\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{blur_atlas_comp_wgsl}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{blur_atlas_comp_vs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{blur_atlas_comp_fs_hash}\";\n\
+         pub const BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{backdrop_filter_wgsl}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3: &str = \"{backdrop_filter_vs_hash}\";\n\
          pub const BACKDROP_FILTER_COMPOSITE_DXBC_FS_BLAKE3: &str = \"{backdrop_filter_fs_hash}\";\n\

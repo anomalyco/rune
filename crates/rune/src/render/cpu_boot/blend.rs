@@ -239,9 +239,9 @@ pub(super) fn fill_row(row: &mut [u8], px: [u8; 4]) {
 }
 
 /// Blends premultiplied RGBA `c` (0..=1) over B, G, R, A pixel `p` using hardware-matching
-/// [`BlendMode`](crate::render::BlendMode) math (`Normal` delegates to `over_rgba`).
+/// [`BlendMode`](rune_core::BlendMode) math (`Normal` delegates to `over_rgba`).
 #[inline]
-pub(super) fn blend_rgba(p: &mut [u8], c: [f32; 4], mode: crate::render::BlendMode) {
+pub(super) fn blend_rgba(p: &mut [u8], c: [f32; 4], mode: rune_core::BlendMode) {
     if mode.is_normal() {
         over_rgba(p, c);
         return;
@@ -258,7 +258,7 @@ pub(super) fn composite_row_mode(
     row: &mut [u8],
     src: &[[f32; 4]],
     opacity: f32,
-    mode: crate::render::BlendMode,
+    mode: rune_core::BlendMode,
 ) {
     let opacity = unit_opacity(opacity);
     if mode.is_normal() {

@@ -6,7 +6,7 @@ use super::blend;
 use super::raster::{self, Exec, RunScratch};
 use super::shade::{self, Clip};
 use super::{Scene, Target};
-use crate::render::{BlendMode, Instance, Kind, effect_mark};
+use rune_paint::{BlendMode, Instance, Kind, effect_mark};
 
 /// Pixel memory layout of [`CpuBackdrop`] and [`CpuEffectTarget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -581,7 +581,7 @@ pub(super) fn run_effect_batch(
     scratch: &mut CpuEffectScratch,
     hook: &mut CpuEffectHook<'_>,
 ) {
-    let mut shown_buf = [false; rune_render::effect_backdrop::MAX_EFFECT_BACKDROP_BATCH];
+    let mut shown_buf = [false; rune_paint::MAX_EFFECT_BACKDROP_BATCH];
     let mut shown_vec: Vec<bool>;
     let shown_mask: &mut [bool] = if members.len() <= shown_buf.len() {
         &mut shown_buf[..members.len()]

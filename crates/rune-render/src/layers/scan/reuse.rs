@@ -3,7 +3,7 @@
 use std::num::NonZeroU8;
 
 use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Renderer, Target, descriptor, slab};
-use crate::damaged;
+use crate::hash_bits;
 
 impl Target {
     /// Clears uncached `Disposition::Render` skip-render metadata while preserving
@@ -169,18 +169,18 @@ impl Renderer {
             if !disp_rect.iter().all(|v| v.is_finite()) {
                 return None;
             }
-            let r = damaged::f32x4_bits(disp_rect);
+            let r = hash_bits::f32x4_bits(disp_rect);
             let words = [
                 disp_tag,
                 r[0],
                 r[1],
                 r[2],
                 r[3],
-                damaged::f32_bits(child.blur),
+                hash_bits::f32_bits(child.blur),
                 u32::from(child.blend == Blend::PlusLighter)
                     | (u32::from(child.blend_mode.as_u8()) << 1),
             ];
-            damaged::mix_words(&mut child_h1, &mut child_h2, &words);
+            hash_bits::mix_words(&mut child_h1, &mut child_h2, &words);
         }
         let slice = &instances[start..end];
         let mut image_mask = 0u64;
@@ -196,8 +196,8 @@ impl Renderer {
                 _ => {}
             }
         }
-        let (mut h1, mut h2) = damaged::hash_instances(slice);
-        damaged::mix_words(
+        let (mut h1, mut h2) = hash_bits::hash_instances(slice);
+        hash_bits::mix_words(
             &mut h1,
             &mut h2,
             &[
@@ -214,12 +214,12 @@ impl Renderer {
         .expect("0x80 sentinel is non-zero");
         Some((
             LayerRenderSig {
-                rect_bits: damaged::f32x4_bits(rect),
-                blur_bits: damaged::f32_bits(l.blur),
+                rect_bits: hash_bits::f32x4_bits(rect),
+                blur_bits: hash_bits::f32_bits(l.blur),
                 flags,
                 fade_stops: [
-                    damaged::f32_bits(self.fade_stops[0]),
-                    damaged::f32_bits(self.fade_stops[1]),
+                    hash_bits::f32_bits(self.fade_stops[0]),
+                    hash_bits::f32_bits(self.fade_stops[1]),
                 ],
                 bindings: self.layers.bindings,
                 atlas_gen: if has_glyph { self.layers.atlas_content_gen } else { 0 },
@@ -326,8 +326,8 @@ impl Renderer {
         let format = self.layer_format();
         let srgb_blend = self.srgb_blend;
         let fade_stops = [
-            damaged::f32_bits(self.fade_stops[0]),
-            damaged::f32_bits(self.fade_stops[1]),
+            hash_bits::f32_bits(self.fade_stops[0]),
+            hash_bits::f32_bits(self.fade_stops[1]),
         ];
         let bindings = self.layers.bindings;
         let atlas_gen = self.layers.atlas_content_gen;

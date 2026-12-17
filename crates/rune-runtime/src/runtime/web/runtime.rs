@@ -1,6 +1,8 @@
 //! Browser-only access to the focused edit, kept beside Runtime so the shell sees no nodes.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 use super::*;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 
 /// Paired sibling credential input in the same form/scope, exposed beside the focused field
 /// inside the browser bridge's hidden `<form>` so password managers can detect login forms
@@ -47,7 +49,8 @@ use super::*;
 /// into a Rune [`Ime`](crate::Ime), converting UTF-16 preedit selection offsets into validated
 /// UTF-8 byte offsets (falling back to the end of `text` if an offset is out of range or splits
 /// a surrogate pair).
-#[doc(hidden)] pub fn parse_web_ime_event(event: &serde_json::Value) -> Option<crate::Ime> {
+#[doc(hidden)] pub fn parse_web_ime_event(event: &impl crate::AsRuneJson) -> Option<crate::Ime> {
+    let event = event.as_serde_json();
     match event["phase"].as_str()? {
         "enabled" => Some(crate::Ime::Enabled),
         "disabled" => Some(crate::Ime::Disabled),
@@ -302,21 +305,35 @@ impl Mirror {
     (units == utf16).then_some(text.len())
 }
 
-impl RuntimeCore {
-    /// An action whose handler may ask for what a browser allows only inside the input's event
-    /// (the clipboard, a new tab, a menu, a dialog) or that routes keys and focus: it runs in a
-    /// frame inside that event. The rest (a move's hover, enter and leave, what a frame reports
-    /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
-    fn web_needs_event(action: &Action) -> bool {
-        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
-            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
-            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
-            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(..) | Action::FinishIme { .. } | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
-            | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
-    }
+#[allow(dead_code)]
+pub(crate) trait WebRuntimeCoreExt {
+    fn web_release_needs_frame(&self) -> bool;
+    fn web_focus_field(&mut self, app: &mut dyn AppDriver) -> bool;
+    fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool>;
+    fn web_credential_peer(&self, focused_idx: usize) -> Option<CredentialPeer>;
+    fn web_has_editable_focus(&self) -> bool;
+    fn web_ime_target(&self) -> WebImeTarget;
+    fn web_has_app_ime(&self) -> bool;
+    fn web_has_text_proxy_focus(&self) -> bool;
+    fn should_defer_web_mirror_sync(&self, focus: bool, dismiss_keyboard: bool) -> bool;
+    fn web_context(&self, mirror: &mut Mirror) -> bool;
+    fn web_context_step(&self, mirror: &mut Mirror, reset: bool) -> WebSyncStep;
+    fn web_ime<E: crate::AsRuneJson>(&mut self, app: &dyn AppDriver, event: &E, mirror: &mut Mirror) -> bool;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn web_field_blur(&mut self, key: &str) -> bool;
+    fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool;
+    fn web_canvas_blur(&mut self) -> bool;
+    fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool;
+    fn web_key<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E) -> bool;
+    fn web_secure(&mut self, key: &str, text: String);
+    fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String);
+    fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool);
+    fn web_edit<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E, mirror: &mut Mirror);
+}
 
+impl WebRuntimeCoreExt for RuntimeCore {
     /// Whether a release (or an edit) left a handler that has to run inside the input's event.
-    #[doc(hidden)] pub fn web_release_needs_frame(&self) -> bool {
+    fn web_release_needs_frame(&self) -> bool {
         self.frame.queue.iter().any(Self::web_needs_event)
     }
 
@@ -325,7 +342,7 @@ impl RuntimeCore {
     /// focus inside the press and the next key goes to it; the rest of the queue and the frame
     /// wait for the display's. False, with nothing run, when any other such action is queued or
     /// a focus is already asked for.
-    #[doc(hidden)] pub fn web_focus_field(&mut self, app: &mut dyn AppDriver) -> bool {
+    fn web_focus_field(&mut self, app: &mut dyn AppDriver) -> bool {
         if self.commit.relayout || self.kbd.focus_request.is_some() || self.frame.pending.cold().is_some_and(|cold| cold.focus_to.is_some()) { return false; }
         let needs: Vec<usize> = self.frame.queue.iter().enumerate().filter(|(_, a)| Self::web_needs_event(a)).map(|(i, _)| i).collect();
         let [pos] = needs[..] else { return false };
@@ -344,7 +361,7 @@ impl RuntimeCore {
     /// The focused field's context from the model, which an edit or a focus just changed, for
     /// the page's field before its next key; None when what's pending needs a whole frame now
     /// (a handler that asked for the clipboard, a link, focus or a selection).
-    #[doc(hidden)] pub fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
+    fn web_edit_context(&mut self, app: &mut dyn AppDriver, mirror: &mut Mirror) -> Option<bool> {
         let tx = &self.frame.pending;
         if self.web_release_needs_frame() || self.kbd.focus_request.is_some() || tx.blur || self.keyboard_dismiss_requested()
             || tx.cold().is_some_and(|cold| cold.focus_to.is_some() || cold.select.is_some() || !cold.touch_handle_ops.is_empty() || !cold.keys.is_empty() || !cold.dispatch_actions.is_empty() || cold.keymap_op.is_some()
@@ -374,16 +391,9 @@ impl RuntimeCore {
         Some(step.sync_mirror)
     }
 
-    fn credential_scope(&self, idx: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            let n = &self.tree.nodes[p];
-            n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
-        })
-    }
-
     /// Finds the paired credential sibling (username/email <-> password) in the same form or
     /// dialog scope so the browser bridge can keep both inside its hidden `<form>`.
-    #[doc(hidden)] pub fn web_credential_peer(&self, focused_idx: usize) -> Option<CredentialPeer> {
+    fn web_credential_peer(&self, focused_idx: usize) -> Option<CredentialPeer> {
         let focused = self.tree.nodes.get(focused_idx)?.input.as_deref()?;
         if matches!(focused.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {
             return None;
@@ -449,23 +459,14 @@ impl RuntimeCore {
 
     /// Whether Rune currently has keyboard focus on an editable text input (plain or secure),
     /// matching the condition under which [`Self::web_context`] populates `mirror.key`.
-    #[doc(hidden)] pub fn web_has_editable_focus(&self) -> bool {
+    fn web_has_editable_focus(&self) -> bool {
         !self.focused_input_read_only()
             && !self.focused_input_disabled()
             && self.focused_input().is_some_and(|i| i.access.is_some())
     }
 
-    fn focused_input_test_id(&self) -> &str {
-        self.focused_index()
-            .and_then(|idx| self.tree.nodes.get(idx))
-            .filter(|n| n.role() != "combobox")
-            .and_then(|n| n.a11y.more.as_deref())
-            .and_then(|m| m.test_id.as_deref())
-            .unwrap_or("")
-    }
-
     /// Classifies which hidden browser text proxy mode should be active for the current frame.
-    #[doc(hidden)] pub fn web_ime_target(&self) -> WebImeTarget {
+    fn web_ime_target(&self) -> WebImeTarget {
         classify_web_ime_target(
             self.focused_input().is_some(),
             self.web_has_editable_focus(),
@@ -476,24 +477,24 @@ impl RuntimeCore {
 
     /// Whether an app-drawn [`El::ime_cursor`](crate::El::ime_cursor) owns the web IME proxy
     /// (drawn `ime_area` present with no built-in `text_input` focused).
-    #[doc(hidden)] pub fn web_has_app_ime(&self) -> bool {
+    fn web_has_app_ime(&self) -> bool {
         self.web_ime_target() == WebImeTarget::AppCursor
     }
 
     /// Whether either a built-in editable `text_input` or an app-drawn `El::ime_cursor` wants DOM
     /// focus on the hidden browser text proxy.
-    #[doc(hidden)] pub fn web_has_text_proxy_focus(&self) -> bool {
+    fn web_has_text_proxy_focus(&self) -> bool {
         self.web_ime_target() != WebImeTarget::None
     }
 
     /// Whether `sync_input` must defer pushing mirror/IME updates while a finger is still down.
     #[inline]
-    #[doc(hidden)] pub fn should_defer_web_mirror_sync(&self, focus: bool, dismiss_keyboard: bool) -> bool { !dismiss_keyboard && !focus && self.touching() }
+    fn should_defer_web_mirror_sync(&self, focus: bool, dismiss_keyboard: bool) -> bool { !dismiss_keyboard && !focus && self.touching() }
 
-    #[doc(hidden)] pub fn web_context(&self, mirror: &mut Mirror) -> bool { self.web_context_step(mirror, false).sync_mirror }
+    fn web_context(&self, mirror: &mut Mirror) -> bool { self.web_context_step(mirror, false).sync_mirror }
 
     /// Computes the mirror update and whether `cancelIme` must precede `sync` on the web bridge.
-    #[doc(hidden)] pub fn web_context_step(&self, mirror: &mut Mirror, reset: bool) -> WebSyncStep {
+    fn web_context_step(&self, mirror: &mut Mirror, reset: bool) -> WebSyncStep {
         match self.focused_input().filter(|i| i.access.is_some() && !self.focused_input_read_only() && !self.focused_input_disabled()) {
             Some(input) => {
                 let peer = self.focused_index().and_then(|idx| self.web_credential_peer(idx));
@@ -508,17 +509,9 @@ impl RuntimeCore {
         }
     }
 
-    fn app_ime_composing_queued(&self, app: &dyn AppDriver) -> bool {
-        app.has_on_ime() && self.frame.queue.iter().fold(self.app_ime_composing(app), |c, a| match a {
-            Action::Ime(Ime::Preedit(s, ..)) => !s.is_empty(),
-            Action::Ime(Ime::Commit(_) | Ime::Disabled) | Action::FinishIme { .. } => false,
-            _ => c,
-        })
-    }
-
     /// Queues a browser `{ kind: "ime", phase, ... }` event for an app-drawn `El::ime_cursor`
     /// editor when accepted by [`should_accept_web_ime`]. Returns whether an event was queued.
-    #[doc(hidden)] pub fn web_ime(&mut self, app: &dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) -> bool {
+    fn web_ime<E: crate::AsRuneJson>(&mut self, app: &dyn AppDriver, event: &E, mirror: &mut Mirror) -> bool {
         let Some(ime) = parse_web_ime_event(event) else { return false };
         let target = self.web_ime_target();
         let app_composing = self.app_ime_composing_queued(app);
@@ -545,13 +538,13 @@ impl RuntimeCore {
     /// (for example, iOS keyboard dismissal or focus moving outside the canvas). Matches `key` so
     /// a stale blur never clears a field that took focus afterwards.
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn web_field_blur(&mut self, key: &str) -> bool {
+    fn web_field_blur(&mut self, key: &str) -> bool {
         self.web_field_blur_with_escape(key, false)
     }
 
     /// Like [`Self::web_field_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
     /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
-    #[doc(hidden)] pub fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool {
+    fn web_field_blur_with_escape(&mut self, key: &str, escape: bool) -> bool {
         if key.is_empty() || self.kbd.focus.path() != Some(key) || self.focused_input().is_none() {
             return false;
         }
@@ -561,13 +554,13 @@ impl RuntimeCore {
 
     /// Blurs any focused Rune control when the canvas lost DOM focus to an external host element
     /// under `App::preserve_host_focus(true)`.
-    #[doc(hidden)] pub fn web_canvas_blur(&mut self) -> bool {
+    fn web_canvas_blur(&mut self) -> bool {
         self.web_canvas_blur_with_escape(false)
     }
 
     /// Like [`Self::web_canvas_blur`], also firing `on_focus_exit(FocusExit::Escape)` when
     /// triggered by an unhandled `Escape` under `App::preserve_host_focus(true)`.
-    #[doc(hidden)] pub fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool {
+    fn web_canvas_blur_with_escape(&mut self, escape: bool) -> bool {
         if !self.has_focus() {
             return false;
         }
@@ -575,7 +568,8 @@ impl RuntimeCore {
         true
     }
 
-    #[doc(hidden)] pub fn web_key(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value) -> bool {
+    fn web_key<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E) -> bool {
+        let event = event.as_serde_json();
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
@@ -621,7 +615,7 @@ impl RuntimeCore {
         activate
     }
 
-    #[doc(hidden)] pub fn web_secure(&mut self, key: &str, text: String) {
+    fn web_secure(&mut self, key: &str, text: String) {
         let event = crate::KeyEvent { key: crate::Key::Text(text), mods: crate::Mods::default() };
         if self.kbd.focus.path() == Some(key) && self.has_secure_focus() && !self.focused_input_read_only() {
             self.key(event);
@@ -631,7 +625,7 @@ impl RuntimeCore {
     /// Replaces the focused secure field's whole text as one edit (browser autofill or password
     /// manager fill). Keeps the incoming value in a `Zeroizing` buffer and writes nothing to
     /// event logs, traces or DOM mirrors.
-    #[doc(hidden)] pub fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String) {
+    fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String) {
         let text = rune_core::zeroize::Zeroizing::new(text);
         if self.kbd.focus.path() != Some(key) || !self.has_secure_focus() || self.focused_input_read_only() { return; }
         let mut tx = self.transaction(app);
@@ -648,7 +642,7 @@ impl RuntimeCore {
     /// sibling (`web_credential_peer`) in the hidden `<form>`. Validates that `key` is the
     /// active focused field's current credential peer, wipes incoming text via `Zeroizing`, and
     /// writes nothing to event logs or traces.
-    #[doc(hidden)] pub fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool) {
+    fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool) {
         let text = rune_core::zeroize::Zeroizing::new(text);
         if key.is_empty() || self.focused_input_read_only() || self.focused_input_disabled() { return; }
         let Some(focused_idx) = self.focused_index() else { return };
@@ -703,7 +697,8 @@ impl RuntimeCore {
         merge(&mut self.frame.pending, tx);
     }
 
-    #[doc(hidden)] pub fn web_edit(&mut self, app: &mut dyn AppDriver, event: &serde_json::Value, mirror: &mut Mirror) {
+    fn web_edit<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E, mirror: &mut Mirror) {
+        let event = event.as_serde_json();
         let kind = event["kind"].as_str().unwrap_or_default();
         let Some(key) = event["key"].as_str() else { if kind == "edit" { mirror.invalidate(); } return; };
         let matches_focus = self.kbd.focus.path() == Some(key);
@@ -808,5 +803,50 @@ impl RuntimeCore {
         if composing_before || kind == "preedit" { self.kbd.ime_took_key(); }
         if changed { self.commit.dirty = true; }
         merge(&mut self.frame.pending, tx);
+    }
+}
+
+trait WebRuntimeHelpers {
+    fn web_needs_event(action: &Action) -> bool;
+    fn credential_scope(&self, idx: usize) -> Option<usize>;
+    fn focused_input_test_id(&self) -> &str;
+    fn app_ime_composing_queued(&self, app: &dyn AppDriver) -> bool;
+}
+
+impl WebRuntimeHelpers for RuntimeCore {
+    /// An action whose handler may ask for what a browser allows only inside the input's event
+    /// (the clipboard, a new tab, a menu, a dialog) or that routes keys and focus: it runs in a
+    /// frame inside that event. The rest (a move's hover, enter and leave, what a frame reports
+    /// for the next: layout, visibility, rows shown, a selection's change) waits for the display.
+    fn web_needs_event(action: &Action) -> bool {
+        matches!(action, Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::AnyPress(..) | Action::Link(..) | Action::LinkSecondary(..)
+            | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragRepeat(..) | Action::DragStart(_) | Action::DragEnd(..) | Action::EdgeDrag(..) | Action::Touch(..) | Action::GestureArena(..) | Action::Dismiss(_) | Action::ScrimWheelDismiss(_)
+            | Action::FieldMenu(..) | Action::Files(_) | Action::Paste(..) | Action::ClipboardRead(..) | Action::PrimarySelectionRead(..) | Action::ClipboardFormats(..) | Action::ClipboardFormatRead(..) | Action::FileDialog(..) | Action::UserPresence(..) | Action::Key { .. }
+            | Action::KeyUp(_) | Action::Keymap(_) | Action::Physical(..) | Action::Ime(..) | Action::FinishIme { .. } | Action::Focus(..) | Action::FocusControl(_) | Action::Blur | Action::HostBlur(_)
+            | Action::A11y(_, crate::a11y::actions::A11yAct::CustomAction(_)))
+    }
+
+    fn credential_scope(&self, idx: usize) -> Option<usize> {
+        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
+            let n = &self.tree.nodes[p];
+            n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
+        })
+    }
+
+    fn focused_input_test_id(&self) -> &str {
+        self.focused_index()
+            .and_then(|idx| self.tree.nodes.get(idx))
+            .filter(|n| n.role() != "combobox")
+            .and_then(|n| n.a11y.more.as_deref())
+            .and_then(|m| m.test_id.as_deref())
+            .unwrap_or("")
+    }
+
+    fn app_ime_composing_queued(&self, app: &dyn AppDriver) -> bool {
+        app.has_on_ime() && self.frame.queue.iter().fold(self.app_ime_composing(app), |c, a| match a {
+            Action::Ime(Ime::Preedit(s, ..)) => !s.is_empty(),
+            Action::Ime(Ime::Commit(_) | Ime::Disabled) | Action::FinishIme { .. } => false,
+            _ => c,
+        })
     }
 }

@@ -5,6 +5,8 @@
 //! checks, soft-fade isolation, backdrop effects, and isolating/element-shader layers) out of the
 //! hot `open_node_layers` frame.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline]
@@ -69,10 +71,10 @@ fn round_layer(
     #[doc(hidden)] pub open_cache: bool,
 }
 
-impl RuntimeCore {
+impl PaintBuildLayersColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn prepare_dissolve_cold(&mut self) {
+    fn prepare_dissolve_cold(&mut self) {
         let n_nodes = self.tree.nodes.len();
         self.paint.dissolve_scratch.resize(n_nodes, false);
         let focus_keyboard = self.kbd.focus.keyboard();
@@ -107,7 +109,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn check_node_cache_cold(
+    fn check_node_cache_cold(
         &mut self,
         i: usize,
         s: f32,
@@ -240,7 +242,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn open_rounded_clip_layers_cold(
+    fn open_rounded_clip_layers_cold(
         &mut self,
         i: usize,
         bounds: [f32; 4],
@@ -305,7 +307,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn open_cutout_layers_cold(
+    fn open_cutout_layers_cold(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -337,7 +339,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn open_linear_mask_layer_cold(
+    fn open_linear_mask_layer_cold(
         &mut self,
         i: usize,
         bounds: [f32; 4],
@@ -382,7 +384,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn open_motion_blur_layer_cold(
+    fn open_motion_blur_layer_cold(
         &mut self,
         i: usize,
         bounds: [f32; 4],
@@ -418,7 +420,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn check_rounded_text_clip_cold(
+    fn check_rounded_text_clip_cold(
         &self,
         i: usize,
         r: [f32; 4],
@@ -450,7 +452,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn check_soft_fade_isolate_cold(
+    fn check_soft_fade_isolate_cold(
         &self,
         i: usize,
         r: [f32; 4],
@@ -485,7 +487,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn emit_backdrop_effect_cold(
+    fn emit_backdrop_effect_cold(
         &mut self,
         i: usize,
         effect: crate::el::effect::EffectSlot,
@@ -522,7 +524,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn open_isolating_layer_cold(
+    fn open_isolating_layer_cold(
         &mut self,
         a: IsolatingLayerArgs<'_>,
         clip: &mut [f32; 4],
@@ -750,4 +752,18 @@ impl RuntimeCore {
             });
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildLayersColdCoreExt {
+    fn prepare_dissolve_cold(&mut self);
+    fn check_node_cache_cold(&mut self, i: usize, s: f32, now: f64, p_blur: f32, pinh_clips: ([f32; 4], [f32; 4]), r: [f32; 4], w: f32, h: f32, sc: f32, scale_target: Option<f32>, m: f32, effective_opacity: f32, dissolve: bool, is_flight: bool, has_own_shader: bool, has_screen_units: bool, own_turn_is_none: bool, node_turn: Option<&Turn>, vp: [f32; 4], clip: [f32; 4], active_cache_is_none: bool, skip_paint: &mut bool) -> bool;
+    fn open_rounded_clip_layers_cold(&mut self, i: usize, bounds: [f32; 4], open_cache: bool, skip_paint: bool, paint_visible_alpha: bool, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, own_round: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>);
+    fn open_cutout_layers_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, k: f32, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layer_round: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>);
+    fn open_linear_mask_layer_cold(&mut self, i: usize, bounds: [f32; 4], clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layer_round: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>);
+    fn open_motion_blur_layer_cold(&mut self, i: usize, bounds: [f32; 4], eff_scale: f32, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layer_round: &mut Option<([f32; 4], [f32; 4])>, layers: &mut Vec<(usize, usize, usize)>);
+    fn check_rounded_text_clip_cold(&self, i: usize, r: [f32; 4], r_exact: [f32; 4], sc: f32, is_flight: bool, clip: [f32; 4], mask: [f32; 4], radii: [f32; 4]) -> (bool, bool);
+    fn check_soft_fade_isolate_cold(&self, i: usize, r: [f32; 4], r_exact: [f32; 4], w: f32, h: f32, sc: f32, pmod_group: f32, next: Option<usize>, clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4]) -> (bool, bool);
+    fn emit_backdrop_effect_cold(&mut self, i: usize, effect: crate::el::effect::EffectSlot, mark: u32, bounds: [f32; 4], radii: [f32; 4], clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, s: f32, sc: f32, slot_o: f32, blur_hole: &mut Option<f32>);
+    fn open_isolating_layer_cold(&mut self, a: IsolatingLayerArgs<'_>, clip: &mut [f32; 4], fade: &mut [f32; 4], fade_origin: &mut [f32; 4], rounded: &mut Option<([f32; 4], [f32; 4])>, layer_round: &mut Option<([f32; 4], [f32; 4])>, in_cache: &mut bool, skip_paint: &mut bool, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>);
 }

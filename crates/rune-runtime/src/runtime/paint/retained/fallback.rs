@@ -1,6 +1,8 @@
 //! Seamless fallback pose application and topmost-first fail-closed `overlay_occluders`
 //! collection for [`crate::El::retained_layer`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 #[doc(hidden)] pub mod fresh_paint;
@@ -30,11 +32,11 @@ impl crate::runtime::paint::state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintRetainedFallbackCoreExt for RuntimeCore {
     /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
     /// retained layers to the presenter, and composites the active `PresentedFrame` into
     /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn finish_retained_paint_impl(&mut self) {
+    #[cold] #[inline(never)] fn finish_retained_paint_impl(&mut self) {
         if self.paint.present.is_none() || self.paint.is_snapshot() {
             return;
         }
@@ -115,7 +117,7 @@ impl RuntimeCore {
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and
     /// isolated group opacity onto standard-painted instances, surfaces, shaders, masks, hits, and
     /// `drawn` rects so falling back mid-scroll or at `opacity == 0.0` never jumps or flashes.
-    #[doc(hidden)] pub fn apply_retained_fallback(
+    fn apply_retained_fallback(
         &mut self,
         cap: OpenRetainedCapture,
         traits: LayerTraits,
@@ -599,7 +601,7 @@ impl RuntimeCore {
     /// Populates higher-z `overlay_occluders` for each eligible captured layer **topmost-first**
     /// (prioritizing `overlay_hits` popovers/portals/`.hit()` covers before normal `hits`) and
     /// sets `occluders_overflowed = true` (fail-closed) if distinct rects exceed `512`.
-    #[doc(hidden)] pub fn populate_overlay_occluders(&mut self) {
+    fn populate_overlay_occluders(&mut self) {
         let n_captures = self
             .paint
             .present
@@ -679,6 +681,13 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedFallbackCoreExt {
+    fn finish_retained_paint_impl(&mut self);
+    fn apply_retained_fallback(&mut self, cap: OpenRetainedCapture, traits: LayerTraits, reason: FallbackReason);
+    fn populate_overlay_occluders(&mut self);
 }
 
 fn retain_shifted_pairs(

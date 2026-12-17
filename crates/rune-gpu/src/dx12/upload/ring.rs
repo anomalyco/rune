@@ -409,12 +409,13 @@ impl UploadRing {
         if end > dst.size() {
             return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
+        let sync = dst.upgrade_sync()?;
         if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
             // Serialize direct host writes against other `write_buffer` calls and queue submits;
             // never hold `submit_lock` across a blocking GPU fence wait.
             let _write_guard = dst.host_write_lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let map_state = dst.map_state.lock().unwrap_or_else(|e| e.into_inner());
                 if *map_state != BufferMapState::Unmapped {
                     return Err(Dx12Error::InvalidArgument(
@@ -429,7 +430,7 @@ impl UploadRing {
                 }
                 let used = dst.last_used_serial.load(Ordering::Acquire);
                 if used > 0 {
-                    let Some(done) = dst.sync.fence.reached(device) else {
+                    let Some(done) = sync.fence.reached(device) else {
                         return Err(Dx12Error::DeviceLost(
                             "device removed during write_buffer".into(),
                         ));
@@ -438,7 +439,7 @@ impl UploadRing {
                         drop(leases);
                         drop(map_state);
                         drop(submit_guard);
-                        let _ = dst.sync.fence.wait(device, used, None)?;
+                        let _ = sync.fence.wait(device, used, None)?;
                         continue;
                     }
                 }
@@ -459,14 +460,14 @@ impl UploadRing {
             }
         }
         {
-            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            let upcoming = sync.fence.last_submitted().saturating_add(1);
             ensure_buffer_submittable(dst, upcoming)?;
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
         {
-            let _submit_guard = dst.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let upcoming = dst.sync.fence.last_submitted().saturating_add(1);
+            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let upcoming = sync.fence.last_submitted().saturating_add(1);
             ensure_buffer_submittable(dst, upcoming)?;
             self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
         }

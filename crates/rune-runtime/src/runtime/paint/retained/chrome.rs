@@ -3,6 +3,8 @@
 //! declarative vertical native scrollbars attached to retained `PoseOnly` viewports.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use rune_motion::{NodeId, Rect as MRect};
 use rune_paint::{Kind, NO_CLIP};
@@ -30,12 +32,12 @@ use crate::runtime::scroll_mode::{self, Event as ModeEvent};
     hover_strip_idx: Option<usize>,
 }
 
-impl RuntimeCore {
+impl PaintRetainedChromeCoreExt for RuntimeCore {
     /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
     /// scrollbars have painted on the first pass): if any stationary idle scrollport fails
     /// post-paint scroll-chrome certification, requests a clean same-frame ordinary paint retry
     /// rather than splicing instances back with stale auxiliary indices.
-    #[doc(hidden)] pub fn request_retry_for_uncertified_scroll_chrome(&mut self) {
+    fn request_retry_for_uncertified_scroll_chrome(&mut self) {
         if self.paint.is_snapshot() {
             return;
         }
@@ -125,7 +127,7 @@ impl RuntimeCore {
     /// Certifies or rejects fail-closed every eligible captured retained layer that owns a
     /// declarative [`ScrollChromeDriver`] right before `PresentBridge::commit_captures` runs
     /// (while `self.instances` holds the exact non-retained base stream).
-    #[doc(hidden)] pub fn certify_captured_scroll_chrome(&mut self) {
+    fn certify_captured_scroll_chrome(&mut self) {
         let n_captures = self
             .paint
             .present
@@ -200,7 +202,7 @@ impl RuntimeCore {
     /// Used both at capture open (`retained/passthrough.rs`) to skip overscan capture up front on
     /// uncertifiable bars, and at arm certification (`try_build_armed_scroll_chrome`) to keep both
     /// gates bit-for-bit aligned.
-    #[doc(hidden)] pub fn precheck_scroll_chrome_open(
+    fn precheck_scroll_chrome_open(
         &self,
         vp_idx: usize,
         driver: &dyn ScrollChromeDriver,
@@ -528,7 +530,7 @@ impl RuntimeCore {
 
     /// Commits a same-frame [`EvaluatedScrollChrome`] into `Bar`, `Scene`, `PaintKeep`,
     /// `PaintState::drawn`, and `HitState` with zero heap allocation and zero `live_pending` wake.
-    #[doc(hidden)] pub fn apply_evaluated_scroll_chrome(
+    fn apply_evaluated_scroll_chrome(
         &mut self,
         root_node: NodeId,
         chrome: &ArmedScrollChrome,
@@ -699,7 +701,7 @@ impl RuntimeCore {
     /// [`crate::present::PresentedFrame`] visible at `present_event_time_s()` right before pointer
     /// hit-testing or drag dispatch (O(1) no-op when unchanged or no retained pose chrome is active).
     #[cold] #[inline(never)]
-    #[doc(hidden)] pub fn sync_presented_scroll_chrome_for_input_impl(&mut self) {
+    fn sync_presented_scroll_chrome_for_input_impl(&mut self) {
         if self.pointer.captured() || !self.paint.has_active_retained_layers() {
             return;
         }
@@ -725,7 +727,7 @@ impl RuntimeCore {
     /// Clears `chrome_watch` on the active retained scroll root when a prepared `PoseOnly` frame
     /// is retired without settling so the next full frame re-dispatches `on_normal_scroll`.
     #[cold] #[inline(never)] #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn clear_retained_pose_chrome_watch_impl(&mut self) {
+    fn clear_retained_pose_chrome_watch_impl(&mut self) {
         let root_id = self
             .paint
             .present
@@ -740,7 +742,7 @@ impl RuntimeCore {
 
     /// Reconciles full content and scroll chrome synchronously after a prepared `PosePlan` is
     /// rejected late by the GPU bridge, ensuring zero stale suffix chrome and zero double scroll.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn reconcile_retired_pose_frame_impl(&mut self) {
+    #[cold] #[inline(never)] fn reconcile_retired_pose_frame_impl(&mut self) {
         if !self.tree.built || !self.tree.built_matches() {
             return;
         }
@@ -761,7 +763,7 @@ impl RuntimeCore {
 
     /// Retires a failed staged `PoseOnly` frame and reconciles full paint + scroll chrome so
     /// falling through to `prepare_ui` + `draw` renders authoritative content and chrome together.
-    #[cold] #[inline(never)] #[doc(hidden)] pub fn retire_and_reconcile_failed_pose_impl(
+    #[cold] #[inline(never)] fn retire_and_reconcile_failed_pose_impl(
         &mut self,
         encoded_frame_id: FrameId,
         reason: PoseRejectReason,
@@ -772,4 +774,17 @@ impl RuntimeCore {
         self.reconcile_retired_pose_frame();
     }
 
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedChromeCoreExt {
+    fn request_retry_for_uncertified_scroll_chrome(&mut self);
+    fn certify_captured_scroll_chrome(&mut self);
+    fn precheck_scroll_chrome_open(&self, vp_idx: usize, driver: &dyn ScrollChromeDriver) -> Option<(crate::present::VerticalNativeBarSnapshot, ScrollChromePrecheck)>;
+    fn try_build_armed_scroll_chrome(&self, vp_idx: usize, driver: &dyn ScrollChromeDriver, content: &RetainedLayerContent, fallback_spans: &[(NodeId, u32, u32, bool)]) -> Option<ArmedScrollChrome>;
+    fn apply_evaluated_scroll_chrome(&mut self, root_node: NodeId, chrome: &ArmedScrollChrome, eval: &EvaluatedScrollChrome, consume_scroll_mode: bool, geom_changed: bool);
+    fn sync_presented_scroll_chrome_for_input_impl(&mut self);
+    fn clear_retained_pose_chrome_watch_impl(&mut self);
+    fn reconcile_retired_pose_frame_impl(&mut self);
+    fn retire_and_reconcile_failed_pose_impl(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason);
 }

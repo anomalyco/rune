@@ -5,6 +5,8 @@
 //! without emitting GPU `Instance`s, allocating [`SnapshotFrame`] commands, running the masked
 //! `SecretInput` rebuild pass, or rasterizing into the glyph / image atlases.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
@@ -58,11 +60,11 @@ fn observe_animated_icon_state(
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
     /// Advances one frame without emitting GPU instances or snapshot commands, returning `true`
     /// whenever state, layout, animation, or visual geometry changed (or another frame is
     /// requested), including the final landing frame of exit or spring animations.
-    #[doc(hidden)] pub fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool {
+    fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
             build_gen0: u64,
@@ -103,7 +105,7 @@ impl RuntimeCore {
     /// Whether every `Pixels` handle observed during the last geometry-only pass (`step_headless`
     /// or `frame_snapshot`) still matches its recorded `(id, generation)` signature.
     #[inline]
-    #[doc(hidden)] pub fn headless_shown_pixels_current(&self) -> bool {
+    fn headless_shown_pixels_current(&self) -> bool {
         self.paint.fast.headless_pixels.iter().all(|&(idx, pid, pgen)| {
             self.tree
                 .nodes
@@ -119,7 +121,7 @@ impl RuntimeCore {
     /// Both `finish_versioned_shape_frame` and this check walk `tree.versioned_shape_nodes` in
     /// identical order, so a single monotonic cursor validates every mounted shape in `O(n)`.
     #[inline]
-    #[doc(hidden)] pub fn has_dirty_headless_shape(&self, active_only: bool) -> bool {
+    fn has_dirty_headless_shape(&self, active_only: bool) -> bool {
         let recorded = &self.paint.fast.headless_shape_revs;
         let mut cur = 0usize;
         for &i in &self.tree.versioned_shape_nodes {
@@ -149,7 +151,7 @@ impl RuntimeCore {
     /// without rasterizing into the glyph atlas.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn observe_headless_animated_icon(
+    fn observe_headless_animated_icon(
         &mut self,
         i: usize,
         ic: &crate::text::IconSource,
@@ -243,7 +245,7 @@ impl RuntimeCore {
     /// building GPU material/web-image/snapshot command lists).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
+    fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pcold_buf, r, r_exact, shape: (snaps, _, _),
             w, h, sc, o, base_opacity, m, clip, vp, pressed, press_to, cover, scale_motion,
@@ -457,4 +459,14 @@ impl RuntimeCore {
 
         border_inset
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotHeadlessStepCoreExt {
+    fn step_headless(&mut self, app: &mut dyn AppDriver, dt: f64) -> bool;
+    fn headless_shown_pixels_current(&self) -> bool;
+    fn has_dirty_headless_shape(&self, active_only: bool) -> bool;
+    fn observe_headless_animated_icon(&mut self, i: usize, ic: &crate::text::IconSource, o: f32, color: Color);
+    fn observe_headless_node_icon(&mut self, i: usize, o: f32, pinh: &Inh, pressed: f32, press_to: Option<Color>);
+    fn headless_step_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4];
 }

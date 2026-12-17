@@ -2,6 +2,8 @@
 //! planning/application (`plan_caret_pulse`, `apply_caret_pulse`), and rewind recording split
 //! from `step.rs`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::super::*;
 
 /// Maximum early-arrival tolerance when checking whether a paced loop's `loop_wake` is due.
@@ -75,12 +77,12 @@ impl CaretPulseSlot {
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleStepTickCoreExt for RuntimeCore {
     /// Whether a paced loop or animated icon wake armed at `due` is due at wall clock `wall`,
     /// allowing bounded sub-frame jitter so display-link / `ambient_fps` ticks matching the
     /// loop's cadence take the loop-only fast path instead of falling back to a full paint.
     #[inline]
-    #[doc(hidden)] pub fn loop_wake_due(&self, due: f64, wall: f64) -> bool {
+    fn loop_wake_due(&self, due: f64, wall: f64) -> bool {
         if wall >= due {
             return true;
         }
@@ -93,7 +95,7 @@ impl RuntimeCore {
     /// the last paint, and nothing else runs. False, for an ordinary frame, when anything else
     /// is due: another deadline, the app's timer, input, a commit, a changed scene.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    #[doc(hidden)] pub fn paint_cycle_tick(&mut self) -> bool {
+    fn paint_cycle_tick(&mut self) -> bool {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.cycles;
@@ -166,7 +168,7 @@ impl RuntimeCore {
         true
     }
 
-    #[doc(hidden)] pub fn plan_caret_pulse(
+    fn plan_caret_pulse(
         &self,
         wall: f64,
         has_caret_pulse: bool,
@@ -234,7 +236,7 @@ impl RuntimeCore {
         Ok(Some(CaretPulsePlan { fill: cp.fill_for(alpha) }))
     }
 
-    #[doc(hidden)] pub fn apply_caret_pulse(
+    fn apply_caret_pulse(
         &mut self,
         plan: CaretPulsePlan,
         wall: f64,
@@ -310,4 +312,14 @@ impl RuntimeCore {
         self.paint.keep.cycles.rewind_changed = changed;
         self.paint.keep.cycles.rewind_deltas = deltas;
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleStepTickCoreExt {
+    fn loop_wake_due(&self, due: f64, wall: f64) -> bool;
+    fn paint_cycle_tick(&mut self) -> bool;
+    fn plan_caret_pulse(&self, wall: f64, has_caret_pulse: bool) -> Result<Option<CaretPulsePlan>, &'static str>;
+    fn apply_caret_pulse(&mut self, plan: CaretPulsePlan, wall: f64, patched: &mut Vec<u32>);
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    fn record_cycle_rewind(&mut self);
 }

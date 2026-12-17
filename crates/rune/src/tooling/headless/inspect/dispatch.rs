@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::frame::clock::FrameClock;
 use crate::rewind::capture::{
@@ -311,7 +311,7 @@ impl HeadlessInspectBridge {
                 let idle = win.is_inspect_idle();
                 let revision = win.app.rt().commit_generation();
                 win.inspect.host.semantic.observe(win.app.rt(), &PrivacyPolicy::Strict);
-                let tree = tree_json_core(win.app.rt(), win.app.rt().clock);
+                let tree = rune_json::parse_owned(&tree_json_core(win.app.rt(), win.app.rt().clock).to_string()).unwrap_or(Value::Null);
                 reply.send_ok(json!({
                     "frame": frame, "revision": revision, "window": key, "idle": idle, "tree": tree,
                 }));
@@ -705,7 +705,7 @@ fn summarize_windows(
             matched_default = Some((key.clone(), frame));
         }
         out.push(json!({
-            "key": key,
+            "key": &key,
             "frame": frame,
             "revision": win.app.rt().commit_generation(),
             "idle": idle,

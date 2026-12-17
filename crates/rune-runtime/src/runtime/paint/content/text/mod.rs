@@ -1,5 +1,7 @@
 //! Rich text leaf painting: layout origin, glyph emission and translation-independent quad reuse.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod deco;
 #[doc(hidden)] pub mod effects;
 #[doc(hidden)] pub mod field;
@@ -54,9 +56,9 @@ use opening::Opening;
     #[doc(hidden)] pub inline_image_wake: Option<f64>,
 }
 
-impl RuntimeCore {
+impl PaintContentTextCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn paint_leaf_text(
+    fn paint_leaf_text(
         &mut self,
         i: usize,
         b: &LeafBox,
@@ -303,6 +305,11 @@ impl RuntimeCore {
         self.text.set_emit(crate::text::outline::Emit::Atlas);
         Some(text_start)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentTextCoreExt {
+    fn paint_leaf_text(&mut self, i: usize, b: &LeafBox, group: f32, text_color: Color, link_fx: links::LinkFx, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)], glyph_count: &mut usize) -> Option<usize>;
 }
 
 /// Whether `uncopied` records any 3-byte UAX #9 isolate mark (`U+2066..=U+2069`) inserted into

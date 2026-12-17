@@ -9,6 +9,9 @@ use winit::event_loop::ActiveEventLoop;
 
 use crate::frame::host_step::{create_frame_encoder, draw_ui, prepare_gpu_resources};
 use crate::frame::surface_stats::SurfaceCounts;
+use crate::overlay::runtime_hooks::shell_presenters::{
+    FileDialogPresenter, NativeMenuGuard, PopupMenuPresenter,
+};
 use crate::render::Gpu;
 use crate::runtime::{AppDriver, RuntimeCore};
 use crate::time::Instant;
@@ -30,9 +33,9 @@ pub(crate) struct InspectHostParts<'a> {
     pub(crate) key: &'a str,
     pub(crate) last_down: &'a mut (f32, f32),
     pub(crate) drag_target: &'a mut Option<(f32, f32)>,
-    pub(crate) file_dialog: &'a mut crate::file_dialog::Presenter,
-    pub(crate) popup: &'a mut crate::popup_menu::Presenter,
-    pub(crate) menus: &'a crate::native_menu::MenuGuard,
+    pub(crate) file_dialog: &'a mut dyn FileDialogPresenter,
+    pub(crate) popup: &'a mut dyn PopupMenuPresenter,
+    pub(crate) menus: &'a dyn NativeMenuGuard,
 }
 
 struct CachedTarget {

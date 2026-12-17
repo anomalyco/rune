@@ -161,9 +161,10 @@ fn perform_selection_edit_action_impl(
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
-    rune_render::layers::register_layer_isolation();
+    rune_core::render_used::mark_layer_isolation();
     crate::runtime::host_hooks::register_clipboard();
     crate::runtime::host_hooks::register_popup_menu();
+    let sp = super::paint::selection_paint();
     SELECTION_HOOK.register(SelectionHooks {
         open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
         selection_menu: RuntimeCore::selection_menu_impl,
@@ -177,7 +178,7 @@ fn register_selection_cold() {
         selection_drag: RuntimeCore::selection_drag_impl,
         edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
         fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
-        paint_selectable_text: RuntimeCore::paint_selectable_text_impl,
+        paint_selectable_text: sp.paint_selectable_text,
         apply_frozen_in_flatten: selectable::freeze::apply_frozen_in_flatten,
         apply_frozen_offscreen: selectable::freeze::apply_frozen_offscreen,
         apply_select_request: RuntimeCore::apply_select_request_impl,

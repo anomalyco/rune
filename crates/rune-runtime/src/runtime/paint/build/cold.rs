@@ -4,6 +4,8 @@
 //! Windows system-material resolution, active sticky headers, scroll-viewport rounded-clip walks,
 //! raised-ancestor layer reopening, and non-empty layer-stack drains) out of line shrinks caller
 //! stack frames and callee-saved register spills across 180 Hz `RuntimeCore::build` passes.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod sticky;
@@ -287,10 +289,10 @@ use super::*;
     true
 }
 
-impl RuntimeCore {
+impl PaintBuildColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn suppress_unresolved_anchor_cold(
+    fn suppress_unresolved_anchor_cold(
         &mut self,
         i: usize,
         parent_cold: u32,
@@ -321,7 +323,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn clamp_to_scroll_viewport_cold(
+    fn clamp_to_scroll_viewport_cold(
         &self,
         node_idx: usize,
         mut mask: [f32; 4],
@@ -367,7 +369,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn reopen_raised_layers(
+    fn reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
         stop_at: Option<usize>,
@@ -485,7 +487,7 @@ impl RuntimeCore {
     }
 
     #[inline(never)]
-    #[doc(hidden)] pub fn close_layers_slow(
+    fn close_layers_slow(
         &mut self,
         to_parent: Option<Option<usize>>,
         layers: &mut Vec<(usize, usize, usize)>,
@@ -539,4 +541,12 @@ impl RuntimeCore {
             Some(node_parent) => self.paint.close_layers_to_parent(&mut sink, node_parent),
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildColdCoreExt {
+    fn suppress_unresolved_anchor_cold(&mut self, i: usize, parent_cold: u32, pinh: Inh, pcold_buf: Option<InhCold>);
+    fn clamp_to_scroll_viewport_cold(&self, node_idx: usize, mask: [f32; 4], snap_disabled: bool, s: f32) -> [f32; 4];
+    fn reopen_raised_layers(&mut self, node_parent: Option<usize>, stop_at: Option<usize>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold: &mut InhCold, layers: &mut Vec<(usize, usize, usize)>, s: f32);
+    fn close_layers_slow(&mut self, to_parent: Option<Option<usize>>, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize);
 }

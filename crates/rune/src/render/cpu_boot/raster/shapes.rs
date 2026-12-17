@@ -9,8 +9,7 @@
 use super::Painter;
 use super::segments::row_segments;
 use super::super::shade::Clip;
-use crate::render::instance::shader_consts;
-use crate::render::{Instance, Kind};
+use rune_paint::{Instance, Kind, shader_consts};
 
 #[inline]
 fn empty_interval(lo: f64, hi: f64) -> bool {

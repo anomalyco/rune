@@ -2,11 +2,13 @@
 //! read-only selectable text marks/selection.
 
 #![cfg_attr(not(feature = "text-edit"), allow(dead_code))]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn field_shown_bytes(flow: crate::text::TextFlow<'_>, shown: [f32; 2], origin_y: f32, tk: f32) -> Option<(usize, usize)> {
+impl PaintContentTextFieldCoreExt for RuntimeCore {
+    fn field_shown_bytes(flow: crate::text::TextFlow<'_>, shown: [f32; 2], origin_y: f32, tk: f32) -> Option<(usize, usize)> {
         // The bytes of the paragraphs the clip shows, which a long draft's selection and
         // spelling marks are drawn in; the newline after the last one included.
         let (top, bottom) = if tk > 1e-4 { ((shown[0] - origin_y) / tk, (shown[1] - origin_y) / tk) } else { (f32::NEG_INFINITY, f32::INFINITY) };
@@ -19,13 +21,13 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn field_departing(&self, i: usize, now: f64) -> bool {
+    fn field_departing(&self, i: usize, now: f64) -> bool {
         let n = &self.tree.nodes[i];
         self.motion.flights().iter().any(|f| f.departs(&n.path, n.key.as_deref()) && f.alphas(f.destination, now, self.reduced_motion).0 > 0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn placeholder_x_and_clip(
+    fn placeholder_x_and_clip(
         spec_align: Align, own: bool, node_flow: crate::el::Flow, pl_flow: crate::el::Flow, wrapped: bool,
         pl_indent: f32, pl_w: f32, ins: [f32; 4], x0: f32, x1: f32, off_x: f32, single_line: bool, clip: [f32; 4],
     ) -> (f32, [f32; 4]) {
@@ -58,7 +60,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn caret_rect_for_flow(
+    fn caret_rect_for_flow(
         flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: crate::text::Affinity,
         style: Option<crate::CaretStyle>, origin: [f32; 2], r0: f32, tk: f32, s: f32, gliding: bool,
     ) -> [f32; 4] {
@@ -73,7 +75,7 @@ impl RuntimeCore {
     /// `emit_range(flow, highlight, sa, sb)` for each visible selection range and pushing secondary
     /// carets into `extra_carets`. Zero heap allocations.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn collect_field_selections_and_carets(
+    fn collect_field_selections_and_carets(
         n: &Node, shown_bytes: Option<(usize, usize)>, origin: [f32; 2], r0: f32, tk: f32, s: f32,
         gliding: bool, window_focused: bool, input_caret: Option<[f32; 4]>,
         active_caret: &mut Option<[f32; 4]>, extra_carets: &mut Vec<[f32; 4]>,
@@ -119,7 +121,7 @@ impl RuntimeCore {
     /// Whether display byte `cbyte` falls inside primary selection `(a, b)` or any non-empty
     /// secondary (multi-caret) selection of `n`. Zero heap allocations.
     #[inline]
-    #[doc(hidden)] pub fn byte_in_selected_ink(n: &Node, (a, b): (usize, usize), cbyte: usize) -> bool {
+    fn byte_in_selected_ink(n: &Node, (a, b): (usize, usize), cbyte: usize) -> bool {
         if (a..b).contains(&cbyte) {
             return true;
         }
@@ -136,7 +138,7 @@ impl RuntimeCore {
             })
     }
 
-    #[doc(hidden)] pub fn field_misspelled_ranges(
+    fn field_misspelled_ranges(
         &mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>,
     ) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)> {
         let (shown_a, shown_b) = shown_bytes?;
@@ -187,11 +189,11 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn caret_rect_in_clip(rect: [f32; 4], clip: [f32; 4]) -> bool {
+    fn caret_rect_in_clip(rect: [f32; 4], clip: [f32; 4]) -> bool {
         rect[2] > 0.0 && rect[3] > 0.0 && rect[0] + rect[2] > clip[0] && rect[0] < clip[2] && rect[1] + rect[3] > clip[1] && rect[1] < clip[3]
     }
 
-    #[doc(hidden)] pub fn resolve_caret_paint_in_clip(
+    fn resolve_caret_paint_in_clip(
         &mut self,
         i: usize,
         color: Color,
@@ -226,7 +228,7 @@ impl RuntimeCore {
         Some((c, blink_alpha, style))
     }
 
-    #[doc(hidden)] pub fn resolve_caret_paint(&mut self, i: usize, color: Color, clip: [f32; 4], caret: Option<[f32; 4]>) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
+    fn resolve_caret_paint(&mut self, i: usize, color: Color, clip: [f32; 4], caret: Option<[f32; 4]>) -> Option<(Color, f32, Option<crate::CaretStyle>)> {
         if caret.is_none() && self.paint.extra_carets_scratch.is_empty() { return None; }
         let any_in_clip = caret.is_some_and(|r| Self::caret_rect_in_clip(r, clip))
             || self.paint.extra_carets_scratch.iter().copied().any(|r| Self::caret_rect_in_clip(r, clip));
@@ -236,7 +238,7 @@ impl RuntimeCore {
         res
     }
 
-    #[doc(hidden)] pub fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf) {
+    fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf) {
         self.paint.extra_carets_scratch.clear();
         let TextLeaf {
             i, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, ins, x0, x1, y0, y1, origin, rest_origin, glide, off, clip, fade, shown, input_caret, ..
@@ -433,7 +435,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn paint_selectable_text_impl(
+    fn paint_selectable_text_impl(
         &mut self,
         leaf: &mut TextLeaf,
         sel_ranges: &[(usize, usize, usize)],
@@ -545,7 +547,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn paint_text_carets(&mut self, leaf: &TextLeaf) {
+    fn paint_text_carets(&mut self, leaf: &TextLeaf) {
         self.paint_highlight_carets(leaf);
         let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
@@ -664,4 +666,23 @@ impl RuntimeCore {
             invalidated_keep: false,
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentTextFieldCoreExt {
+    fn field_shown_bytes(flow: crate::text::TextFlow<'_>, shown: [f32; 2], origin_y: f32, tk: f32) -> Option<(usize, usize)>;
+    fn field_departing(&self, i: usize, now: f64) -> bool;
+    fn placeholder_x_and_clip(spec_align: Align, own: bool, node_flow: crate::el::Flow, pl_flow: crate::el::Flow, wrapped: bool, pl_indent: f32, pl_w: f32, ins: [f32; 4], x0: f32, x1: f32, off_x: f32, single_line: bool, clip: [f32; 4]) -> (f32, [f32; 4]);
+    fn caret_rect_for_flow(flow: crate::text::TextFlow<'_>, spec: &crate::el::TextSpec, byte: usize, affinity: crate::text::Affinity, style: Option<crate::CaretStyle>, origin: [f32; 2], r0: f32, tk: f32, s: f32, gliding: bool) -> [f32; 4];
+    fn collect_field_selections_and_carets(n: &Node, shown_bytes: Option<(usize, usize)>, origin: [f32; 2], r0: f32, tk: f32, s: f32, gliding: bool, window_focused: bool, input_caret: Option<[f32; 4]>, active_caret: &mut Option<[f32; 4]>, extra_carets: &mut Vec<[f32; 4]>, emit_range: impl FnMut(crate::text::TextFlow<'_>, Color, usize, usize)) -> Option<(usize, usize, Color)>;
+    fn byte_in_selected_ink(n: &Node, arg0: (usize, usize), cbyte: usize) -> bool;
+    fn field_misspelled_ranges(&mut self, i: usize, read_only: bool, departing: bool, shown_bytes: Option<(usize, usize)>) -> Option<(std::rc::Rc<[(usize, usize)]>, Option<usize>, usize, usize)>;
+    fn caret_rect_in_clip(rect: [f32; 4], clip: [f32; 4]) -> bool;
+    fn resolve_caret_paint_in_clip(&mut self, i: usize, color: Color) -> Option<(Color, f32, Option<crate::CaretStyle>)>;
+    fn resolve_caret_paint(&mut self, i: usize, color: Color, clip: [f32; 4], caret: Option<[f32; 4]>) -> Option<(Color, f32, Option<crate::CaretStyle>)>;
+    fn paint_text_field_impl(&mut self, leaf: &mut TextLeaf);
+    fn paint_selectable_text_impl(&mut self, leaf: &mut TextLeaf, sel_ranges: &[(usize, usize, usize)], mark_ranges: &[(usize, usize, usize)]);
+    fn paint_highlight_carets(&mut self, leaf: &TextLeaf);
+    fn paint_text_carets(&mut self, leaf: &TextLeaf);
+    fn maybe_record_caret_pulse_slot(&mut self, i: usize, inst_range: std::ops::Range<usize>, target: crate::runtime::selection::blink::CaretFingerprint, mode: crate::runtime::paint::keep::cycle::CaretSlotMode, ink: Color, opacity: f32, srgb: bool);
 }

@@ -3401,6 +3401,8 @@ pub mod scroll {
         pub use rune_runtime::runtime::scroll::edge::*;
         #[path = "scroll/edge/beside_tests.rs"]
         mod beside_tests;
+        #[path = "scroll/edge_sticky_paint_tests.rs"]
+        mod sticky_paint_tests;
     }
     #[doc(hidden)]
     #[path = "."]

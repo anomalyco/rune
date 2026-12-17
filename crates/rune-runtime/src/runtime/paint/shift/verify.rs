@@ -1,5 +1,7 @@
 //! Compare a freshly painted subtree with the scroll-shifted copy of its previous frame.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::reclip::{near_coord, near_rect};
 use crate::runtime::paint::retained::keep::prev_paint_slices;

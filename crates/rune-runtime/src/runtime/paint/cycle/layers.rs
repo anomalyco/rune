@@ -2,6 +2,8 @@
 //! `finish_cycle_layer`, `RuntimeCore::maybe_open_cycle_layer`) and un-isolated leaf cycle
 //! recording (`RuntimeCore::maybe_record_leaf_cycle`) split from `cycle.rs`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Whether `base_a` stays strictly on one side of the `0.0005` primitive alpha cull across
@@ -200,11 +202,11 @@ impl paint_state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleLayersCoreExt for RuntimeCore {
     /// Records an open `KIND_LAYER` for an isolated `OpacityCycle` node so `end_paint_layer` can
     /// turn it into a cycle slot (either open layer or folded single primitive) once its subtree
     /// completes.
-    #[doc(hidden)] pub fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
+    fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
             self.maybe_open_track_layer(&info);
@@ -239,7 +241,7 @@ impl RuntimeCore {
     /// static icon, border, dashed border, pixels, or empty leaf) for `loop_step`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
+    fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo) {
         let n = &self.tree.nodes[info.node];
         let Some(rune_motion::LoopKind::OpacityCycle(curve)) = n.looping.as_ref().map(|l| l.kind) else {
             self.maybe_record_leaf_track(&info);
@@ -291,4 +293,10 @@ impl RuntimeCore {
             has_rewind_target, rewind_exact,
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleLayersCoreExt {
+    fn maybe_open_cycle_layer(&mut self, info: CycleLayerOpen);
+    fn maybe_record_leaf_cycle(&mut self, info: LeafCycleInfo);
 }

@@ -10,6 +10,8 @@
 //! `ElementShaderDraw::layer_instance`. Any ineligible node cleanly falls back to a
 //! `PaintKeep`-enabled `self.build()`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod splice;
 
 use super::*;
@@ -420,11 +422,11 @@ impl Default for ShapeEmitArgs {
     }
 }
 
-impl RuntimeCore {
+impl PaintContentShapePatchCoreExt for RuntimeCore {
     /// Finalizes a `VersionedShapeSlot` for node `i` after `finish_node_paint` computes its
     /// post-processing parameters (`eff_brightness`, `fade`, `rounded`, `mark`).
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn finish_versioned_shape_slot(
+    fn finish_versioned_shape_slot(
         &mut self,
         i: usize,
         eff_brightness: f32,
@@ -501,7 +503,7 @@ impl RuntimeCore {
     /// Drops cached slots and per-window painted revisions for unmounted or non-versioned nodes at
     /// end of paint in O(N) time.
     #[inline]
-    #[doc(hidden)] pub fn prune_versioned_shape_slots(&mut self) {
+    fn prune_versioned_shape_slots(&mut self) {
         if self.paint.fast.shape_slots.is_empty() && self.paint.fast.painted_revs.is_empty() { return; }
         self.prune_versioned_shape_slots_cold();
     }
@@ -528,11 +530,11 @@ impl RuntimeCore {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn last_repaint_spliced(&self) -> bool {
+    fn last_repaint_spliced(&self) -> bool {
         self.paint.fast.last_repaint_spliced
     }
 
-    #[doc(hidden)] pub fn splice_frame_preconditions(&self) -> bool {
+    fn splice_frame_preconditions(&self) -> bool {
         self.paint.fast.can_reuse_keep_same_frame()
             && self.quiet_splice_frame_preconditions()
             && !self.paint.fast.had_painted_loop
@@ -546,7 +548,7 @@ impl RuntimeCore {
     /// frame in a normal `Live` build) when every spliced leaf is zero-shift (`delta == 0`) and
     /// disjoint from `CyclePaint` slots; shifting (`delta != 0`) splices still require storage
     /// order and no lifted or looping passes inside `splice.rs`.
-    #[doc(hidden)] pub fn quiet_splice_frame_preconditions(&self) -> bool {
+    fn quiet_splice_frame_preconditions(&self) -> bool {
         self.loop_shape_splice_preconditions()
     }
 
@@ -572,7 +574,7 @@ impl RuntimeCore {
     /// leaf under the current `PassiveShapeMode` without mutating `self.instances`, `marks`,
     /// `painted_revs`, or `PaintKeep`. Returns `Err("versioned shape changed")` on any length
     /// change, cached/culled/wrapped/conflicting shape, or failed precondition.
-    #[doc(hidden)] pub fn plan_loop_shape_splices_impl(
+    fn plan_loop_shape_splices_impl(
         &mut self,
     ) -> Result<LoopShapePlan, &'static str> {
         if !self.tree.has_versioned_shapes() || !self.loop_shape_splice_preconditions() {
@@ -725,7 +727,7 @@ impl RuntimeCore {
 
     /// Writes planned same-length shape splices into `predicted` for `RUNE_LOOP_CHECK=1` and
     /// restores the reusable scratch buffer without mutating runtime state or builder caches.
-    #[doc(hidden)] pub fn predict_loop_shape_splices_impl(
+    fn predict_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
         predicted: &mut [Instance],
@@ -744,7 +746,7 @@ impl RuntimeCore {
     /// publishes staged shapes into `ShapeBuilder`, records spliced ranges on `CyclePaint` so a
     /// missed drawable never desyncs `held` while keeping `held_paint` valid for `arm_loop_inline`,
     /// and restores the reusable scratch buffer.
-    #[doc(hidden)] pub fn apply_loop_shape_splices_impl(
+    fn apply_loop_shape_splices_impl(
         &mut self,
         mut plan: LoopShapePlan,
     ) {
@@ -788,6 +790,21 @@ impl RuntimeCore {
             if !self.frame.live.visible() { self.frame.live.set(); }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentShapePatchCoreExt {
+    fn finish_versioned_shape_slot(&mut self, i: usize, eff_brightness: f32, eff_color_matrix: Option<crate::color_matrix::ColorMatrix>, fade: [f32; 4], fade_origin: [f32; 4], clip: [f32; 4], rounded: Option<[f32; 4]>, layer_round: Option<([f32; 4], [f32; 4])>, mark: u32, isolate: bool, own_faded: bool, in_open_layer: bool);
+    fn prune_versioned_shape_slots(&mut self);
+    fn prune_versioned_shape_slots_cold(&mut self);
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn last_repaint_spliced(&self) -> bool;
+    fn splice_frame_preconditions(&self) -> bool;
+    fn quiet_splice_frame_preconditions(&self) -> bool;
+    fn loop_shape_splice_preconditions(&self) -> bool;
+    fn plan_loop_shape_splices_impl(&mut self) -> Result<LoopShapePlan, &'static str>;
+    fn predict_loop_shape_splices_impl(&mut self, plan: LoopShapePlan, predicted: &mut [Instance]);
+    fn apply_loop_shape_splices_impl(&mut self, plan: LoopShapePlan);
 }
 
 struct LoopShapePatch {

@@ -7,6 +7,8 @@
 //! [`PaintTextRun`]s strictly from a constant-length masked bullet layout (never the revealed
 //! plaintext layout or password length), using uncached `Keep::Secret` shaping.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::{RunDeco, emit_layout_runs};
 use super::super::super::*;
 
@@ -67,10 +69,10 @@ fn masked_single_line_offset(
     sign * scroll.min(left).clamp(0.0, (max_right - visible).max(0.0))
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
     /// Shapes an uncached (`Keep::Secret`) constant-length bullet-mask Parley layout for an
     /// unmasked secure node during [`Runtime::frame_snapshot`].
-    #[doc(hidden)] pub fn build_masked_snapshot_layout(
+    fn build_masked_snapshot_layout(
         &mut self,
         i: usize,
         s: f32,
@@ -119,7 +121,7 @@ impl RuntimeCore {
 
     /// Computes single-line horizontal scroll & overflow strictly from `masked` (never from the
     /// revealed plaintext layout or secret length).
-    #[doc(hidden)] pub fn masked_single_scroll(
+    fn masked_single_scroll(
         &self,
         i: usize,
         masked: &MaskedSnapshotLayout,
@@ -139,7 +141,7 @@ impl RuntimeCore {
     /// hidden secure field strictly from its left content origin `x0` and constant-mask layout
     /// width with `single_line_scroll = 0.0` (zero dependence on actual bullet count, auto-sized
     /// field width, or variable horizontal scroll).
-    #[doc(hidden)] pub fn hidden_secure_caret_anchor(
+    fn hidden_secure_caret_anchor(
         &mut self,
         i: usize,
         x0: f32,
@@ -167,7 +169,7 @@ impl RuntimeCore {
     }
 
     /// Computes horizontal truncation clip strictly from `masked` (never inspecting revealed width).
-    #[doc(hidden)] pub fn masked_trunc_clip(
+    fn masked_trunc_clip(
         &self,
         i: usize,
         masked: &MaskedSnapshotLayout,
@@ -182,7 +184,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_redacted_text_runs(
+    fn snapshot_redacted_text_runs(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -233,4 +235,13 @@ impl RuntimeCore {
             );
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotTextRedactedCoreExt {
+    fn build_masked_snapshot_layout(&mut self, i: usize, s: f32) -> Option<MaskedSnapshotLayout>;
+    fn masked_single_scroll(&self, i: usize, masked: &MaskedSnapshotLayout, x0: f32, x1: f32, s: f32, tk: f32) -> Option<(f32, bool)>;
+    fn hidden_secure_caret_anchor(&mut self, i: usize, x0: f32, s: f32, inv_s: f32, tk: f32) -> Option<(Option<usize>, Option<usize>, Option<f32>)>;
+    fn masked_trunc_clip(&self, i: usize, masked: &MaskedSnapshotLayout, x0: f32, x1: f32, tk: f32, clip: [f32; 4]) -> Option<[f32; 4]>;
+    fn snapshot_redacted_text_runs(&mut self, i: usize, key: &Option<Arc<str>>, masked: &MaskedSnapshotLayout, rest_origin: [f32; 2], glide: [f32; 2], inv_s: f32, tk: f32, o: f32, color: Color, clip: [f32; 4], base_style: crate::TextStyle, base_family: &Arc<str>);
 }

@@ -1,5 +1,7 @@
 //! Rich text block/line fills, span decorations, pills, inline icons/images and highlights.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::{IconPaint, *};
 
 /// Destination rect (device px) for an inline or pill image of native size `size` fitted inside
@@ -94,9 +96,9 @@ fn place_inline_image(
     inst
 }
 
-impl RuntimeCore {
+impl PaintContentTextDecoCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool {
+    fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool {
         !spec.cold.rings.is_empty()
             || spec.cold.highlights.iter().any(|h| h.ring.is_some())
             || spec.cold.pills.iter().any(|p| p.ring.is_some())
@@ -104,7 +106,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn deco_sort_key(d: &PaintedDeco) -> u8 {
+    fn deco_sort_key(d: &PaintedDeco) -> u8 {
         if d.is_line() { 2 } else { u8::from(d.ring.is_some()) }
     }
 
@@ -114,7 +116,7 @@ impl RuntimeCore {
     /// on live paint incurs zero allocations. Returns `false` when node `i` has no laid-out text.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
-    #[doc(hidden)] pub fn collect_text_decorations(
+    fn collect_text_decorations(
         &mut self, i: usize, s: f32, color: Color, base_d_origin: [f32; 2],
         rows: &std::ops::Range<f32>, link_fx: &links::LinkFx,
         mut meta: Option<&mut Vec<(&'static str, Option<crate::DecorationStyle>)>>,
@@ -398,7 +400,7 @@ impl RuntimeCore {
         }
         true
     }
-    #[doc(hidden)] pub fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
+    fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf) {
         let &TextLeaf {
             i, s, srgb, o, color, tk, raster, scale_motion, x0, x1, rest_origin, still_origin, glide, clip, fade, ..
         } = leaf;
@@ -422,7 +424,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn prepare_text_decorations(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: bool) -> Option<[f32; 2]> {
+    fn prepare_text_decorations(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: bool) -> Option<[f32; 2]> {
         let TextLeaf { i, s, color, tk, raster, scale_motion, rest_origin: base_rest, glide, .. } = *leaf;
         // Decorations at `raster != 1.0` (inside a still zoomed ancestor) scale from `[0, 0]`
         // as before; at `raster == 1.0`, `still_origin` matches `Still && tk == 1.0` on landing.
@@ -480,7 +482,7 @@ impl RuntimeCore {
         Some(base_d_origin)
     }
 
-    #[doc(hidden)] pub fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, base_d_origin: [f32; 2], opening: Option<&Opening>) {
+    fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, base_d_origin: [f32; 2], opening: Option<&Opening>) {
         let TextLeaf {
             i, s, srgb, now, o, color, tk, raster, resting_image, rest_origin: base_rest, glide, clip, fade, shown, shown_x, ..
         } = *leaf;
@@ -603,4 +605,14 @@ impl RuntimeCore {
         self.paint.bare_all_scratch.clear();
         leaf.inline_image_wake = inline_image_wake;
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentTextDecoCoreExt {
+    fn deco_needs_sort(spec: &crate::el::TextSpec) -> bool;
+    fn deco_sort_key(d: &PaintedDeco) -> u8;
+    fn collect_text_decorations(&mut self, i: usize, s: f32, color: Color, base_d_origin: [f32; 2], rows: &std::ops::Range<f32>, link_fx: &links::LinkFx, meta: Option<&mut Vec<(&'static str, Option<crate::DecorationStyle>)>>) -> bool;
+    fn paint_block_and_line_fills(&mut self, leaf: &TextLeaf);
+    fn prepare_text_decorations(&mut self, leaf: &TextLeaf, link_fx: &links::LinkFx, opening: bool) -> Option<[f32; 2]>;
+    fn paint_text_decorations(&mut self, leaf: &mut TextLeaf, base_d_origin: [f32; 2], opening: Option<&Opening>);
 }

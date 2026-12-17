@@ -414,22 +414,41 @@ fn adversarial_one_bit_deltas_sparse_ids_and_canonical_json_encoding() {
     let bytes = encode_runecap(&mut cap, budget).expect("adversarial encode");
     assert!(bytes.len() <= budget);
     assert_eq!(cap.frame_intervals.len(), 64);
+    fn sort_object_keys(value: &mut rune_json::Value) {
+        match value {
+            rune_json::Value::Array(items) => {
+                for item in items {
+                    sort_object_keys(item);
+                }
+            }
+            rune_json::Value::Object(entries) => {
+                entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+                for (_, val) in entries {
+                    sort_object_keys(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
     let payload = &bytes[RUNECAP_HEADER_LEN..];
-    let reparsed: serde_json::Value = serde_json::from_slice(payload).expect("valid json");
-    let canonical = serde_json::to_vec(&reparsed).expect("canonical serde_json");
+    let payload_str = core::str::from_utf8(payload).expect("valid utf-8");
+    let mut reparsed = rune_json::parse_owned(payload_str).expect("valid json");
+    sort_object_keys(&mut reparsed);
+    let canonical = rune_json::to_vec(&reparsed).expect("canonical rune_json");
     assert_eq!(
         payload,
         canonical.as_slice(),
-        "direct streaming JSON must match canonical sorted serde_json byte-for-byte"
+        "direct streaming JSON must match canonical sorted rune_json byte-for-byte"
     );
     assert_eq!(decode_runecap(&bytes).expect("decode"), cap);
 
-    // Non-finite float serializes identically to serde_json::json! (as JSON null).
+    // Non-finite float serializes as JSON null (matching `rune_json::Value` Display).
     let mut non_finite = synthetic_capture(1, 0, 0, 0);
     non_finite.identity.device_scale = f32::NAN;
     let nf_bytes = encode_runecap(&mut non_finite, DEFAULT_CAPTURE_MAX_BYTES).expect("nan encode");
-    let nf_val: serde_json::Value =
-        serde_json::from_slice(&nf_bytes[RUNECAP_HEADER_LEN..]).expect("nan valid json");
+    let nf_str = core::str::from_utf8(&nf_bytes[RUNECAP_HEADER_LEN..]).expect("nan valid utf-8");
+    let nf_val = rune_json::parse_owned(nf_str).expect("nan valid json");
     assert!(nf_val["identity"]["deviceScale"].is_null());
 }
 

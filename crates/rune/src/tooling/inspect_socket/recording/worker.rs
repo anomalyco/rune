@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 
 use super::{MAX_RECORD_FRAME_PIXELS, RECORD_QUEUE_DEPTH, RecordConfig};
 use crate::frame::capture::FramePixels;
@@ -198,7 +198,7 @@ impl LiveRecorder {
             }
         };
         if let Some((reply, msg)) = early_err {
-            reply.send_err(ERR_RECORDING, msg, Some(json!({ "window": self.window })));
+            reply.send_err(ERR_RECORDING, msg, Some(json!({ "window": &self.window })));
         }
     }
 

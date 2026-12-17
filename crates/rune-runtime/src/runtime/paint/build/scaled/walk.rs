@@ -2,6 +2,8 @@
 //! `RuntimeCore::paint_at_scale`, `RuntimeCore::paint_rect_at_scale`, and
 //! `RuntimeCore::paint_subtree_at_scale`.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::super::subtree::WalkOrder;
 use super::{IsolatedScaleMode, WalkScope};
 use super::super::*;
@@ -137,8 +139,8 @@ struct IsolatedNode<'a> {
     has_children: bool,
 }
 
-impl RuntimeCore {
-    #[doc(hidden)] pub fn paint_isolated_nodes(
+impl PaintBuildScaledWalkCoreExt for RuntimeCore {
+    fn paint_isolated_nodes(
         &mut self,
         order: WalkOrder<'_>,
         mode: IsolatedScaleMode,
@@ -523,6 +525,12 @@ impl RuntimeCore {
         }
         Ok((target.origin_px, target.size))
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScaledWalkCoreExt {
+    fn paint_isolated_nodes(&mut self, order: WalkOrder<'_>, mode: IsolatedScaleMode, scope: WalkScope<'_>, write_drawn: bool) -> Result<([f32; 2], (u32, u32)), String>;
+    fn paint_isolated_nodes_inner(&mut self, pass: &mut PaintPass, order: WalkOrder<'_>, scope: WalkScope<'_>) -> Result<([f32; 2], (u32, u32)), String>;
 }
 
 /// Builds an error message off the validation fast path.

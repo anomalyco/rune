@@ -408,9 +408,9 @@ impl ShaderTexts {
     }
 }
 
-/// Checks all Windows DX12 precompiled shader groups (`dxbc_hash.rs`, `dxbc_pinned_hash.rs`, and
-/// every standalone, paired, and inline pass in `pass_dxbc_hash.rs`) and returns the
-/// `#[cfg(target_os = "windows")]` constant declarations for `$OUT_DIR/uber_wgsl.rs`.
+/// Checks all Windows DX12 precompiled shader groups (`dxbc_hash.rs`, `dxbc_pinned_hash.rs`,
+/// core passes in `pass_dxbc_hash.rs`, and FX passes in `fx_pass_dxbc_hash.rs`) and returns the
+/// `#[cfg(target_os = "windows")]` constant declarations for `uber_wgsl_gen.rs.inc`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn check_dxbc(
     root: &Path,
@@ -467,16 +467,19 @@ pub(crate) fn check_dxbc(
         "#[cfg(target_os = \"windows\")]\npub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n"
     ));
 
-    // 3. All passes in `src/uber/pass_dxbc_hash.rs`.
-    let pass_hashes = read_lf(root, "src/uber/pass_dxbc_hash.rs", on_path);
+    // 3. Core passes in `src/uber/pass_dxbc_hash.rs` and FX passes in `src/uber/fx_pass_dxbc_hash.rs`.
+    // Keep declaration emission order identical so `uber_wgsl_gen.rs.inc` stays byte-for-byte unchanged.
+    let core_pass_hashes = read_lf(root, "src/uber/pass_dxbc_hash.rs", on_path);
+    let fx_pass_hashes = read_lf(root, "src/uber/fx_pass_dxbc_hash.rs", on_path);
 
-    // 3a. Standalone passes: ALPHA, LAYER_BLUR, BACKDROP_BLUR, BACKDROP_COMPOSITE.
+    // 3a. Standalone passes: ALPHA (core), LAYER_BLUR / BACKDROP_BLUR / BACKDROP_COMPOSITE (FX).
     let alpha_h = blake3_hex(wgsl.surface_alpha.as_bytes());
     let layer_blur_h = blake3_hex(wgsl.layer_blur.as_bytes());
     let backdrop_blur_h = blake3_hex(wgsl.backdrop_blur.as_bytes());
     let backdrop_comp_h = blake3_hex(format!("{}\n{}", wgsl.clip, wgsl.backdrop_composite).as_bytes());
-    let mut stale_standalone = Vec::new();
-    let mut collect_blobs = |name: &'static str, const_name: &str, wgsl_hash: &str, blobs: &[&str]| -> Vec<String> {
+    let mut stale_core_standalone = Vec::new();
+    let mut stale_fx_standalone = Vec::new();
+    let mut collect_blobs = |name: &'static str, hash_file: &str, const_name: &str, wgsl_hash: &str, blobs: &[&str], stale: &mut Vec<&'static str>| -> Vec<String> {
         let mut exprs = Vec::with_capacity(blobs.len());
         let mut all_present = true;
         for blob in blobs {
@@ -484,22 +487,22 @@ pub(crate) fn check_dxbc(
             all_present &= ok;
             exprs.push(expr);
         }
-        if !all_present || recorded_in(&pass_hashes, const_name) != wgsl_hash {
-            stale_standalone.push(name);
+        if !all_present || recorded_in(hash_file, const_name) != wgsl_hash {
+            stale.push(name);
         }
         exprs
     };
-    let alpha_exprs = collect_blobs("alpha", "ALPHA_DXBC_WGSL_BLAKE3", &alpha_h, &["shaders/dxbc/alpha.vs.dxbc", "shaders/dxbc/alpha.fs.dxbc"]);
-    let lblur_exprs = collect_blobs("layer_blur", "LAYER_BLUR_DXBC_WGSL_BLAKE3", &layer_blur_h, &[
+    let alpha_exprs = collect_blobs("alpha", &core_pass_hashes, "ALPHA_DXBC_WGSL_BLAKE3", &alpha_h, &["shaders/dxbc/alpha.vs.dxbc", "shaders/dxbc/alpha.fs.dxbc"], &mut stale_core_standalone);
+    let lblur_exprs = collect_blobs("layer_blur", &fx_pass_hashes, "LAYER_BLUR_DXBC_WGSL_BLAKE3", &layer_blur_h, &[
         "shaders/dxbc/layer_blur.vs.dxbc", "shaders/dxbc/layer_blur.fs0.dxbc", "shaders/dxbc/layer_blur.fs1.dxbc",
         "shaders/dxbc/layer_blur.fs2.dxbc", "shaders/dxbc/layer_blur.fs3.dxbc", "shaders/dxbc/layer_blur.fs4.dxbc",
-    ]);
-    let bblur_exprs = collect_blobs("backdrop_blur", "BACKDROP_BLUR_DXBC_WGSL_BLAKE3", &backdrop_blur_h, &[
+    ], &mut stale_fx_standalone);
+    let bblur_exprs = collect_blobs("backdrop_blur", &fx_pass_hashes, "BACKDROP_BLUR_DXBC_WGSL_BLAKE3", &backdrop_blur_h, &[
         "shaders/dxbc/backdrop_blur.vs.dxbc", "shaders/dxbc/backdrop_blur.fs_down.dxbc", "shaders/dxbc/backdrop_blur.fs_up.dxbc",
-    ]);
-    let bcomp_exprs = collect_blobs("backdrop_composite", "BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3", &backdrop_comp_h, &[
+    ], &mut stale_fx_standalone);
+    let bcomp_exprs = collect_blobs("backdrop_composite", &fx_pass_hashes, "BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3", &backdrop_comp_h, &[
         "shaders/dxbc/backdrop_composite.vs.dxbc", "shaders/dxbc/backdrop_composite.fs.dxbc",
-    ]);
+    ], &mut stale_fx_standalone);
     decls.push_str(&format!(
         "#[cfg(target_os = \"windows\")]\npub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [{}, {}];\n\
          #[cfg(target_os = \"windows\")]\npub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = {};\n\
@@ -509,35 +512,42 @@ pub(crate) fn check_dxbc(
         alpha_exprs[0], alpha_exprs[1], lblur_exprs[0], lblur_exprs[1..].join(", "),
         bblur_exprs.join(", "), bcomp_exprs.join(", ")
     ));
-    if !stale_standalone.is_empty() {
-        report.messages.push(format!(
-            "The precompiled DX12 standalone passes {stale_standalone:?} are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
-        ));
+    for (label, hash_rel, stale) in [
+        ("core ", "src/uber/pass_dxbc_hash.rs", &stale_core_standalone),
+        ("FX ", "src/uber/fx_pass_dxbc_hash.rs", &stale_fx_standalone),
+    ] {
+        if !stale.is_empty() {
+            report.messages.push(format!(
+                "The precompiled DX12 {label}standalone passes {stale:?} are missing or stale against {hash_rel}, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+            ));
+        }
     }
 
     // 3b. Paired passes (file-backed WGSL + VS/FS DXBC + ABI hash).
-    let compact_abi = recorded_u64_in(&pass_hashes, "GLYPH_COMPACT_DXBC_ABI_FNV64");
-    let pass_abi_ok = |ident: &str, shared_abi: Option<u64>| {
+    let compact_abi = recorded_u64_in(&core_pass_hashes, "GLYPH_COMPACT_DXBC_ABI_FNV64");
+    let pass_abi_ok = |hash_file: &str, ident: &str, shared_abi: Option<u64>| {
         let name = format!("{ident}_DXBC_ABI_FNV64");
         let exp = expected_abi_for(expected_abis, &name).or(shared_abi);
-        abi_matches(&pass_hashes, &name, exp)
+        abi_matches(hash_file, &name, exp)
     };
     let glyph_compact_h = blake3_hex(format!("{}\n{}", wgsl.clip, wgsl.glyph_compact).as_bytes());
     let paired_specs = [
-        ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), None),
-        ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), uber_abi),
-        ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), uber_abi),
-        ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd).as_bytes()), compact_abi),
-        ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas).as_bytes()), uber_abi),
-        ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes()), None),
-        ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite).as_bytes()), uber_abi),
-        ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), compact_abi),
-        ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), compact_abi),
-        ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), uber_abi),
+        ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), None, false),
+        ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), uber_abi, false),
+        ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), uber_abi, false),
+        ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd).as_bytes()), compact_abi, false),
+        ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas).as_bytes()), uber_abi, false),
+        ("blur_atlas", "BLUR_ATLAS", blake3_hex(wgsl.blur_atlas.as_bytes()), None, true),
+        ("blur_atlas_composite", "BLUR_ATLAS_COMPOSITE", blake3_hex(format!("{}\n{}", wgsl.clip, wgsl.blur_atlas_composite).as_bytes()), uber_abi, true),
+        ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), compact_abi, false),
+        ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), compact_abi, false),
+        ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), uber_abi, false),
     ];
-    let mut stale_paired = Vec::new();
+    let mut stale_core_paired = Vec::new();
+    let mut stale_fx_paired = Vec::new();
     let mut glyph_compact_vs_hash = String::new();
-    for (stem, ident, wgsl_hash, shared_abi) in &paired_specs {
+    for (stem, ident, wgsl_hash, shared_abi, is_fx) in &paired_specs {
+        let hash_file: &str = if *is_fx { &fx_pass_hashes } else { &core_pass_hashes };
         let (vs_hash, vs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
         let (fs_hash, fs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
         if *stem == "glyph_compact" {
@@ -545,12 +555,16 @@ pub(crate) fn check_dxbc(
         }
         if vs_hash.is_empty()
             || fs_hash.is_empty()
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3")) != vs_hash
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3")) != fs_hash
-            || !pass_abi_ok(ident, *shared_abi)
+            || recorded_in(hash_file, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
+            || recorded_in(hash_file, &format!("{ident}_DXBC_VS_BLAKE3")) != vs_hash
+            || recorded_in(hash_file, &format!("{ident}_DXBC_FS_BLAKE3")) != fs_hash
+            || !pass_abi_ok(hash_file, ident, *shared_abi)
         {
-            stale_paired.push(*stem);
+            if *is_fx {
+                stale_fx_paired.push(*stem);
+            } else {
+                stale_core_paired.push(*stem);
+            }
         }
         decls.push_str(&format!(
             "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [{vs_bytes}, {fs_bytes}];\n\
@@ -563,24 +577,29 @@ pub(crate) fn check_dxbc(
         opt_blob(root, "shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", on_path);
     if glyph_compact_vs_hash.is_empty()
         || lcd_gray_fs_hash.is_empty()
-        || recorded_in(&pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3") != glyph_compact_h
-        || recorded_in(&pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3") != glyph_compact_vs_hash
-        || recorded_in(&pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3") != lcd_gray_fs_hash
-        || !pass_abi_ok("GLYPH_COMPACT_LCD_GRAY", compact_abi)
+        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3") != glyph_compact_h
+        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3") != glyph_compact_vs_hash
+        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3") != lcd_gray_fs_hash
+        || !pass_abi_ok(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY", compact_abi)
     {
-        stale_paired.push("glyph_compact_lcd_gray");
+        stale_core_paired.push("glyph_compact_lcd_gray");
     }
     decls.push_str(&format!(
         "#[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = {lcd_gray_fs_bytes};\n\
          #[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = \"{lcd_gray_fs_hash}\";\n"
     ));
-    if !stale_paired.is_empty() {
-        report.messages.push(format!(
-            "The precompiled DX12 passes {stale_paired:?} are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
-        ));
+    for (label, hash_rel, stale) in [
+        ("core ", "src/uber/pass_dxbc_hash.rs", &stale_core_paired),
+        ("FX ", "src/uber/fx_pass_dxbc_hash.rs", &stale_fx_paired),
+    ] {
+        if !stale.is_empty() {
+            report.messages.push(format!(
+                "The precompiled DX12 {label}passes {stale:?} are missing or stale against {hash_rel}, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+            ));
+        }
     }
 
-    // 3c. All 9 inline passes (each checked against its extracted inline WGSL + VS/FS DXBC + ABI hash).
+    // 3c. All 9 inline FX passes (each checked against its extracted inline WGSL + VS/FS DXBC + ABI hash).
     let filter_rs = read_lf(root, "src/backdrop_blur/filter.rs", on_path);
     let affine_rs = read_lf(root, "src/layers/affine.rs", on_path);
     let mask_rs = read_lf(root, "src/layers/mask.rs", on_path);
@@ -607,10 +626,10 @@ pub(crate) fn check_dxbc(
         let (fs_hash, fs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
         if vs_hash.is_empty()
             || fs_hash.is_empty()
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3")) != vs_hash
-            || recorded_in(&pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3")) != fs_hash
-            || !pass_abi_ok(ident, *shared_abi)
+            || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
+            || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3")) != vs_hash
+            || recorded_in(&fx_pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3")) != fs_hash
+            || !pass_abi_ok(&fx_pass_hashes, ident, *shared_abi)
         {
             stale_inline.push(*stem);
         }
@@ -622,7 +641,7 @@ pub(crate) fn check_dxbc(
     }
     if !stale_inline.is_empty() {
         report.messages.push(format!(
-            "The precompiled DX12 layer passes {stale_inline:?} ({{stem}}.{{vs,fs}}.dxbc) are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+            "The precompiled DX12 FX layer passes {stale_inline:?} ({{stem}}.{{vs,fs}}.dxbc) are missing or stale against src/uber/fx_pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
         ));
     }
 

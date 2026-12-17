@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use super::protocol::{
     ActionTarget, ERR_INVALID_PARAMS, Method, ParseOutcome, SemanticAction, parse_line,
@@ -427,7 +427,7 @@ fn dropping_server_with_inflight_reply_does_not_deadlock() {
 
     let reply_line = client_thread.join().expect("client exited");
     if !reply_line.is_empty() {
-        let v: Value = serde_json::from_str(&reply_line).unwrap();
+        let v: Value = rune_json::parse_owned(&reply_line).unwrap();
         assert_eq!(v["id"], 77);
         assert_eq!(v["error"]["code"], ERR_SHUTDOWN);
     }
@@ -445,7 +445,7 @@ mod windows_roundtrip {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use serde_json::{Value, json};
+    use rune_json::{Value, json};
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
@@ -524,7 +524,7 @@ mod windows_roundtrip {
         client.write_all(b"{bad json\n").unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_PARSE);
 
         // 2. Unknown method -> -32601.
@@ -533,7 +533,7 @@ mod windows_roundtrip {
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}\n")
             .unwrap();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["id"], 2);
         assert_eq!(err["error"]["code"], ERR_METHOD_NOT_FOUND);
 
@@ -549,7 +549,7 @@ mod windows_roundtrip {
                 .unwrap();
             let mut resp = String::new();
             BufReader::new(c).read_line(&mut resp).unwrap();
-            serde_json::from_str::<Value>(&resp).unwrap()
+            rune_json::parse_owned(&resp).unwrap()
         });
         let incoming = wait_for_request(&server);
         assert!(wakes.load(Ordering::SeqCst) >= 1);
@@ -571,7 +571,7 @@ mod windows_roundtrip {
         client.write_all(&big).ok();
         line.clear();
         reader.read_line(&mut line).unwrap();
-        let err: Value = serde_json::from_str(&line).unwrap();
+        let err: Value = rune_json::parse_owned(&line).unwrap();
         assert_eq!(err["error"]["code"], ERR_INVALID_REQUEST);
 
         drop(reader);
@@ -669,7 +669,7 @@ fn unix_long_socket_path_bind_connect_stale_replace_and_cleanup() {
             .unwrap();
         let mut resp = String::new();
         BufReader::new(s).read_line(&mut resp).unwrap();
-        serde_json::from_str::<Value>(&resp).unwrap()
+        rune_json::parse_owned(&resp).unwrap()
     });
 
     let deadline = crate::time::now() + Duration::from_secs(3);

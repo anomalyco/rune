@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 pub(crate) use super::query::{
     A11yAuditMethod, ClockMethod, FindMethod, RecordStartMethod, WaitMethod, WindowAppearanceMethod,
@@ -312,7 +312,7 @@ pub(crate) fn parse_line(line: &str) -> ParseOutcome {
     if trimmed.is_empty() {
         return ParseOutcome::Empty;
     }
-    let raw: Value = match serde_json::from_str(trimmed) {
+    let raw: Value = match rune_json::parse_owned(trimmed) {
         Ok(v) => v,
         Err(err) => {
             return ParseOutcome::Error(Some(error_response(
@@ -328,8 +328,8 @@ pub(crate) fn parse_line(line: &str) -> ParseOutcome {
 
 /// Parses a pre-decoded JSON value as a single JSON-RPC 2.0 request.
 pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
-    let Value::Object(mut obj) = raw else {
-        let msg = if matches!(raw, Value::Array(_)) {
+    if !raw.is_object() {
+        let msg = if raw.is_array() {
             "batch requests are not supported"
         } else {
             "request must be a JSON object"
@@ -340,12 +340,13 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
             msg,
             None,
         )));
-    };
+    }
+    let mut obj = raw;
 
     // Validate optional `id` (JSON-RPC 2.0: string, number, or null; absent = notification).
     let id = match obj.remove("id") {
         None => None,
-        Some(v @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(v),
+        Some(v @ (Value::String(_) | Value::Int(_) | Value::Uint(_) | Value::Float(_) | Value::Null)) => Some(v),
         Some(_) => {
             return ParseOutcome::Error(Some(error_response(
                 Value::Null,
@@ -369,7 +370,8 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
         )));
     }
 
-    let Some(Value::String(method_name)) = obj.remove("method") else {
+    let method_val = obj.remove("method");
+    let Some(method_name) = method_val.as_ref().and_then(Value::as_str) else {
         return ParseOutcome::Error(Some(error_response(
             id.unwrap_or(Value::Null),
             ERR_INVALID_REQUEST,
@@ -379,14 +381,14 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
     };
 
     let params = match obj.remove("params") {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(map)) => map,
+        None | Some(Value::Null) => Value::Object(Vec::new()),
+        Some(map) if map.is_object() => map,
         Some(_) => {
             return err_with_id(ERR_INVALID_PARAMS, "request \"params\" must be a JSON object".into());
         }
     };
 
-    let method = match method_name.as_str() {
+    let method = match method_name {
         "hello" => Ok(Method::Hello),
         "windows" => Ok(Method::Windows),
         "tree" => parse_tree(params),
@@ -419,15 +421,15 @@ pub(crate) fn parse_value(raw: Value) -> ParseOutcome {
     }
 }
 
-pub(super) fn parse_optional_window(params: &mut Map<String, Value>) -> Result<Option<String>, String> {
-    match params.remove("window") {
+pub(super) fn parse_optional_window(params: &mut Value) -> Result<Option<String>, String> {
+    match params.remove("window").as_mut() {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(std::mem::take(s))),
         Some(_) => Err("\"window\" must be a non-empty string".into()),
     }
 }
 
-pub(super) fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Duration, String> {
+pub(super) fn parse_optional_timeout(params: &Value) -> Result<Duration, String> {
     match params.get("timeout") {
         None | Some(Value::Null) => Ok(Duration::from_secs_f64(DEFAULT_WAIT_TIMEOUT_S)),
         Some(v) => {
@@ -443,19 +445,19 @@ pub(super) fn parse_optional_timeout(params: &Map<String, Value>) -> Result<Dura
     }
 }
 
-pub(super) fn parse_optional_bool(params: &Map<String, Value>, field: &str, default: bool) -> Result<bool, String> {
+pub(super) fn parse_optional_bool(params: &Value, field: &str, default: bool) -> Result<bool, String> {
     match params.get(field) {
         None | Some(Value::Null) => Ok(default),
         Some(v) => v.as_bool().ok_or_else(|| format!("\"{field}\" must be a boolean")),
     }
 }
 
-fn parse_tree(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_tree(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     Ok(Method::Tree { window })
 }
 
-pub(super) fn parse_optional_allow_keys(params: &Map<String, Value>) -> Result<Vec<String>, String> {
+pub(super) fn parse_optional_allow_keys(params: &Value) -> Result<Vec<String>, String> {
     let Some(val) = params.get("allowKeys") else {
         return Ok(Vec::new());
     };
@@ -481,7 +483,7 @@ pub(super) fn parse_optional_allow_keys(params: &Map<String, Value>) -> Result<V
     Ok(out)
 }
 
-fn parse_tree_diff(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_tree_diff(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let since_revision = match params.get("sinceRevision") {
         None | Some(Value::Null) => None,
@@ -498,7 +500,7 @@ fn parse_tree_diff(mut params: Map<String, Value>) -> Result<Method, String> {
     })))
 }
 
-fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_action(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let revision = params
         .get("revision")
@@ -562,7 +564,7 @@ fn parse_action(mut params: Map<String, Value>) -> Result<Method, String> {
     })))
 }
 
-fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_capture_save(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let path_str = params
         .get("path")
@@ -597,7 +599,7 @@ fn parse_capture_save(mut params: Map<String, Value>) -> Result<Method, String> 
     })))
 }
 
-fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_snap(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let path_str = params
         .get("path")
@@ -632,7 +634,7 @@ fn parse_snap(mut params: Map<String, Value>) -> Result<Method, String> {
     })))
 }
 
-fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
+fn parse_input(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let paced = parse_optional_bool(&params, "paced", false)?;
@@ -654,10 +656,12 @@ fn parse_input(mut params: Map<String, Value>) -> Result<Method, String> {
     } else if params.is_empty() {
         return Err("input requires a script event object, \"event\", or \"events\"".into());
     } else {
-        Value::Array(vec![Value::Object(params)])
+        Value::Array(vec![params])
     };
 
-    let events = try_parse_script_bounded(list, Some(MAX_INPUT_EVENTS), false)?;
+    let legacy_list: serde_json::Value = serde_json::from_str(&list.to_string())
+        .map_err(|err| format!("parse error: {err}"))?;
+    let events = try_parse_script_bounded(legacy_list, Some(MAX_INPUT_EVENTS), false)?;
     if paced && let (Some(first), Some(last)) = (events.first(), events.last()) {
         let span = (last.t - first.t).max(0.0);
         if !span.is_finite() || span > MAX_PACED_INPUT_SPAN_S {

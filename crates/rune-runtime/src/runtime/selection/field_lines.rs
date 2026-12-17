@@ -305,7 +305,7 @@ impl RuntimeCore {
 }
 
 #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
-fn field_line_from_run(run: crate::a11y::text::runs::Line, zoom: f32) -> FieldLine {
+fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
     let rect = [
         run.rect[0] * zoom,
         run.rect[1] * zoom,
@@ -422,7 +422,7 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k;
         let content = spec.display_str(Some(inp));
         if let Some(g) = inp.geometry.as_deref() {
-            let runs = crate::a11y::text::runs::geometry_lines(g, content, [rect[0], rect[1]], z);
+            let runs = crate::runtime::semantic::hooks::text_geometry_lines(g, content, [rect[0], rect[1]], z);
             return Some(runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect());
         }
         let laid = n.text_layout()?;
@@ -432,7 +432,7 @@ impl RuntimeCore {
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
-        let runs = crate::a11y::text::runs::lines(flow, content, &spec.cold.pills, s / z, [ox, oy]);
+        let runs = crate::runtime::semantic::hooks::text_lines(flow, content, &spec.cold.pills, s / z, [ox, oy]);
         let mut out: Vec<FieldLine> = runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect();
         // When text ends with a newline, append a trailing empty line at `content.len()` so
         // caret/hit queries on the blank line below the break land on the right row.

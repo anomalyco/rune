@@ -3,7 +3,8 @@
 //!
 //! Keeps `Shaders`, `RenderPipelineSpec`, the WGSL shader-module and render-pipeline helpers,
 //! and (on Windows or non-`wasm32` unit tests) `pinned_spec_index` in one place so non-Windows
-//! builds skip parsing `dxbc.rs` and `dxbc/passes.rs` and never reference `rune_gpu::builtin_dxbc`.
+//! builds skip parsing `dxbc.rs`, `dxbc/passes.rs`, and `dxbc/fx_passes.rs` and never reference
+//! `rune_gpu::builtin_dxbc`.
 
 #![forbid(unsafe_code)]
 

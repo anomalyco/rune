@@ -470,35 +470,35 @@ impl Renderer {
                 Disposition::Render { rect, cache: None } => (2u32, rect),
                 _ => return None,
             };
-            let r = crate::damaged::f32x4_bits(dr);
-            crate::damaged::mix_words(
+            let r = crate::hash_bits::f32x4_bits(dr);
+            crate::hash_bits::mix_words(
                 &mut child_h1,
                 &mut child_h2,
-                &[tag, r[0], r[1], r[2], r[3], crate::damaged::f32_bits(child.blur)],
+                &[tag, r[0], r[1], r[2], r[3], crate::hash_bits::f32_bits(child.blur)],
             );
         }
         let slice = &instances[start..end];
         let has_images = slice.iter().any(|i| i.kind() == Some(Kind::Image));
-        let (mut h1, mut h2) = crate::damaged::hash_instances(slice);
-        crate::damaged::mix_words(
+        let (mut h1, mut h2) = crate::hash_bits::hash_instances(slice);
+        crate::hash_bits::mix_words(
             &mut h1,
             &mut h2,
             &[child_h1 as u32, (child_h1 >> 32) as u32, child_h2 as u32, (child_h2 >> 32) as u32],
         );
         Some(StripRenderSig {
-            cap_rect: crate::damaged::f32x4_bits(geom.cap_rect),
-            tmp_rect: crate::damaged::f32x4_bits(geom.tmp_rect),
-            edge_dir: crate::damaged::f32x4_bits(geom.edge_dir),
-            valid_bounds: crate::damaged::f32x4_bits(valid_bounds),
+            cap_rect: crate::hash_bits::f32x4_bits(geom.cap_rect),
+            tmp_rect: crate::hash_bits::f32x4_bits(geom.tmp_rect),
+            edge_dir: crate::hash_bits::f32x4_bits(geom.edge_dir),
+            valid_bounds: crate::hash_bits::f32x4_bits(valid_bounds),
             curve: [
-                crate::damaged::f32_bits(geom.strip_width_px),
-                crate::damaged::f32_bits(geom.sigma_edge_px),
+                crate::hash_bits::f32_bits(geom.strip_width_px),
+                crate::hash_bits::f32_bits(geom.sigma_edge_px),
             ],
             format: self.layer_format(),
             srgb_blend: self.srgb_blend,
             fade_stops: [
-                crate::damaged::f32_bits(self.fade_stops[0]),
-                crate::damaged::f32_bits(self.fade_stops[1]),
+                crate::hash_bits::f32_bits(self.fade_stops[0]),
+                crate::hash_bits::f32_bits(self.fade_stops[1]),
             ],
             bindings: self.layers.bindings,
             atlas_gen: self.layers.atlas_content_gen,

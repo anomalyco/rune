@@ -4,13 +4,15 @@
 //! `paint/build/primitives.rs` and `paint/content/{mod,shape,icon}.rs` without pushing GPU
 //! `Instance`s or rasterizing into the glyph / image atlases.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
-impl RuntimeCore {
+impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
+    fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4] {
         let primitives::NodePaint {
             i, s, now, pinh, pinh_clip, pcold_buf, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, base_opacity, m, clip, hit_clip, rounded,
@@ -777,4 +779,12 @@ impl RuntimeCore {
             rec.warn("continuous_corners", key.as_deref());
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotNodeCoreExt {
+    fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> [f32; 4];
+    fn snapshot_pixels(&mut self, i: usize, pixels: &crate::pixels::Pixels, r: [f32; 4], r_exact: [f32; 4], size: [f32; 2], sc: f32, snaps: bool, has_cover: bool, o: f32, s: f32, key: Option<&str>);
+    fn snapshot_leaf_icon(&mut self, i: usize, ic: &crate::text::IconSource, r: [f32; 4], r_exact: [f32; 4], raw_size: [f32; 2], sc: f32, o: f32, snaps: bool, has_cover: bool, scale_motion: ScaleMotion, group: f32, text_color: Color, pressed: f32, press_to: Option<Color>, loop_value: Option<f32>, s: f32);
+    fn snapshot_dot_cycle(&mut self, i: usize, r: [f32; 4], size: [f32; 2], o: f32, base_opacity: f32, loop_vis: bool, clip: [f32; 4], content_clip: [f32; 4], inv_s: f32, key: &Option<Arc<str>>, continuous_already_warned: bool);
 }

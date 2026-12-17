@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use serde_json::{Map, Value, json};
+use rune_json::{Value, json};
 
 use crate::runtime::RuntimeCore;
 use crate::tooling::PreferPrefs;
@@ -227,7 +227,7 @@ pub(crate) fn eval_find(
         let el = &elements[idx];
         let secure = rt.element_is_secure(&el.path);
         let mut entry = json!({
-            "path": el.path,
+            "path": &el.path,
             "role": el.role,
             "rect": el.rect.map(r2),
             "focusable": el.focusable,
@@ -280,7 +280,7 @@ pub(crate) fn eval_find(
 }
 
 fn parse_optional_nonempty_str(
-    params: &Map<String, Value>,
+    params: &Value,
     field: &str,
     method: &str,
 ) -> Result<Option<String>, String> {
@@ -291,7 +291,7 @@ fn parse_optional_nonempty_str(
     }
 }
 
-pub(crate) fn parse_find(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_find(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let role = parse_optional_nonempty_str(&params, "role", "find")?;
     let key = parse_optional_nonempty_str(&params, "key", "find")?;
@@ -336,7 +336,7 @@ pub(crate) fn parse_find(mut params: Map<String, Value>) -> Result<Method, Strin
     Ok(Method::Find(Box::new(FindMethod { window, query })))
 }
 
-pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_resize(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -363,7 +363,7 @@ pub(crate) fn parse_window_resize(mut params: Map<String, Value>) -> Result<Meth
     })))
 }
 
-pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_appearance(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -431,13 +431,13 @@ pub(crate) fn parse_window_appearance(mut params: Map<String, Value>) -> Result<
     })))
 }
 
-pub(crate) fn parse_window_foreground(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_window_foreground(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let confirm = parse_optional_bool(&params, "confirm", false)?;
     Ok(Method::WindowForeground { window, confirm })
 }
 
-pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_record_start(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let raw_path = params
         .get("path")
@@ -504,17 +504,17 @@ pub(crate) fn parse_record_start(mut params: Map<String, Value>) -> Result<Metho
     })))
 }
 
-pub(crate) fn parse_record_stop(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_record_stop(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     Ok(Method::RecordStop { window })
 }
 
-pub(crate) fn parse_quit(params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_quit(params: Value) -> Result<Method, String> {
     let confirm = parse_optional_bool(&params, "confirm", false)?;
     Ok(Method::Quit { confirm })
 }
 
-pub(crate) fn parse_wait(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_wait(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let timeout = parse_optional_timeout(&params)?;
     let key = match params.get("key") {
@@ -546,7 +546,7 @@ pub(crate) fn parse_wait(mut params: Map<String, Value>) -> Result<Method, Strin
     })))
 }
 
-pub(crate) fn parse_clock(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_clock(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let await_frame = parse_optional_bool(&params, "awaitFrame", true)?;
     let timeout = parse_optional_timeout(&params)?;
@@ -590,7 +590,7 @@ pub(crate) struct A11yAuditMethod {
     pub(crate) options: crate::a11y::A11yAuditOptions,
 }
 
-fn parse_audit_rules(params: &Map<String, Value>, field: &str) -> Result<Vec<crate::a11y::A11yAuditRule>, String> {
+fn parse_audit_rules(params: &Value, field: &str) -> Result<Vec<crate::a11y::A11yAuditRule>, String> {
     let Some(val) = params.get(field) else {
         return Ok(Vec::new());
     };
@@ -613,7 +613,7 @@ fn parse_audit_rules(params: &Map<String, Value>, field: &str) -> Result<Vec<cra
     Ok(out)
 }
 
-pub(crate) fn parse_a11y_audit(mut params: Map<String, Value>) -> Result<Method, String> {
+pub(crate) fn parse_a11y_audit(mut params: Value) -> Result<Method, String> {
     let window = parse_optional_window(&mut params)?;
     let mut options = crate::a11y::A11yAuditOptions::new();
     if parse_optional_bool(&params, "contrast", false)? {
@@ -661,7 +661,7 @@ pub(crate) fn eval_a11y_audit(
     let revision = rt.commit_generation();
     let issues = rt.a11y_audit_redacted(options, true);
     let items: Vec<Value> = issues
-        .iter()
+        .into_iter()
         .map(|issue| {
             json!({
                 "key": issue.key,

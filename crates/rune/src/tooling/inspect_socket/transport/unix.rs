@@ -10,7 +10,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::native::{
     IncomingRequest, LoopDoneGuard, LoopDoneSignal, SHUTDOWN_JOIN_TIMEOUT,

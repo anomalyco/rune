@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 
 #[cfg(any(unix, windows))]
 use super::protocol::ERR_CAPTURE;
@@ -249,7 +249,7 @@ fn run_writer_loop(shared: Arc<WriterShared>) {
 
 #[cfg(any(unix, windows))]
 fn handle_snap_job(job: SnapWriteJob) {
-    let meta = json!({ "frame": job.frame, "window": job.window });
+    let meta = json!({ "frame": job.frame, "window": &job.window });
     if let Err(err) = check_output_target_for(&job.path, "snap") {
         job.reply.send_err(ERR_CAPTURE, err, Some(meta));
         return;
@@ -280,7 +280,7 @@ fn handle_capture_job(mut job: CaptureWriteJob) {
     let meta = json!({
         "frame": job.frame,
         "revision": job.revision,
-        "window": job.window,
+        "window": &job.window,
     });
     if let Err(err) = check_output_target_for(&job.path, "capture.save") {
         job.reply.send_err(ERR_CAPTURE, err, Some(meta));
@@ -306,7 +306,7 @@ fn handle_capture_job(mut job: CaptureWriteJob) {
                     "truncationReasons": reasons,
                     "retainedFrames": job.capture.coverage.retained_frames,
                     "droppedFrames": job.capture.coverage.dropped_oldest_frames,
-                    "privacyMode": job.capture.privacy.mode,
+                    "privacyMode": &job.capture.privacy.mode,
                     "exactReplaySupported": false,
                 }));
             }

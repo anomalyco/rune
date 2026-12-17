@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use rune_core::{LottieAnimation, LottieControl, LottieError};
+use rune_vector::{LottieAnimation, LottieControl, LottieError};
 
 use crate::Image;
 

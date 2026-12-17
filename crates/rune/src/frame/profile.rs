@@ -161,7 +161,7 @@ impl Log {
     /// Means over the logged frames (first frame left out when more than one ran). CPU means
     /// average only rows that had a CPU reading, so early frames before Windows knows the
     /// cycles' rate neither null out the summary nor drag the averages down with zeros.
-    pub(crate) fn summary(&self) -> serde_json::Value {
+    pub(crate) fn summary(&self) -> rune_json::Value {
         let rows = &self.rows[usize::from(self.rows.len() > 1)..];
         let n = rows.len() as f64;
         let avg = |f: &dyn Fn(&Row) -> f64| rows.iter().map(f).sum::<f64>() / n;
@@ -173,7 +173,7 @@ impl Log {
                 rows.iter().filter(|r| r.cpu_ms.is_some()).map(|r| r.phases[PHASES + i]).sum::<f64>() / cpu_n
             })
         };
-        serde_json::json!({
+        rune_json::json!({
             "view_ms": avg(&|r| r.phases[0]), "commit_inclusive_ms": avg(&|r| r.phases[1]),
             "layout_inclusive_ms": avg(&|r| r.phases[2]), "shape_ms": avg(&|r| r.phases[3]),
             "paint_ms": avg(&|r| r.phases[4]), "apply_ms": avg(&|r| r.phases[5]),
@@ -192,7 +192,7 @@ impl Log {
         if let Some(mut out) = self.out.take() {
             use std::io::Write;
             let mem = procwatch::snapshot();
-            let line = serde_json::json!({
+            let line = rune_json::json!({
                 "end": true, "frames": self.rows.len(),
                 "footprint": mem.as_ref().map(|m| m.footprint), "footprint_peak": mem.as_ref().map(|m| m.footprint_peak),
                 "resident": mem.as_ref().map(|m| m.resident),
@@ -205,14 +205,13 @@ impl Log {
     }
 }
 
-/// Streams one frame's JSON line without a per-frame `serde_json::Value` tree. Keys stay in the
-/// sorted order `serde_json::json!` printed them in, numbers go through `serde_json` (a non-finite
+/// Streams one frame's JSON line without a per-frame `rune_json::Value` tree. Keys stay in the
+/// sorted order `json!` originally printed them in, numbers go through `rune_json` (a non-finite
 /// one is `null`), and `why` follows only frames that committed.
 #[cfg(feature = "frame-profile")]
 fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Result<()> {
     fn num(out: &mut dyn std::io::Write, key: &str, value: Option<f64>) -> std::io::Result<()> {
-        write!(out, ",\"{key}\":")?;
-        serde_json::to_writer(out, &value).map_err(std::io::Error::from)
+        write!(out, ",\"{key}\":{}", rune_json::Value::from(value))
     }
     let p = &row.phases;
     write!(
@@ -234,8 +233,16 @@ fn write_row(out: &mut dyn std::io::Write, k: usize, row: &Row) -> std::io::Resu
     num(out, "update_ms", Some(row.update_ms))?;
     num(out, "view_cpu", Some(p[PHASES]))?;
     if row.commits > 0 {
-        out.write_all(b",\"why\":")?;
-        serde_json::to_writer(&mut *out, &crate::runtime::CommitWhy::names(row.why))?;
+        let mut buf = String::from(",\"why\":");
+        let mut w = rune_json::JsonWriter::compact(&mut buf);
+        let to_io = std::io::Error::other;
+        w.begin_array().map_err(to_io)?;
+        for name in crate::runtime::CommitWhy::names(row.why) {
+            w.str(name).map_err(to_io)?;
+        }
+        w.end_array().map_err(to_io)?;
+        w.finish().map_err(to_io)?;
+        out.write_all(buf.as_bytes())?;
     }
     out.write_all(b"}\n")
 }

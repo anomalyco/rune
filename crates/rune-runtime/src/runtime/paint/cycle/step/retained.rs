@@ -1,6 +1,8 @@
 //! Retained-layer cycle slot shifting and in-place `loop_step` mirroring into stationary
 //! `CompositingMode::Direct` `RetainedLayerContent::instances` buffers.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::super::*;
 
 #[inline]
@@ -60,11 +62,11 @@ fn retained_slide_slice_safe(
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleStepRetainedCoreExt for RuntimeCore {
     /// Closes an open `Slide` wholly owned by `cap` right before `close_open_retained_capture`
     /// inspects/drains the capture slice, so a last-child shimmer inside a retained layer closes
     /// with its pre-drain instance end while boundary-crossing slides still trip `retained_conflict`.
-    #[doc(hidden)] pub fn close_retained_capture_slide(
+    fn close_retained_capture_slide(
         &mut self,
         cap: &crate::present::OpenRetainedCapture,
     ) {
@@ -86,7 +88,7 @@ impl RuntimeCore {
     /// `loop_step` or `try_patch_quiet_loops` mutates `self.instances`, failing closed if a
     /// same-fingerprint recomposition (`SetTranslation`, `SetClip`, `SetOpacity`) invalidated the
     /// stationary `Direct` pose or tightened `outer_clip_px` onto the slide's instances.
-    #[doc(hidden)] pub fn retained_slides_pose_valid(&self) -> bool {
+    fn retained_slides_pose_valid(&self) -> bool {
         let slides = &self.paint.keep.cycles.slides;
         if slides.is_empty() || !self.paint.has_active_retained_layers() {
             return true;
@@ -174,7 +176,7 @@ impl RuntimeCore {
     /// Slots inside translated, isolated, animated, or outer-layer-wrapped retained layers (or
     /// `Slide` windows whose clip/bounds interact with `outer_clip_px`) fail closed by setting
     /// `retained_conflict = true`.
-    #[doc(hidden)] pub fn apply_retained_cycle_shifts(
+    fn apply_retained_cycle_shifts(
         &mut self,
         bridge: &crate::present::PresentBridge,
         frame: &crate::present::PresentedFrame,
@@ -357,7 +359,7 @@ impl RuntimeCore {
     /// stationary `Direct` `bridge.contents[*].instances` (preserving normalized outer clips/fades
     /// for body-patched slots, mirroring `Counter` `Slide` clip/fade updates, and updating content
     /// hashes), returning `false` if any index cannot be safely mirrored.
-    #[doc(hidden)] pub fn sync_retained_loop_patches(
+    fn sync_retained_loop_patches(
         bridge: &mut crate::present::PresentBridge,
         composited: &[Instance],
         patched: &[u32],
@@ -483,4 +485,12 @@ impl RuntimeCore {
         }
         true
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleStepRetainedCoreExt {
+    fn close_retained_capture_slide(&mut self, cap: &crate::present::OpenRetainedCapture);
+    fn retained_slides_pose_valid(&self) -> bool;
+    fn apply_retained_cycle_shifts(&mut self, bridge: &crate::present::PresentBridge, frame: &crate::present::PresentedFrame);
+    fn sync_retained_loop_patches(bridge: &mut crate::present::PresentBridge, composited: &[Instance], patched: &[u32]) -> bool;
 }

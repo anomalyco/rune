@@ -143,7 +143,7 @@ impl<S: 'static> AppHandle<S> {
     pub fn set_dock_icon(&self, visible: bool) {
         #[cfg(target_os = "macos")]
         if visible {
-            crate::native_menu::register_native_menu();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_register();
         }
         self.shared.core.set_dock_icon(visible);
     }
@@ -395,7 +395,7 @@ impl<S: 'static> AppHandle<S> {
 
     /// Snapshots the prior default handler for `scheme` and makes this app the system's default
     /// handler, returning an opaque [`UrlSchemeRestoreToken`] that can be persisted (for example
-    /// via `Display`/`FromStr` or `serde` when the `json` feature is enabled) and later passed to
+    /// via `Display`/`FromStr`) and later passed to
     /// [`Self::restore_url_scheme`].
     ///
     /// Headless runs and tests record the scheme for

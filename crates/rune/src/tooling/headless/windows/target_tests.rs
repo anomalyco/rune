@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::*;
 use crate::desktop::displays::VirtualDesktop;
@@ -346,7 +346,7 @@ fn hidden_shared_compose_window_script_taps_types_ime_and_focuses_secondary() {
 
     let img = crate::tooling::test_png::open(&snap).unwrap();
     assert_eq!(img.dimensions(), (160, 100), "snap uses compose viewport size");
-    let tree_json: Value = serde_json::from_str(&std::fs::read_to_string(&tree).unwrap()).unwrap();
+    let tree_json: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree).unwrap()).unwrap();
     assert_eq!(tree_json["title"], "Compose");
     let echo = tree_json["elements"]
         .as_array()

@@ -2,6 +2,8 @@
 //! gated hit-target synchronization, and memo state fingerprinting for `PoseOnly` scrolling.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use rune_present::{ArmedScrollChrome, EvaluatedScrollChrome, PosePlan};
 
@@ -15,9 +17,9 @@ fn fnv_mix(h: &mut u64, v: u64) {
     *h = h.wrapping_mul(0x0000_0100_0000_01b3);
 }
 
-impl RuntimeCore {
+impl PaintRetainedChromeFadeCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn chrome_node_has_blocking_anim(
+    fn chrome_node_has_blocking_anim(
         &self,
         is_track: bool,
         node: &Node,
@@ -43,7 +45,7 @@ impl RuntimeCore {
 
     /// Returns `true` when any node inside viewport `viewport_idx`'s sibling `"scroll-bar"`
     /// subtree currently has an active property animation or delayed pulse in `Scene`.
-    #[doc(hidden)] pub fn scroll_chrome_animating(
+    fn scroll_chrome_animating(
         &self,
         viewport_idx: usize,
     ) -> bool {
@@ -52,7 +54,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_idx`'s sibling `"scroll-bar"` subtree has a
     /// `PoseOnly`-blocking animation (any non-fade-opacity track, or any animation on non-overlay).
-    #[doc(hidden)] pub fn scroll_chrome_blocking_anim(
+    fn scroll_chrome_blocking_anim(
         &self,
         viewport_idx: usize,
         overlay: bool,
@@ -92,7 +94,7 @@ impl RuntimeCore {
     /// Computes a compact state key for `vp_idx`'s sibling scroll chrome (animation state,
     /// track opacity bucket, snapshot visibility/extent) so `close_ineligible_memo` invalidates
     /// immediately once any transient scrollbar animation or visibility state settles.
-    #[doc(hidden)] pub fn scroll_chrome_memo_key(&self, vp_idx: usize) -> u64 {
+    fn scroll_chrome_memo_key(&self, vp_idx: usize) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let Some(vp_node) = self.tree.nodes.get(vp_idx) else {
             return h;
@@ -156,7 +158,7 @@ impl RuntimeCore {
 
     /// Returns `true` when every active `Scene` track belongs to overlay scroll-chrome fade
     /// opacity on `chrome`'s track/hit-strip nodes (never unrelated UI or geometry springs).
-    #[doc(hidden)] pub fn only_chrome_opacity_tracks_active(
+    fn only_chrome_opacity_tracks_active(
         &self,
         chrome: ArmedScrollChrome,
     ) -> bool {
@@ -186,7 +188,7 @@ impl RuntimeCore {
 
     /// Like [`Self::only_chrome_opacity_tracks_active`] for the currently armed/pending pose layer.
     #[inline]
-    #[doc(hidden)] pub fn only_armed_chrome_opacity_tracks_active(
+    fn only_armed_chrome_opacity_tracks_active(
         &self,
     ) -> bool {
         self.paint
@@ -200,7 +202,7 @@ impl RuntimeCore {
     /// Returns `true` fail-closed when the armed overlay scroll chrome's interactive hit target is
     /// now open (`opacity > 0.001` after the 140 ms dwell delay) yet absent from `self.hit.hits`.
     #[inline]
-    #[doc(hidden)] pub fn armed_chrome_hit_target_missing(&self) -> bool {
+    fn armed_chrome_hit_target_missing(&self) -> bool {
         let Some(chrome) = self
             .paint
             .present
@@ -224,7 +226,7 @@ impl RuntimeCore {
     /// patches `plan.chrome[0]` + `bridge.base_instances` bit-exact from unscaled thumb `base_fill`,
     /// keeps `inh_scratch` opacity in sync for `Runtime::elements()`, and materializes the gated
     /// `press-hover` hit entry the instant its 140 ms dwell delay opens.
-    #[doc(hidden)] pub fn step_pose_chrome_opacity(
+    fn step_pose_chrome_opacity(
         &mut self,
         prev_clock: f64,
         wheel_stepped: bool,
@@ -341,4 +343,17 @@ impl RuntimeCore {
         }
     }
 
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedChromeFadeCoreExt {
+    fn chrome_node_has_blocking_anim(&self, is_track: bool, node: &Node, overlay: bool) -> bool;
+    fn scroll_chrome_animating(&self, viewport_idx: usize) -> bool;
+    fn scroll_chrome_blocking_anim(&self, viewport_idx: usize, overlay: bool) -> bool;
+    fn scroll_chrome_anim_inner(&self, viewport_idx: usize, filter_overlay: Option<bool>) -> bool;
+    fn scroll_chrome_memo_key(&self, vp_idx: usize) -> u64;
+    fn only_chrome_opacity_tracks_active(&self, chrome: ArmedScrollChrome) -> bool;
+    fn only_armed_chrome_opacity_tracks_active(&self) -> bool;
+    fn armed_chrome_hit_target_missing(&self) -> bool;
+    fn step_pose_chrome_opacity(&mut self, prev_clock: f64, wheel_stepped: bool, explicit_dt_s: Option<f64>, eval: Option<&EvaluatedScrollChrome>, plan: &mut PosePlan, bridge: &mut PresentBridge);
 }

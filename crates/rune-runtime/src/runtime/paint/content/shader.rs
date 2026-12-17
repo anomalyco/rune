@@ -2,6 +2,8 @@
 //! dispatched lazily through [`crate::runtime::hooks`] so apps without custom shaders dead-strip
 //! this path under LTO.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Per-node parameters passed from `open_node_layers` to [`emit_element_shader_layer`].

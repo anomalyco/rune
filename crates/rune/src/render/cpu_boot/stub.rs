@@ -7,9 +7,10 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 
 use super::{NeedsGpu, Report, Target};
-use crate::pixels::ImageAtlas;
-use crate::render::{BackdropFilterDraw, EffectBackdropDraw, Instance};
-use crate::text::{Atlas, FontSmoothing};
+use crate::render::{BackdropFilterDraw, EffectBackdropDraw};
+use rune_image::pixels::ImageAtlas;
+use rune_paint::Instance;
+use rune_text::{Atlas, FontSmoothing};
 
 const CPU_BOOT_DISABLED: &str =
     "CPU renderer is disabled (enable the `cpu-boot` feature on `rune`)";
@@ -186,7 +187,7 @@ impl<'a> CpuEffectTarget<'a> {
     pub fn write_bgra(&mut self, _x: u32, _y: u32, _bgra: [u8; 4]) -> bool { false }
     pub fn write_premul_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4]) -> bool { false }
     pub fn blend_over_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4]) -> bool { false }
-    pub fn blend_mode_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4], _mode: crate::render::BlendMode) -> bool { false }
+    pub fn blend_mode_rgba(&mut self, _x: u32, _y: u32, _rgba: [f32; 4], _mode: rune_core::BlendMode) -> bool { false }
 }
 
 /// CPU effect site stub when `cpu-boot` is disabled.
@@ -371,7 +372,7 @@ impl CpuPainter {
         _key: &str,
         _atlas: &mut Atlas,
         _images: &ImageAtlas,
-    ) -> Result<crate::Pixels, String> {
+    ) -> Result<rune_image::Pixels, String> {
         Err(CPU_BOOT_DISABLED.to_owned())
     }
 
@@ -443,8 +444,8 @@ impl CpuPainter {
 /// Stub for isolated CPU subtree capture when `cpu-boot` is disabled.
 pub(crate) mod subtree {
     use super::CPU_BOOT_DISABLED;
-    use crate::pixels::ImageAtlas;
-    use crate::text::Atlas;
+    use rune_image::pixels::ImageAtlas;
+    use rune_text::Atlas;
 
     pub(crate) fn paint_prepared_subtree_pixels(
         _capture: &crate::render::SubtreeCapture,
@@ -452,7 +453,7 @@ pub(crate) mod subtree {
         _atlas: &mut Atlas,
         _images: &ImageAtlas,
         _pool: Option<&()>,
-    ) -> Result<crate::Pixels, String> {
+    ) -> Result<rune_image::Pixels, String> {
         Err(CPU_BOOT_DISABLED.to_owned())
     }
 }
@@ -491,7 +492,7 @@ pub mod record {
     use std::marker::PhantomData;
 
     use super::Scene;
-    use crate::render::Instance;
+    use rune_paint::Instance;
 
     pub struct Recording;
 
@@ -523,7 +524,7 @@ pub mod record {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(in crate::render) mod bin {
-    use crate::render::Instance;
+    use rune_paint::Instance;
 
     pub(in crate::render) struct Layer {
         pub bounds: [i32; 4],

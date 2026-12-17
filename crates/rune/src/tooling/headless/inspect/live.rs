@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::json;
+use rune_json::json;
 
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::runtime::RuntimeCore;
@@ -63,7 +63,7 @@ impl AppearancePatch {
 impl ReplyHandle {
     pub(crate) fn window_resize_immediate_json(
         frame: u64, window: &str, width: f32, height: f32,
-    ) -> serde_json::Value {
+    ) -> rune_json::Value {
         json!({ "frame": frame, "window": window, "width": width, "height": height, "presented": false })
     }
 

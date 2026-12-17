@@ -1,5 +1,7 @@
 //! Hover `group_rect` shift helper and debug-only parity verifier for 2D rigid layout-translation `PaintKeep` reuse.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Recomputes a hover owner's `group_rect` from its fresh presented rect, inherited `(dx, dy)`

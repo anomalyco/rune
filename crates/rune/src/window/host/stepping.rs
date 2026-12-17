@@ -309,7 +309,7 @@ impl Host {
         if crate::runtime::hooks::selection_registered() {
             crate::platform::wayland::primary_selection::wire::ensure_for_window(&w.window);
         }
-        if crate::clipboard::clipboard_hook_registered() {
+        if crate::overlay::runtime_hooks::shell_presenters::clipboard_hook_registered() {
             crate::platform::wayland::drop::ensure_clipboard_for_window(&w.window);
         }
     }

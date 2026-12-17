@@ -1,5 +1,7 @@
 //! Horizontal truncation, live-text clipping and soft-edge fade packing for text leaves.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// Expands horizontal bounds `r_px` (`[x0, y0, x1, y1]`, device px) for a text leaf whose
@@ -84,11 +86,11 @@ fn text_overflow_x(
     })
 }
 
-impl RuntimeCore {
+impl PaintContentClipCoreExt for RuntimeCore {
     /// The horizontal clip for a truncated or line-clamped text whose laid-out content still runs
     /// past its content box (for instance when the box is narrower than the ellipsis or first
     /// grapheme). `None` when the cut fits. Leaves vertical bounds on the inherited `clip`.
-    #[doc(hidden)] pub fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
+    fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
@@ -112,7 +114,7 @@ impl RuntimeCore {
     /// overflows its fixed box height or the box height itself is zero. This prevents shaving
     /// ascenders, descenders, or AA skirts whose rounded baseline sits past a tight or
     /// pixel-snapped line box at fractional DPI scales.
-    #[doc(hidden)] pub fn text_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<([f32; 4], [f32; 4], bool)> {
+    fn text_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<([f32; 4], [f32; 4], bool)> {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         if n.input.is_some() { return None; }
@@ -151,7 +153,7 @@ impl RuntimeCore {
     /// Conservative device-pixel bounds covering all ink a text leaf clipped to `tc` can paint.
     /// Used by rounded-clip isolation to test whether a text leaf whose `text_clip` inherits
     /// outer bounds on an unclipped axis still sits clear of an ancestor rounded clip's corners.
-    #[doc(hidden)] pub fn text_ink_bounds(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4] {
+    fn text_ink_bounds(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4] {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
@@ -193,7 +195,7 @@ impl RuntimeCore {
     /// Whether a `single_line` text input's horizontal clip (`[x0, x1]`) either leaves `clip`
     /// unchanged or keeps all conservative text and placeholder ink strictly clear of the
     /// ancestor rounded `mask`'s corners.
-    #[doc(hidden)] pub fn single_line_clear_of_rounded(
+    fn single_line_clear_of_rounded(
         &self,
         i: usize,
         (r, r_exact): ([f32; 4], [f32; 4]),
@@ -241,7 +243,7 @@ impl RuntimeCore {
 
     /// Whether text leaf `i`'s horizontal `truncate_fade` smoothstep ramp overlaps an active
     /// ancestor soft fade with a different curve tag (linear or explicit stops).
-    #[doc(hidden)] pub fn text_truncate_fade_mixed(
+    fn text_truncate_fade_mixed(
         &self,
         i: usize,
         (r, r_exact): ([f32; 4], [f32; 4]),
@@ -270,7 +272,7 @@ impl RuntimeCore {
     /// and fading every primitive emitted by the text leaf itself (glyphs, selection highlights,
     /// marks, decorations, inline images/icons, and carets).
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn clip_text_instances(
+    fn clip_text_instances(
         &mut self,
         i: usize,
         text_start: Option<usize>,
@@ -305,6 +307,16 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintContentClipCoreExt {
+    fn truncate_clip(&self, i: usize, arg0: ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]>;
+    fn text_clip(&self, i: usize, arg0: ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<([f32; 4], [f32; 4], bool)>;
+    fn text_ink_bounds(&self, i: usize, arg0: ([f32; 4], [f32; 4]), sc: f32, tc: [f32; 4]) -> [f32; 4];
+    fn single_line_clear_of_rounded(&self, i: usize, arg0: ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4], arg1: ([f32; 4], [f32; 4])) -> bool;
+    fn text_truncate_fade_mixed(&self, i: usize, arg0: ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4]) -> bool;
+    fn clip_text_instances(&mut self, i: usize, text_start: Option<usize>, arg0: ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4]);
 }
 
 /// Line index range `lo..hi` in `layout` visited by `glyphs_in_band_cached` for `band`.

@@ -1,13 +1,34 @@
 //! `SemanticHost` mutable accessibility lifecycle, queueing, and focus operations over `RuntimeCore`.
 
-use super::{SemanticHost, SemanticView};
+use super::{A11yAct, A11yTreeSlot, QueuedActionFence, SemanticHost, SemanticRevision, SemanticView};
 use crate::a11y::Announcement;
-use crate::a11y::actions::A11yAct;
-use crate::a11y::semantic::{QueuedActionFence, SemanticRevision};
 use crate::a11y::tree::A11yTree;
 use crate::edit::{EditOutcome, TextEdit};
 use crate::el::{PointerEvent, Tx};
-use crate::runtime::{AppDriver, Node};
+use crate::runtime::{AppDriver, HostState, Node};
+
+impl HostState {
+    #[inline]
+    #[doc(hidden)]
+    pub fn a11y(&self) -> Option<&A11yTree> {
+        self.a11y_slot().and_then(|slot| slot.as_any().downcast_ref::<A11yTree>())
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn a11y_mut(&mut self) -> Option<&mut A11yTree> {
+        self.a11y_slot_mut().and_then(|slot| slot.as_any_mut().downcast_mut::<A11yTree>())
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn a11y_or_insert(&mut self) -> &mut A11yTree {
+        self.a11y_slot_or_insert_with(|| Box::<A11yTree>::default() as Box<dyn A11yTreeSlot>)
+            .as_any_mut()
+            .downcast_mut::<A11yTree>()
+            .expect("HostState::a11y slot must hold A11yTree")
+    }
+}
 
 impl<'a> SemanticHost<'a> {
     #[inline(always)]

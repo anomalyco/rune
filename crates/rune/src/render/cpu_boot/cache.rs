@@ -23,13 +23,13 @@ use super::blend::{self, q};
 use super::image_stamps::ImageStamps;
 use super::raster::{self, Exec};
 use super::{Scene, Target};
-use crate::render::{Instance, Kind};
-use crate::text::FontSmoothing;
+use rune_paint::{Instance, Kind};
+use rune_text::FontSmoothing;
 
 /// Default total byte cap for retained CPU layer bitmaps (64 MiB at 4 bytes/pixel `Bgra8`).
 pub(super) const DEFAULT_CACHE_BUDGET: u64 = 64 * 1024 * 1024;
 /// Maximum width or height of one cached layer bitmap in device pixels, matching GPU `layers.rs`.
-pub(super) const MAX_CACHE_DIM: u32 = crate::render::MAX_CACHE_DIM;
+pub(super) const MAX_CACHE_DIM: u32 = rune_paint::MAX_CACHE_DIM;
 /// Drawn frames an unshown cached layer stays warm before periodic soft trim drops it, matching
 /// GPU `layers/rest.rs`.
 const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
@@ -520,11 +520,11 @@ fn target_size(edges: [i32; 4]) -> Option<(u32, u32)> {
 fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> bool {
     if !scene.srgb_blend
         || begin.params[2] != 0.0
-        || begin.params[3] == super::super::LAYER_SHADER_PARAM
-        || begin.params[3] == super::super::LAYER_MASK_PARAM
-        || begin.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
-        || begin.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
-        || begin.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
+        || begin.params[3] == rune_paint::LAYER_SHADER_PARAM
+        || begin.params[3] == rune_paint::LAYER_MASK_PARAM
+        || begin.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM
+        || begin.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM
+        || begin.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM
         || begin.is_affine_layer()
         || begin.is_perspective_layer()
         || begin.border[1] != 0.0
@@ -535,11 +535,11 @@ fn scope_needs_gpu(scene: &Scene<'_>, begin: &Instance, inner: &[Instance]) -> b
         Some(Kind::BackdropBlur) => true,
         Some(Kind::Layer) => {
             inst.params[2] != 0.0
-                || inst.params[3] == super::super::LAYER_SHADER_PARAM
-                || inst.params[3] == super::super::LAYER_MASK_PARAM
-                || inst.params[3] == super::super::LAYER_MOTION_BLUR_PARAM
-                || inst.params[3] == super::super::LAYER_SCROLL_FADE_BLUR_PARAM
-                || inst.params[3] == super::super::LAYER_DROP_SHADOW_PARAM
+                || inst.params[3] == rune_paint::LAYER_SHADER_PARAM
+                || inst.params[3] == rune_paint::LAYER_MASK_PARAM
+                || inst.params[3] == rune_paint::LAYER_MOTION_BLUR_PARAM
+                || inst.params[3] == rune_paint::LAYER_SCROLL_FADE_BLUR_PARAM
+                || inst.params[3] == rune_paint::LAYER_DROP_SHADOW_PARAM
                 || inst.is_affine_layer()
                 || inst.is_perspective_layer()
                 || (inst.border[1] != 0.0 && super::bin::quarter(inst).is_none())

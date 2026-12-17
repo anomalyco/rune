@@ -1,17 +1,21 @@
 //! Resolved 128-byte device-pixel paint ABI for Rune.
 //!
-//! Owns [`Instance`], [`Kind`], [`LayerSpec`], [`ClipCurve`], [`Globals`], WGSL-derived [`shader_consts`],
-//! fade/clip-radius packing helpers, word offsets, geometry bounds, and point-translation tables
-//! with zero runtime, windowing, or GPU dependencies.
+//! Owns [`Instance`], [`Kind`], [`LayerSpec`], [`ClipCurve`], [`Globals`], WGSL-derived
+//! [`shader_consts`], fade/clip-radius packing helpers, word offsets, geometry bounds,
+//! point-translation tables, and GPU-free effect/backdrop/subtree PODs with zero runtime,
+//! windowing, or GPU dependencies.
 
 // Deny `unsafe_code` at the crate root; every pure submodule carries `#![forbid(unsafe_code)]`.
-// The sole `#[allow(unsafe_code)]` in this crate is the field-sum-verified `Pod`/`Zeroable`
-// implementation on `Globals` and `Instance` in `instance.rs`.
+// The sole `#[allow(unsafe_code)]` sites in this crate are the field-sum-verified `Pod`/`Zeroable`
+// implementations on `Globals` and `Instance` in `instance.rs` and on `BackdropCompositeUniform`
+// below.
 #![deny(unsafe_code)]
 
 pub mod atlas;
+pub mod backdrop_math;
 mod bounds;
 pub mod dither;
+pub mod effects_pod;
 mod f16;
 mod homography;
 mod instance;
@@ -21,12 +25,20 @@ pub mod needs_gpu;
 mod place;
 pub mod shader_consts;
 pub mod shader_spec;
+pub mod subtree_capture;
 
 pub use atlas::{
     ATLAS_SIZE, AtlasCpuResidency, COVERAGE_LCD_BGR, COVERAGE_LCD_RGB, Fill, FillDriftSource,
     GlyphAtlas, OUTLINE_MIN_ROWS, OUTLINE_WIDTH, OutlineBacking, OutlineSupport, OutlineSurface,
     QueuedFill, ResidentTileEntry, dual_source_state, is_fill_bench_recording, note_dual_source,
     with_dual_source_for_test,
+};
+pub use backdrop_math::{
+    BACKDROP_FILTER_PARAM, BackdropCompositeUniform, BackdropFilterDraw, EffectBackdropDraw,
+    EffectBackdropInput, EffectBackdropState, GapSummary, LayerStep, MAX_BACKDROP_BLURS,
+    MAX_EFFECT_BACKDROP_BATCH, MIPS, Plan, PlannedEffectBackdrop, SIGMAS, SLOT, SLOTS, STEP,
+    gap_touches_region, jimenez_down13, level_scissor, levels, plan_effect_backdrop_batches,
+    plan_region, rects_overlap, slot_scissor, slot_unclipped_rect_px, summarize_gap,
 };
 pub use bounds::{
     LAYER_AFFINE_PARAM, LayerTransform, affine_bounds, invert_affine_2x3, turned_bounds,
@@ -35,6 +47,12 @@ pub use bounds::{
 pub use dither::{
     DITHER_ZERO_GATE, GRADIENT_ALPHA_DITHER, GRADIENT_RGB_DITHER, SHADOW_ALPHA_DITHER,
     can_skip_dithered_alpha_8bit, dither_alpha, dither_gradient, grain, pcg2d, zero_gate,
+};
+pub use effects_pod::{
+    BlurCohortSlot, DropShadowEntry, LAYER_DROP_SHADOW_PARAM, LAYER_MASK_PARAM,
+    LAYER_MOTION_BLUR_PARAM, LAYER_SCROLL_FADE_BLUR_PARAM, LayerDropShadowDraw, LayerMaskDraw,
+    LayerMotionBlurDraw, LayerScrollFadeBlurDraw, MAX_DROP_SHADOWS, MAX_MOTION_BLUR_TAPS,
+    MIN_MOTION_BLUR_PX, MIN_SCROLL_FADE_BLUR_PX, ScrollFadeBlurEdge, ScrollFadeExemptRange,
 };
 pub use f16::{f16_bits_to_f32, f32_to_f16_bits};
 pub use homography::{
@@ -45,8 +63,8 @@ pub use homography::{
 pub use instance::{
     Globals, INSTANCE_WORDS, Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH,
     KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_LAYER, KIND_LAYER_END, KIND_RADIAL, KIND_RECT,
-    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LAYER_FADE_STOPS_PARAM, NO_CLIP, OpacityFields, STOP_FADE_BIAS,
-    effect_mark, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
+    KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LAYER_FADE_STOPS_PARAM, NO_CLIP, OpacityFields,
+    STOP_FADE_BIAS, effect_mark, pack_clip_radii, pack_fade, pack_u64_f32, unpack_clip_radii,
     unpack_fade, unpack_u64_f32, word,
 };
 pub use layer::{ClipCurve, LayerSpec, MAX_LAYER_BLUR_SIGMA, layer_blur_sigma};
@@ -56,6 +74,47 @@ pub use shader_spec::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_MASK_STOPS, MAX_MOTION_BLUR_RADIUS, MAX_SHADER_TEXTURES,
     MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus,
 };
+pub use subtree_capture::{
+    CACHE_TILE_SIZE, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, LCD_MEAN_EPSILON,
+    MAX_CACHE_DIM, MAX_CLAMPED_ORIGIN, MAX_TILED_CACHE_DIM, MAX_TILED_COORD, MAX_UNIT_SPAN,
+    MAX_VISIBLE_TILES_PER_LAYER, MAX_WRAPPED_COORD, SubtreeCapture, TileGrid, TileKey,
+    TilePlacement, UNIT_SPAN_EPS, all_visible_tiles_resident, can_tile_cache_bounds, corner_extent,
+    is_promotable_unit_image, is_scissor_clip, is_unit_aligned_image, pack_tile_coord,
+    premul_to_straight_rgba, straight_alpha, tiled_cache_resident,
+};
+
+const _: () = {
+    const fn assert_pod<T: bytemuck::Pod>() {}
+    assert_pod::<[f32; 4]>();
+    const fn _check_fields(v: &BackdropCompositeUniform) {
+        let BackdropCompositeUniform {
+            place,
+            r_row,
+            g_row,
+            b_row,
+            a_row,
+            bias,
+        } = v;
+        let _: &[f32; 4] = place;
+        let _: &[f32; 4] = r_row;
+        let _: &[f32; 4] = g_row;
+        let _: &[f32; 4] = b_row;
+        let _: &[f32; 4] = a_row;
+        let _: &[f32; 4] = bias;
+    }
+    let _ = _check_fields;
+    assert!(
+        core::mem::size_of::<BackdropCompositeUniform>() == 6 * core::mem::size_of::<[f32; 4]>()
+    );
+};
+// SAFETY: `BackdropCompositeUniform` is `#[repr(C)]`, every field is exhaustively matched as
+// `[f32; 4]` (`bytemuck::Pod` / `Zeroable`), and `size_of` equals `6 * size_of::<[f32; 4]>()`,
+// so there are zero implicit padding bytes.
+#[allow(unsafe_code)]
+unsafe impl bytemuck::Zeroable for BackdropCompositeUniform {}
+// SAFETY: Every bit pattern is valid for `[f32; 4]` and zero padding bytes exist.
+#[allow(unsafe_code)]
+unsafe impl bytemuck::Pod for BackdropCompositeUniform {}
 
 #[cfg(test)]
 mod dither_tests;

@@ -1,6 +1,8 @@
 //! Block backgrounds, line fills, span/link decorations, highlights, and inline pill icons/images
 //! for [`Runtime::frame_snapshot`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
@@ -149,9 +151,9 @@ fn emit_marker_run(
     );
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_block_and_line_fills(
+    fn snapshot_block_and_line_fills(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -550,7 +552,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_text_decorations(
+    fn snapshot_text_decorations(
         &mut self,
         i: usize,
         key: &Option<Arc<str>>,
@@ -709,7 +711,7 @@ impl RuntimeCore {
     /// Emits shaped text runs, keycap fills, keycap text runs, and keycap icons for a tooltip's
     /// laid-out rows in [`Runtime::frame_snapshot`] without rasterizing into any atlas.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_tooltip_rows(
+    fn snapshot_tooltip_rows(
         &mut self,
         rows: &[crate::runtime::input::help::draw::TipRow],
         full: [f32; 4],
@@ -789,4 +791,11 @@ impl RuntimeCore {
             top += (row.ch + look.row_gap) * s;
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotTextDecoCoreExt {
+    fn snapshot_block_and_line_fills(&mut self, i: usize, key: &Option<Arc<str>>, x0: f32, x1: f32, origin: [f32; 2], glide: [f32; 2], s: f32, inv_s: f32, tk: f32, o: f32, text_color: Color, clip: [f32; 4]);
+    fn snapshot_text_decorations(&mut self, i: usize, key: &Option<Arc<str>>, s: f32, inv_s: f32, o: f32, color: Color, tk: f32, base_rest: [f32; 2], glide: [f32; 2], clip: [f32; 4], shown: [f32; 2], shown_x: [f32; 2], rows: &std::ops::Range<f32>, link_fx: &selection::links::LinkFx);
+    fn snapshot_tooltip_rows(&mut self, rows: &[crate::runtime::input::help::draw::TipRow], full: [f32; 4], pivot: [f32; 2], wrap: f32, k: f32, alpha: f32, s: f32, look: &crate::HelpLook);
 }

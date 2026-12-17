@@ -1,20 +1,22 @@
 //! Per-frame collection of `El::web_image` / `El::web_image_fit` draws in CSS pixels.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::sync::Arc;
 
 use super::*;
 use crate::web_image::{WebImageClip, WebImageDraw};
 
-impl RuntimeCore {
+impl PaintWebImageCoreExt for RuntimeCore {
     /// Visible `El::web_image` / `El::web_image_fit` elements from the last built frame.
     #[inline]
-    #[doc(hidden)] pub fn web_images(&self) -> &[WebImageDraw] {
+    fn web_images(&self) -> &[WebImageDraw] {
         self.paint.web_images()
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn record_web_image(
+    fn record_web_image(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -181,4 +183,10 @@ impl RuntimeCore {
             transform,
         });
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintWebImageCoreExt {
+    fn web_images(&self) -> &[WebImageDraw];
+    fn record_web_image(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], border_inset: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], turn_index: u32);
 }

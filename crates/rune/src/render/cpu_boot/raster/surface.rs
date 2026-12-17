@@ -51,7 +51,7 @@ impl Surface {
     }
 
     #[inline]
-    pub(super) fn blend_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: crate::render::BlendMode) {
+    pub(super) fn blend_mode(&mut self, x: u32, y: u32, c: [f32; 4], mode: rune_core::BlendMode) {
         blend::blend_rgba(self.row(x, y, 1), c, mode);
     }
 

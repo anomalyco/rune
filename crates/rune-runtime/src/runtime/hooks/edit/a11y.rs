@@ -1,11 +1,179 @@
-//! Accessibility and flatten text-preparation hook dispatchers backed by `EDIT_HOOK`.
+//! Accessibility sub-table (`EDIT_A11Y_HOOK`) and flatten text-preparation hook dispatchers
+//! paired with `EDIT_HOOK`.
 
 use std::borrow::Cow;
+#[cfg(feature = "text-edit")]
+use std::sync::OnceLock;
 
 use super::edit;
-use crate::a11y::text::runs::Line;
-use crate::el::{Flow, InputSpec, TextSpec};
-use crate::runtime::semantic::SemanticView;
+use crate::el::{Flow, InputSpec, TextSpec, Tx};
+use crate::runtime::AppDriver;
+use crate::runtime::semantic::hooks::Line;
+use crate::runtime::semantic::{SemanticHost, SemanticView};
+
+/// Accessibility dispatch sub-table registered alongside `EDIT_HOOK` before the primary slot is
+/// published.
+#[allow(clippy::type_complexity)]
+#[doc(hidden)]
+pub struct EditA11yHooks {
+    #[doc(hidden)]
+    pub a11y_edit_set_value: fn(
+        &mut SemanticHost<'_>,
+        &mut dyn AppDriver,
+        String,
+        rune_core::zeroize::Zeroizing<String>,
+        &mut Tx,
+    ) -> bool,
+    #[doc(hidden)]
+    pub a11y_edit_replace: fn(
+        &mut SemanticHost<'_>,
+        &mut dyn AppDriver,
+        String,
+        rune_core::zeroize::Zeroizing<String>,
+        &mut Tx,
+    ) -> bool,
+    #[doc(hidden)]
+    pub a11y_edit_select:
+        fn(&mut SemanticHost<'_>, &mut dyn AppDriver, String, usize, usize, &mut Tx) -> bool,
+    #[doc(hidden)]
+    pub a11y_field_display_misspelled: fn(SemanticView<'_>, usize, &str) -> Vec<(usize, usize)>,
+    #[doc(hidden)]
+    pub a11y_field_display_misspelled_in_bands:
+        fn(SemanticView<'_>, usize, &str, &[(usize, usize)]) -> Vec<(usize, usize)>,
+    #[doc(hidden)]
+    pub a11y_split_lines_for_spelling:
+        fn(&str, Vec<Line>, &[(usize, usize)], usize) -> Vec<Line>,
+    #[doc(hidden)]
+    pub a11y_split_lines_for_spelling_with:
+        fn(Option<&str>, Vec<Line>, &[(usize, usize)], usize, bool) -> Vec<Line>,
+    #[doc(hidden)]
+    pub a11y_field_select_bytes: fn(&InputSpec, usize, usize) -> (usize, usize),
+    #[doc(hidden)]
+    pub a11y_hash_input_node_print: fn(
+        SemanticView<'_>,
+        usize,
+        &InputSpec,
+        bool,
+        bool,
+        bool,
+        &mut rune_core::fx::FxHasher,
+        &mut u64,
+    ),
+    #[doc(hidden)]
+    pub a11y_hash_input_text: fn(&InputSpec, &mut rune_core::fx::FxHasher),
+    #[doc(hidden)]
+    pub a11y_field_selection:
+        fn(SemanticView<'_>, usize, &str, &[Line]) -> Option<crate::a11y::TextSelection>,
+    #[doc(hidden)]
+    pub a11y_field_display_selection: fn(&InputSpec, bool) -> Option<(usize, usize)>,
+    #[doc(hidden)]
+    pub a11y_input_drawn_text: for<'a> fn(&'a InputSpec) -> Cow<'a, str>,
+    #[doc(hidden)]
+    pub a11y_input_drawn_len: fn(Option<&TextSpec>, &InputSpec) -> Option<usize>,
+    #[doc(hidden)]
+    pub a11y_input_props: fn(SemanticView<'_>, usize, &InputSpec, &mut crate::a11y::Node),
+    #[doc(hidden)]
+    pub a11y_uses_long_field: fn(SemanticView<'_>, usize) -> bool,
+    #[doc(hidden)]
+    pub a11y_long_field_lines_box_print:
+        fn(SemanticView<'_>, usize, &crate::a11y::tree::Walk) -> u64,
+    #[doc(hidden)]
+    pub a11y_long_field_build_lines_box: fn(
+        SemanticView<'_>,
+        usize,
+        &crate::a11y::tree::Walk,
+    ) -> Vec<(crate::a11y::NodeId, crate::a11y::Node)>,
+    #[doc(hidden)]
+    pub a11y_hash_input_line_cache:
+        fn(SemanticView<'_>, usize, &InputSpec, &mut rune_core::fx::FxHasher),
+    #[doc(hidden)]
+    pub a11y_focused_input_hash: fn(SemanticView<'_>) -> u64,
+    #[doc(hidden)]
+    pub a11y_input_focus_hash: fn(SemanticView<'_>, &crate::runtime::types::Node) -> u64,
+}
+
+#[cfg(feature = "text-edit")]
+static EDIT_A11Y_HOOK: OnceLock<EditA11yHooks> = OnceLock::new();
+#[cfg(feature = "text-edit")]
+static EDIT_A11Y_BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the text-field accessibility sub-table; the first registration wins.
+#[inline]
+#[doc(hidden)]
+pub fn register_edit_a11y(hooks: EditA11yHooks) {
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_A11Y_HOOK.set(hooks).ok();
+    }
+    #[cfg(not(feature = "text-edit"))]
+    let _ = hooks;
+}
+
+/// Registers the lazy bootstrap populating `EDIT_A11Y_HOOK` when editing initializes; the first
+/// registration wins.
+#[inline]
+#[doc(hidden)]
+pub fn register_edit_a11y_bootstrap(boot: fn()) {
+    #[cfg(feature = "text-edit")]
+    {
+        EDIT_A11Y_BOOTSTRAP.set(boot).ok();
+    }
+    #[cfg(not(feature = "text-edit"))]
+    let _ = boot;
+}
+
+#[cfg(feature = "text-edit")]
+#[cold]
+#[inline(never)]
+pub(super) fn ensure_edit_a11y() {
+    if EDIT_A11Y_HOOK.get().is_some() {
+        return;
+    }
+    if let Some(boot) = EDIT_A11Y_BOOTSTRAP.get() {
+        boot();
+        if EDIT_A11Y_HOOK.get().is_some() {
+            return;
+        }
+    }
+    // Temporary default bootstrap until `rune-runtime-a11y` is extracted into its own crate.
+    register_edit_a11y(EditA11yHooks {
+        a11y_edit_set_value: crate::a11y::actions::edit_set_value,
+        a11y_edit_replace: crate::a11y::actions::edit_replace,
+        a11y_edit_select: crate::a11y::actions::edit_select,
+        a11y_field_display_misspelled: crate::a11y::text::field_display_misspelled,
+        a11y_field_display_misspelled_in_bands:
+            crate::a11y::text::field_display_misspelled_in_bands,
+        a11y_split_lines_for_spelling: crate::a11y::text::split_lines_for_spelling,
+        a11y_split_lines_for_spelling_with: crate::a11y::text::split_lines_for_spelling_with,
+        a11y_field_select_bytes: crate::a11y::actions::field_select_bytes_impl,
+        a11y_hash_input_node_print: crate::a11y::node::hash_input_node_print_impl,
+        a11y_hash_input_text: crate::a11y::node::hash_input_text_impl,
+        a11y_field_selection: crate::a11y::text::field_selection_impl,
+        a11y_field_display_selection: crate::a11y::text::field_display_selection_impl,
+        a11y_input_drawn_text: crate::a11y::text::input_drawn_text_impl,
+        a11y_input_drawn_len: crate::a11y::text::input_drawn_len_impl,
+        a11y_input_props: crate::a11y::text::input_props_impl,
+        a11y_uses_long_field: crate::a11y::text::uses_long_field_impl,
+        a11y_long_field_lines_box_print: crate::a11y::text::lines_box_print_impl,
+        a11y_long_field_build_lines_box: crate::a11y::text::build_lines_box_impl,
+        a11y_hash_input_line_cache: crate::a11y::text::hash_input_line_cache_impl,
+        a11y_focused_input_hash: crate::a11y::tree::focused_input_hash_impl,
+        a11y_input_focus_hash: crate::a11y::tree::input_focus_hash_impl,
+    });
+}
+
+#[inline(always)]
+pub(super) fn edit_a11y() -> Option<&'static EditA11yHooks> {
+    #[cfg(feature = "text-edit")]
+    {
+        edit()?;
+        EDIT_A11Y_HOOK.get()
+    }
+    #[cfg(not(feature = "text-edit"))]
+    {
+        None
+    }
+}
 
 /// Compact `TextEdit` flags needed by `flatten::text_prep` without referencing `rune-edit` methods.
 #[derive(Clone, Copy, Default)]
@@ -71,7 +239,7 @@ use crate::runtime::semantic::SemanticView;
     anchor: usize,
     focus: usize,
 ) -> Option<(usize, usize)> {
-    let h = edit()?;
+    let h = edit_a11y()?;
     Some((h.a11y_field_select_bytes)(input, anchor, focus))
 }
 
@@ -87,7 +255,7 @@ use crate::runtime::semantic::SemanticView;
     h: &mut rune_core::fx::FxHasher,
     text_content_hash: &mut u64,
 ) {
-    if let Some(hooks) = edit() {
+    if let Some(hooks) = edit_a11y() {
         (hooks.a11y_hash_input_node_print)(
             view,
             i,
@@ -103,7 +271,7 @@ use crate::runtime::semantic::SemanticView;
 
 #[inline]
 #[doc(hidden)] pub fn a11y_hash_input_text(input: &InputSpec, h: &mut rune_core::fx::FxHasher) {
-    if let Some(hooks) = edit() {
+    if let Some(hooks) = edit_a11y() {
         (hooks.a11y_hash_input_text)(input, h);
     }
 }
@@ -115,7 +283,7 @@ use crate::runtime::semantic::SemanticView;
     content: &str,
     lines: &[Line],
 ) -> Option<crate::a11y::TextSelection> {
-    let h = edit()?;
+    let h = edit_a11y()?;
     (h.a11y_field_selection)(view, i, content, lines)
 }
 
@@ -124,19 +292,19 @@ use crate::runtime::semantic::SemanticView;
     input: &InputSpec,
     check_secure: bool,
 ) -> Option<(usize, usize)> {
-    let h = edit()?;
+    let h = edit_a11y()?;
     (h.a11y_field_display_selection)(input, check_secure)
 }
 
 #[inline]
 #[doc(hidden)] pub fn a11y_input_drawn_text<'a>(input: &'a InputSpec) -> Option<Cow<'a, str>> {
-    let h = edit()?;
+    let h = edit_a11y()?;
     Some((h.a11y_input_drawn_text)(input))
 }
 
 #[inline]
 #[doc(hidden)] pub fn a11y_input_drawn_len(spec: Option<&TextSpec>, input: &InputSpec) -> Option<usize> {
-    let h = edit()?;
+    let h = edit_a11y()?;
     (h.a11y_input_drawn_len)(spec, input)
 }
 
@@ -147,14 +315,14 @@ use crate::runtime::semantic::SemanticView;
     input: &InputSpec,
     node: &mut crate::a11y::Node,
 ) {
-    if let Some(h) = edit() {
+    if let Some(h) = edit_a11y() {
         (h.a11y_input_props)(view, i, input, node);
     }
 }
 
 #[inline]
 #[doc(hidden)] pub fn a11y_uses_long_field(view: SemanticView<'_>, i: usize) -> bool {
-    let Some(h) = edit() else {
+    let Some(h) = edit_a11y() else {
         return false;
     };
     (h.a11y_uses_long_field)(view, i)
@@ -166,7 +334,7 @@ use crate::runtime::semantic::SemanticView;
     i: usize,
     w: &crate::a11y::tree::Walk,
 ) -> u64 {
-    let Some(h) = edit() else {
+    let Some(h) = edit_a11y() else {
         return 0;
     };
     (h.a11y_long_field_lines_box_print)(view, i, w)
@@ -178,7 +346,7 @@ use crate::runtime::semantic::SemanticView;
     i: usize,
     w: &crate::a11y::tree::Walk,
 ) -> Vec<(crate::a11y::NodeId, crate::a11y::Node)> {
-    let Some(h) = edit() else {
+    let Some(h) = edit_a11y() else {
         return Vec::new();
     };
     (h.a11y_long_field_build_lines_box)(view, i, w)
@@ -191,14 +359,14 @@ use crate::runtime::semantic::SemanticView;
     input: &InputSpec,
     h: &mut rune_core::fx::FxHasher,
 ) {
-    if let Some(hooks) = edit() {
+    if let Some(hooks) = edit_a11y() {
         (hooks.a11y_hash_input_line_cache)(view, i, input, h);
     }
 }
 
 #[inline]
 #[doc(hidden)] pub fn a11y_focused_input_hash(view: SemanticView<'_>) -> u64 {
-    let Some(h) = edit() else {
+    let Some(h) = edit_a11y() else {
         return 0;
     };
     (h.a11y_focused_input_hash)(view)
@@ -209,7 +377,7 @@ use crate::runtime::semantic::SemanticView;
     view: SemanticView<'_>,
     n: &crate::runtime::types::Node,
 ) -> u64 {
-    let Some(h) = edit() else {
+    let Some(h) = edit_a11y() else {
         return 0;
     };
     (h.a11y_input_focus_hash)(view, n)

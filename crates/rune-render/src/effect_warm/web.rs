@@ -199,7 +199,11 @@ impl WebEffectWarmContext {
         {
             return;
         }
-        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new(device, &self.bind_layout);
+        let mut ba = layers::blur_atlas::BlurAtlasPipelines::new_with_key(
+            device,
+            &self.bind_layout,
+            self.uber_key,
+        );
         ba.ensure_blur(device, self.layer_format);
         ba.ensure_for_format(device, self.format);
         if self.layer_format != self.format {

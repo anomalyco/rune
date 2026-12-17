@@ -158,7 +158,7 @@ pub use rune_core::{Blend, BlendMode};
 #[cfg(test)]
 pub(crate) use rune_render::{ATLAS_PAGE0_START_ROWS, ATLAS_START_ROWS};
 pub use rune_render::CLIP_WGSL;
-#[cfg(any(feature = "cpu-boot", test))]
+#[cfg(test)]
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::{Value, json};
+use rune_json::{Value, json};
 
 use crate::frame::capture::{CaptureKind, CapturedData};
 use crate::tooling::inspect_socket::MAX_PENDING_SNAPS;
@@ -82,7 +82,7 @@ pub(super) fn summarize_windows(
             matched_default = Some((key.clone(), frame));
         }
         out.push(json!({
-            "key": key,
+            "key": &key,
             "frame": frame,
             "revision": h.inspect_rt().commit_generation(),
             "idle": idle,
@@ -231,7 +231,7 @@ pub(super) fn dispatch_overlay_inspect_batch(
 /// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
 pub(crate) fn overlay_inspect_tree_payload(ov: &crate::overlay::OverlayHost) -> Value {
     let rt = ov.inspect_rt();
-    let tree = tree_json_core(rt, rt.clock);
+    let tree = rune_json::parse_owned(&tree_json_core(rt, rt.clock).to_string()).unwrap_or(Value::Null);
     json!({
         "frame": ov.inspect_presented_frame(),
         "revision": rt.commit_generation(),

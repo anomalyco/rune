@@ -1,6 +1,8 @@
 //! Semantic layer, clip, transform, and opacity-group stack management for
 //! [`Runtime::frame_snapshot`].
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 use crate::runtime::paint::build::layers::{LayerScope, NodeLayers};
@@ -102,11 +104,11 @@ impl paint_state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_reopen_raised_layers(
+    fn snapshot_reopen_raised_layers(
         &mut self,
         node_parent: Option<usize>,
         stop_at: Option<usize>,
@@ -165,7 +167,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_close_layers(
+    fn snapshot_close_layers(
         &mut self,
         to_parent: Option<Option<usize>>,
     ) {
@@ -195,7 +197,7 @@ impl RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_open_node_layers(
+    fn snapshot_open_node_layers(
         &mut self,
         node: NodeLayers<'_>,
     ) -> LayerScope {
@@ -391,7 +393,7 @@ impl RuntimeCore {
     /// Modulates colors of commands emitted by node `i` when `eff_brightness != 1.0`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_apply_brightness(
+    fn snapshot_apply_brightness(
         &mut self,
         i: usize,
         brightness: f32,
@@ -444,7 +446,7 @@ impl RuntimeCore {
     /// Applies a 5×4 sRGB colour-matrix filter to commands emitted by node `i`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_apply_color_matrix(
+    fn snapshot_apply_color_matrix(
         &mut self,
         i: usize,
         matrix: crate::color_matrix::ColorMatrix,
@@ -477,4 +479,13 @@ impl RuntimeCore {
             rec.warn("color_matrix", key);
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotLayersCoreExt {
+    fn snapshot_reopen_raised_layers(&mut self, node_parent: Option<usize>, stop_at: Option<usize>, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold: &mut InhCold);
+    fn snapshot_close_layers(&mut self, to_parent: Option<Option<usize>>);
+    fn snapshot_open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope;
+    fn snapshot_apply_brightness(&mut self, i: usize, brightness: f32);
+    fn snapshot_apply_color_matrix(&mut self, i: usize, matrix: crate::color_matrix::ColorMatrix);
 }

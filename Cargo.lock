@@ -1297,6 +1297,7 @@ dependencies = [
  "rune-preview",
  "rune-render",
  "rune-runtime",
+ "rune-shape",
  "rune-speech",
  "rune-spell",
  "rune-split-macro",
@@ -1305,6 +1306,7 @@ dependencies = [
  "rune-text",
  "rune-transfer",
  "rune-unix",
+ "rune-vector",
  "rune-wgsl",
  "rune-win32",
  "rune-window",
@@ -1373,7 +1375,6 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "libc",
- "rune-deflate",
  "rune-json",
  "rune-motion",
  "rune-time",
@@ -1420,9 +1421,11 @@ dependencies = [
  "rune-motion",
  "rune-paint",
  "rune-present",
+ "rune-shape",
  "rune-spell",
  "rune-text-types",
  "rune-transfer",
+ "rune-vector",
  "serde",
  "serde_json",
 ]
@@ -1553,6 +1556,7 @@ dependencies = [
  "rune-jpeg",
  "rune-objc",
  "rune-svg",
+ "rune-vector",
  "rune-webp",
  "rune-win32",
  "wasm-bindgen",
@@ -1811,6 +1815,7 @@ dependencies = [
  "rune-objc",
  "rune-paint",
  "rune-present",
+ "rune-shape",
  "rune-staging",
  "rune-text",
  "rune-wgsl",
@@ -1847,6 +1852,13 @@ dependencies = [
 [[package]]
 name = "rune-sha"
 version = "0.1.0"
+
+[[package]]
+name = "rune-shape"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+]
 
 [[package]]
 name = "rune-speech"
@@ -1912,6 +1924,7 @@ dependencies = [
  "rune-motion",
  "rune-objc",
  "rune-paint",
+ "rune-shape",
  "rune-svg",
  "rune-text-types",
  "rune-unicode",
@@ -1960,6 +1973,7 @@ dependencies = [
  "rune-core",
  "rune-edit",
  "rune-image",
+ "rune-json",
  "rune-objc",
  "rune-win32",
  "serde_json",
@@ -1998,6 +2012,17 @@ dependencies = [
 [[package]]
 name = "rune-url"
 version = "0.1.0"
+
+[[package]]
+name = "rune-vector"
+version = "0.0.1"
+dependencies = [
+ "rune-core",
+ "rune-deflate",
+ "rune-json",
+ "rune-motion",
+ "rune-shape",
+]
 
 [[package]]
 name = "rune-webp"

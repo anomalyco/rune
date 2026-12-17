@@ -82,11 +82,11 @@ fn pacing_skips_and_acquire_pressure_log_distinct_buckets_and_reset_per_frame() 
     assert_eq!(lines.len(), 2);
     assert_eq!(
         lines[0]["pacing_skip"],
-        serde_json::json!({ "stale": 1, "submit_gap": 2, "target_gap": 1, "drain": 1 })
+        rune_json::json!({ "stale": 1, "submit_gap": 2, "target_gap": 1, "drain": 1 })
     );
     assert_eq!(
         lines[0]["missed"],
-        serde_json::json!({
+        rune_json::json!({
             "occluded": 0,
             "timeout": 0,
             "outdated": 0,

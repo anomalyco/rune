@@ -172,11 +172,11 @@ impl Host {
         let effects = step_mac_post_frame_chores(&mut self.mac_chores, MacPostFrameEvent::AboutToWait);
         for effect in effects {
             let MacPostFrameEffect::RunChores = effect;
-            crate::native_menu::hooks::bar_ready();
+            crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_ready();
             if self.life.shown()
                 && let Some(w) = &self.win
             {
-                crate::native_menu::hooks::list_window(&w.window);
+                crate::overlay::runtime_hooks::shell_presenters::native_menu_list_window(&w.window);
             }
             self.menus.drain();
             // The display link that waited for the first frame, or for a window not drawn here.

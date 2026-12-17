@@ -71,24 +71,42 @@ impl Dx12RenderPipeline {
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
+        let vs_pre = desc.vertex.module.try_resolve_precompiled(
+            desc.vertex.entry_point,
+            &desc.layout.bindings,
+            desc.vertex.constants,
+        );
+        let fs_pre = desc.fragment.as_ref().and_then(|frag| {
+            frag.module.try_resolve_precompiled(
+                frag.entry_point,
+                &desc.layout.bindings,
+                frag.constants,
+            )
+        });
+        // Reuse precompiled WGSL bytecode only when both selected stages match; otherwise compile
+        // every WGSL stage together so runtime `TEXCOORD{N}` varyings never pair with precompiled
+        // Naga `LOC{N}` varyings (and specialized fragment overrides stay aligned).
+        let both_precompiled = vs_pre.is_some() && (desc.fragment.is_none() || fs_pre.is_some());
         let vs_bytes = desc
             .vertex
             .module
-            .resolve_bytecode(
+            .resolve_bytecode_with_precompiled(
                 desc.vertex.entry_point,
                 ShaderStageKind::Vertex,
                 &desc.layout.bindings,
                 desc.vertex.constants,
+                vs_pre.filter(|_| both_precompiled),
             )
             .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?;
         let fs_bytes = match &desc.fragment {
             Some(frag) => Some(
                 frag.module
-                    .resolve_bytecode(
+                    .resolve_bytecode_with_precompiled(
                         frag.entry_point,
                         ShaderStageKind::Fragment,
                         &desc.layout.bindings,
                         frag.constants,
+                        fs_pre.filter(|_| both_precompiled),
                     )
                     .map_err(|e| Dx12Error::InvalidArgument(e.to_string()))?,
             ),

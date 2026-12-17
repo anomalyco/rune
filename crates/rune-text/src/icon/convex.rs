@@ -410,7 +410,7 @@ impl Convexicator {
 /// Skia's elements for SVG path data: arcs as the conics `SkPath::arcTo` makes, the rest as is.
 pub(super) fn parse(d: &str) -> Vec<El> {
     let mut out = Elements(Vec::new());
-    let _ = rune_core::shape::parse_svg_path(d, &mut out);
+    let _ = rune_shape::parse_svg_path(d, &mut out);
     out.0
 }
 
@@ -420,7 +420,7 @@ fn v(p: [f32; 2]) -> V {
     V::new(p[0], p[1])
 }
 
-impl rune_core::shape::SvgPathSink for Elements {
+impl rune_shape::SvgPathSink for Elements {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

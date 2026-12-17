@@ -1,4 +1,6 @@
 //! Frame paint setup, per-node post-primitive inheritance/hit registration, and frame teardown.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub mod cold;
@@ -117,9 +119,9 @@ use super::*;
     #[doc(hidden)] pub layers: &'a mut Vec<(usize, usize, usize)>,
 }
 
-impl RuntimeCore {
+impl PaintBuildFinishCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
+    fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
             i, n_nodes, s, p, pinh, pinh_clip, pcold_buf, parent_cold, parent_clip_id, first_instance, primitive_start,
             surface_start, faded_slot, text_start, border_inset, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
@@ -462,7 +464,7 @@ impl RuntimeCore {
     /// Composed `(eff_brightness, smart_invert_exempt, eff_color_matrix)` for node `i` under
     /// inherited `pcold`, combining `El::brightness`, `El::color_matrix` presets, and Smart Invert.
     #[inline]
-    #[doc(hidden)] pub fn node_eff_color_filters(
+    fn node_eff_color_filters(
         &self,
         i: usize,
         pcold: &InhCold,
@@ -521,11 +523,19 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn skip_hidden_paint_node(&mut self, i: usize, mut pinh: Inh) {
+    fn skip_hidden_paint_node(&mut self, i: usize, mut pinh: Inh) {
         pinh.set_anchor_hidden(true);
         self.paint.inh_scratch[i] = pinh;
         self.paint.drawn[i] = [0.0; 4];
         self.paint.seen.set(i, false);
         self.keep_painted(i, false, None);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildFinishCoreExt {
+    fn finish_node_paint(&mut self, d: NodeFinish<'_>);
+    fn node_eff_color_filters(&self, i: usize, pcold: &InhCold) -> (f32, bool, Option<crate::color_matrix::ColorMatrix>);
+    fn node_eff_brightness(&self, i: usize, inherited: f32) -> f32;
+    fn skip_hidden_paint_node(&mut self, i: usize, pinh: Inh);
 }

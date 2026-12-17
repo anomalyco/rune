@@ -2,6 +2,8 @@
 //! [`VirtualWindowCertificate`] construction, and `O(1)` live generation/offset verification for
 //! GPU pose-only retained scrolling.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2, snap::grid};
 
 #[doc(hidden)] pub mod auto_pose;
@@ -79,7 +81,7 @@ const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
         && cov.clip_provenance == ClipProvenance::ProvenFixedRect
 }
 
-impl RuntimeCore {
+impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
     /// Normalizes a retained layer's `ScrollConfig` against the owning real scroll viewport:
     /// - Resolves `PopulatedRange::default()` (`0..0`) to `[0, st.max + viewport]` along active
     ///   scroll axes so consumers never have to guess document lengths.
@@ -87,7 +89,7 @@ impl RuntimeCore {
     ///   `ScrollState::max + base_bounds.h` across `CommitKind::Remount` passes that do not
     ///   re-run `view()`, while actual `PoseOnly` admission remains bounded strictly by
     ///   `PaintedCoverage` and [`VirtualWindowCertificate`].
-    #[doc(hidden)] pub fn effective_retained_scroll_spec(
+    fn effective_retained_scroll_spec(
         &self,
         viewport_idx: usize,
         root_node: NodeId,
@@ -113,7 +115,7 @@ impl RuntimeCore {
     /// Predicts the exact drawn `(x, y)` scroll offset that `finish_node_paint` is about to bake
     /// for `node_index` during the current `build()` pass (before `st.drawn` / `st.drawn_x` have
     /// been overwritten from the previous frame).
-    #[doc(hidden)] pub fn preview_scroll_offset_for_open(
+    fn preview_scroll_offset_for_open(
         &self,
         node_index: usize,
         root_node: NodeId,
@@ -148,7 +150,7 @@ impl RuntimeCore {
     ///   vertical indexed `virtual_rows` list.
     /// - `Err(())` fail-closed when `viewport_idx` owns multiple, nested, 2D, horizontal, eager,
     ///   pinned-tail, rebased, sticky-header, focused, or selection-pinned virtual lists.
-    #[doc(hidden)] pub fn structural_virtual_list_for_viewport(
+    fn structural_virtual_list_for_viewport(
         &self,
         viewport_idx: usize,
     ) -> Result<Option<(usize, &VirtualList)>, ()> {
@@ -159,7 +161,7 @@ impl RuntimeCore {
     /// offset bounds against `target_offset_y` when provided (for pre-arming on Notch 1 UP from
     /// `stick_bottom` before the first frame steps `st.offset` off `st.max`) while keeping live
     /// `st.offset` validation for actual `PoseOnly` admission.
-    #[doc(hidden)] pub fn structural_virtual_list_for_viewport_at(
+    fn structural_virtual_list_for_viewport_at(
         &self,
         viewport_idx: usize,
         target_offset_y: Option<f32>,
@@ -311,7 +313,7 @@ impl RuntimeCore {
     /// Checks full structural AND settled/idle-fill/idle-growth eligibility for scroll viewport
     /// `viewport_idx` (excluding per-offset `needs_window` / `viewport_uncovered` checks so offset
     /// crossings classify cleanly as [`PoseRejectReason::OutsidePaintedCoverage`]).
-    #[doc(hidden)] pub fn eligible_virtual_list_for_viewport(
+    fn eligible_virtual_list_for_viewport(
         &self,
         viewport_idx: usize,
     ) -> Result<Option<(usize, &VirtualList)>, ()> {
@@ -389,7 +391,7 @@ impl RuntimeCore {
     /// Fail-closed: if `cap` owns any virtual list or `virtual_items` container that fails any
     /// structural, settlement, coverage, or remount-boundary invariant at `base_scroll_offset`,
     /// sets `painted_coverage.has_pose_blocking_descendants = true` and returns `None`.
-    #[doc(hidden)] pub fn build_virtual_window_certificate(
+    fn build_virtual_window_certificate(
         &self,
         cap: &OpenRetainedCapture,
         base_scroll_offset: Vec2,
@@ -521,7 +523,7 @@ impl RuntimeCore {
     /// scroll offsets.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn verify_armed_virtual_window_live_inner(
+    fn verify_armed_virtual_window_live_inner(
         &self,
         armed: &ArmedPoseLayer,
         candidate_scroll: Option<(f64, f64)>,
@@ -669,7 +671,7 @@ impl RuntimeCore {
     /// own deferred offscreen overscan hydration (no `virtual_items` and no other virtual list
     /// waiting for a fill frame), allowing active in-certificate `PoseOnly` scrolling to continue
     /// until the viewport approaches its mounted boundary or scroll stops.
-    #[doc(hidden)] pub fn armed_scrollport_sole_virtual_fill(&self) -> bool {
+    fn armed_scrollport_sole_virtual_fill(&self) -> bool {
         if !self.commit.virtual_items.is_empty() {
             return false;
         }
@@ -706,7 +708,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub fn armed_pose_idle_unchanged_impl(&self) -> bool {
+    fn armed_pose_idle_unchanged_impl(&self) -> bool {
         let Some(bridge) = self.paint.present.as_deref() else { return false };
         if bridge.armed_pose_layer().is_none()
             || bridge.has_pending_pose_wheel()
@@ -738,4 +740,18 @@ impl RuntimeCore {
             && !self.edit.caret_blink.is_pulsing()
             && self.edit.caret_blink.due().is_none_or(|(_, due)| due > now)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedVirtualWindowCoreExt {
+    fn effective_retained_scroll_spec(&self, viewport_idx: usize, root_node: NodeId, base_bounds: PresentRect, spec: RetainedLayerSpec) -> RetainedLayerSpec;
+    fn preview_scroll_offset_for_open(&self, node_index: usize, root_node: NodeId, scale: f32, spec: &RetainedLayerSpec) -> Vec2;
+    fn structural_virtual_list_for_viewport(&self, viewport_idx: usize) -> Result<Option<(usize, &VirtualList)>, ()>;
+    fn structural_virtual_list_for_viewport_at(&self, viewport_idx: usize, target_offset_y: Option<f32>) -> Result<Option<(usize, &VirtualList)>, ()>;
+    fn has_unsettled_entering_rows(&self, list_path: &str, v: &VirtualList) -> bool;
+    fn eligible_virtual_list_for_viewport(&self, viewport_idx: usize) -> Result<Option<(usize, &VirtualList)>, ()>;
+    fn build_virtual_window_certificate(&self, cap: &OpenRetainedCapture, base_scroll_offset: Vec2, painted_coverage: &mut PaintedCoverage) -> Option<VirtualWindowCertificate>;
+    fn verify_armed_virtual_window_live_inner(&self, armed: &ArmedPoseLayer, candidate_scroll: Option<(f64, f64)>, allow_visible_slide: bool) -> Result<(), PoseRejectReason>;
+    fn armed_scrollport_sole_virtual_fill(&self) -> bool;
+    fn armed_pose_idle_unchanged_impl(&self) -> bool;
 }

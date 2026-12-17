@@ -794,15 +794,10 @@ fn wgsl_sources_have_lf_endings_and_match_embedded() {
     let mut noop = |_: &str| {};
     let wgsl = ShaderTexts::load(root, &mut noop);
     let uber = wgsl.assemble_uber();
-    let files = [
+    let core_files = [
         ("clip.wgsl", crate::uber_wgsl::CLIP, wgsl.clip.as_str()),
         ("shader.wgsl", crate::uber_wgsl::SHADER, wgsl.shader.as_str()),
         ("outline.wgsl", crate::uber_wgsl::OUTLINE, wgsl.outline.as_str()),
-        ("layer_blur.wgsl", crate::uber_wgsl::LAYER_BLUR, wgsl.layer_blur.as_str()),
-        ("blur_atlas.wgsl", crate::uber_wgsl::BLUR_ATLAS, wgsl.blur_atlas.as_str()),
-        ("blur_atlas_composite.wgsl", crate::uber_wgsl::BLUR_ATLAS_COMPOSITE, wgsl.blur_atlas_composite.as_str()),
-        ("backdrop_blur.wgsl", crate::uber_wgsl::BACKDROP_BLUR, wgsl.backdrop_blur.as_str()),
-        ("backdrop_composite.wgsl", crate::uber_wgsl::BACKDROP_COMPOSITE, wgsl.backdrop_composite.as_str()),
         ("surface_alpha.wgsl", crate::uber_wgsl::SURFACE_ALPHA, wgsl.surface_alpha.as_str()),
         ("image_fast.wgsl", crate::uber_wgsl::IMAGE_FAST, wgsl.image_fast.as_str()),
         ("glyph_compact.wgsl", crate::uber_wgsl::GLYPH_COMPACT, wgsl.glyph_compact.as_str()),
@@ -813,7 +808,14 @@ fn wgsl_sources_have_lf_endings_and_match_embedded() {
         ("glyph_compact_lcd_unfaded.wgsl", crate::uber_wgsl::GLYPH_COMPACT_LCD_UNFADED, wgsl.glyph_compact_lcd_unfaded.as_str()),
         ("glyph_lcd_atlas.wgsl", crate::uber_wgsl::GLYPH_LCD_ATLAS, wgsl.glyph_lcd_atlas.as_str()),
     ];
-    for (name, embedded, normalized) in files {
+    let fx_files = [
+        ("layer_blur.wgsl", crate::uber_wgsl::fx_wgsl::LAYER_BLUR, crate::uber_wgsl::LAYER_BLUR, wgsl.layer_blur.as_str()),
+        ("blur_atlas.wgsl", crate::uber_wgsl::fx_wgsl::BLUR_ATLAS, crate::uber_wgsl::BLUR_ATLAS, wgsl.blur_atlas.as_str()),
+        ("blur_atlas_composite.wgsl", crate::uber_wgsl::fx_wgsl::BLUR_ATLAS_COMPOSITE, crate::uber_wgsl::BLUR_ATLAS_COMPOSITE, wgsl.blur_atlas_composite.as_str()),
+        ("backdrop_blur.wgsl", crate::uber_wgsl::fx_wgsl::BACKDROP_BLUR, crate::uber_wgsl::BACKDROP_BLUR, wgsl.backdrop_blur.as_str()),
+        ("backdrop_composite.wgsl", crate::uber_wgsl::fx_wgsl::BACKDROP_COMPOSITE, crate::uber_wgsl::BACKDROP_COMPOSITE, wgsl.backdrop_composite.as_str()),
+    ];
+    let check_file = |name: &str, embedded: &str, normalized: &str| {
         let raw = std::fs::read(root.join("src/shaders").join(name))
             .unwrap_or_else(|e| panic!("read src/shaders/{name}: {e}"));
         assert!(
@@ -821,7 +823,23 @@ fn wgsl_sources_have_lf_endings_and_match_embedded() {
             "src/shaders/{name} must use LF line endings so include_str! hashes match (.gitattributes)"
         );
         assert_eq!(embedded, normalized, "embedded {name} drifted from LF source");
+    };
+    for (name, embedded, normalized) in core_files {
+        check_file(name, embedded, normalized);
     }
+    for (idx, (name, fx_embedded, reexported, normalized)) in fx_files.into_iter().enumerate() {
+        check_file(name, fx_embedded, normalized);
+        assert_eq!(fx_embedded, reexported, "fx_wgsl {name} diverged from uber_wgsl re-export");
+        assert_eq!(
+            crate::uber_wgsl::fx_wgsl::SHADER_SOURCES[idx], fx_embedded,
+            "fx_wgsl::SHADER_SOURCES[{idx}] must match {name}"
+        );
+    }
+    assert_eq!(crate::uber_wgsl::blur_atlas(), crate::uber_wgsl::fx_wgsl::blur_atlas());
+    assert_eq!(
+        crate::uber_wgsl::blur_atlas_composite(),
+        crate::uber_wgsl::fx_wgsl::blur_atlas_composite()
+    );
     assert_eq!(crate::uber_wgsl::CLASSIC_BLAKE3, uber.classic_hash);
     assert_eq!(crate::uber_wgsl::WINDFOIL_BLAKE3, uber.windfoil_hash);
     assert_eq!(crate::uber_wgsl::classic_blake3(), uber.classic_hash);
@@ -848,6 +866,7 @@ fn precompiled_dxbc_metallib_and_spv_archives_are_fresh() {
         }
     }
     dxbc_freshness::check_all_dxbc_keys(root, &wgsl, &uber, &dual_wgsl, &pinned_off, &mut report, &mut noop);
+    dxbc_freshness::check_pass_hash_tables_partition(root, &mut report, &mut noop);
     let _ = precompiled_check::check_dxbc(root, &wgsl, &uber, &pinned_off, &[], &mut report, &mut noop);
     let _ = precompiled_check::check_metallib(root, &uber.classic_hash, &uber.windfoil_hash, true, false, &[], &mut report, &mut noop);
     check_spv(root, &wgsl, &uber, &dual_wgsl, &pinned_off, &mut report, &mut noop);

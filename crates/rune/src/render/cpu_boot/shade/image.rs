@@ -3,8 +3,8 @@
 #[cfg(test)]
 use super::{clamp01, mix4, scale4, sd_rounded};
 #[cfg(test)]
-use crate::render::Instance;
-use crate::render::instance::shader_consts;
+use rune_paint::Instance;
+use rune_paint::shader_consts;
 
 /// Source gamut tag decoded from `KIND_IMAGE` `params.z` (`0` = sRGB, `1` = Display P3, `2` = BT.2020).
 #[inline]
@@ -78,11 +78,11 @@ pub(super) fn decode_texel_bytes(
             ]
         };
         let [r, g, b] = if gamut == 2 {
-            crate::color::linear_bt2020_to_srgb(lin)
+            rune_core::color::linear_bt2020_to_srgb(lin)
         } else {
-            crate::color::linear_p3_to_srgb(lin)
+            rune_core::color::linear_p3_to_srgb(lin)
         };
-        let enc = |v: f32| crate::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
+        let enc = |v: f32| rune_core::color::srgb_encode(v.clamp(0.0, 1.0)) * a;
         return [enc(r), enc(g), enc(b), a];
     }
     if !premultiplied {
@@ -101,7 +101,7 @@ pub(super) fn decode_texel_bytes(
             1.0,
         ];
     }
-    let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
+    let e = |v: u8| rune_core::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
     [e(c[0]), e(c[1]), e(c[2]), a]
 }
 
@@ -110,8 +110,8 @@ pub(super) fn srgb_tables() -> &'static ([f32; 256], [f32; 256]) {
     static TABLES: std::sync::OnceLock<([f32; 256], [f32; 256])> = std::sync::OnceLock::new();
     TABLES.get_or_init(|| {
         let decoded: [f32; 256] =
-            std::array::from_fn(|v| crate::color::srgb_decode(v as f32 / 255.0));
-        (decoded, decoded.map(crate::color::srgb_encode))
+            std::array::from_fn(|v| rune_core::color::srgb_decode(v as f32 / 255.0));
+        (decoded, decoded.map(rune_core::color::srgb_encode))
     })
 }
 
@@ -203,7 +203,7 @@ pub(in crate::render::cpu_boot) fn image(
         && (p[0] - 0.5) == (p[0] - 0.5).floor()
         && (p[1] - 0.5) == (p[1] - 0.5).floor();
     let nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0
-        || (pixel_centred && crate::render::upload::is_unit_aligned_image(i));
+        || (pixel_centred && rune_paint::is_unit_aligned_image(i));
     let gamut = image_gamut_from_flags(flags);
     let wrap = if i.params[3].is_finite() {
         (i.params[3].max(0.0) + 0.5) as u32

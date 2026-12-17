@@ -318,3 +318,199 @@ impl PaintState {
         self.text_quads.len()
     }
 }
+// When `retained-paint` is disabled, `paint/keep/stub.rs` (outside this file fence) still owns
+// its own `EPOCH` counter; callers stay on `paint_keep::{next_epoch, current_epoch}` until the
+// paint crate extraction unifies them.
+static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// A new commit epoch for a node built from its element.
+#[inline]
+#[doc(hidden)]
+pub fn next_epoch() -> u32 {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+#[doc(hidden)]
+pub fn current_epoch() -> u32 {
+    EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const LARGE_ALLOC_BYTES: usize = 128 * 1024;
+
+#[inline]
+fn headroom_1_125(len: usize, floor: usize) -> usize {
+    if len == 0 {
+        return floor;
+    }
+    let margin = (len >> 3).max((floor >> 2).min(16));
+    let raw = len.saturating_add(margin);
+    if raw <= floor {
+        floor
+    } else {
+        (raw.saturating_add(63) & !63).max(floor)
+    }
+}
+
+#[inline]
+fn headroom_for<T>(len: usize, floor: usize) -> usize {
+    let tight = headroom_1_125(len, floor);
+    let elem_bytes = std::mem::size_of::<T>();
+    if elem_bytes == 0 {
+        return tight;
+    }
+    let max_cap = (isize::MAX as usize) / elem_bytes;
+    let tight = tight.min(max_cap);
+    if len > 0 && tight.saturating_mul(elem_bytes) >= LARGE_ALLOC_BYTES {
+        let min_large = LARGE_ALLOC_BYTES.div_ceil(elem_bytes);
+        let margin = (len >> 4).max((floor >> 2).min(16));
+        let raw = len.saturating_add(margin).max(min_large).min(max_cap);
+        let msb = (usize::BITS - 1 - raw.leading_zeros()) as usize;
+        let step = 1usize << msb.saturating_sub(2);
+        let page_elems = 1usize << 12usize.saturating_sub(elem_bytes.trailing_zeros() as usize);
+        let align = step.max(page_elems);
+        let bucket = raw
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .filter(|&b| b <= max_cap)
+            .unwrap_or(max_cap);
+        bucket.max(floor.min(max_cap))
+    } else {
+        tight
+    }
+}
+
+/// Shrinks a live vector symmetrically: `headroom_for::<T>(v.len(), floor)` on periodic active
+/// `trim_unused` (`idle_rest = false`) and exact `1.0×` (with `floor`) on idle `rest`
+/// (`idle_rest = true`).
+#[inline]
+#[doc(hidden)]
+pub fn shrink_live_vec<T>(v: &mut Vec<T>, floor: usize, idle_rest: bool) {
+    let target = if idle_rest {
+        v.len().max(floor)
+    } else {
+        headroom_for::<T>(v.len(), floor)
+    };
+    if v.capacity() > target {
+        v.shrink_to(target);
+    }
+}
+
+/// Converts a collapsed [`TextHighlight`](crate::TextHighlight) caret marker into a sanitized
+/// non-pulsing [`CaretStyle`](crate::CaretStyle) so paint and layout queries share exact bar
+/// width, vertical inset, centering, and corner radius.
+#[inline]
+#[doc(hidden)]
+pub fn highlight_caret_style(h: &crate::text::TextHighlight) -> crate::CaretStyle {
+    crate::CaretStyle {
+        width: h.caret_width,
+        inset: h.caret_inset,
+        radius: h.radius,
+        pulse: None,
+    }
+    .sanitized()
+}
+
+/// Painted caret bar width in device pixels for `style` at element scale `scale` and display
+/// scale `s`, applying integer pixel snapping at `scale == 1` and a `1 px` floor.
+#[inline]
+#[doc(hidden)]
+pub fn caret_width_px(style: Option<crate::CaretStyle>, scale: f32, s: f32) -> f32 {
+    let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
+    if (scale - 1.0).abs() <= 1e-5 {
+        (width_pt * s).round().max(1.0)
+    } else {
+        (width_pt * s * scale).max(1.0)
+    }
+}
+
+/// Horizontal centering shift (in device px or logical points matching `caret_w`'s units) for a
+/// custom-width caret. Returns `0.0` at the default 1.5 pt width so existing carets stay exact.
+#[inline]
+#[doc(hidden)]
+pub fn caret_center_offset_px(style: Option<crate::CaretStyle>, caret_w: f32) -> f32 {
+    if style.is_some_and(|st| (st.width - crate::CaretStyle::DEFAULT_WIDTH).abs() > 1e-6) {
+        caret_w * 0.5
+    } else {
+        0.0
+    }
+}
+
+/// Applies the built-in 10% top/bottom line-box trim plus any extra [`crate::CaretStyle::inset`],
+/// clamping so the caret stays vertically centered with height at least `min(base_h, 1.0)` px.
+#[inline]
+#[doc(hidden)]
+pub fn caret_vertical_span(
+    cy: f32,
+    h: f32,
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> (f32, f32) {
+    let base_inset = h * 0.1;
+    let base_h = h * 0.8;
+    let extra_pt = style.map_or(0.0, |st| st.inset);
+    if extra_pt <= 0.0 {
+        return (cy + base_inset, base_h);
+    }
+    let max_extra = (base_h - 1.0).max(0.0) * 0.5;
+    let extra = (extra_pt * s * scale).clamp(0.0, max_extra);
+    (
+        cy + base_inset + extra,
+        (base_h - 2.0 * extra).max(base_h.min(1.0)),
+    )
+}
+
+/// Computes the painted caret rectangle `[x, y, w, h]` in device pixels from layout origin
+/// `(origin_x, origin_y)` (device px), unscaled layout-space caret top-left `(bb_x0, bb_y0)` and
+/// `line_h`, element scale `scale`, display scale `s`, optional glide `glide_x`, and `style`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[doc(hidden)]
+pub fn caret_pixel_rect(
+    origin_x: f32,
+    origin_y: f32,
+    bb_x0: f32,
+    bb_y0: f32,
+    line_h: f32,
+    scale: f32,
+    s: f32,
+    glide_x: Option<f32>,
+    style: Option<crate::CaretStyle>,
+) -> [f32; 4] {
+    let caret_w = caret_width_px(style, scale, s);
+    let half = caret_center_offset_px(style, caret_w);
+    let unshifted_x = bb_x0 * scale;
+    let local_x = if half > 0.0 {
+        (unshifted_x - half).max(0.0)
+    } else {
+        unshifted_x
+    };
+    let cx = origin_x + local_x;
+    let caret_x = if (scale - 1.0).abs() <= 1e-5 {
+        let gx = glide_x.unwrap_or(0.0);
+        (cx - gx).round() + gx
+    } else {
+        cx
+    };
+    let cy = origin_y + bb_y0 * scale;
+    let (caret_y, caret_h) = caret_vertical_span(cy, line_h * scale, scale, s, style);
+    [caret_x, caret_y, caret_w, caret_h]
+}
+
+/// Corner radius in device pixels for a painted caret rect, capped at half the shorter edge so
+/// radii `>= width * 0.5` yield pill caps.
+#[inline]
+#[doc(hidden)]
+pub fn caret_radius_px(
+    rect: [f32; 4],
+    scale: f32,
+    s: f32,
+    style: Option<crate::CaretStyle>,
+) -> f32 {
+    let radius_pt = style.map_or(0.0, |st| st.radius);
+    if radius_pt <= 0.0 {
+        return 0.0;
+    }
+    (radius_pt * s * scale).clamp(0.0, rect[2].min(rect[3]).max(0.0) * 0.5)
+}

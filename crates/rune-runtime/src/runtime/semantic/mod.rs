@@ -5,8 +5,20 @@
 use crate::runtime::RuntimeCore;
 
 #[doc(hidden)] pub mod forward;
+#[doc(hidden)] pub mod hooks;
 #[doc(hidden)] pub mod host;
 #[doc(hidden)] pub mod view;
+
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)]
+pub use hooks::A11yWalkStats;
+#[doc(hidden)]
+pub use hooks::{
+    A11yAct, A11yAuditOptions, A11yAuditRule, A11yIssue, A11yModalMask, A11yTreeSlot,
+    ANNOUNCER, AccessibilityLink, Changes, DelegateAct, Line, QueuedActionFence, ROOT,
+    SelectTextAct, SemanticActionFence, SemanticActionRejection, SemanticRevision, TOOLTIP,
+    covered, element_id, link_id, split_id,
+};
 
 /// Order-sensitive non-zero hash over active modal `(node_id, optional_host_id)` pairs; returns
 /// `0` only when no modal layer is active.

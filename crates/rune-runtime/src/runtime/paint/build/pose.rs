@@ -1,5 +1,7 @@
 //! Per-node pose helpers extracted from `build`: sticky and flight inheritance, static-scale
 //! settling, sticky frame bounds, matched-flight cover, and loop wake scheduling.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline(always)]
@@ -21,34 +23,11 @@ use super::*;
 }
 
 #[doc(hidden)] pub use super::cold::{rebase_screen_box, update_sticky_frame};
+#[doc(hidden)] pub use crate::runtime::motion::tracks::{
+    FlightDest, ancestor_scene_offset, apply_size_frac, flight_rest_delta, interaction_scale,
+    size_frac,
+};
 
-/// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
-/// Returns `[None, None]` in O(1) without touching the animation store when `n` has neither live
-/// bindings nor retired size-fraction tracks.
-#[inline(always)]
-#[doc(hidden)] pub fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
-    let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) else { return [None, None] };
-    if rare.live.is_empty() && rare.retired_size_frac == 0 {
-        return [None, None];
-    }
-    let mut mask = rare.retired_size_frac;
-    for b in &rare.live {
-        match b.property {
-            crate::live::Property::WidthFrac => mask |= types::NodeRare::RETIRED_W_FRAC,
-            crate::live::Property::HeightFrac => mask |= types::NodeRare::RETIRED_H_FRAC,
-            _ => {}
-        }
-    }
-    if mask == 0 {
-        return [None, None];
-    }
-    [
-        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0)
-            .then(|| scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
-        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0)
-            .then(|| scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
-    ]
-}
 
 /// Target `[w_frac, h_frac]` at rest for `pixel_snap` gliding while a smoothed `live_w_frac` /
 /// `live_h_frac` spring is in flight.
@@ -61,48 +40,6 @@ use super::*;
     ]
 }
 
-/// Scales `[x0, y0, x1, y1]` along X and/or Y by `frac` (`>= 0.0`) anchored at `origin`
-/// (default `[0.5, 0.5]`), leaving unbound axes bit-identical.
-#[inline(always)]
-#[doc(hidden)] pub fn apply_size_frac(mut edges: [f32; 4], origin: Option<[f32; 2]>, frac: [Option<f32>; 2]) -> [f32; 4] {
-    if frac[0].is_none() && frac[1].is_none() {
-        return edges;
-    }
-    let [ox, oy] = origin.unwrap_or([0.5, 0.5]);
-    if let Some(wf) = frac[0] {
-        let wf = if wf.is_finite() { wf.max(0.0) } else { 0.0 };
-        if wf != 1.0 {
-            let w = (edges[2] - edges[0]).max(0.0);
-            let nw = (w * wf).min(1e15);
-            if ox == 0.0 {
-                edges[2] = edges[0] + nw;
-            } else if ox == 1.0 {
-                edges[0] = edges[2] - nw;
-            } else {
-                let x0 = edges[0] + ox * (w - nw);
-                edges[0] = x0;
-                edges[2] = x0 + nw;
-            }
-        }
-    }
-    if let Some(hf) = frac[1] {
-        let hf = if hf.is_finite() { hf.max(0.0) } else { 0.0 };
-        if hf != 1.0 {
-            let h = (edges[3] - edges[1]).max(0.0);
-            let nh = (h * hf).min(1e15);
-            if oy == 0.0 {
-                edges[3] = edges[1] + nh;
-            } else if oy == 1.0 {
-                edges[1] = edges[3] - nh;
-            } else {
-                let y0 = edges[1] + oy * (h - nh);
-                edges[1] = y0;
-                edges[3] = y0 + nh;
-            }
-        }
-    }
-    edges
-}
 
 /// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
 /// neither fraction is springing or the resting edges already match `cur_edges`.
@@ -127,99 +64,7 @@ use super::*;
     (rest_edges != cur_edges).then_some(rest_edges)
 }
 
-/// Destination transform a lifted matched flight blends into as `prop::TRAVEL` runs from 0 to 1.
-#[derive(Clone, Copy)]
-#[doc(hidden)] pub struct FlightDest {
-    held: (f32, [f32; 2], [f32; 2]),
-    dxy: [f32; 2],
-    anc_off: [f32; 2],
-    travel: [f32; 2],
-    root_dy: f32,
-}
 
-/// Sum of `prop::OFFSET` (`live_offset` and `El::offset`) across a node's ancestors in `scene`.
-#[inline]
-#[doc(hidden)] pub fn ancestor_scene_offset(nodes: &[Node], scene: &Scene, parent: Option<usize>) -> [f32; 2] {
-    let mut off = [0.0f32; 2];
-    let mut cur = parent;
-    while let Some(pi) = cur {
-        if let Some(o) = scene.get(nodes[pi].id, prop::OFFSET) {
-            off[0] += o.x;
-            off[1] += o.y;
-        }
-        cur = nodes[pi].parent();
-    }
-    off
-}
-
-/// Edge delta `rest - end` between where a matched flight lands on screen (under `held` zoom,
-/// ancestor scene offsets `anc_off` and scroll/growth `dxy`) and where its scene path ends.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn flight_rest_delta(
-    scene: &Scene,
-    n: &Node,
-    p_rect: rune_motion::Rect,
-    own_sc: f32,
-    row_h: f32,
-    held: (f32, [f32; 2], [f32; 2]),
-    dxy: [f32; 2],
-    anc_off: [f32; 2],
-    root_dy: f32,
-) -> [f32; 4] {
-    let (k_d, a_d, a_to) = held;
-    let frac = size_frac(scene, n);
-    if (k_d - 1.0).abs() <= 1e-5
-        && a_d == a_to
-        && dxy == [0.0, root_dy]
-        && anc_off == [0.0; 2]
-        && (own_sc - 1.0).abs() <= 1e-5
-        && frac == [None, None]
-    {
-        return [0.0; 4];
-    }
-    let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-    let (end_rect, anc_off) = match scene.path_end(n.id) {
-        Some(r) => (r.translated(own_off), anc_off),
-        // Path ended while exiting: `p_rect` already rides `parent_origin` (includes `anc_off`).
-        None => (p_rect, [0.0; 2]),
-    };
-    let mut end = end_rect.edges();
-    if row_h >= 0.0 {
-        end[3] = end[1] + row_h;
-    }
-    let rest_raw = apply_size_frac([
-        end[0] + anc_off[0] + dxy[0],
-        end[1] + anc_off[1] + dxy[1],
-        end[2] + anc_off[0] + dxy[0],
-        end[3] + anc_off[1] + dxy[1],
-    ], n.vis.origin, frac);
-    let rest = if (own_sc - 1.0).abs() > 1e-5 {
-        let pivot = match n.vis.origin {
-            Some([ox, oy]) => [end_rect.x + anc_off[0] + ox * end_rect.w, end_rect.y + anc_off[1] + oy * end_rect.h],
-            None => [end_rect.x + anc_off[0] + 0.5 * end_rect.w, end_rect.y + anc_off[1] + 0.5 * end_rect.h],
-        };
-        let centre = [pivot[0] + dxy[0], pivot[1] + dxy[1]];
-        let centre_to = [a_to[0] + (centre[0] - a_d[0]) * k_d, a_to[1] + (centre[1] - a_d[1]) * k_d];
-        let full = k_d * own_sc;
-        [
-            centre_to[0] + (rest_raw[0] - centre[0]) * full,
-            centre_to[1] + (rest_raw[1] - centre[1]) * full,
-            centre_to[0] + (rest_raw[2] - centre[0]) * full,
-            centre_to[1] + (rest_raw[3] - centre[1]) * full,
-        ]
-    } else if (k_d - 1.0).abs() > 1e-5 || a_d != a_to {
-        [
-            a_to[0] + (rest_raw[0] - a_d[0]) * k_d,
-            a_to[1] + (rest_raw[1] - a_d[1]) * k_d,
-            a_to[0] + (rest_raw[2] - a_d[0]) * k_d,
-            a_to[1] + (rest_raw[3] - a_d[1]) * k_d,
-        ]
-    } else {
-        rest_raw
-    };
-    [rest[0] - end[0], rest[1] - (end[1] + root_dy), rest[2] - end[2], rest[3] - (end[3] + root_dy)]
-}
 
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
 /// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
@@ -296,10 +141,10 @@ use super::*;
     Some((k, [x, (ph - n.local.h * k) * 0.5]))
 }
 
-impl RuntimeCore {
+impl PaintBuildPoseCoreExt for RuntimeCore {
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn apply_sticky_inh(
+    fn apply_sticky_inh(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -318,279 +163,12 @@ impl RuntimeCore {
     }
 }
 
-impl crate::runtime::tracks::MotionState {
-    #[allow(clippy::too_many_arguments)]
-    fn settle_lifted(
-        &self,
-        node_id: NodeId,
-        node_parent: Option<usize>,
-        paint: &mut paint_state::PaintState,
-        pinh: &mut Inh,
-        pinh_clips: &mut ([f32; 4], [f32; 4]),
-        pcold: &mut InhCold,
-        scale: f32,
-        dxy: [f32; 2],
-        anchor: [f32; 2],
-        anchor_to: [f32; 2],
-    ) {
-        let [clip, fade, fade_origin]: [[f32; 4]; 3] = if self.launches().flying(node_id) {
-            [crate::render::NO_CLIP, [0.0; 4], pcold.fade_origin]
-        } else {
-            pcold.outer.unwrap_or_else(|| {
-                let clip = if paint.inh_mod_of(pinh).turn != 0 { screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch) } else { pinh_clips.0 };
-                [clip, pcold.fade, pcold.fade_origin]
-            })
-        };
-        pinh.opacity = 1.0;
-        *pinh_clips = (clip, clip);
-        paint.update_inh_mod(pinh, |m| { m.paint_opacity = 1.0; m.hit_opacity = 1.0; m.scale = scale; m.turn = 0; });
-        pinh.dx = dxy[0];
-        pinh.dy = dxy[1];
-        pinh.scale_motion = ScaleMotion::Still;
-        pinh.set_scale_tracked(false);
-        pinh.set_in_cache(false);
-        pinh.set_skip_paint(false);
-        pcold.fade = fade;
-        pcold.fade_origin = fade_origin;
-        pcold.paint_fade = fade;
-        pcold.paint_fade_origin = fade_origin;
-        pcold.rounded = None;
-        pcold.group_hidden = false;
-        pcold.anchor = anchor;
-        pcold.anchor_to = anchor_to;
-        pcold.blur = 0.0;
-        pcold.brightness = 1.0;
-        pcold.color_matrix = None;
-        pcold.cover = [0.0; 2];
-        pcold.outer = None;
-        pcold.scale_target = scale;
-        pcold.scale_lands_at_one = (scale - 1.0).abs() <= 1e-5;
-        pcold.press_off_by = [0.0; 2];
-        pcold.snap_layer = 0;
-        pcold.snap_parent = None;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn flight_inh(
-        &mut self,
-        nodes: &[Node],
-        paint: &mut paint_state::PaintState,
-        scene: &Scene,
-        commit_gen: u64,
-        scroll: &crate::runtime::scroll::requests::ScrollTables,
-        node_id: NodeId,
-        node_parent: Option<usize>,
-        lifted: bool,
-        presented_y: f32,
-        target_y: f32,
-        root_dy: f32,
-        env_scale: f32,
-        clip_scale: f32,
-        viewport: (f32, f32),
-        live: bool,
-        pinh: &mut Inh,
-        pinh_clips: &mut ([f32; 4], [f32; 4]),
-        pcold: &mut InhCold,
-    ) -> Option<FlightDest> {
-        let dxy = [pinh.dx - pcold.cover[0], pinh.dy - pcold.cover[1]];
-        if lifted && self.launches().launched(node_id) {
-            let dest_clip = if paint.inh_mod_of(pinh).turn != 0 {
-                screen_clip_of(node_parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch)
-            } else {
-                pinh_clips.0
-            };
-            let orig_clip_top = dest_clip[1];
-            // An ancestor paint layer folds `paint_clip` / `paint_fade` into `clip` / `fade` and
-            // resets them, so keep hit-test and paint top fades distinct while falling back cleanly.
-            let dest_paint_top = pinh_clips.1[1].max(orig_clip_top);
-            let dest_bottom = self.launches().rise_bottom(node_id, node_parent, nodes, paint, env_scale)
-                .unwrap_or_else(|| pinh_clips.1[3].min(dest_clip[3]));
-            let orig_hit_top_fade = (pcold.fade[1], pcold.fade_origin[1]);
-            let orig_paint_top_fade = if pcold.paint_fade[1] != 0.0
-                && (pinh_clips.1[1] >= orig_clip_top
-                    || pcold.paint_fade_origin[1] + super::super::soft_edges::fade_extent(pcold.paint_fade[1]) > dest_paint_top)
-            {
-                (pcold.paint_fade[1], pcold.paint_fade_origin[1])
-            } else {
-                orig_hit_top_fade
-            };
-            let (scale, anchor, anchor_to) = pcold.still;
-            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, anchor, anchor_to);
-            let raw_dy = pinh.dy;
-            let fix = self.launches_mut().offset_fix(scene, node_id, [pinh.dx, pinh.dy], commit_gen, live);
-            (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
-            let straight = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
-            let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
-            let height = scene.presented(node_id).map_or(0.0, |p| p.rect.h * scale);
-            let ([dx, dy], spill) = self.launches_mut().rise_offset(
-                scene, node_id, scroll, scale, straight, dest_top_pt, dest_bottom / env_scale - height, live,
-            );
-            pinh.dx += dx;
-            pinh.dy += dy;
-            let cur_top_pt = straight + dy * scale;
-            let mut clip = self.launches().slot_clip(scene, node_id, cur_top_pt, dest_top_pt, env_scale)
-                .unwrap_or(crate::render::NO_CLIP);
-            let mut paint_clip = clip;
-            if let Some(spill) = spill {
-                let edge = dest_bottom + spill * env_scale;
-                clip[3] = clip[3].min(edge);
-                paint_clip[3] = paint_clip[3].min(edge);
-            }
-            let slot_top = clip[1];
-            let upward = self.launches().source_top(node_id).is_some_and(|st| st * env_scale >= dest_paint_top - 1.0);
-            // When launching upward from below the destination's top clip (e.g. a prompt rising
-            // from the composer into a timeline under a sticky session header), preserve the
-            // destination's top clip and sticky-header paint clip so tall bubbles never paint
-            // over header chrome while airborne.
-            if upward {
-                clip[1] = clip[1].max(orig_clip_top);
-                paint_clip[1] = paint_clip[1].max(dest_paint_top);
-            }
-            // Soften the active top clip edge without popping on handoff or landing: keep the
-            // destination's sticky-header fade whenever it reaches at least as deep as the unroll
-            // feather, and otherwise slide the 16 pt linear unroll feather from `slot_top` so
-            // `pack_fade` glides smoothly under even a hard top clip.
-            let feather_max = (16.0 * scale * env_scale).clamp(0.0, 65504.0);
-            let hidden_px = self.launches().slot_hidden_top_px(scene, node_id, env_scale);
-            let unroll_active = hidden_px > 0.5 && slot_top > crate::render::NO_CLIP[1] + 1.0;
-            let unroll_feather = feather_max.min(hidden_px);
-            if upward {
-                if orig_hit_top_fade.0 != 0.0 {
-                    pcold.fade[1] = orig_hit_top_fade.0;
-                    pcold.fade_origin[1] = orig_hit_top_fade.1;
-                }
-                let orig_end = if orig_paint_top_fade.0 != 0.0 {
-                    orig_paint_top_fade.1 + super::super::soft_edges::fade_extent(orig_paint_top_fade.0)
-                } else {
-                    f32::NEG_INFINITY
-                };
-                if unroll_active && slot_top + unroll_feather > paint_clip[1] && slot_top + unroll_feather > orig_end {
-                    pcold.paint_fade[1] = -unroll_feather;
-                    pcold.paint_fade_origin[1] = slot_top;
-                } else if orig_paint_top_fade.0 != 0.0 {
-                    pcold.paint_fade[1] = orig_paint_top_fade.0;
-                    pcold.paint_fade_origin[1] = orig_paint_top_fade.1;
-                }
-            } else if unroll_active {
-                pcold.paint_fade[1] = -unroll_feather;
-                pcold.paint_fade_origin[1] = slot_top;
-                pcold.fade[1] = -unroll_feather;
-                pcold.fade_origin[1] = slot_top;
-            }
-            // Soften the launching slot's bottom clip while the rising element still extends past
-            // it, tapering to 0 as its bottom clears the slot.
-            if clip[3] < crate::render::NO_CLIP[3] - 1.0
-                && let Some(p) = scene.presented(node_id)
-            {
-                let cur_bot_px = (cur_top_pt + p.rect.h * scale) * env_scale;
-                let below_px = (cur_bot_px - clip[3]).max(0.0);
-                if below_px > 0.5 {
-                    let feather = feather_max.min(below_px);
-                    pcold.paint_fade[3] = -feather;
-                    pcold.paint_fade_origin[3] = clip[3];
-                    pcold.fade[3] = -feather;
-                    pcold.fade_origin[3] = clip[3];
-                }
-            }
-            *pinh_clips = (clip, paint_clip);
-            return None;
-        }
-        let held = pcold.held;
-        let travel = scene.get(node_id, prop::TRAVEL).map_or([1.0, 1.0], |v| [v.x, v.y]);
-        let k_t = (0.5 * (travel[0] + travel[1])).clamp(0.0, 1.0);
-        let scale = 1.0 + (held.0 - 1.0) * k_t;
-        let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
-        if lifted {
-            self.settle_lifted(node_id, node_parent, paint, pinh, pinh_clips, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
-            self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh_clips, pcold);
-        } else {
-            paint.update_inh_mod(pinh, |m| m.scale = scale);
-            pinh.dx = dxy[0];
-            pinh.dy = dxy[1];
-            pinh.scale_motion = ScaleMotion::Still;
-            pinh.set_scale_tracked(false);
-            pcold.anchor = [0.0; 2];
-            pcold.anchor_to = [0.0; 2];
-            pcold.cover = [0.0; 2];
-            pcold.outer = None;
-            pcold.scale_target = scale;
-            pcold.press_off_by = [0.0; 2];
-            pcold.snap_layer = 0;
-            pcold.snap_parent = None;
-        }
-        Some(FlightDest { held, dxy, anc_off, travel, root_dy })
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn schedule_loop_wake(
-        &mut self,
-        paint: &mut paint_state::PaintState,
-        scene: &Scene,
-        clock: f64,
-        time_scale: f32,
-        node_id: NodeId,
-        lnow: f64,
-        now: f64,
-        ambient: &mut Option<f64>,
-    ) {
-        if let Some(track) = self.loop_track(node_id).copied() {
-            let node_k = scene.store().node_time_scale(node_id) as f64;
-            let wall_clock = matches!(track.spec().kind, rune_motion::LoopKind::OpacityCycle(_));
-            let active = track.active(lnow);
-            let running = time_scale > 0.0 && node_k > 0.0;
-            let armed_dwell = if active && running && let Some(rem) = track.dwell_remaining(lnow) {
-                let window_rem = rem / node_k;
-                let window_wake = now + window_rem;
-                let wall_rem = window_rem / f64::from(time_scale);
-                let wake = clock + wall_rem;
-                if wall_rem.is_finite() && wall_rem > 0.0 && window_wake.is_finite() && wake.is_finite() && wake > clock && window_wake > now {
-                    paint.note_cycle_other_deadline();
-                    self.arm_loop_wake(wake, window_wake);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if armed_dwell {
-                // Single timer wake at the end of the flat `Easing::Piecewise` dwell segment.
-            } else if let Some(dt) = track.frame_interval().filter(|_| active) {
-                if wall_clock || running {
-                    *ambient = Some(ambient.map_or(dt, |a| a.min(dt)));
-                    let wake = clock + dt;
-                    self.arm_loop_wake(wake, now + dt * time_scale as f64);
-                }
-            } else if running {
-                self.mark_loops_active(active);
-            }
-            if running && let Some(start) = track.pending_start(lnow) {
-                let window_start = now + (start - lnow) / node_k;
-                paint.note_cycle_other_deadline();
-                let wake = clock + (window_start - now) / time_scale as f64;
-                self.arm_loop_wake(wake, window_start);
-            }
-        }
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildPoseCoreExt {
+    fn apply_sticky_inh(&mut self, i: usize, node_parent: Option<usize>, p: &rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) -> f32;
 }
 
-/// Product of node `n`'s active element-state scales (`El::press_scale`, `El::hover_scale`, and
-/// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
-#[inline]
-#[doc(hidden)] pub fn interaction_scale(scene: &Scene, n: &Node) -> f32 {
-    let has_press = has_uniform_press_scale(scene, n);
-    let (has_hover, has_group) = n.vis.cold.get().map_or((false, false), |c| {
-        (c.hover_scale.is_some(), c.group_scale.is_some())
-    });
-    if !has_press && !has_hover && !has_group {
-        return 1.0;
-    }
-    let pk = if has_press { scene.get(n.id, P_PRESS_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let hk = if has_hover { scene.get(n.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-    let gk = if has_group { scene.get(n.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
-    pk * hk * gk
-}
+
 
 /// Returns `(current, target, animating)` for node `n`'s composed element-state scales
 /// (`press_scale` × `hover_scale` × `group_scale`), skipping all store lookups when none are set.

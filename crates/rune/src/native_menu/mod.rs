@@ -99,8 +99,8 @@ pub(crate) use hooks::promote_default_menu;
 pub(crate) use default_macos::set_layout_direction;
 #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
 pub(crate) use key_equivalent::set_key_equivalent;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use hooks::shutdown;
+// Shutdown routes through `overlay::runtime_hooks::shell_presenters::native_menu_shutdown`.
+// Preserve line count above `impl<S> App<S>` so `docs/api-index.md` line numbers stay unchanged.
 
 /// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -602,6 +602,36 @@ impl<S: 'static> AppHandle<S> {
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
     register_native_menu();
     macos::set_jump_menu(list);
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGuard {
+    #[inline]
+    fn drain(&mut self) {
+        Self::drain(self);
+    }
+
+    #[inline]
+    fn sync_app_menu_title(&mut self, runtime_core: &mut crate::runtime::RuntimeCore) -> bool {
+        Self::sync_app_menu_title(self, runtime_core)
+    }
+
+    #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
+    #[inline]
+    fn has_native_menubar(&self) -> bool {
+        Self::has_native_menubar(self)
+    }
+
+    #[cfg(any(
+        feature = "tooling",
+        feature = "hot",
+        all(debug_assertions, feature = "json"),
+        test
+    ))]
+    #[inline]
+    fn fire(&self, selector: &str) -> Result<(), MenuError> {
+        Self::fire(self, selector)
+    }
 }
 
 #[cfg(test)]

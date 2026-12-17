@@ -1,13 +1,18 @@
 //! A long paste's paragraphs that wait to be shaped (`text::Lazy`): shaped a few a frame, those
 //! the field shows first, and all of those near what an input needs before it reads them.
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 /// How long a frame shapes waiting paragraphs.
 const BUDGET: std::time::Duration = std::time::Duration::from_micros(1_500);
-/// Displayed byte threshold enabling automatic viewport-bounded fill and eviction on clipped inputs.
-#[doc(hidden)] pub const AUTO_VIEWPORT_FILL_MIN_BYTES: usize = 64 * 1024;
-/// Extra viewport heights retained around the painted clip during continuous background eviction.
-const EVICT_VIEWPORTS: f32 = 4.0;
+#[doc(hidden)] pub use types::tree_state::{
+    AUTO_VIEWPORT_FILL_MIN_BYTES, effective_reach, has_waiting_in_reach, has_waiting_in_rows,
+};
+use types::tree_state::{
+    EVICT_VIEWPORTS, collect_pinned_bytes, is_viewport_bounded_input, is_viewport_bounded_policy,
+    keep_rows_for, node_evict_due,
+};
 
 /// Which waiting text nodes [`RuntimeCore::fill_text_within`] may shape.
 #[derive(Clone, Copy)]
@@ -32,35 +37,6 @@ impl TextFillScope {
     }
 }
 
-#[inline]
-#[doc(hidden)] pub fn effective_reach(is_input: bool, viewport_bounded: bool, rows: (f32, f32), reach: Option<f32>) -> f32 {
-    if is_input && reach.is_none() && !viewport_bounded {
-        f32::INFINITY
-    } else {
-        (rows.1 - rows.0).max(0.0) * reach.unwrap_or(1.0) + 1.0
-    }
-}
-
-/// Whether `p` has any unshaped paragraph overlapping the inclusive vertical band `[top, bottom]`.
-#[inline]
-#[doc(hidden)] pub fn has_waiting_in_rows(p: &crate::text::ParagraphLayout, top: f32, bottom: f32) -> bool {
-    p.has_waiting_in_rows(top, bottom)
-}
-
-#[inline]
-#[doc(hidden)] pub fn has_waiting_in_reach(
-    p: &crate::text::ParagraphLayout,
-    rows: (f32, f32),
-    eff_reach: f32,
-) -> bool {
-    if !p.waiting() {
-        return false;
-    }
-    if eff_reach.is_infinite() {
-        return true;
-    }
-    has_waiting_in_rows(p, rows.0 - eff_reach, rows.1 + eff_reach)
-}
 
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
 #[doc(hidden)] pub fn visible_text_rows(
@@ -84,39 +60,25 @@ impl TextFillScope {
     }
 }
 
-impl types::TreeState {
-    /// Whether any painted text still has unshaped paragraphs needing a background fill frame:
-    /// every waiting paragraph for an input field, or those within a viewport's height of the
-    /// painted clip for a read-only `by_line` block (whose off-screen lines stay compact runs).
-    #[doc(hidden)] pub fn text_fill_due(&self, text_rows: &HashMap<NodeId, (f32, f32)>) -> bool {
-        text_rows.iter().any(|(&id, &rows)| {
-            let Some(n) = self.node_by_id(id) else { return false };
-            let Some(crate::text::TextLayout::Paragraphs(p)) = n.text_layout() else { return false };
-            let vp = is_viewport_bounded_input(n, rows);
-            has_waiting_in_reach(p, rows, effective_reach(n.input.is_some(), vp, rows, None))
-                || (vp && node_evict_due(n, p, rows, EVICT_VIEWPORTS))
-        })
-    }
-}
 
-impl RuntimeCore {
+impl PaintTextFillCoreExt for RuntimeCore {
     /// Shapes waiting paragraphs of each field for up to [`BUDGET`], prioritizing visible and
     /// focused fields and rotating across waiting candidates so no field starves. True while some
     /// still wait, so another frame comes.
-    #[doc(hidden)] pub fn fill_text(&mut self) -> bool {
+    fn fill_text(&mut self) -> bool {
         self.fill_text_within(BUDGET, None, TextFillScope::All)
     }
 
     /// Before an untargeted text-offset query: shapes every waiting paragraph within a window's
     /// height of the drawn rows.
-    #[doc(hidden)] pub fn fill_text_near(&mut self) {
+    fn fill_text_near(&mut self) {
         self.fill_text_within(std::time::Duration::MAX, Some(1.0), TextFillScope::All);
     }
 
     /// Before a targeted layout read (such as a post-dismiss secondary repost or text drag-drop
     /// caret lookup): shapes waiting paragraphs within a window's height of the drawn rows only
     /// inside `target`'s subtree.
-    #[doc(hidden)] pub fn fill_text_near_node(&mut self, target: usize) {
+    fn fill_text_near_node(&mut self, target: usize) {
         if self.paint.text_rows.is_empty()
             && self
                 .tree
@@ -136,7 +98,7 @@ impl RuntimeCore {
     /// menu, or touch handle drag): shapes waiting paragraphs within a window's height of the
     /// drawn rows only for `action`'s target subtree or focused node, leaving unrelated off-target
     /// `by_line` blocks to background [`BUDGET`] [`Self::fill_text`].
-    #[doc(hidden)] pub fn fill_text_near_for(&mut self, action: &Action) {
+    fn fill_text_near_for(&mut self, action: &Action) {
         let Some(scope) = self.text_fill_scope_for(action) else {
             return;
         };
@@ -177,7 +139,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn text_fill_due(&self) -> bool {
+    fn text_fill_due(&self) -> bool {
         self.tree.text_fill_due(&self.paint.text_rows)
     }
 
@@ -185,7 +147,7 @@ impl RuntimeCore {
     /// active (`500 µs`) or quiet-skip (`1,000 µs`) frame budget. Returns `true` while retired
     /// batches remain queued.
     #[inline]
-    #[doc(hidden)] pub fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
+    fn step_retired_text(&mut self, quiet_skip: bool) -> bool {
         if !self.text.has_retired_paragraphs() {
             return false;
         }
@@ -205,7 +167,7 @@ impl RuntimeCore {
     /// budget for the margin and off-screen paragraphs.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn fill_visible_by_line(
+    fn fill_visible_by_line(
         &mut self,
         i: usize,
         r: [f32; 4],
@@ -360,7 +322,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn fill_text_within(
+    fn fill_text_within(
         &mut self,
         budget: std::time::Duration,
         reach: Option<f32>,
@@ -591,7 +553,7 @@ impl RuntimeCore {
     /// Evicts strictly off-screen shaped paragraphs of every tracked viewport-bounded input
     /// outside `viewports` extra viewport heights of its painted clip (used by active soft trim
     /// and idle rest). Never sets `commit.dirty`, bumps `n.epoch`, or advances `text_fill_gen`.
-    #[doc(hidden)] pub fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool {
+    fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool {
         if self.paint.text_rows.is_empty() {
             return false;
         }
@@ -655,89 +617,32 @@ impl RuntimeCore {
     }
 }
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintTextFillCoreExt {
+    fn fill_text(&mut self) -> bool;
+    fn fill_text_near(&mut self);
+    fn fill_text_near_node(&mut self, target: usize);
+    fn fill_text_near_for(&mut self, action: &Action);
+    fn text_fill_scope_for(&self, action: &Action) -> Option<TextFillScope>;
+    fn text_fill_due(&self) -> bool;
+    fn step_retired_text(&mut self, quiet_skip: bool) -> bool;
+    fn fill_visible_by_line(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
+    fn fill_visible_by_line_cold(&mut self, i: usize, r: [f32; 4], exact_off: [f32; 2], sc: f32, cover: Option<(f32, [f32; 2])>, scale_motion: ScaleMotion, rest: f32, moving_to_one: bool, gliding: bool, shown: [f32; 2]);
+    fn fill_text_within(&mut self, budget: std::time::Duration, reach: Option<f32>, scope: TextFillScope) -> bool;
+    fn evict_offscreen_text(&mut self, viewports: f32, budget: std::time::Duration) -> bool;
+    fn evict_node_offscreen(&mut self, i: usize, rows: (f32, f32), viewports: f32, budget: std::time::Duration) -> bool;
+    fn prune_text_rows(&mut self);
+}
+
 /// Extra viewport heights retained around the painted clip during periodic active soft trim.
 #[doc(hidden)] pub const TRIM_EVICT_VIEWPORTS: f32 = 2.0;
 /// Extra viewport heights retained around the painted clip during idle rest.
 #[doc(hidden)] pub const REST_EVICT_VIEWPORTS: f32 = 1.0;
 
-#[inline]
-fn has_finite_vertical_clip(rows: (f32, f32)) -> bool {
-    rows.0.is_finite() && rows.1.is_finite() && rows.1 > rows.0 && (rows.1 - rows.0) < NO_CLIP[3] * 0.5
-}
-
-#[inline]
-fn is_viewport_bounded_policy(n: &Node) -> bool {
-    let Some(inp) = n.input.as_deref() else { return false };
-    if inp.single_line || inp.edit.is_secure() { return false; }
-    match inp.viewport_text_fill {
-        Some(v) => v,
-        None => n.text().is_some_and(|spec| spec.display_str(Some(inp)).len() >= AUTO_VIEWPORT_FILL_MIN_BYTES),
-    }
-}
-
-#[inline]
-fn is_viewport_bounded_input(n: &Node, rows: (f32, f32)) -> bool {
-    has_finite_vertical_clip(rows) && is_viewport_bounded_policy(n)
-}
 
 /// Whether `paint.text_rows` should keep tracking `n` even when `!p.waiting()` so off-screen
 /// eviction stays anchored to its painted vertical clip.
 #[inline]
 #[doc(hidden)] pub fn tracks_viewport_text_rows(n: &Node, rows: (f32, f32)) -> bool {
     is_viewport_bounded_input(n, rows)
-}
-
-#[inline]
-fn keep_rows_for(rows: (f32, f32), viewports: f32) -> (f32, f32) {
-    let margin = (rows.1 - rows.0).max(0.0) * viewports + 1.0;
-    (rows.0 - margin, rows.1 + margin)
-}
-
-fn collect_pinned_bytes(spec: &crate::el::TextSpec, inp: &crate::el::InputSpec, content: &str) -> Vec<(usize, usize)> {
-    let len = content.len();
-    let edit = &inp.edit;
-    let mlen = edit.text.len();
-    let dmap = edit.display_map_cow();
-    let mut out = Vec::with_capacity(4);
-    if let Some((pre, _)) = edit.preedit() {
-        let ps = edit.display_preedit_start().min(len);
-        out.push((ps, (ps + pre.len()).min(len)));
-        let c = crate::runtime::caret_index(edit, content).min(len);
-        out.push((c, c));
-    }
-    let mut push_model = |a: usize, b: usize| {
-        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-        let da = dmap.model_to_display(lo.min(mlen)).min(len);
-        let db = dmap.model_to_display_end(hi.min(mlen)).min(len);
-        out.push((da.min(db), da.max(db)));
-    };
-    push_model(edit.anchor, edit.focus);
-    if edit.has_extra_carets() {
-        for (sa, sf, _) in edit.secondary_carets() {
-            push_model(sa, sf);
-        }
-    }
-    if let Some(rare) = spec.cold.get().and_then(|c| c.rare.get()) {
-        for h in &rare.highlights {
-            if h.is_caret() {
-                let at = (h.start as usize).min(len);
-                out.push((at, at));
-            } else {
-                let (s, e) = ((h.start as usize).min(len), (h.end as usize).min(len));
-                out.push((s.min(e), s.max(e)));
-            }
-        }
-    }
-    out
-}
-
-fn node_evict_due(n: &Node, p: &std::rc::Rc<crate::text::ParagraphLayout>, rows: (f32, f32), viewports: f32) -> bool {
-    let keep_rows = keep_rows_for(rows, viewports);
-    if keep_rows.0 <= 0.0 && keep_rows.1 >= TextFlow::Paragraphs(p).height() {
-        return false;
-    }
-    let (Some(spec), Some(inp)) = (n.text(), n.input.as_deref()) else { return false };
-    let content = spec.display_str(Some(inp));
-    let pinned = collect_pinned_bytes(spec, inp, content);
-    crate::text::ParagraphLayout::has_evictable_offscreen(p, keep_rows, &pinned)
 }

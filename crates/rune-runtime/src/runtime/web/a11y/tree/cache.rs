@@ -11,6 +11,9 @@ use super::super::sync::is_spatial_prop;
 use super::{OWN_APP_SCROLL, OWN_NONE, OWN_PRES_TEST_ID, OWN_SCROLL_X, WalkState};
 use crate::present::PresentBridge;
 use crate::runtime::memo_reuse::A11yReusedSpan;
+use super::WebA11yTreeHelpers;
+#[allow(unused_imports)]
+use crate::runtime::web::ext::*;
 use crate::runtime::{AnimSource, RuntimeCore};
 
 #[doc(hidden)] pub mod buf;
@@ -38,16 +41,22 @@ use stage::{
     StagedSink, close_web_node, commit_skipped_sibling_run, commit_skipped_subtree, parents_match,
 };
 
-impl RuntimeCore {
+#[allow(dead_code)]
+pub(crate) trait WebA11yTreeCacheCoreExt {
+    fn sync_web_a11y_cache(&self, cache: &mut MirrorTreeCache);
+    fn sync_web_a11y_cache_with(&self, cache: &mut MirrorTreeCache, digests: Option<(u64, u64)>);
+}
+
+impl WebA11yTreeCacheCoreExt for RuntimeCore {
     /// Synchronizes `cache` with the current laid-out scene (disabling Stage 1 scroll-only digest
     /// short-circuiting when callers omit precomputed `(positioned, live_spatial)` digests).
-    #[doc(hidden)] pub fn sync_web_a11y_cache(&self, cache: &mut MirrorTreeCache) {
+    fn sync_web_a11y_cache(&self, cache: &mut MirrorTreeCache) {
         self.sync_web_a11y_cache_with(cache, None);
     }
 
     /// Synchronizes `cache` in place via Stage 1 (scroll-only `O(1)`) or Stage 2 (single-pass
     /// `O(dirty)` top-down skip walk).
-    #[doc(hidden)] pub fn sync_web_a11y_cache_with(&self, cache: &mut MirrorTreeCache, digests: Option<(u64, u64)>) {
+    fn sync_web_a11y_cache_with(&self, cache: &mut MirrorTreeCache, digests: Option<(u64, u64)>) {
         let nodes = &self.tree.nodes;
         let n_nodes = nodes.len();
         let (zoom, root_flow, root_lang, is_page, has_portal) = (

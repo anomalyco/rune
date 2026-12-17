@@ -1,5 +1,7 @@
 //! Replay a kept subtree's instances, drawn rects, inherited state, and sticky frames at a new scroll offset.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::runtime::paint::retained::keep::copy_prev_slices;
 
@@ -183,9 +185,30 @@ fn shifted_child_inh_keys(
     let has_hover = (plan.flags & INNER_HOVER) != 0;
     let has_self_contain = (plan.contain & contain::CONTAIN_SELF) != 0;
     let (has_sticky, has_mods, row_dy_empty) = (rt.tree.has_sticky, !rt.paint.keep.inh_mods.is_empty(), rt.paint.row_dy.is_empty());
+    let expected_gb_xor = if plan.growth_bottom_changed {
+        let old_gb = root_parent
+            .and_then(|pr| rt.paint.keep.old.get(pr).copied())
+            .and_then(|po| rt.paint.keep.inh.get(po as usize))
+            .and_then(|ph| ph.cold.checked_sub(1))
+            .and_then(|c| rt.paint.keep.inh_cold.get(c as usize))
+            .and_then(|ic| ic.growth_bottom);
+        contain::mix_growth_bottom(old_gb) ^ contain::mix_growth_bottom(plan.outer_growth_bottom)
+    } else {
+        0
+    };
+    let rigid_glide_changed =
+        plan.mode == ShiftMode::Offscreen && plan.growth_bottom_base_xor != expected_gb_xor;
+    let (new_rigid_gliding, new_rigid_corr) = if rigid_glide_changed {
+        root_parent.map_or(([false; 2], [0.0; 2]), |pr| {
+            let pc = rt.paint.inh_cold_of(&rt.paint.inh_scratch[pr]);
+            (pc.rigid_gliding, pc.rigid_corr)
+        })
+    } else {
+        ([false; 2], [0.0; 2])
+    };
     let use_shifted_cold_cache = plan.has_scroll_err && (plan.flags & HAS_NON_UNIFORM_SCROLL_CHILD) == 0
         && row_dy_empty && !has_hover && !shift_round && !plan.group_rect_moved && !plan.fade_origin_changed
-        && !plan.growth_bottom_changed && !has_self_contain && !(plan.ddx != 0.0 && plan.contain_x_shifted);
+        && !plan.growth_bottom_changed && !rigid_glide_changed && !has_self_contain && !(plan.ddx != 0.0 && plan.contain_x_shifted);
     let shift_cold_key = if use_shifted_cold_cache { shifted_cold_cache_key(plan) } else { [0; 6] };
     let fast_clean_child_key = !has_clip && !has_layer && !has_hover && !has_round
         && !plan.group_rect_moved && !plan.fade_origin_changed && plan.contain == 0
@@ -275,7 +298,7 @@ fn shifted_child_inh_keys(
             };
             let shift_contain_x = plan.ddx != 0.0 && (plan.contain_x_shifted || d < self_contain_end);
             let shift_node_round = shift_round && d < round_end;
-            if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || plan.growth_bottom_changed || shift_contain_x || cold_opt.is_some() {
+            if has_hover || shift_node_round || plan.group_rect_moved || plan.fade_origin_changed || plan.growth_bottom_changed || rigid_glide_changed || shift_contain_x || cold_opt.is_some() {
                 let mut cold = cold_opt.unwrap_or_else(|| if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] });
                 if has_hover || plan.group_rect_moved {
                     let n = &nodes[idx];
@@ -295,6 +318,10 @@ fn shifted_child_inh_keys(
                     }
                 }
                 if plan.growth_bottom_changed { cold.growth_bottom = plan.outer_growth_bottom; }
+                if rigid_glide_changed {
+                    cold.rigid_gliding = new_rigid_gliding;
+                    cold.rigid_corr = new_rigid_corr;
+                }
                 if shift_contain_x {
                     cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
                     cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);

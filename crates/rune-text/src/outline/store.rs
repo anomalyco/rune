@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rune_core::shape::{DiagramPathSpec, DiagramPathTransform, PathBudget, PathFallbackReason};
+use rune_shape::{DiagramPathSpec, DiagramPathTransform, PathBudget, PathFallbackReason};
 
 use super::build::Built;
 use super::diagram::{

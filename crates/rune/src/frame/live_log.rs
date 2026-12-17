@@ -29,13 +29,13 @@ thread_local! {
     static ACQUIRE_PRESSURE: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
     /// Test-only in-memory capture sink for asserting logged frame records without touching disk.
     #[cfg(test)]
-    static CAPTURED: RefCell<Option<Vec<serde_json::Value>>> = const { RefCell::new(None) };
+    static CAPTURED: RefCell<Option<Vec<rune_json::Value>>> = const { RefCell::new(None) };
 }
 
 /// Captures every JSON frame line emitted to [`frame`] on the current thread during `f`.
 #[cfg(test)]
-pub(crate) fn capture_frames<R>(f: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>) {
-    struct Guard(Option<Vec<serde_json::Value>>);
+pub(crate) fn capture_frames<R>(f: impl FnOnce() -> R) -> (R, Vec<rune_json::Value>) {
+    struct Guard(Option<Vec<rune_json::Value>>);
     impl Drop for Guard {
         fn drop(&mut self) {
             CAPTURED.with_borrow_mut(|slot| {
@@ -250,7 +250,7 @@ pub(crate) fn frame(f: Frame) {
             next.push(name);
         }
     }
-    let line = serde_json::json!({
+    let line = rune_json::json!({
         "t": f.entry.wall, "inputs": inputs, "input": input_ns, "wakes": wakes, "wake": wake_ns, "asked": asked, "wakers": wakers,
         "prebuild": d(f.entry, f.start), "acquire": d(f.start, f.acquired), "build": d(f.acquired, f.built),
         "view": ns(p[0]), "commit": ns(p[1]), "layout": ns(p[2]), "text": ns(p[3]), "paint": ns(p[4]), "apply": ns(p[5]),
@@ -263,11 +263,11 @@ pub(crate) fn frame(f: Frame) {
     });
     // Apart from the rest: one more key there passes `json!`'s recursion limit.
     let mut line = line;
-    line["looped"] = serde_json::json!(f.looped);
-    line["loop_why"] = serde_json::json!(f.loop_why);
+    line["looped"] = rune_json::json!(f.looped);
+    line["loop_why"] = rune_json::json!(f.loop_why);
     let pacing_skips = PACING_SKIPS.replace([0; 4]);
     if pacing_skips != [0; 4] {
-        line["pacing_skip"] = serde_json::json!({
+        line["pacing_skip"] = rune_json::json!({
             "stale": pacing_skips[0],
             "submit_gap": pacing_skips[1],
             "target_gap": pacing_skips[2],
@@ -277,7 +277,7 @@ pub(crate) fn frame(f: Frame) {
     let (missed, reconfigured) = MISSED.replace(([0; 4], 0));
     let pressure = ACQUIRE_PRESSURE.replace([0; 2]);
     if missed != [0; 4] || reconfigured > 0 || pressure != [0; 2] {
-        line["missed"] = serde_json::json!({
+        line["missed"] = rune_json::json!({
             "occluded": missed[0],
             "timeout": missed[1],
             "outdated": missed[2],
@@ -287,7 +287,7 @@ pub(crate) fn frame(f: Frame) {
             "next_drawable_nil": pressure[1],
         });
     }
-    line["loop_check"] = serde_json::json!(
+    line["loop_check"] = rune_json::json!(
         f.loop_check
             .map(|(n, d)| [n as f64, if d.is_finite() { f64::from(d) } else { -1.0 }])
     );

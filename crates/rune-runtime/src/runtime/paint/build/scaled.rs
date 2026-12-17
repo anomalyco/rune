@@ -10,6 +10,8 @@
 //! mode (`ClearType` or `WindfoilRgb`), scaled repaints temporarily switch to its grayscale twin
 //! so off-window and tilted 3D-plane textures avoid RGB subpixel fringes.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::fmt;
 
 #[doc(hidden)] pub mod walk;
@@ -429,7 +431,7 @@ impl Drop for ScaledGuard<'_> {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildScaledCoreExt for RuntimeCore {
     fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> ScaledPaintParts {
         ScaledPaintParts {
             instances: Vec::new(),
@@ -457,7 +459,7 @@ impl RuntimeCore {
 
     /// Repaints the entire last-built window UI into an isolated [`ScaledPaint`] at `scale`
     /// device pixels per view point without modifying `self.env.scale` or live-frame state.
-    #[doc(hidden)] pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
+    fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
@@ -494,7 +496,7 @@ impl RuntimeCore {
     /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
     /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
     /// view point without modifying `self.env.scale` or live-frame state.
-    #[doc(hidden)] pub fn paint_rect_at_scale(
+    fn paint_rect_at_scale(
         &mut self,
         rect: [f32; 4],
         scale: f32,
@@ -575,7 +577,7 @@ impl RuntimeCore {
 
     /// Repaints the mounted element subtree named `key` into an isolated, origin-translated
     /// [`ScaledPaint`] at `scale` device pixels per view point without modifying live-frame state.
-    #[doc(hidden)] pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
+    fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
         if !self.tree.built {
             return Err("frame has not been built yet; call Runtime::frame before painting at scale".into());
         }
@@ -654,56 +656,14 @@ impl RuntimeCore {
     }
 }
 
-impl<S: 'static> Runtime<S> {
-    /// Repaints the entire last-built window UI into an isolated [`ScaledPaint`] at `scale`
-    /// device pixels per view point (matching [`Env::new`](crate::Env::new) /
-    /// [`Runtime::input_scale`]) without modifying the window's scale, instances, marks, surfaces,
-    /// hit regions, `PaintKeep`, or text-quad cache.
-    ///
-    /// Layout in view points and line breaks stay identical to the live window while boxes,
-    /// borders, radii, shadows, vector icons, shapes, grids, and text glyphs are rasterized at
-    /// `scale`. Subpixel RGB font smoothing (`ClearType`, `WindfoilRgb`) temporarily uses its
-    /// grayscale twin so off-window and tilted 3D-plane textures avoid RGB fringes. When `scale`
-    /// equals `self.env.scale` and the live frame already used grayscale glyphs, the live stream
-    /// is cloned directly without re-painting.
-    ///
-    /// Returns `Err` if no frame has been built yet, `scale` is not finite and positive, or the
-    /// resulting pixel target is empty or exceeds capture limits.
-    pub fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String> {
-        self.core_mut().paint_at_scale(scale)
-    }
-
-    /// Repaints the window-point rectangle `rect` (`[x, y, width, height]`) of the last-built
-    /// window UI into an isolated, origin-translated [`ScaledPaint`] at `scale` device pixels per
-    /// view point without modifying the window's scale or live-frame state.
-    ///
-    /// Unlike [`Self::paint_at_scale`], capture size limits are checked against the cropped
-    /// region's pixel size (`(rect[2] / self.zoom() * scale, rect[3] / self.zoom() * scale)`)
-    /// rather than the full window, allowing high-scale macro shots of small regions of large
-    /// windows. Under non-unit UI zoom (`Cx::zoom`), `rect` is converted from window points to
-    /// view points (matching [`Runtime::to_window`] and [`Runtime::window_viewport`]). Unlike
-    /// [`Self::paint_subtree_at_scale`], ancestor clips, rounded masks, surrounding siblings,
-    /// anchored overlays, and backdrop effects are preserved while geometry completely outside
-    /// `rect` is culled. The painted stream is translated so `rect`'s top-left sits at `(0, 0)`
-    /// within [`ScaledPaint::size`].
-    ///
-    /// Returns `Err` if no frame has been built yet, `scale` is not finite and positive, `rect`
-    /// has non-finite coordinates or non-positive size, or the cropped pixel target is empty or
-    /// exceeds capture limits.
-    pub fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String> {
-        self.core_mut().paint_rect_at_scale(rect, scale)
-    }
-
-    /// Repaints the live mounted element subtree named `key` into an isolated, origin-translated
-    /// [`ScaledPaint`] at `scale` device pixels per view point without modifying the live frame.
-    ///
-    /// Only the element named `key` and its descendants are painted, translated so the element's
-    /// top-left sits at `(0, 0)` within [`ScaledPaint::size`]. Surrounding siblings, ancestor
-    /// clips, and overlays outside the subtree are excluded.
-    ///
-    /// Returns `Err` if no frame has been built yet, `scale` is not finite and positive, `key` is
-    /// not mounted, or the resulting pixel target is empty or exceeds capture limits.
-    pub fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String> {
-        self.core_mut().paint_subtree_at_scale(key, scale)
-    }
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildScaledCoreExt {
+    fn empty_scaled_paint_parts(&self, size: (u32, u32), scale: f32) -> ScaledPaintParts;
+    fn empty_scaled_paint(&self, size: (u32, u32), scale: f32) -> ScaledPaint;
+    fn paint_at_scale(&mut self, scale: f32) -> Result<ScaledPaint, String>;
+    fn paint_rect_at_scale(&mut self, rect: [f32; 4], scale: f32) -> Result<ScaledPaint, String>;
+    fn backdrop_blur_crop_pad(&mut self, origin_px: [f32; 2], size: (u32, u32), scale: f32) -> [u32; 4];
+    fn paint_window_region_at_scale(&mut self, origin_px: [f32; 2], size: (u32, u32), cull_pad_px: [u32; 4], scale: f32, ratio: f32) -> Result<ScaledPaint, String>;
+    fn paint_subtree_at_scale(&mut self, key: &str, scale: f32) -> Result<ScaledPaint, String>;
+    fn run_scaled_walk(&mut self, order: WalkOrder<'_>, scale: f32, ratio: f32, scope: WalkScope<'_>) -> Result<ScaledPaint, String>;
 }

@@ -4,7 +4,7 @@ use rune::color::hex;
 use rune::render::{Gpu, Instance, NO_CLIP, OFFSCREEN_FORMAT_LINEAR, Offscreen, Renderer, write_png};
 use rune::text::{ATLAS_SIZE, TextSystem};
 use rune::{Family, TextStyle};
-use serde_json::json;
+use rune_json::{Value, json};
 use std::path::Path;
 
 // Experimental rune-font + rune-svg oracle, independent of the production atlas/cache. Used only when
@@ -263,21 +263,19 @@ fn main() {
             .unwrap();
             let file = std::fs::File::create(out.join(format!("{name}.json"))).unwrap();
             let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(
-                &mut writer,
-                &json!({
-                    "font": std::fs::canonicalize(path).unwrap(),
-                    "family": family,
-                    "scale": scale,
-                    "width": w,
-                    "height": h,
-                    "fg": if dark { 238 } else { 24 },
-                    "bg": if dark { 24 } else { 238 },
-                    "gamma": gamma,
-                    "rows": rows
-                }),
-            )
-            .unwrap();
+            let report = json!({
+                "font": std::fs::canonicalize(path).unwrap().to_str().expect("UTF-8 font path"),
+                "family": family,
+                "scale": scale,
+                "width": w,
+                "height": h,
+                "fg": if dark { 238 } else { 24 },
+                "bg": if dark { 24 } else { 238 },
+                "gamma": gamma,
+                "rows": &rows
+            });
+            let bytes = rune_json::to_vec_pretty(&report).unwrap();
+            std::io::Write::write_all(&mut writer, &bytes).unwrap();
             std::io::Write::flush(&mut writer).unwrap();
         }
         // Raw coverage, independent of gamma/blending, for offline experiments.
@@ -375,7 +373,8 @@ fn main() {
         .unwrap();
         let file = std::fs::File::create(out.join(format!("phases-{scale}x.json"))).unwrap();
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &frames).unwrap();
+        let bytes = rune_json::to_vec(&Value::Array(frames)).unwrap();
+        std::io::Write::write_all(&mut writer, &bytes).unwrap();
         std::io::Write::flush(&mut writer).unwrap();
     }
 }

@@ -319,7 +319,7 @@ impl<T: 'static> OverlayHandle<T> {
     /// (AppKit's default ease). Elsewhere the overlay appears at once.
     #[inline(always)]
     pub fn fade_in(&self, duration: Duration) {
-        rune_render::layers::register_layer_isolation();
+        rune_core::render_used::mark_layer_isolation();
         self.shared.core.fade_in(duration);
     }
 
@@ -331,7 +331,7 @@ impl<T: 'static> OverlayHandle<T> {
     /// and that motion carries on from where it is. Elsewhere the overlay hides at once.
     #[inline(always)]
     pub fn fade_out(&self, duration: Duration) {
-        rune_render::layers::register_layer_isolation();
+        rune_core::render_used::mark_layer_isolation();
         self.shared.core.fade_out(duration);
     }
 

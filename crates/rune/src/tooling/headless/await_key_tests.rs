@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::app::TypedHeadlessApp;
 use super::{HeadlessApp, HeadlessWake, await_key, try_headless};
@@ -278,7 +278,7 @@ fn headless_script_wait_s_taps_delayed_element_and_reports_timeout() {
     try_headless(app, args).map_err(|e| e.message()).expect("script waited and tapped delayed-btn");
     worker.join().unwrap();
 
-    let tree: Value = serde_json::from_str(&std::fs::read_to_string(&tree_ok).unwrap()).unwrap();
+    let tree: Value = rune_json::parse_owned(&std::fs::read_to_string(&tree_ok).unwrap()).unwrap();
     let has_clicked = tree["elements"]
         .as_array()
         .unwrap()

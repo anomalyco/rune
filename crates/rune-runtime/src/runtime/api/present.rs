@@ -102,14 +102,13 @@ impl RuntimeCore {
         &mut self,
         update: PropertyUpdate,
     ) -> Option<Arc<PresentedFrame>> {
-        let now_s = self.present_clock_s();
-        let frame = self
-            .ensure_present_bridge(false)
+        let now_s = hooks::paint::present_clock_s(self);
+        let frame = hooks::paint::ensure_present_bridge(self, false)
             .send_property(update, now_s);
         if !self.paint.host_dot_cycles().is_empty() {
             self.paint.keep.off_once = true;
         }
-        let _ = self.sync_retained_present_for_upload();
+        let _ = hooks::paint::sync_retained_present_for_upload(self);
         self.paint
             .present
             .as_deref()
@@ -122,15 +121,14 @@ impl RuntimeCore {
         &mut self,
         patch: ScenePatch,
     ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
-        let now_s = self.present_clock_s();
-        let res = self
-            .ensure_present_bridge(false)
+        let now_s = hooks::paint::present_clock_s(self);
+        let res = hooks::paint::ensure_present_bridge(self, false)
             .apply_external_patch(patch, now_s);
         if res.is_ok() {
             if !self.paint.host_dot_cycles().is_empty() {
                 self.paint.keep.off_once = true;
             }
-            let _ = self.sync_retained_present_for_upload();
+            let _ = hooks::paint::sync_retained_present_for_upload(self);
         }
         res
     }
@@ -250,7 +248,7 @@ impl RuntimeCore {
         &mut self,
         target_size_px: [u32; 2],
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        if !self.retained_scroll_observers_settled() {
+        if !hooks::paint::retained_scroll_observers_settled(self) {
             return Err(crate::present::PoseRejectReason::UnsupportedSubtree);
         }
         let frame = self
@@ -279,8 +277,8 @@ impl RuntimeCore {
         &mut self,
         target_size_px: [u32; 2],
     ) -> Result<crate::present::PosePlan, crate::present::PoseRejectReason> {
-        self.can_pose_only_frame()?;
-        let plan = match self.step_retained_pose_only(target_size_px, 1, 1) {
+        hooks::paint::can_pose_only_frame(self)?;
+        let plan = match hooks::paint::step_retained_pose_only(self, target_size_px, 1, 1) {
             Ok(plan) => plan,
             Err(reason) => {
                 for id in self.take_after_presented() {
@@ -311,7 +309,7 @@ impl<S: 'static> Runtime<S> {
     /// Always `false` (zero allocations, zero threads, zero wakeups) for windows without retained layers.
     #[inline]
     pub fn present_has_active_executor(&self) -> bool {
-        self.core().paint.has_presenter()
+        hooks::paint::has_presenter(&self.core().paint)
     }
 
     /// Returns `true` when the lazy presenter is backed by native `ThreadedPresenter`.
@@ -477,7 +475,7 @@ impl<S: 'static> Runtime<S> {
     /// Admission and exact rejection-reason counters for the GPU pose-only retained scroll path.
     #[inline]
     pub fn present_pose_telemetry(&self) -> crate::present::PoseTelemetry {
-        self.core().present_pose_telemetry()
+        hooks::paint::present_pose_telemetry(self.core())
     }
 
     /// Current explicit GPU pose-only fast-path state (`Full` when no presenter exists).

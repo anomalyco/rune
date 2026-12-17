@@ -307,9 +307,9 @@ impl super::OverlayHost {
     }
 
     /// Summary entry exposed to `--inspect-socket` `hello` and `windows`.
-    pub(crate) fn inspect_summary(&self) -> serde_json::Value {
+    pub(crate) fn inspect_summary(&self) -> rune_json::Value {
         let rt = self.app.rt();
-        serde_json::json!({
+        rune_json::json!({
             "key": self.core.name,
             "overlay": true,
             "frame": self.inspect_presented_frame(),
@@ -359,7 +359,7 @@ impl super::OverlayHost {
 
     /// Tree response payload exposed to `--inspect-socket` `tree` (including pending `fileDialog`).
     #[cfg(test)]
-    pub(crate) fn inspect_tree_payload(&self) -> serde_json::Value {
+    pub(crate) fn inspect_tree_payload(&self) -> rune_json::Value {
         crate::tooling::inspect_socket::desktop_host::overlay_inspect_tree_payload(self)
     }
 

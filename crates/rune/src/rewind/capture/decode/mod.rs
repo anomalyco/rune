@@ -1,7 +1,7 @@
 //! Strictly bounds-checked zero-DOM streaming JSON payload parser for `.runecap` v1 bundles.
 //!
 //! Decodes typed `.runecap` structures directly from the validated UTF-8 payload slice without
-//! allocating an intermediate `serde_json::Value` tree, skips unknown keys with zero heap
+//! allocating an intermediate `rune_json::Value` tree, skips unknown keys with zero heap
 //! allocations, enforces per-array hard caps during parsing, and rejects timeline deltas that
 //! reference element IDs absent from `timelineElements`.
 

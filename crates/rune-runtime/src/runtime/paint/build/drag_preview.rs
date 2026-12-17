@@ -10,6 +10,8 @@
 //! registering pointer/drop/wheel/help hits, invalidating `PaintKeep`, or mutating the live tree.
 
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::app_drag::{ActiveAppDragInfo, AppDragId, DEFAULT_DRAG_PREVIEW_OPACITY, PreviewBuildFn};
 use crate::el::{El, el, text as el_text};
@@ -243,29 +245,29 @@ fn populate_preview_scene(
     scene
 }
 
-impl RuntimeCore {
+impl PaintBuildDragPreviewCoreExt for RuntimeCore {
     /// Read-only snapshot of the currently active in-app payload drag session, if any.
-    pub fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
+    fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
         crate::app_drag::active_info_at(self.app_drag_window_pointer().map(|(x, y)| [x, y]))
     }
 
     /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
     #[inline]
-    pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]> {
+    fn app_drag_preview_rect(&self) -> Option<[f32; 4]> {
         self.pointer.app_drag.preview.drawn_rect()
     }
 
     /// Current pointer position in this window's logical points while inside the viewport and not
     /// left/covered, used both for `ActiveAppDragInfo::pointer` and drag preview placement.
     #[inline]
-    #[doc(hidden)] pub fn app_drag_window_pointer(&self) -> Option<(f32, f32)> {
+    fn app_drag_window_pointer(&self) -> Option<(f32, f32)> {
         if self.pointer.left() || self.pointer.app_drag.preview.pointer_left() { return None; }
         self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))
     }
 
     /// True when the last view commit read `Cx::is_app_dragging` or `Cx::active_app_drag` and the
     /// observed drag session or window pointer changed since that commit.
-    #[doc(hidden)] pub fn app_drag_view_dirty(&self) -> bool {
+    fn app_drag_view_dirty(&self) -> bool {
         let mask = self.pointer.app_drag.preview.view_read();
         if mask == 0 { return false; }
         let now_id = crate::app_drag::global_id();
@@ -278,7 +280,7 @@ impl RuntimeCore {
     }
 
     /// Builds a `PreparedDragPreview` from a custom or label `El`.
-    #[doc(hidden)] pub fn build_el_drag_preview(
+    fn build_el_drag_preview(
         &mut self,
         mut el: El,
         source_size: [f32; 2],
@@ -359,11 +361,11 @@ impl RuntimeCore {
 
     /// Builds a compact system-styled pill `PreparedDragPreview` for `El::drag_preview_label`.
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn label_drag_preview_fill(&mut self, label: &str) -> Color {
+    fn label_drag_preview_fill(&mut self, label: &str) -> Color {
         self.build_label_drag_preview(label, None).nodes[0].vis.fill
     }
 
-    #[doc(hidden)] pub fn build_label_drag_preview(&mut self, label: &str, opacity: Option<f32>) -> PreparedDragPreview {
+    fn build_label_drag_preview(&mut self, label: &str, opacity: Option<f32>) -> PreparedDragPreview {
         let dark = self.surface_dark();
         let look = super::super::HelpLook::system(dark);
         let border_color = look.ring.map_or(Color::TRANSPARENT, |(_, c)| c);
@@ -381,7 +383,7 @@ impl RuntimeCore {
 
     /// Snapshots the live source subtree at `root_idx` into a `PreparedDragPreview` so the ghost
     /// keeps rendering cleanly even if the source row dims, scrolls out, or crosses windows.
-    #[doc(hidden)] pub fn snapshot_source_drag_preview(&self, root_idx: usize, opacity: Option<f32>) -> Option<PreparedDragPreview> {
+    fn snapshot_source_drag_preview(&self, root_idx: usize, opacity: Option<f32>) -> Option<PreparedDragPreview> {
         let live_order: Vec<usize> = subtree::collect_subtree_order(&self.tree.nodes, &self.paint.layer_paint_order, root_idx)
             .into_iter()
             .filter(|&i| !self.subtree_exiting(i))
@@ -446,7 +448,7 @@ impl RuntimeCore {
     }
 
     /// Logical `[x, y, w, h]` of `node_idx` from the latest paint (falling back to layout target).
-    #[doc(hidden)] pub fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
+    fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
         if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
             return Some(d);
         }
@@ -456,7 +458,7 @@ impl RuntimeCore {
     }
 
     /// Computes grab offset, source size, and initial `PreparedDragPreview` when a drag starts.
-    #[doc(hidden)] pub fn init_app_drag_preview(
+    fn init_app_drag_preview(
         &mut self,
         node_idx: usize,
         origin: (f32, f32),
@@ -485,7 +487,7 @@ impl RuntimeCore {
     /// Builds or refreshes the custom `El::drag_preview` element after actions and commits run
     /// (so state mutations in `on_payload_drag_start` / `on_payload_hover` are reflected immediately
     /// while plain pointer-move frames pay zero rebuild cost).
-    #[doc(hidden)] pub fn sync_app_drag_preview(&mut self, app: &dyn ViewDriver, committed: bool) {
+    fn sync_app_drag_preview(&mut self, app: &dyn ViewDriver, committed: bool) {
         if !self.pointer.app_drag.owns_active() { return; }
         let Some(builder) = self.pointer.app_drag.preview.take_builder_if_due(committed) else { return };
         let Some(active) = crate::app_drag::peek_global() else { return };
@@ -502,7 +504,7 @@ impl RuntimeCore {
     /// position, without registering hits or touching `PaintKeep`.
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn paint_app_drag_preview(&mut self) {
+    fn paint_app_drag_preview(&mut self) {
         let Some(active) = crate::app_drag::peek_global() else { self.pointer.app_drag.preview.clear_drawn(); return; };
         let Some((px, py)) = self.app_drag_window_pointer() else { self.pointer.app_drag.preview.clear_drawn(); return; };
         let mut slot = active.prepared.borrow_mut();
@@ -790,4 +792,23 @@ impl RuntimeCore {
 
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildDragPreviewCoreExt {
+    fn active_app_drag(&self) -> Option<ActiveAppDragInfo>;
+    fn app_drag_preview_rect(&self) -> Option<[f32; 4]>;
+    fn app_drag_window_pointer(&self) -> Option<(f32, f32)>;
+    fn app_drag_view_dirty(&self) -> bool;
+    fn build_el_drag_preview(&mut self, el: El, source_size: [f32; 2], use_grab_offset: bool, opacity: f32) -> PreparedDragPreview;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn label_drag_preview_fill(&mut self, label: &str) -> Color;
+    fn build_label_drag_preview(&mut self, label: &str, opacity: Option<f32>) -> PreparedDragPreview;
+    fn snapshot_source_drag_preview(&self, root_idx: usize, opacity: Option<f32>) -> Option<PreparedDragPreview>;
+    fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]>;
+    fn init_app_drag_preview(&mut self, node_idx: usize, origin: (f32, f32), spec: &crate::app_drag::AppDragSourceSpec) -> ([f32; 2], [f32; 2], std::rc::Rc<std::cell::RefCell<Option<PreparedDragPreview>>>);
+    fn sync_app_drag_preview(&mut self, app: &dyn ViewDriver, committed: bool);
+    fn paint_app_drag_preview(&mut self);
+    fn paint_prepared_drag_preview(&mut self, prepared: &mut PreparedDragPreview, origin: [f32; 2], s: f32);
+    fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32, baked_stroke_scales: &[f32]);
 }

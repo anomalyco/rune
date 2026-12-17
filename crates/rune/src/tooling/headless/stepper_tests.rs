@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::rgba::{
     HeadlessPixelFormat, HeadlessStepperConfig, LinearRgbaFrame, RgbaFrame,
@@ -38,7 +38,7 @@ fn pass_timings_json_serialization_fields_and_roundtrip() {
     };
 
     let json_text = timings.to_json();
-    let parsed: Value = serde_json::from_str(&json_text).expect("valid JSON");
+    let parsed: Value = rune_json::parse_owned(&json_text).expect("valid JSON");
     assert_eq!(parsed["frame_index"], 7);
     assert_eq!(parsed["time_s"], 0.125);
     assert_eq!(parsed["update_ms"], 1.235);
@@ -72,7 +72,7 @@ fn pass_timings_json_serialization_fields_and_roundtrip() {
     assert_eq!(passes[2]["name"], "submit");
 
     // Pretty JSON parses to the exact same Value.
-    let pretty: Value = serde_json::from_str(&timings.to_json_pretty()).expect("valid pretty JSON");
+    let pretty: Value = rune_json::parse_owned(&timings.to_json_pretty()).expect("valid pretty JSON");
     assert_eq!(pretty, parsed);
 }
 
@@ -89,7 +89,7 @@ fn pass_timings_sanitizes_non_finite_and_negative_values_and_serializes_series()
         passes: vec![RenderPassTiming::new("frame", f64::NAN, Some(-0.5), 1)],
         ..PassTimings::default()
     };
-    let v: Value = serde_json::from_str(&bad.to_json()).expect("sanitized JSON");
+    let v: Value = rune_json::parse_owned(&bad.to_json()).expect("sanitized JSON");
     assert_eq!(v["time_s"], 0.0);
     assert_eq!(v["update_ms"], 0.0);
     assert_eq!(v["layout_ms"], 0.0);
@@ -100,7 +100,7 @@ fn pass_timings_sanitizes_non_finite_and_negative_values_and_serializes_series()
     assert_eq!(v["passes"][0]["gpu_ms"], 0.0);
 
     let series_json = PassTimings::export_series_json(&[bad.clone(), PassTimings { frame_index: 1, ..bad }]);
-    let series: Value = serde_json::from_str(&series_json).expect("valid series JSON");
+    let series: Value = rune_json::parse_owned(&series_json).expect("valid series JSON");
     let arr = series.as_array().expect("series array");
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["frame_index"], 0);
@@ -253,7 +253,7 @@ mod gpu_tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use serde_json::Value;
+    use rune_json::Value;
 
     use super::super::shutter::Shutter;
     use super::*;
@@ -504,7 +504,7 @@ mod gpu_tests {
                 "expected frame pass entry, got {:?}",
                 tt.passes
             );
-            let parsed: Value = serde_json::from_str(&tt.to_json()).expect("valid timings json");
+            let parsed: Value = rune_json::parse_owned(&tt.to_json()).expect("valid timings json");
             assert_eq!(parsed["frame_index"], tt.frame_index);
             assert_eq!(parsed["instance_count"], tt.instance_count);
             assert_eq!(parsed["cache_hits"], tt.cache_hits);
@@ -513,7 +513,7 @@ mod gpu_tests {
 
         assert_eq!(timed.timings_history().len(), 4);
         let exported: Value =
-            serde_json::from_str(&timed.export_timings_json()).expect("valid history json");
+            rune_json::parse_owned(&timed.export_timings_json()).expect("valid history json");
         assert_eq!(exported.as_array().expect("array").len(), 4);
     }
 

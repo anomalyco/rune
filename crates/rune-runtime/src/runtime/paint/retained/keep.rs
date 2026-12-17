@@ -7,6 +7,8 @@
 //! (`1..=254`). On the next frame, kept copies and debug self-checks read instances and marks
 //! zero-copy from `PresentBridge::contents[content_idx]` and raw hits from pooled twin buffers.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use std::ops::Range;
 
 use rune_motion::NodeId;
@@ -466,14 +468,14 @@ fn box_strictly_outside(b: [f32; 4], clip: [f32; 4]) -> bool {
     b[2] < clip[0] - PAD || b[0] > clip[2] + PAD || b[3] < clip[1] - PAD || b[1] > clip[3] + PAD
 }
 
-impl RuntimeCore {
+impl PaintRetainedKeepCoreExt for RuntimeCore {
     /// Determines `(keep, capture_slot)` when opening `PaintRec` for node `i`.
     ///
     /// Keeps `rec.keep = false` on capture roots and inside fallback captures so capture open/close
     /// always runs, while permitting `PaintKeep` hits on descendants strictly inside an active
     /// eligible retained capture.
     #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_keep_open_state_impl(
+    fn retained_keep_open_state_impl(
         &mut self,
         i: usize,
         keep: bool,
@@ -502,7 +504,7 @@ impl RuntimeCore {
     /// `ACTIVE_CAPTURE_SLOT`; when `owner`'s own isolation layer folds onto a single child, pass
     /// `ACTIVE_CAPTURE_SLOT` so `unmark_after` and `unmark_dot_cycles_after` update that child.
     #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_unmark_owner_slot_impl(&self, owner: usize) -> u8 {
+    fn retained_unmark_owner_slot_impl(&self, owner: usize) -> u8 {
         if let Some(cap) = self
             .paint
             .present
@@ -520,7 +522,7 @@ impl RuntimeCore {
     /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
     /// descendants of the same eligible retained layer with intact `PresentBridge::contents`).
     #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn retained_keep_slot_matches_impl(&self, was_slot: u8) -> bool {
+    fn retained_keep_slot_matches_impl(&self, was_slot: u8) -> bool {
         if was_slot == BASE_CAPTURE_SLOT {
             return !self.paint.is_capturing_retained();
         }
@@ -556,7 +558,7 @@ impl RuntimeCore {
     /// Verifies content key, slice bounds, instance budget headroom, `DotCycle` viewport wake
     /// safety, unseen nowrap-text bounds, and cull-window compatibility before copying retained
     /// descendant `r` spanning `span = (i, o, end)`.
-    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))] #[doc(hidden)] pub fn retained_keep_can_copy_impl(
+    #[cold] #[inline(never)] #[cfg_attr(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))), allow(dead_code))] fn retained_keep_can_copy_impl(
         &self,
         r: PaintRec,
         span: (usize, usize, usize),
@@ -691,7 +693,7 @@ impl RuntimeCore {
 
     /// Saves raw capture hits and rebases all `ACTIVE_CAPTURE_SLOT` descendant `PaintRec` entries
     /// relative to the closing eligible capture's start offsets.
-    #[doc(hidden)] pub fn record_and_rebase_retained_keep(
+    fn record_and_rebase_retained_keep(
         &mut self,
         cap: &OpenRetainedCapture,
         content_idx: usize,
@@ -770,7 +772,7 @@ impl RuntimeCore {
 
     /// Marks descendants of a capture that fell back to standard paint as non-keepable so next
     /// frame never copies post-mutated fallback instances or hits.
-    #[doc(hidden)] pub fn invalidate_retained_keep_capture(
+    fn invalidate_retained_keep_capture(
         &mut self,
         cap: &OpenRetainedCapture,
     ) {
@@ -793,4 +795,14 @@ impl RuntimeCore {
             }
         }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedKeepCoreExt {
+    fn retained_keep_open_state_impl(&mut self, i: usize, keep: bool) -> (bool, u8);
+    fn retained_unmark_owner_slot_impl(&self, owner: usize) -> u8;
+    fn retained_keep_slot_matches_impl(&self, was_slot: u8) -> bool;
+    fn retained_keep_can_copy_impl(&self, r: PaintRec, span: (usize, usize, usize), geom: (bool, [f32; 4], [f32; 4], [f32; 2])) -> bool;
+    fn record_and_rebase_retained_keep(&mut self, cap: &OpenRetainedCapture, content_idx: usize, content_key: LayerContentKey, starts: [usize; 5]);
+    fn invalidate_retained_keep_capture(&mut self, cap: &OpenRetainedCapture);
 }

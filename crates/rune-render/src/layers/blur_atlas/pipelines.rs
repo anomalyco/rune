@@ -12,6 +12,8 @@ use super::{
 /// Lazily compiled pipelines for batched blur passes and atlas compositing.
 #[derive(Clone)]
 pub struct BlurAtlasPipelines {
+    uber_key: crate::pipelines::cache::UberKey,
+    is_dx12_warp: bool,
     blur_bind_layout: rune_gpu::BindGroupLayout,
     blur_pipeline_layout: rune_gpu::PipelineLayout,
     blur_sampler: rune_gpu::Sampler,
@@ -24,6 +26,21 @@ pub struct BlurAtlasPipelines {
 
 impl BlurAtlasPipelines {
     pub fn new(device: &rune_gpu::Device, bind_layout: &rune_gpu::BindGroupLayout) -> Self {
+        Self::new_with_key(
+            device,
+            bind_layout,
+            crate::pipelines::cache::UberKey::Windfoil {
+                precompiled: crate::pipelines::cache::windfoil_precompiled(),
+            },
+        )
+    }
+
+    pub fn new_with_key(
+        device: &rune_gpu::Device,
+        bind_layout: &rune_gpu::BindGroupLayout,
+        uber_key: crate::pipelines::cache::UberKey,
+    ) -> Self {
+        let is_dx12_warp = rune_gpu::present_policy::is_dx12_warp(&device.adapter_info());
         rune_gpu::register_effects_metallib();
         let blur_bind_layout = device.create_bind_group_layout(&rune_gpu::BindGroupLayoutDescriptor {
             label: Some("blur atlas inputs"),
@@ -73,6 +90,8 @@ impl BlurAtlasPipelines {
             immediate_size: 0,
         });
         Self {
+            uber_key,
+            is_dx12_warp,
             blur_bind_layout,
             blur_pipeline_layout,
             blur_sampler,
@@ -192,13 +211,18 @@ impl BlurAtlasPipelines {
         } else {
             let src = wgsl::composite_source();
             #[cfg(target_os = "windows")]
-            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm {
-                super::super::super::dxbc::blur_atlas_composite(device, src, &make)
+            let precompiled = if format != rune_gpu::TextureFormat::Rgba8Snorm
+                && matches!(self.uber_key, crate::pipelines::cache::UberKey::Windfoil { precompiled: true })
+            {
+                crate::dxbc::blur_atlas_composite(device, src, &make)
             } else {
                 None
             };
             #[cfg(not(target_os = "windows"))]
-            let precompiled: Option<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)> = None;
+            let (precompiled, _) = (
+                None::<(crate::dxbc::Shaders, rune_gpu::RenderPipeline)>,
+                self.uber_key,
+            );
             if let Some((s, p)) = precompiled {
                 self.composite_shader = Some(s);
                 p
@@ -211,6 +235,11 @@ impl BlurAtlasPipelines {
         };
         super::super::super::pipelines::cache::note_pipeline_compiled(device);
         self.composite_entries.push((format, pipeline));
+    }
+
+    #[inline]
+    pub(super) fn is_dx12_warp(&self) -> bool {
+        self.is_dx12_warp
     }
 
     #[inline]

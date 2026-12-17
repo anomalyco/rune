@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, mpsc};
 
-use serde_json::Value;
+use rune_json::Value;
 
 use super::super::super::HeadlessWake;
 use super::super::super::windows::{HostedWindow, OpenedGuard, WindowPool};

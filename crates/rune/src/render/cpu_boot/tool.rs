@@ -9,7 +9,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use serde_json::json;
+use rune_json::{Value, json};
 
 use super::{CpuPainter, Pixels, Scene, Target};
 use crate::runtime::RuntimeCore;
@@ -26,7 +26,7 @@ pub(crate) struct Tool {
     vendor: u32,
     log: Option<std::io::BufWriter<std::fs::File>>,
     /// The snapshot frame and what the run said about it, until the GPU's arrives.
-    painted: Option<(Vec<u8>, serde_json::Value)>,
+    painted: Option<(Vec<u8>, Value)>,
 }
 
 impl Tool {
@@ -62,8 +62,8 @@ impl Tool {
             "fill": { "masks": fills.masks, "texels": fills.texels, "cover_ns": fills.cover_ns, "copy_ns": fills.copy_ns } });
         match &painted {
             Ok(p) => out["paint"] = json!({
-                "bin_ns": p.report.bin_ns, "hash_ns": p.hash_ns, "plan_ns": p.plan_ns, "move_ns": p.move_ns, "scrolled": p.scrolled, "slowest_tile_ns": p.report.slowest_tile_ns, "blur_ns": p.report.blur_ns, "raster_ns": p.report.raster_ns, "total_ns": p.report.total_ns, "threads": p.report.threads,
-                "dirty_tiles": p.dirty_tiles, "tiles": p.tiles, "rects": p.rects, "span_px": p.report.span_px, "shaded_px": p.report.shaded_px, "glyph_px": p.report.glyph_px,
+                "bin_ns": p.report.bin_ns, "hash_ns": p.hash_ns, "plan_ns": p.plan_ns, "move_ns": p.move_ns, "scrolled": p.scrolled.map(|(r, (dx, dy))| json!([r, [dx, dy]])), "slowest_tile_ns": p.report.slowest_tile_ns, "blur_ns": p.report.blur_ns, "raster_ns": p.report.raster_ns, "total_ns": p.report.total_ns, "threads": p.report.threads,
+                "dirty_tiles": p.dirty_tiles, "tiles": p.tiles, "rects": &p.rects, "span_px": p.report.span_px, "shaded_px": p.report.shaded_px, "glyph_px": p.report.glyph_px,
                 "dirty_px": p.rects.iter().map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1])).sum::<u64>(),
             }),
             Err(why) => out["needs_gpu"] = json!(format!("{why:?}")),

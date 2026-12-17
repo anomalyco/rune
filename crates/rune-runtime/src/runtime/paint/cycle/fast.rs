@@ -9,6 +9,8 @@
 //! `flat_base` translucency-crossing, and layer un-isolation (`1.0`) frames fall back to an
 //! ordinary paint for bit-exact parity.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::live::{LatchOp, LiveValue, Property};
 use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind};
 
@@ -334,9 +336,9 @@ impl paint_state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintCycleFastCoreExt for RuntimeCore {
     #[inline]
-    #[doc(hidden)] pub fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
+    fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         if let Some(l) = n.looping.as_deref() {
             return matches!(l.kind, rune_motion::LoopKind::OpacityCycle(_));
@@ -347,7 +349,7 @@ impl RuntimeCore {
         opacity_slot_source(&self.scene, n).is_some()
     }
 
-    #[doc(hidden)] pub fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
+    fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
         if self.paint.keep.cycles.open_cycle.is_some() {
@@ -386,7 +388,7 @@ impl RuntimeCore {
         });
     }
 
-    #[doc(hidden)] pub fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo) {
+    fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo) {
         let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         // Never record a parent whose children were `.raise()`d / lifted into a separate paint slot.
         if end != info.node + 1 { return; }
@@ -458,11 +460,11 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn has_live_opacity_slots(&self) -> bool {
+    fn has_live_opacity_slots(&self) -> bool {
         self.paint.keep.cycles.track_slots.iter().any(|s| s.source == OpacitySource::LiveTween)
     }
 
-    #[doc(hidden)] pub fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str> {
+    fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str> {
         match self.waiting_work() {
             Some("a live value") if allow_live_slots => self.waiting_work_after_live(),
             Some("a native surface") if !self.has_pull_video_surface() => self.waiting_work_after_live(),
@@ -470,7 +472,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn waiting_work_after_live(&self) -> Option<&'static str> {
+    fn waiting_work_after_live(&self) -> Option<&'static str> {
         if self.has_pending_after_presented() { Some("an after_presented callback") }
         else if self.text.async_fallbacks_ready() { Some("async system font fallbacks") }
         else if self.has_pull_video_surface() { Some("a native surface") }
@@ -479,7 +481,7 @@ impl RuntimeCore {
         else { None }
     }
 
-    #[doc(hidden)] pub fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str> {
+    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str> {
         let mut plan = OpacityPlan {
             track_updates: Vec::new(), live_updates: Vec::new(),
             any_live_active: false, touched_live_lane: false,
@@ -586,14 +588,14 @@ impl RuntimeCore {
         Ok(plan)
     }
 
-    #[doc(hidden)] pub fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]) {
+    fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]) {
         let slots = &self.paint.keep.cycles.track_slots;
         for &(idx, v) in plan.track_updates.iter().chain(&plan.live_updates) {
             slots[idx].apply(v, predicted);
         }
     }
 
-    #[doc(hidden)] pub fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>) {
+    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>) {
         let mut applied_live = false;
         if plan.touched_live_lane {
             // Never call `take_live_wake()`: leave the shared external `Wake` atomic untouched.
@@ -698,4 +700,18 @@ impl RuntimeCore {
         }
         if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.recs, node, end); }
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintCycleFastCoreExt {
+    fn wants_leaf_opacity_slot(&self, i: usize) -> bool;
+    fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen);
+    fn maybe_record_leaf_track(&mut self, info: &LeafCycleInfo);
+    fn has_live_opacity_slots(&self) -> bool;
+    fn waiting_work_for_loop_step(&self, allow_live_slots: bool) -> Option<&'static str>;
+    fn waiting_work_after_live(&self) -> Option<&'static str>;
+    fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool) -> Result<OpacityPlan, &'static str>;
+    fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]);
+    fn apply_opacity_plan(&mut self, plan: &OpacityPlan, wall: f64, patched: &mut Vec<u32>);
+    fn apply_single_opacity_slot(&mut self, idx: usize, v: f32, patched: &mut Vec<u32>);
 }

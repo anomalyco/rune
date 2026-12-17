@@ -1,6 +1,8 @@
 //! Offscreen dirty-subtree fast-skip (including scroll-clipped overscan rows inside virtual and
 //! settled growth lists) and offscreen layout-shift visibility helpers.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[inline(always)]
@@ -145,13 +147,13 @@ fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
         && pcold.snap_phase_exact.is_finite()
 }
 
-impl RuntimeCore {
+impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     /// Fast-skips a dirty `SCAN_KEEP` subtree `i..end` strictly outside `intersect(vis_clip, vp)`
     /// by `> 2.0 px`, including scroll-clipped offscreen overscan rows inside virtual and settled
     /// growth lists while preserving exact `Inh`, `PaintRec`, `ShiftRec`, and `SceneStamp` state.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn try_skip_offscreen_subtree(
+    fn try_skip_offscreen_subtree(
         &mut self,
         i: usize,
         pinh: &Inh,
@@ -428,7 +430,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn try_skip_deferred_cull_run(
+    fn try_skip_deferred_cull_run(
         &mut self,
         i: usize,
         node_parent: Option<usize>,
@@ -654,6 +656,13 @@ impl RuntimeCore {
         note_deferred_cull_skip_range(run_start, valid_end);
         Some(len)
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintKeepLayoutShiftOffscreenCoreExt {
+    fn try_skip_offscreen_subtree(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
+    fn try_skip_offscreen_subtree_active(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, parent_cold: u32, parent_clip_id: u16, vp: [f32; 4], s: f32, tree_order: bool) -> Option<usize>;
+    fn try_skip_deferred_cull_run(&mut self, i: usize, node_parent: Option<usize>, vp: [f32; 4], tree_order: bool) -> Option<usize>;
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

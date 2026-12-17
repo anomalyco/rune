@@ -403,7 +403,7 @@ fn main() {
     still_anchored_errs.sort_unstable_by(f32::total_cmp);
     moving_errs.sort_unstable_by(f32::total_cmp);
     swap_step_errs.sort_unstable_by(f32::total_cmp);
-    let report = serde_json::json!({
+    let report = rune_json::json!({
         "still_scaled": {
             "max_px": percentile_sorted(&still_scaled_errs, 1.0),
             "p95_px": percentile_sorted(&still_scaled_errs, 0.95),
@@ -431,7 +431,8 @@ fn main() {
     });
     let file = std::fs::File::create(dir.join("metrics.json")).unwrap();
     let mut w = std::io::BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut w, &report).unwrap();
+    let bytes = rune_json::to_vec_pretty(&report).unwrap();
+    std::io::Write::write_all(&mut w, &bytes).unwrap();
     std::io::Write::flush(&mut w).unwrap();
     println!("one_snap_proof: 210 frames and metrics.json in {}", dir.display());
 }

@@ -2,9 +2,8 @@
 //! [`crate::window::tooling_hooks::ErasedHeadlessSpec`]) into virtual-desktop
 //! [`Member`](super::Member) instances.
 //!
-//! The `impl crate::AnyWindowSpec` method here is a temporary inherent forwarder so out-of-fence
-//! `tooling/virtual_desktop.rs` keeps its existing `spec.desktop(...)` call site unchanged until
-//! `rune-devtools` extraction migrates it to a local helper/extension trait.
+//! Exposes [`AnyWindowSpecDesktopExt`] so callers lower `crate::AnyWindowSpec` without an inherent
+//! `impl` outside its defining crate.
 
 #[cfg(any(
     feature = "tooling",
@@ -187,9 +186,8 @@ mod active {
         ))
     }
 
-    impl crate::AnyWindowSpec {
-        /// This window as one member of a `--desktop` composite; `selected` takes `--scene`.
-        pub(crate) fn desktop(
+    impl super::AnyWindowSpecDesktopExt for crate::AnyWindowSpec {
+        fn desktop(
             self,
             args: &Args,
             selected: bool,
@@ -219,14 +217,25 @@ mod active {
 ))]
 pub(crate) use active::ErasedDesktopApp;
 
+/// Lowers [`crate::AnyWindowSpec`] into a virtual-desktop [`Member`](super::Member).
+pub(crate) trait AnyWindowSpecDesktopExt {
+    /// This window as one member of a `--desktop` composite; `selected` takes `--scene`.
+    fn desktop(
+        self,
+        args: &crate::app::Args,
+        selected: bool,
+        scale: f32,
+    ) -> Result<Box<dyn crate::desktop::Member>, crate::app::StartError>;
+}
+
 #[cfg(not(any(
     feature = "tooling",
     feature = "hot",
     all(debug_assertions, feature = "devtools"),
     test,
 )))]
-impl crate::AnyWindowSpec {
-    pub(crate) fn desktop(
+impl AnyWindowSpecDesktopExt for crate::AnyWindowSpec {
+    fn desktop(
         self,
         _: &crate::app::Args,
         _: bool,

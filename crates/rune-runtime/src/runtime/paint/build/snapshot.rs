@@ -4,6 +4,8 @@
 //! buffers or rasterizing into the glyph / image atlases. Normal [`Runtime::frame`] calls leave
 //! `PaintFastState::snapshot` as `None` and pay zero snapshot allocation or dispatch cost.
 
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 #[doc(hidden)] pub mod headless_step;
 #[doc(hidden)] pub mod layers;
 #[doc(hidden)] pub mod masked_layout;
@@ -276,7 +278,7 @@ impl paint_state::PaintState {
     }
 }
 
-impl RuntimeCore {
+impl PaintBuildSnapshotCoreExt for RuntimeCore {
     /// Linear sRGB straight-alpha window clear colour (matches `blend::clear_color` prior to
     /// optional sRGB encoding).
     fn snapshot_clear_color(&self) -> Color {
@@ -307,7 +309,7 @@ impl RuntimeCore {
     /// local bounding box inside a transformed (`Turn`) layer so visible rotated ink is not
     /// cropped against upright viewport edges.
     #[inline]
-    #[doc(hidden)] pub fn snapshot_open_bounds_px(&self, turn: Option<&Turn>, s: f32) -> [f32; 4] {
+    fn snapshot_open_bounds_px(&self, turn: Option<&Turn>, s: f32) -> [f32; 4] {
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let Some(turn) = turn else { return vp };
         let Some(mapped) = turn.inverse_bounds(vp) else { return vp };
@@ -316,7 +318,7 @@ impl RuntimeCore {
 
     /// Advances one frame identically to [`Self::frame`] with GPU instance emission and
     /// glyph/image atlas rasterization suppressed strictly for the duration of this call.
-    #[doc(hidden)] pub fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
+    fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame {
         struct Guard<'a> {
             core: &'a mut RuntimeCore,
             completed: bool,
@@ -394,7 +396,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn paint_or_snapshot_node_box(
+    fn paint_or_snapshot_node_box(
         &mut self,
         node: primitives::NodePaint<'_>,
     ) -> (Option<usize>, Option<usize>, [f32; 4]) {
@@ -412,7 +414,7 @@ impl RuntimeCore {
     /// Snapshot stand-in for `paint_app_drag_preview` (emits no GPU instances).
     #[cold]
     #[inline(never)]
-    #[doc(hidden)] pub fn snapshot_drag_preview(&mut self) {
+    fn snapshot_drag_preview(&mut self) {
         self.pointer.app_drag.preview.clear_drawn();
         if crate::app_drag::peek_global().is_some() && self.app_drag_window_pointer().is_some() {
             self.paint.snapshot_warn("drag_preview", None);
@@ -424,7 +426,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_tooltip(
+    fn snapshot_tooltip(
         &mut self,
         r_px: [f32; 4],
         bounds_pt: [f32; 4],
@@ -475,4 +477,14 @@ impl RuntimeCore {
         }
         bounds_pt
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintBuildSnapshotCoreExt {
+    fn snapshot_clear_color(&self) -> Color;
+    fn snapshot_open_bounds_px(&self, turn: Option<&Turn>, s: f32) -> [f32; 4];
+    fn frame_snapshot(&mut self, app: &mut dyn AppDriver, dt: f64) -> SnapshotFrame;
+    fn paint_or_snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) -> (Option<usize>, Option<usize>, [f32; 4]);
+    fn snapshot_drag_preview(&mut self);
+    fn snapshot_tooltip(&mut self, r_px: [f32; 4], bounds_pt: [f32; 4], radius_pt: f32, fill: Color, ring: Option<(f32, Color)>, alpha: f32, s: f32, has_shadow: bool, has_arrow: bool, has_content: bool) -> [f32; 4];
 }

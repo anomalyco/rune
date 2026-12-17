@@ -2,6 +2,8 @@
 //! ensuring ineligible frames never block `upload_prefix`, `loop_step`, or `ScrollBlit`.
 
 #![forbid(unsafe_code)]
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use rune_motion::{Vec2, prop};
 use rune_paint::Kind;
@@ -29,12 +31,12 @@ use crate::runtime::rect::intersect;
     has_active_motion: false,
 };
 
-impl RuntimeCore {
+impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     /// Returns `true` when a real scrollport (`node.scroll.is_some()`) has no active presenter
     /// scroll impulse or presenter-owned motion (its `ScrollState` already bakes the authoritative
     /// scroll offset directly into pass-through paint).
     #[inline]
-    #[doc(hidden)] pub fn retained_presenter_scroll_idle(&self, spec: &RetainedLayerSpec) -> bool {
+    fn retained_presenter_scroll_idle(&self, spec: &RetainedLayerSpec) -> bool {
         spec.scroll_impulse.is_none()
             && self
                 .paint
@@ -45,7 +47,7 @@ impl RuntimeCore {
 
     /// Returns `true` when node `i` is a stationary, non-isolated, non-cached real scrollport
     /// with identity box pose and no active presenter scroll impulse or motion.
-    #[doc(hidden)] pub fn is_stationary_idle_scrollport(&self, i: usize, spec: &RetainedLayerSpec) -> bool {
+    fn is_stationary_idle_scrollport(&self, i: usize, spec: &RetainedLayerSpec) -> bool {
         let Some(node) = self.tree.nodes.get(i) else {
             return false;
         };
@@ -76,7 +78,7 @@ impl RuntimeCore {
     ///
     /// Letting stationary scrollports skip capture up front keeps `PaintKeep`, `upload_prefix`,
     /// `loop_step`, and `ScrollBlit` completely untouched on ineligible frames.
-    #[doc(hidden)] pub fn scroll_chrome_blocks_open(&self, vp_idx: usize) -> bool {
+    fn scroll_chrome_blocks_open(&self, vp_idx: usize) -> bool {
         let vp_node = &self.tree.nodes[vp_idx];
         let Some(driver) = vp_node
             .cold
@@ -104,7 +106,7 @@ impl RuntimeCore {
     /// live scroll offset (passing `None` for `require_unpinned` so sticky bounds evaluate at
     /// `st.offset` rather than the previous frame's stale `st.drawn`; sticky `preview_drawn_y`
     /// eligibility is already checked in `detect_subtree_traits`).
-    #[doc(hidden)] pub fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
+    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool {
         let node = &self.tree.nodes[vp_idx];
         let Some(sc) = node.scroll else {
             return false;
@@ -128,7 +130,7 @@ impl RuntimeCore {
     /// and `baked_offset` remains within the memoized viewport span (automatically expiring once
     /// the user scrolls a full viewport past an offending row so `PoseOnly` can re-admit).
     #[inline]
-    #[doc(hidden)] pub fn close_ineligible_memo(
+    fn close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         baked_offset: Vec2,
@@ -169,7 +171,7 @@ impl RuntimeCore {
     /// `(commit_gen, nodes_gen)` and `(scroll_offset, half_span)` so subsequent frames in the
     /// same viewport span route directly to open-time zero-overscan pass-through
     /// (`BASE_CAPTURE_SLOT = 0`), while scrolling a full viewport away re-probes `PoseOnly`.
-    #[doc(hidden)] pub fn record_close_ineligible_memo(
+    fn record_close_ineligible_memo(
         &mut self,
         id: RetainedLayerId,
         scroll_offset: [f32; 2],
@@ -236,7 +238,7 @@ impl RuntimeCore {
     /// `CapturedLayer::Fallback` (`BASE_CAPTURE_SLOT = 0`) before capture opens, returning `true`
     /// when handled.
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn try_passthrough_ineligible_scrollport_open(
+    fn try_passthrough_ineligible_scrollport_open(
         &mut self,
         node_index: usize,
         spec: &RetainedLayerSpec,
@@ -294,7 +296,7 @@ impl RuntimeCore {
     /// `dx_px == 0, dy_px == 0`), optionally memoizing structural ineligibility on
     /// `(commit_gen, nodes_gen)` and re-tagging unclipped interior `ACTIVE_CAPTURE_SLOT` records
     /// back to `BASE_CAPTURE_SLOT` with `rec.keep = true` instead of wiping `PaintKeep`.
-    #[doc(hidden)] pub fn close_passthrough_ineligible_scrollport(
+    fn close_passthrough_ineligible_scrollport(
         &mut self,
         cap: OpenRetainedCapture,
         traits: LayerTraits,
@@ -502,7 +504,7 @@ impl RuntimeCore {
     /// Returns `true` when a just-captured stationary scrollport failed post-paint `PoseOnly`
     /// invariants and should route to pass-through `Fallback` instead of `CapturedLayer::Eligible`.
     #[inline]
-    #[doc(hidden)] pub fn should_passthrough_ineligible_scrollport_close(
+    fn should_passthrough_ineligible_scrollport_close(
         &self,
         cap: &OpenRetainedCapture,
         cov: &PaintedCoverage,
@@ -518,7 +520,7 @@ impl RuntimeCore {
     /// Returns `true` when any pass-through scrollport fallback in `bridge.frame_captures` belongs
     /// to a structural vertical `virtual_rows` viewport whose OWN virtual list still has deferred
     /// overscan fill in flight (scoping same-gesture rearm strictly to that owning viewport).
-    #[doc(hidden)] pub fn passthrough_scrollport_virtual_filling(
+    fn passthrough_scrollport_virtual_filling(
         &self,
         bridge: &crate::present::PresentBridge,
     ) -> bool {
@@ -631,7 +633,7 @@ impl RuntimeCore {
     /// was declined only because a Phase-A vertical `.sticky_top` descendant is currently clamped
     /// (or its overlay `scroll_chrome` is transiently revealing), preserving pending
     /// `same_gesture_rearm` so `PoseOnly` re-arms immediately once settled.
-    #[doc(hidden)] pub fn passthrough_scrollport_sticky_clamped(
+    fn passthrough_scrollport_sticky_clamped(
         &self,
         bridge: &crate::present::PresentBridge,
     ) -> bool {
@@ -679,13 +681,13 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn retained_hints(&self) -> RuntimeRetainedHints {
+    fn retained_hints(&self) -> RuntimeRetainedHints {
         let _scope = self.host.companion.scope(self.commit.commit_gen());
         crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None).borrow().get()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn update_retained_hints(&self, f: impl FnOnce(&mut RuntimeRetainedHints)) {
+    fn update_retained_hints(&self, f: impl FnOnce(&mut RuntimeRetainedHints)) {
         let _scope = self.host.companion.scope(self.commit.commit_gen());
         let slot = crate::runtime_slot(|| std::cell::Cell::new(RuntimeRetainedHints::default()), None);
         let mut h = slot.borrow().get();
@@ -694,17 +696,17 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
+    fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
         self.update_retained_hints(|h| h.lazy_arm_viewport = viewport);
     }
 
     #[inline]
-    #[doc(hidden)] pub fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
+    fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
         rune_core::render_used::retained_layer_used().then(|| self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)).flatten()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
+    fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId> {
         (self.tree.has_retained_layer || self.paint.present.is_some())
             .then(|| self.retained_hints().auto_pose_viewport)
             .flatten()
@@ -712,7 +714,7 @@ impl RuntimeCore {
 
     /// Returns the explicit or active implicit auto-pose `RetainedLayerId` for node `idx`.
     #[inline]
-    #[doc(hidden)] pub fn node_retained_layer_id(&self, idx: usize) -> Option<RetainedLayerId> {
+    fn node_retained_layer_id(&self, idx: usize) -> Option<RetainedLayerId> {
         let node = self.tree.nodes.get(idx)?;
         node.cold
             .get()
@@ -721,7 +723,7 @@ impl RuntimeCore {
             .or_else(|| (self.auto_pose_viewport() == Some(node.id)).then(|| auto_retained_layer_id(node.id)))
     }
 
-    #[doc(hidden)] pub fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64) {
+    fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64) {
         self.update_retained_hints(|h| {
             if let Some(s) = h.chrome_memo_keys.iter_mut().find(|e| e.is_some_and(|(i, _)| i == id))
             {
@@ -736,7 +738,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
+    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64> {
         self.retained_hints()
             .chrome_memo_keys
             .into_iter()
@@ -752,7 +754,7 @@ impl RuntimeCore {
     }
 
     /// Classifies why `viewport_id` currently has no armed GPU pose layer.
-    #[doc(hidden)] pub fn classify_unarmed_pose_subreason(
+    fn classify_unarmed_pose_subreason(
         &self,
         viewport_id: rune_motion::NodeId,
         can_lazy_arm: bool,
@@ -785,6 +787,34 @@ impl RuntimeCore {
         }
         PoseNoArmedReason::Other
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintRetainedPassthroughCoreExt {
+    fn retained_presenter_scroll_idle(&self, spec: &RetainedLayerSpec) -> bool;
+    fn is_stationary_idle_scrollport(&self, i: usize, spec: &RetainedLayerSpec) -> bool;
+    fn scroll_chrome_blocks_open(&self, vp_idx: usize) -> bool;
+    fn scroll_threshold_blocks_open(&self, vp_idx: usize) -> bool;
+    fn close_ineligible_memo(&mut self, id: RetainedLayerId, baked_offset: Vec2, node_index: usize) -> Option<(LayerTraits, FallbackReason)>;
+    fn record_close_ineligible_memo(&mut self, id: RetainedLayerId, scroll_offset: [f32; 2], half_span: [f32; 2], traits: LayerTraits, reason: FallbackReason);
+    fn subtree_has_transient_layer_motion(&self, root_idx: usize) -> bool;
+    fn try_passthrough_ineligible_scrollport_open(&mut self, node_index: usize, spec: &RetainedLayerSpec, baked_offset: Vec2, stationary_scrollport: bool, has_pose_blocking_descendants: bool, layer_depth: usize, duplicate_id: bool, detected: LayerTraits, early_fallback: Option<FallbackReason>, has_baked: bool) -> bool;
+    fn close_passthrough_ineligible_scrollport(&mut self, cap: OpenRetainedCapture, traits: LayerTraits, reason: FallbackReason, memoize: bool);
+    fn retag_stationary_passthrough_keep(&mut self, node_index: usize, s: f32, eff_clip_px: [f32; 4], inst_len_before: usize, hits_before: [usize; 5], early_fallback_none: bool);
+    fn should_passthrough_ineligible_scrollport_close(&self, cap: &OpenRetainedCapture, cov: &PaintedCoverage) -> bool;
+    fn passthrough_scrollport_virtual_filling(&self, bridge: &crate::present::PresentBridge) -> bool;
+    fn passthrough_scrollport_scroll_chrome_revealing(&self, bridge: &crate::present::PresentBridge) -> bool;
+    fn passthrough_scrollport_sticky_clamped(&self, bridge: &crate::present::PresentBridge) -> bool;
+    fn retained_hints(&self) -> RuntimeRetainedHints;
+    fn update_retained_hints(&self, f: impl FnOnce(&mut RuntimeRetainedHints));
+    fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>);
+    fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId>;
+    fn auto_pose_viewport(&self) -> Option<rune_motion::NodeId>;
+    fn node_retained_layer_id(&self, idx: usize) -> Option<RetainedLayerId>;
+    fn record_chrome_memo_key(&self, id: RetainedLayerId, key: u64);
+    fn chrome_memo_key_for(&self, id: RetainedLayerId) -> Option<u64>;
+    fn clear_chrome_memo_key(&self, id: RetainedLayerId);
+    fn classify_unarmed_pose_subreason(&self, viewport_id: rune_motion::NodeId, can_lazy_arm: bool) -> rune_present::PoseNoArmedReason;
 }
 
 #[derive(Clone, Copy, Default)]

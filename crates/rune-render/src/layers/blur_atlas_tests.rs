@@ -882,6 +882,7 @@ fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(device) = test_device() {
         use crate::{OFFSCREEN_FORMAT, Renderer, breaker::Feature};
+        let is_warp = rune_gpu::present_policy::is_dx12_warp(&device.adapter_info());
         let mut r = Renderer::new(&device, OFFSCREEN_FORMAT);
         r.check_features(&device, |f| matches!(f, Feature::Isolation | Feature::LayerBlur));
         assert!(r.layers.blur.is_some() && r.breakers.blur_atlas.working());
@@ -899,8 +900,12 @@ fn cohort_reuse_matches_brute_force_and_caps_duplicate_node_ids() {
             let _ = take_slot_tree_scans();
             let plan = r.plan_blur_atlas(true);
             assert!(take_slot_tree_scans() <= max_scans);
-            assert_all_packed(&plan.pages, 256, 0);
-            assert!(r.layers.plan.iter().all(|l| l.blur_atlas));
+            if is_warp {
+                assert!(plan.pages.is_empty() && r.layers.plan.iter().all(|l| !l.blur_atlas));
+            } else {
+                assert_all_packed(&plan.pages, 256, 0);
+                assert!(r.layers.plan.iter().all(|l| l.blur_atlas));
+            }
         }
     }
 

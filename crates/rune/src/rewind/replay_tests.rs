@@ -1,4 +1,4 @@
-use serde_json::json;
+use rune_json::json;
 
 use super::*;
 use crate::el::{El, Tx};
