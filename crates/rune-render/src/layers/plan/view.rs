@@ -129,7 +129,7 @@ impl View {
     pub(super) fn bytes<T: Describe>(&mut self, pools: &Pools<'_, T>) -> u64 {
         (0..self.len as usize)
             .map(|place| self.held(place, pools).bytes)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// The place of the least recently used target, the first of equals.

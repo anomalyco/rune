@@ -103,6 +103,10 @@ impl Planner {
                 continue;
             }
             let Some(cache) = layer.cache else { continue };
+            let (bucket, _, _) = bucket_of(rect);
+            if bucket[0] == 0 || bucket[1] == 0 || bucket[0] > max_dim || bucket[1] > max_dim {
+                continue;
+            }
             let Some(at) = self.kept.position(pools, |t| t.cache == Some(cache)) else {
                 continue;
             };
@@ -625,9 +629,14 @@ impl Planner {
         let mut bytes = self.parked.bytes(pools);
         while bytes > spare_cap || self.parked.len as usize > max_spare_targets {
             let oldest = self.parked.oldest(pools);
-            bytes -= self.parked.held(oldest, pools).bytes;
+            let dropped = self.parked.held(oldest, pools).bytes;
             self.parked.swap_remove(oldest);
             self.moves.push(Move::Drop(Kept::Spare(oldest)));
+            bytes = if bytes == u64::MAX {
+                self.parked.bytes(pools)
+            } else {
+                bytes.saturating_sub(dropped)
+            };
         }
     }
 
@@ -646,9 +655,14 @@ impl Planner {
         let mut bytes = self.kept.bytes(pools);
         while bytes > available || self.kept.len as usize > max_kept {
             let oldest = self.kept.oldest(pools);
-            bytes -= self.kept.held(oldest, pools).bytes;
+            let dropped = self.kept.held(oldest, pools).bytes;
             self.kept.swap_remove(oldest);
             self.moves.push(Move::Drop(Kept::Retained(oldest)));
+            bytes = if bytes == u64::MAX {
+                self.kept.bytes(pools)
+            } else {
+                bytes.saturating_sub(dropped)
+            };
         }
     }
 }

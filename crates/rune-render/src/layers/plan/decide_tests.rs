@@ -898,4 +898,52 @@ fn decide_rejects_zero_bucket_cache_and_saturates_active_bytes() {
     assert!(matches!(planner.dispositions[0], Disposition::Cached { cache: Some((10, 1)), .. }));
     assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
     assert!(matches!(planner.dispositions[2], Disposition::Render { cache: None, .. }));
+
+    // Zero-bucket and `> max_dim` retained hits are skipped on the fast path.
+    let mk_h = |size, bytes, cache, last_used| {
+        HeldTarget(super::super::Held { size, bytes, cache, last_used, content: [0.0; 2] })
+    };
+    let fast_ret = [mk_h([64, 64], 16_384, Some((20, 1)), 1), mk_h([4096, 64], 16_384, Some((21, 1)), 2)];
+    let sub_hit = layer_with(0.5, 16.0, 0.5, 0.0, Some((20, 1)));
+    let mut big_hit = layer_with(5000.0, 64.0, 0.5, 0.0, Some((21, 1)));
+    (big_hit.begin, big_hit.end) = (3, 5);
+    planner.decide_with_target_cap(
+        &[sub_hit, big_hit],
+        &Pools { slots: &slots2, retained: &fast_ret, spare: &[], bpp: 4 },
+        64 << 20,
+        4,
+        SparePolicy::STANDARD,
+        true,
+        4096,
+        8192,
+    );
+    assert_eq!(planner.dispositions[0], Disposition::Skip);
+    assert!(matches!(planner.dispositions[1], Disposition::Render { cache: None, .. }));
+
+    // `trim` and `trim_parked` saturate totals past `u64::MAX` without panicking or stopping early.
+    let near_max = u64::MAX - 5;
+    let two_huge = [mk_h([64, 64], near_max, Some((30, 1)), 1), mk_h([64, 64], near_max, Some((31, 1)), 2)];
+    let plain = layer_with(64.0, 64.0, 1.0, 0.0, None);
+    let slot1 = [Some(mk_h([64, 64], 16_384, None, 3))];
+    let spares_huge = [mk_h([64, 64], near_max, None, 1), mk_h([64, 64], near_max, None, 2)];
+    planner.decide(
+        &[plain],
+        &Pools { slots: &slot1, retained: &two_huge, spare: &spares_huge, bpp: 4 },
+        u64::MAX - 3,
+        true,
+        4096,
+        8192,
+    );
+    assert_eq!(planner.moves.iter().filter(|m| matches!(m, Move::Drop(Kept::Retained(_)))).count(), 1);
+    assert_eq!(planner.moves.iter().filter(|m| matches!(m, Move::Drop(Kept::Spare(_)))).count(), 2);
+
+    planner.decide(
+        &[plain],
+        &Pools { slots: &[None], retained: &two_huge, spare: &[], bpp: 4 },
+        u64::MAX - 10,
+        true,
+        4096,
+        8192,
+    );
+    assert_eq!(planner.moves.iter().filter(|m| matches!(m, Move::Drop(Kept::Retained(_)))).count(), 2);
 }

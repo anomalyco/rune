@@ -375,13 +375,12 @@ pub fn end_layer_generic<S>(
                 surface.clip = scope.clip;
                 surface.fade = scope.fade;
             }
-            // Preserve the sign-bit Smart Invert flag stored on `SurfaceDraw::opacity` for finite
-            // values, and collapse non-finite opacities to `0.0` so `Inf * 0.0` never produces `NaN`.
-            surface.opacity = if surface.opacity.is_finite() {
-                surface.opacity * opacity
-            } else {
-                0.0
-            };
+            // Preserve the sign-bit Smart Invert flag stored on `SurfaceDraw::opacity`, clamp its
+            // magnitude to `0.0..=1.0`, and collapse non-finite opacities to `0.0` so `Inf * 0.0`
+            // never produces `NaN`.
+            let prev = surface.opacity;
+            let mag = if prev.is_finite() { prev.abs().min(1.0) } else { 0.0 };
+            surface.opacity = (mag * opacity).copysign(prev);
             surface.before_instance = surface.before_instance.saturating_sub(1);
         }
         instances.remove(start);

@@ -316,16 +316,19 @@ fn end_layer_generic_guards_bounds_sanitizes_opacity_and_saturates_index() {
     assert!((inv_surfs[0].opacity - (-0.4)).abs() < 1e-6);
     assert_eq!(inv_surfs[0].before_instance, 2);
 
-    // Non-finite / negative scope opacities clamp to 0.0; > 1.0 clamps to 1.0; non-finite surface collapses.
-    for (scope_alpha, surf_alpha, expected) in [
-        (f32::NAN, 0.75, 0.0),
-        (f32::INFINITY, 0.75, 0.0),
-        (f32::NEG_INFINITY, 0.75, 0.0),
-        (-0.5, 0.75, 0.0),
-        (2.5, 0.75, 0.75),
-        (0.0, f32::INFINITY, 0.0),
-        (0.5, f32::NAN, 0.0),
-        (0.5, f32::NEG_INFINITY, 0.0),
+    // Scope and surface opacity magnitudes clamp to 0..=1; non-finite collapses while keeping sign bit.
+    for (scope_alpha, surf_alpha, expected, expected_invert) in [
+        (f32::NAN, 0.75, 0.0, Some(false)),
+        (f32::INFINITY, 0.75, 0.0, Some(false)),
+        (f32::NEG_INFINITY, 0.75, 0.0, Some(false)),
+        (-0.5, 0.75, 0.0, Some(false)),
+        (2.5, 0.75, 0.75, Some(false)),
+        (0.5, 2.5, 0.5, Some(false)),
+        (0.5, -2.5, -0.5, Some(true)),
+        (0.0, -0.8, 0.0, Some(true)),
+        (0.0, f32::INFINITY, 0.0, Some(false)),
+        (0.5, f32::NAN, 0.0, None),
+        (0.5, f32::NEG_INFINITY, 0.0, Some(true)),
     ] {
         fold_scope.fill[3] = scope_alpha;
         let mut l = vec![fold_scope];
@@ -337,5 +340,8 @@ fn end_layer_generic_guards_bounds_sanitizes_opacity_and_saturates_index() {
         assert!(l.is_empty());
         assert_eq!(arr[0].opacity, expected, "scope={scope_alpha}, surf={surf_alpha}");
         assert!(arr[0].opacity.is_finite());
+        if let Some(inv) = expected_invert {
+            assert_eq!(arr[0].invert_colors(), inv, "scope={scope_alpha}, surf={surf_alpha}");
+        }
     }
 }
