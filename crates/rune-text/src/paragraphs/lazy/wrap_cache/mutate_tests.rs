@@ -7,12 +7,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::super::super::*;
-use super::super::{AsciiLine, FixedWrapCfg};
+use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics};
 use super::rows::{CHUNK_MIN_BUDGET, CHUNK_ROWS, take_row_chunk_allocs};
 use super::{
-    BreakGroupPlan, FIXED_WRAP_ROW_MAX_BYTES, FixedWrapCache, MonoCellSums, WrapCacheStamp,
-    WrapStage, encode_break_groups, finish_layout_wrap_cache, finish_spliced_wrap_cache,
-    measure_break_groups,
+    BreakGroupPlan, FIXED_WRAP_CACHE_MAX_BYTES, FIXED_WRAP_ROW_MAX_BYTES, FixedWrapCache,
+    MonoCellSums, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
+    finish_spliced_wrap_cache, measure_break_groups, take_wrap_cache_merge_peak_bytes,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
@@ -483,4 +483,190 @@ fn active_shifts_small_budget_crlf_eof_and_fail_closed_fallbacks() {
     de3.pop();
     let oe_out3 = run_splice_edit(rce3, &ascii, &editor_input(&de3, style), mw, oe3, (ea3, eb3 + 1, eb3), cap);
     assert_eq!(oe_out3.borrow().row_count(), count - 1, "trailing-LF row losing LF must fall back");
+}
+
+#[test]
+fn chunked_shared_refresh_under_tight_cap_preserves_existing_rows() {
+    let cap = 8 * 1024 * 1024usize;
+    if FIXED_WRAP_CACHE_MAX_BYTES < cap {
+        return;
+    }
+    let mut ts = local_text_system();
+    let style = prop_style();
+    let scale = 1.25_f32;
+    let ascii = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    let line = format!("{}abc", "words here. ".repeat(5));
+    let tab = std::num::NonZeroU8::new(4).unwrap();
+    let fw_wide = FixedWrapCfg::from_ascii(&ascii, style.family, scale, Some(850.0), tab, false).expect("wide fw");
+    let fw_narrow = FixedWrapCfg::from_ascii(&ascii, style.family, scale, Some(422.5), tab, false).expect("narrow fw");
+    let m_wide = fw_wide.measure_line(&ascii, &line, false).expect("wide m");
+    let m_narrow = fw_narrow.measure_line(&ascii, &line, false).expect("narrow m");
+    assert_eq!((m_wide.lines, m_narrow.lines), (1, 2));
+
+    let plan = BreakGroupPlan::from_ascii_cfg(&ascii, fw_wide).expect("group plan");
+    let mut gbuf = Vec::new();
+    assert!(encode_break_groups(plan, fw_wide, &ascii, line.as_bytes(), Flow::Ltr, false, false, None, &mut gbuf));
+
+    let count = 131_067usize;
+    let stamp = WrapCacheStamp::from_ascii_cfg(count * 64, STYLE_KEY, 1, 0, &ascii, fw_wide);
+    assert_eq!(stamp, WrapCacheStamp::from_ascii_cfg(count * 64, STYLE_KEY, 1, 0, &ascii, fw_narrow));
+
+    let mut s1 = WrapStage::with_max_bytes(cap);
+    for i in 0..count {
+        s1.push_row_with_groups(i * 64, line.len(), m_wide, true, false, &gbuf);
+    }
+    let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("base cache");
+    assert_eq!(rc1.borrow().row_count(), count);
+    let base_groups = rc1.borrow().group_block_count();
+    assert!(base_groups > 0);
+    let existing_live = rc1.borrow().heap_bytes();
+    let snap_mid = rc1.borrow().lookup_hit(&stamp, 40 * 64, line.len(), 850.0);
+    let snap_last = rc1.borrow().lookup_hit(&stamp, (count - 1) * 64, line.len(), 850.0);
+    assert!(snap_mid.is_some() && snap_last.is_some());
+
+    let held = Rc::clone(&rc1);
+    let mut s2 = WrapStage::with_existing_bytes(cap, existing_live);
+    for i in 40..count {
+        s2.push_row_keep_groups(i * 64, line.len(), m_narrow, true, false);
+    }
+    assert!(s2.row_len() > count / 8, "refresh must bypass in-place len/8 path, got {}", s2.row_len());
+
+    let _ = take_wrap_cache_merge_peak_bytes();
+    let rc2 = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("refreshed cache");
+    let peak = take_wrap_cache_merge_peak_bytes();
+    assert!(peak <= cap, "merge peak {peak} exceeded cap {cap}");
+    {
+        let c = rc2.borrow();
+        assert_eq!(c.row_count(), count, "truncated merge must not discard existing cached rows");
+        assert_eq!(c.group_block_count(), base_groups, "break groups must remain intact");
+        assert!(c.lookup_hit(&stamp, 0, line.len(), 850.0).is_some());
+        assert_eq!(c.lookup_hit(&stamp, (count - 1) * 64, line.len(), 850.0), snap_last);
+        assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
+    }
+    assert!(!Rc::ptr_eq(&held, &rc2));
+    assert_eq!(held.borrow().row_count(), count);
+    assert_eq!(held.borrow().lookup_hit(&stamp, 40 * 64, line.len(), 850.0), snap_mid);
+    assert_eq!(held.borrow().lookup_hit(&stamp, (count - 1) * 64, line.len(), 850.0), snap_last);
+}
+
+#[test]
+fn merge_sorted_guards_budget_truncation_while_keeping_growth_and_collapse() {
+    let mut ts = local_text_system();
+    let style = prop_style();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii");
+    let tab = std::num::NonZeroU8::new(4).unwrap();
+    let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(850.0), tab, false).expect("fw");
+    let m_wide = FixedWrapMetrics { height: 20.0, widths: [200.0, 200.0], lines: 1, has_tab: false, w_lo: 200.0, w_hi: f32::INFINITY };
+    let m_narrow = FixedWrapMetrics { height: 40.0, widths: [120.0, 120.0], lines: 2, has_tab: false, w_lo: 120.0, w_hi: 200.0 };
+
+    // 1. Flat pre-loop guard: `avail_rows < full_target && avail_rows < self.len()` preserves `self`.
+    {
+        let cap = 4_096usize;
+        let stamp = WrapCacheStamp::from_ascii_cfg(100 * 64, STYLE_KEY, 1, 0, &ascii, fw);
+        let mut s1 = WrapStage::with_max_bytes(cap);
+        for i in 0..100usize { s1.push_row(i * 64, 60, m_wide, true, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("flat base");
+        assert!(!rc1.borrow().is_chunked() && rc1.borrow().row_count() == 100);
+        let mut s2 = WrapStage::with_existing_bytes(cap, rc1.borrow().heap_bytes());
+        for i in 20..40usize { s2.push_row(i * 64, 60, m_narrow, true, false); }
+        assert_eq!(s2.row_len(), 20);
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let out = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("flat out");
+        assert!(take_wrap_cache_merge_peak_bytes() <= cap);
+        let c = out.borrow();
+        assert_eq!(c.row_count(), 100, "flat pre-loop must not truncate 100 rows to avail_rows");
+        assert!(c.lookup_hit(&stamp, 0, 60, 850.0).is_some() && c.lookup_hit(&stamp, 99 * 64, 60, 850.0).is_some());
+        assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
+    }
+
+    // 2. Chunked pre-loop `max_ptr_chunks` guard: tiny headroom preserves all 2,800 rows.
+    {
+        let base_n = 2_800usize;
+        let stamp = WrapCacheStamp::from_ascii_cfg((base_n + 64) * 64, STYLE_KEY, 1, 0, &ascii, fw);
+        let mut s1 = WrapStage::with_max_bytes(256 * 1024);
+        for i in 0..base_n { s1.push_row(i * 64, 60, m_wide, true, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("chunked base");
+        let existing_live = rc1.borrow().heap_bytes();
+        assert!(rc1.borrow().is_chunked() && rc1.borrow().row_count() == base_n && existing_live >= CHUNK_MIN_BUDGET);
+        let tight_cap = existing_live + 1_200;
+        let held = Rc::clone(&rc1);
+        let mut s2 = WrapStage::with_existing_bytes(tight_cap, existing_live);
+        for i in 0..64usize { s2.push_row((base_n + i) * 64, 60, m_wide, true, false); }
+        assert!(s2.row_len() > 0);
+        let _ = take_wrap_cache_merge_peak_bytes();
+        let out = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("chunked out");
+        assert!(take_wrap_cache_merge_peak_bytes() <= tight_cap);
+        assert_eq!(out.borrow().row_count(), base_n, "chunked pre-loop must not truncate to max_ptr_chunks");
+        assert_eq!(held.borrow().row_count(), base_n);
+        assert!(out.borrow().heap_bytes() <= tight_cap && out.borrow().gauge_bytes() == out.borrow().heap_bytes());
+    }
+
+    // 3. Merge that strictly grows coverage (`res.len() >= self.len()`) still installs.
+    {
+        let cap = CHUNK_MIN_BUDGET;
+        let stamp = WrapCacheStamp::from_ascii_cfg(800 * 64, STYLE_KEY, 1, 0, &ascii, fw);
+        let mut s1 = WrapStage::with_max_bytes(cap);
+        for i in 0..600usize { s1.push_row(i * 64, 60, m_wide, true, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("grow base");
+        let mut s2 = WrapStage::with_existing_bytes(cap, rc1.borrow().heap_bytes());
+        for i in 600..800usize { s2.push_row(i * 64, 60, m_wide, true, false); }
+        assert_eq!(s2.row_len(), 200);
+        let out = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("grow out");
+        assert_eq!(out.borrow().row_count(), 800, "growing merge must install");
+        assert!(out.borrow().heap_bytes() <= cap && out.borrow().gauge_bytes() == out.borrow().heap_bytes());
+    }
+
+    // 4. Genuine overlapping-row shrink staying chunked (`res.len() == target < self.len()`) still installs.
+    {
+        let cap = 256 * 1024usize;
+        let stamp = WrapCacheStamp::from_ascii_cfg(1_000 * 4, STYLE_KEY, 1, 0, &ascii, fw);
+        let mut s1 = WrapStage::with_max_bytes(cap);
+        for i in 0..1_000usize { s1.push_row(i * 4, 2, m_wide, true, false); }
+        let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("collapse base");
+        assert!(rc1.borrow().is_chunked() && rc1.borrow().row_count() == 1_000);
+        let mut s2 = WrapStage::with_max_bytes(cap);
+        s2.push_row(0, 400 * 4, m_wide, true, false);
+        let out = finish_layout_wrap_cache(Some(rc1), Some((stamp, stamp)), None, s2).expect("collapse out");
+        assert!(out.borrow().is_chunked() && out.borrow().row_count() == 601);
+        assert_eq!(out.borrow().gauge_bytes(), out.borrow().heap_bytes());
+    }
+}
+
+#[test]
+fn post_edit_invalidation_persists_when_tight_cap_declines_merge() {
+    let mut ts = local_text_system();
+    let style = prop_style();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("inter ascii");
+    let tab = std::num::NonZeroU8::new(4).unwrap();
+    let fw = FixedWrapCfg::from_ascii(&ascii, style.family, 1.0, Some(850.0), tab, false).expect("fw");
+    let m_wide = FixedWrapMetrics { height: 20.0, widths: [200.0, 200.0], lines: 1, has_tab: false, w_lo: 200.0, w_hi: f32::INFINITY };
+    let m_narrow = FixedWrapMetrics { height: 40.0, widths: [120.0, 120.0], lines: 2, has_tab: false, w_lo: 120.0, w_hi: 200.0 };
+
+    let cap = 4_096usize;
+    let stamp = WrapCacheStamp::from_ascii_cfg(100 * 64, STYLE_KEY, 1, 0, &ascii, fw);
+    let mut s1 = WrapStage::with_max_bytes(cap);
+    for i in 0..100usize { s1.push_row(i * 64, 60, m_wide, true, false); }
+    let rc1 = finish_layout_wrap_cache(None, Some((stamp, stamp)), None, s1).expect("base");
+    let held = Rc::clone(&rc1);
+
+    // Stage 20 refresh rows outside the edited row 5 so `update_cache_in_place` runs
+    // `apply_edit_and_insert` first and then `merge_staged_with_cap` (which declines truncation).
+    let mut s2 = WrapStage::with_existing_bytes(cap, rc1.borrow().heap_bytes());
+    for i in 20..40usize { s2.push_row(i * 64, 60, m_narrow, true, false); }
+    assert_eq!(s2.row_len(), 20);
+
+    let out = finish_layout_wrap_cache(
+        Some(rc1),
+        Some((stamp, stamp)),
+        Some((5 * 64, 5 * 64 + 60, 5 * 64 + 60)),
+        s2,
+    )
+    .expect("post-edit cache");
+    let c = out.borrow();
+    assert!(c.lookup_hit(&stamp, 5 * 64, 60, 850.0).is_none(), "edited row must remain invalidated");
+    assert_eq!(c.row_count(), 99, "untouched 99 rows must survive declined follow-up merge");
+    assert!(c.lookup_hit(&stamp, 0, 60, 850.0).is_some() && c.lookup_hit(&stamp, 99 * 64, 60, 850.0).is_some());
+    assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
+    assert_eq!(held.borrow().row_count(), 100);
+    assert!(held.borrow().lookup_hit(&stamp, 5 * 64, 60, 850.0).is_some());
 }
