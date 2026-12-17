@@ -28,12 +28,12 @@ const INTER_VAR: &[u8] = include_bytes!("../../../../../themes/opencode/assets/f
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift \
     under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
 
-fn feat(tag: &[u8; 4], val: u32) -> harfrust::Feature {
-    harfrust::Feature::new(harfrust::Tag::new(tag), val, ..)
+fn feat(tag: &[u8; 4], val: u32) -> rune_font::Feature {
+    rune_font::Feature::new(rune_font::Tag::new(*tag), val)
 }
 
-fn coord(bits: i16) -> harfrust::NormalizedCoord {
-    harfrust::NormalizedCoord::from_bits(bits)
+fn coord(bits: i16) -> rune_font::F2Dot14 {
+    rune_font::F2Dot14::from_raw(bits)
 }
 
 fn make_static_collection() -> (FontCollection, FamilyId) {
@@ -171,14 +171,14 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
     assert!(!inst_refs[7].matches(&inst_owned[8]), "reordered duplicate tags must not match");
     assert!(!split_a.matches(&split_b.to_owned_key()), "synth vs vars split must not match");
 
-    let f_empty: &[harfrust::Feature] = &[];
+    let f_empty: &[rune_font::Feature] = &[];
     let f_kern0 = [feat(b"kern", 0)];
     let f_kern1 = [feat(b"kern", 1)];
     let f_pair_a = [feat(b"liga", 0), feat(b"kern", 1)];
     let f_pair_b = [feat(b"kern", 1), feat(b"liga", 0)];
     let f_dup_a = [feat(b"ss01", 1), feat(b"ss01", 0)];
     let f_dup_b = [feat(b"ss01", 0), feat(b"ss01", 1)];
-    let feat_pool: &[&[harfrust::Feature]] = &[
+    let feat_pool: &[&[rune_font::Feature]] = &[
         f_empty, &f_kern0, &f_kern1, &f_pair_a, &f_pair_b, &f_dup_a, &f_dup_b,
     ];
     let lang_pool: &[Option<&str>] = &[None, Some("en"), Some("en-US"), Some("ar"), Some("zh-Hans")];
@@ -221,7 +221,7 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
         }
     }
 
-    let c_empty: &[harfrust::NormalizedCoord] = &[];
+    let c_empty: &[rune_font::F2Dot14] = &[];
     let c_zero = [coord(0)];
     let c_pos = [coord(16384)];
     let c_neg = [coord(-16384)];
@@ -229,7 +229,7 @@ fn borrowed_vs_owned_key_equivalence_matrix_500_plus() {
     let c_pair_b = [coord(8192), coord(0)];
     let c_dup = [coord(4096), coord(4096)];
     let c_single = [coord(4096)];
-    let coord_pool: &[&[harfrust::NormalizedCoord]] =
+    let coord_pool: &[&[rune_font::F2Dot14]] =
         &[c_empty, &c_zero, &c_pos, &c_neg, &c_pair_a, &c_pair_b, &c_dup, &c_single];
     let size_pool: &[u32] = &[
         0.0_f32.to_bits(),
@@ -491,7 +491,7 @@ fn all_three_shaping_paths_zero_key_materializations_and_bit_identical_output() 
     );
     assert_shaped_bit_identical(&seg_expected, &seg_actual, "segmented ASCII");
 
-    // 3. Mixed-script HarfRust path with variable font, synthesis, variations, locale, features, RTL.
+    // 3. Mixed-script rune-font path with variable font, synthesis, variations, locale, features, RTL.
     let (var_col, var_inter) = make_variable_collection();
     let var_feats = [Feature::new(*b"kern", 1), Feature::new(*b"ss01", 1)];
     let var_axes = [Variation::new(*b"opsz", 18.0)];

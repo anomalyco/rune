@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use skrifa::MetadataProvider as _;
+use rune_font::{FontRef, Tag};
 
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Attributes, FontStyle, FontWeight, FontWidth, Language};
@@ -433,15 +433,17 @@ fn first_available_font_metrics(
             return Some(builder.font_metrics[run.metrics_index as usize]);
         }
     }
-    let font_ref = skrifa::FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;
-    let loc = font_ref.axes().location(
-        matched
-            .synthesis
-            .variation_settings()
-            .iter()
-            .map(|&(tag, val)| (skrifa::Tag::new(&tag), val))
-            .chain(style.variations.iter().map(|v| (skrifa::Tag::new(&v.tag), v.value))),
-    );
-    let m = skrifa::metrics::Metrics::new(&font_ref, skrifa::prelude::Size::new(style.font_size), &loc);
-    Some(FontMetrics::from_skrifa_metrics(&m, style.font_size))
+    let font_ref = FontRef::from_index(matched.face.blob().data(), matched.face.index()).ok()?;
+    let synth_vars = matched.synthesis.variation_settings();
+    let mut coords = Vec::new();
+    if !synth_vars.is_empty() || !style.variations.is_empty() {
+        let mut settings = Vec::with_capacity(synth_vars.len() + style.variations.len());
+        settings.extend(synth_vars.iter().map(|&(tag, val)| (Tag::new(tag), val)));
+        settings.extend(style.variations.iter().map(|v| (Tag::new(v.tag), v.value)));
+        if font_ref.normalize_coords(&settings, &mut coords).is_err() {
+            coords.clear();
+        }
+    }
+    let m = font_ref.scaled_metrics(Some(style.font_size), &coords);
+    Some(FontMetrics::from_scaled_metrics(&m, style.font_size))
 }

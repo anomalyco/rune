@@ -6,7 +6,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use skrifa::raw::ReadError;
+use rune_font::FontError;
 
 use crate::engine::{
     AnalysisMode, BaseDirection, EngineScratch, FamilyStack, LineBreakConfig, ShapedParagraph,
@@ -40,7 +40,7 @@ fn slot(byte: u8) -> usize {
     usize::from(byte - ASCII_START)
 }
 
-fn ok_masks(masks: &[u128]) -> impl Iterator<Item = Result<u128, ReadError>> + '_ {
+fn ok_masks(masks: &[u128]) -> impl Iterator<Item = Result<u128, FontError>> + '_ {
     masks.iter().copied().map(Ok)
 }
 

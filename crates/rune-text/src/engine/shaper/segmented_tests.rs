@@ -157,7 +157,7 @@ impl DualEngine {
             text, span, overrides, &[], &[], BaseDirection::Ltr,
             AnalysisMode::default(), LineBreakConfig::default(), true, &self.col,
         );
-        assert_shaped_0ulp(&exp_ref, &actual, &format!("{label} vs full HarfRust"));
+        assert_shaped_0ulp(&exp_ref, &actual, &format!("{label} vs full rune-font"));
         assert_shaped_0ulp(&exp_nr, &actual, &format!("{label} vs uncached segmented"));
         (
             self.warm.shaper.ascii_hits - hits_pre,
@@ -191,7 +191,7 @@ fn coalesced_520_span_200kib_cold_clean_dirty_edit_and_zero_ulp_parity() {
         current.len()
     );
 
-    // Clean-only prose edit in a kept gap: 0 HarfRust bytes, 0 HarfRust calls, all 512 spans reused.
+    // Clean-only prose edit in a kept gap: 0 shaper bytes, 0 shaper calls, all 512 spans reused.
     let mid_tag = "[000260] ";
     let mid_pos = current.find(mid_tag).expect("mid tag") + mid_tag.len() + 90;
     current.insert_str(mid_pos, "steady ");
@@ -199,7 +199,7 @@ fn coalesced_520_span_200kib_cold_clean_dirty_edit_and_zero_ulp_parity() {
     assert_eq!((hits, calls, reused, submitted), (1, 0, 512, 0));
 
     // Single dirty-span edits across start, quarter, middle, three-quarters, and end:
-    // each invokes HarfRust for exactly 1 span and reuses 511 unchanged spans.
+    // each invokes rune-font for exactly 1 span and reuses 511 unchanged spans.
     for (label, from, to) in [
         ("start", "[000000]", "[000009]"),
         ("quarter", "[000130]", "[000139]"),
@@ -295,7 +295,7 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
 
     assert!(
         de.warm.shaper.ascii_segmented_harf_calls() * 4 < de.no_reuse.shaper.ascii_segmented_harf_calls(),
-        "incremental reuse must slash HarfRust calls ({} vs {})",
+        "incremental reuse must slash shaper calls ({} vs {})",
         de.warm.shaper.ascii_segmented_harf_calls(),
         de.no_reuse.shaper.ascii_segmented_harf_calls()
     );
@@ -499,7 +499,7 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     reserve_ascii_edit_headroom(&mut mid, 1);
     assert_eq!(mid.capacity(), 8_001 + (8_001 / 8));
     // `isize::MAX`-byte cap clamping: optional headroom never overflows when `needed` itself fits.
-    let elem_size = std::mem::size_of::<harfrust::GlyphInfo>();
+    let elem_size = std::mem::size_of::<rune_font::GlyphInfo>();
     let max_elems = (isize::MAX as usize) / elem_size;
     assert_eq!(ascii_edit_headroom_extra(0, max_elems, elem_size), 0);
     assert_eq!(ascii_edit_headroom_extra(0, max_elems - 10, elem_size), 10);
@@ -559,8 +559,8 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
         LineBreakConfig::default(), &[], &mut secret_no_wrap,
     );
     assert_eq!(secret_no_wrap.info.capacity(), current.len());
-    let dirty_elem_bytes = std::mem::size_of::<harfrust::GlyphInfo>()
-        + std::mem::size_of::<harfrust::GlyphPosition>()
+    let dirty_elem_bytes = std::mem::size_of::<rune_font::GlyphInfo>()
+        + std::mem::size_of::<rune_font::GlyphPosition>()
         + 1;
     assert_eq!(
         de.warm.shaper.seg_scratch.retained_bytes(),

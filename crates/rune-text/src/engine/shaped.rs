@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use rune_font::F2Dot14;
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::FamilyId;
 use crate::fonts::locale::Synthesis;
@@ -547,10 +548,10 @@ impl ShapedParagraphBuilder {
         id
     }
 
-    pub fn push_coords(&mut self, run_idx: u32, coords: &[harfrust::NormalizedCoord]) -> (u16, u16) {
+    pub fn push_coords(&mut self, run_idx: u32, coords: &[F2Dot14]) -> (u16, u16) {
         let start = self.normalized_coords.len();
         let len = coords.len();
-        self.normalized_coords.extend(coords.iter().map(|c| c.to_bits()));
+        self.normalized_coords.extend(coords.iter().map(|c| c.to_raw()));
         if start < u16::MAX as usize && len <= u16::MAX as usize {
             (start as u16, len as u16)
         } else {

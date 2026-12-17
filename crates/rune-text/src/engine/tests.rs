@@ -1,5 +1,5 @@
 //! Standalone first-party `crate::engine` 0-ULP invariants:
-//! `rebreak_into` vs fresh `break_paragraph`, ASCII fast path vs `harfrust`, UAX #9 L1 trailing
+//! `rebreak_into` vs fresh `break_paragraph`, ASCII fast path vs `rune-font`, UAX #9 L1 trailing
 //! whitespace & balanced isolates, `byte_order_ltr`, `no_wrap`, `total_fit`, emoji DFA,
 //! CRLF/combining, multi-span, empty text, and per-line `char_cap`.
 
@@ -267,11 +267,13 @@ fn with_uniform_advance(mut font: Vec<u8>, advance: u16) -> Vec<u8> {
 }
 
 fn font_family_name(face: &crate::engine::ShapedFace) -> String {
-    use skrifa::{FontRef, MetadataProvider, string::StringId};
+    use rune_font::{FontRef, name_id};
     FontRef::from_index(face.blob.as_ref(), face.index)
         .ok()
         .and_then(|f| {
-            f.localized_strings(StringId::FAMILY_NAME)
+            f.name()
+                .ok()?
+                .localized_strings(name_id::FAMILY)
                 .english_or_first()
                 .map(|v| v.to_string())
         })
@@ -833,7 +835,7 @@ fn variation_span_metrics_reuse_run_metrics_0ulp_and_clear_caches_shrinks_span_s
     assert_eq!(single.span_metrics[0].descent.to_bits(), run_m.descent.to_bits());
 
     // Style 2 (`opsz=20`) owns the single run; style 0 (`opsz=20`) matches via `variations`,
-    // while shadowed style 1 (`opsz=32`) must miss the sentinel and resolve via `skrifa`.
+    // while shadowed style 1 (`opsz=32`) must miss the sentinel and resolve via `rune-font`.
     let mut ov_diff = default.clone();
     ov_diff.range = 0..2;
     ov_diff.variations = &opsz_32;
