@@ -19,12 +19,20 @@
 //! Gauges count in builds with debug assertions, or with the `release-gauges` feature;
 //! otherwise every call compiles to nothing and [`gauges`] is empty.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 
 /// Gauges there's room for; more still count but aren't listed.
 pub const GAUGES: usize = 256;
 
 const ON: bool = cfg!(any(debug_assertions, feature = "release-gauges"));
+
+#[inline]
+const fn clamp_i64(bytes: usize) -> i64 {
+    if bytes as u128 > i64::MAX as u128 { i64::MAX } else { bytes as i64 }
+}
 
 static REGISTRY: [AtomicPtr<Gauge>; GAUGES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; GAUGES];
 
@@ -77,14 +85,16 @@ impl Gauge {
     pub fn add(&'static self, bytes: usize) {
         if ON {
             self.register();
-            self.bytes.fetch_add(bytes as i64, Relaxed);
+            let delta = clamp_i64(bytes);
+            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_add(delta))).ok();
         }
     }
 
     #[inline]
     pub fn sub(&'static self, bytes: usize) {
         if ON {
-            self.bytes.fetch_sub(bytes as i64, Relaxed);
+            let delta = clamp_i64(bytes);
+            self.bytes.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(delta))).ok();
         }
     }
 
@@ -93,7 +103,7 @@ impl Gauge {
     pub fn set(&'static self, bytes: usize) {
         if ON {
             self.register();
-            self.bytes.store(bytes as i64, Relaxed);
+            self.bytes.store(clamp_i64(bytes), Relaxed);
         }
     }
 
@@ -101,17 +111,18 @@ impl Gauge {
     #[inline]
     #[must_use = "the bytes are subtracted again when the lease drops"]
     pub fn track(&'static self, bytes: usize) -> Lease {
+        let bytes = clamp_i64(bytes) as usize;
         self.add(bytes);
         Lease { gauge: self, bytes }
     }
 
     fn register(&'static self) {
-        if self.registered.load(Relaxed) || self.registered.swap(true, Relaxed) {
+        if self.registered.load(Acquire) || self.registered.swap(true, AcqRel) {
             return;
         }
         let me = std::ptr::from_ref(self).cast_mut();
         for slot in &REGISTRY {
-            if slot.compare_exchange(std::ptr::null_mut(), me, Relaxed, Relaxed).is_ok() {
+            if slot.compare_exchange(std::ptr::null_mut(), me, Release, Relaxed).is_ok() {
                 return;
             }
         }
@@ -139,6 +150,7 @@ impl Lease {
     /// value changes.
     #[inline]
     pub fn set(&mut self, bytes: usize) {
+        let bytes = clamp_i64(bytes) as usize;
         if bytes > self.bytes {
             self.gauge.add(bytes - self.bytes);
         } else if bytes < self.bytes {
@@ -168,9 +180,9 @@ pub const fn gauges_enabled() -> bool {
 fn registered() -> impl Iterator<Item = &'static Gauge> {
     REGISTRY
         .iter()
-        .map(|slot| slot.load(Relaxed))
+        .map(|slot| slot.load(Acquire))
         .take_while(|p| !p.is_null())
-        // SAFETY: only `&'static Gauge`s are ever stored.
+        // SAFETY: only `&'static Gauge`s are ever stored, published with Release and read with Acquire.
         .map(|p| unsafe { &*p })
 }
 
@@ -267,5 +279,79 @@ mod tests {
         let count = gauges().iter().filter(|(n, _)| *n == "test.bulk_256").count();
         assert_eq!(count, 70, "all 70 gauges must register past the old 64-slot cap");
         drop(leases);
+    }
+
+    #[test]
+    fn clamp_i64_and_gauge_ops_saturate_without_wrapping() {
+        assert_eq!(clamp_i64(0), 0);
+        assert_eq!(clamp_i64(42), 42);
+        let expected_max = clamp_i64(usize::MAX);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(clamp_i64(i64::MAX as usize), i64::MAX);
+            assert_eq!(clamp_i64((i64::MAX as usize) + 1), i64::MAX);
+            assert_eq!(expected_max, i64::MAX);
+        }
+        #[cfg(target_pointer_width = "32")]
+        assert_eq!(expected_max, i64::from(u32::MAX));
+
+        static OPS: Gauge = Gauge::new("test.clamp.ops");
+        if !ON {
+            return;
+        }
+        OPS.set(usize::MAX);
+        assert_eq!(OPS.get(), expected_max);
+        #[cfg(target_pointer_width = "64")]
+        {
+            OPS.add(1);
+            assert_eq!(OPS.get(), i64::MAX);
+        }
+        OPS.sub(usize::MAX);
+        assert_eq!(OPS.get(), 0);
+        OPS.add(usize::MAX);
+        assert_eq!(OPS.get(), expected_max);
+        OPS.sub(usize::MAX);
+        assert_eq!(OPS.get(), 0);
+        #[cfg(target_pointer_width = "64")]
+        {
+            OPS.sub(usize::MAX);
+            OPS.sub(2);
+            assert_eq!(OPS.get(), i64::MIN);
+            OPS.set(0);
+        }
+    }
+
+    #[test]
+    fn lease_clamps_consistently_across_track_set_and_drop() {
+        static LEASE_G: Gauge = Gauge::new("test.clamp.lease");
+        let expected_max = clamp_i64(usize::MAX);
+        if !ON {
+            let mut l = LEASE_G.track(usize::MAX);
+            assert_eq!(l.bytes(), expected_max as usize);
+            l.set(usize::MAX - 5);
+            assert_eq!(l.bytes(), clamp_i64(usize::MAX - 5) as usize);
+            return;
+        }
+        let mut l = Lease::empty(&LEASE_G);
+        l.set(10);
+        assert_eq!(LEASE_G.get(), 10);
+        l.set(usize::MAX);
+        assert_eq!(LEASE_G.get(), expected_max);
+        assert_eq!(l.bytes(), expected_max as usize);
+        l.set(usize::MAX - 5);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(LEASE_G.get(), i64::MAX);
+        l.set(25);
+        assert_eq!(LEASE_G.get(), 25);
+        drop(l);
+        assert_eq!(LEASE_G.get(), 0);
+
+        let mut tracked = LEASE_G.track(usize::MAX);
+        assert_eq!(LEASE_G.get(), expected_max);
+        tracked.set(usize::MAX - 100);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(LEASE_G.get(), i64::MAX);
+        drop(tracked);
+        assert_eq!(LEASE_G.get(), 0);
     }
 }

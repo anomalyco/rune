@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
-use crate::{DisplayMb, Snapshot};
+use crate::{DisplayMb, Snapshot, clean_cpu_s};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{Config, Event, Kind};
 
@@ -32,7 +32,7 @@ pub(crate) struct Gate {
 impl Gate {
     /// Whether a message may go out at `now`, `window` after the last; if so, it counts as sent.
     pub(crate) fn pass(&mut self, now: Instant, window: Duration) -> bool {
-        let open = self.last.is_none_or(|at| now.duration_since(at) >= window);
+        let open = self.last.is_none_or(|at| now.saturating_duration_since(at) >= window);
         if open {
             self.last = Some(now);
         }
@@ -48,19 +48,20 @@ impl Watcher {
 
     /// Takes a sample; returns what to log.
     pub fn observe(&mut self, now: Instant, s: &Snapshot) -> Vec<Event> {
+        let now = self.history.last().map_or(now, |(last, _)| now.max(*last));
         let c = &self.config;
         let mut out = Vec::new();
         // Keep one sample at or past the longest window, so a window always has a start even
         // when sleeps run a little long.
         let keep = c.growth_window.max(c.cpu_window);
-        if let Some(edge) = self.history.iter().rposition(|(at, _)| now.duration_since(*at) >= keep) {
+        if let Some(edge) = self.history.iter().rposition(|(at, _)| now.saturating_duration_since(*at) >= keep) {
             self.history.drain(..edge);
         }
         self.history.push((now, s.clone()));
         let history = &self.history;
         // The samples from the last one at or past `window` ago up to now.
         let since = |window: Duration| {
-            let start = history.iter().rposition(|(at, _)| now.duration_since(*at) >= window).unwrap_or(0);
+            let start = history.iter().rposition(|(at, _)| now.saturating_duration_since(*at) >= window).unwrap_or(0);
             &history[start..]
         };
         let event = |kind, line| Event { kind, line };
@@ -74,7 +75,7 @@ impl Watcher {
         }
         let window = since(c.growth_window);
         if let Some((then, first)) = window.first()
-            && now.duration_since(*then) >= c.growth_window.mul_f64(0.9)
+            && now.saturating_duration_since(*then) >= c.growth_window.mul_f64(0.9)
         {
             let grew = s.footprint.saturating_sub(first.footprint);
             if grew >= c.warn_growth
@@ -95,9 +96,15 @@ impl Watcher {
             }
         }
         if let Some((then, old)) = since(c.cpu_window).first() {
-            let span = now.duration_since(*then).as_secs_f64();
-            let cores = (s.cpu_s - old.cpu_s) / span.max(1e-9);
-            if span >= c.cpu_window.as_secs_f64() * 0.9 && cores >= c.warn_cpu_cores && self.cpu.pass(now, c.cpu_window) {
+            let span = now.saturating_duration_since(*then).as_secs_f64();
+            let cores = (clean_cpu_s(s.cpu_s) - clean_cpu_s(old.cpu_s)).max(0.0) / span.max(1e-9);
+            if c.warn_cpu_cores.is_finite()
+                && c.warn_cpu_cores >= 0.0
+                && (cores * 100.0).is_finite()
+                && span >= c.cpu_window.as_secs_f64() * 0.9
+                && cores >= c.warn_cpu_cores
+                && self.cpu.pass(now, c.cpu_window)
+            {
                 out.push(event(Kind::Cpu, format!("{}: warning: {:.0}% CPU over {:.0}s: {}", c.name, cores * 100.0, span, busiest(old, s, span))));
             }
         }
@@ -112,7 +119,7 @@ impl Watcher {
                     DisplayMb(s.footprint),
                     DisplayMb(s.footprint_peak),
                     DisplayMb(s.resident),
-                    s.cpu_s,
+                    clean_cpu_s(s.cpu_s),
                     s.exited_cpu_s(),
                     s.threads.len(),
                     s.fds,
@@ -126,26 +133,33 @@ impl Watcher {
 
 /// The threads that used the most CPU between two samples, as percentages of one core.
 pub(crate) fn busiest(old: &Snapshot, new: &Snapshot, span: f64) -> String {
+    let span = clean_cpu_s(span);
     let mut used: Vec<(&str, f64, usize)> = Vec::with_capacity(new.threads.len() + 1);
     for (idx, t) in new.threads.iter().enumerate() {
-        let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| o.cpu_s);
+        let before = old.threads.iter().find(|o| o.id == t.id).map_or(0.0, |o| clean_cpu_s(o.cpu_s));
         let name = if t.name.is_empty() { "unnamed" } else { t.name.as_str() };
-        used.push((name, (t.cpu_s - before).max(0.0), idx));
+        used.push((name, (clean_cpu_s(t.cpu_s) - before).max(0.0), idx));
     }
     // Whatever the live threads don't account for went to threads that exited in between,
     // counting only their CPU since `old`, not their whole lives.
-    let exited = (new.cpu_s - old.cpu_s) - used.iter().map(|(_, s, _)| s).sum::<f64>();
+    let live: f64 = used.iter().map(|(_, s, _)| *s).sum();
+    let total = (clean_cpu_s(new.cpu_s) - clean_cpu_s(old.cpu_s)).max(0.0);
+    let exited = if live.is_finite() { (total - live).max(0.0) } else { 0.0 };
     if exited > 0.01 * span {
         used.push(("exited threads", exited, new.threads.len()));
     }
     used.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
     let denom = span.max(1e-9);
     let mut out = String::with_capacity(64);
-    for (n, s, _) in used.iter().take(4).filter(|(_, s, _)| *s > 0.0) {
+    for (n, s, _) in used.iter().filter(|(_, s, _)| *s > 0.0).take(4) {
+        let pct = 100.0 * s / denom;
+        if !pct.is_finite() {
+            continue;
+        }
         if !out.is_empty() {
             out.push_str(", ");
         }
-        write!(out, "{n} {:.0}%", 100.0 * s / denom).ok();
+        write!(out, "{n} {pct:.0}%").ok();
     }
     out
 }
@@ -189,3 +203,7 @@ impl std::fmt::Display for MemoryNote<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "watcher_tests.rs"]
+mod tests;

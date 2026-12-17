@@ -91,10 +91,18 @@ pub struct Snapshot {
     pub gauges: Vec<(&'static str, i64)>,
 }
 
+pub(crate) fn clean_cpu_s(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
 impl Snapshot {
     /// CPU seconds spent by threads that have since exited.
     pub fn exited_cpu_s(&self) -> f64 {
-        (self.cpu_s - self.threads.iter().map(|t| t.cpu_s).sum::<f64>()).max(0.0)
+        let live: f64 = self.threads.iter().map(|t| clean_cpu_s(t.cpu_s)).sum();
+        if !live.is_finite() {
+            return 0.0;
+        }
+        (clean_cpu_s(self.cpu_s) - live).max(0.0)
     }
 
     /// Footprint minus the counted Rust heap and every external ([`Gauge::new`]) gauge; `None`
@@ -103,13 +111,15 @@ impl Snapshot {
     /// overhead, system libraries), so watch it grow rather than reading it alone.
     pub fn unaccounted(&self) -> Option<i64> {
         let heap = self.heap.as_ref()?;
-        let external: i64 = self
+        let external = self
             .gauges
             .iter()
             .filter(|(name, _)| !gauge::is_heap(name))
-            .map(|(_, b)| *b)
-            .sum();
-        Some(self.footprint as i64 - heap.live.max(0) - external)
+            .fold(0i128, |acc, (_, b)| acc.saturating_add(i128::from(*b)));
+        let total = i128::from(self.footprint)
+            .saturating_sub(i128::from(heap.live.max(0)))
+            .saturating_sub(external);
+        Some(total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
     }
 
     pub fn to_json(&self) -> String {
@@ -123,12 +133,12 @@ impl Snapshot {
             self.footprint,
             self.footprint_peak,
             self.resident,
-            self.cpu_s,
+            clean_cpu_s(self.cpu_s),
             self.exited_cpu_s(),
             self.fds,
         ).ok();
         for (i, t) in self.threads.iter().enumerate() {
-            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, Clean(&t.name), t.cpu_s).ok();
+            write!(s, "{}{{\"name\":\"{}\",\"cpu_s\":{:.3}}}", if i > 0 { "," } else { "" }, Clean(&t.name), clean_cpu_s(t.cpu_s)).ok();
         }
         s.push(']');
         if let Some(h) = &self.heap {
@@ -474,18 +484,32 @@ pub fn mb(bytes: u64) -> String {
     out
 }
 
+pub(crate) fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback()
+        || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
+}
+
 /// Answers every request on `addr` (keep it loopback) with a fresh [`snapshot`] as JSON.
 pub fn serve(addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr> {
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     let listener = std::net::TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     std::thread::Builder::new().name("procwatch-http".into()).spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            if !stream.peer_addr().is_ok_and(|p| p.ip().is_loopback()) {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(err) => {
+                    if err.kind() != ErrorKind::Interrupted {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    continue;
+                }
+            };
+            if !stream.peer_addr().is_ok_and(|p| is_loopback_ip(p.ip())) {
                 continue;
             }
             stream.set_read_timeout(Some(Duration::from_secs(1))).ok();
+            stream.set_write_timeout(Some(Duration::from_secs(1))).ok();
             let _bytes = stream.read(&mut [0; 1024]).unwrap_or(0);
             let json = snapshot().map(|s| s.to_json());
             let body = json.as_deref().unwrap_or("null");
