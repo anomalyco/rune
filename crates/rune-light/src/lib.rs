@@ -37,6 +37,8 @@ mod resolve_tests;
 mod dxbc;
 #[cfg(test)]
 mod dxbc_tests;
+#[cfg(test)]
+mod size_tests;
 mod spv;
 #[cfg(test)]
 mod spv_tests;
@@ -323,9 +325,18 @@ pub struct Inspect<'a> {
     pub field_size: (u32, u32),
 }
 
+/// Clamp output dimensions to at least `1×1` and derive half-res `field_size` and 16-aligned `gi_size`.
+fn renderer_sizes(width: u32, height: u32) -> ((u32, u32), (u32, u32), (u32, u32)) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let field_size = (width.div_ceil(2), height.div_ceil(2));
+    let gi_size = (width.div_ceil(8).div_ceil(16) * 16, height.div_ceil(8).div_ceil(16) * 16);
+    ((width, height), field_size, gi_size)
+}
+
 impl LightRenderer {
-    /// `width`×`height` device px output in `output_format`. Pass times are recorded only once timing is on
-    /// ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
+    /// `width`×`height` device px output in `output_format` (zero dimensions are clamped to `1`). Pass times are
+    /// recorded only once timing is on ([`LightRenderer::set_timing`]) and the device has `Features::TIMESTAMP_QUERY`.
     pub fn new(device: &rune_gpu::Device, queue: &rune_gpu::Queue, width: u32, height: u32, output_format: rune_gpu::TextureFormat) -> LightRenderer {
         crate::metal::register_builtin_library();
         crate::dxbc::register_builtin_library();
@@ -501,8 +512,7 @@ impl LightRenderer {
         );
         let black = black.create_view(&Default::default());
 
-        let field_size = (width.div_ceil(2), height.div_ceil(2));
-        let gi_size = ((width.div_ceil(8)).div_ceil(16) * 16, (height.div_ceil(8)).div_ceil(16) * 16);
+        let ((width, height), field_size, gi_size) = renderer_sizes(width, height);
         let t = Self::targets(device, width, height, field_size, &frame, prims.buffer(), &lights, &sampler, [&field_bgl, &shadow_bgl]);
         LightRenderer {
             width,

@@ -146,11 +146,26 @@ impl GlassLight {
         if p.flags() & FLAG_EMISSIVE == 0 {
             return None;
         }
-        let r = 0.5 * (p.rect[2] * p.rect[3]).sqrt();
-        Some(GlassLight {
-            pos: [p.rect[0] + p.rect[2] * 0.5, p.rect[1] + p.rect[3] * 0.5, z, r],
-            color: [p.emit[0] * gain, p.emit[1] * gain, p.emit[2] * gain, 0.0],
-        })
+        if !z.is_finite()
+            || !gain.is_finite()
+            || !p.rect.iter().all(|v| v.is_finite())
+            || !p.emit[..3].iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let w = f64::from(p.rect[2]);
+        let h = f64::from(p.rect[3]);
+        let pos = [
+            (f64::from(p.rect[0]) + w * 0.5) as f32,
+            (f64::from(p.rect[1]) + h * 0.5) as f32,
+            z,
+            (0.5 * (w * h).max(0.0).sqrt()) as f32,
+        ];
+        let color = [p.emit[0] * gain, p.emit[1] * gain, p.emit[2] * gain, 0.0];
+        if !pos.iter().all(|v| v.is_finite()) || !color[..3].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(GlassLight { pos, color })
     }
 }
 

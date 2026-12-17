@@ -4,6 +4,7 @@ use super::{
     Glass, GlassCapacityError, GlassLight, INITIAL_GLASS, INITIAL_GLIGHTS, MAX_SHADER_COUNT, max_storage_items,
     next_storage_capacity, plan_capacities, pyramid_mip_dims,
 };
+use crate::Prim;
 
 fn limits_with_buffers(max_buffer_size: u64, max_storage_buffer_binding_size: u64) -> rune_gpu::Limits {
     let mut limits = rune_gpu::Limits::default();
@@ -151,4 +152,28 @@ fn pyramid_mip_dims_match_odd_and_16_9_chains() {
         pyramid_mip_dims(1280, 720),
         vec![(640, 360), (320, 180), (160, 90), (80, 45), (40, 22), (20, 11), (10, 5)]
     );
+}
+
+#[test]
+fn glass_light_from_emitter_clamps_negative_area_and_rejects_non_finite() {
+    let neg_area = Prim::rect(10.0, 20.0, -4.0, 9.0).emissive([1.0, 0.5, 0.25]);
+    let gl = GlassLight::from_emitter(&neg_area, 12.0, 2.0).unwrap();
+    assert_eq!(gl.pos, [8.0, 24.5, 12.0, 0.0]);
+    assert_eq!(gl.color, [2.0, 1.0, 0.5, 0.0]);
+
+    let huge = Prim::rect(0.0, 0.0, f32::MAX, f32::MAX).emissive([1.0, 0.0, 0.0]);
+    let gl_huge = GlassLight::from_emitter(&huge, 0.0, 1.0).unwrap();
+    assert!(gl_huge.pos.iter().all(|v| v.is_finite()));
+    assert!(gl_huge.pos[3] > 0.0);
+
+    let ok = Prim::rect(0.0, 0.0, 16.0, 9.0).emissive([1.0, 0.5, 0.25]);
+    assert_eq!(GlassLight::from_emitter(&ok, 4.0, 1.0).unwrap().pos[3], 6.0);
+    assert!(GlassLight::from_emitter(&ok, f32::NAN, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&ok, 4.0, f32::INFINITY).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(f32::NAN, 0.0, 4.0, 4.0).emissive([1.0; 3]), 0.0, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, f32::INFINITY, 4.0).emissive([1.0; 3]), 0.0, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, 4.0, 4.0).emissive([f32::INFINITY, 0.0, 0.0]), 0.0, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, 4.0, 4.0).emissive([1.0, f32::NAN, 0.0]), 0.0, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(f32::MAX, 0.0, f32::MAX, 1.0).emissive([1.0; 3]), 0.0, 1.0).is_none());
+    assert!(GlassLight::from_emitter(&Prim::rect(0.0, 0.0, 4.0, 4.0).emissive([f32::MAX, 0.0, 0.0]), 0.0, 2.0).is_none());
 }
