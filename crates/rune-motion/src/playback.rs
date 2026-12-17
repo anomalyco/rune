@@ -510,7 +510,8 @@ impl PlaybackClock {
                     self.initialized = true;
                 } else {
                     let dt = (now - self.last_t).max(0.0);
-                    self.clip_t = (self.clip_t + dt).max(0.0);
+                    let next = self.clip_t + dt;
+                    self.clip_t = if next.is_finite() { next.max(0.0) } else { dur };
                     self.last_t = now;
                 }
                 let advancing = dur > 0.0 && self.clip_t < dur;
@@ -605,7 +606,17 @@ impl PlaybackClock {
                     AnimLoop::Loop => {
                         let raw = self.clip_t + dt * speed;
                         let hold_start_end = dt == 0.0 && (raw - dur).abs() <= 1e-9 && speed < 0.0;
-                        let wrapped = if hold_start_end { dur } else { raw.rem_euclid(dur) };
+                        let wrapped = if hold_start_end {
+                            dur
+                        } else if raw.is_finite() {
+                            raw.rem_euclid(dur)
+                        } else if self.clip_t.is_finite() {
+                            self.clip_t.rem_euclid(dur)
+                        } else if speed < 0.0 {
+                            dur
+                        } else {
+                            0.0
+                        };
                         self.clip_t = wrapped;
                         PlaybackSample {
                             sample_t: wrapped,
@@ -617,19 +628,35 @@ impl PlaybackClock {
                     AnimLoop::PingPong => {
                         let period = 2.0 * dur;
                         let clamped = self.clip_t.clamp(0.0, dur);
-                        let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
-                        let next_phase = (phase + dt * speed).rem_euclid(period);
-                        let (sample_t, rev_leg, velocity) = if next_phase <= dur {
-                            let v = if ((next_phase - dur).abs() <= 1e-9 && speed > 0.0)
-                                || (next_phase <= 1e-9 && speed < 0.0)
-                            {
-                                -speed
+                        let (sample_t, rev_leg, velocity) = if !period.is_finite() {
+                            let leg_vel = if self.ping_reverse_leg { -speed } else { speed };
+                            let candidate = clamped + dt * leg_vel;
+                            let next = if candidate.is_finite() && (0.0..=dur).contains(&candidate) {
+                                candidate
                             } else {
-                                speed
+                                clamped
                             };
-                            (next_phase, false, v)
+                            (next, self.ping_reverse_leg, leg_vel)
                         } else {
-                            (period - next_phase, true, -speed)
+                            let phase = if self.ping_reverse_leg { period - clamped } else { clamped };
+                            let raw = phase + dt * speed;
+                            let next_phase = if raw.is_finite() {
+                                raw.rem_euclid(period)
+                            } else {
+                                phase.rem_euclid(period)
+                            };
+                            if next_phase <= dur {
+                                let v = if ((next_phase - dur).abs() <= 1e-9 && speed > 0.0)
+                                    || (next_phase <= 1e-9 && speed < 0.0)
+                                {
+                                    -speed
+                                } else {
+                                    speed
+                                };
+                                (next_phase, false, v)
+                            } else {
+                                ((period - next_phase).clamp(0.0, dur), true, -speed)
+                            }
                         };
                         self.clip_t = sample_t;
                         self.ping_reverse_leg = rev_leg;

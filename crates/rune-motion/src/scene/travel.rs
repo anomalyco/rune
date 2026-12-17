@@ -363,25 +363,50 @@ impl Scene {
     }
 }
 
-/// Signed shortest angular difference `to - from` in `(-PI, PI]`.
 #[inline]
-pub(super) fn shortest_angle_delta(from: f32, to: f32) -> f32 {
-    let mut d = (to - from).rem_euclid(core::f32::consts::TAU);
-    if d > core::f32::consts::PI {
-        d -= core::f32::consts::TAU;
+fn shortest_angle_delta_f64(from: f64, to: f64) -> f64 {
+    let mut d = (to - from).rem_euclid(core::f64::consts::TAU);
+    if d > core::f64::consts::PI {
+        d -= core::f64::consts::TAU;
     }
     d
 }
 
+/// Signed shortest angular difference `to - from` in `(-PI, PI]`.
+/// Returns `0.0` when either input is non-finite.
+#[inline]
+pub(super) fn shortest_angle_delta(from: f32, to: f32) -> f32 {
+    if !from.is_finite() || !to.is_finite() {
+        return 0.0;
+    }
+    let d = shortest_angle_delta_f64(f64::from(from), f64::from(to)) as f32;
+    if d == -core::f32::consts::PI { core::f32::consts::PI } else { d }
+}
+
 /// Interpolates from `from` to `to` along the shortest angular arc, returning `from` at `t = 0`
-/// and `to` at `t = 1`.
+/// and `to` at `t = 1`. Falls back to finite `to` / `from` (or `0.0`) on non-finite inputs.
 #[inline]
 pub(super) fn blend_rotation(from: f32, to: f32, t: f32) -> f32 {
-    if from == to {
-        return to;
+    match (from.is_finite(), to.is_finite()) {
+        (true, true) => {
+            if !t.is_finite() {
+                return if t == f32::NEG_INFINITY { from } else { to };
+            }
+            if from == to || t == 1.0 {
+                return to;
+            }
+            if t == 0.0 {
+                return from;
+            }
+            let (from64, to64) = (f64::from(from), f64::from(to));
+            let delta = shortest_angle_delta_f64(from64, to64);
+            let out = ((to64 - delta) + delta * f64::from(t)) as f32;
+            if out.is_finite() { out } else if t < 0.0 { from } else { to }
+        }
+        (false, true) => to,
+        (true, false) => from,
+        (false, false) => 0.0,
     }
-    let delta = shortest_angle_delta(from, to);
-    (to - delta) + delta * t
 }
 
 /// The progress velocity that best continues edge velocities `(v0, v1)` along the path from
@@ -390,4 +415,36 @@ fn axis_progress_velocity(s0: f32, s1: f32, e0: f32, e1: f32, v0: f32, v1: f32) 
     let (d0, d1) = (e0 - s0, e1 - s1);
     let len2 = d0 * d0 + d1 * d1;
     if len2 < 1e-6 { 0.0 } else { (v0 * d0 + v1 * d1) / len2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{blend_rotation, shortest_angle_delta};
+
+    #[test]
+    fn shortest_angle_delta_and_blend_rotation_guard_overflow_and_non_finite() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(shortest_angle_delta(bad, 0.5), 0.0);
+            assert_eq!(shortest_angle_delta(0.5, bad), 0.0);
+            assert_eq!(shortest_angle_delta(bad, bad), 0.0);
+            assert_eq!(blend_rotation(bad, bad, 0.5), 0.0);
+            assert_eq!(blend_rotation(bad, 1.2, 0.5), 1.2);
+            assert_eq!(blend_rotation(0.4, bad, 0.5), 0.4);
+        }
+        assert_eq!(blend_rotation(f32::NAN, f32::INFINITY, 0.5), 0.0);
+        assert_eq!(blend_rotation(0.4, 1.2, f32::NEG_INFINITY), 0.4);
+        assert_eq!(blend_rotation(0.4, 1.2, f32::INFINITY), 1.2);
+        assert_eq!(blend_rotation(0.4, 1.2, f32::NAN), 1.2);
+        assert_eq!(blend_rotation(0.3, 0.9, 0.0), 0.3);
+        assert_eq!(blend_rotation(0.3, 0.9, 1.0), 0.9);
+        assert_eq!(shortest_angle_delta(0.0, core::f32::consts::PI), core::f32::consts::PI);
+
+        for (from, to) in [(f32::MAX, -f32::MAX), (-f32::MAX, f32::MAX)] {
+            let d = shortest_angle_delta(from, to);
+            assert!(d.is_finite() && d > -core::f32::consts::PI && d <= core::f32::consts::PI, "d={d}");
+            assert!(blend_rotation(from, to, 0.5).is_finite());
+        }
+        assert_eq!(blend_rotation(0.0, 2.0, f32::MAX), 2.0);
+        assert_eq!(blend_rotation(0.0, 2.0, f32::MIN), 0.0);
+    }
 }

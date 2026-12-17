@@ -98,6 +98,17 @@ pub const SMALL_SCALE_FLOOR: f32 = 0.5;
 /// [`Effect::kit_rules`], and the scene's opacity window sampler.
 pub(crate) const MIN_OPACITY_WINDOW: f32 = 1e-3;
 
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+/// Multiplies two unit-identity effect factors without turning `0.0 * inf` into `NaN`.
+#[inline]
+fn mul_unit(a: f32, b: f32) -> f32 {
+    finite_or(finite_or(a, 1.0) * finite_or(b, 1.0), 1.0)
+}
+
 impl Default for Effect {
     fn default() -> Self {
         Effect::IDENTITY
@@ -132,8 +143,8 @@ impl Effect {
     /// The first non-default `opacity_window` wins (`self`'s when both set one).
     pub fn combined(self, o: Effect) -> Effect {
         Effect {
-            opacity: self.opacity * o.opacity,
-            scale: self.scale * o.scale,
+            opacity: mul_unit(self.opacity, o.opacity),
+            scale: mul_unit(self.scale, o.scale),
             anchor: if self.scale != 1.0 { self.anchor } else { o.anchor },
             offset: Vec2::new(self.offset.x + o.offset.x, self.offset.y + o.offset.y),
             offset_fraction: Vec2::new(
@@ -143,7 +154,7 @@ impl Effect {
             blur: self.blur.max(o.blur),
             reveal: self.reveal.or(o.reveal),
             small_scale: self.small_scale || o.small_scale,
-            draw: self.draw * o.draw,
+            draw: mul_unit(self.draw, o.draw),
             opacity_window: if self.opacity_window != (0.0, 1.0) { self.opacity_window } else { o.opacity_window },
         }
     }
@@ -181,11 +192,18 @@ impl Effect {
     /// `opacity = 0.0`, following `opacity_window`; use [`Transition::fade_last`] to hold a
     /// travelling exit's fade until the end of its travel).
     pub fn kit_rules(mut self, removal: bool) -> Effect {
+        self.anchor = Vec2::new(finite_or(self.anchor.x, 0.5), finite_or(self.anchor.y, 0.5));
+        self.offset = Vec2::new(finite_or(self.offset.x, 0.0), finite_or(self.offset.y, 0.0));
+        self.offset_fraction =
+            Vec2::new(finite_or(self.offset_fraction.x, 0.0), finite_or(self.offset_fraction.y, 0.0));
         let floor = if self.small_scale { SMALL_SCALE_FLOOR } else { 0.9 };
-        self.scale = self.scale.clamp(floor, 1.1);
-        self.blur = if self.travels() { 0.0 } else { self.blur.clamp(0.0, 4.0) };
-        self.opacity = self.opacity.clamp(0.0, 1.0);
-        self.draw = self.draw.clamp(0.0, 1.0);
+        self.scale = finite_or(self.scale, 1.0).clamp(floor, 1.1);
+        self.blur = if self.travels() { 0.0 } else { finite_or(self.blur, 0.0).clamp(0.0, 4.0) };
+        self.opacity = finite_or(self.opacity, 1.0).clamp(0.0, 1.0);
+        self.draw = finite_or(self.draw, 1.0).clamp(0.0, 1.0);
+        if let Some(reveal) = &mut self.reveal {
+            reveal.feather = finite_or(reveal.feather, 0.0).max(0.0);
+        }
         let (lo, hi) = self.opacity_window;
         let (lo, hi) = if lo.is_finite() && hi.is_finite() { (lo, hi) } else { (0.0, 1.0) };
         let lo = lo.clamp(0.0, 1.0);

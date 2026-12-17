@@ -5,7 +5,8 @@ use crate::math::sin_cos;
 use crate::prelude::*;
 use crate::{
     Choreography, CubicBezier, Cycle, Keyframe, LoopSpec, LoopTrack, PhaseAnimator, Prop, PropClass, REDUCED_FADE,
-    StepPosition, deceleration, project, rubber_band, rubber_band_with,
+    StepPosition, VelocityTracker, deceleration, oklab_to_linear, project, rubber_band, rubber_band_clamp,
+    rubber_band_with, srgb_encode, unpremul_oklab_lanes,
 };
 
 const _: () = {
@@ -625,4 +626,150 @@ fn choreo_and_phase_animator_sanitize_non_finite_delays_and_holds() {
         rstore.tick();
         assert_eq!(rep.current(), 0, "bad_hold={bad_hold:?}");
     }
+}
+
+#[test]
+fn oklab_unpremul_and_cube_overflow_never_emit_nan() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(unpremul_oklab_lanes([bad, 0.0, 0.0, 1.0]), None);
+        assert_eq!(unpremul_oklab_lanes([0.5, bad, 0.0, 1.0]), None);
+        assert_eq!(unpremul_oklab_lanes([0.5, 0.0, bad, 1.0]), None);
+        assert_eq!(Color::read_lanes(&[bad, 0.0, 0.0, 1.0]), Color::TRANSPARENT);
+        let c = Color::from_oklab([bad, 0.1, -0.1], 1.0);
+        assert!(c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a == 1.0);
+        assert_eq!(Color::from_oklab([0.5, 0.0, 0.0], bad).a, 0.0);
+    }
+    assert_eq!(unpremul_oklab_lanes([f32::MAX, 0.0, 0.0, 1e-5]), None);
+    assert_eq!(Color::read_lanes(&[f32::MAX, 0.0, 0.0, 1e-5]), Color::TRANSPARENT);
+
+    let enc_one = srgb_encode(1.0);
+    assert_eq!(Color::from_oklab([1e20, 0.1, -0.1], 1.0), Color::rgba(enc_one, enc_one, enc_one, 1.0));
+    assert_eq!(Color::from_oklab([-1e20, 0.1, -0.1], 1.0), Color::BLACK);
+    assert!(oklab_to_linear([f32::MAX, f32::MAX, -f32::MAX]).iter().all(|c| c.is_finite()));
+    let max_color = Color::from_oklab([f32::MAX, f32::MAX, -f32::MAX], 0.5);
+    assert!(max_color.r.is_finite() && max_color.g.is_finite() && max_color.b.is_finite() && max_color.a == 0.5);
+}
+
+#[test]
+fn velocity_tracker_and_rubber_band_clamp_guard_non_finite_and_order() {
+    let d = 800.0_f32;
+    assert_eq!(rubber_band_clamp(50.0, 100.0, 0.0, d), 50.0);
+    assert_eq!(rubber_band_clamp(-20.0, 100.0, 0.0, d), rubber_band(-20.0, d));
+    assert_eq!(rubber_band_clamp(120.0, 100.0, 0.0, d), 100.0 + rubber_band(20.0, d));
+    assert_eq!(rubber_band_clamp(f32::NAN, 10.0, 20.0, d), 10.0);
+    assert_eq!(rubber_band_clamp(f32::NAN, 20.0, 10.0, d), 10.0);
+    assert_eq!(rubber_band_clamp(f32::NAN, f32::NAN, f32::NAN, d), 0.0);
+    assert_eq!(rubber_band_clamp(50.0, f32::NAN, 100.0, d), 50.0);
+    assert_eq!(rubber_band_clamp(50.0, 0.0, f32::NAN, d), 50.0);
+    assert_eq!(rubber_band_clamp(50.0, f32::INFINITY, f32::INFINITY, d), 50.0);
+    assert_eq!(rubber_band_clamp(50.0, f32::NEG_INFINITY, f32::NEG_INFINITY, d), 50.0);
+
+    let mut tr = VelocityTracker::<f32>::new();
+    tr.add(0.0, 0.0);
+    tr.add(0.01, 10.0);
+    tr.add(0.02, 20.0);
+    assert!((tr.velocity() - 1000.0).abs() < 1e-2);
+    for (t, x) in [
+        (f64::NAN, 99.0),
+        (f64::INFINITY, 99.0),
+        (f64::NEG_INFINITY, 99.0),
+        (0.03, f32::NAN),
+        (0.03, f32::INFINITY),
+        (0.03, f32::NEG_INFINITY),
+    ] {
+        tr.add(t, x);
+    }
+    assert!((tr.velocity() - 1000.0).abs() < 1e-2);
+    // Backward timestamp breaks the regression window instead of mixing old samples.
+    tr.add(0.005, 5.0);
+    assert_eq!(tr.velocity(), 0.0);
+    tr.add(0.015, 25.0);
+    assert!((tr.velocity() - 2000.0).abs() < 1e-2);
+
+    let mut v2 = VelocityTracker::<Vec2>::new();
+    v2.add(0.0, Vec2::ZERO);
+    v2.add(0.01, Vec2::new(1.0, 2.0));
+    v2.add(0.02, Vec2::new(5.0, f32::NAN));
+    let vel = v2.velocity();
+    assert!((vel.x - 100.0).abs() < 1e-2 && (vel.y - 200.0).abs() < 1e-2);
+}
+
+#[test]
+fn loop_track_sanitizes_non_finite_now_and_large_cycle_ratios() {
+    let track = LoopTrack::new(LoopSpec::rotation(1.0), 0.0);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let phase = track.phase(bad);
+        assert!(phase.is_finite() && (0.0..=1.0).contains(&phase), "bad={bad:?}");
+        assert!(track.sample(bad, false).is_finite());
+        assert!(!track.active(bad));
+        assert_eq!(track.pending_start(bad), None);
+    }
+    let mut rt = track;
+    rt.retime(LoopSpec::rotation(2.0), f64::INFINITY);
+    let after_rt = rt.phase(1.0);
+    assert!(after_rt.is_finite() && (0.0..1.0).contains(&after_rt));
+    let mut en = track;
+    en.enabled(false, f64::NAN);
+    assert!(!en.is_enabled());
+
+    assert_eq!(LoopTrack::new(LoopSpec::rotation(1.0), f64::NAN).phase(0.25), 0.25);
+    assert_eq!(
+        LoopTrack::with_times(LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]), 2, f64::INFINITY).phase(0.25),
+        0.25
+    );
+    assert!(LoopTrack::new(LoopSpec::rotation(f64::MIN_POSITIVE), 0.0).phase(f64::MAX).is_finite());
+    assert!(LoopTrack::new(LoopSpec::rotation(1.0), -f64::MAX).phase(f64::MAX).is_finite());
+    assert_eq!(LoopTrack::new(LoopSpec::opacity(1.0, f64::MAX, 0.0, 1.0), f64::MAX).phase(f64::MAX), 0.0);
+
+    let fin = LoopTrack::with_times(LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]), 2, 0.0);
+    assert_eq!(fin.phase(f64::NAN), 0.0);
+    assert_eq!(fin.phase(f64::NEG_INFINITY), 0.0);
+    assert_eq!(fin.phase(f64::INFINITY), 1.0);
+}
+
+#[test]
+fn scene_unmount_preserves_post_order_and_handles_deep_active_chains() {
+    let mut scene = Scene::new();
+    let box_rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+    scene.insert(NodeId(1), NodeSpec::new(box_rect), Mount::Initial);
+    scene.insert(NodeId(2), NodeSpec::new(box_rect).parent(NodeId(1)), Mount::Initial);
+    scene.insert(NodeId(3), NodeSpec::new(box_rect).parent(NodeId(1)), Mount::Initial);
+    scene.insert(NodeId(4), NodeSpec::new(box_rect).parent(NodeId(2)), Mount::Initial);
+    scene.insert(NodeId(5), NodeSpec::new(box_rect).parent(NodeId(2)), Mount::Initial);
+    scene.insert(NodeId(6), NodeSpec::new(box_rect).parent(NodeId(3)), Mount::Initial);
+    let gen_before = scene.mutation_gen();
+    scene.unmount(NodeId(1));
+    assert_eq!(scene.mutation_gen(), gen_before + 6);
+    assert!(scene.is_empty());
+    let out = scene.frame_at(0.0);
+    assert_eq!(out.exited, &[NodeId(4), NodeId(5), NodeId(2), NodeId(6), NodeId(3), NodeId(1)]);
+
+    const DEPTH: usize = 20_000;
+    let mut deep = Scene::new();
+    let mut parent = None;
+    let mut parent_slot = None;
+    for i in 1..=DEPTH as u64 {
+        let id = NodeId(i);
+        let slot = deep.insert_resting_child(
+            id,
+            parent,
+            parent_slot,
+            Rect::ZERO,
+            1.0,
+            Corners::ZERO,
+            Color::TRANSPARENT,
+            None,
+            false,
+            0.0,
+        );
+        parent = Some(id);
+        parent_slot = Some(slot);
+    }
+    deep.unmount(NodeId(1));
+    assert!(deep.is_empty());
+    let deep_out = deep.frame_at(0.0);
+    assert_eq!(deep_out.exited.len(), DEPTH);
+    assert_eq!(deep_out.exited[0], NodeId(DEPTH as u64));
+    assert_eq!(deep_out.exited[DEPTH - 1], NodeId(1));
+    assert!(deep_out.exited.windows(2).all(|w| w[0].0 == w[1].0 + 1));
 }

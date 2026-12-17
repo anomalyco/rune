@@ -14,9 +14,11 @@ impl AnimationStore {
     pub fn set_node_time_scale(&mut self, node: NodeId, scale: f32) {
         let scale = if scale.is_finite() { scale.max(0.0) } else { 1.0 };
         let old = self.node_clock.get(&node.0).copied().unwrap_or(0);
-        if self.clock_scale(old) == scale {
+        let old_scale = self.clock_scale(old);
+        if old_scale == scale {
             return;
         }
+        let was_frozen = old_scale == 0.0;
         let new = if scale == 1.0 { 0 } else { self.clock_at(scale) };
         let delta = self.clock_time(new) - self.clock_time(old);
         if new == 0 {
@@ -27,9 +29,14 @@ impl AnimationStore {
         }
         let mut t = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         while t != NONE {
-            self.rebase(t as usize, delta);
-            self.t_clock[t as usize] = new;
-            t = self.t_meta[t as usize].node_next;
+            let idx = t as usize;
+            self.rebase(idx, delta);
+            self.t_clock[idx] = new;
+            // `rebase(idx, 0.0)` is a no-op to keep `Mode::Waiting` held; unfreezing must still resample.
+            if was_frozen {
+                self.resample(idx);
+            }
+            t = self.t_meta[idx].node_next;
         }
         self.release_clock(old);
     }
