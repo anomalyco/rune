@@ -21,7 +21,6 @@ wasm-bindgen = { workspace = true }
 
 [dev-dependencies]
 rune-headless = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -82,8 +82,6 @@ rune = { workspace = true, default-features = true }
 rune-svg = { workspace = true, features = ["svg"] }
 # The fixture goldens render with the OpenCode theme's tokens and fonts (tests/mermaid/markdown_fixture.rs).
 rune-theme-opencode = { workspace = true }
-# The accessibility tree tests read and write `Runtime::accessibility_json` (tests/a11y).
-serde_json = { workspace = true }
 
 [[test]]
 name = "a11y"

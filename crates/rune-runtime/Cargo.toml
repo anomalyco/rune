@@ -40,7 +40,7 @@ frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile"
 headless = ["rune-el/headless"]
 hot = ["dep:subsecond", "dep:rune-preview", "devtools", "rune-preview/hot"]
 hunspell = ["spellcheck", "rune-spell?/hunspell"]
-json = ["dep:rune-json", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
+json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-el/json"]
 media = ["dep:rune-media", "rune-render/media", "rune-el/media"]
 retained-paint = []
 spellcheck = ["dep:rune-spell", "rune-el/spellcheck"]
@@ -82,12 +82,10 @@ rune-render = { workspace = true, default-features = false }
 rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }
 rune-transfer = { workspace = true }
-serde_json = { workspace = true, optional = true }
 subsecond = { version = "=0.7.10", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 rune-a11y = { workspace = true }
@@ -95,7 +93,6 @@ rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "
 rune-json = { workspace = true }
 rune-render = { workspace = true, features = ["test-hooks"] }
 rune-text = { workspace = true, features = ["embedded-fonts", "text-full"] }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true

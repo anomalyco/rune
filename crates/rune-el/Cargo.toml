@@ -32,7 +32,7 @@ desktop-shell = []
 devtools = ["headless"]
 frame-profile = ["tooling"]
 headless = []
-json = ["dep:rune-json", "dep:serde", "dep:serde_json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-vector/json"]
+json = ["dep:rune-json", "rune-core/json", "rune-edit?/json", "rune-image/json", "rune-vector/json"]
 media = []
 native-file-dialog = ["desktop-shell"]
 spellcheck = ["dep:rune-spell"]
@@ -57,16 +57,12 @@ rune-spell = { workspace = true, default-features = false, optional = true }
 rune-text-types = { workspace = true }
 rune-transfer = { workspace = true }
 rune-vector = { workspace = true }
-serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 rune-json = { workspace = true }
-serde_json = { workspace = true }
 
 [lints]
 workspace = true
