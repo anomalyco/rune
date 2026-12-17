@@ -200,6 +200,17 @@ pub mod key_table {
     mod tests;
 }
 #[cfg(test)]
+#[cfg(feature = "keys-overlay")]
+#[doc(hidden)]
+#[path = "input"]
+pub mod keycaps {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_host::input::keycaps::*;
+    #[cfg(test)]
+    #[path = "keycaps_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
 #[doc(hidden)]
 #[path = "input"]
 pub mod keymap {

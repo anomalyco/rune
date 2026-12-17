@@ -441,6 +441,11 @@ impl AnimationStore {
         }
         let idx = (self.touch_seq as usize) & (TOUCH_LOG_CAP - 1);
         if self.touch_log.len() < TOUCH_LOG_CAP {
+            // Reserve the full ring once on the first recorded touch so steady-frame ticks avoid
+            // incremental `Vec` doubling reallocations before reaching `TOUCH_LOG_CAP`.
+            if self.touch_log.is_empty() {
+                self.touch_log.reserve_exact(TOUCH_LOG_CAP);
+            }
             self.touch_log.push((node, prop_id));
         } else {
             self.touch_log[idx] = (node, prop_id);
