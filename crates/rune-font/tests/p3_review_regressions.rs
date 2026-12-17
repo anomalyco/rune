@@ -426,6 +426,24 @@ fn p4_canonical_compose_and_default_ignorables() {
     assert_eq!(gb.glyph_infos().iter().map(|i| i.glyph_id).collect::<Vec<_>>(), vec![2, 3]);
     assert_eq!(gb.glyph_infos().iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![0, 1]);
 
+    // Mark sorting merges only the moved [j..=i] interval (leaving untouched U+0327 at cluster 1),
+    // and leading ZWJ + extended pictograph stays grouped under MonotoneGraphemes forced RTL.
+    let sm = build_sfnt(
+        SFNT_TRUETYPE,
+        base_tables(8, &[('q', 1), ('\u{0327}', 2), ('\u{0301}', 3), ('\u{0323}', 4), (' ', 5), ('A', 6)], &[]),
+    );
+    let f_sm = FontRef::from_data(&sm).unwrap();
+    let p_sm = ShapePlan::new(&f_sm, tags::LATN, None, Direction::Ltr, &[], &[]).unwrap();
+    p_sm.shape(&f_sm, "q\u{0327}\u{0301}\u{0323}", &[], &mut buf).unwrap();
+    assert_eq!(shape_gids(&buf), vec![1, 2, 4, 3]);
+    assert_eq!(shape_clusters(&buf), vec![0, 1, 3, 3]);
+    let mut ub_z = UnicodeBuffer::new();
+    ub_z.set_script(tags::LATN);
+    ub_z.set_direction(Direction::RightToLeft);
+    ub_z.push_str("\u{200D}\u{1F44D}A");
+    let gb_z = ShaperData::new(&f_sm).shaper(&f_sm).build().shape(ub_z, ShapeOptions::new());
+    assert_eq!(gb_z.glyph_infos().iter().map(|i| i.cluster).collect::<Vec<_>>(), vec![7, 0, 0]);
+
     // When U+0301 and 'é' are both mapped in cmap, canonical normalization composes 'e' + U+0301
     // -> 'é' (matching HarfRust ComposedDiacritics); without 'é' in cmap, both stay separate.
     let present_mark = build_sfnt(

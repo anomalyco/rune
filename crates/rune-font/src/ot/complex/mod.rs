@@ -194,9 +194,9 @@ pub(crate) fn sort_marks_by_class(
     sort_marks_by_class_with_merge(glyphs, scratch, class_of, true)
 }
 
-/// Variant of [`sort_marks_by_class`] that merges clusters on reordered runs only when `merge` is
-/// `true` (matching HarfRust `Buffer::merge_clusters`, which skips merging under non-monotone
-/// cluster levels such as `BufferClusterLevel::Characters`).
+/// Variant of [`sort_marks_by_class`] that merges clusters only when `merge` is `true`: per moved
+/// insertion interval `[b..=a]` (matching HarfRust `Buffer::sort` `buffer.rs:2188`) for runs up to
+/// [`INSERTION_SORT_LIMIT`], and across the sorted run for the counting-sort fallback.
 pub(crate) fn sort_marks_by_class_with_merge(
     glyphs: &mut [GlyphInfo],
     scratch: &mut Vec<GlyphInfo>,
@@ -219,18 +219,19 @@ pub(crate) fn sort_marks_by_class_with_merge(
         if run_len < 2 {
             continue;
         }
-        let mut changed = false;
         if run_len <= INSERTION_SORT_LIMIT {
             for a in (start + 1)..end {
-                let key = glyphs[a];
-                let key_cls = class_of(key.codepoint);
+                let key_cls = class_of(glyphs[a].codepoint);
                 let mut b = a;
                 while b > start && class_of(glyphs[b - 1].codepoint) > key_cls {
-                    glyphs[b] = glyphs[b - 1];
                     b -= 1;
-                    changed = true;
                 }
-                glyphs[b] = key;
+                if b != a {
+                    if merge {
+                        merge_cluster_range(glyphs, b, a + 1);
+                    }
+                    glyphs[b..=a].rotate_right(1);
+                }
             }
         } else {
             let mut counts = [0usize; 256];
@@ -260,11 +261,10 @@ pub(crate) fn sort_marks_by_class_with_merge(
                     counts[cls] += 1;
                 }
                 scratch.clear();
-                changed = true;
+                if merge {
+                    merge_cluster_range(glyphs, start, end);
+                }
             }
-        }
-        if changed && merge {
-            merge_clusters(&mut glyphs[start..end]);
         }
     }
     Ok(())

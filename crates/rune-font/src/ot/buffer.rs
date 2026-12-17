@@ -363,22 +363,21 @@ pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> usize {
 fn grapheme_group_end(glyphs: &[Slot], start: usize) -> usize {
     let n = glyphs.len();
     let mut prev_ri_start = rune_unicode::is_regional_indicator(glyphs[start].codepoint);
+    let mut after_zwj = glyphs[start].codepoint == '\u{200D}';
     let mut end = start + 1;
     while end < n {
         let ch = glyphs[end].codepoint;
         let cp = ch as u32;
         let is_cont = is_unicode_mark(ch)
             || matches!(cp, 0x1F3FB..=0x1F3FF | 0xFF9E..=0xFF9F | 0xE0020..=0xE007F | 0x200D)
-            || (prev_ri_start && rune_unicode::is_regional_indicator(ch));
+            || (prev_ri_start && rune_unicode::is_regional_indicator(ch))
+            || (after_zwj && rune_unicode::is_extended_pictographic(ch));
         if !is_cont {
             break;
         }
         prev_ri_start = false;
+        after_zwj = cp == 0x200D;
         end += 1;
-        if cp == 0x200D && end < n && rune_unicode::is_extended_pictographic(glyphs[end].codepoint)
-        {
-            end += 1;
-        }
     }
     end
 }
