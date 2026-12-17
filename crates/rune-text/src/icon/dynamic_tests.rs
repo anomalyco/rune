@@ -6,7 +6,7 @@ use super::{
     DYNAMIC_ICONS_GAUGE, DynamicIconCache, DynamicIconError, DynamicIconLimits, IconCacheKey,
     IconSource, OwnedIcon,
 };
-use crate::{Icon, IconKind, TextSystem, icon_coverage, icon_coverage_source};
+use crate::{Icon, IconKind, OwnedIconCoverage, TextSystem, icon_coverage, icon_coverage_owned, icon_coverage_owned_scaled, icon_coverage_source};
 
 const CHECK_BODY: &str =
     r#"<path d="M3 8l3 3 7-7" stroke="currentColor" stroke-width="2" fill="none"/>"#;
@@ -374,4 +374,14 @@ fn cross_cache_ids_do_not_collide_and_zero_nan_view_bits_canonicalize() {
         .register_parts("nan", nan2, CHECK_BODY)
         .expect("dedup nan2");
     assert_eq!(n1, n2);
+}
+
+#[test]
+fn owned_icon_coverage_works_without_text_system_init() {
+    let owned = OwnedIcon::from_parts("standalone-check", 16.0, CHECK_BODY);
+    let expected = icon_coverage(&STATIC_CHECK, 16);
+    assert_eq!(owned.coverage(16), expected);
+    assert_eq!(owned.coverage_scaled(16, 1.0), expected);
+    assert_eq!(icon_coverage_owned(&owned, 16), expected);
+    assert_eq!(icon_coverage_owned_scaled(&owned, 16, 1.0), expected);
 }

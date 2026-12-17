@@ -703,22 +703,7 @@ fn bound_by_spans(
     (prefix, suffix, !shifted && lo == old_spans.len() && lo == new_spans.len())
 }
 
-/// How many bytes two texts share from their start: compared 4 KB at a time (one memcmp each;
-/// a 1.7 MB paste in a few dozen), then byte by byte inside the first block that differs.
-pub fn common_start(a: &[u8], b: &[u8]) -> usize {
-    let n = a.len().min(b.len());
-    let mut at = 0;
-    while at + 4096 <= n && a[at..at + 4096] == b[at..at + 4096] { at += 4096; }
-    at + a[at..n].iter().zip(&b[at..n]).take_while(|(x, y)| x == y).count()
-}
-
-/// How many bytes two texts share at their end, as `common_start` counts.
-pub fn common_end(a: &[u8], b: &[u8]) -> usize {
-    let n = a.len().min(b.len());
-    let mut at = 0;
-    while at + 4096 <= n && a[a.len() - at - 4096..a.len() - at] == b[b.len() - at - 4096..b.len() - at] { at += 4096; }
-    at + a[..a.len() - at].iter().rev().zip(b[..b.len() - at].iter().rev()).take(n - at).take_while(|(x, y)| x == y).count()
-}
+pub use rune_text_types::edit::hints::{common_end, common_start};
 
 /// A paragraph's direction: its first strong character's outside its pills, or None with none.
 pub(super) fn flow_of(words: &str, isolates: &[(u32, u32)]) -> Option<Flow> {

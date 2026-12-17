@@ -1,0 +1,91 @@
+//! POD text styling, spans, direction, locale, shape-key hashing, icon handles, and layout query
+//! traits for Rune, with zero `rune-image`, `rune-font`, `rune-paint`, or `rune-svg` dependencies.
+
+// Remains `forbid(unsafe_code)` on every target except macOS `full-raster`, where a single
+// `#[allow(unsafe_code)]` FFI helper in `raster.rs` reads `AppleFontSmoothing` via CoreFoundation
+// (under workspace `unsafe_code = "deny"`).
+#![cfg_attr(not(all(target_os = "macos", feature = "full-raster")), forbid(unsafe_code))]
+
+pub mod block;
+pub mod case;
+pub mod css;
+pub mod direction;
+pub mod edit;
+pub mod engine_types;
+pub mod font_types;
+pub mod hash;
+pub mod icon;
+pub mod locale;
+pub mod positioned;
+pub mod raster;
+pub mod segmenter;
+pub mod span;
+pub mod spec;
+
+pub use block::{Block, MAX_HEADING_LEVEL, MAX_LIST_LEVEL};
+#[doc(hidden)]
+pub use block::{CodeBlockLayout, CodeLineGeometry, code_digits_for_count, code_run_digits};
+#[doc(hidden)]
+pub use case::Source as CaseSource;
+pub use case::TextCase;
+pub use direction::Direction;
+#[doc(hidden)]
+pub use direction::{Flow, TextDir, first_strong_char, paragraph_ranges};
+pub use edit::hints::{common_end, common_start};
+#[doc(hidden)]
+pub use edit::{EditFlow, EditFlowRef, EditParagraph, EditPiece, VisualLineLayout};
+#[doc(hidden)]
+pub use engine_types::{
+    Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, InlineBoxKind,
+    LineHeight, VerticalAlign,
+};
+pub use font_types::LazyFont;
+#[doc(hidden)]
+pub use font_types::{
+    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, build_family_feature_map, build_script_map,
+    is_keyboard_symbol, is_pictographic, normalize_emoji_family, normalize_family_feature_key,
+    normalize_feature_list, parse_script_families,
+};
+#[doc(hidden)]
+pub use hash::{
+    byte_ordered, directed, elide_key, mix_element_features, mix_family_features, mix_inline_boxes,
+    mix_language, mix_line_height_mode, mix_line_layouts, mix_line_widgets, mix_mono_tab_columns,
+    mix_no_wrap_ranges, mix_span_boxes, mix_span_styles, shape_key, shape_key_certified,
+};
+pub use hash::{text_hash, text_hash_certified};
+pub use icon::{
+    DynamicIconError, DynamicIconId, DynamicIconLimits, Icon, IconSource, OwnedIcon, SanitizedSvg,
+    SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg, set_icon_swap,
+    set_icon_swap_size,
+};
+#[doc(hidden)]
+pub use icon::{Facing, IconCacheKey, IconKind};
+#[doc(hidden)]
+pub use locale::{GenericFamily, Language, Script, Synthesis};
+pub use positioned::PositionedText;
+#[doc(hidden)]
+pub use positioned::{PositionedA11yChunk, PositionedA11yLines};
+#[doc(hidden)]
+pub use raster::GlyphEffect;
+pub use raster::{ApplePipeline, FontSmoothing, SmoothingSupport, SubpixelOrder};
+pub use rune_core::Affinity;
+pub use rune_motion::{AnimLoop, AnimPlayback, AnimRate, PlaybackClock, PlaybackSample};
+pub use segmenter::word_ends;
+#[doc(hidden)]
+pub use span::{
+    BareIcon, INLINE_BOX, Ink, InlineBoxRun, LineWidgetRun, SpanBoxRun, flatten_color_spans,
+    flatten_spans, is_hidden_size, parse_css_features, push_feature, record_spans_converted,
+    replaced_pill_index,
+};
+pub use span::{
+    CertifiedSpans, ColorSpan, DecorationLine, DecorationStyle, InlineAlign, InlineBox,
+    LineHeightMode, LineWidgetHeight, Link, LinkPaint, PillChip, PillMetrics, Replace, SPAN_RADIUS,
+    Span, SpanBox, SpanFamily, SpanProof, SpanProofStats, SpanStyle, TextDecoration, TextHighlight,
+    reset_span_proof_stats, span_proof_stats,
+};
+pub use spec::{
+    ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, LineLayout, MiddleFit, MiddleTruncate, Run,
+    TextColumns, set_pretty_wrap,
+};
+#[doc(hidden)]
+pub use spec::{HangingIndent, TextInput, pretty_wrap, trim_line_layouts};

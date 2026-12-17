@@ -1,22 +1,20 @@
 //! Rich layout inputs, cached runs, elision entries, tabular glyphs, and multi-column layout types.
 
-use std::hash::{Hash, Hasher};
 use std::num::NonZeroU8;
 use std::ops::Range;
 use std::rc::Rc;
 
 use rune_core::Affinity;
-use rune_core::tok::TextStyle;
 
-use super::block::{Block, CodeBlockLayout};
-use super::dir::{Direction, Flow, TextDir};
+use super::dir::{Direction, Flow};
 use super::engine::{Alignment, BrokenParagraph};
-use super::hash::{HangingIndent, LineLayout};
 use super::locales::Language;
-use super::span::{PillChip, Span};
-use super::styles::{InlineBoxRun, LineHeightMode, LineWidgetRun, SpanBoxRun, SpanStyle};
+use super::styles::LineHeightMode;
 
-pub const DEFAULT_MONO_TAB_COLUMNS: NonZeroU8 = NonZeroU8::new(4).unwrap();
+pub use rune_text_types::spec::{ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, Run, TextColumns};
+
+#[doc(hidden)]
+pub type TextInput<'a> = rune_text_types::TextInput<'a, rune_image::pixels::Pixels>;
 
 #[doc(hidden)]
 pub type LayoutId = u64;
@@ -35,73 +33,6 @@ pub struct CachedElision {
     pub layout: Rc<BrokenParagraph>,
     pub head: usize,
     pub tail: usize,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-pub struct TextInput<'a> {
-    pub content: &'a str,
-    pub spans: &'a [Span],
-    pub blocks: &'a [Block],
-    pub code_block: CodeBlockLayout,
-    pub pills: &'a [PillChip],
-    pub span_boxes: &'a [SpanBoxRun],
-    pub inline_boxes: &'a [InlineBoxRun],
-    pub line_widgets: &'a [LineWidgetRun],
-    pub no_wrap_ranges: &'a [(u32, u32)],
-    pub span_styles: &'a [SpanStyle],
-    pub element_features: &'a [([u8; 4], u16)],
-    pub mono_tab_columns: NonZeroU8,
-    pub line_height_mode: LineHeightMode,
-    pub text_indent: f32,
-    pub hanging_indent: HangingIndent,
-    pub line_layouts: &'a [LineLayout],
-    pub style: TextStyle,
-    pub shape_key: Option<u64>,
-    pub wrap_anywhere: bool,
-    pub pretty: bool,
-    pub total_fit: bool,
-    pub redacted: bool,
-    pub masked_display: bool,
-    pub by_line: bool,
-    pub by_paragraph: bool,
-    pub dir: TextDir,
-    pub language: Option<Language>,
-}
-
-impl<'a> TextInput<'a> {
-    #[doc(hidden)]
-    pub fn plain(content: &'a str, spans: &'a [Span], style: TextStyle) -> Self {
-        Self {
-            content,
-            spans,
-            blocks: &[],
-            code_block: CodeBlockLayout::DEFAULT,
-            pills: &[],
-            span_boxes: &[],
-            inline_boxes: &[],
-            line_widgets: &[],
-            no_wrap_ranges: &[],
-            span_styles: &[],
-            element_features: &[],
-            mono_tab_columns: DEFAULT_MONO_TAB_COLUMNS,
-            line_height_mode: LineHeightMode::Relative,
-            text_indent: 0.0,
-            hanging_indent: HangingIndent::None,
-            line_layouts: &[],
-            style,
-            shape_key: None,
-            wrap_anywhere: false,
-            pretty: false,
-            total_fit: false,
-            redacted: false,
-            masked_display: false,
-            by_line: false,
-            by_paragraph: false,
-            dir: TextDir::Auto,
-            language: None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,23 +87,6 @@ impl RichLayoutOptions {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Run {
-    text: Rc<str>,
-    #[doc(hidden)]
-    pub hash: u64,
-}
-
-impl Run {
-    pub fn new(text: impl Into<Rc<str>>) -> Self {
-        let text: Rc<str> = text.into();
-        let mut h = rune_core::FxHasher::default();
-        text.hash(&mut h);
-        Self { text, hash: h.finish() }
-    }
-    pub fn as_str(&self) -> &str { &self.text }
-}
-
 pub struct RunLayout {
     #[doc(hidden)]
     pub layout: Rc<BrokenParagraph>,
@@ -193,61 +107,6 @@ pub struct TabularGlyphs {
 impl TabularGlyphs {
     pub fn value_id(&self) -> u64 { self.value_id }
     pub fn layout(&self) -> &Rc<BrokenParagraph> { &self.layout }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum ColumnPolicy {
-    #[default]
-    Balanced,
-    Sequential,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TextColumns {
-    count: u16,
-    gap: f32,
-    policy: ColumnPolicy,
-    orphans: u16,
-    widows: u16,
-}
-
-impl Default for TextColumns {
-    #[inline]
-    fn default() -> Self { Self::SINGLE }
-}
-
-impl Eq for TextColumns {}
-
-impl TextColumns {
-    pub const SINGLE: Self = Self {
-        count: 1,
-        gap: 0.0,
-        policy: ColumnPolicy::Balanced,
-        orphans: 1,
-        widows: 1,
-    };
-
-    pub fn new(count: usize, gap: f32) -> Self {
-        let count = count.clamp(1, u16::MAX as usize) as u16;
-        let gap = if count > 1 && gap.is_finite() && gap > 0.0 { gap } else { 0.0 };
-        Self { count, gap, policy: ColumnPolicy::Balanced, orphans: 1, widows: 1 }
-    }
-    pub fn policy(mut self, policy: ColumnPolicy) -> Self {
-        if self.count > 1 { self.policy = policy; }
-        self
-    }
-    pub fn orphans(mut self, min_lines: u16) -> Self { self.orphans = min_lines.max(1); self }
-    pub fn widows(mut self, min_lines: u16) -> Self { self.widows = min_lines.max(1); self }
-    pub const fn count(self) -> usize { self.count as usize }
-    pub const fn gap(self) -> f32 { self.gap }
-    pub const fn column_policy(self) -> ColumnPolicy { self.policy }
-    pub const fn orphan_lines(self) -> u16 { self.orphans }
-    pub const fn widow_lines(self) -> u16 { self.widows }
-    pub const fn is_active(self) -> bool { self.count > 1 }
-    pub fn hash_bits(self) -> (u16, u32, u8, u16, u16) {
-        let gap_bits = if self.gap == 0.0 { 0.0f32.to_bits() } else { self.gap.to_bits() };
-        (self.count, gap_bits, self.policy as u8, self.orphans, self.widows)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

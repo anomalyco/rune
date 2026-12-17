@@ -9,6 +9,10 @@ use std::ops::Range;
 use super::style::FinitePt;
 use rune_core::color::Color;
 
+/// The corner radius in points of a span's rounded background unless its text element sets
+/// another (`El::span_radius`).
+pub const SPAN_RADIUS: f32 = 4.0;
+
 /// Which horizontal line a [`TextDecoration`] paints across its UTF-8 byte range
 /// (CSS `text-decoration-line`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

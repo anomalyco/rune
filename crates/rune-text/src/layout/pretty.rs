@@ -7,14 +7,11 @@
 //! element, move a lone last word down with the one before it.
 
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rune_core::fx::FxHashMap;
 use rune_unicode::{LineBreakOptions, line_break_boundaries};
 
 use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
-
-static PRETTY: AtomicBool = AtomicBool::new(false);
 
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
 /// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), Android (`libicu.so`),
@@ -92,21 +89,7 @@ fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]
     breaks
 }
 
-/// Wraps the app's text as `text-wrap-style: pretty` does in Chromium: a paragraph that would end
-/// on a lone short word takes a word or more down with it, pills and inline boxes included. Text
-/// in a monospace family, justified, in an editor, cut to a number of lines or opted out with
-/// `El::wrap_greedy` keeps greedy lines, as does, as in Chromium, a
-/// paragraph whose last line holds an isolated run (inline code), one with a word broken inside to
-/// fit (`wrap_anywhere`), and one in an indented block (a list item, a quote). Call it before any text is laid
-/// out: layouts are cached.
-pub fn set_pretty_wrap(on: bool) {
-    PRETTY.store(on, Ordering::Relaxed);
-}
-
-#[doc(hidden)]
-pub fn pretty_wrap() -> bool {
-    PRETTY.load(Ordering::Relaxed)
-}
+pub use rune_text_types::spec::{pretty_wrap, set_pretty_wrap};
 
 /// Blink's `kMaxLinesForOptimal`: only a paragraph's last lines are broken again.
 const MAX_LINES: usize = 4;

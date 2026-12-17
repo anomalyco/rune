@@ -32,29 +32,7 @@ pub(crate) use hint::{HintMetrics, autohint, eligible as hint_eligible, truetype
 /// and reusable outline scratch buffers).
 pub(crate) static SMOOTHING_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.smoothing");
 
-/// Which stages of CoreGraphics' glyph pipeline run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ApplePipeline {
-    /// The colour-keyed outline dilation: CoreText's font smoothing.
-    pub dilate: bool,
-    /// CoreGraphics' curve flattening; off, the analytic rasterizer flattens.
-    pub flatten: bool,
-    /// The y autohinter at integer ppem 7–18 with zero vertical phase.
-    pub hint: bool,
-}
-
-impl ApplePipeline {
-    /// CoreText with font smoothing on, the macOS default.
-    pub const SMOOTHED: ApplePipeline = ApplePipeline { dilate: true, flatten: true, hint: true };
-    /// CoreText with smoothing off (`CGContextSetShouldSmoothFonts(false)`, a browser's
-    /// `-webkit-font-smoothing: antialiased`): it still flattens and autohints.
-    pub const UNSMOOTHED: ApplePipeline = ApplePipeline { dilate: false, flatten: true, hint: true };
-
-    /// A glyph key's tag for this pipeline.
-    fn bits(self) -> u8 {
-        (self.dilate as u8) | (self.flatten as u8) << 1 | (self.hint as u8) << 2
-    }
-}
+pub use rune_text_types::raster::ApplePipeline;
 
 /// Hint metrics kept per face (font, index, variation coordinates) before the cache restarts.
 const MAX_FACES: usize = 256;

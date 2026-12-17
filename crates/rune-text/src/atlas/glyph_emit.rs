@@ -531,7 +531,7 @@ impl TextSystem {
 pub(crate) const DIRECT_WRITE_KEY: u8 = 0x80;
 /// The glyph key tag of a Windfoil mask (`windfoil.rs`), with the mode's number in its low bits
 /// (`FontSmoothing::outline_key`).
-pub(crate) const WINDFOIL_KEY: u8 = 0x40;
+pub(crate) use rune_text_types::raster::WINDFOIL_KEY;
 /// Bit ORed into `GlyphKey::apple` (and `MaskEpochStamp::apple`) for BGR LCD masks so RGB and BGR
 /// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
 pub(crate) const SUBPIXEL_BGR_KEY: u8 = 0x20;

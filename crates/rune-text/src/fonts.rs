@@ -8,8 +8,7 @@ pub(crate) mod collate;
 #[forbid(unsafe_code)]
 #[doc(hidden)]
 pub mod collection;
-#[forbid(unsafe_code)]
-pub(crate) mod css;
+pub(crate) use rune_text_types::css;
 pub(crate) mod default_fonts;
 #[doc(hidden)]
 pub mod face_weights;
@@ -21,9 +20,8 @@ pub mod full_faces;
 pub(crate) mod hidden_axes;
 pub(crate) mod language;
 pub(crate) mod lazy_pua;
-#[forbid(unsafe_code)]
 #[doc(hidden)]
-pub mod locale;
+pub use rune_text_types::locale;
 #[doc(hidden)]
 pub mod on_demand;
 pub(crate) mod optical_scale;

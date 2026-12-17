@@ -1,11 +1,9 @@
 //! Font configuration, family/script/feature maps, and inert font-registration submodules.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 pub use super::fontdb::{blob, collection, woff2};
 pub use super::locales as locale;
-use super::locales::Script;
 use super::paragraphs::TextLayout;
 
 pub mod face_weights {
@@ -68,56 +66,7 @@ pub mod on_demand {
 
     pub type FetchHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct LazyFont {
-        pub family: Option<String>,
-        pub url: String,
-        pub weight: Option<RangeInclusive<f32>>,
-        pub italic: Option<bool>,
-        pub unicode_ranges: Vec<RangeInclusive<u32>>,
-    }
-
-    impl LazyFont {
-        pub fn for_family(family: impl Into<String>, url: impl Into<String>) -> Self {
-            Self {
-                family: Some(family.into()),
-                url: url.into(),
-                weight: None,
-                italic: None,
-                unicode_ranges: Vec::new(),
-            }
-        }
-        pub fn for_ranges(
-            url: impl Into<String>,
-            ranges: impl IntoIterator<Item = RangeInclusive<u32>>,
-        ) -> Self {
-            Self {
-                family: None,
-                url: url.into(),
-                weight: None,
-                italic: None,
-                unicode_ranges: ranges.into_iter().collect(),
-            }
-        }
-        pub fn with_family(mut self, family: impl Into<String>) -> Self { self.family = Some(family.into()); self }
-        pub fn with_weight(mut self, weight: f32) -> Self { self.weight = Some(weight..=weight); self }
-        pub fn with_weight_range(mut self, range: RangeInclusive<f32>) -> Self { self.weight = Some(range); self }
-        pub fn with_italic(mut self, italic: bool) -> Self { self.italic = Some(italic); self }
-        pub fn with_unicode_ranges(mut self, ranges: impl IntoIterator<Item = RangeInclusive<u32>>) -> Self {
-            self.unicode_ranges = ranges.into_iter().collect();
-            self
-        }
-        pub fn matches_weight(&self, weight: f32) -> bool {
-            self.weight.as_ref().is_none_or(|r| r.contains(&weight))
-        }
-        pub fn matches_italic(&self, italic: bool) -> bool {
-            self.italic.is_none_or(|i| i == italic)
-        }
-        pub fn matches_char(&self, ch: char) -> bool {
-            let cp = ch as u32;
-            self.unicode_ranges.is_empty() || self.unicode_ranges.iter().any(|r| r.contains(&cp))
-        }
-    }
+    pub use rune_text_types::font_types::LazyFont;
 
     pub fn register_lazy_font(_family: impl Into<String>, _url: impl Into<String>) -> bool { false }
     pub fn register_lazy_font_for(
@@ -169,19 +118,7 @@ pub fn compare_names(a: &str, b: &str) -> Ordering {
     a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()).then_with(|| a.cmp(b))
 }
 
-#[inline]
-pub fn is_keyboard_symbol(ch: char) -> bool {
-    matches!(ch, '⌘' | '⌥' | '⌃' | '⇧' | '⇪' | '⌫' | '⌦' | '⏎' | '↩' | '⇥' | '⇤' | '⎋' | '␣')
-}
-
-#[inline]
-pub fn is_pictographic(ch: char) -> bool {
-    matches!(ch as u32, 0x1F300..=0x1FAFF | 0x2600..=0x27BF)
-}
-
-pub fn normalize_emoji_family(family: Option<&str>) -> Option<String> {
-    family.map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned)
-}
+pub use rune_text_types::font_types::{is_keyboard_symbol, is_pictographic, normalize_emoji_family};
 
 pub fn choose_families(_sans: &str, _mono: &str) {}
 pub fn choose_emoji_family(_family: Option<&str>) {}
@@ -199,56 +136,10 @@ impl Drop for ThreadLanguageGuard {
     fn drop(&mut self) {}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScriptTag([u8; 4]);
-
-impl ScriptTag {
-    pub const fn new(bytes: [u8; 4]) -> Self { Self(bytes) }
-    pub fn parse(tag: &str) -> Option<Self> {
-        let bytes = tag.trim().as_bytes();
-        if bytes.len() != 4 || !bytes.iter().all(u8::is_ascii_alphanumeric) {
-            return None;
-        }
-        Some(Self([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-    pub const fn as_bytes(self) -> [u8; 4] { self.0 }
-    pub fn to_script(self) -> Script { Script(self.0) }
-}
-
-impl From<[u8; 4]> for ScriptTag {
-    fn from(b: [u8; 4]) -> Self { Self(b) }
-}
-impl From<&[u8; 4]> for ScriptTag {
-    fn from(b: &[u8; 4]) -> Self { Self(*b) }
-}
-impl From<Script> for ScriptTag {
-    fn from(s: Script) -> Self { Self(s.0) }
-}
-
-pub type ScriptFallbackMap = BTreeMap<[u8; 4], Vec<String>>;
-
-pub fn parse_script_families(list: &str) -> Vec<String> {
-    list.split(',')
-        .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\''))
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-pub fn build_script_map<S, F>(entries: impl IntoIterator<Item = (S, F)>) -> ScriptFallbackMap
-where
-    S: Into<ScriptTag>,
-    F: AsRef<str>,
-{
-    let mut map = BTreeMap::new();
-    for (script, fam) in entries {
-        let list = parse_script_families(fam.as_ref());
-        if !list.is_empty() {
-            map.insert(script.into().as_bytes(), list);
-        }
-    }
-    map
-}
+pub use rune_text_types::font_types::{
+    FamilyFeatureMap, ScriptFallbackMap, ScriptTag, build_family_feature_map, build_script_map,
+    normalize_family_feature_key, normalize_feature_list, parse_script_families,
+};
 
 pub fn set_script_fonts<S, F>(_entries: impl IntoIterator<Item = (S, F)>)
 where
@@ -258,38 +149,6 @@ where
 pub fn clear_script_fonts() {}
 pub fn choose_script_fallback(_script: ScriptTag, _family: Option<&str>) {}
 pub fn choose_script_fallbacks(_map: ScriptFallbackMap) {}
-
-pub type FamilyFeatureMap = BTreeMap<String, Vec<([u8; 4], u16)>>;
-
-pub fn normalize_family_feature_key(family: &str) -> Option<String> {
-    let trimmed = family.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
-}
-
-pub fn normalize_feature_list(features: impl IntoIterator<Item = ([u8; 4], u16)>) -> Vec<([u8; 4], u16)> {
-    let mut map = BTreeMap::new();
-    for (tag, val) in features {
-        map.insert(tag, val);
-    }
-    map.into_iter().collect()
-}
-
-pub fn build_family_feature_map<F, C>(entries: impl IntoIterator<Item = (F, C)>) -> FamilyFeatureMap
-where
-    F: AsRef<str>,
-    C: AsRef<str>,
-{
-    let mut map = BTreeMap::new();
-    for (fam, css) in entries {
-        if let Some(key) = normalize_family_feature_key(fam.as_ref()) {
-            let feats = super::styles::parse_css_features(css.as_ref());
-            if !feats.is_empty() {
-                map.insert(key, feats);
-            }
-        }
-    }
-    map
-}
 
 pub fn set_family_features(_family: impl AsRef<str>, _css: impl AsRef<str>) {}
 pub fn set_all_family_features<F, C>(_entries: impl IntoIterator<Item = (F, C)>)

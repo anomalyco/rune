@@ -242,6 +242,10 @@ impl TextSystem {
                 InlineAlign::Middle => (crate::engine::VerticalAlign::MIDDLE, None),
                 InlineAlign::TextTop => (crate::engine::VerticalAlign::TEXT_TOP, None),
                 InlineAlign::TextBottom => (crate::engine::VerticalAlign::TEXT_BOTTOM, None),
+                _ => (
+                    crate::engine::VerticalAlign::BASELINE,
+                    ib.slot.baseline_offset().map(scale_dim),
+                ),
             };
             scratch.placed_boxes.push(crate::engine::InlineBox {
                 id: crate::INLINE_BOX | (i as u64),

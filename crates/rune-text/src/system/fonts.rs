@@ -220,6 +220,7 @@ impl TextSystem {
     /// An unallocated placeholder swapped into a caller's slot while [`measure::lend`] holds the
     /// live [`TextSystem`] in thread-local storage.
     pub(crate) fn empty() -> Self {
+        crate::install_text_type_hooks();
         let layout_tracker = layout::cache::LayoutTracker::empty();
         TextSystem {
             fonts: Collection::new(),

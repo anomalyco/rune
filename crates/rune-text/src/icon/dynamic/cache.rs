@@ -2,115 +2,20 @@
 //! Strictly bounded, generation-fenced LRU cache for runtime [`super::OwnedIcon`]s with
 //! `shrink_to` hysteresis and `procwatch::Gauge::heap` residency accounting.
 
-use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::HashMap as FxHashMap;
-use rune_image::{SvgDiagnostic, SvgLimits};
+use rune_image::SvgLimits;
 
-use super::OwnedIcon;
+use super::{DynamicIconError, DynamicIconId, DynamicIconLimits, OwnedIcon};
 
 pub(super) static DYNAMIC_ICONS_GAUGE: procwatch::Gauge =
     procwatch::Gauge::heap("rune.text.dynamic_icons");
 /// Process-wide strictly monotonic generation counter so IDs minted by one `DynamicIconCache`
 /// can never alias a slot in another cache (for example, across windows).
 static NEXT_CACHE_GEN: AtomicU64 = AtomicU64::new(1);
-
-/// Generation-fenced handle identifying an entry inside a [`DynamicIconCache`].
-///
-/// Any removal, LRU eviction, or cache clear advances the cache's strictly monotonic generation
-/// counter so stale handles always resolve to `None`, even after slot reuse or table shrinking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DynamicIconId {
-    slot: u32,
-    generation: NonZeroU64,
-}
-
-impl DynamicIconId {
-    /// Zero-based slot index within the owning cache.
-    #[inline]
-    pub const fn slot(self) -> u32 {
-        self.slot
-    }
-
-    /// Strictly monotonic non-zero generation assigned when the entry was inserted.
-    #[inline]
-    pub const fn generation(self) -> u64 {
-        self.generation.get()
-    }
-}
-
-/// Entry-count, byte-budget, and shrink hysteresis caps for [`DynamicIconCache`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DynamicIconLimits {
-    /// Maximum live entries retained before LRU eviction.
-    pub max_entries: usize,
-    /// Maximum total [`OwnedIcon::approx_bytes`] retained before LRU eviction.
-    pub max_bytes: usize,
-    /// Minimum backing table capacity preserved during hysteresis shrinking (`trim`).
-    pub shrink_min_capacity: usize,
-}
-
-impl DynamicIconLimits {
-    pub const DEFAULT_MAX_ENTRIES: usize = 512;
-    pub const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
-    pub const DEFAULT_SHRINK_MIN_CAPACITY: usize = 32;
-
-    pub const DEFAULT: Self = Self {
-        max_entries: Self::DEFAULT_MAX_ENTRIES,
-        max_bytes: Self::DEFAULT_MAX_BYTES,
-        shrink_min_capacity: Self::DEFAULT_SHRINK_MIN_CAPACITY,
-    };
-}
-
-impl Default for DynamicIconLimits {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-/// Failure returned when registering an icon in [`DynamicIconCache`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DynamicIconError {
-    /// Raw SVG failed fail-closed restricted-icon admission.
-    InvalidSvg(SvgDiagnostic),
-    /// The single icon alone exceeds `DynamicIconLimits::max_bytes`.
-    ExceedsByteBudget { bytes: usize, max_bytes: usize },
-    /// `DynamicIconLimits::max_entries` is zero.
-    ZeroCapacity,
-}
-
-impl From<SvgDiagnostic> for DynamicIconError {
-    fn from(err: SvgDiagnostic) -> Self {
-        Self::InvalidSvg(err)
-    }
-}
-
-impl fmt::Display for DynamicIconError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSvg(diag) => write!(f, "invalid icon SVG: {diag}"),
-            Self::ExceedsByteBudget { bytes, max_bytes } => {
-                write!(
-                    f,
-                    "dynamic icon size {bytes} bytes exceeds cache budget {max_bytes} bytes"
-                )
-            }
-            Self::ZeroCapacity => f.write_str("dynamic icon cache capacity is zero"),
-        }
-    }
-}
-
-impl std::error::Error for DynamicIconError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidSvg(diag) => Some(diag),
-            Self::ExceedsByteBudget { .. } | Self::ZeroCapacity => None,
-        }
-    }
-}
 
 struct CacheEntry {
     generation: NonZeroU64,
@@ -269,10 +174,7 @@ impl DynamicIconCache {
                 {
                     let generation = entry.generation;
                     self.lru_touch(slot_idx);
-                    return Ok(DynamicIconId {
-                        slot: slot_idx,
-                        generation,
-                    });
+                    return Ok(DynamicIconId::from_raw(slot_idx, generation));
                 }
             }
         }
@@ -315,30 +217,27 @@ impl DynamicIconCache {
         self.live += 1;
         self.bytes = self.bytes.saturating_add(bytes);
         self.sync_gauge();
-        Ok(DynamicIconId {
-            slot: slot_idx,
-            generation,
-        })
+        Ok(DynamicIconId::from_raw(slot_idx, generation))
     }
 
     /// Resolves `id`, promoting the entry to most-recently-used and returning a cloned
     /// [`OwnedIcon`] that remains valid even if the cache later evicts the slot.
     pub fn get(&mut self, id: DynamicIconId) -> Option<OwnedIcon> {
-        let icon = match self.slots.get(id.slot as usize) {
-            Some(SlotState::Occupied(entry)) if entry.generation == id.generation => {
+        let icon = match self.slots.get(id.slot() as usize) {
+            Some(SlotState::Occupied(entry)) if entry.generation.get() == id.generation() => {
                 entry.icon.clone()
             }
             _ => return None,
         };
-        self.lru_touch(id.slot);
+        self.lru_touch(id.slot());
         Some(icon)
     }
 
     /// Resolves `id` without modifying LRU order or cloning the underlying `Arc`.
     #[inline]
     pub fn peek(&self, id: DynamicIconId) -> Option<&OwnedIcon> {
-        match self.slots.get(id.slot as usize) {
-            Some(SlotState::Occupied(entry)) if entry.generation == id.generation => {
+        match self.slots.get(id.slot() as usize) {
+            Some(SlotState::Occupied(entry)) if entry.generation.get() == id.generation() => {
                 Some(&entry.icon)
             }
             _ => None,
@@ -357,7 +256,7 @@ impl DynamicIconCache {
         if !self.contains(id) {
             return None;
         }
-        let removed = self.remove_slot_inner(id.slot);
+        let removed = self.remove_slot_inner(id.slot());
         self.sync_gauge();
         removed
     }
@@ -377,10 +276,7 @@ impl DynamicIconCache {
         for idx in 0..self.slots.len() {
             let drop_it = match &self.slots[idx] {
                 SlotState::Occupied(entry) => {
-                    let id = DynamicIconId {
-                        slot: idx as u32,
-                        generation: entry.generation,
-                    };
+                    let id = DynamicIconId::from_raw(idx as u32, entry.generation);
                     !keep(id, &entry.icon)
                 }
                 SlotState::Vacant { .. } => false,

@@ -134,6 +134,7 @@ pub use crate::icon::Icon;
 pub use crate::icon::IconCacheKey;
 pub use crate::icon::IconSource;
 pub use crate::icon::OwnedIcon;
+pub use crate::icon::OwnedIconCoverage;
 pub use crate::icon::SanitizedSvg;
 pub use crate::icon::SvgDiagnostic;
 pub use crate::icon::SvgDiagnosticKind;
@@ -148,6 +149,8 @@ pub use crate::icon::anim::PlaybackInput;
 #[doc(hidden)]
 pub use crate::icon::color::IconKind;
 pub use crate::icon::icon_coverage;
+pub use crate::icon::icon_coverage_owned;
+pub use crate::icon::icon_coverage_owned_scaled;
 pub use crate::icon::icon_coverage_placed;
 pub use crate::icon::icon_coverage_scaled;
 pub use crate::icon::icon_coverage_source;
@@ -430,6 +433,8 @@ pub use crate::raster::support::note_dual_source;
 #[doc(hidden)]
 pub use crate::raster::support::with_dual_source_for_test;
 pub use rune_core::Affinity;
+#[doc(hidden)]
+pub use rune_text_types::{EditFlow, EditFlowRef, EditParagraph, EditPiece, VisualLineLayout};
 pub use rune_motion::AnimLoop;
 pub use rune_motion::AnimPlayback;
 pub use rune_motion::AnimRate;

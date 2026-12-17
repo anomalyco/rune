@@ -1,125 +1,18 @@
 //! Rasterization mode, subpixel order, glyph effect, and Apple pipeline metadata types.
 
 pub use rune_paint::atlas::{note_dual_source, with_dual_source_for_test};
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ApplePipeline {
-    pub dilate: bool,
-    pub flatten: bool,
-    pub hint: bool,
-}
-
-impl ApplePipeline {
-    pub const SMOOTHED: Self = Self { dilate: true, flatten: false, hint: false };
-    pub const UNSMOOTHED: Self = Self { dilate: false, flatten: false, hint: false };
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum GlyphEffect {
-    Stroke { width_px: f32 },
-    Shadow { stroke_px: f32, blur_px: f32 },
-}
-
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmoothingSupport {
-    Yes,
-    Fallback(&'static str),
-    No(&'static str),
-}
+pub use rune_text_types::raster::{ApplePipeline, GlyphEffect, SmoothingSupport};
 
 #[doc(hidden)]
 pub mod coretext_match {
-    use super::{ApplePipeline, SmoothingSupport};
-
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum FontSmoothing {
-        On,
-        Off,
-        DirectWrite,
-        Windfoil,
-        WindfoilChromium,
-        Slug,
-        HintedGpu,
-        Hinted,
-        WindfoilRgb,
-        ClearType,
-    }
-
-    impl Default for FontSmoothing {
-        #[inline]
-        fn default() -> Self {
-            Self::Off
-        }
-    }
-
-    impl FontSmoothing {
-        pub const ALL: [FontSmoothing; 10] = [
-            Self::Windfoil,
-            Self::WindfoilChromium,
-            Self::Slug,
-            Self::WindfoilRgb,
-            Self::HintedGpu,
-            Self::Hinted,
-            Self::DirectWrite,
-            Self::ClearType,
-            Self::On,
-            Self::Off,
-        ];
-
-        #[inline]
-        pub fn classic() -> Self {
-            Self::Off
-        }
-
-        #[inline]
-        pub fn pipeline(self) -> ApplePipeline {
-            if matches!(self, Self::On) { ApplePipeline::SMOOTHED } else { ApplePipeline::UNSMOOTHED }
-        }
-
-        #[inline]
-        pub fn support(self) -> SmoothingSupport {
-            if matches!(self, Self::Off | Self::On) {
-                SmoothingSupport::Yes
-            } else {
-                SmoothingSupport::No("requires text-full")
-            }
-        }
-    }
-
-    #[inline]
-    pub fn user_font_smoothing_queried() -> bool {
-        false
-    }
+    pub use rune_text_types::raster::{FontSmoothing, user_font_smoothing_queried};
 }
 
 pub use coretext_match::FontSmoothing;
 
 #[doc(hidden)]
 pub mod subpixel {
-    #[non_exhaustive]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-    pub enum SubpixelOrder {
-        #[default]
-        Rgb,
-        Bgr,
-        Flat,
-    }
-
-    impl SubpixelOrder {
-        #[inline]
-        pub const fn is_bgr(self) -> bool {
-            matches!(self, Self::Bgr)
-        }
-
-        #[inline]
-        pub const fn allows_lcd(self) -> bool {
-            !matches!(self, Self::Flat)
-        }
-    }
+    pub use rune_text_types::raster::SubpixelOrder;
 
     pub const DWRITE_GEOMETRY_FLAT: i32 = 0;
     pub const DWRITE_GEOMETRY_RGB: i32 = 1;

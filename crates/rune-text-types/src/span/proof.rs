@@ -84,7 +84,8 @@ pub fn record_spans_converted(count: usize) {
 }
 
 #[inline]
-pub(crate) fn record_spans_classified(count: usize) {
+#[doc(hidden)]
+pub fn record_spans_classified(count: usize) {
     if count == 0 {
         return;
     }
@@ -96,7 +97,8 @@ pub(crate) fn record_spans_classified(count: usize) {
 }
 
 #[inline]
-pub(crate) fn record_spans_scanned(count: usize) {
+#[doc(hidden)]
+pub fn record_spans_scanned(count: usize) {
     if count == 0 {
         return;
     }
@@ -108,7 +110,8 @@ pub(crate) fn record_spans_scanned(count: usize) {
 }
 
 #[inline]
-pub(crate) fn record_layout_spans_allocated(count: usize) {
+#[doc(hidden)]
+pub fn record_layout_spans_allocated(count: usize) {
     if count == 0 {
         return;
     }
@@ -140,7 +143,8 @@ impl SpanProof {
     pub const EMPTY: Self = Self(Self::PAINT_ONLY | Self::SORTED_DISJOINT);
 
     #[inline]
-    pub(crate) const fn from_resolved(paint_only: bool, sorted_disjoint: bool) -> Self {
+    #[doc(hidden)]
+    pub const fn from_resolved(paint_only: bool, sorted_disjoint: bool) -> Self {
         let mut bits = 0u8;
         if paint_only {
             bits |= Self::PAINT_ONLY;
@@ -224,7 +228,8 @@ fn verify_with_end(spans: &[Span]) -> (SpanProof, u32) {
 }
 
 /// Checks in one pass whether `spans` is strictly non-empty, sorted, and non-overlapping.
-pub(crate) fn is_slice_sorted_disjoint(spans: &[Span]) -> bool {
+#[doc(hidden)]
+pub fn is_slice_sorted_disjoint(spans: &[Span]) -> bool {
     record_spans_scanned(spans.len());
     let mut last_end = 0u32;
     for s in spans {
@@ -246,7 +251,8 @@ pub(crate) fn is_slice_sorted_disjoint(spans: &[Span]) -> bool {
 ///   qualifying layout-affecting spans.
 /// - When `proof` is uncertified, fuses layout-span extraction and both disjointness checks into a
 ///   single linear scan.
-pub(crate) fn resolve_layout_spans(spans: &[Span], proof: SpanProof) -> (Vec<Span>, bool, bool) {
+#[doc(hidden)]
+pub fn resolve_layout_spans(spans: &[Span], proof: SpanProof) -> (Vec<Span>, bool, bool) {
     if spans.is_empty() || proof.is_paint_only_and_disjoint() {
         return (Vec::new(), true, true);
     }

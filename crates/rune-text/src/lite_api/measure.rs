@@ -1,6 +1,5 @@
 //! Free-standing text measurement helpers (delegating to `SystemTextEngine` under `text-system`).
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -71,53 +70,7 @@ impl TextInk {
 
 pub fn ink(_text: &str, _style: TextStyle) -> Option<TextInk> { None }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MiddleTruncate {
-    pub tail_graphemes: Option<usize>,
-    pub ellipsis: Cow<'static, str>,
-}
-
-impl MiddleTruncate {
-    pub const DEFAULT_ELLIPSIS: &str = "…";
-    pub const DEFAULT: Self = Self {
-        tail_graphemes: None,
-        ellipsis: Cow::Borrowed(Self::DEFAULT_ELLIPSIS),
-    };
-    pub const fn new() -> Self { Self::DEFAULT }
-    pub const fn tail(graphemes: usize) -> Self { Self { tail_graphemes: Some(graphemes), ellipsis: Cow::Borrowed(Self::DEFAULT_ELLIPSIS) } }
-    pub const fn tail_graphemes(mut self, graphemes: usize) -> Self { self.tail_graphemes = Some(graphemes); self }
-    pub const fn even(mut self) -> Self { self.tail_graphemes = None; self }
-    pub fn ellipsis(mut self, ellipsis: impl Into<Cow<'static, str>>) -> Self { self.ellipsis = ellipsis.into(); self }
-    pub fn ellipsis_str(&self) -> &str { &self.ellipsis }
-    pub fn is_default(&self) -> bool { self.tail_graphemes.is_none() && self.ellipsis == Self::DEFAULT_ELLIPSIS }
-}
-
-impl Default for MiddleTruncate {
-    fn default() -> Self { Self::DEFAULT }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MiddleFit {
-    pub head: usize,
-    pub tail: usize,
-    pub truncated: bool,
-    pub width: f32,
-}
-
-impl MiddleFit {
-    pub fn prefix<'a>(&self, text: &'a str) -> &'a str { &text[..self.head.min(text.len())] }
-    pub fn suffix<'a>(&self, text: &'a str) -> &'a str { &text[self.tail.min(text.len())..] }
-    pub fn format<'a>(&self, text: &'a str, ellipsis: &str) -> Cow<'a, str> {
-        if !self.truncated {
-            return Cow::Borrowed(text);
-        }
-        let mut out = String::with_capacity(self.head + ellipsis.len() + text.len().saturating_sub(self.tail));
-        out.push_str(self.prefix(text));
-        out.push_str(ellipsis);
-        out.push_str(self.suffix(text));
-        Cow::Owned(out)
-    }
-}
+pub use rune_text_types::spec::{MiddleFit, MiddleTruncate};
 
 pub fn fit_middle(text: &str, style: TextStyle, _max_width: f32, _options: &MiddleTruncate) -> MiddleFit {
     MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: advance(text, style) }

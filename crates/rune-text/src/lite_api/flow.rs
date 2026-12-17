@@ -336,3 +336,38 @@ impl<'a> TextFlow<'a> {
         }
     }
 }
+
+impl rune_text_types::EditFlow for TextFlow<'_> {
+    #[inline]
+    fn is_custom(&self) -> bool {
+        matches!(self, Self::Custom(_))
+    }
+
+    fn piece_at(&self, at: usize) -> Option<rune_text_types::EditPiece<'_>> {
+        if matches!(self, Self::Custom(_)) {
+            return None;
+        }
+        let p = (*self).piece_at(at);
+        Some(rune_text_types::EditPiece::new(p.layout, p.start, p.end, p.flow, &[], p.is_whole()))
+    }
+
+    #[inline]
+    fn caret(&self, at: usize, side: Affinity, size: f32) -> BoundingBox {
+        (*self).caret(at, side, size)
+    }
+
+    #[inline]
+    fn line_edge(&self, at: usize, end: bool) -> usize {
+        (*self).line_edge(at, end)
+    }
+
+    #[inline]
+    fn line_edge_with_affinity(&self, at: usize, side: Affinity, end: bool) -> (usize, Affinity) {
+        (*self).line_edge_with_affinity(at, side, end)
+    }
+
+    #[inline]
+    fn move_line(&self, at: usize, down: bool, goal: Option<f32>) -> Option<(usize, f32)> {
+        (*self).move_line(at, down, goal)
+    }
+}

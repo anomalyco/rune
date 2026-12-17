@@ -25,9 +25,9 @@ use {
 #[cfg(feature = "text-full")]
 mod atlas;
 #[cfg(feature = "text-full")]
-mod block;
+pub(crate) use rune_text_types::block;
 #[cfg(feature = "text-full")]
-mod direction;
+pub(crate) use rune_text_types::direction;
 #[cfg(all(
     target_os = "windows",
     any(feature = "text-full", feature = "text-system-core")
@@ -62,7 +62,7 @@ mod paragraphs;
 #[cfg(feature = "text-full")]
 pub(crate) use rune_svg::path_stroke;
 #[cfg(feature = "text-full")]
-mod positioned;
+pub(crate) use rune_text_types::positioned;
 #[cfg(feature = "text-full")]
 #[doc(hidden)]
 pub mod profile;
@@ -351,6 +351,17 @@ pub struct TextSystem {
 
 #[cfg(feature = "text-full")]
 pub(crate) use rune_core::hash_usable_cap;
+
+/// Installs the runtime callbacks that `rune-text-types` delegates to `rune-text` (dual-source
+/// blending state and OS/browser dictionary word segmentation). Safe and idempotent.
+#[cfg(feature = "text-full")]
+pub(crate) fn install_text_type_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        rune_text_types::raster::register_dual_source_hook(rune_paint::atlas::dual_source_state);
+        rune_text_types::segmenter::register_words_hook(segmenter::words);
+    });
+}
 
 #[cfg(all(test, feature = "text-full", target_os = "macos"))]
 mod core_text_tests;

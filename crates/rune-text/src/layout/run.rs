@@ -5,28 +5,7 @@ use crate::{BrokenParagraph, Entry, Face, PositionedItem, TextSystem};
 use super::hash;
 use rune_core::tok::TextStyle;
 
-/// A string that several text cells each show one grapheme of (see `El::advance_in`), hashed
-/// once so cells and frames can look up its shaped layout without rehashing it.
-#[derive(Clone, Debug)]
-pub struct Run {
-    text: Rc<str>,
-    #[doc(hidden)]
-    pub hash: u64,
-}
-
-impl Run {
-    pub fn new(text: impl Into<Rc<str>>) -> Run {
-        let text = text.into();
-        Run { hash: hash::run_hash(&text), text }
-    }
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
-    /// The run's cache key for one style and scale.
-    pub(crate) fn key(&self, style: TextStyle, scale: f32) -> u64 {
-        hash::run_key(self.hash, style, scale)
-    }
-}
+pub use rune_text_types::spec::Run;
 
 pub(crate) struct RunFace {
     pub(crate) face: Face,

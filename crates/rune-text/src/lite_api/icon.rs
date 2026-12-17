@@ -1,61 +1,15 @@
-//! Static/dynamic SVG icon descriptors and animation playback metadata stubs.
+//! Static/dynamic SVG icon descriptors (from `rune_text_types::icon`) and animation stubs.
 
-use std::sync::Arc;
-
-pub use rune_image::{
-    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
-};
 use rune_motion::{AnimPlayback, PlaybackClock};
 
 use super::atlas::GlyphQuad;
-pub use super::dynicon::{
-    DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey, IconSource,
-    OwnedIcon,
+pub use super::dynicon::DynamicIconCache;
+pub use rune_text_types::icon::{
+    DynamicIconError, DynamicIconId, DynamicIconLimits, Facing, Icon, IconCacheKey, IconKind,
+    IconSource, OwnedIcon, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits,
+    admit_icon_svg, sanitize_svg, set_icon_swap, set_icon_swap_size, swap_id, swap_state,
+    swapped_size,
 };
-
-#[derive(Debug)]
-pub struct Icon {
-    pub name: &'static str,
-    pub view: f32,
-    pub body: &'static str,
-}
-
-impl Icon {
-    pub const fn svg(name: &'static str, body: &'static str) -> Self {
-        Self { name, view: 0.0, body }
-    }
-
-    pub fn view_box(&self) -> Option<[f32; 4]> {
-        (self.view.is_finite() && self.view > 0.0).then_some([0.0, 0.0, self.view, self.view])
-    }
-
-    pub fn from_restricted_svg(name: impl Into<Arc<str>>, raw_svg: &str) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg(name, raw_svg)
-    }
-
-    pub fn from_restricted_svg_with_limits(
-        name: impl Into<Arc<str>>,
-        raw_svg: &str,
-        limits: &SvgLimits,
-    ) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg_with_limits(name, raw_svg, limits)
-    }
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Facing {
-    Upright,
-    Mirrored,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum IconKind {
-    Mono,
-    AnimatedMono,
-    Color,
-}
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -88,15 +42,19 @@ impl PlaybackInput {
     }
 }
 
-pub fn set_icon_swap(_swap: Option<fn(&Icon) -> Option<&'static Icon>>) {}
-pub fn set_icon_swap_size(_size: Option<fn(f32) -> f32>) {}
-#[doc(hidden)]
-pub fn swapped_size(_icon: &'static Icon, size: f32) -> f32 { size }
-#[doc(hidden)]
-pub fn swap_state() -> (usize, usize) { (0, 0) }
-#[doc(hidden)]
-pub fn swap_id() -> usize { 0 }
+pub trait OwnedIconCoverage {
+    fn coverage(&self, px: u32) -> Vec<u8>;
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+}
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, _px: u32) -> Vec<u8> { Vec::new() }
+    fn coverage_scaled(&self, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
+}
+
 pub fn icon_coverage(_icon: &Icon, _px: u32) -> Vec<u8> { Vec::new() }
+pub fn icon_coverage_owned(_icon: &OwnedIcon, _px: u32) -> Vec<u8> { Vec::new() }
+pub fn icon_coverage_owned_scaled(_icon: &OwnedIcon, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_source(_icon: &IconSource, _px: u32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_scaled(_icon: &Icon, _px: u32, _stroke_scale: f32) -> Vec<u8> { Vec::new() }
 pub fn icon_coverage_placed(_icon: &Icon, _px: u32, _origin: [f32; 2]) -> Vec<u8> { Vec::new() }

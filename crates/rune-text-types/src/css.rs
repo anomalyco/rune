@@ -3,8 +3,8 @@
 
 use std::borrow::Cow;
 
-use crate::engine::{Feature, Variation};
-use crate::fonts::locale::GenericFamily;
+use crate::engine_types::{Feature, Variation};
+use crate::locale::GenericFamily;
 
 /// One entry from a CSS `font-family` list: either a named family or a CSS generic family keyword.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

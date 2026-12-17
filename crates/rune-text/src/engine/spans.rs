@@ -445,5 +445,5 @@ fn first_available_font_metrics(
         }
     }
     let m = font_ref.scaled_metrics(Some(style.font_size), &coords);
-    Some(FontMetrics::from_scaled_metrics(&m, style.font_size))
+    Some(crate::engine::font_metrics_from_scaled(&m, style.font_size))
 }

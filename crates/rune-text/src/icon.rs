@@ -25,126 +25,15 @@ pub use dynamic::{
     DynamicIconCache, DynamicIconError, DynamicIconId, DynamicIconLimits, IconCacheKey,
     IconSource, OwnedIcon,
 };
-pub use rune_image::{
-    SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg,
+pub use rune_text_types::icon::{
+    Facing, Icon, SanitizedSvg, SvgDiagnostic, SvgDiagnosticKind, SvgLimits, admit_icon_svg,
+    sanitize_svg, set_icon_swap, set_icon_swap_size, swap_id, swap_state, swapped_size,
 };
-
-use std::sync::atomic::{AtomicBool, Ordering};
+pub(crate) use rune_text_types::icon::swapped;
 
 use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
-
-/// An SVG icon body as found in `@opencode/ui`'s catalog, drawn in its element's colour.
-///
-/// For square `0 0 view view` fragments, set `view` and pass the inner elements in `body`. For a
-/// non-square or non-zero-origin viewBox, wrap `body` in a root `<svg viewBox="min-x min-y w h">`
-/// (or use [`Icon::svg`]): Rune fits and centres it inside the icon's square box following SVG's
-/// default `preserveAspectRatio="xMidYMid meet"`. A body that names its own colours (`fill="#…"`,
-/// gradients), such as a file-type badge, draws in them instead, as full SVG (`use`, clips,
-/// gradients).
-#[derive(Debug)]
-pub struct Icon {
-    pub name: &'static str,
-    pub view: f32,
-    pub body: &'static str,
-}
-
-impl Icon {
-    /// An SVG icon whose `body` is a root `<svg viewBox="...">...</svg>` (square, non-square, or
-    /// with a non-zero origin). Equivalent to `Icon { name, view: 0.0, body }`.
-    pub const fn svg(name: &'static str, body: &'static str) -> Self {
-        Self { name, view: 0.0, body }
-    }
-
-    /// The resolved `[min_x, min_y, width, height]` viewBox used to map this icon into its square
-    /// box: parsed from a root `<svg viewBox="...">` in `body` when present, otherwise
-    /// `[0.0, 0.0, self.view, self.view]`. Returns `None` if the viewBox is missing, malformed,
-    /// non-positive, or exceeds the viewBox dimension cap.
-    pub fn view_box(&self) -> Option<[f32; 4]> {
-        view_box::resolve(self.body, self.view)
-    }
-
-    /// Validates an untrusted restricted icon SVG through [`admit_icon_svg`] and returns an
-    /// owned, refcounted [`OwnedIcon`] backed by `Arc<str>` (zero `Box::leak`).
-    pub fn from_restricted_svg(
-        name: impl Into<std::sync::Arc<str>>,
-        raw_svg: &str,
-    ) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg(name, raw_svg)
-    }
-
-    /// Like [`Self::from_restricted_svg`], enforcing caller-supplied [`SvgLimits`].
-    pub fn from_restricted_svg_with_limits(
-        name: impl Into<std::sync::Arc<str>>,
-        raw_svg: &str,
-        limits: &SvgLimits,
-    ) -> Result<OwnedIcon, SvgDiagnostic> {
-        OwnedIcon::from_restricted_svg_with_limits(name, raw_svg, limits)
-    }
-}
-
-/// What draws in place of each icon: an app's alternative icon set (`set_icon_swap`).
-type Swap = fn(&Icon) -> Option<&'static Icon>;
-
-static SWAP: std::sync::RwLock<Option<Swap>> = std::sync::RwLock::new(None);
-/// Fast-path flag: false when no swap is installed, avoiding `SWAP.read()` on every icon lookup.
-static SWAP_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Draws each icon `swap` gives another for as that one, and every icon as itself with `None`:
-/// an alternative icon set an app's setting turns on, such as Desktop's New icons. Every window
-/// draws its next frame with it; an icon keeps its element's size unless [set_icon_swap_size]
-/// gives swapped ones another.
-pub fn set_icon_swap(swap: Option<Swap>) {
-    *SWAP.write().unwrap_or_else(std::sync::PoisonError::into_inner) = swap;
-    SWAP_ACTIVE.store(swap.is_some(), Ordering::Release);
-}
-
-/// The size a swapped icon's element takes for the size it's asked for (`set_icon_swap_size`).
-type SwapSize = fn(f32) -> f32;
-
-static SWAP_SIZE: std::sync::RwLock<Option<SwapSize>> = std::sync::RwLock::new(None);
-
-/// Sizes the elements of the icons the swap draws others for: `size` takes the points asked for
-/// and gives the element's, such as Desktop's New icons, drawn on a 16 pt grid, which stay 16 pt
-/// where the icons they replace shrink to 14. Elements made after the call take it, and views
-/// build again (every `memo` included) once it or the swap changes. Icons the swap leaves alone
-/// keep their size.
-pub fn set_icon_swap_size(size: Option<SwapSize>) {
-    *SWAP_SIZE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = size;
-}
-
-/// `icon`, or what the icon swap draws in its place.
-#[inline]
-pub(crate) fn swapped(icon: &'static Icon) -> &'static Icon {
-    if !SWAP_ACTIVE.load(Ordering::Acquire) {
-        return icon;
-    }
-    let swap = *SWAP.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    swap.and_then(|f| f(icon)).unwrap_or(icon)
-}
-
-/// The points an element for `icon` takes when asked for `size` (`set_icon_swap_size`).
-#[doc(hidden)]
-pub fn swapped_size(icon: &'static Icon, size: f32) -> f32 {
-    let Some(grow) = *SWAP_SIZE.read().unwrap_or_else(std::sync::PoisonError::into_inner) else { return size };
-    if std::ptr::eq(swapped(icon), icon) { size } else { grow(size) }
-}
-
-/// Which icon swap and swap size are on, for memos to build again when either changes.
-#[doc(hidden)]
-pub fn swap_state() -> (usize, usize) {
-    (swap_id(), SWAP_SIZE.read().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(0, |f| f as usize))
-}
-
-/// Which icon swap is on, for a cached layer's paint state.
-#[doc(hidden)]
-pub fn swap_id() -> usize {
-    if !SWAP_ACTIVE.load(Ordering::Acquire) {
-        return 0;
-    }
-    SWAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).map_or(0, |f| f as usize)
-}
 
 fn attr<'a>(el: &'a str, name: &str) -> Option<&'a str> {
     let bytes = el.as_bytes();
@@ -272,16 +161,6 @@ fn element_shape(el: &str) -> Option<area::Shape<'static>> {
     }
 }
 
-/// Which way an icon's drawing faces.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Facing {
-    /// As drawn.
-    Upright,
-    /// Mirrored left to right: a directional icon in a right-to-left element (`El::mirror_in_rtl`).
-    Mirrored,
-}
-
 /// `icon` drawn `size` device pixels across (its viewBox's scale) on a `px` × `px` canvas,
 /// `px` the size rounded up, so an icon at a fractional size keeps its exact scale and its canvas
 /// lands 1:1 on the device grid, as Chromium paints an SVG at its scale from a snapped origin.
@@ -333,6 +212,38 @@ pub fn icon_coverage(icon: &Icon, px: u32) -> Vec<u8> {
 pub fn icon_coverage_source(icon: &IconSource, px: u32) -> Vec<u8> {
     let (data, _) = icon.resolved();
     icon_coverage_at(data, px, px as f32, Point::new(0.0, 0.0), 1.0)
+}
+
+/// Monochrome coverage at `px` × `px` device pixels for a runtime-owned [`OwnedIcon`],
+/// matching [`icon_coverage`].
+pub fn icon_coverage_owned(icon: &OwnedIcon, px: u32) -> Vec<u8> {
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, 1.0)
+}
+
+/// [`icon_coverage_owned`] with every stroked element's `stroke-width` multiplied by
+/// `stroke_scale` (sanitized and quantized identically to `El::icon_stroke_scale`).
+pub fn icon_coverage_owned_scaled(icon: &OwnedIcon, px: u32, stroke_scale: f32) -> Vec<u8> {
+    let (_, scale) = stroke_scale::quantize(stroke_scale);
+    icon_coverage_data(dynamic::IconData::from_owned(icon), px, scale)
+}
+
+/// Extension methods for rasterizing monochrome coverage directly from an [`OwnedIcon`].
+pub trait OwnedIconCoverage {
+    /// Monochrome coverage at `px` × `px` device pixels, matching [`icon_coverage`].
+    fn coverage(&self, px: u32) -> Vec<u8>;
+    /// Monochrome coverage at `px` × `px` device pixels with `stroke_scale`, matching
+    /// [`icon_coverage_scaled`].
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8>;
+}
+
+impl OwnedIconCoverage for OwnedIcon {
+    fn coverage(&self, px: u32) -> Vec<u8> {
+        icon_coverage_owned(self, px)
+    }
+
+    fn coverage_scaled(&self, px: u32, stroke_scale: f32) -> Vec<u8> {
+        icon_coverage_owned_scaled(self, px, stroke_scale)
+    }
 }
 
 pub(crate) fn icon_coverage_data(icon: dynamic::IconData<'_>, px: u32, stroke_scale: f32) -> Vec<u8> {
