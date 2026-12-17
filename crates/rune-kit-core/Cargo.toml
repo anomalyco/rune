@@ -81,7 +81,7 @@ studio = [
     "wheel-picker",
     "zoom-pan",
 ]
-# Built-in syntax highlighting via `rune-highlights` (80 languages). Disable with
+# Built-in syntax highlighting via `rune-highlights` (190 languages). Disable with
 # `default-features = false` to drop the lexers when an app provides its own highlighter or
 # draws no code.
 syntax = ["dep:rune-highlights"]

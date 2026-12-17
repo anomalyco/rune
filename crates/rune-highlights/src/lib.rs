@@ -1,7 +1,7 @@
 //! Pierre's Highlights, the code highlighter OpenCode's desktop app colours diffs, files and
 //! Markdown with (`@pierre/highlights`, Apache-2.0), as Rust.
 //!
-//! Highlights is a set of hand-written lexers, one per language (80 of them), shipped as one
+//! Highlights is a set of hand-written lexers, one per language (190 of them), shipped as one
 //! WebAssembly module. On native and non-browser targets, `codegen/translate.rs` pre-translates
 //! `vendor/highlights.wasm` into `src/generated_highlights.rs.inc` so the lexers run with no WebAssembly runtime.
 //! On browser `wasm32-unknown-unknown`, `src/generated_highlights.rs.inc` is excluded and the crate
@@ -184,8 +184,10 @@ pub struct Highlighter {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const KEEP_PAGES: usize = 32;
 
-/// Where the source starts in the module's memory, and the room it needs after its end.
-pub(crate) const INPUT: usize = PAGE;
+/// Where the source starts in the module's memory (`inputPtr` global in `@pierre/highlights`
+/// 0.7.0), and the room it needs after its end.
+#[cfg(test)]
+pub(crate) const INPUT: usize = 86_016;
 pub(crate) const SLACK: usize = 96;
 
 /// Output mode 3: (UTF-16 end, token type) records per run, `u32::MAX` types marking where

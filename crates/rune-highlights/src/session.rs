@@ -51,7 +51,7 @@ pub use types::StepBudget;
 pub use types::StepResult;
 pub use types::Utf16Pos;
 
-/// `liveStats` slot indices defined by `@pierre/highlights` 0.2.0.
+/// `liveStats` slot indices defined by `@pierre/highlights` 0.7.0.
 const STAT_LINES_TOKENIZED: i32 = 0;
 const STAT_PENDING: i32 = 9;
 const STAT_NEXT_LINE: i32 = 10;

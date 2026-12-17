@@ -1,8 +1,8 @@
 //! Universal zero-dependency lexical fallback highlighter (`Lang::AUTO`).
 //!
-//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.mojo`,
-//! `.odin`, `.lean`, `.prisma`, `.cue`, `.nu`, `.v`, `.kdl`, `.ron`, `.wit`, `.capnp`, `.sv`, and
-//! unknown Markdown code fences) in linear `O(n)` time using compact 2-byte per-line state so
+//! Tokenizes unrecognized programming, shader, query, and schema languages (`.blood`, `.capnp`,
+//! `.purs`, `.jison`, `.soy`, and unknown Markdown code fences) in linear `O(n)` time using
+//! compact 2-byte per-line state so
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
@@ -685,10 +685,9 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 25] = [
-    "adoc", "ansi", "ascii", "asciidoc", "console", "csv", "log", "logs", "math",
-    "no-highlight", "nohighlight", "none", "off", "org", "output", "plain", "plaintext", "raw",
-    "rst", "stderr", "stdout", "terminal", "text", "tsv", "txt",
+pub(super) const PLAIN_TAGS: [&str; 17] = [
+    "ansi", "ascii", "logs", "math", "no-highlight", "nohighlight", "none", "off", "output",
+    "plain", "plaintext", "raw", "stderr", "stdout", "terminal", "text", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [

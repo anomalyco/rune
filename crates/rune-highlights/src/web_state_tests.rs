@@ -304,6 +304,7 @@ fn module_export_and_import_validation_matches_vendored_abi() {
         ("liveStats", "function"),
         ("highlight", "function"),
         ("highlightStream", "function"),
+        ("inputPtr", "global"),
     ];
     let full_mask = full_exports.iter().fold(0u32, |acc, &(name, kind)| {
         acc | required_export_bit(name, kind)
@@ -329,9 +330,12 @@ fn module_export_and_import_validation_matches_vendored_abi() {
     assert_eq!(required_export_bit("highlight", "global"), 0);
     assert_eq!(required_export_bit("unrelated", "function"), 0);
 
-    // Only the two `env` identifier helper imports are supported.
+    // Only the five `env` helper imports of `@pierre/highlights` 0.7.0 are supported.
     assert!(is_supported_import("env", "is_id_start", "function"));
     assert!(is_supported_import("env", "is_id_continue", "function"));
+    assert!(is_supported_import("env", "fence_language", "function"));
+    assert!(is_supported_import("env", "fence_lex", "function"));
+    assert!(is_supported_import("env", "lex_line", "function"));
     assert!(!is_supported_import("env", "is_id_start", "memory"));
     assert!(!is_supported_import(
         "wasi_snapshot_preview1",

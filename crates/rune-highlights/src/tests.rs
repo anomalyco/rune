@@ -3,7 +3,9 @@ use super::*;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn a_fresh_module_keeps_nothing_above_its_first_page() {
-    assert!(Wasm::new().mem[INPUT..].iter().all(|&b| b == 0));
+    let w = Wasm::new();
+    assert_eq!(w.input_ptr() as u32 as usize, INPUT);
+    assert!(w.mem[INPUT..].iter().all(|&b| b == 0));
 }
 
 #[test]
@@ -144,33 +146,36 @@ fn auto_tables_are_strictly_sorted() {
 fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
     assert_eq!(Lang::AUTO.name(), "auto");
     assert_ne!(Lang::AUTO, Lang::PLAIN);
-    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 80 Highlights lexers");
+    assert!(!Lang::all().any(|l| l == Lang::AUTO), "Lang::all() lists only the 190 Highlights lexers");
     assert!(!Lang::aliases().any(|(_, l)| l == Lang::AUTO));
     assert_eq!(Lang::from_name("blood"), None);
     assert_eq!(Lang::from_name("auto"), None);
 
     // Dedicated Pierre wasm lexers take priority over Lang::AUTO.
-    for dedicated in ["rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol"] {
+    for dedicated in [
+        "rust", "RS", "typescript", "ts", "python", "c++", "wgsl", "jl", "sol",
+        "twig", "bsl", "1c", "jinja", "liquid", "blade", "hbs", "haml", "pug",
+        "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl", "ron", "wit",
+        "luau", "move", "raku", "templ", "log", "csv", "tsv", "rst", "org", "asciidoc",
+    ] {
         let expected = Lang::from_name(dedicated).unwrap();
         assert_ne!(expected, Lang::PLAIN);
         assert_ne!(expected, Lang::AUTO);
         assert_eq!(Lang::from_name_or_auto(dedicated), expected, "{dedicated}");
     }
 
-    // Empty and explicit non-code/plain/math/terminal/prose tags stay Lang::PLAIN.
+    // Empty and explicit non-code/plain/math/terminal tags without a dedicated lexer stay Lang::PLAIN.
     for plain in [
-        "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "log", "logs", "csv",
-        "tsv", "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
-        "no-highlight", "off", "math", "MATH", "console", "CONSOLE", "terminal", "TERMINAL",
-        "adoc", "asciidoc", "org", "rst",
+        "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "logs",
+        "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
+        "no-highlight", "off", "math", "MATH", "terminal", "TERMINAL",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
     }
 
     // Any other non-empty code tag resolves to Lang::AUTO.
     for code_tag in [
-        "blood", "BLOOD", " blood ", "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "kdl",
-        "ron", "wit", "capnp", "luau", "move", "purs", "raku", "templ", "auto", "AUTO",
+        "blood", "BLOOD", " blood ", "capnp", "purs", "jison", "soy", "wy", "auto", "AUTO",
     ] {
         assert_eq!(Lang::from_name_or_auto(code_tag), Lang::AUTO, "{code_tag:?} must resolve to AUTO");
     }
@@ -650,14 +655,38 @@ fn standalone_highlight_session_tracks_heap_gauge_and_ungauged_skips_it() {
     assert_eq!(ungauged.leased_bytes(), 0);
 }
 
+#[test]
+fn twig_and_bsl_highlight_with_dedicated_lexers() {
+    let twig = Lang::from_name("twig").expect("twig lexer");
+    let bsl = Lang::from_name("bsl").expect("bsl lexer");
+    assert_eq!(Lang::from_name("1c"), Some(bsl));
+
+    let twig_src = "{% for item in items %}{{ item.name }}{% endfor %}\n";
+    let bsl_src = "Процедура Тест()\n    Сообщить(\"Привет\");\nКонецПроцедуры\n";
+
+    let mut h = Highlighter::new();
+    let twig_runs = h.highlight(twig, twig_src);
+    let bsl_runs = h.highlight(bsl, bsl_src);
+    assert!(twig_runs.iter().any(|(r, t)| &twig_src[r.clone()] == "for" && t.name().starts_with("keyword")));
+    assert!(bsl_runs.iter().any(|(r, t)| &bsl_src[r.clone()] == "Процедура" && t.name().starts_with("keyword")));
+
+    let mut twig_session = HighlightSession::new(twig, twig_src);
+    twig_session.flush();
+    assert_eq!(twig_session.doc_tokens_in_lines(0..twig_session.line_count()), twig_runs);
+
+    let mut bsl_session = HighlightSession::new(bsl, bsl_src);
+    bsl_session.flush();
+    assert_eq!(bsl_session.doc_tokens_in_lines(0..bsl_session.line_count()), bsl_runs);
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[test]
 fn generated_highlights_matches_vendored_wasm_and_translator() {
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
 
-    const EXPECTED_GENERATED_INC_SHA256: &str = "34e44d80647ec92f19addee22b529c52b8b1598441a254fafd68d2b302ef7f02";
-    const EXPECTED_CODEGEN_TREE_SHA256: &str = "58a645485963d2f0e0602c56f35418df777a31b48969cd67fc5407becab34a70";
+    const EXPECTED_GENERATED_INC_SHA256: &str = "58aa38a0c0c41ba2207d49a1137bfedb39ec826190364a2fe4037240acabedea";
+    const EXPECTED_CODEGEN_TREE_SHA256: &str = "3abbe51709681798019bee25e37ca42b7d103709abe97d03650d8c950453ff5c";
 
     fn sha256_hex(data: &[u8]) -> String {
         #[rustfmt::skip]

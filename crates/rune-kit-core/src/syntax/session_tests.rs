@@ -49,7 +49,7 @@ fn syntax_session_highlights_past_128_kib_and_merges_adjacent_kinds() {
 
 #[test]
 fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
-    for plain_tag in [None, Some(""), Some("text"), Some("plain"), Some("log"), Some("csv")] {
+    for plain_tag in [None, Some(""), Some("text"), Some("plain"), Some("logs"), Some("raw")] {
         let mut plain = SyntaxSession::new(plain_tag, "hello\nworld");
         assert_eq!(plain.lang_name(), "plain");
         assert!(!plain.is_pending());
@@ -59,15 +59,39 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
 
     // Unrecognized code paths and language tags resolve to `Lang::AUTO` (`"auto"`).
     for auto_path in [
-        "src/effect.blood", "src/kernel.mojo", "src/main.odin", "src/Basic.lean",
-        "prisma/schema.prisma", "policy.cue", "scripts/build.nu", "src/main.v", "config.kdl",
-        "scene.ron", "wit/world.wit", "rpc.capnp", "rtl/alu.sv", "app.coffee", "app.cr",
-        "main.d", "Main.hx", "init.luau", "sources/coin.move", "src/Main.purs", "app.raku",
-        "views/page.templ", "src/hello.🔥",
+        "src/effect.blood", "rpc.capnp", "src/Main.purs", "src/grammar.jison", "views/page.soy",
+        "src/app.wy",
     ] {
         assert_eq!(lang_for_path(auto_path), Some("auto"), "{auto_path}");
     }
     for (dedicated_path, expected_lang) in [
+        ("templates/home.twig", "twig"),
+        ("Templates/HOME.TWIG", "twig"),
+        ("src/Module.bsl", "bsl"),
+        ("src/Query.1c", "bsl"),
+        ("src/Report.sdbl", "sdbl"),
+        ("resources/views/home.blade.php", "blade"),
+        ("templates/email.jinja", "jinja"),
+        ("templates/email.jinja2", "jinja"),
+        ("templates/email.j2", "jinja"),
+        ("themes/shop.liquid", "liquid"),
+        ("views/card.hbs", "handlebars"),
+        ("views/card.handlebars", "handlebars"),
+        ("views/index.haml", "haml"),
+        ("views/index.pug", "pug"),
+        ("views/index.erb", "erb"),
+        ("views/index.cshtml", "razor"),
+        ("views/page.templ", "templ"),
+        ("src/kernel.mojo", "python"),
+        ("src/main.odin", "odin"),
+        ("src/Basic.lean", "lean"),
+        ("prisma/schema.prisma", "prisma"),
+        ("policy.cue", "cue"),
+        ("scripts/build.nu", "nushell"),
+        ("src/main.v", "v"),
+        ("config.kdl", "kdl"),
+        ("scene.ron", "rust"),
+        ("wit/world.wit", "wit"),
         ("shaders/blur.wgsl", "wgsl"),
         ("math/solve.jl", "julia"),
         ("contracts/Vault.sol", "solidity"),
