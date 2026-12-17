@@ -251,13 +251,10 @@ fn tray_item_submenu_and_key_equivalent_builders_preserve_backward_compat() {
     );
 
     // Manually nested internal KeyEquivalent keeps the outermost shortcut cleanly.
-    let nested = TrayItem::KeyEquivalent {
-        item: Box::new(TrayItem::KeyEquivalent {
-            item: Box::new(TrayItem::action("q", "Quit")),
-            shortcut: sc_q,
-        }),
-        shortcut: sc_w.clone(),
-    };
+    let nested = TrayItem::key_equivalent_raw(
+        TrayItem::key_equivalent_raw(TrayItem::action("q", "Quit"), sc_q),
+        sc_w.clone(),
+    );
     assert_eq!(nested.key_equivalent_shortcut(), Some(&sc_w));
     assert_eq!(dbusmenu_shortcut(&sc_w), vec![vec!["Control", "w"]]);
 }

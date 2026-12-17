@@ -44,6 +44,7 @@ members = [
     "crates/rune-runtime-paint",
     "crates/rune-sha",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-speech",
     "crates/rune-spell",
     "crates/rune-split-macro",
@@ -168,6 +169,7 @@ default-members = [
     "crates/rune-runtime-a11y",
     "crates/rune-runtime-paint",
     "crates/rune-shape",
+    "crates/rune-shell",
     "crates/rune-spell",
     "crates/rune-svg",
     "crates/rune-text",
@@ -268,6 +270,7 @@ rune-runtime-a11y = { path = "crates/rune-runtime-a11y", default-features = fals
 rune-runtime-paint = { path = "crates/rune-runtime-paint", default-features = false }
 rune-sha = { path = "crates/rune-sha" }
 rune-shape = { path = "crates/rune-shape" }
+rune-shell = { path = "crates/rune-shell", default-features = false }
 rune-speech = { path = "crates/rune-speech" }
 rune-spell = { path = "crates/rune-spell", default-features = false }
 rune-split-macro = { path = "crates/rune-split-macro" }
@@ -378,6 +381,9 @@ opt-level = 0
 [profile.test.package.rune-host]
 opt-level = 0
 
+[profile.test.package.rune-shell]
+opt-level = 0
+
 [profile.test.package.rune-kit-core]
 opt-level = 0
 
@@ -431,6 +437,9 @@ opt-level = 0
 [profile.test-quick.package.rune-host]
 opt-level = 0
 
+[profile.test-quick.package.rune-shell]
+opt-level = 0
+
 [profile.release]
 opt-level = "s"
 lto = "thin"
@@ -459,6 +468,9 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.release.package.rune-host]
+codegen-units = 16
+
+[profile.release.package.rune-shell]
 codegen-units = 16
 
 [profile.release.package.rune-el]
@@ -555,6 +567,8 @@ codegen-units = 1
 [profile.release-lean.package.rune-runtime-paint]
 codegen-units = 1
 [profile.release-lean.package.rune-host]
+codegen-units = 1
+[profile.release-lean.package.rune-shell]
 codegen-units = 1
 [profile.release-lean.package.rune-el]
 codegen-units = 1

@@ -47,7 +47,7 @@ const ROOTS = [
     'crates/rune-host/src/platform/win32',
     'crates/rune-host/src/window/win32',
     'crates/rune-host/src/platform/ime',
-    'crates/rune/src/popup',
+    'crates/rune-shell/src/popup',
     'crates/rune-window/src/win32',
 ];
 

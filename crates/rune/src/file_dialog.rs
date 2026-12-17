@@ -1,438 +1,220 @@
-//! Inject native dialogs in the shell, scripted responses in headless fixtures.
-//! Native futures use AppKit `NSOpenPanel` / `NSSavePanel` on macOS, Win32 `IFileDialog` on Windows,
-//! and the XDG desktop portal's FileChooser over `rune-dbus` on Linux.
-//!
-//! A handler can also ask with [`Tx::open_file`](crate::Tx::open_file), [`Tx::open_files`](crate::Tx::open_files), [`Tx::save_file`](crate::Tx::save_file),
-//! [`Tx::open_folder`](crate::Tx::open_folder) or [`Tx::open_folders`](crate::Tx::open_folders): the window shows the dialog once the handler's frame is done, and the
-//! answer runs the callback as an action on a later frame. Headless runs keep the dialog open in
-//! `--tree` (`fileDialog`) until a script's `{"type": "file-dialog", "path": …}`,
-//! `{"type": "file-dialog", "paths": […]}` or `{"type": "file-dialog-cancel"}` answers it.
+//! Compatibility shim re-exporting [`rune_shell::file_dialog`] and mounting retained
+//! unit tests.
+
+#[allow(unused_imports, ambiguous_glob_reexports)]
+pub use rune_shell::file_dialog::*;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::collections::VecDeque;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::path::PathBuf;
+#[cfg(test)]
+#[allow(unused_imports)]
 use std::sync::{Arc, Mutex};
-
 #[cfg(test)]
+#[allow(unused_imports)]
 use crate::Tx;
-
-pub(crate) use rune_el::file_dialog::choice;
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    any(
-        all(feature = "native-file-dialog", any(target_os = "linux", target_os = "macos", target_os = "windows")),
-        target_os = "android",
-        target_os = "ios",
-        test,
-    ),
-))]
-pub(crate) use rune_el::file_dialog::filter;
-mod handle;
 #[cfg(test)]
-mod handle_tests;
-pub(crate) use rune_el::file_dialog::photos;
-#[cfg(test)]
-mod photos_tests;
-#[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
-pub(crate) use handle::read_file_range;
-pub(crate) use choice::{DialogAnswer, DialogOutcome, default_checked_ids, normalize_checked_ids};
-pub use choice::{
-    FileDialogCheckbox, FileDialogChoice, FileDialogChoiceResult, FileDialogFilesResult,
-    FileDialogRequest, FileDialogResult, FileHandleResult, FileHandlesResult, SaveFileChoice,
-    SaveFileDialogResult,
-};
-pub use handle::{FileHandle, FileHandleProvider};
-pub use photos::{PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation};
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn claim_web_picked_file(id: u32) -> bool {
-    handle::register_web_ops();
-    handle::js::claim_picked_file(id)
-}
-
 #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-mod portal;
-#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), all(feature = "desktop-shell", test))))]
-mod portal_format;
-#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
-pub(crate) use presenter::{window_focus, window_hidden};
-#[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+#[allow(unused_imports)]
 use portal::{
     show as native, show_choice as native_choice, show_files as native_files,
     show_folders as native_folders, show_outcome as portal_show_outcome, show_save as native_save,
     show_standalone_outcome as portal_show_standalone_outcome,
 };
-
-#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), all(feature = "desktop-shell", test))))]
-mod macos;
+#[cfg(test)]
 #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+#[allow(unused_imports)]
 use macos::{
     show as native, show_choice as native_choice, show_files as native_files,
     show_folders as native_folders, show_outcome as macos_show_outcome, show_save as native_save,
     show_standalone_outcome as macos_show_standalone_outcome,
 };
-
-#[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(feature = "desktop-shell", test, target_os = "windows")))]
-mod windows;
+#[cfg(test)]
 #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+#[allow(unused_imports)]
 use windows::{
     show as native, show_choice as native_choice, show_files as native_files,
     show_folders as native_folders, show_outcome as windows_show_outcome, show_save as native_save,
 };
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-mod presenter;
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-pub(crate) use presenter::Presenter;
-#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))))]
-pub(crate) use presenter::file_dialog_hook_registered;
-
-/// Expected request and its response. `None` is cancellation, not a missing fixture.
-#[derive(Clone, Debug)]
-pub struct ScriptedFileDialog {
-    pub kind: FileDialogKind,
-    pub path: Option<PathBuf>,
-}
-
-#[derive(Clone)]
-struct ScriptedEntry {
-    kind: FileDialogKind,
-    multiple: bool,
-    paths: Option<Vec<PathBuf>>,
-    handles: Option<Vec<FileHandle>>,
-    filter_index: Option<usize>,
-    checked: Option<Vec<String>>,
-}
-
-#[derive(Clone)]
-pub struct FileDialogs(Backend);
-#[derive(Clone)]
-enum Backend {
-    #[cfg(feature = "native-file-dialog")]
-    Native,
-    Scripted(Arc<Mutex<VecDeque<ScriptedEntry>>>),
-}
-impl FileDialogs {
-    /// Native dialogs are opt-in at the app's capability boundary. Headless apps inject
-    /// `scripted` instead, so tests never depend on filesystem UI or a display server.
-    /// Poll asynchronously: blocking the window's main thread (for example with
-    /// `pollster::block_on`) deadlocks Cocoa's dialog presentation. On Linux, `open`,
-    /// `open_files` and `save` return an error when the desktop has no XDG portal FileChooser.
-    #[cfg(feature = "native-file-dialog")]
-    pub fn native() -> Self {
-        crate::el::used::mark_file_dialog();
-        Self(Backend::Native)
-    }
-    pub fn scripted(responses: impl IntoIterator<Item = ScriptedFileDialog>) -> Self {
-        crate::el::used::mark_file_dialog();
-        let entries = responses.into_iter().map(|r| ScriptedEntry {
-            kind: r.kind, multiple: false, paths: r.path.map(|p| vec![p]), handles: None, filter_index: None, checked: None,
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Headless fixture for handle-based dialogs ([`FileDialogs::pick_file`],
-    /// [`FileDialogs::pick_files`], [`FileDialogs::pick_save_file`]). Each entry carries the
-    /// expected dialog kind, whether it expects multi-select, and the handles to return (or
-    /// `None` for cancellation).
-    pub fn scripted_handles(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<Vec<FileHandle>>)>) -> Self {
-        crate::el::used::mark_file_dialog();
-        let entries = responses.into_iter().map(|(kind, multiple, handles)| ScriptedEntry {
-            kind, multiple, paths: None, handles, filter_index: None, checked: None,
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Headless fixture for [`FileDialogs::open_files`]: each entry is a list of chosen paths, or
-    /// `None` for cancellation.
-    ///
-    /// ```
-    /// # use std::path::PathBuf;
-    /// # use rune::{FileDialogOptions, FileDialogs};
-    /// let dialogs = FileDialogs::scripted_files([
-    ///     Some(vec![PathBuf::from("/fixture/a.csv"), PathBuf::from("/fixture/b.csv")]),
-    ///     None,
-    /// ]);
-    /// # let _ = (dialogs, FileDialogOptions::default());
-    /// ```
-    pub fn scripted_files(responses: impl IntoIterator<Item = Option<Vec<PathBuf>>>) -> Self {
-        let entries = responses.into_iter().map(|paths| ScriptedEntry {
-            kind: FileDialogKind::Open, multiple: true, paths, handles: None, filter_index: None, checked: None,
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Headless fixture for [`FileDialogs::open_folders`]: each entry is a list of chosen folder
-    /// paths, or `None` for cancellation.
-    ///
-    /// ```
-    /// # use std::path::PathBuf;
-    /// # use rune::{FileDialogOptions, FileDialogs};
-    /// let dialogs = FileDialogs::scripted_folders([
-    ///     Some(vec![PathBuf::from("/fixture/a"), PathBuf::from("/fixture/b")]),
-    ///     None,
-    /// ]);
-    /// # let _ = (dialogs, FileDialogOptions::default());
-    /// ```
-    pub fn scripted_folders(responses: impl IntoIterator<Item = Option<Vec<PathBuf>>>) -> Self {
-        let entries = responses.into_iter().map(|paths| ScriptedEntry {
-            kind: FileDialogKind::Folder, multiple: true, paths, handles: None, filter_index: None, checked: None,
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Headless fixture for [`FileDialogs::save_with_filter`]: each entry is a chosen
-    /// [`SaveFileChoice`] (path plus optional zero-based index into
-    /// [`FileDialogOptions::filters`]), or `None` for cancellation. Out-of-range filter indices
-    /// are normalized to `None` when delivered by [`FileDialogs::save_with_filter`].
-    pub fn scripted_saves(responses: impl IntoIterator<Item = Option<SaveFileChoice>>) -> Self {
-        let entries = responses.into_iter().map(|choice| {
-            let (paths, filter_index) = match choice {
-                Some(c) => (Some(vec![c.path]), c.filter_index),
-                None => (None, None),
-            };
-            ScriptedEntry {
-                kind: FileDialogKind::Save, multiple: false, paths, handles: None, filter_index, checked: None,
-            }
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Headless fixture for [`FileDialogs::show`]: each entry carries the expected kind,
-    /// multi-select flag, and chosen [`FileDialogChoice`] (or `None` for cancellation).
-    pub fn scripted_choices(responses: impl IntoIterator<Item = (FileDialogKind, bool, Option<FileDialogChoice>)>) -> Self {
-        crate::el::used::mark_file_dialog();
-        let entries = responses.into_iter().map(|(kind, multiple, choice)| {
-            let (paths, filter_index, checked) = match choice {
-                Some(c) => (Some(c.paths), c.filter_index, Some(c.checked)),
-                None => (None, None, None),
-            };
-            ScriptedEntry { kind, multiple: multiple && kind != FileDialogKind::Save, paths, handles: None, filter_index, checked }
-        }).collect();
-        Self(Backend::Scripted(Arc::new(Mutex::new(entries))))
-    }
-    /// Show a file dialog configured by [`FileDialogRequest`], returning chosen path(s), optional
-    /// Save filter index, and checked checkbox IDs via [`FileDialogChoice`], `Ok(None)` when
-    /// cancelled, or `Err(`[`FileDialogError`]`)` when unsupported or unavailable.
-    ///
-    /// Native desktop backends (macOS, Windows, Linux XDG desktop portal) display
-    /// [`FileDialogOptions::checkboxes`] natively (falling back to initial defaults if a portal
-    /// omits `choices` in its reply). Platforms without standalone native local-path pickers
-    /// (web, Android, iOS) return `Err(`[`FileDialogError`]`)`, matching [`FileDialogs::open`]
-    /// and [`FileDialogs::save`].
-    pub async fn show(&self, request: FileDialogRequest) -> FileDialogChoiceResult {
-        let multiple = request.multiple && request.kind != FileDialogKind::Save;
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.multiple != multiple || response.kind != request.kind {
-                    return Err(FileDialogError(format!(
-                        "expected {}{:?} dialog, received {}{:?}",
-                        if response.multiple { "multi-file " } else { "" }, response.kind,
-                        if multiple { "multi-file " } else { "" }, request.kind,
-                    )));
-                }
-                let entry = responses.pop_front().unwrap();
-                let filter_index = (request.kind == FileDialogKind::Save)
-                    .then(|| entry.filter_index.filter(|&i| i < request.options.filters.len()))
-                    .flatten();
-                let checked = match entry.checked {
-                    Some(ids) => normalize_checked_ids(&request.options.checkboxes, &ids),
-                    None => default_checked_ids(&request.options.checkboxes),
-                };
-                Ok(entry.paths.and_then(|mut paths| {
-                    if !multiple {
-                        if paths.is_empty() { return None; }
-                        paths.truncate(1);
-                    }
-                    Some(FileDialogChoice::from_parts(paths, filter_index, checked))
-                }))
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => native_choice(request.kind, multiple, request.options).await,
-        }
-    }
-    pub async fn open(&self, options: FileDialogOptions) -> FileDialogResult {
-        self.show_single(FileDialogKind::Open, options).await
-    }
-    /// Show an Open dialog that lets the user pick multiple files at once. Returns `Ok(None)`
-    /// when cancelled.
-    ///
-    /// ```no_run
-    /// # use std::path::PathBuf;
-    /// # use rune::{FileDialogError, FileDialogOptions, FileDialogs};
-    /// # fn import(_: PathBuf) {}
-    /// # async fn example(dialogs: FileDialogs) -> Result<(), FileDialogError> {
-    /// let options = FileDialogOptions { title: "Import".into(), ..Default::default() }.filter("CSV", &["csv"]);
-    /// if let Some(paths) = dialogs.open_files(options).await? {
-    ///     for path in paths { import(path); }
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn open_files(&self, options: FileDialogOptions) -> FileDialogFilesResult {
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.kind != FileDialogKind::Open || !response.multiple {
-                    return Err(FileDialogError(format!("expected {:?} dialog, received multi-file Open", response.kind)));
-                }
-                let _ = options;
-                Ok(responses.pop_front().unwrap().paths)
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => native_files(options).await,
-        }
-    }
-    pub async fn save(&self, options: FileDialogOptions) -> FileDialogResult {
-        self.show_single(FileDialogKind::Save, options).await
-    }
-    /// Show a Save dialog that also reports the zero-based index of the filter chosen from
-    /// [`FileDialogOptions::filters`]. Returns `Ok(None)` when cancelled.
-    pub async fn save_with_filter(&self, options: FileDialogOptions) -> SaveFileDialogResult {
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.multiple {
-                    return Err(FileDialogError(format!("expected multi-file {:?} dialog, received Save", response.kind)));
-                }
-                if response.kind != FileDialogKind::Save {
-                    return Err(FileDialogError(format!("expected {:?} dialog, received Save", response.kind)));
-                }
-                let entry = responses.pop_front().unwrap();
-                let filter_count = options.filters.len();
-                let filter_index = entry.filter_index.filter(|&i| i < filter_count);
-                Ok(entry.paths.and_then(|v| {
-                    v.into_iter().next().map(|path| SaveFileChoice { path, filter_index })
-                }))
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => native_save(options).await,
-        }
-    }
-    pub async fn open_folder(&self, options: FileDialogOptions) -> FileDialogResult {
-        self.show_single(FileDialogKind::Folder, options).await
-    }
-    /// Show a Folder dialog that lets the user pick multiple folders at once. Returns `Ok(None)`
-    /// when cancelled.
-    ///
-    /// ```no_run
-    /// # use std::path::PathBuf;
-    /// # use rune::{FileDialogError, FileDialogOptions, FileDialogs};
-    /// # fn add_workspace(_: PathBuf) {}
-    /// # async fn example(dialogs: FileDialogs) -> Result<(), FileDialogError> {
-    /// let options = FileDialogOptions { title: "Add Folders".into(), ..Default::default() };
-    /// if let Some(paths) = dialogs.open_folders(options).await? {
-    ///     for path in paths { add_workspace(path); }
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub async fn open_folders(&self, options: FileDialogOptions) -> FileDialogFilesResult {
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.kind != FileDialogKind::Folder || !response.multiple {
-                    return Err(FileDialogError(format!("expected {:?} dialog, received multi-folder Folder", response.kind)));
-                }
-                let _ = options;
-                Ok(responses.pop_front().unwrap().paths)
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => native_folders(options).await,
-        }
-    }
-    /// Show an Open dialog that returns a platform-neutral [`FileHandle`], or `Ok(None)` when
-    /// cancelled.
-    pub async fn pick_file(&self, options: FileDialogOptions) -> FileHandleResult {
-        self.show_handles(FileDialogKind::Open, false, options)
-            .await
-            .map(|list| list.and_then(|v| v.into_iter().next()))
-    }
-    /// Show a multi-select Open dialog that returns platform-neutral [`FileHandle`]s, or
-    /// `Ok(None)` when cancelled.
-    pub async fn pick_files(&self, options: FileDialogOptions) -> FileHandlesResult {
-        self.show_handles(FileDialogKind::Open, true, options).await
-    }
-    /// Show a Save dialog that returns a writable [`FileHandle`], or `Ok(None)` when cancelled.
-    pub async fn pick_save_file(&self, options: FileDialogOptions) -> FileHandleResult {
-        self.show_handles(FileDialogKind::Save, false, options)
-            .await
-            .map(|list| list.and_then(|v| v.into_iter().next()))
-    }
-    async fn show_handles(&self, kind: FileDialogKind, multiple: bool, options: FileDialogOptions) -> FileHandlesResult {
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.multiple != multiple || response.kind != kind {
-                    return Err(FileDialogError(format!(
-                        "expected {}{:?} dialog, received {}{kind:?}",
-                        if response.multiple { "multi-file " } else { "" },
-                        response.kind,
-                        if multiple { "multi-file " } else { "" },
-                    )));
-                }
-                let _ = options;
-                let entry = responses.pop_front().unwrap();
-                if let Some(handles) = entry.handles {
-                    Ok(Some(handles))
-                } else {
-                    Ok(entry.paths.map(|list| list.into_iter().map(FileHandle::from_path).collect()))
-                }
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => {
-                if multiple && kind == FileDialogKind::Open {
-                    native_files(options).await.map(|o| o.map(|v| v.into_iter().map(FileHandle::from_path).collect()))
-                } else {
-                    native(kind, options).await.map(|o| o.map(|p| vec![FileHandle::from_path(p)]))
-                }
-            }
-        }
-    }
-    async fn show_single(&self, kind: FileDialogKind, options: FileDialogOptions) -> FileDialogResult {
-        match &self.0 {
-            Backend::Scripted(responses) => {
-                let mut responses = crate::sync::lock_unpoisoned(responses);
-                let response = responses.front().ok_or_else(|| FileDialogError("file dialog fixture exhausted".into()))?;
-                if response.multiple {
-                    return Err(FileDialogError(format!("expected multi-file {:?} dialog, received {kind:?}", response.kind)));
-                }
-                if response.kind != kind {
-                    return Err(FileDialogError(format!("expected {:?} dialog, received {kind:?}", response.kind)));
-                }
-                let _ = options;
-                Ok(responses.pop_front().unwrap().paths.and_then(|v| v.into_iter().next()))
-            }
-            #[cfg(feature = "native-file-dialog")]
-            Backend::Native => native(kind, options).await,
-        }
-    }
-}
-
-#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native(_: FileDialogKind, _: FileDialogOptions) -> FileDialogResult {
-    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
-}
-#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native_files(_: FileDialogOptions) -> FileDialogFilesResult {
-    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
-}
-#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native_folders(_: FileDialogOptions) -> FileDialogFilesResult {
-    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
-}
-#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native_save(_: FileDialogOptions) -> SaveFileDialogResult {
-    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
-}
-#[cfg(all(feature = "native-file-dialog", not(any(target_os = "linux", target_os = "macos", target_os = "windows"))))]
-async fn native_choice(_: FileDialogKind, _: bool, _: FileDialogOptions) -> FileDialogChoiceResult {
-    Err(FileDialogError("native file dialogs aren't supported on this platform".into()))
-}
-
-
-pub use rune_el::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions};
-pub(crate) use rune_el::file_dialog::{AnswerFn, DialogState, Pending, Request};
-
 #[cfg(test)]
+#[path = "file_dialog/handle_tests.rs"]
+mod handle_tests;
+#[cfg(test)]
+#[path = "file_dialog/photos_tests.rs"]
+mod photos_tests;
+#[cfg(test)]
+#[path = "file_dialog/tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "file_dialog/scripted_tests.rs"]
 mod scripted_tests;
+#[cfg(test)]
+#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "linux"), all(feature = "desktop-shell", test))))]
+#[doc(hidden)]
+#[path = "file_dialog"]
+pub mod portal_format {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_shell::file_dialog::portal_format::*;
+    #[allow(unused_imports)]
+    use super::filter::{FilterPattern, parse_filter_pattern};
+    #[allow(unused_imports)]
+    use super::choice::usable_checkboxes;
+    #[allow(unused_imports)]
+    use super::FileDialogOptions;
+    #[cfg(unix)]
+    #[allow(unused_imports)]
+    use super::{FileDialogError, SaveFileChoice};
+    #[cfg(unix)]
+    #[allow(unused_imports)]
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    #[cfg(unix)]
+    #[allow(unused_imports)]
+    use std::path::{Path, PathBuf};
+    #[cfg(test)]
+    #[path = "portal_format_tests.rs"]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(all(not(target_arch = "wasm32"), any(all(feature = "native-file-dialog", target_os = "macos"), all(feature = "desktop-shell", test))))]
+#[doc(hidden)]
+#[path = "file_dialog"]
+pub mod macos {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_shell::file_dialog::macos::*;
+    #[allow(unused_imports)]
+    use std::path::PathBuf;
+    #[allow(unused_imports)]
+    use super::filter::extension_only_filter;
+    #[allow(unused_imports)]
+    use super::choice::usable_checkboxes;
+    #[allow(unused_imports)]
+    use super::{
+        DialogAnswer, DialogOutcome, FileDialogCheckbox, FileDialogChoice, FileDialogKind,
+        FileDialogOptions,
+    };
+    #[cfg(test)]
+    #[path = "macos/tests.rs"]
+    #[allow(unsafe_code)]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(any(all(feature = "native-file-dialog", target_os = "windows"), all(feature = "desktop-shell", test, target_os = "windows")))]
+#[doc(hidden)]
+#[path = "file_dialog"]
+pub mod windows {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_shell::file_dialog::windows::*;
+    #[allow(unused_imports)]
+    use std::cell::Cell;
+    #[cfg(feature = "native-file-dialog")]
+    #[allow(unused_imports)]
+    use std::ffi::c_void;
+    #[allow(unused_imports)]
+    use std::fmt::Write as _;
+    #[allow(unused_imports)]
+    use std::future::Future;
+    #[allow(unused_imports)]
+    use std::path::{Path, PathBuf};
+    #[allow(unused_imports)]
+    use std::pin::Pin;
+    #[allow(unused_imports)]
+    use std::sync::{Arc, Mutex};
+    #[allow(unused_imports)]
+    use std::task::{Context, Poll, Waker};
+    #[allow(unused_imports)]
+    use std::time::Duration;
+    #[allow(unused_imports)]
+    use std::ptr;
+    #[allow(unused_imports)]
+    use rune_core::com::{ComPtr, HResult, co_create};
+    #[allow(unused_imports)]
+    use rune_core::text::encode_wide_nul;
+    #[allow(unused_imports)]
+    use rune_win32::Win32::Foundation::{ERROR_CANCELLED, HWND, LPARAM};
+    #[allow(unused_imports)]
+    use rune_win32::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    #[allow(unused_imports)]
+    use rune_win32::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    #[allow(unused_imports)]
+    use rune_win32::Win32::UI::Shell::{
+        FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    };
+    #[allow(unused_imports)]
+    use rune_win32::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+    #[allow(unused_imports)]
+    use rune_win32::core::BOOL;
+    #[allow(unused_imports)]
+    use crate::platform::win32::win_com::shell::{
+        CLSID_FILE_OPEN_DIALOG, CLSID_FILE_SAVE_DIALOG, IFileDialog, IFileDialogCustomize,
+        IFileOpenDialog, IFileSaveDialog, IShellItem, IShellItemArray, create_shell_item_from_path,
+    };
+    #[allow(unused_imports)]
+    use crate::platform::win32::win_com::{CoTaskMemWide, ComGuard, take_out_ptr};
+    #[allow(unused_imports)]
+    use super::filter::{FilterPattern, parse_filter_pattern};
+    #[allow(unused_imports)]
+    use super::choice::usable_checkboxes;
+    #[allow(unused_imports)]
+    use super::{
+        DialogAnswer, DialogOutcome, FileDialogChoice, FileDialogError, FileDialogKind,
+        FileDialogOptions,
+    };
+    #[cfg(feature = "native-file-dialog")]
+    #[allow(unused_imports)]
+    use super::{
+        FileDialogChoiceResult, FileDialogFilesResult, FileDialogResult, SaveFileDialogResult,
+        default_checked_ids,
+    };
+    #[allow(unused_imports)]
+    use super::SaveFileChoice;
+    #[cfg(test)]
+    #[path = "windows_tests.rs"]
+    #[allow(unsafe_code)]
+    mod tests;
+}
+#[cfg(test)]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)]
+#[path = "file_dialog"]
+pub mod presenter {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_shell::file_dialog::presenter::*;
+    #[allow(unused_imports)]
+    use std::future::Future;
+    #[allow(unused_imports)]
+    use std::pin::Pin;
+    #[allow(unused_imports)]
+    use std::sync::Arc;
+    #[allow(unused_imports)]
+    use std::task::{Context, Poll};
+    #[allow(unused_imports)]
+    use crate::runtime::Waker;
+    #[allow(unused_imports)]
+    use super::{DialogAnswer, DialogOutcome, FileDialogKind, FileDialogOptions};
+    #[cfg(not(feature = "native-file-dialog"))]
+    #[allow(unused_imports)]
+    use super::FileDialogError;
+    #[cfg(all(
+    feature = "native-file-dialog",
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+    ))]
+    #[allow(unused_imports)]
+    use super::{native, native_files, native_folders, native_save};
+    #[cfg(all(feature = "native-file-dialog", target_os = "linux"))]
+    #[allow(unused_imports)]
+    use super::{portal_show_outcome, portal_show_standalone_outcome};
+    #[cfg(all(feature = "native-file-dialog", target_os = "macos"))]
+    #[allow(unused_imports)]
+    use super::{macos_show_outcome, macos_show_standalone_outcome};
+    #[cfg(all(feature = "native-file-dialog", target_os = "windows"))]
+    #[allow(unused_imports)]
+    use super::windows_show_outcome;
+    #[cfg(test)]
+    #[path = "presenter_tests.rs"]
+    mod tests;
+}
