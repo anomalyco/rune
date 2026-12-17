@@ -25,6 +25,10 @@ fn plain_lifecycle_stays_unregistered_until_effect_entrypoints_register_hooks() 
         effect_warm_registered(),
         element_shader_render_registered(),
     );
+    // Register the lazy bootstrap loader without activating any individual hook table, matching
+    // `rune::runtime::host_hooks_bootstrap` so `rune-render-core` entrypoints such as
+    // `PrewarmEffects::from(true)` can resolve `EFFECT_WARM_HOOK` on demand in isolated tests.
+    crate::register_fx_bootstrap();
 
     let mut layers = crate::layers_core::LayersCore::with_spare_policy(SparePolicy::STANDARD);
     layers.fx = Some(Box::new(Layers::default()));
