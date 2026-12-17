@@ -874,28 +874,37 @@ fn retained_region_space_release_mixed_pressing_and_press_rebuilds() {
         col()
             .key("root")
             .size(240.0, 120.0)
+            // Keep the focused non-input button outside `s.region`: `plan_splice` intentionally
+            // falls back with `FocusOrIme` when a focused non-input descendant sits inside a
+            // dirty region (matching `retained_region_keymap_action_preserves_retained_only_via_physical_then`).
+            .child(
+                el().key("btn")
+                    .role("button")
+                    .size(100.0, 32.0)
+                    .focusable(true)
+                    .press_on_space_release()
+                    .on_pressing_change(|a: &mut State, on, tx| {
+                        a.pressing = on;
+                        if a.pressing_retained {
+                            tx.retained_only(a.region.token());
+                        } else {
+                            a.ext_pressing += 1;
+                        }
+                    })
+                    .on_press(|a: &mut State, tx: &mut Tx| {
+                        a.leaked_retained |= tx.cold().is_some_and(|c| c.retained_only);
+                        if a.press_retained {
+                            a.pressed_inside += 1;
+                            tx.retained_only(a.region.token());
+                        } else {
+                            a.ext_press += 1;
+                        }
+                    }),
+            )
             .child(
                 s.region
                     .view("btn-region", |a: &State, _| {
-                        el().key("btn")
-                            .role("button")
-                            .size(100.0, 32.0)
-                            .focusable(true)
-                            .press_on_space_release()
-                            .on_pressing_change(|a: &mut State, on, tx| {
-                                a.pressing = on;
-                                if a.pressing_retained { tx.retained_only(a.region.token()); } else { a.ext_pressing += 1; }
-                            })
-                            .on_press(|a: &mut State, tx: &mut Tx| {
-                                a.leaked_retained |= tx.cold().is_some_and(|c| c.retained_only);
-                                if a.press_retained {
-                                    a.pressed_inside += 1;
-                                    tx.retained_only(a.region.token());
-                                } else {
-                                    a.ext_press += 1;
-                                }
-                            })
-                            .child(text(format!("in:{} p:{}", a.pressed_inside, a.pressing)).key("btn-lbl"))
+                        text(format!("in:{} p:{}", a.pressed_inside, a.pressing)).key("btn-lbl")
                     })
                     .size(120.0, 40.0),
             )

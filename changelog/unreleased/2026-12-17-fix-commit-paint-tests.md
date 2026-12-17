@@ -1,0 +1,1 @@
+- Fix three Shard 2 `commit`/`paint` runtime unit tests (`ime_splice_tests`, `boundary_parity_tests`, and `fling_virtual_tests`) to match current `RetainedRegion` focus-fallback, evicted `NodeId` pruning, and `PaintKeep` origin-step boundary-row reuse contracts.
