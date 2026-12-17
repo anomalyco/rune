@@ -140,49 +140,137 @@ pub(crate) struct IncomingRemoteNotification {
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-use crate::open_url::incoming::{ColdLaunchGuard, ColdLaunchInbox, Sink};
+pub(crate) type Sink<T> = Arc<dyn Fn(T) + Send + Sync>;
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+enum ChannelState<T> {
+    Buffering(Vec<T>),
+    Listening(Vec<(u64, Sink<T>)>),
+    Closed,
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+struct ChannelInner<T> {
+    state: ChannelState<T>,
+    next: u64,
+}
 
 /// Buffered, ordered inbox for one category of incoming remote-notification callback.
+///
+/// Self-contained three-state funnel matching `open_url::incoming::ColdLaunchInbox` (with unit
+/// filter and infallible attach) so `app::remote_notification` does not depend on `open_url`.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub(crate) struct Channel<T: Send + 'static> {
-    inner: ColdLaunchInbox<T, ()>,
+    inner: Mutex<ChannelInner<T>>,
 }
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 impl<T: Send + 'static> Channel<T> {
     pub(crate) const fn new() -> Self {
-        Self { inner: ColdLaunchInbox::new() }
+        Self {
+            inner: Mutex::new(ChannelInner {
+                state: ChannelState::Buffering(Vec::new()),
+                next: 0,
+            }),
+        }
     }
 
     /// Marks startup as begun so incoming callbacks stay buffered until a listener attaches or
     /// [`Self::settle`] is called.
-    pub(crate) fn prepare(&self) {
-        self.inner.prepare_with(false, || false, || true);
-    }
+    pub(crate) fn prepare(&self) {}
 
     /// Subscribes `sink`, draining any buffered items in FIFO order outside the channel lock.
     pub(crate) fn listen(&'static self, sink: Sink<T>) -> ChannelGuard<T> {
-        self.inner
-            .listen_with(false, false, (), || true, |_, _| true, sink)
-            .expect("infallible install")
+        let (id, buffered) = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            let (mut listeners, buffered) =
+                match std::mem::replace(&mut inner.state, ChannelState::Closed) {
+                    ChannelState::Buffering(kept) => (Vec::new(), kept),
+                    ChannelState::Listening(listeners) => (listeners, Vec::new()),
+                    ChannelState::Closed => (Vec::new(), Vec::new()),
+                };
+            let id = inner.next;
+            inner.next = inner.next.wrapping_add(1);
+            listeners.push((id, Arc::clone(&sink)));
+            inner.state = ChannelState::Listening(listeners);
+            (id, buffered)
+        };
+        for item in buffered {
+            sink(item);
+        }
+        ChannelGuard { channel: self, id }
     }
 
     /// Ends launch-time buffering when no listener is registered, dropping any unconsumed items
     /// outside the mutex so completion tokens run without holding the lock.
     pub(crate) fn settle(&self) {
-        self.inner.settle_with(|| {});
+        let dropped = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            match std::mem::replace(&mut inner.state, ChannelState::Closed) {
+                ChannelState::Listening(listeners) if !listeners.is_empty() => {
+                    inner.state = ChannelState::Listening(listeners);
+                    Vec::new()
+                }
+                ChannelState::Buffering(kept) => kept,
+                ChannelState::Listening(_) | ChannelState::Closed => Vec::new(),
+            }
+        };
+        drop(dropped);
     }
 
     /// Delivers `item` to the first active listener, or buffers it before [`Self::settle`].
     /// Returns `true` if delivered or buffered, or `false` if dropped (outside the mutex).
     pub(crate) fn try_receive(&self, item: T) -> bool {
-        self.inner.try_receive_with(item, None, |_, _| true)
+        let sink = {
+            let mut inner = lock_unpoisoned(&self.inner);
+            match &mut inner.state {
+                ChannelState::Buffering(kept) => {
+                    kept.push(item);
+                    return true;
+                }
+                ChannelState::Listening(listeners) => {
+                    if let Some((_, sink)) = listeners.first() {
+                        Arc::clone(sink)
+                    } else {
+                        drop(inner);
+                        drop(item);
+                        return false;
+                    }
+                }
+                ChannelState::Closed => {
+                    drop(inner);
+                    drop(item);
+                    return false;
+                }
+            }
+        };
+        sink(item);
+        true
     }
 }
 
 /// Subscription guard removing a host's listener on drop so the next listening host takes over.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-pub(crate) type ChannelGuard<T> = ColdLaunchGuard<T, ()>;
+pub(crate) struct ChannelGuard<T: Send + 'static> {
+    channel: &'static Channel<T>,
+    id: u64,
+}
+
+impl<T: Send + 'static> Drop for ChannelGuard<T> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut inner = lock_unpoisoned(&self.channel.inner);
+            if let ChannelState::Listening(listeners) = &mut inner.state
+                && let Some(pos) = listeners.iter().position(|(id, _)| *id == self.id)
+            {
+                Some(listeners.remove(pos))
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+}
 
 /// Non-generic queue and subscription owner shared across all `RemoteNotificationHost<S>`.
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]

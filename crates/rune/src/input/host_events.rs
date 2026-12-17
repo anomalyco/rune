@@ -41,7 +41,7 @@ pub(crate) use wheel::*;
 /// Host-neutral key input over plain Rune types.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) struct KeyInput {
-    pub physical: Option<crate::PhysicalKeyCode>,
+    pub physical: Option<rune_el::shortcuts::PhysicalKeyCode>,
     pub logical: Option<crate::KeyEvent>,
     pub base: Option<char>,
     pub mods: crate::Mods,

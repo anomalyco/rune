@@ -1,24 +1,45 @@
 //! Lazy `OnceLock` hook table and shared POD/callback aliases decoupling `crate::app` from
-//! desktop-shell modules (`power`, `spotlight`, `desktop_pointer`, and `session_lock`).
+//! desktop-shell modules (`power`, `spotlight`, `desktop_pointer`, `session_lock`, `open_url`,
+//! and `shortcuts`).
 //!
-//! `PowerEvent`, `OnPower`, and `OnSpotlightOpen` live here (re-exported verbatim from
-//! `crate::app`, `crate::power`, and `crate::spotlight`) because `app/requests.rs` keeps its
-//! `shared` submodule private. While `app` and the shell modules live in the same crate, the first
-//! call lazily invokes `crate::session_lock::ensure_app_shell_hooks()`; once `rune-shell` splits
-//! out above `rune-host`, the shell crate calls [`register`] directly (or leaves the table
-//! unregistered for lean builds).
+//! `PowerEvent`, `OnPower`, `OnSpotlightOpen`, `OnOpenArgs`, and the four `AppHandle` URL-scheme
+//! futures live here (re-exported verbatim from `crate::app`, `crate::power`, `crate::spotlight`,
+//! and `crate::open_url::scheme`) because `app/handle.rs` and `app/requests/shared.rs` stay
+//! private. While `app` and the shell modules live in the same crate, the first call invokes the
+//! optional [`register_bootstrap`] callback or falls back to
+//! `crate::session_lock::ensure_app_shell_hooks()`; once `rune-shell` splits out above
+//! `rune-host`, the facade installs the bootstrap callback (or calls [`register`] directly, or
+//! leaves the table unregistered for lean builds).
 
 #![forbid(unsafe_code)]
 
+use std::future::Future;
+use std::pin::Pin;
 #[cfg(any(
     feature = "desktop-shell",
     not(any(target_arch = "wasm32", target_os = "android")),
 ))]
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
+use rune_el::open_url::scheme::{
+    Slot, UrlSchemeError, UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus, poll_slot,
+};
+
+// Temporary type-preserving bridge re-exports while these items remain in `session_lock` and
+// `shortcuts` (outside `app`/`input` prep slices); replace with lowered PODs and type-erased
+// handles once `session_lock.rs`, `shortcuts/service/**`, and `Shared::shortcuts` callers switch
+// over.
+pub(crate) use crate::shortcuts::{
+    Hub as ShortcutsHub, handle_errors as shortcut_errors, handle_owner as shortcut_owner,
+    handle_register_phase as shortcut_register_phase,
+    handle_register_press as shortcut_register_press, handle_unregister as shortcut_unregister,
+};
 use crate::window::desktop_pointer_types::{
     DesktopPointerError, DesktopPointerEvent, DesktopPointerSubscription,
 };
+pub(crate) use crate::{SessionLockEvent, SessionLockHandle};
 
 /// System power, screen-lock, and user-session transitions delivered to
 /// [`App::on_power`](crate::App::on_power) and [`WindowSpec::on_power`](crate::WindowSpec::on_power).
@@ -58,6 +79,71 @@ pub(crate) type OnPower<S> = fn(&mut S, PowerEvent, &mut crate::Tx);
 /// [`App::on_spotlight_open`](crate::App::on_spotlight_open)'s hook.
 pub(crate) type OnSpotlightOpen<S> = Box<dyn Fn(&mut S, String, &mut crate::Tx)>;
 
+/// [`App::on_open_args`](crate::App::on_open_args)'s hook.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type OnOpenArgs<S> = Box<dyn Fn(&mut S, crate::LaunchArgs, &mut crate::Tx)>;
+
+/// The answer to [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme).
+/// Await it from any executor; it doesn't need the UI thread.
+#[must_use = "the scheme is claimed either way; await this to learn whether it worked"]
+pub struct RegisterUrlScheme {
+    pub(super) slot: Arc<Mutex<Slot<()>>>,
+}
+
+impl Future for RegisterUrlScheme {
+    type Output = Result<(), UrlSchemeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        poll_slot(&self.slot, cx)
+    }
+}
+
+/// The answer to [`AppHandle::url_scheme_status`](crate::AppHandle::url_scheme_status).
+/// Await it from any executor; it doesn't need the UI thread.
+#[must_use = "await this to read the URL scheme's default-handler status"]
+pub struct UrlSchemeStatusFuture {
+    pub(super) slot: Arc<Mutex<Slot<UrlSchemeStatus>>>,
+}
+
+impl Future for UrlSchemeStatusFuture {
+    type Output = Result<UrlSchemeStatus, UrlSchemeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        poll_slot(&self.slot, cx)
+    }
+}
+
+/// The answer to [`AppHandle::claim_url_scheme`](crate::AppHandle::claim_url_scheme).
+/// Await it from any executor; it doesn't need the UI thread.
+#[must_use = "the scheme is claimed either way; await this to get the restore token or error"]
+pub struct ClaimUrlScheme {
+    pub(super) slot: Arc<Mutex<Slot<UrlSchemeRestoreToken>>>,
+}
+
+impl Future for ClaimUrlScheme {
+    type Output = Result<UrlSchemeRestoreToken, UrlSchemeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        poll_slot(&self.slot, cx)
+    }
+}
+
+/// The answer to [`AppHandle::restore_url_scheme`](crate::AppHandle::restore_url_scheme) and
+/// [`AppHandle::unregister_url_scheme`](crate::AppHandle::unregister_url_scheme).
+/// Await it from any executor; it doesn't need the UI thread.
+#[must_use = "await this to learn whether the URL scheme handler was restored"]
+pub struct RestoreUrlScheme {
+    pub(super) slot: Arc<Mutex<Slot<UrlSchemeRestore>>>,
+}
+
+impl Future for RestoreUrlScheme {
+    type Output = Result<UrlSchemeRestore, UrlSchemeError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        poll_slot(&self.slot, cx)
+    }
+}
+
 #[cfg(feature = "desktop-shell")]
 pub(crate) type DesktopPointerCallback = Box<dyn FnMut(DesktopPointerEvent) + Send + 'static>;
 
@@ -74,7 +160,7 @@ pub(crate) struct AppShellHooks {
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub(crate) session_lock_push_lock:
-        fn(Box<dyn FnMut(crate::SessionLockEvent) + Send + 'static>) -> crate::SessionLockHandle,
+        fn(Box<dyn FnMut(SessionLockEvent) + Send + 'static>) -> SessionLockHandle,
 
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     pub(crate) session_lock_push_unlock: fn(),
@@ -85,6 +171,22 @@ pub(crate) struct AppShellHooks {
     not(any(target_arch = "wasm32", target_os = "android")),
 ))]
 static HOOKS: OnceLock<AppShellHooks> = OnceLock::new();
+
+#[cfg(any(
+    feature = "desktop-shell",
+    not(any(target_arch = "wasm32", target_os = "android")),
+))]
+static BOOTSTRAP: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the lazy app-shell hook bootstrap callback. The first registration wins.
+#[cfg(any(
+    feature = "desktop-shell",
+    not(any(target_arch = "wasm32", target_os = "android")),
+))]
+#[allow(dead_code)]
+pub(crate) fn register_bootstrap(boot: fn()) {
+    BOOTSTRAP.get_or_init(|| boot);
+}
 
 /// Registers the app shell callback table. The first registration wins.
 #[cfg(any(
@@ -114,7 +216,13 @@ fn get() -> Option<&'static AppShellHooks> {
 #[cold]
 #[inline(never)]
 fn register_default() -> Option<&'static AppShellHooks> {
-    crate::session_lock::ensure_app_shell_hooks();
+    if let Some(boot) = BOOTSTRAP.get() {
+        boot();
+    } else {
+        // Fallback while `runtime/host_hooks_bootstrap.rs`, `lib.rs`, and `session_lock.rs`
+        // stay outside this prep slice; remove once the facade registers `ensure_app_shell_hooks`.
+        crate::session_lock::ensure_app_shell_hooks();
+    }
     HOOKS.get()
 }
 
@@ -131,24 +239,24 @@ pub(crate) fn observe_desktop_pointer(
     Err(DesktopPointerError::Unsupported)
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline]
 pub(crate) fn session_lock_push_lock(
-    on_event: Box<dyn FnMut(crate::SessionLockEvent) + Send + 'static>,
-) -> crate::SessionLockHandle {
+    on_event: Box<dyn FnMut(SessionLockEvent) + Send + 'static>,
+) -> SessionLockHandle {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     if let Some(hooks) = get() {
         return (hooks.session_lock_push_lock)(on_event);
     }
     let mut on_event = on_event;
-    on_event(crate::SessionLockEvent::Unsupported(
+    on_event(SessionLockEvent::Unsupported(
         "session lock requires Wayland (ext_session_lock_v1)".into(),
     ));
-    crate::SessionLockHandle::disconnected()
+    SessionLockHandle::disconnected()
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 #[inline]
 pub(crate) fn session_lock_push_unlock() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     if let Some(hooks) = get() {
         (hooks.session_lock_push_unlock)();
     }

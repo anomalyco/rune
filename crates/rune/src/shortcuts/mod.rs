@@ -379,92 +379,56 @@ impl<S: 'static> crate::App<S> {
     }
 }
 
-impl<S: 'static> crate::AppHandle<S> {
-    /// Register a shortcut and return the actual backend result. On the app thread this is
-    /// immediate; on macOS/Windows other threads wait for the loop to process the request.
-    /// Do not join such callers from the app thread. Linux registrations can run off-thread;
-    /// use a worker for Wayland consent dialogs to keep the UI responsive. Portal consent is
-    /// bounded to two minutes and the user may choose a different trigger.
-    pub fn register_shortcut(&self, shortcut: Shortcut, handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
-    }
+/// Forwards `AppHandle::register_shortcut*` and `AppHandle::register_double_press` into `hub`
+/// while `Hub::register`, `ShortcutDetails`, and `ShortcutHandler` stay private to `shortcuts`.
+pub(crate) fn handle_register_press<S: 'static>(
+    hub: &Hub<S>,
+    trigger: Trigger,
+    named: Option<(String, String)>,
+    handler: Arc<dyn Fn(&mut S, &mut crate::Tx) + Send + Sync>,
+) -> Result<ShortcutId, ShortcutError> {
+    let details = match named {
+        Some((id, description)) => ShortcutDetails::named(id, description),
+        None => ShortcutDetails::default(),
+    };
+    hub.register(trigger, details, ShortcutHandler::Press(handler))
+}
 
-    /// Register a shortcut at runtime with a stable desktop `id` and user-facing `description`
-    /// for Wayland's GlobalShortcuts portal. A blank `id` falls back to the canonical chord and
-    /// a blank `description` falls back to `"Shortcut <chord>"`.
-    pub fn register_shortcut_named(
-        &self,
-        shortcut: Shortcut,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named(id, description), ShortcutHandler::Press(Arc::new(handler)))
-    }
+/// Forwards `AppHandle::register_hold_shortcut*` and `AppHandle::register_double_press_hold` into
+/// `hub` while `Hub::register`, `ShortcutDetails`, and `ShortcutHandler` stay private to
+/// `shortcuts`.
+pub(crate) fn handle_register_phase<S: 'static>(
+    hub: &Hub<S>,
+    trigger: Trigger,
+    named: Option<(String, String)>,
+    handler: Arc<dyn Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync>,
+) -> Result<ShortcutId, ShortcutError> {
+    let details = match named {
+        Some((id, description)) => ShortcutDetails::named_hold(id, description),
+        None => ShortcutDetails::hold(),
+    };
+    hub.register(trigger, details, ShortcutHandler::Phase(handler))
+}
 
-    /// Register a global shortcut that delivers both [`ShortcutPhase::Pressed`] on key-down and
-    /// [`ShortcutPhase::Released`] on key-up (for hold-to-talk). Unregistering while held
-    /// synthesizes a clean `Released` event.
-    pub fn register_hold_shortcut(
-        &self,
-        shortcut: Shortcut,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
-    }
+/// Forwards `AppHandle::unregister_shortcut` into `hub`.
+pub(crate) fn handle_unregister<S: 'static>(
+    hub: &Hub<S>,
+    id: ShortcutId,
+) -> Result<(), ShortcutError> {
+    register_shortcuts();
+    hub.unregister(id)
+}
 
-    /// Like [`Self::register_hold_shortcut`], with a stable desktop `id` and user-facing
-    /// `description` for Wayland's GlobalShortcuts portal.
-    pub fn register_hold_shortcut_named(
-        &self,
-        shortcut: Shortcut,
-        id: impl Into<String>,
-        description: impl Into<String>,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::Chord(shortcut), ShortcutDetails::named_hold(id, description), ShortcutHandler::Phase(Arc::new(handler)))
-    }
+/// Forwards `AppHandle::shortcut_owner` into `hub`.
+pub(crate) fn handle_owner(hub: &HubCore, shortcut: &Shortcut) -> Option<String> {
+    register_shortcuts();
+    hub.owner(shortcut)
+}
 
-    /// Register a global modifier double-press shortcut (default 350 ms interval, configurable
-    /// via [`DoublePress::within`]). Cancelled if another key is pressed in between.
-    /// Returns `ShortcutError::Unsupported` on Wayland's GlobalShortcuts portal.
-    pub fn register_double_press(
-        &self,
-        trigger: impl Into<DoublePress>,
-        handler: impl Fn(&mut S, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::default(), ShortcutHandler::Press(Arc::new(handler)))
-    }
-
-    /// Like [`Self::register_double_press`], delivering [`ShortcutPhase::Pressed`] on the second
-    /// modifier press and [`ShortcutPhase::Released`] when that modifier is released (hold-to-talk
-    /// after double-tap).
-    pub fn register_double_press_hold(
-        &self,
-        trigger: impl Into<DoublePress>,
-        handler: impl Fn(&mut S, GlobalShortcutEvent, &mut crate::Tx) + Send + Sync + 'static,
-    ) -> Result<ShortcutId, ShortcutError> {
-        self.shared.shortcuts.register(Trigger::DoublePress(trigger.into()), ShortcutDetails::hold(), ShortcutHandler::Phase(Arc::new(handler)))
-    }
-
-    /// Release a registration owned by this app. Already queued activations become no-ops.
-    pub fn unregister_shortcut(&self, id: ShortcutId) -> Result<(), ShortcutError> {
-        register_shortcuts(); self.shared.shortcuts.unregister(id)
-    }
-
-    /// Who holds `shortcut`, when Rune or the desktop can say: this App or another Rune App in
-    /// the process (its title), or on macOS a system shortcut ("Spotlight", "Mission Control",
-    /// "macOS" for others). None when unknown, including other apps' Carbon, Win32, X11 and
-    /// portal grabs, before the app runs and for chords headless runs didn't register.
-    /// Ask after `ShortcutError::Conflict` to name the owner in a message.
-    pub fn shortcut_owner(&self, shortcut: &Shortcut) -> Option<String> {
-        register_shortcuts(); self.shared.shortcuts.owner(shortcut)
-    }
-
-    /// Drain startup registration failures. Runtime methods return their errors directly.
-    pub fn take_shortcut_errors(&self) -> Vec<ShortcutError> {
-        register_shortcuts(); self.shared.shortcuts.errors()
-    }
+/// Forwards `AppHandle::take_shortcut_errors` into `hub`.
+pub(crate) fn handle_errors(hub: &HubCore) -> Vec<ShortcutError> {
+    register_shortcuts();
+    hub.errors()
 }
 
 

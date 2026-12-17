@@ -18,7 +18,7 @@ impl<S: 'static> Default for SharedWindowQueue<S> {
 pub(crate) struct Shared<S: 'static> {
     pub(crate) core: Arc<SharedCore>,
     pub(crate) menus: crate::native_menu::Hub<S>,
-    pub(crate) shortcuts: crate::shortcuts::Hub<S>,
+    pub(crate) shortcuts: crate::app::shell_hooks::ShortcutsHub<S>,
     updates: Mutex<Vec<Update<S>>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shared_windows: Mutex<SharedWindowQueue<S>>,
@@ -33,7 +33,7 @@ impl<S: 'static> Default for Shared<S> {
         Shared {
             core: Arc::default(),
             menus: crate::native_menu::Hub::default(),
-            shortcuts: crate::shortcuts::Hub::default(),
+            shortcuts: crate::app::shell_hooks::ShortcutsHub::default(),
             updates: Mutex::default(),
             shared_windows: Mutex::default(),
             web_islands: Mutex::default(),
@@ -77,7 +77,7 @@ impl<S: 'static> Shared<S> {
     pub(crate) fn drain_window_with_args(
         &self,
         rt: &mut impl DrainRuntime<S>,
-        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         after: impl FnMut(bool),
     ) -> WindowRequests
@@ -90,7 +90,7 @@ impl<S: 'static> Shared<S> {
     pub(crate) fn drain_window_with_services(
         &self,
         rt: &mut impl DrainRuntime<S>,
-        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         after: impl FnMut(bool),
@@ -103,7 +103,7 @@ impl<S: 'static> Shared<S> {
     pub(crate) fn drain_window_all(
         &self,
         rt: &mut impl DrainRuntime<S>,
-        on_open_args: Option<&crate::open_url::incoming::OnOpenArgs<S>>,
+        on_open_args: Option<&crate::app::shell_hooks::OnOpenArgs<S>>,
         on_spotlight_open: Option<&crate::app::OnSpotlightOpen<S>>,
         on_services: Option<&mut super::super::service::ServiceHandlers<S>>,
         on_share: Option<&crate::share::incoming::OnShare<S>>,
