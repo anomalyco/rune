@@ -269,8 +269,15 @@ fn inflate_and_verify_entry<'a>(
         ZIP_METHOD_DEFLATED => {
             let limit = usize::try_from(entry.uncomp_size)
                 .map_err(|_| format!("ZIP entry {raw_name:?} size overflow"))?;
-            let buf = rune_deflate::decompress_raw_limit(entry.compressed, limit)
+            let mut buf = Vec::new();
+            let consumed = rune_deflate::decompress_raw_into(entry.compressed, &mut buf, limit)
                 .map_err(|e| format!("inflating ZIP entry {raw_name:?}: {e}"))?;
+            if consumed != entry.compressed.len() {
+                return Err(format!(
+                    "ZIP entry {raw_name:?} has trailing compressed bytes ({consumed} != {})",
+                    entry.compressed.len()
+                ));
+            }
             std::borrow::Cow::Owned(buf)
         }
         other => {

@@ -538,5 +538,31 @@ fn zip_preflight_validates_names_collisions_lfh_and_caps_before_creating_dest() 
     bad_dir_crc[dir_cd + 16] ^= 0xFF;
     assert_rejected_clean(&bad_dir_crc, "CRC-32", "directory entry CRC-32 mismatch");
 
+    let mut trailing_dir = build_test_zip(&[("first.txt", b"ok"), ("dir/", &[0x03, 0x00, 0xFF])]);
+    let (td_cd, td_lfh) = locate_test_zip_headers(&trailing_dir, 1);
+    trailing_dir[td_lfh + 8..td_lfh + 10].copy_from_slice(&8u16.to_le_bytes());
+    trailing_dir[td_lfh + 14..td_lfh + 18].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_lfh + 22..td_lfh + 26].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_cd + 10..td_cd + 12].copy_from_slice(&8u16.to_le_bytes());
+    trailing_dir[td_cd + 16..td_cd + 20].copy_from_slice(&0u32.to_le_bytes());
+    trailing_dir[td_cd + 24..td_cd + 28].copy_from_slice(&0u32.to_le_bytes());
+    assert_rejected_clean(
+        &trailing_dir,
+        "trailing compressed bytes",
+        "directory entry with trailing deflate byte",
+    );
+
+    let mut empty_deflate_dir = build_test_zip(&[("dir/", &[0x03, 0x00])]);
+    let (ed_cd, ed_lfh) = locate_test_zip_headers(&empty_deflate_dir, 0);
+    empty_deflate_dir[ed_lfh + 8..ed_lfh + 10].copy_from_slice(&8u16.to_le_bytes());
+    empty_deflate_dir[ed_lfh + 14..ed_lfh + 18].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_lfh + 22..ed_lfh + 26].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_cd + 10..ed_cd + 12].copy_from_slice(&8u16.to_le_bytes());
+    empty_deflate_dir[ed_cd + 16..ed_cd + 20].copy_from_slice(&0u32.to_le_bytes());
+    empty_deflate_dir[ed_cd + 24..ed_cd + 28].copy_from_slice(&0u32.to_le_bytes());
+    let ed_out = sb.join("empty-deflate-dir");
+    extract_zip_bytes(&empty_deflate_dir, &ed_out).unwrap();
+    assert!(ed_out.join("dir").is_dir());
+
     std::fs::remove_dir_all(&sb).ok();
 }
