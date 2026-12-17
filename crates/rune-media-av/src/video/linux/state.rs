@@ -617,6 +617,30 @@ pub(super) fn should_wake_on_video_frame(
     !undrawn && !had_queued_frame
 }
 
+/// Whether pausing should discard an unconsumed `latest_frame` (preserves seeks, held first frame, EOS).
+#[inline]
+pub(super) const fn should_drop_queued_frame_on_pause(
+    seeking: bool, has_pending_seek: bool, holding_first_frame: bool, eos: bool,
+) -> bool {
+    !seeking && !has_pending_seek && !holding_first_frame && !eos
+}
+
+/// Whether `AsyncDone` expects a preroll pull (snapshot before clearing `prerolling_unpark`).
+#[inline]
+pub(super) const fn should_finish_preroll_on_async_done(
+    ready: bool, prerolling_unpark: bool, seeking: bool, awaiting_cpu_replacement: bool,
+) -> bool {
+    !ready || prerolling_unpark || seeking || awaiting_cpu_replacement
+}
+
+/// Whether a newly unpacked live sample should be queued and eligible to wake the owner.
+#[inline]
+pub(super) const fn should_keep_live_video_frame(
+    want_playing: bool, seek_cleared: bool, seeking: bool,
+) -> bool {
+    want_playing || seek_cleared || seeking
+}
+
 /// Applies one batch of [`phases::Effect`]s to `host`, converting `SnapForStep` and `StepBy` into
 /// exact seeks (GStreamer `playbin3` steps frame-accurately via `GST_SEEK_FLAG_ACCURATE`).
 fn carry_effects(

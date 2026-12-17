@@ -12,7 +12,8 @@ use super::super::lifecycle::{
 use super::super::state::{
     FirstFrameHold, GST_SECOND, UNDRAWN_PAUSE, WorkerDrive, WorkerDriveInput, decide_worker_drive,
     is_start_seek, normalize_duration_ns, resolve_source_for_open, sanitize_time, secs_to_gst_ns,
-    should_wake_on_video_frame,
+    should_drop_queued_frame_on_pause, should_finish_preroll_on_async_done,
+    should_keep_live_video_frame, should_wake_on_video_frame,
 };
 use super::{GstPipeline, POLL_NS, SeekCmd, WorkerChannel};
 use crate::lock::lock;
@@ -185,6 +186,9 @@ impl WorkerRun {
                 }
             }
             BusEvent::AsyncDone => {
+                let expect_preroll = should_finish_preroll_on_async_done(
+                    self.ready, self.prerolling_unpark, self.seeking, self.awaiting_cpu_replacement,
+                );
                 self.has_audio =
                     !self.video_only && pipe.detect_has_audio(self.kind, self.stream_has_audio);
                 if self.prerolling_unpark {
@@ -204,7 +208,7 @@ impl WorkerRun {
                         return;
                     }
                 }
-                self.try_finish_preroll(pipe, ch, weak);
+                if expect_preroll { self.try_finish_preroll(pipe, ch, weak); }
             }
             BusEvent::Other => {}
         }
@@ -566,6 +570,8 @@ pub(super) fn run_worker(
             }
             WorkerDrive::ParkToNull => {
                 run.applied_gen = cmd_gen;
+                let stale = { let mut s = lock(&ch.state); s.first_frame_hold.clear(); s.latest_frame.take() };
+                drop(stale);
                 if let Some(mut p) = pipe.take() {
                     if let Some(pos_ns) = p.playbin().query_position_ns() {
                         run.parked_position = sanitize_time((pos_ns as f64) / (GST_SECOND as f64));
@@ -599,13 +605,15 @@ pub(super) fn run_worker(
                 }
                 run.applied_playing = false;
                 run.paused_since = Some(now);
-                {
+                let stale = {
                     let mut s = lock(&ch.state);
                     s.position = run.parked_position;
                     s.position_at = None;
                     s.undrawn_paused = undrawn;
                     s.undrawn_suppressed = undrawn;
-                }
+                    if !undrawn && should_drop_queued_frame_on_pause(s.seeking, s.pending_seek.is_some(), s.first_frame_hold.is_holding(), s.eos) { s.latest_frame.take() } else { None }
+                };
+                drop(stale);
                 continue;
             }
             WorkerDrive::WaitBeforePark { remaining, undrawn } => {
@@ -705,7 +713,8 @@ pub(super) fn run_worker(
             if let Some(sample) = sample {
                 match sample.unpack_frame(&p.import_formats, &p.dmabuf_lifecycle, &p.plane_pool) {
                     Ok(SampleUnpack::Frame { frame, caps, pts }) => {
-                        let caps_changed = run.video_caps != Some(caps);
+                        let prev_caps = run.video_caps;
+                        let caps_changed = prev_caps != Some(caps);
                         run.video_caps = Some(caps);
                         let seek_cleared = run.seeking;
                         run.seeking = false;
@@ -714,32 +723,26 @@ pub(super) fn run_worker(
                                 .query_position_ns()
                                 .map_or(0.0, |ns| (ns as f64) / (GST_SECOND as f64))
                         }));
-                        run.parked_position = pos;
                         let new_meta = caps_changed.then(|| run.build_meta(p));
                         let sample_now = rune_core::time::now();
-                        let should_wake = {
+                        let (kept, should_wake, to_drop) = {
                             let mut s = lock(&ch.state);
-                            let had_queued = s.latest_frame.is_some();
-                            let undrawn = sample_now.saturating_duration_since(s.last_pulled_at)
-                                > UNDRAWN_PAUSE;
-                            s.latest_frame = Some((frame, pos));
-                            s.position = pos;
-                            s.seeking = false;
-                            if s.first_frame_hold.on_frame_queued(sample_now) {
-                                s.position_at = None;
+                            if should_keep_live_video_frame(s.want_playing, seek_cleared, s.seeking) {
+                                let undrawn = sample_now.saturating_duration_since(s.last_pulled_at) > UNDRAWN_PAUSE;
+                                let displaced = s.latest_frame.replace((frame, pos)).map(|(f, _)| f);
+                                s.position = pos;
+                                s.seeking = false;
+                                s.position_at = (!s.first_frame_hold.on_frame_queued(sample_now)).then_some(sample_now);
+                                if let Some(meta) = new_meta {
+                                    s.meta = Some(meta);
+                                }
+                                (true, should_wake_on_video_frame(displaced.is_some(), undrawn, new_meta.is_some(), seek_cleared), displaced)
                             } else {
-                                s.position_at = Some(sample_now);
+                                (false, false, Some(frame))
                             }
-                            if let Some(meta) = new_meta {
-                                s.meta = Some(meta);
-                            }
-                            should_wake_on_video_frame(
-                                had_queued,
-                                undrawn,
-                                new_meta.is_some(),
-                                seek_cleared,
-                            )
                         };
+                        drop(to_drop);
+                        if kept { run.parked_position = pos; } else { run.video_caps = prev_caps; }
                         if should_wake {
                             wake_owner(&weak, kind);
                         }
