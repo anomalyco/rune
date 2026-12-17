@@ -1055,6 +1055,9 @@ pub(crate) fn system_material_windows_overlay_no_layered() -> bool {
 #[cold]
 #[inline(never)]
 fn system_material_windows_overlay_no_layered_cold() -> bool {
+    if WINDOWS_MATERIAL_BOOTSTRAP.get().is_none() {
+        crate::ensure_el_hooks();
+    }
     if let Some(boot) = WINDOWS_MATERIAL_BOOTSTRAP.get() {
         boot();
     }

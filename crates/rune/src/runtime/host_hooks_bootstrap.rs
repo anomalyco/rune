@@ -311,6 +311,10 @@ pub(crate) fn register_bootstraps() {
         crate::window::shell_hooks::register_bootstrap(
             crate::open_url::instance::ensure_window_shell_hooks,
         );
+        #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
+        crate::window::shell_hooks::register_windows_material_bootstrap(
+            crate::system_material::windows::ensure_windows_material_hooks,
+        );
         crate::overlay::runtime_hooks::shell_presenters::register_file_dialog_bootstrap(
             crate::file_dialog::Presenter::register_host,
         );

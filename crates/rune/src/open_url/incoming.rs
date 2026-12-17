@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use crate::app::{App, AppHandle};
 pub(crate) use crate::app::service::{ColdLaunchGuard, ColdLaunchInbox, Sink};
-pub(crate) use crate::app::shell_hooks::{OnOpenArgs, OnOpenFiles, OnOpenUrl};
+pub(crate) use crate::app::shell_hooks::{OnOpenFiles, OnOpenUrl};
 
 /// The platform's incoming-open handler.
 pub(crate) trait Glue {
