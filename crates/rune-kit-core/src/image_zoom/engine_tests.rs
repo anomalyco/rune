@@ -1,6 +1,13 @@
-use rune::{Key, KeyEvent, MagnifyEvent, Mods, Tx, WheelEvent};
+use rune::machine::Effects;
+use rune::{Drag, Key, KeyEvent, MagnifyEvent, Mods, Phase, Tx, WheelEvent};
 
 use super::ImageZoom;
+use super::gesture::{Effect, Event, Gesture, State, step};
+use super::glide::{Glide, Spring};
+use super::math::{
+    FIT_VIEW, ZoomBounds, ZoomView, clamp_axis, clamp_axis_biased, clamp_view, detail_scale, max_scale, pan_by,
+    wheel_zoom_factor, zoom_at,
+};
 
 #[test]
 fn image_zoom_public_engine_methods_cover_measure_zoom_actual_size_pan_and_clamping() {
@@ -326,4 +333,224 @@ fn image_zoom_pane_key_consumes_escape_only_when_zoomed() {
     assert!(z.pane_key(&KeyEvent { key: Key::Command('+'), mods: cmd }, &mut tx));
     assert!(z.pane_key(&KeyEvent { key: Key::Text("0".into()), mods: Mods::default() }, &mut tx));
     assert!(!z.zoomed());
+}
+
+fn make_drag(phase: Phase, x: f32, y: f32) -> Drag {
+    Drag {
+        phase,
+        x,
+        y,
+        w: 100.0,
+        h: 100.0,
+        start_x: x,
+        start_y: y,
+        dx: 0.0,
+        dy: 0.0,
+        data: 0.0,
+        data_xy: [0.0; 2],
+        data_rect: [0.0; 4],
+        clicks: 1,
+        cancelled: false,
+        escaped: false,
+        rtl: false,
+        touch: false,
+        window: [x, y],
+        screen: None,
+        edge: None,
+        press_mods: Mods::default(),
+        velocity: [0.0; 2],
+        time: 0.0,
+        frame_id: 0,
+        telemetry: Default::default(),
+    }
+}
+
+#[test]
+fn image_zoom_math_guards_non_finite_and_extreme_bounds() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.0, -2.0] {
+        assert_eq!(max_scale(bad), 1.0);
+        assert_eq!(detail_scale(bad), 2.0);
+    }
+    assert_eq!(max_scale(f32::MIN_POSITIVE), f32::MAX);
+    assert_eq!(max_scale(f32::from_bits(1)), f32::MAX);
+    assert_eq!(max_scale(16.0), 1.0);
+    assert!(detail_scale(f32::MIN_POSITIVE).is_finite() && detail_scale(f32::MIN_POSITIVE) > 1.0);
+    assert_eq!(detail_scale(f32::from_bits(1)), f32::MAX);
+    assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
+    assert!(wheel_zoom_factor(f32::INFINITY).is_finite() && wheel_zoom_factor(f32::NEG_INFINITY).is_finite());
+
+    let overflow_nan = clamp_axis(f32::NAN, 200.0, 100.0);
+    assert_eq!(overflow_nan, 0.0);
+    assert!(overflow_nan.is_sign_positive());
+    assert_eq!(clamp_axis_biased(f32::NAN, 50.0, 100.0, 12.0), 12.0);
+    assert_eq!(clamp_axis_biased(f32::NAN, 50.0, 100.0, 40.0), 25.0);
+    assert_eq!(clamp_axis_biased(f32::NAN, 50.0, 100.0, f32::NAN), 0.0);
+    assert_eq!(clamp_axis(-0.0, 200.0, 100.0).to_bits(), 0.0f32.to_bits());
+    assert!(clamp_axis(f32::INFINITY, f32::MAX, -f32::MAX).is_finite());
+    assert!(clamp_axis_biased(10.0, -f32::MAX, f32::MAX, f32::INFINITY).is_finite());
+    assert!(clamp_axis_biased(10.0, f32::NAN, f32::INFINITY, 5.0).is_finite());
+
+    let huge = ZoomBounds {
+        width: f32::MAX,
+        height: f32::MAX,
+        viewport_width: 100.0,
+        viewport_height: 100.0,
+        max_scale: f32::MAX,
+        fit_bias: [0.0, 0.0],
+    };
+    let clamped = clamp_view(ZoomView { scale: f32::MAX, x: f32::MAX, y: f32::NAN }, &huge);
+    assert!(clamped.scale.is_finite() && clamped.x.is_finite() && clamped.y == 0.0);
+    let panned = pan_by(ZoomView { scale: 2.0, x: f32::MAX, y: -f32::MAX }, [f32::MAX, -f32::MAX], &huge);
+    assert!(panned.x.is_finite() && panned.y.is_finite());
+    let zoomed = zoom_at(ZoomView { scale: 1.0, x: -f32::MAX, y: 0.0 }, f32::MAX, [f32::MAX, 0.0], &huge);
+    assert!(zoomed.scale.is_finite() && zoomed.x.is_finite() && zoomed.y.is_finite());
+
+    let normal = ZoomBounds {
+        width: 200.0,
+        height: 200.0,
+        viewport_width: 100.0,
+        viewport_height: 100.0,
+        max_scale: 8.0,
+        fit_bias: [0.0, 0.0],
+    };
+    assert_eq!(zoom_at(ZoomView { scale: 20.0, x: 0.0, y: 0.0 }, f32::NAN, [0.0, 0.0], &normal).scale, 8.0);
+    for bad_scale in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+        let v = zoom_at(ZoomView { scale: bad_scale, x: 10.0, y: -10.0 }, f32::NAN, [f32::NAN, f32::INFINITY], &normal);
+        assert_eq!(v.scale, 1.0);
+        assert!(v.x.is_finite() && v.y.is_finite());
+    }
+    let from_zero = zoom_at(ZoomView { scale: 0.0, x: 0.0, y: 0.0 }, 4.0, [20.0, -10.0], &normal);
+    assert_eq!(from_zero.scale, 4.0);
+    assert!(from_zero.x.is_finite() && from_zero.y.is_finite());
+    let inf_max = ZoomBounds { max_scale: f32::INFINITY, ..normal };
+    assert_eq!(zoom_at(FIT_VIEW, f32::INFINITY, [0.0, 0.0], &inf_max).scale, 1.0);
+    assert_eq!(pan_by(ZoomView { scale: 2.0, x: 10.0, y: 0.0 }, [f32::NAN, 0.0], &normal).x, 10.0);
+    assert_eq!(pan_by(ZoomView { scale: 2.0, x: f32::INFINITY, y: 0.0 }, [f32::NEG_INFINITY, 0.0], &normal).x, 0.0);
+}
+
+#[test]
+fn image_zoom_glide_and_poll_guard_non_finite_springs_and_clocks() {
+    assert_eq!(Spring::at(f64::NAN), Spring { value: 0.0, target: 0.0, velocity: 0.0 });
+    let mut g = Glide::snap(ZoomView { scale: f32::NAN, x: f32::INFINITY, y: f32::NEG_INFINITY });
+    assert_eq!(g.shown(), FIT_VIEW);
+    assert_eq!(g.goal(), FIT_VIEW);
+    g.set(ZoomView { scale: f32::INFINITY, x: f32::NAN, y: f32::INFINITY });
+    assert_eq!(g.goal(), FIT_VIEW);
+
+    let mut s = Spring { value: 1.0, target: 4.0, velocity: 2.0 };
+    for bad_dt in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 0.0] {
+        s.step(bad_dt, 0.0);
+        assert_eq!(s, Spring { value: 1.0, target: 4.0, velocity: 2.0 });
+    }
+    let mut poisoned = Spring { value: f64::NAN, target: 3.0, velocity: f64::INFINITY };
+    poisoned.step(0.0, 0.0);
+    assert_eq!(poisoned, Spring { value: 3.0, target: 3.0, velocity: 0.0 });
+    let mut poisoned_target = Spring { value: 1.0, target: f64::NAN, velocity: 0.0 };
+    poisoned_target.step(f64::NAN, 1.0);
+    assert_eq!(poisoned_target, Spring { value: 1.0, target: 1.0, velocity: 0.0 });
+
+    g.scale = Spring { value: f64::NAN, target: f64::INFINITY, velocity: f64::NAN };
+    g.x = Spring { value: f64::NEG_INFINITY, target: f64::NAN, velocity: f64::INFINITY };
+    g.y = Spring { value: 0.0, target: 0.0, velocity: f64::NAN };
+    g.clamp(&ZoomBounds {
+        width: -f32::MAX,
+        height: f32::MAX,
+        viewport_width: f32::NAN,
+        viewport_height: f32::MAX,
+        max_scale: f32::MAX,
+        fit_bias: [f32::INFINITY, f32::NAN],
+    });
+    assert!(g.shown().scale.is_finite() && g.shown().x.is_finite() && g.shown().y.is_finite());
+    assert!(g.goal().scale.is_finite() && g.goal().x.is_finite() && g.goal().y.is_finite());
+    assert!(g.scale.velocity == 0.0 && g.x.velocity == 0.0 && g.y.velocity == 0.0);
+
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.measure([800.0, 600.0], [1600.0, 1200.0], 56.0);
+    z.zoom_in(&mut tx);
+    assert!(z.gliding());
+    z.state = State::Gliding { gesture: Gesture::Idle, last: 1.0 };
+    let before = z.view();
+    for bad_now in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        tx.wakes.clear();
+        assert!(!z.poll(bad_now, &mut tx));
+        assert_eq!(z.state, State::Gliding { gesture: Gesture::Idle, last: 1.0 });
+        assert_eq!(z.view(), before);
+        assert!(tx.wakes.is_empty());
+    }
+
+    z.state = State::Gliding { gesture: Gesture::Idle, last: f64::NAN };
+    tx.wakes.clear();
+    assert!(z.poll(5.0, &mut tx));
+    assert_eq!(z.state, State::Gliding { gesture: Gesture::Idle, last: 5.0 });
+    assert_eq!(z.view(), before);
+
+    z.state = State::Gliding { gesture: Gesture::Idle, last: f64::NAN };
+    let gm = z.glide.get_mut();
+    gm.scale.value = f64::NAN;
+    gm.scale.target = 2.0;
+    gm.x = Spring { value: 0.0, target: 0.0, velocity: f64::NAN };
+    gm.y = Spring { value: 0.0, target: f64::INFINITY, velocity: 0.0 };
+    tx.wakes.clear();
+    assert!(z.poll(6.0, &mut tx));
+    assert!(!z.gliding());
+    assert!(tx.wakes.is_empty());
+    assert!(z.view().scale.is_finite() && z.offset().iter().all(|v| v.is_finite()));
+
+    z.fit_ratio.set(1.0);
+    z.glide.set(Glide::snap(ZoomView { scale: f32::MAX, x: 0.0, y: 0.0 }));
+    assert_eq!(z.level(), u32::MAX);
+    z.fit_ratio.set(f32::NAN);
+    assert_eq!(z.level(), 0);
+}
+
+#[test]
+fn image_zoom_gesture_and_press_ignore_non_finite_coords_and_release_cleanly() {
+    let mut st = State::default();
+    assert_eq!(
+        step(&mut st, Event::PointerDown { on_body: true, on_backdrop: false, zoomed: true, at: [f32::NAN, 10.0] }),
+        Effects::none()
+    );
+    assert_eq!(st, State::Still(Gesture::Idle));
+
+    assert_eq!(
+        step(&mut st, Event::PointerDown { on_body: true, on_backdrop: false, zoomed: true, at: [-f32::MAX, 0.0] }),
+        Effects::none()
+    );
+    assert_eq!(step(&mut st, Event::PointerMoved { at: [f32::INFINITY, 0.0] }), Effects::none());
+    assert_eq!(
+        step(&mut st, Event::PointerMoved { at: [f32::MAX, 0.0] }),
+        Effects::one(Effect::Pan([f32::MAX, 0.0]))
+    );
+    assert_eq!(step(&mut st, Event::GlideStart { now: f64::NAN }), Effects::one(Effect::Frames));
+    assert_eq!(st, State::Gliding { gesture: Gesture::Idle, last: 0.0 });
+
+    let mut z = ImageZoom::new();
+    let mut tx = Tx::default();
+    z.set_reduced_motion(true);
+    let (body, _) = z.measure([800.0, 600.0], [1600.0, 1200.0], 56.0);
+    let (cx, cy) = (body[2] * 0.5, body[3] * 0.5);
+    z.zoom_at(3.0, [cx, cy], &mut tx);
+
+    tx.live_only = false;
+    assert!(!z.press(&make_drag(Phase::Down, f32::NAN, cy), true, &mut tx));
+    assert!(tx.live_only && !z.dragging());
+
+    assert!(!z.press(&make_drag(Phase::Down, cx, cy), true, &mut tx));
+    assert!(z.dragging());
+    let off = z.offset();
+    tx.live_only = false;
+    assert!(!z.press(&make_drag(Phase::Move, cx, f32::INFINITY), true, &mut tx));
+    assert!(tx.live_only && z.dragging() && z.offset() == off);
+
+    let mut up = make_drag(Phase::Up, f32::NAN, cy);
+    up.clicks = 2;
+    assert!(!z.press(&up, true, &mut tx));
+    assert!(!z.dragging() && z.scale().is_finite() && z.offset().iter().all(|v| v.is_finite()));
+
+    assert!(!z.press(&make_drag(Phase::Down, cx, cy), true, &mut tx));
+    let mut cancel = make_drag(Phase::Up, f32::NEG_INFINITY, f32::NAN);
+    cancel.cancelled = true;
+    assert!(!z.press(&cancel, true, &mut tx));
+    assert!(!z.dragging());
 }

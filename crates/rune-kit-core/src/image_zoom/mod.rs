@@ -94,7 +94,7 @@ impl ImageZoom {
     pub fn view(&self) -> ZoomView { self.glide.get().shown() }
 
     /// The zoom as a percentage of the image's natural size, as the zoom bar shows it.
-    pub fn level(&self) -> u32 { (self.view().scale * self.fit_ratio.get().max(0.0) * 100.0).round() as u32 }
+    pub fn level(&self) -> u32 { math::level_percent(self.view().scale, self.fit_ratio.get()) }
 
     /// Whether the image shows above fit.
     pub fn zoomed(&self) -> bool { self.view().scale > 1.0 }
@@ -115,7 +115,9 @@ impl ImageZoom {
     /// same frame still flies or fades it out.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let State::Gliding { gesture, last } = self.state else { return false };
-        let moving = self.glide.get_mut().step(now - last);
+        if !now.is_finite() { return false; }
+        let dt = if last.is_finite() { (now - last).min(0.1) } else { 0.0 };
+        let moving = self.glide.get_mut().step(dt);
         self.sync_pan();
         self.state = State::Gliding { gesture, last: now };
         if moving {
@@ -465,6 +467,10 @@ impl ImageZoom {
         tx: &mut Tx,
     ) -> bool {
         let at = [d.x, d.y];
+        if matches!(d.phase, Phase::Down | Phase::Move) && !math::finite_point(at) {
+            tx.live_only();
+            return false;
+        }
         match d.phase {
             Phase::Down => {
                 tx.focus(focus_key, false);
@@ -483,9 +489,10 @@ impl ImageZoom {
             Phase::Up if d.cancelled() => { self.run(Event::PointerCancel, tx); }
             Phase::Up => {
                 self.run(Event::PointerUp, tx);
-                let on_backdrop = allow_backdrop_close && (!on_body || !self.hits_image(at));
+                let finite = math::finite_point(at);
+                let on_backdrop = finite && allow_backdrop_close && (!on_body || !self.hits_image(at));
                 if self.run(Event::Click { on_backdrop }, tx) { return true; }
-                if on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
+                if finite && on_body && d.clicks == 2 { self.detail(self.centred(at), tx); }
             }
         }
         if matches!(self.state, State::Still(Gesture::Panning { .. })) { tx.instant(); }
