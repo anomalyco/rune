@@ -95,8 +95,9 @@ jobs:
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
-      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
+      # opt-level="s" below matches macos-tests.yml, while codegen-units=32 shrinks per-CGU LLVM
+      # peak RSS. Warm dependencies under CARGO_BUILD_JOBS=2, then build and run the heavy test
+      # harnesses serially under CARGO_BUILD_JOBS=1 so large test crates cannot overlap in RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -112,15 +113,30 @@ jobs:
           shared-key: linux-shard-2-rune-core
           cache-on-failure: true
       # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
+      # Keep the four --config flags character-for-character identical across warmup and test run
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.opt-level="s"' \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (lavapipe)
-        run: >-
-          cargo nextest run --profile ci --no-fail-fast
-          --config 'profile.test.package.rune.opt-level="s"'
-          --config 'profile.test.package.rune.codegen-units=4'
-          --config 'profile.test.package.rune-runtime.opt-level="s"'
-          --config 'profile.test.package.rune-runtime.codegen-units=4'
-          -p rune-runtime -p rune
-          --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.opt-level="s"' \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            -p rune-runtime -p rune \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   linux-kit-and-web-apps:
     name: Linux — Shard 3 (kit-and-web-apps)
@@ -292,8 +308,9 @@ jobs:
     timeout-minutes: 120
     env:
       # At opt-level=0 with 16 codegen units, compiling `rune` test targets OOMs standard runners;
-      # opt-level="s" below matches macos-tests.yml, while CARGO_BUILD_JOBS=2 and codegen-units=4
-      # are stricter than macOS's 4 jobs and default codegen-units to stay within runner RAM.
+      # opt-level="s" below matches macos-tests.yml, while codegen-units=32 shrinks per-CGU LLVM
+      # peak RSS. Warm dependencies under CARGO_BUILD_JOBS=2, then build and run the heavy test
+      # harnesses serially under CARGO_BUILD_JOBS=1 so large test crates cannot overlap in RAM.
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -306,16 +323,30 @@ jobs:
           cache-on-failure: true
       # Pass --config because Cargo does not support env vars for [profile.<name>.package.<name>].
       # Use bash so single quotes preserve the inner TOML quotes around "s" identically to Linux/macOS.
+      # Keep the four --config flags character-for-character identical across warmup and test run
+      # so Cargo reuses `librune.rlib` without rebuilding it.
+      - name: Warm up Shard 2 dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --no-run \
+            --config 'profile.test.package.rune.opt-level="s"' \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            -p rune --test heap_trim_custom_alloc \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
       - name: Run unified rune unit, integration, and motion stability tests (WARP)
         shell: bash
-        run: >-
-          cargo nextest run --profile ci --no-fail-fast
-          --config 'profile.test.package.rune.opt-level="s"'
-          --config 'profile.test.package.rune.codegen-units=4'
-          --config 'profile.test.package.rune-runtime.opt-level="s"'
-          --config 'profile.test.package.rune-runtime.codegen-units=4'
-          -p rune-runtime -p rune
-          --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=1 cargo nextest run --profile ci --no-fail-fast \
+            --config 'profile.test.package.rune.opt-level="s"' \
+            --config 'profile.test.package.rune.codegen-units=32' \
+            --config 'profile.test.package.rune-runtime.opt-level="s"' \
+            --config 'profile.test.package.rune-runtime.codegen-units=32' \
+            -p rune-runtime -p rune \
+            --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters
 
   windows-kit-and-web-apps:
     name: Windows — Shard 3 (kit-and-web-apps)
