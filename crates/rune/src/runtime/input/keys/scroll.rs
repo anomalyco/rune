@@ -157,8 +157,11 @@ impl RuntimeCore {
         let stick = self.tree.nodes[i].scroll.is_some_and(|s| s.stick_bottom);
         self.cancel_glide_reveal_for(id);
         let Some((before, max, raw)) = self.scroll.scrolls.get_mut(&id).map(|st| {
-            st.fold_slack();
             let max = scroll_snap::clamp_max(st.max);
+            st.max = max;
+            if !st.offset.is_finite() { st.offset = 0.0; }
+            if !st.slack.height().is_finite() { st.slack = scroll_bottom::Slack::landed(st.slack.window); }
+            st.fold_slack();
             let cur = scroll_snap::clean_intended(st.offset, max);
             let target = to(cur, max, page);
             let raw = if target.is_finite() { target.clamp(0.0, max) } else { cur };

@@ -521,12 +521,19 @@ fn non_finite_wheel_inputs_and_bounds_are_ignored_and_sanitized() {
         st.max = bad_max;
         st.offset = f64::NAN;
         rt_n.core_mut().wheel_notch(50.0, 50.0, -10.0, Mods::default(), false, WheelStart::Unknown);
+        assert_eq!(scroll_offset(&rt_n, "vp").0, 0.0);
         match rt_n.scroll.scrolls[&id_n].mode {
             ScrollMode::Wheel { curve, .. } => assert_eq!(curve.target(), 0.0),
             ScrollMode::Rest(_) => {}
             _ => panic!("unexpected scroll mode after wheel_notch"),
         }
     }
+    let st = rt_n.scroll.scrolls.get_mut(&id_n).expect("state");
+    st.max = 600.0;
+    st.offset = f64::NAN;
+    rt_n.core_mut().wheel_notch(50.0, 50.0, -10.0, Mods::default(), false, WheelStart::Unknown);
+    assert!(scroll_offset(&rt_n, "vp").0.is_finite());
+    assert!(matches!(rt_n.scroll.scrolls[&id_n].mode, ScrollMode::Wheel { curve, .. } if curve.target().is_finite()));
 }
 
 #[test]

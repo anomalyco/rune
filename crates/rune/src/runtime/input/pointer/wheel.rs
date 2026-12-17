@@ -18,6 +18,16 @@ fn within(path: &str, scope: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+/// Sanitizes vertical bounds, offset, and slack before `ScrollState::fold_slack` clamps against `max`.
+fn fold_slack_sanitized(st: &mut ScrollState) -> f64 {
+    let max = scroll_snap::clamp_max(st.max);
+    st.max = max;
+    if !st.offset.is_finite() { st.offset = 0.0; }
+    if !st.slack.height().is_finite() { st.slack = scroll_bottom::Slack::landed(st.slack.window); }
+    st.fold_slack();
+    max
+}
+
 impl RuntimeCore {
     /// Whether node `i` is a live, reachable scroll viewport on the horizontal or vertical axis.
     pub(in crate::runtime) fn is_scroll_viewport(&self, i: usize, horizontal: bool) -> bool {
@@ -418,8 +428,7 @@ impl RuntimeCore {
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return; };
         let before_fold = st.offset;
-        st.fold_slack();
-        let max = scroll_snap::clamp_max(st.max);
+        let max = fold_slack_sanitized(st);
         let before = scroll_snap::clean_intended(st.offset, max);
         let next = before - f64::from(dy);
         st.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
@@ -688,19 +697,13 @@ impl RuntimeCore {
         // as Chromium measures it.
         let scale = f64::from(self.env.scale);
         let curve_cfg = self.scroll.wheel_curve();
-        let Some(st) = self.scroll.scrolls.get_mut(&id) else {
-            self.wheel_input_begins();
-            return;
-        };
-        st.fold_slack();
+        let Some(st) = self.scroll.scrolls.get_mut(&id) else { self.wheel_input_begins(); return; };
+        let max = fold_slack_sanitized(st);
         let easing = st.mode.wheel().is_some();
-        let mut curve = st
-            .mode
-            .wheel()
-            .unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
+        let mut curve = st.mode.wheel().unwrap_or_else(|| scroll_wheel::WheelEase::still(st.offset, curve_cfg));
         curve.follow(st.offset);
-        let max = scroll_snap::clamp_max(st.max);
         let base = scroll_snap::clean_intended(curve.target(), max);
+        if !st.offset.is_finite() { st.offset = base; }
         let next = base - f64::from(dy);
         let raw_to = if next.is_finite() { next.clamp(0.0, max) } else { base };
         let to = self.tree.node_index.get(&id).copied().map_or(raw_to, |vi| {
@@ -755,7 +758,7 @@ impl RuntimeCore {
         self.interrupt_scroll_coast(Some((id, false)));
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.clear_fling_axis(1);
-            st.fold_slack();
+            let _ = fold_slack_sanitized(st);
         } else {
             return;
         }

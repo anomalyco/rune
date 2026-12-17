@@ -594,7 +594,17 @@ fn autoscroll_guards_non_finite_coords_dt_speed_and_bounds() {
         st.max = bad_max;
         st.x.offset = 10.0;
         st.offset = 10.0;
+        assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (100.0, 100.0)));
+        assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (-100.0, -100.0)));
         let _ = rt.core_mut().autoscroll_by((Some(id), Some(id)), (10.0, 10.0));
         assert_eq!((scroll_x(&rt, "vp").0, scroll_y(&rt, "vp").0), (0.0, 0.0));
     }
+
+    let st = rt.scroll.scrolls.get_mut(&id).expect("state");
+    st.x.max = 200.0;
+    st.max = 200.0;
+    st.x.offset = f64::NAN;
+    st.offset = f64::INFINITY;
+    assert!(!rt.core().autoscroll_has_room((Some(id), Some(id)), (-100.0, -100.0)));
+    assert!(rt.core().autoscroll_has_room((Some(id), Some(id)), (100.0, 100.0)));
 }

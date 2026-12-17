@@ -425,10 +425,13 @@ impl RuntimeCore {
                 st.moved();
                 st.x.offset != before_raw
             } else {
-                st.fold_slack();
                 let max = super::snap::clamp_max(st.max);
+                st.max = max;
                 let before_raw = st.offset;
-                let before = super::snap::clean_intended(before_raw, max);
+                if !st.offset.is_finite() { st.offset = 0.0; }
+                if !st.slack.height().is_finite() { st.slack = super::bottom::Slack::landed(st.slack.window); }
+                st.fold_slack();
+                let before = super::snap::clean_intended(st.offset, max);
                 let next = before + by;
                 st.offset = if next.is_finite() { next.clamp(0.0, max) } else { before };
                 st.moved();

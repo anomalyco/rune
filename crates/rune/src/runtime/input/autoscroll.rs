@@ -375,14 +375,18 @@ impl RuntimeCore {
             v.0 != 0.0
                 && self.scroll.scrolls.get(&id).is_some_and(|st| {
                     // Positive `v.0` points right: viewport moves right (content moves left).
+                    let max = scroll_snap::clamp_max(st.x.max);
+                    let offset = if st.x.offset.is_finite() { st.x.offset } else { 0.0 };
                     let dx = st.x.toward(-f64::from(v.0));
-                    st.x.max > 0.0 && ((dx < 0.0 && st.x.offset > 0.0) || (dx > 0.0 && st.x.offset < st.x.max))
+                    max > 0.0 && ((dx < 0.0 && offset > 0.0) || (dx > 0.0 && offset < max))
                 })
         });
         let y_room = views.1.is_some_and(|id| {
             v.1 != 0.0
                 && self.scroll.scrolls.get(&id).is_some_and(|st| {
-                    st.max > 0.0 && ((v.1 < 0.0 && st.offset > 0.0) || (v.1 > 0.0 && st.offset < st.max))
+                    let max = scroll_snap::clamp_max(st.max);
+                    let offset = if st.offset.is_finite() { st.offset } else { 0.0 };
+                    max > 0.0 && ((v.1 < 0.0 && offset > 0.0) || (v.1 > 0.0 && offset < max))
                 })
         });
         x_room || y_room
