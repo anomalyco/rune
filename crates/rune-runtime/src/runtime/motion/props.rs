@@ -127,6 +127,29 @@ use super::*;
     Prop::custom(92, PropClass::Shape),
     Prop::custom(93, PropClass::Shape),
 ];
+/// Whether `prop_id` can move, resize, or rescale an element's drawn bounds.
+#[inline]
+#[doc(hidden)] pub fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
+    use rune_motion::prop;
+    prop_id == prop::FRAME.id
+        || prop_id == prop::OFFSET.id
+        || prop_id == prop::SCALE.id
+        || prop_id == prop::SCROLL.id
+        || prop_id == prop::PRESENCE.id
+        || prop_id == prop::TRAVEL.id
+        || prop_id == P_PRESS_SCALE.id
+        || prop_id == P_PRESS_SCALE_Y.id
+        || prop_id == P_HOVER_SCALE.id
+        || prop_id == P_GROUP_SCALE.id
+        || prop_id == P_PRESS_OX.id
+        || prop_id == P_PRESS_OY.id
+        || prop_id == P_SCALE.id
+        || prop_id == P_W_FRAC.id
+        || prop_id == P_H_FRAC.id
+        || prop_id == P_LIVE_W.id
+        || prop_id == P_LIVE_H.id
+}
+
 /// Whether a shadow colour or geometry spring, icon turn/progress, linked pose, conic angle, or dash phase is moving node `id`.
 #[doc(hidden)] pub fn paint_pose_springing(store: &rune_motion::AnimationStore, id: NodeId) -> bool {
     store.is_animating(id, P_ICON_TURN)

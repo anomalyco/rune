@@ -6,10 +6,7 @@ use rune_json::Value;
 use super::{A11yMirror, FrameStamp, RuntimeCore, schedule};
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
-use crate::runtime::{
-    AnimSource, P_GROUP_SCALE, P_H_FRAC, P_HOVER_SCALE, P_LIVE_H, P_LIVE_W, P_PRESS_OX, P_PRESS_OY,
-    P_PRESS_SCALE, P_PRESS_SCALE_Y, P_SCALE, P_W_FRAC,
-};
+use crate::runtime::AnimSource;
 
 /// While spatial motion runs (a sheet sliding in, a panel opening, a growth stack expanding, a
 /// spatial loop, or a live spatial binding), how often the mirror follows what's drawn. Its boxes
@@ -26,28 +23,7 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Whether `prop_id` can move, resize, or rescale an element's drawn bounds.
-#[inline]
-#[doc(hidden)] pub fn is_spatial_prop(prop_id: rune_motion::PropId) -> bool {
-    use rune_motion::prop;
-    prop_id == prop::FRAME.id
-        || prop_id == prop::OFFSET.id
-        || prop_id == prop::SCALE.id
-        || prop_id == prop::SCROLL.id
-        || prop_id == prop::PRESENCE.id
-        || prop_id == prop::TRAVEL.id
-        || prop_id == P_PRESS_SCALE.id
-        || prop_id == P_PRESS_SCALE_Y.id
-        || prop_id == P_HOVER_SCALE.id
-        || prop_id == P_GROUP_SCALE.id
-        || prop_id == P_PRESS_OX.id
-        || prop_id == P_PRESS_OY.id
-        || prop_id == P_SCALE.id
-        || prop_id == P_W_FRAC.id
-        || prop_id == P_H_FRAC.id
-        || prop_id == P_LIVE_W.id
-        || prop_id == P_LIVE_H.id
-}
+#[doc(hidden)] pub use crate::runtime::motion::props::is_spatial_prop;
 
 /// O(1) stamp covering every input that can affect `copy_text()` (selection revision, commits,
 /// live text/layout, scene geometry/exits, viewport, zoom, and scroll positions).
@@ -518,7 +494,22 @@ impl WebA11ySyncHelpers for RuntimeCore {
         } else {
             #[cfg(any(test, feature = "test-helpers"))] { mirror.last_refresh_scanned = 0; }
         }
-        if self.scene.store().touched().any(|(_, p)| is_spatial_prop(p)) {
+        let store = self.scene.store();
+        let cur_seq = store.touch_seq();
+        let had_touched = store.touched().any(|(_, p)| is_spatial_prop(p));
+        let had_logged = mirror.built && {
+            let since = mirror.spatial_touch_seq;
+            let saw = since != cur_seq && match store.touches_since(since) {
+                Some((a, b)) => a.iter().chain(b).any(|&(_, p)| is_spatial_prop(p)),
+                None => true,
+            };
+            if !saw && mirror.tree_cache.last_touch_seq == since {
+                mirror.tree_cache.last_touch_seq = cur_seq;
+            }
+            mirror.spatial_touch_seq = cur_seq;
+            saw
+        };
+        if had_touched || had_logged {
             mirror.spatial_rev = mirror.spatial_rev.wrapping_add(1);
         }
     }
@@ -650,9 +641,17 @@ impl WebA11ySyncHelpers for RuntimeCore {
         let zoom = self.zoom().to_bits();
         // Follow spatial motion while it runs (MOVING_EVERY) AND once more when it settles
         // (`moving != mirror.moving`), plus any direct zero-spring spatial property write.
+        let store = self.scene.store();
+        let since = mirror.spatial_touch_seq;
+        let deferred_spatial = since != store.touch_seq()
+            && match store.touches_since(since) {
+                Some((a, b)) => a.iter().chain(b).any(|&(_, p)| is_spatial_prop(p)),
+                None => true,
+            };
         let follow = moving != mirror.moving
             || (moving && self.clock - mirror.built_at >= MOVING_EVERY)
-            || mirror.built_spatial_rev != mirror.spatial_rev;
+            || mirror.built_spatial_rev != mirror.spatial_rev
+            || deferred_spatial;
         let root_dir = self.web_a11y_root_dir();
         let root_lang = self.web_a11y_root_lang();
         let focused = self.kbd.focus.path().unwrap_or_default();
@@ -723,6 +722,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
         mirror.focused_idx = self.focused_index();
         mirror.built = true;
         self.sync_web_a11y_cache_with(&mut mirror.tree_cache, Some((pd, lsd)));
+        mirror.spatial_touch_seq = mirror.tree_cache.last_touch_seq;
     }
 }
 

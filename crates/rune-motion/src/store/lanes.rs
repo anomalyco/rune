@@ -258,6 +258,8 @@ impl AnimationStore {
         }
         self.t_slot[t] = NONE;
         self.t_meta[t].flags &= !META_REFLOW;
+        let m = self.t_meta[t];
+        self.record_touch(m.node, m.prop, m.class);
     }
 
     pub(super) fn push_pending(&mut self, l: usize, mut ev: Pending) {

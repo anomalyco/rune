@@ -16,7 +16,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::carry::Carry;
 use crate::curve::{Anim, Blend, Curve, Decay};
 use crate::layer::{Kind, Layer};
-use crate::props::{NodeId, Prop, PropClass, PropId};
+use crate::props::{NodeId, Prop, PropClass, PropId, prop};
 use crate::spring::Spring;
 use crate::value::{Animatable, MAX_LANES, lanes};
 
@@ -31,6 +31,22 @@ mod typed;
 use self::tracks::Mode;
 
 const NONE: u32 = u32::MAX;
+const TOUCH_LOG_CAP: usize = 256;
+const _: () = assert!(TOUCH_LOG_CAP.is_power_of_two());
+
+#[inline]
+fn is_default_spatial_touch(prop_id: PropId, class: PropClass) -> bool {
+    matches!(
+        class,
+        PropClass::Spatial
+            | PropClass::Scale
+            | PropClass::Gesture
+            | PropClass::Presence
+            | PropClass::Shape
+    ) && prop_id != prop::RADIUS.id
+        && prop_id != prop::MASK.id
+        && prop_id != prop::PRESENCE_OPACITY.id
+}
 
 /// A generational handle to one track.
 ///
@@ -234,6 +250,12 @@ pub struct AnimationStore {
     /// where these are read, and freeing a track never scans them.
     touched: Vec<TrackId>,
     set_touched: Vec<TrackId>,
+    /// Monotonic count of deactivated/settled and ticked-`set` touches appended to `touch_log`.
+    touch_seq: u64,
+    /// Lazily allocated bounded ring (power-of-two `TOUCH_LOG_CAP`) preserving `(NodeId, PropId)`
+    /// across ticks after `touched` is cleared, without unbounded growth when no reader attaches.
+    touch_log: Vec<(NodeId, PropId)>,
+    touch_filter: Option<fn(PropId) -> bool>,
     /// Tracks started or retargeted since the last tick, and between the two before (`started`).
     starts: Vec<TrackId>,
     ticked_starts: Vec<TrackId>,
@@ -287,6 +309,9 @@ impl AnimationStore {
             active: Vec::new(),
             touched: Vec::new(),
             set_touched: Vec::new(),
+            touch_seq: 0,
+            touch_log: Vec::new(),
+            touch_filter: None,
             starts: Vec::new(),
             ticked_starts: Vec::new(),
             extra: Vec::new(),
@@ -396,14 +421,49 @@ impl AnimationStore {
     // ------------------------------------------------------------------------------------------
     // The frame
 
+    /// Overrides the predicate deciding which deactivated/settled and ticked-`set` tracks enter the
+    /// bounded touch ring ([`Self::touch_seq`] / [`Self::touches_since`]). By default only
+    /// bounds-affecting property classes are recorded (excluding `Opacity`, `Blur`, `Color`,
+    /// `Rotation`, `Other`, `RADIUS`, `MASK`, and `PRESENCE_OPACITY`).
+    #[inline]
+    pub fn set_touch_log_filter(&mut self, filter: fn(PropId) -> bool) {
+        self.touch_filter = Some(filter);
+    }
+
+    #[inline]
+    fn record_touch(&mut self, node: NodeId, prop_id: PropId, class: PropClass) {
+        let keep = match self.touch_filter {
+            Some(f) => f(prop_id),
+            None => is_default_spatial_touch(prop_id, class),
+        };
+        if !keep {
+            return;
+        }
+        let idx = (self.touch_seq as usize) & (TOUCH_LOG_CAP - 1);
+        if self.touch_log.len() < TOUCH_LOG_CAP {
+            self.touch_log.push((node, prop_id));
+        } else {
+            self.touch_log[idx] = (node, prop_id);
+        }
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+    }
+
     /// Samples every active track at `now()`, applies due delayed animations, settles finished
     /// tracks. Allocation-free once buffers have grown to the working-set size.
     pub fn tick(&mut self) {
         self.events.begin();
         self.touched.clear();
-        let meta = &self.t_meta;
-        let live = |id: &&TrackId| meta.get(id.index as usize).is_some_and(|m| m.is_alive() && m.generation == id.generation);
-        self.touched.extend(self.set_touched.iter().filter(live));
+        for i in 0..self.set_touched.len() {
+            let id = self.set_touched[i];
+            if let Some(m) = self.t_meta.get(id.index as usize)
+                && m.is_alive()
+                && m.generation == id.generation
+            {
+                let (node, prop_id, class) = (m.node, m.prop, m.class);
+                self.touched.push(id);
+                self.record_touch(node, prop_id, class);
+            }
+        }
         self.set_touched.clear();
         std::mem::swap(&mut self.starts, &mut self.ticked_starts);
         self.starts.clear();

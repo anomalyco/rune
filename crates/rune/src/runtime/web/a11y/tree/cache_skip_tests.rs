@@ -722,3 +722,204 @@ fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_co
     assert_stamp(&mut rt, &mut mirror, "has_portal", |r, _| r.core_mut().tree.has_portal = true);
     assert_stamp(&mut rt, &mut mirror, "focused_idx", |_, m| m.focused_idx = Some(usize::MAX));
 }
+
+#[test]
+fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
+    struct State { count: usize, rev: u64, dx: f32, bumped: bool }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..s.count {
+            let bump = s.bumped && i == 50;
+            let rev = if bump { s.rev + 1 } else { s.rev };
+            let dx = if bump { 24.0 } else { s.dx };
+            list = list.child(memo(format!("m-{i}"), rev, move || {
+                text(format!("Block {i}"))
+                    .w_full()
+                    .h(20.0)
+                    .offset(dx, 0.0)
+                    .offset_motion(rune_motion::Spring::new(0.2, 0.0))
+            }));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let x_of_50 = |mirror: &A11yMirror| -> f32 {
+        mirror
+            .tree_cache
+            .items()
+            .iter()
+            .find(|ci| ci.item.text == "Block 50")
+            .expect("Block 50")
+            .item
+            .rect[0]
+    };
+
+    let mut rt = Runtime::new(
+        State { count: 300, rev: 0, dx: 12.0, bumped: false },
+        view,
+        (440.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    // Animate all 300 siblings from x=12 to x=0 so every sibling (and ancestor chain) is
+    // promoted into Scene's active tier, then run until every track settles.
+    rt.update(|s, _| { s.dx = 0.0; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    for _ in 0..200 {
+        if !rt.frame(0.05) { break; }
+    }
+    rt.frame(1.0 / 60.0);
+
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "settled-base").is_some());
+    let path_50 = mirror
+        .tree_cache
+        .items()
+        .iter()
+        .find(|ci| ci.item.text == "Block 50")
+        .expect("Block 50")
+        .item
+        .path
+        .clone();
+    let id_50 = rt.core().tree.nodes.iter().find(|n| n.path.as_str() == path_50).expect("node 50").id;
+    assert!(!rt.core().scene.is_all_resting(), "promoted nodes stay in the active tier");
+    assert!(!rt.core().scene.is_resting(id_50), "tier check stays false for settled active node");
+    assert!(rt.core().scene.is_pose_settled(id_50), "settled active node must be pose-settled");
+
+    // Appending 1 tail block skips all 300 settled active siblings in O(dirty).
+    rt.update(|s, _| s.count += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "append-1").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert_eq!(ws.items_cloned, 0, "append-1: {ws:?}");
+    assert_eq!(ws.items_rebuilt, 1, "append-1: {ws:?}");
+    assert!(ws.probe_steps <= 48 && ws.nodes_visited < 16 && ws.pose_steps < 16 && ws.geom_hashes < 16, "append-1: {ws:?}");
+    assert!(ws.items_reused >= 300, "append-1: {ws:?}");
+
+    // Starting a new offset animation on a previously settled active sibling invalidates it
+    // (including on a subsequent zero-commit mid-flight frame).
+    rt.update(|s, _| s.bumped = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().scene.is_pose_settled(id_50), "mid-flight sibling must not be pose-settled");
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-mid-1");
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-mid-2");
+    let mid_x = x_of_50(&mirror);
+    assert!(mid_x > 0.0 && mid_x < 24.0, "mid-flight sibling offset must advance: {mid_x}");
+    let ws_mid = mirror.tree_cache.last_stats();
+    assert!(ws_mid.items_reused >= 299, "unrelated settled siblings should stay reused: {ws_mid:?}");
+
+    // Once settled at the new static non-zero offset, tail appends skip cleanly again.
+    for _ in 0..200 {
+        if !rt.frame(0.05) { break; }
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().scene.is_pose_settled(id_50), "re-settled sibling must be pose-settled");
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "bump-settled");
+    assert!((x_of_50(&mirror) - 24.0).abs() <= 0.01, "settled offset mismatch: {}", x_of_50(&mirror));
+
+    rt.update(|s, _| s.count += 1);
+    rt.frame(1.0 / 60.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "append-2").is_some());
+    let ws2 = mirror.tree_cache.last_stats();
+    assert_eq!(ws2.items_rebuilt, 1, "append-2: {ws2:?}");
+    assert!(ws2.probe_steps <= 48 && ws2.pose_steps < 16 && ws2.items_reused >= 301, "append-2: {ws2:?}");
+}
+
+#[test]
+fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror() {
+    struct State { count: usize, rev: u64, dx: f32, target_40: Option<(u64, f32)> }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut list = col().key("list").w_full();
+        for i in 0..s.count {
+            let (rev, dx) = if i == 40 && let Some(t) = s.target_40 { t } else { (s.rev, s.dx) };
+            list = list.child(memo(format!("m-{i}"), rev, move || {
+                text(format!("Item {i}"))
+                    .w_full()
+                    .h(20.0)
+                    .offset(dx, 0.0)
+                    .offset_motion(rune_motion::Spring::new(0.2, 0.0))
+            }));
+        }
+        col().w_full().h_full().child(
+            col().key("pane").w_full().h_full().scroll(ScrollSpec { stick_bottom: false }).child(list),
+        )
+    }
+    let settle = |rt: &mut Runtime<State>| {
+        for _ in 0..200 {
+            if !rt.frame(0.05) { break; }
+        }
+        // Extra idle frame clears `AnimationStore::touched` before the deferred mirror flush.
+        rt.frame(1.0 / 60.0);
+    };
+    let x_of_40 = |mirror: &A11yMirror| -> f32 {
+        mirror.tree_cache.items().iter().find(|ci| ci.item.text == "Item 40").expect("Item 40").item.rect[0]
+    };
+
+    let mut rt = Runtime::new(
+        State { count: 200, rev: 0, dx: 8.0, target_40: None },
+        view,
+        (440.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| { s.dx = 0.0; s.rev = 1; });
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+
+    let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-base").is_some());
+    let path_40 = mirror.tree_cache.items().iter().find(|ci| ci.item.text == "Item 40").unwrap().item.path.clone();
+    let id_40 = rt.core().tree.nodes.iter().find(|n| n.path.as_str() == path_40).expect("node 40").id;
+
+    // 1. Offset animation starts, settles, and clears `touched` entirely between mirror flushes.
+    rt.update(|s, _| s.target_40 = Some((2, 24.0)));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    assert!(rt.core().scene.is_pose_settled(id_40));
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-settled-24").is_some());
+    assert!((x_of_40(&mirror) - 24.0).abs() <= 0.01, "expected x=24, got {}", x_of_40(&mirror));
+
+    // 2. Return animation observed mid-flight, settled + idle tick, then followed by a scroll-only frame.
+    rt.update(|s, _| s.target_40 = Some((3, 0.0)));
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "def-mid-back");
+    rt.frame(1.0 / 60.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "def-mid-back-2");
+    let mid_x = x_of_40(&mirror);
+    assert!(mid_x > 0.0 && mid_x < 24.0, "expected mid-flight x in (0,24), got {mid_x}");
+    settle(&mut rt);
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 120.0); false });
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-settle-then-scroll").is_some());
+    assert!(x_of_40(&mirror).abs() <= 0.01, "scroll-only path kept stale mid-flight x={}", x_of_40(&mirror));
+
+    // Once consumed, a subsequent scroll-only frame resumes the O(1) Stage 1 fast path.
+    rt.update_if(|_, tx| { tx.scroll_to_instant("pane", 0.0, 180.0); false });
+    rt.frame(0.0);
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-scroll-fast").is_some());
+    let ws = mirror.tree_cache.last_stats();
+    assert!(ws.nodes_visited == 0 && ws.geom_hashes == 0 && ws.items_reused >= 200, "scroll-fast: {ws:?}");
+
+    // 3. Zero-commit direct scene animation starting and settling between flushes still triggers sync,
+    //    and 300+ non-spatial (opacity / paint-only dash phase) settlements cannot overflow the ring
+    //    or force an O(n) `all_spatial_dirty` walk.
+    rt.core_mut().scene.animate(id_40, rune_motion::prop::OFFSET, rune_motion::Vec2::new(16.0, 0.0), rune_motion::Spring::new(0.2, 0.0));
+    rt.frame(1.0 / 60.0);
+    settle(&mut rt);
+    let seq_before_visual = rt.core().scene.store().touch_seq();
+    {
+        let store = rt.core_mut().scene.store_mut();
+        for k in 0..300u64 {
+            store.set(rune_motion::NodeId(900_000 + k), rune_motion::prop::OPACITY, 0.5);
+            store.set(rune_motion::NodeId(950_000 + k), rune_runtime::runtime::motion::props::P_DASH_PHASE, k as f32);
+        }
+    }
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().touch_seq(), seq_before_visual, "non-spatial touches must not advance ring");
+    assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-direct-zero-commit").is_some());
+    assert!((x_of_40(&mirror) - 16.0).abs() <= 0.01, "expected x=16, got {}", x_of_40(&mirror));
+    let ws_def = mirror.tree_cache.last_stats();
+    assert!(ws_def.items_reused >= 199 && ws_def.nodes_visited < 16, "non-spatial touches forced O(n) walk: {ws_def:?}");
+}

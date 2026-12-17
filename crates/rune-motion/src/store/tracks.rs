@@ -1,5 +1,5 @@
 //! Which tracks moved in the last tick, and which are set to move.
-use super::{AnimationStore, TrackId};
+use super::{AnimationStore, TOUCH_LOG_CAP, TrackId};
 use crate::props::{NodeId, PropId};
 
 /// What a track is doing at this frame's time. The one place a hold is decided, so the tick,
@@ -78,6 +78,41 @@ impl AnimationStore {
 }
 
 impl AnimationStore {
+    /// Monotonic count of filtered (spatial by default) deactivated/settled and ticked-`set`
+    /// touches appended to the bounded touch ring. Pass back to [`Self::touches_since`].
+    #[inline]
+    pub fn touch_seq(&self) -> u64 {
+        self.touch_seq
+    }
+
+    /// Returns `Some((head, tail))` covering every `(NodeId, PropId)` that settled, deactivated,
+    /// or was directly `set` and ticked since `since`, or `None` if more than the ring capacity
+    /// elapsed (callers should treat all tracked state as dirty). Allocation-free.
+    #[inline]
+    pub fn touches_since(&self, since: u64) -> Option<(&[(NodeId, PropId)], &[(NodeId, PropId)])> {
+        let count = self.touch_seq.wrapping_sub(since);
+        if count == 0 {
+            return Some((&[], &[]));
+        }
+        if count > TOUCH_LOG_CAP as u64 {
+            return None;
+        }
+        let len = count as usize;
+        let cap = self.touch_log.len();
+        let start = (since as usize) & (TOUCH_LOG_CAP - 1);
+        if len > cap || start >= cap {
+            return None;
+        }
+        if start + len <= cap {
+            Some((&self.touch_log[start..start + len], &[]))
+        } else if cap == TOUCH_LOG_CAP {
+            let first = cap - start;
+            Some((&self.touch_log[start..], &self.touch_log[..len - first]))
+        } else {
+            None
+        }
+    }
+
     /// Tracks sampled (or `set`) in the last tick: what changed on screen.
     pub fn touched(&self) -> impl Iterator<Item = (NodeId, PropId)> + '_ {
         self.touched_tracks().map(|(_, node, prop)| (node, prop))

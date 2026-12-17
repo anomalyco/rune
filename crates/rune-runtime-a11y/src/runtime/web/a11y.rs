@@ -81,6 +81,7 @@ struct FrameStamp {
     /// `live_offset`, `live_rect`, `live_scale`) is touched.
     spatial_rev: u64,
     built_spatial_rev: u64,
+    spatial_touch_seq: u64,
     /// Scroll/commit stamp observed on the previous frame (`web_a11y_frame_event`).
     last_frame: Option<FrameStamp>,
     /// Whether motion ran at the last build, and when (clock seconds) it was.

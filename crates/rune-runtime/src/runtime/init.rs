@@ -24,6 +24,7 @@ impl RuntimeCore {
         }
         let mut scene = Scene::new();
         scene.set_pixel_scale(env.scale);
+        scene.store_mut().set_touch_log_filter(crate::runtime::motion::props::is_spatial_prop);
         let host = window_requests::HostState::new(viewport, &env);
         let mut edit = caret::TextInputState::new();
         if scratch {
