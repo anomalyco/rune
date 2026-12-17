@@ -181,11 +181,25 @@ impl Layers {
         self.has_targets() || !self.spare.is_empty()
     }
 
+    /// Whether any shader-backed layer effect pipeline cache has been materialized on `self`.
+    #[inline]
+    pub(crate) fn has_shader_effect_pipelines(&self) -> bool {
+        self.affine.is_some()
+            || self.mask.is_some()
+            || self.cutout.is_some()
+            || self.motion_blur.is_some()
+            || self.scroll_fade_blur.pipelines.is_some()
+            || self.drop_shadow.pipelines.is_some()
+            || self.blur_atlas.pipelines.is_some()
+    }
+
     /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
     /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
     #[inline]
     pub fn drop_effect_shader_modules(&mut self) {
-        if let Some(h) = hooks::get() {
+        if self.has_shader_effect_pipelines()
+            && let Some(h) = hooks::get()
+        {
             (h.drop_effect_shader_modules)(self);
         }
     }
@@ -846,9 +860,17 @@ impl LayersFxExt for crate::Renderer {
         let pipeline = pipeline.unwrap_or_else(|| {
             self.cached_uber_pipeline(device, format, "vs", Blend::SourceOver)
         });
-        self.layers.fx.layers_or_init().pipelines.push((format, pipeline));
-        hooks::ensure_shader_layer_formats(self, device, format);
-        self.ensure_blend_modes_for_format(device, format);
+        let (has_shader_fx, has_blend_modes) = {
+            let fx = self.layers.fx.layers_or_init();
+            fx.pipelines.push((format, pipeline));
+            (fx.has_shader_effect_pipelines(), !fx.blend_pipelines.is_empty())
+        };
+        if has_shader_fx {
+            hooks::ensure_shader_layer_formats(self, device, format);
+        }
+        if has_blend_modes {
+            self.ensure_blend_modes_for_format(device, format);
+        }
     }
 
     /// Total Gaussian blur render passes encoded by the current frame's prepared layers

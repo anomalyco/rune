@@ -259,9 +259,10 @@ impl Tx {
         })
     }
 
-    /// Whether `self` carries only instant vertical `scroll_offsets` requests with no other
-    /// `frame_work` items (allowing in-certificate programmatic `Tx::scroll_to_y` to route
-    /// through `PoseOnly` without forcing a full commit).
+    /// Whether `self` carries only instant vertical `scroll_offsets` requests (plus any
+    /// co-queued `after_presented` callbacks, which `try_route_pending_pose_scroll` latches into
+    /// the host presentation queue) with no other `frame_work` items, allowing in-certificate
+    /// programmatic `Tx::scroll_to_y` to route through `PoseOnly` without forcing a full commit.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn is_only_instant_vertical_scroll_offsets(&self) -> bool {
         let Some(cold) = self.cold() else { return false };
@@ -286,7 +287,6 @@ impl Tx {
             && cold.subtree_captures.is_empty()
             && cold.haptics.is_empty()
             && cold.frame_captures.is_empty()
-            && cold.after_presented.is_empty()
             && cold.select.is_none()
             && cold.touch_handle_ops.is_empty()
             && cold.field_menu_resolution.is_none()

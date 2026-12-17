@@ -215,7 +215,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         if self.paint.has_active_retained_layers() {
             return self.route_wheel_to_retained_pose(viewport_id, new_offset, Vec2::ZERO, moved);
         }
-        if !self.tree.has_retained_layer
+        if (!self.tree.has_retained_layer || self.auto_pose_viewport() == Some(viewport_id))
             && let Some(&vi) = self.tree.node_index.get(&viewport_id)
             && self.is_auto_pose_virtual_viewport(vi)
         {
