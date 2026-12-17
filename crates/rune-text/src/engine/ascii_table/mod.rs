@@ -548,8 +548,3 @@ pub(in crate::engine) fn reserve_ascii_edit_headroom<T>(vec: &mut Vec<T>, additi
     let extra = ascii_edit_headroom_extra(vec.capacity(), needed, core::mem::size_of::<T>());
     vec.reserve_exact(needed.saturating_add(extra).saturating_sub(vec.len()));
 }
-
-#[allow(dead_code)]
-fn _gid_from_u16(g: GlyphId16) -> GlyphId {
-    GlyphId::from(g)
-}
