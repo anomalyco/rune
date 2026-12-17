@@ -309,7 +309,7 @@ impl EffectWarmWebFxExt for crate::Renderer {
 
     /// Returns the optional effect pipelines to warm asynchronously on browser WebGPU.
     fn web_async_prewarm_effects(&self) -> PrewarmEffects {
-        resolve_web_prewarm_effects(self.effect_warm.wanted, false)
+        resolve_web_prewarm_effects(self.effect_warm.effective_wanted(), false)
     }
 }
 

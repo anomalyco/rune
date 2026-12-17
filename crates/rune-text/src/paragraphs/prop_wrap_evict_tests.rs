@@ -193,11 +193,7 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
                         assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{label}: visual lines");
                         assert_eq!(pl.width.to_bits(), drained.width.to_bits(), "{label}: width 0-ULP");
                         assert_eq!(pl.full_width.to_bits(), drained.full_width.to_bits(), "{label}: full_width 0-ULP");
-                        if exact_y {
-                            assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{label}: height 0-ULP");
-                        } else {
-                            assert!((pl.height - drained.height).abs() <= 1e-2, "{label}: height");
-                        }
+                        assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{label}: height 0-ULP");
 
                         let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
                         let mut saw_soft_wrap = false;

@@ -51,7 +51,7 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
     #[doc(hidden)] pub fire_edge_scroll: fn(&mut RuntimeCore),
     #[doc(hidden)] pub paint_selectable_text: fn(
         &mut RuntimeCore,
-        &mut paint::content::TextLeaf,
+        &mut paint::state::TextLeaf,
         &[(usize, usize, usize)],
         &[(usize, usize, usize)],
     ),
@@ -158,13 +158,25 @@ fn perform_selection_edit_action_impl(
 }
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+fn paint_selectable_text_dispatch(
+    core: &mut RuntimeCore,
+    leaf: &mut paint::state::TextLeaf,
+    sel_ranges: &[(usize, usize, usize)],
+    mark_ranges: &[(usize, usize, usize)],
+) {
+    (super::paint::selection_paint().paint_selectable_text)(core, leaf, sel_ranges, mark_ranges);
+}
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[cold]
 #[inline(never)]
 fn register_selection_cold() {
     rune_core::render_used::mark_layer_isolation();
     crate::runtime::host_hooks::register_clipboard();
     crate::runtime::host_hooks::register_popup_menu();
-    let sp = super::paint::selection_paint();
+    // Warm the companion table before publishing `SELECTION_HOOK` when its bootstrap is already
+    // installed; dispatch through a wrapper so late registration replaces fallback pointers.
+    let _ = super::paint::selection_paint();
     SELECTION_HOOK.register(SelectionHooks {
         open_image_menu_at: RuntimeCore::open_image_menu_at_impl,
         selection_menu: RuntimeCore::selection_menu_impl,
@@ -178,7 +190,7 @@ fn register_selection_cold() {
         selection_drag: RuntimeCore::selection_drag_impl,
         edge_scroll_moved: RuntimeCore::edge_scroll_moved_impl,
         fire_edge_scroll: RuntimeCore::fire_edge_scroll_impl,
-        paint_selectable_text: sp.paint_selectable_text,
+        paint_selectable_text: paint_selectable_text_dispatch,
         apply_frozen_in_flatten: selectable::freeze::apply_frozen_in_flatten,
         apply_frozen_offscreen: selectable::freeze::apply_frozen_offscreen,
         apply_select_request: RuntimeCore::apply_select_request_impl,
@@ -460,7 +472,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn paint_selectable_text(
         &mut self,
-        leaf: &mut paint::content::TextLeaf,
+        leaf: &mut paint::state::TextLeaf,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {

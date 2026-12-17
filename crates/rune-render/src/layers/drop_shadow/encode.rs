@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::gpu::{ActiveDropShadow, CompositeBindRef, sync_busy};
 use super::{MAX_DROP_SHADOWS, checked_viewport};
-use crate::layers::Target;
+use crate::layers::{LayersFxSlotExt as _, Target};
 use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
 use crate::BlendMode;
@@ -61,10 +61,13 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
         target: &Target,
         recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
     ) {
-        let Some(active) = self.layers.drop_shadow.get(layer_index) else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
             return;
         };
-        let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
+        let Some(active) = fx.drop_shadow.get(layer_index) else {
+            return;
+        };
+        let Some(pipes) = fx.drop_shadow.pipelines.as_ref() else {
             return;
         };
         let blur_gen = pipes.blur_slab_gen;
@@ -73,14 +76,14 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
         if !active.blur_jobs.is_empty()
             && let (Some(blur_pipeline), Some(work)) = (
                 pipes.blur_pipeline.as_ref(),
-                self.layers.drop_shadow.work_r8.as_ref(),
+                fx.drop_shadow.work_r8.as_ref(),
             )
             && let Some((_, work_bind)) = work.bind.as_ref().filter(|(g, _)| *g == blur_gen)
         {
             let work_size = [work.texture.width(), work.texture.height()];
             let mut wrote_work = false;
             for job in &active.blur_jobs {
-                let Some(entry) = self.layers.drop_shadow.cache.get(job.cache_idx) else { continue };
+                let Some(entry) = fx.drop_shadow.cache.get(job.cache_idx) else { continue };
                 let Some(work_vp) = checked_viewport(job.used, work_size) else { continue };
                 let entry_tex = entry.view.texture();
                 let Some(entry_vp) = checked_viewport(job.used, [entry_tex.width(), entry_tex.height()]) else {
@@ -97,7 +100,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
                     Self::run_alpha_blur_pass(encoder, blur_pipeline, &entry.view, work_bind, off1, entry_vp);
                     wrote_work = true;
                     #[cfg(any(test, feature = "test-hooks"))]
-                    self.layers.drop_shadow.blur_passes_encoded.fetch_add(2, Ordering::Relaxed);
+                    fx.drop_shadow.blur_passes_encoded.fetch_add(2, Ordering::Relaxed);
                 } else {
                     let Some((_, out_bind)) = entry.out_bind.as_ref().filter(|(g, _)| *g == blur_gen) else {
                         continue;
@@ -115,7 +118,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
                     Self::run_alpha_blur_pass(encoder, blur_pipeline, &entry.view, work_bind, off2, entry_vp);
                     wrote_work = true;
                     #[cfg(any(test, feature = "test-hooks"))]
-                    self.layers.drop_shadow.blur_passes_encoded.fetch_add(3, Ordering::Relaxed);
+                    fx.drop_shadow.blur_passes_encoded.fetch_add(3, Ordering::Relaxed);
                 }
                 let seq = self.layers.encode_tracker.alloc_seq();
                 entry.encode_sync.on_record(seq);
@@ -136,7 +139,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
             && let Some(acc_vp) = checked_viewport(accum.used, [accum.texture.width(), accum.texture.height()])
             && let (Some(comp_pipeline), Some(quad)) = (
                 pipes.get_composite(self.layer_format(), BlendMode::Normal),
-                self.layers.slabs.quad_slice(target.slab_slot.index()),
+                fx.slabs.quad_slice(target.slab_slot.index()),
             )
         {
             for batch in &accum.batches {
@@ -201,11 +204,12 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
         written_cache: &[usize],
         wrote_accum: bool,
     ) {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
         let mut seen = [0usize; MAX_DROP_SHADOWS];
         let mut seen_len = 0usize;
         let mut register = |ci: usize| {
             if written_cache.contains(&ci) || seen[..seen_len].contains(&ci) { return; }
-            if let Some(entry) = self.layers.drop_shadow.cache.get(ci) {
+            if let Some(entry) = fx.drop_shadow.cache.get(ci) {
                 if seen_len < seen.len() { seen[seen_len] = ci; seen_len += 1; }
                 self.layers.encode_tracker.record_reader(encoder, Arc::clone(&entry.encode_sync));
             }
@@ -226,7 +230,8 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
 
     fn drop_shadow_encoder_tracked(&self, layer_index: usize) -> bool {
         if self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0 { return true; }
-        let ds = &self.layers.drop_shadow;
+        let Some(fx) = self.layers.fx.layers_ref() else { return true };
+        let ds = &fx.drop_shadow;
         let Some(active) = ds.get(layer_index) else { return true };
         match &active.comp_bind {
             CompositeBindRef::Zero => false,
@@ -240,7 +245,8 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
     }
 
     fn mark_borrowed_drop_shadow_read(&self, layer_index: usize) {
-        let ds = &self.layers.drop_shadow;
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        let ds = &fx.drop_shadow;
         let Some(active) = ds.get(layer_index) else { return };
         ds.borrowed_read_pending.store(true, Ordering::Release);
         match &active.comp_bind {
@@ -295,7 +301,11 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
         group0_bind: &rune_gpu::BindGroup,
         layer_index: usize,
     ) -> bool {
-        let Some(pipes) = self.layers.drop_shadow.pipelines.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            debug_assert!(false, "prepared drop shadow composite cache");
+            return false;
+        };
+        let Some(pipes) = fx.drop_shadow.pipelines.as_ref() else {
             debug_assert!(false, "prepared drop shadow composite cache");
             return false;
         };
@@ -303,7 +313,7 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
             debug_assert!(false, "prepared drop shadow composite pipeline");
             return false;
         };
-        let Some(active) = self.layers.drop_shadow.get(layer_index) else {
+        let Some(active) = fx.drop_shadow.get(layer_index) else {
             return false;
         };
         let Some(comp_off) = pipes.comp_offset_checked(active.comp_uniform_idx) else {
@@ -318,9 +328,7 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
                 b
             }
             CompositeBindRef::Single(ci) => {
-                let Some((_, b)) = self
-                    .layers
-                    .drop_shadow
+                let Some((_, b)) = fx.drop_shadow
                     .cache
                     .get(*ci)
                     .and_then(|e| e.single_composite_bind.as_ref())
@@ -332,7 +340,7 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
             }
             CompositeBindRef::Multi { bind, .. } => bind,
         };
-        let Some(quad) = self.layers.slabs.quad_slice(target.slab_slot.index()) else {
+        let Some(quad) = fx.slabs.quad_slice(target.slab_slot.index()) else {
             return false;
         };
         pass.set_pipeline(pipeline);

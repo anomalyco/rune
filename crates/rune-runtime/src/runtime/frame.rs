@@ -1,6 +1,5 @@
 //! Frame loop, clocks, wake deadlines, request latching and motion/paint-order stepping.
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod drain;
 #[doc(hidden)] pub mod hidden;
@@ -193,7 +192,7 @@ impl RuntimeCore {
             || self.commit.relayout
             || self.mounts_pending()
             || !self.frame.queue.is_empty()
-            || self.paint.fast().is_some_and(|fast| fast.image_resume_pending)
+            || hooks::paint::image_resume_pending(&self.paint)
     }
 
     /// Whether layout callbacks, a drawn-rect live write, or a pending commit/relayout are
@@ -304,8 +303,7 @@ impl RuntimeCore {
     /// Invalidates retained text/paint caches alongside commit dirty state so a mid-frame or
     /// post-paint glyph atlas eviction rebuilds fresh glyph quads on the next frame.
     #[doc(hidden)] pub fn invalidate_rendered_text(&mut self) {
-        if let Some(keep) = self.paint.keep.get_mut() { keep.cycles.bump_paint(); keep.invalidate(); }
-        if let Some(fast) = self.paint.fast_mut() { fast.invalidate_idle(); }
+        hooks::paint::invalidate_keep_and_idle(&mut self.paint, true);
         self.invalidate();
     }
 
@@ -483,7 +481,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn fast_path_paint_keep_snapshot(&self) -> crate::frame::stage::PaintKeepFastPathSnapshot {
-        self.paint.keep.get().map_or_else(Default::default, |keep| keep.stats)
+        hooks::paint::paint_keep_stats(&self.paint)
             .with_producer(self.host.companion.runtime_id())
     }
 
@@ -501,7 +499,7 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_exec_path(&self) -> crate::frame::stage::FrameExecPath {
-        self.paint.keep.get().map_or_else(Default::default, |keep| keep.frame_exec_path)
+        hooks::paint::last_frame_exec_path(&self.paint)
     }
 
     /// Number of paint passes (`build()`) executed by the latest runtime frame step (`0` on idle
@@ -509,13 +507,13 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), not(target_arch = "wasm32"))), allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn last_frame_paint_passes(&self) -> u8 {
-        self.paint.keep.get().map_or(0, |keep| keep.frame_paint_passes)
+        hooks::paint::last_frame_paint_passes(&self.paint)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn keep_track_reasons(&self) -> bool {
-        self.paint.keep.get().is_some_and(|keep| keep.track_reasons)
+        hooks::paint::keep_track_reasons(&self.paint)
     }
 
     /// Brackets `FrameStage::Poll` around the initial app `poll()` pass.
@@ -604,32 +602,14 @@ impl RuntimeCore {
         paint_hits: u32,
         paint_misses: u32,
     ) {
-        let Some(k) = (if paint_hits != 0 || paint_misses != 0 { Some(self.paint.keep.or_insert()) } else { self.paint.keep.get_mut() }) else { return; };
-        let passes = k.frame_paint_passes;
-        let hits = u64::from(paint_hits);
-        let misses = u64::from(paint_misses);
-        let unshifted = if passes == 0 {
-            hits
-        } else {
-            k.frame_unshifted_hits.min(hits)
-        };
-        let shifted = hits.saturating_sub(unshifted);
-        k.stats.hits = k.stats.hits.saturating_add(hits);
-        k.stats.unshifted_hits = k.stats.unshifted_hits.saturating_add(unshifted);
-        k.stats.shifted_hits = k.stats.shifted_hits.saturating_add(shifted);
-        k.stats.misses = k.stats.misses.saturating_add(misses);
-        if passes > 0 {
-            k.stats.frames_built = k.stats.frames_built.saturating_add(1);
-            if k.frame_exec_path == crate::frame::stage::FrameExecPath::Unknown {
-                k.frame_exec_path = if retained_spliced && !view_committed {
-                    crate::frame::stage::FrameExecPath::RetainedSplice
-                } else if committed {
-                    crate::frame::stage::FrameExecPath::Commit
-                } else {
-                    crate::frame::stage::FrameExecPath::PaintKeep
-                };
-            }
-        }
+        hooks::paint::finish_frame_telemetry(
+            &mut self.paint,
+            committed,
+            retained_spliced,
+            view_committed,
+            paint_hits,
+            paint_misses,
+        );
     }
 
     /// Carries out a deferred `Tx::cancel_pointer` once its calling handler or poll has

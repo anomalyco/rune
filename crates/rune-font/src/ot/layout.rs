@@ -6,6 +6,7 @@ use crate::be::{
     u16_at, u32_at,
 };
 use crate::error::FontError;
+use crate::ot::digest::NO_DIGEST;
 use crate::ot::features::{RangedPlan, TAG_LTRA, TAG_LTRM};
 use crate::ot::gdef::{Gdef, GlyphClass};
 use crate::ot::normalize::legacy_script_tag;
@@ -54,10 +55,12 @@ pub(crate) struct GlyphInfo {
     pub attach_chain: i32,
 }
 
-/// Active lookup index, feature value, optional per-glyph mask (`0` = global), and execution stage.
+/// Active lookup index, feature value, optional per-glyph mask (`0` = global), execution stage,
+/// and optional index into [`crate::ShapePlan`]'s precomputed first-glyph digest table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LookupEntry {
     pub index: u16,
+    pub digest: u16,
     pub value: u32,
     pub only_rtlm: bool,
     pub mask: u32,
@@ -313,6 +316,7 @@ impl<'a> LayoutTable<'a> {
                     {
                         out.push(LookupEntry {
                             index: li,
+                            digest: NO_DIGEST,
                             value,
                             only_rtlm: tag == tags::RTLM,
                             mask: 0,

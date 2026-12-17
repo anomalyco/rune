@@ -8,15 +8,35 @@ use std::ops::{Deref, DerefMut};
 use crate::runtime::RuntimeCore;
 use crate::runtime::paint::cache_layer::AnotherFrame;
 
-/// Snapshot of everything a nested paint pass (`prepare_subtree_capture`, an in-app drag
-/// preview) can append to: the emissive outputs, their presence flags, and the per-node scratch
-/// vectors indexed by node. Create one with [`RuntimeCore::carry_paint`] before the nested walk;
-/// dropping it puts the live frame's paint state back exactly, including on an early return. The
-/// guard borrows the core for the whole pass and derefs to it, so every write the nested walk makes
-/// goes through the same `&mut RuntimeCore`; it also turns the native-material modes off for the
-/// duration so an isolated pass never asks the shell to show material views.
+struct SavedKeep {
+    recording: bool,
+    dot_cycles_len: usize,
+    node_unquantized_tri: bool,
+    cycles: crate::runtime::paint::keep::cycle::CyclePaint,
+}
+
+struct SavedFast {
+    had_painted_loop: bool,
+    node_unshiftable_shape: bool,
+    retained_unquantized_tri: bool,
+    retained_unshiftable_shape: bool,
+    had_unkeepable_image: bool,
+    pending_shape_slot: Option<crate::runtime::paint::content::shape_patch::PendingShapeSlot>,
+}
+
+/// Snapshot of everything a nested paint pass (`prepare_subtree_capture`, `paint_at_scale`, or an
+/// in-app drag preview) can append to: the emissive outputs, their presence flags, the per-node
+/// scratch vectors indexed by node, and live `PaintKeep` / `CyclePaint` tracking. Create one with
+/// [`RuntimeCore::carry_paint`] before the nested walk; dropping it puts the live frame's paint
+/// state back exactly, including on an early return. The guard borrows the core for the whole pass
+/// and derefs to it, so every write the nested walk makes goes through the same `&mut RuntimeCore`;
+/// it also turns the native-material modes and `PaintKeep::recording` off for the duration so an
+/// isolated pass never asks the shell to show material views or records foreign instance indices.
 #[doc(hidden)] pub struct PaintCarry<'a> {
     core: &'a mut RuntimeCore,
+    saved_keep: Option<SavedKeep>,
+    saved_fast: Option<SavedFast>,
+    raw_loop_wake: Option<(f64, f64)>,
     native_materials: bool,
     native_dot_cycles: bool,
     wayland_blur_materials: bool,
@@ -138,9 +158,42 @@ impl Drop for PaintCarry<'_> {
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
         paint.unturned_drawn = std::mem::take(&mut self.unturned_drawn);
         paint.self_origin_delta = std::mem::take(&mut self.self_origin_delta);
+        if let Some(saved) = self.saved_keep.take() {
+            let k = paint.keep.or_insert();
+            k.recording = saved.recording;
+            k.dot_cycles.truncate(saved.dot_cycles_len);
+            k.node_unquantized_tri = saved.node_unquantized_tri;
+            k.cycles = saved.cycles;
+        } else if let Some(k) = paint.keep.get_mut() {
+            k.recording = false;
+            k.dot_cycles.clear();
+            k.node_unquantized_tri = false;
+            k.cycles = Default::default();
+        }
+        if !self.keep_live_instances {
+            if let Some(saved) = self.saved_fast.take() {
+                let f = paint.fast.or_insert();
+                f.had_painted_loop = saved.had_painted_loop;
+                f.node_unshiftable_shape = saved.node_unshiftable_shape;
+                f.retained_unquantized_tri = saved.retained_unquantized_tri;
+                f.retained_unshiftable_shape = saved.retained_unshiftable_shape;
+                f.had_unkeepable_image = saved.had_unkeepable_image;
+                f.pending_shape_slot = saved.pending_shape_slot;
+            } else if let Some(f) = paint.fast.get_mut() {
+                f.had_painted_loop = false;
+                f.node_unshiftable_shape = false;
+                f.retained_unquantized_tri = false;
+                f.retained_unshiftable_shape = false;
+                f.had_unkeepable_image = false;
+                f.pending_shape_slot = None;
+            }
+        }
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { paint.pixel_probes = std::mem::take(&mut self.pixel_probes); }
         paint.open_sfb_exempt = std::mem::take(&mut self.open_sfb_exempt);
+        if !self.keep_live_instances {
+            self.core.motion.set_raw_loop_wake(self.raw_loop_wake);
+        }
     }
 }
 
@@ -154,7 +207,37 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
     /// (`false`), so all of that comes back with the live frame's own.
     #[inline]
     fn carry_paint(&mut self, keep_live_instances: bool) -> PaintCarry<'_> {
+        // Isolate `PaintKeep` and `CyclePaint` unconditionally so scaled/subtree walks and
+        // post-`keep_end` drag previews never append foreign instance indices into
+        // `keep.dot_cycles`, mutate `keep.recs`, or clobber `keep.cycles` (leaving `keep.recs`
+        // intact for `subtree_end_fast` reads).
+        let saved_keep = self.paint.keep.get_mut().map(|k| SavedKeep {
+            recording: std::mem::replace(&mut k.recording, false),
+            dot_cycles_len: k.dot_cycles.len(),
+            node_unquantized_tri: std::mem::replace(&mut k.node_unquantized_tri, false),
+            cycles: std::mem::take(&mut k.cycles),
+        });
+        let saved_fast = if keep_live_instances {
+            None
+        } else {
+            self.paint.fast.get_mut().map(|f| SavedFast {
+                had_painted_loop: f.had_painted_loop,
+                node_unshiftable_shape: f.node_unshiftable_shape,
+                retained_unquantized_tri: f.retained_unquantized_tri,
+                retained_unshiftable_shape: f.retained_unshiftable_shape,
+                had_unkeepable_image: f.had_unkeepable_image,
+                pending_shape_slot: f.pending_shape_slot.take(),
+            })
+        };
+        let raw_loop_wake = if keep_live_instances {
+            None
+        } else {
+            self.motion.raw_loop_wake()
+        };
         PaintCarry {
+            saved_keep,
+            saved_fast,
+            raw_loop_wake,
             native_materials: std::mem::replace(&mut self.paint.native_materials, false),
             native_dot_cycles: std::mem::replace(&mut self.paint.native_dot_cycles, false),
             wayland_blur_materials: std::mem::replace(&mut self.paint.wayland_blur_materials, false),

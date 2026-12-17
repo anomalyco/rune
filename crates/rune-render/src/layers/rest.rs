@@ -17,26 +17,25 @@ const RETAINED_TRIM_GRACE_FRAMES: u64 = 4;
 
 impl Layers {
     /// Kept textures get the budget left after this frame's visible caches (and at most `MAX_RETAINED_TARGETS`).
-    pub fn trim_retained(&mut self, active_bytes: u64) {
-        self.trim_retained_with_count(active_bytes, 0);
+    pub fn trim_retained(&mut self, active_bytes: u64, cache_budget: u64) {
+        self.trim_retained_with_count(active_bytes, 0, cache_budget);
     }
 
     /// Keeps `t` for a later layer of its size, within `limit`; targets larger than `limit`
     /// drop directly without evicting smaller warm spares, then the least recently used go.
-    pub fn park(&mut self, mut t: Target, limit: u64) {
+    pub fn park(&mut self, mut t: Target, limit: u64, max_targets: usize) {
         if Renderer::target_bytes(&t) > limit {
             return;
         }
         self.slabs.reset_slot(t.slab_slot.index());
         t.recycle();
         self.spare.push(t);
-        self.trim_spare(limit);
+        self.trim_spare(limit, max_targets);
     }
 
-    pub(crate) fn trim_spare_impl(&mut self, limit: u64) {
+    pub(crate) fn trim_spare_impl(&mut self, limit: u64, max_targets: usize) {
         self.spare.retain(|t| Renderer::target_bytes(t) <= limit);
         let mut bytes: u64 = self.spare.iter().map(Renderer::target_bytes).sum();
-        let max_targets = self.spare_policy.max_targets;
         while bytes > limit || self.spare.len() > max_targets {
             let oldest = self
                 .spare
@@ -62,8 +61,6 @@ impl Layers {
         self.release_blur_pool();
         self.spare.clear();
         self.slabs.clear();
-        self.hazards.clear();
-        self.top_scopes = Vec::new();
         self.plan_guard = None;
         self.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -89,7 +86,9 @@ impl LayersRestFxExt for crate::Renderer {
     fn set_cache_budget(&mut self, bytes: u64) {
         self.layers.budget_sync = BudgetSync::Explicit;
         self.layers.cache_budget = bytes;
-        self.layers.trim_retained(0);
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.trim_retained(0, bytes);
+        }
     }
 
     /// Current `El::cache` texture memory budget in bytes.
@@ -104,28 +103,30 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     fn drop_layer_pipelines_impl(&mut self, targets: bool) {
-        self.layers.pipelines.clear();
-        self.layers.blend_pipelines.clear();
-        self.layers.affine = None;
-        self.layers.mask = None;
-        self.layers.cutout = None;
-        self.layers.motion_blur = None;
-        self.layers.scroll_fade_blur.pipelines = None;
-        self.layers.drop_shadow.pipelines = None;
-        self.layers.blur_atlas.pipelines = None;
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.pipelines.clear();
+            fx.blend_pipelines.clear();
+            fx.affine = None;
+            fx.mask = None;
+            fx.cutout = None;
+            fx.motion_blur = None;
+            fx.scroll_fade_blur.pipelines = None;
+            fx.drop_shadow.pipelines = None;
+            fx.blur_atlas.pipelines = None;
+            if targets {
+                fx.targets.clear();
+                fx.retained.clear();
+                fx.tiled.clear();
+                fx.scroll_fade_blur.release_targets();
+                fx.drop_shadow.release_targets();
+                fx.blur_atlas.release_targets();
+                fx.release_blur_pool();
+                fx.spare.clear();
+                fx.slabs.clear();
+            }
+        }
         if self.breakers.blur_atlas.working() {
             self.breakers.blur_atlas = breaker::Health::Untried;
-        }
-        if targets {
-            self.layers.targets.clear();
-            self.layers.retained.clear();
-            self.layers.tiled.clear();
-            self.layers.scroll_fade_blur.release_targets();
-            self.layers.drop_shadow.release_targets();
-            self.layers.blur_atlas.release_targets();
-            self.layers.release_blur_pool();
-            self.layers.spare.clear();
-            self.layers.slabs.clear();
         }
         self.sync_layers_and_staging_gauges();
     }
@@ -135,26 +136,30 @@ impl LayersRestFxExt for crate::Renderer {
     /// during warm-up cannot poison the GPU cache with an empty texture.
     #[cfg(any(target_os = "linux", target_os = "windows", any(test, feature = "test-hooks")))]
     fn clear_layer_cache_tags(&mut self) {
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained) {
+        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
+        let policy = self.layers.spare_policy;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        for t in fx.targets.iter_mut().flatten().chain(&mut fx.retained) {
             t.cache = None;
             t.invalidate_render_reuse();
         }
-        self.layers.forget_descriptors();
-        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
-        self.layers
-            .clear_tiled_cache_tags(self.layers.spare_policy.max_bytes_for_bpp(bpp));
+        fx.forget_descriptors();
+        fx.clear_tiled_cache_tags(policy.max_bytes_for_bpp(bpp), policy.max_targets);
     }
 
     fn drop_layer_blur_impl(&mut self) {
-        self.layers.blur = None;
-        self.layers.blur_atlas.clear_all();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.blur = None;
+            fx.blur_atlas.clear_all();
+            fx.release_blur_pool();
+            for t in fx.targets.iter_mut().flatten().chain(&mut fx.retained).chain(&mut fx.spare) {
+                t.blur = None;
+            }
+        }
         if self.breakers.blur_atlas.working() {
             self.breakers.blur_atlas = breaker::Health::Untried;
-        }
-        self.layers.release_blur_pool();
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
-        {
-            t.blur = None;
         }
     }
 
@@ -194,24 +199,39 @@ impl LayersRestFxExt for crate::Renderer {
             let (n, bytes) = ts.fold((0, 0), |(n, b), x| (n + 1, b + x));
             format!("{name} {n} {bytes}\n")
         };
-        let l = &self.layers;
+        let layer_lines = if let Some(l) = self.layers.fx.layers_ref() {
+            [
+                pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
+                pool(
+                    "layer-cache-live",
+                    &mut l
+                        .targets
+                        .iter()
+                        .flatten()
+                        .filter(|t| t.cache.is_some())
+                        .chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target)))
+                        .map(Self::target_bytes),
+                ),
+                pool(
+                    "layer-retained",
+                    &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes),
+                ),
+                pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
+            ]
+        } else {
+            [
+                "layer-live 0 0\n".into(),
+                "layer-cache-live 0 0\n".into(),
+                "layer-retained 0 0\n".into(),
+                "layer-spare 0 0\n".into(),
+            ]
+        };
+        let [live_s, cache_live_s, retained_s, spare_s] = layer_lines;
         let out = [
-            pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
-            pool(
-                "layer-cache-live",
-                &mut l
-                    .targets
-                    .iter()
-                    .flatten()
-                    .filter(|t| t.cache.is_some())
-                    .chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target)))
-                    .map(Self::target_bytes),
-            ),
-            pool(
-                "layer-retained",
-                &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes),
-            ),
-            pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
+            live_s,
+            cache_live_s,
+            retained_s,
+            spare_s,
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
             pool(
                 "glyph-atlas",
@@ -351,7 +371,7 @@ impl LayersRestFxExt for crate::Renderer {
             }
             let keep = bd.retention.step(pass::BackdropRetentionEvent::Unused) == pass::BackdropRetentionEffect::Keep;
             if !keep && let Some(b) = blur.as_mut() {
-                backdrop_blur::hooks::unbind_backdrop(b, bd.format);
+                b.unbind_backdrop(bd.format);
             }
             keep
         });
@@ -443,16 +463,18 @@ impl LayersRestFxExt for crate::Renderer {
         if let Some(h) = super::hooks::get() {
             (h.trim_unused_layers_post)(self, bpp, trimmed_unfocused);
         }
-        self.layers.forget_descriptors();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.forget_descriptors();
+        }
         if !self.backdrop_used {
             self.backdrops.clear();
             if let Some(blur) = &mut self.backdrop_blur {
-                backdrop_blur::hooks::give_back(blur);
+                blur.give_back();
             }
         } else {
             self.drop_inactive_backdrops();
         }
-        if self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle) {
+        if self.backdrop_blur.as_deref().is_some_and(crate::layers_core::BackdropBlurBackend::is_idle) {
             drop(self.backdrop_blur.take());
         }
         self.shrink_idle_text_textures();
@@ -461,10 +483,7 @@ impl LayersRestFxExt for crate::Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let startup_settled = self.pinned.is_some()
             && !self.pinned_building.is_building()
-            && matches!(
-                self.effect_warm.state,
-                crate::effect_warm::State::Ready(_) | crate::effect_warm::State::Consumed
-            );
+            && self.effect_warm.is_settled_for_trim();
         #[cfg(target_arch = "wasm32")]
         let startup_settled = true;
         if startup_settled && let Some(cache) = self.shader_cache_for_trim() {
@@ -503,25 +522,26 @@ impl LayersRestFxExt for crate::Renderer {
     /// Test-only: number of spare layer targets currently parked for reuse.
     #[cfg(any(test, feature = "test-hooks"))]
     fn spare_layers(&self) -> usize {
-        self.layers.spare.len()
+        self.layers.fx.layers_ref().map_or(0, |fx| fx.spare.len())
     }
 
     fn sync_resident_caches(&self, out: &mut std::collections::HashMap<u64, u64>) {
         if !out.is_empty() {
             out.clear();
         }
-        for t in self.layers.targets.iter().flatten().chain(self.layers.retained.iter()) {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        for t in fx.targets.iter().flatten().chain(fx.retained.iter()) {
             if let Some((node, sig)) = t.cache {
                 out.insert(node, sig);
             }
         }
-        for al in &self.layers.tiled.active {
+        for al in &fx.tiled.active {
             if al.has_confirmed_tiles() {
                 out.insert(al.node, al.sig);
             }
         }
-        for rt in &self.layers.tiled.retained {
-            let incomplete = self.layers.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
+        for rt in &fx.tiled.retained {
+            let incomplete = fx.tiled.active.iter().any(|al| al.node == rt.key.node && !al.complete);
             if rt.is_confirmed() && !incomplete {
                 out.entry(rt.key.node).or_insert(rt.key.sig);
             }
@@ -529,37 +549,38 @@ impl LayersRestFxExt for crate::Renderer {
     }
 
     fn layer_stats(&self) -> LayerStats {
-        let mut stats = LayerStats { allocations: self.layers.allocations, ..Default::default() };
-        for (index, t) in self.layers.targets.iter().enumerate() {
+        let Some(fx) = self.layers.fx.layers_ref() else { return LayerStats::default() };
+        let mut stats = LayerStats { allocations: fx.allocations, ..Default::default() };
+        for (index, t) in fx.targets.iter().enumerate() {
             let Some(t) = t else { continue };
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
+            if matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
             {
                 stats.extra_passes += 1
                     + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
                     + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);
             }
         }
-        for t in &self.layers.retained {
+        for t in &fx.retained {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
         }
-        for al in &self.layers.tiled.active {
+        for al in &fx.tiled.active {
             for tile in &al.tiles {
                 stats.targets += 1;
                 stats.bytes += Self::target_bytes(&tile.target);
                 stats.extra_passes += usize::from(tile.needs_render);
             }
         }
-        for rt in &self.layers.tiled.retained {
+        for rt in &fx.tiled.retained {
             stats.targets += 1;
             stats.bytes += Self::target_bytes(&rt.target);
         }
-        stats.bytes += self.layers.blur_pool.bytes();
-        self.layers.blur_atlas.add_layer_stats(&mut stats);
-        self.layers.scroll_fade_blur.add_layer_stats(&mut stats);
-        self.layers.drop_shadow.add_layer_stats(&mut stats);
+        stats.bytes += fx.blur_pool.bytes();
+        fx.blur_atlas.add_layer_stats(&mut stats);
+        fx.scroll_fade_blur.add_layer_stats(&mut stats);
+        fx.drop_shadow.add_layer_stats(&mut stats);
         stats
     }
 }
@@ -597,8 +618,9 @@ pub(crate) trait LayersRestFxExt {
 impl LayersRestSuperFxExt for crate::Renderer {
 
     fn drop_cached_hit_scratches(&mut self) {
-        for (index, slot) in self.layers.targets.iter_mut().enumerate() {
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }))
+        let Some(fx) = self.layers.fx.layers_mut() else { return };
+        for (index, slot) in fx.targets.iter_mut().enumerate() {
+            if matches!(fx.planner.dispositions.get(index), Some(Disposition::Cached { .. }))
                 && let Some(t) = slot.as_mut()
             {
                 t.blur = None;
@@ -620,14 +642,14 @@ impl LayersRestPrivFxExt for crate::Renderer {
         self.backdrops.retain(|bd| {
             let keep = bd.retention == pass::BackdropRetention::Active;
             if !keep && let Some(b) = blur.as_mut() {
-                backdrop_blur::hooks::unbind_backdrop(b, bd.format);
+                b.unbind_backdrop(bd.format);
             }
             keep
         });
         if !self.has_backdrop_blur()
             && let Some(blur) = &mut self.backdrop_blur
         {
-            backdrop_blur::hooks::drop_pyramid(blur);
+            blur.drop_pyramid();
         }
     }
 
@@ -684,16 +706,18 @@ impl LayersRestPrivFxExt for crate::Renderer {
         if let Some(h) = super::hooks::get() {
             (h.give_back_layers_post)(self, all);
         }
-        self.layers.forget_descriptors();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.forget_descriptors();
+        }
         // Drop backdrop copies and blur pyramid on both visible idle rest (`all == false`) and
         // hidden rest (`all == true`) so idle windows hold 0 backdrop/pyramid texture bytes. Keep
         // the lightweight `BackdropBlur` shell when a blur was active on screen (two-step contract).
         let had_active_blur = self.has_backdrop_blur();
         self.backdrops.clear();
         if let Some(blur) = &mut self.backdrop_blur {
-            backdrop_blur::hooks::give_back(blur);
+            blur.give_back();
         }
-        if all || (!had_active_blur && self.backdrop_blur.as_ref().is_some_and(backdrop_blur::BackdropBlur::is_idle)) {
+        if all || (!had_active_blur && self.backdrop_blur.as_deref().is_some_and(crate::layers_core::BackdropBlurBackend::is_idle)) {
             drop(self.backdrop_blur.take());
         }
         crate::upload::drain_pending_head_drops();
@@ -733,7 +757,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
         }
         self.shader = None;
         if let Some(blur) = &mut self.backdrop_blur {
-            backdrop_blur::hooks::drop_shader_module(blur);
+            blur.drop_shader_module();
         }
         self.layers.drop_effect_shader_modules();
         #[cfg(target_os = "windows")]

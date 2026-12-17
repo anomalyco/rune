@@ -176,7 +176,7 @@ impl RuntimeCore {
                         rigid[1] += row_dy + dy;
                     }
                     let exact = [0.0, grid(raw_top, s) * s, 0.0, grid(raw_bottom, s) * s];
-                    paint::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c)
+                    paint::state::pixel_snap::snap(exact, [0.0; 4], rigid.map(|v| v * s), None, |_, c| c)
                         .0[3]
                 } else if can_base_snap && ratio_aligned {
                     (grid(raw_bottom, s) * s).round()

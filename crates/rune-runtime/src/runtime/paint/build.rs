@@ -695,7 +695,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             #[cfg(feature = "media")]
-            if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::runtime::hooks::fold_unpulled_video(video_signature, surface); }
+            if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::runtime::paint::hooks::fold_unpulled_video(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;
             let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped && !no_off_snap;

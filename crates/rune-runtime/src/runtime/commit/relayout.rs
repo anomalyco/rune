@@ -565,7 +565,7 @@ impl RuntimeCore {
                 let id = self.tree.nodes[i].id;
                 if self.motion.wrap_glides.remove(&id).is_some() {
                     self.motion.reflow_widths.insert(id, tracks::ReflowState { width: self.tree.nodes[i].local.w, live: false });
-                    self.tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+                    self.tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                     self.paint.record_moved([id]);
                     wrapped = true;
                 }
@@ -581,7 +581,7 @@ impl RuntimeCore {
                 let pad = tree.nodes[i].parent().map_or([0.0; 4], |p| tree.tables.node_inset(&tree.nodes[p]));
                 glide.sample(f, pad);
             }
-            tree.nodes[i].epoch = crate::runtime::paint_keep::next_epoch();
+            tree.nodes[i].epoch = crate::runtime::paint::state::next_epoch();
             paint.record_moved([id]);
             wrapped = true;
             moving
@@ -605,7 +605,7 @@ impl RuntimeCore {
                 let ins = tree.tables.node_inset(n);
                 let width = (w - ins[0] - ins[2]).max(0.0);
                 lay_out_text_inner(text, n, &tree.tables, width, scale, moving);
-                n.epoch = crate::runtime::paint_keep::next_epoch();
+                n.epoch = crate::runtime::paint::state::next_epoch();
                 paint.record_moved([id]);
                 if tree.nodes[i].text_spec().is_some_and(text_layout::needs_inline_placement)
                     && commit.layout.mounted_node_index(id.0) == Some(i)

@@ -717,3 +717,236 @@ fn sparse_color_blend_attachments_respect_independent_blend() {
     assert!(blend_attachment_eq(&indep[0], &vk::PipelineColorBlendAttachmentState::default()));
     assert!(!blend_attachment_eq(&indep[0], &indep[1]) && !blend_attachment_eq(&indep[1], &indep[2]));
 }
+
+#[derive(Default)]
+struct PoolResetLog {
+    destroyed_fbs: Vec<vk::Framebuffer>,
+    created_infos: Vec<(u32, vk::CommandPoolCreateFlags)>,
+    destroyed_pools: Vec<vk::CommandPool>,
+    freed_bufs: Vec<vk::CommandBuffer>,
+    resets: u32,
+    trimmed_pools: Vec<vk::CommandPool>,
+}
+
+fn dummy_command_pool(raw_id: u64, family_index: u32) -> super::command::VulkanCommandPool {
+    super::command::VulkanCommandPool {
+        raw: vk::CommandPool::from_raw(raw_id),
+        family_index,
+        free: Vec::new(),
+        discarded: Vec::new(),
+        submitted: Vec::new(),
+        framebuffers: Vec::new(),
+        pool_trim: super::pipeline::PoolTrimState::Calm,
+        current_submission_commands: 0,
+    }
+}
+
+fn reset_pool_recorded(
+    pool: &mut super::command::VulkanCommandPool,
+    log: &core::cell::RefCell<PoolResetLog>,
+    next_pool: vk::VkResult<vk::CommandPool>,
+) {
+    pool.reset_after_completion_with(
+        |fb| log.borrow_mut().destroyed_fbs.push(fb),
+        |info| {
+            log.borrow_mut().created_infos.push((info.queue_family_index, info.flags));
+            next_pool
+        },
+        |p| log.borrow_mut().destroyed_pools.push(p),
+        |_p, bufs| log.borrow_mut().freed_bufs.extend_from_slice(bufs),
+        |_p| {
+            log.borrow_mut().resets += 1;
+            Ok(())
+        },
+        |p| log.borrow_mut().trimmed_pools.push(p),
+    );
+}
+
+#[test]
+fn command_pool_steady_state_resets_skip_trim_and_recreate() {
+    use core::cell::RefCell;
+    use super::pipeline::{COMMAND_SPIKE_MIN, PoolTrimState};
+
+    let mut pool = dummy_command_pool(1, 0);
+    let cb = vk::CommandBuffer::from_raw(10);
+    let fb = vk::Framebuffer::from_raw(20);
+    let log = RefCell::new(PoolResetLog::default());
+
+    for _ in 0..1_000 {
+        let active = pool.free.pop().unwrap_or(cb);
+        pool.submitted.push(active);
+        pool.framebuffers.push(fb);
+        pool.current_submission_commands = COMMAND_SPIKE_MIN.min(16);
+        reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(99)));
+    }
+
+    let log = log.borrow();
+    assert_eq!(log.resets, 1_000);
+    assert_eq!(log.destroyed_fbs.len(), 1_000);
+    assert!(log.trimmed_pools.is_empty(), "steady-state resets must not call vkTrimCommandPool");
+    assert!(log.created_infos.is_empty() && log.destroyed_pools.is_empty() && log.freed_bufs.is_empty());
+    assert_eq!(pool.raw, vk::CommandPool::from_raw(1));
+    assert_eq!(pool.free, vec![cb]);
+    assert!(pool.submitted.is_empty() && pool.discarded.is_empty() && pool.framebuffers.is_empty());
+    assert_eq!(pool.current_submission_commands, 0);
+    assert_eq!(pool.pool_trim, PoolTrimState::Calm);
+}
+
+#[test]
+fn command_pool_spike_cooldown_recreates_without_trimming() {
+    use core::cell::RefCell;
+    use super::pipeline::{COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN, COOLDOWN_RESETS, PoolTrimState};
+
+    let mut pool = dummy_command_pool(1, 2);
+    let cb = vk::CommandBuffer::from_raw(11);
+    let log = RefCell::new(PoolResetLog::default());
+    let peak = COMMAND_SPIKE_MIN * 2;
+    let cool = peak / COMMAND_SHRINK_FACTOR;
+
+    pool.submitted.push(cb);
+    pool.current_submission_commands = peak;
+    reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(2)));
+    assert_eq!(pool.pool_trim, PoolTrimState::Armed { peak });
+    assert_eq!(log.borrow().resets, 1);
+    assert!(log.borrow().trimmed_pools.is_empty() && log.borrow().created_infos.is_empty());
+
+    for _ in 1..COOLDOWN_RESETS {
+        let active = pool.free.pop().unwrap_or(cb);
+        pool.submitted.push(active);
+        pool.current_submission_commands = cool;
+        reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(2)));
+    }
+    assert_eq!(log.borrow().resets, COOLDOWN_RESETS);
+    assert!(log.borrow().trimmed_pools.is_empty() && log.borrow().created_infos.is_empty());
+    assert_eq!(pool.raw, vk::CommandPool::from_raw(1));
+
+    let active = pool.free.pop().unwrap_or(cb);
+    pool.submitted.push(active);
+    pool.current_submission_commands = cool;
+    reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(2)));
+
+    let log = log.borrow();
+    assert_eq!(log.resets, COOLDOWN_RESETS);
+    assert_eq!(log.created_infos, vec![(2, vk::CommandPoolCreateFlags::TRANSIENT)]);
+    assert_eq!(log.destroyed_pools, vec![vk::CommandPool::from_raw(1)]);
+    assert!(log.trimmed_pools.is_empty() && log.freed_bufs.is_empty());
+    assert_eq!(pool.raw, vk::CommandPool::from_raw(2));
+    assert!(pool.free.is_empty() && pool.submitted.is_empty());
+    assert_eq!(pool.pool_trim, PoolTrimState::Calm);
+}
+
+#[test]
+fn command_pool_recreate_failure_falls_back_to_trim_and_keeps_retry_state() {
+    use core::cell::RefCell;
+    use super::pipeline::{COMMAND_SHRINK_FACTOR, COMMAND_SPIKE_MIN, COOLDOWN_RESETS, PoolTrimState};
+
+    let cb = vk::CommandBuffer::from_raw(12);
+    let peak = COMMAND_SPIKE_MIN * 2;
+    let cool = peak / COMMAND_SHRINK_FACTOR;
+
+    // Cooldown recreate failure: reset in place, run trim fallback once, stay Armed for retry.
+    let mut pool = dummy_command_pool(1, 0);
+    let log = RefCell::new(PoolResetLog::default());
+    pool.submitted.push(cb);
+    pool.current_submission_commands = peak;
+    reset_pool_recorded(&mut pool, &log, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    for _ in 1..COOLDOWN_RESETS {
+        let active = pool.free.pop().unwrap_or(cb);
+        pool.submitted.push(active);
+        pool.current_submission_commands = cool;
+        reset_pool_recorded(&mut pool, &log, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    }
+    let active = pool.free.pop().unwrap_or(cb);
+    pool.submitted.push(active);
+    pool.current_submission_commands = cool;
+    reset_pool_recorded(&mut pool, &log, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+
+    {
+        let log = log.borrow();
+        assert_eq!(log.created_infos.len(), 1);
+        assert!(log.destroyed_pools.is_empty() && log.freed_bufs.is_empty());
+        assert_eq!(log.resets, COOLDOWN_RESETS + 1);
+        assert_eq!(log.trimmed_pools, vec![vk::CommandPool::from_raw(1)]);
+    }
+    assert_eq!(pool.raw, vk::CommandPool::from_raw(1));
+    assert_eq!(pool.free, vec![cb]);
+    assert!(pool.submitted.is_empty());
+    assert_eq!(pool.pool_trim, PoolTrimState::Armed { peak });
+
+    // Discard (`has_unused`) recreate failure: free unused buffers, reset, and trim fallback once.
+    let mut discarded_pool = dummy_command_pool(3, 1);
+    let dlog = RefCell::new(PoolResetLog::default());
+    discarded_pool.discarded.push(cb);
+    reset_pool_recorded(&mut discarded_pool, &dlog, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    {
+        let dlog = dlog.borrow();
+        assert_eq!(dlog.created_infos, vec![(1, vk::CommandPoolCreateFlags::TRANSIENT)]);
+        assert!(dlog.destroyed_pools.is_empty());
+        assert_eq!(dlog.freed_bufs, vec![cb]);
+        assert_eq!(dlog.resets, 1);
+        assert_eq!(dlog.trimmed_pools, vec![vk::CommandPool::from_raw(3)]);
+    }
+    assert_eq!(discarded_pool.raw, vk::CommandPool::from_raw(3));
+    assert!(discarded_pool.free.is_empty() && discarded_pool.discarded.is_empty() && discarded_pool.submitted.is_empty());
+    assert_eq!(discarded_pool.pool_trim, PoolTrimState::Calm);
+
+    // Subsequent steady-state reset on that same pool does not repeat trim.
+    discarded_pool.submitted.push(cb);
+    discarded_pool.current_submission_commands = 1;
+    reset_pool_recorded(&mut discarded_pool, &dlog, Ok(vk::CommandPool::from_raw(4)));
+    assert_eq!(dlog.borrow().resets, 2);
+    assert_eq!(dlog.borrow().trimmed_pools.len(), 1);
+
+    // Armed-pool discard recreate failure: frees unused buffers, resets, trims once, and keeps
+    // `Armed { peak }` both after cooling down (`pipeline.rs:791`) and while staying armed (`792`).
+    let mut armed_pool = dummy_command_pool(7, 1);
+    let alog = RefCell::new(PoolResetLog::default());
+    armed_pool.pool_trim = PoolTrimState::Armed { peak };
+    armed_pool.discarded.push(cb);
+    armed_pool.current_submission_commands = 1;
+    reset_pool_recorded(&mut armed_pool, &alog, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    {
+        let alog = alog.borrow();
+        assert_eq!(alog.created_infos, vec![(1, vk::CommandPoolCreateFlags::TRANSIENT)]);
+        assert!(alog.destroyed_pools.is_empty());
+        assert_eq!(alog.freed_bufs, vec![cb]);
+        assert_eq!(alog.resets, 1);
+        assert_eq!(alog.trimmed_pools, vec![vk::CommandPool::from_raw(7)]);
+    }
+    assert_eq!(armed_pool.raw, vk::CommandPool::from_raw(7));
+    assert!(armed_pool.free.is_empty() && armed_pool.discarded.is_empty() && armed_pool.submitted.is_empty());
+    assert_eq!(armed_pool.pool_trim, PoolTrimState::Armed { peak });
+
+    armed_pool.discarded.push(cb);
+    armed_pool.current_submission_commands = peak;
+    reset_pool_recorded(&mut armed_pool, &alog, Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert_eq!(alog.borrow().freed_bufs, vec![cb, cb]);
+    assert_eq!(alog.borrow().resets, 2);
+    assert_eq!(alog.borrow().trimmed_pools, vec![vk::CommandPool::from_raw(7), vk::CommandPool::from_raw(7)]);
+    assert_eq!(armed_pool.pool_trim, PoolTrimState::Armed { peak });
+}
+
+#[test]
+fn command_pool_discard_recreates_and_destroys_old_pool_without_trimming() {
+    use core::cell::RefCell;
+    use super::pipeline::PoolTrimState;
+
+    let mut pool = dummy_command_pool(5, 3);
+    let cb = vk::CommandBuffer::from_raw(13);
+    let fb = vk::Framebuffer::from_raw(23);
+    let log = RefCell::new(PoolResetLog::default());
+
+    pool.discarded.push(cb);
+    pool.framebuffers.push(fb);
+    reset_pool_recorded(&mut pool, &log, Ok(vk::CommandPool::from_raw(6)));
+
+    let log = log.borrow();
+    assert_eq!(log.destroyed_fbs, vec![fb]);
+    assert_eq!(log.created_infos, vec![(3, vk::CommandPoolCreateFlags::TRANSIENT)]);
+    assert_eq!(log.destroyed_pools, vec![vk::CommandPool::from_raw(5)]);
+    assert!(log.freed_bufs.is_empty() && log.trimmed_pools.is_empty());
+    assert_eq!(log.resets, 0);
+    assert_eq!(pool.raw, vk::CommandPool::from_raw(6));
+    assert!(pool.free.is_empty() && pool.discarded.is_empty() && pool.submitted.is_empty());
+    assert_eq!(pool.pool_trim, PoolTrimState::Calm);
+}

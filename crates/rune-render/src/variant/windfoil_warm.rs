@@ -219,7 +219,8 @@ impl Drop for WorkerFinishGuard {
 ///
 /// Owned by [`DevicePipelineCache`] and joined on `Drop` ahead of `wgpu::Device`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct WindfoilWarmCoordinator {
+#[doc(hidden)]
+pub struct WindfoilWarmCoordinator {
     inner: Arc<CoordInner>,
 }
 
@@ -248,7 +249,8 @@ impl WindfoilWarmCoordinator {
     /// without brittle exact-`wanted` equality (overlapping or subset masks still harvest all
     /// already-warmed pipelines cleanly). Non-matching formats leave the bundle intact.
     #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn take_warmed_effects_for(
+    #[doc(hidden)]
+    pub fn take_warmed_effects_for(
         &self,
         format: rune_gpu::TextureFormat,
         layer_format: rune_gpu::TextureFormat,
@@ -655,7 +657,8 @@ impl Renderer {
     /// Classic-layout or duplicate `EffectWarm` without mutating `self.uber` mid-frame, and
     /// harvests retained chained `WarmedEffects` once Windfoil is adopted.
     #[cfg(target_os = "android")]
-    pub(crate) fn defer_effects_for_android_windfoil(&mut self, device: &rune_gpu::Device) -> bool {
+    #[doc(hidden)]
+    pub fn defer_effects_for_android_windfoil(&mut self, device: &rune_gpu::Device) -> bool {
         if self.is_software_adapter || self.vertex_entry != "vs" {
             return false;
         }
@@ -669,8 +672,9 @@ impl Renderer {
         let is_classic = matches!(self.uber, Uber::Classic);
         let phase = match c.windfoil_warm_phase() {
             WindfoilWarmPhase::Idle if is_classic => {
-                let effect_plan = (!self.effect_warm.wanted.is_empty()).then(|| DeferredEffectPlan {
-                    wanted: self.effect_warm.wanted,
+                let wanted = self.effect_warm.effective_wanted();
+                let effect_plan = (!wanted.is_empty()).then(|| DeferredEffectPlan {
+                    wanted,
                     format: self.format,
                     layer_format: self.layer_format(),
                     prefer_backdrop_blit: self.prefer_backdrop_blit,

@@ -282,7 +282,7 @@ fn el_splice_blocker_inner(
             }
             copy.set_elided(None);
             copy.clear_tabular_layout();
-            copy.epoch = crate::runtime::paint_keep::next_epoch();
+            copy.epoch = crate::runtime::paint::state::next_epoch();
             copy.clear_commit_marks();
             copy.set_scale_track(false);
             copy.set_group_fade(false);

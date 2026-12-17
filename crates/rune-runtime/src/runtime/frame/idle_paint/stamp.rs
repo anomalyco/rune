@@ -303,7 +303,7 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn idle_stamp_loop_snapshot(&self) -> LoopStepStampSnapshot {
         LoopStepStampSnapshot {
-            saved_stamp: self.paint.fast().and_then(|fast| fast.idle_stamp),
+            saved_stamp: crate::runtime::hooks::paint::idle_stamp(&self.paint),
             atlas_rasterized: self.text.atlas.rasterized(),
             outlines_gen: self.text.atlas.outlines.generation(),
             caret_blink_stamp: self.compute_caret_blink_stamp(),
@@ -323,14 +323,13 @@ impl RuntimeCore {
     ) {
         // `apply_loop_shape_splices` conservatively clears `idle_stamp`; restore the pre-splice
         // stamp so we can refresh its exact reconciled `active_shape_hash` in place.
-        if applied_shape_splice
-            && self.paint.fast().is_none_or(|fast| fast.idle_stamp.is_none())
-            && let Some(saved) = snap.saved_stamp
-        {
-            self.paint.fast_or_insert().idle_stamp = Some(saved);
-        }
-        let Some(mut prev) = self.paint.fast().and_then(|fast| fast.idle_stamp) else {
-            return;
+        let mut prev = match crate::runtime::hooks::paint::idle_stamp(&self.paint) {
+            Some(prev) => prev,
+            None if applied_shape_splice => match snap.saved_stamp {
+                Some(saved) => saved,
+                None => return,
+            },
+            None => return,
         };
         let atlas_after = self.text.atlas.rasterized();
         if atlas_after != snap.atlas_rasterized && prev.atlas_rasterized == snap.atlas_rasterized {
@@ -346,7 +345,7 @@ impl RuntimeCore {
         if applied_shape_splice {
             prev.active_shape_hash = self.active_shape_hash(true);
         }
-        self.paint.fast_or_insert().idle_stamp = Some(prev);
+        crate::runtime::hooks::paint::set_idle_stamp(&mut self.paint, Some(prev));
     }
 }
 

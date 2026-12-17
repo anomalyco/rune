@@ -74,7 +74,8 @@ fn wgsl_matches_recorded(wgsl: &str, recorded: &str) -> bool {
 
 /// Whether a pass's bytecode came from `wgsl` (accepting pre-hashed `"b3:<64-hex>"` sentinels
 /// and reading `\r\n` as `\n`, as build.rs reads the uber shader's); says so when it didn't.
-fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
+#[doc(hidden)]
+pub fn compiled_from(wgsl: &str, recorded: &str, what: &str) -> bool {
     if wgsl_matches_recorded(wgsl, recorded) {
         return true;
     }
@@ -148,7 +149,8 @@ fn stage_matches(blob: &[u8], recorded: &str, what: &str, stage: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_paired_pass<T>(
+#[doc(hidden)]
+pub fn load_paired_pass<T>(
     device: &rune_gpu::Device,
     blobs: [&'static [u8]; 2],
     entries: [&'static str; 2],
@@ -196,6 +198,8 @@ fn load_paired_pass<T>(
     )
 }
 
+#[macro_export]
+#[doc(hidden)]
 macro_rules! paired_dxbc_pass {
     (
         $(#[$doc:meta])*
@@ -215,7 +219,7 @@ macro_rules! paired_dxbc_pass {
         rec_abi = $rec_abi:ident $(,)?
     ) => {
         pub const $abi_const: bool = ($abi_fn) == $rec_abi;
-        const _: () = if crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
+        const _: () = if $crate::uber_wgsl::REQUIRE_PRECOMPILED_SHADERS {
             assert!(
                 $abi_const,
                 concat!(
@@ -234,8 +238,8 @@ macro_rules! paired_dxbc_pass {
             );
         };
         pub const $fresh_const: bool = {
-            use crate::uber_wgsl::same;
-            glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
+            use $crate::uber_wgsl::same;
+            $crate::dxbc::glyph_compact_ready($blobs[0], $blobs[1], $rec_wgsl, $rec_vs, $rec_fs, $rec_abi)
                 && $abi_const
                 && same($build_wgsl, $rec_wgsl)
                 && same($build_vs, $rec_vs)
@@ -245,9 +249,9 @@ macro_rules! paired_dxbc_pass {
         pub fn $fn_name<T>(
             device: &rune_gpu::Device,
             wgsl: &str,
-            make_pipeline: impl FnOnce(&Shaders) -> T,
-        ) -> Option<(Shaders, T)> {
-            load_paired_pass(
+            make_pipeline: impl FnOnce(&$crate::dxbc::Shaders) -> T,
+        ) -> Option<($crate::dxbc::Shaders, T)> {
+            $crate::dxbc::load_paired_pass(
                 device,
                 $blobs,
                 [$vs_entry, $fs_entry],
@@ -263,6 +267,9 @@ macro_rules! paired_dxbc_pass {
         }
     };
 }
+
+#[doc(hidden)]
+pub use crate::paired_dxbc_pass;
 
 paired_dxbc_pass!(
     /// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`).
@@ -426,11 +433,6 @@ paired_dxbc_pass!(
     rec_fs = IMAGE_FAST_DXBC_FS_BLAKE3,
     rec_abi = IMAGE_FAST_DXBC_ABI_FNV64,
 );
-
-#[path = "fx_passes.rs"]
-mod fx_passes;
-
-pub use fx_passes::*;
 
 #[cfg(test)]
 #[path = "passes_tests.rs"]

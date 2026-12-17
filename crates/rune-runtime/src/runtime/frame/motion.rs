@@ -1,6 +1,5 @@
 //! Per-frame motion stepping, delayed-motion wakes, loop visibility and layer paint order.
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 
 #[doc(hidden)] pub mod cold;
 
@@ -471,7 +470,7 @@ impl RuntimeCore {
             && !wrapped_text
             && shadow_landed.is_empty();
         let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
-        if self.tree.has_cache && self.paint.node_caches.get().is_some_and(|m| !m.is_empty()) {
+        if self.tree.has_cache && hooks::paint::has_node_caches(&self.paint) {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
@@ -570,10 +569,8 @@ impl RuntimeCore {
             self.reduced_motion,
             self.viewport,
         );
-        if (had_flights || flights_active || self.instances.len() != before_flights_len)
-            && let Some(fast) = self.paint.fast_mut()
-        {
-            fast.invalidate_upload_prefix();
+        if had_flights || flights_active || self.instances.len() != before_flights_len {
+            hooks::paint::invalidate_upload_prefix(&mut self.paint);
         }
         let flights_source = source(flights_active, AnimSource::TEXT_FLIGHT);
         // A launch that lands fast still leaves its input's placeholder fading back in.
@@ -633,13 +630,8 @@ impl RuntimeCore {
             return;
         }
         let missed_now = self.text.atlas.missed_this_frame();
-        if missed_now {
-            if self.paint.fast().is_none_or(|fast| !fast.prev_frame_missed_glyphs) {
-                self.schedule_wakes([std::time::Duration::ZERO]);
-            }
-            self.paint.fast_or_insert().prev_frame_missed_glyphs = true;
-        } else if let Some(fast) = self.paint.fast_mut() {
-            fast.prev_frame_missed_glyphs = false;
+        if hooks::paint::note_atlas_miss_glyphs(&mut self.paint, missed_now) {
+            self.schedule_wakes([std::time::Duration::ZERO]);
         }
     }
 
@@ -725,10 +717,7 @@ impl RuntimeCore {
             self.commit_virtual_scroll(app, &Tx::default());
         }
         if live_size.relaid_out { self.restore_reflow_caret(app, None); }
-        let can_reuse = self.paint.fast_mut().is_none_or(|fast| {
-            fast.invalidate_idle();
-            fast.can_reuse_keep_same_frame()
-        });
+        let can_reuse = hooks::paint::invalidate_idle_and_can_reuse_keep_same_frame(&mut self.paint);
         if can_reuse {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }

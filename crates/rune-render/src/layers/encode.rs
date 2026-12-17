@@ -1,4 +1,9 @@
 use super::drop_shadow::encode::LayersDropShadowEncodeLayerFxExt as _;
+use super::fx_ext::{
+    LayersBlurAtlasEncodeFxExt as _, LayersCutoutFxExt as _, LayersDropShadowEncodeFxExt as _,
+    LayersMaskFxExt as _, LayersMotionBlurGpuFxExt as _, LayersScrollFadeBlurEncodeFxExt as _,
+    LayersTilesGpuDrawFxExt as _,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -135,16 +140,17 @@ impl LayersEncodeFxExt for crate::Renderer {
     /// pass, and `inline_clip` is the intersection of any enclosing inline layer clips in window
     /// device pixels.
     fn effect_target(&self, at: u32) -> Option<(Option<usize>, Option<[f32; 4]>)> {
-        let mut layer = self.layers.plan.iter().rposition(|l| at > l.begin && at < l.end);
+        let Some(fx) = self.layers.fx.layers_ref() else { return Some((None, None)) };
+        let mut layer = fx.plan.iter().rposition(|l| at > l.begin && at < l.end);
         let mut clip: Option<[f32; 4]> = None;
         while let Some(index) = layer {
-            let l = self.layers.plan[index];
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+            let l = fx.plan[index];
+            let disposition = fx.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             match disposition {
                 Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::InlineCutout(_) | Disposition::BlurAtlas { .. } => return None,
                 Disposition::ScrollFadeBlur { .. } => { layer = l.parent; }
                 Disposition::Render { .. } => {
-                    if self.layers.targets[index].is_some() {
+                    if fx.targets[index].is_some() {
                         return Some((Some(index), clip));
                     }
                     return None;
@@ -169,9 +175,10 @@ impl LayersEncodeFxExt for crate::Renderer {
 
     /// Whether `target` (an isolated layer pass) runs an `El::shader` pass on its contents.
     fn layer_has_shader(&self, target: Option<usize>) -> bool {
+        let Some(fx) = self.layers.fx.layers_ref() else { return false };
         target.is_some_and(|p| {
-            self.layers.plan.get(p).is_some_and(|l| l.shader.is_some())
-                || self.layers.targets.get(p).and_then(Option::as_ref).is_some_and(|t| t.shader.as_ref().is_some_and(|s| s.active()))
+            fx.plan.get(p).is_some_and(|l| l.shader.is_some())
+                || fx.targets.get(p).and_then(Option::as_ref).is_some_and(|t| t.shader.as_ref().is_some_and(|s| s.active()))
         })
     }
 
@@ -179,7 +186,7 @@ impl LayersEncodeFxExt for crate::Renderer {
     fn target_frame(&self, target: Option<usize>) -> ([f32; 2], [u32; 2]) {
         match target {
             Some(index) => {
-                let b = self.layers.planner.dispositions.get(index).map_or([0.0; 4], |d| d.rect());
+                let b = self.layers.fx.layers_ref().and_then(|fx| fx.planner.dispositions.get(index)).map_or([0.0; 4], |d| d.rect());
                 ([b[0], b[1]], [b[2] as u32, b[3] as u32])
             }
             None => ([0.0, 0.0], [self.layers.viewport.0, self.layers.viewport.1]),
@@ -188,7 +195,7 @@ impl LayersEncodeFxExt for crate::Renderer {
 
     fn encode_layers_timed(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>) {
         let _ = self.encode_layers_timed_inner(encoder, timestamps, hook);
-        if !self.layers.tiled.active.is_empty() {
+        if self.layers.fx.layers_ref().is_some_and(|fx| !fx.tiled.active.is_empty()) {
             self.record_tiled_layer_reads(encoder);
         }
     }
@@ -203,7 +210,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             (h.encode_layers_timed_for_rects)(self, encoder, timestamps, hook, damage_rects)
         } else {
             debug_assert!(
-                self.layers.plan.is_empty(),
+                self.layers.plan_is_empty(),
                 "non-empty layer plan encoded without LAYER_EFFECTS_HOOK registered"
             );
             self.flush_uploads(encoder);
@@ -212,9 +219,13 @@ impl LayersEncodeFxExt for crate::Renderer {
     }
 
     fn encode_layers_timed_for_rects_impl(&self, encoder: &mut rune_gpu::CommandEncoder, timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>, hook: &mut EffectBackdropHook<'_>, damage_rects: Option<&[[u32; 4]]>) -> bool {
-        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            self.flush_uploads(encoder);
+            return false;
+        };
+        fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "test-hooks"))]
-        self.layers.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
+        fx.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
         // Layer passes only carry `beginning_of_pass_write_index`: never pass an empty
         // `RenderPassTimestampWrites { beginning: None, end: None }` on continuation draws.
@@ -223,18 +234,18 @@ impl LayersEncodeFxExt for crate::Renderer {
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         let mut read_tiled = false;
         #[cfg(any(test, feature = "test-hooks"))]
-        self.layers.blur_atlas.reset_encode_counters();
+        fx.blur_atlas.reset_encode_counters();
 
-        let encode_mask = damage_rects.filter(|_| !self.layers.plan.is_empty()).map(|rects| {
+        let encode_mask = damage_rects.filter(|_| !fx.plan.is_empty()).map(|rects| {
             layer_encode_mask(
-                &self.layers.plan, &self.layers.planner.dispositions,
-                |i| if matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Tiled { .. })) {
-                    self.layers.tiled.get(i).is_some_and(|al| al.tiles.iter().any(|t| t.needs_render))
+                &fx.plan, &fx.planner.dispositions,
+                |i| if matches!(fx.planner.dispositions.get(i), Some(Disposition::Tiled { .. })) {
+                    fx.tiled.get(i).is_some_and(|al| al.tiles.iter().any(|t| t.needs_render))
                 } else {
-                    self.layers.targets.get(i).and_then(Option::as_ref).is_some_and(|t| !t.skip_render)
+                    fx.targets.get(i).and_then(Option::as_ref).is_some_and(|t| !t.skip_render)
                 },
                 |i| {
-                    let active = self.layers.scroll_fade_blur.get(i)?;
+                    let active = fx.scroll_fade_blur.get(i)?;
                     let (mut vis, mut any) = ([None; 4], false);
                     for (slot, st) in vis.iter_mut().zip(&active.strips) {
                         if let Some(st) = st.as_ref().filter(|s| !s.skip_render) { *slot = Some(st.geom.vis_rect); any = true; }
@@ -247,15 +258,15 @@ impl LayersEncodeFxExt for crate::Renderer {
 
         // Compute offscreen isolation depth across BOTH Render/Tiled/ScrollFadeBlur targets and
         // BlurAtlas pages so post-order encoding (max_depth -> 0) has zero dependency cycles.
-        let plan_len = self.layers.plan.len();
+        let plan_len = fx.plan.len();
         let mut node_depth = vec![0u16; plan_len];
         let mut max_depth = 0u16;
-        for (i, l) in self.layers.plan.iter().enumerate() {
+        for (i, l) in fx.plan.iter().enumerate() {
             let mut d = match l.parent {
                 Some(p) => {
                     let pd = node_depth[p];
                     let p_off = matches!(
-                        self.layers.planner.dispositions.get(p),
+                        fx.planner.dispositions.get(p),
                         Some(
                             Disposition::Render { .. }
                                 | Disposition::Cached { .. }
@@ -268,23 +279,23 @@ impl LayersEncodeFxExt for crate::Renderer {
                 }
                 None => 0,
             };
-            if matches!(self.layers.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
-                && let Some((page_idx, _)) = self.layers.blur_atlas.lookup(i)
-                && let Some(page) = self.layers.blur_atlas.active_pages().get(page_idx)
+            if matches!(fx.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
+                && let Some((page_idx, _)) = fx.blur_atlas.lookup(i)
+                && let Some(page) = fx.blur_atlas.active_pages().get(page_idx)
             {
                 d = d.max(page.depth);
             }
             node_depth[i] = d;
             max_depth = max_depth.max(d);
         }
-        for page in self.layers.blur_atlas.active_pages() {
+        for page in fx.blur_atlas.active_pages() {
             max_depth = max_depth.max(page.depth);
         }
 
         for depth in (0..=max_depth).rev() {
-        for (index, l) in self.layers.plan.iter().enumerate().rev() {
+        for (index, l) in fx.plan.iter().enumerate().rev() {
             if node_depth[index] != depth { continue; }
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+            let disposition = fx.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
             if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 if encode_mask.as_ref().is_none_or(|m| m[index]) {
                     self.encode_scroll_fade_blur_layer(encoder, index, &mut first, begin_ts);
@@ -292,7 +303,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                 continue;
             }
             if matches!(disposition, Disposition::Tiled { .. }) {
-                let Some(al) = self.layers.tiled.get(index) else { continue };
+                let Some(al) = fx.tiled.get(index) else { continue };
                 for tile in &al.tiles {
                     if !tile.needs_render { continue; }
                     self.layer_encode_passes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -324,7 +335,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             }
             if !matches!(disposition, Disposition::Render { .. }) { continue; }
             if encode_mask.as_ref().is_some_and(|m| !m[index]) { continue; }
-            let Some(target) = &self.layers.targets[index] else { continue };
+            let Some(target) = &fx.targets[index] else { continue };
             if target.skip_render { continue; }
             let rect = disposition.rect();
             let draw_view = target.shader.as_ref().filter(|s| s.active()).map_or(&target.view, |s| &s.view);
@@ -372,7 +383,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                     self.frame_draw_counters.add_pass();
                     self.frame_draw_counters.add_draws(1);
                 }
-                self.layers.blur.as_ref().unwrap().encode(encoder, blur, &self.layers.blur_pool, &target.view);
+                fx.blur.as_ref().unwrap().encode(encoder, blur, &fx.blur_pool, &target.view);
             }
             if l.drop_shadow.is_some() {
                 self.encode_drop_shadow_blurs(encoder, index, target, &mut recorded_targets);
@@ -402,12 +413,12 @@ impl LayersEncodeFxExt for crate::Renderer {
         {
             return p;
         }
-        &self.layers.pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
+        &self.layers.fx.layers_ref().expect("Renderer::add_format first").pipelines.iter().find(|(f, _)| *f == format).expect("Renderer::add_format first").1
     }
 
     #[inline]
     fn draw_layer_range(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
-        if self.layers.plan.is_empty() {
+        if self.layers.plan_is_empty() {
             let include_end = range.end == self.count;
             self.draw_plain(pass, format, range, target, include_end, hook);
             return;
@@ -425,7 +436,12 @@ impl LayersEncodeFxExt for crate::Renderer {
     }
 
     fn draw_layer_range_impl(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
-        let plan = &self.layers.plan;
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            let include_end = range.end == self.count;
+            self.draw_plain(pass, format, range, target, include_end, hook);
+            return;
+        };
+        let plan = &fx.plan;
         let mut cursor = range.start;
         let mut index = plan.partition_point(|l| l.begin < cursor);
         #[cfg(feature = "media")]
@@ -441,8 +457,8 @@ impl LayersEncodeFxExt for crate::Renderer {
             }
             assert!(l.end < range.end, "draw_range must not split a layer scope");
             self.draw_plain(pass, format, cursor..l.begin, target, true, hook);
-            let disposition = self.layers.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
-            if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &self.layers.targets[index]) {
+            let disposition = fx.planner.dispositions.get(index).copied().unwrap_or(Disposition::Skip);
+            if let (Disposition::Render { .. } | Disposition::Cached { .. }, Some(t)) = (disposition, &fx.targets[index]) {
                 let blend_mode = if !l.blend_mode.is_normal() {
                     l.blend_mode
                 } else {
@@ -455,8 +471,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                 } else if let Some(mask_idx) = l.mask {
                     self.draw_masked_layer(pass, format, blend_mode, t, mask_idx);
                 } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-                    if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
-                        if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                    if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode)) {
+                        if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
                             pass.set_vertex_buffer(0, quad);
@@ -467,8 +483,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                         debug_assert!(false, "prepared affine layer composite pipeline");
                     }
                 } else if !l.blend_mode.is_normal() {
-                    if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
-                        if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                    if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode) {
+                        if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &t.composite, &[]);
                             pass.set_vertex_buffer(0, quad);
@@ -482,7 +498,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                     let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
                         &self.layers.additive.as_ref().expect("prepared dissolve").1
                     } else { self.layer_composite_pipeline(format) };
-                    if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+                    if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &t.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
@@ -491,10 +507,8 @@ impl LayersEncodeFxExt for crate::Renderer {
                     }
                 }
             } else if matches!(disposition, Disposition::BlurAtlas { .. }) {
-                if let Some((page_idx, start_slot)) = self.layers.blur_atlas.lookup(index)
-                    && let Some(start_source) = self
-                        .layers
-                        .blur_atlas
+                if let Some((page_idx, start_slot)) = fx.blur_atlas.lookup(index)
+                    && let Some(start_source) = fx.blur_atlas
                         .active_pages()
                         .get(page_idx)
                         .and_then(|p| p.tiles.get(start_slot))
@@ -510,15 +524,13 @@ impl LayersEncodeFxExt for crate::Renderer {
                         if nl.begin != run_end + 1 || nl.end >= range.end {
                             break;
                         }
-                        if !matches!(self.layers.planner.dispositions.get(next_idx), Some(Disposition::BlurAtlas { .. })) {
+                        if !matches!(fx.planner.dispositions.get(next_idx), Some(Disposition::BlurAtlas { .. })) {
                             break;
                         }
-                        if self.layers.blur_atlas.lookup(next_idx) != Some((page_idx, end_slot as usize)) {
+                        if fx.blur_atlas.lookup(next_idx) != Some((page_idx, end_slot as usize)) {
                             break;
                         }
-                        let next_source = self
-                            .layers
-                            .blur_atlas
+                        let next_source = fx.blur_atlas
                             .active_pages()
                             .get(page_idx)
                             .and_then(|p| p.tiles.get(end_slot as usize))
@@ -541,7 +553,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                 }
             } else if matches!(disposition, Disposition::ScrollFadeBlur { .. }) {
                 self.draw_scroll_fade_blur_layer(pass, format, index, target, hook);
-            } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, self.layers.tiled.get(index))
+            } else if let (Disposition::Tiled { .. }, Some(al)) = (disposition, fx.tiled.get(index))
                 && !al.tiles.is_empty()
             {
                 let pipeline = if self.layer_blend(target) == Blend::PlusLighter {
@@ -550,7 +562,7 @@ impl LayersEncodeFxExt for crate::Renderer {
                 pass.set_pipeline(pipeline);
                 let mut drew_tile = false;
                 for tile in &al.tiles {
-                    if let Some(quad) = self.layers.slabs.quad_slice(tile.target.slab_slot.index()) {
+                    if let Some(quad) = fx.slabs.quad_slice(tile.target.slab_slot.index()) {
                         pass.set_bind_group(0, &tile.target.composite, &[]);
                         pass.set_vertex_buffer(0, quad);
                         self.frame_draw_counters.add_draws(1);
@@ -597,7 +609,8 @@ impl LayersEncodeFxExt for crate::Renderer {
     fn ensure_blend_mode_pipelines(&mut self, device: &rune_gpu::Device) {
         const _: () = assert!(BlendMode::COUNT <= 16);
         let mut mode_bits = 0u16;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        for l in &fx.plan {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
             }
@@ -633,7 +646,8 @@ impl LayersEncodeFxExt for crate::Renderer {
     /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
     fn ensure_blend_modes_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let mut mode_bits = 0u16;
-        for &(_, mode, _) in &self.layers.blend_pipelines {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        for &(_, mode, _) in &fx.blend_pipelines {
             mode_bits |= 1u16 << mode.as_u8();
         }
         if mode_bits == 0 {
@@ -652,9 +666,11 @@ impl LayersEncodeFxExt for crate::Renderer {
             "draw_range {range:?} exceeds instance count {}",
             self.count,
         );
-        for l in &self.layers.plan {
+        if let Some(fx) = self.layers.fx.layers_ref() {
+        for l in &fx.plan {
             assert!(!(l.begin < range.start && range.start <= l.end)
                 && !(l.begin < range.end && range.end <= l.end), "draw_range must not split a layer scope");
+        }
         }
     }
 
@@ -662,7 +678,7 @@ impl LayersEncodeFxExt for crate::Renderer {
     /// `Disposition::Inline` clips around interior runs and skipping runs clipped empty.
     #[inline]
     fn draw_culled_layer_runs(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
-        if self.layers.plan.is_empty() {
+        if self.layers.plan_is_empty() {
             for run in runs {
                 self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
             }
@@ -682,7 +698,13 @@ impl LayersEncodeFxExt for crate::Renderer {
     }
 
     fn draw_culled_layer_runs_impl(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, runs: &[Range<u32>], hook: &mut EffectBackdropHook<'_>, open: &mut Vec<usize>) {
-        let plan = &self.layers.plan;
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            for run in runs {
+                self.draw_plain(pass, format, run.clone(), None, run.end == self.count, hook);
+            }
+            return;
+        };
+        let plan = &fx.plan;
         let ((origin, size), bound) = (self.target_frame(None), pass.bound());
         open.clear();
         let (mut plan_idx, mut skip_until) = (0usize, 0u32);
@@ -699,7 +721,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             let (mut clipped_out, mut scissor, mut fallback_scope) = (false, None, None);
             for &idx in &*open {
                 let l = plan[idx];
-                let disp = self.layers.planner.dispositions.get(idx).copied().unwrap_or(Disposition::Skip);
+                let disp = fx.planner.dispositions.get(idx).copied().unwrap_or(Disposition::Skip);
                 match disp {
                     Disposition::Inline => {}
                     Disposition::Skip if l.planned == Planned::Inline => {}
@@ -759,7 +781,7 @@ pub(crate) trait LayersEncodeFxExt {
 impl LayersEncodePrivFxExt for crate::Renderer {
 
     fn ensure_blend_mode_pipeline(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, mode: BlendMode) {
-        if self.layers.blend_pipelines.iter().any(|(f, m, _)| *f == format && *m == mode) {
+        if self.layers.fx.layers_ref().is_some_and(|fx| fx.blend_pipelines.iter().any(|(f, m, _)| *f == format && *m == mode)) {
             return;
         }
         let blend = blend_mode_state(mode);
@@ -784,7 +806,7 @@ impl LayersEncodePrivFxExt for crate::Renderer {
                 p
             }
         };
-        self.layers.blend_pipelines.push((format, mode, pipeline));
+        self.layers.fx.layers_or_init().blend_pipelines.push((format, mode, pipeline));
     }
 }
 

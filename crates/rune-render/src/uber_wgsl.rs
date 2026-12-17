@@ -20,6 +20,8 @@
 
 #![cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
 
+#[macro_export]
+#[doc(hidden)]
 macro_rules! lean_native_select {
     (lean => $lean:expr, full => $full:expr $(,)?) => {{
         #[cfg(all(
@@ -77,10 +79,12 @@ macro_rules! lean_native_select {
     }};
 }
 
-#[path = "fx_wgsl.rs"]
-pub(crate) mod fx_wgsl;
+#[doc(hidden)]
+pub use crate::lean_native_select;
 
-pub use fx_wgsl::{blur_atlas, blur_atlas_composite};
+// Transitional E2 re-export for `crates/rune/src/render/dxbc_tests.rs`.
+#[doc(hidden)]
+pub use crate::fx_wgsl::{blur_atlas, blur_atlas_composite};
 
 #[cfg(any(feature = "uber-shaders", test))]
 include!("uber_wgsl_gen.rs.inc");
@@ -185,10 +189,6 @@ mod flat_core_stub {
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) use flat_core_stub::*;
-#[allow(unused_imports)]
-pub(crate) use fx_wgsl::{
-    BACKDROP_BLUR, BACKDROP_COMPOSITE, BLUR_ATLAS, BLUR_ATLAS_COMPOSITE, LAYER_BLUR,
-};
 #[cfg(not(any(feature = "uber-shaders", test)))]
 #[doc(hidden)]
 pub const CLASSIC_BLAKE3: &str = "";
@@ -590,10 +590,12 @@ pub(crate) const fn env_flag_enabled(val: Option<&str>) -> bool {
 /// `uber_wgsl_gen_tests::precompiled_dxbc_metallib_and_spv_archives_are_fresh` in
 /// `cargo test -p rune-render`.
 #[cfg(any(feature = "uber-shaders", test))]
-pub(crate) const REQUIRE_PRECOMPILED_SHADERS: bool =
+#[doc(hidden)]
+pub const REQUIRE_PRECOMPILED_SHADERS: bool =
     env_flag_enabled(option_env!("RUNE_REQUIRE_PRECOMPILED_SHADERS"));
 #[cfg(not(any(feature = "uber-shaders", test)))]
-pub(crate) const REQUIRE_PRECOMPILED_SHADERS: bool = false;
+#[doc(hidden)]
+pub const REQUIRE_PRECOMPILED_SHADERS: bool = false;
 
 /// 64-bit FNV-1a digest evaluated only during CTFE when [`REQUIRE_PRECOMPILED_SHADERS`] is set
 /// (and in `uber_wgsl_gen_tests` to generate and verify `uber_wgsl_gen.rs.inc`).
@@ -602,7 +604,8 @@ pub(crate) const REQUIRE_PRECOMPILED_SHADERS: bool = false;
     target_os = "windows",
     all(target_os = "macos", feature = "metal-backend"),
 ))]
-pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
+#[doc(hidden)]
+pub const fn fnv1a_64(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = OFFSET;
@@ -617,7 +620,8 @@ pub(crate) const fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 /// 64-bit FNV-1a digest normalizing `\r\n` to `\n`, evaluated only during CTFE when
 /// [`REQUIRE_PRECOMPILED_SHADERS`] is set (and in `uber_wgsl_gen_tests`).
-pub(crate) const fn fnv1a_64_lf(bytes: &[u8]) -> u64 {
+#[doc(hidden)]
+pub const fn fnv1a_64_lf(bytes: &[u8]) -> u64 {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0100_0000_01b3;
     let mut hash = OFFSET;

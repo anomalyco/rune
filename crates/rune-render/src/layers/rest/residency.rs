@@ -49,49 +49,47 @@ impl LayersRestResidencyFxExt for crate::Renderer {
                     .add(bl.uniform_bytes(), bl.uniform_allocations());
             }
         };
-        for t in self.layers.targets.iter().flatten().chain(
-            self.layers
-                .tiled
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        for t in fx.targets.iter().flatten().chain(
+            fx.tiled
                 .active
                 .iter()
                 .flat_map(|al| al.tiles.iter().map(|tile| &tile.target)),
         ) {
             add_target(K::LayerTargetsLive, t);
         }
-        for t in self
-            .layers
-            .retained
+        for t in fx.retained
             .iter()
-            .chain(self.layers.tiled.retained.iter().map(|rt| &rt.target))
+            .chain(fx.tiled.retained.iter().map(|rt| &rt.target))
         {
             add_target(K::LayerTargetsRetained, t);
         }
-        for t in &self.layers.spare {
+        for t in &fx.spare {
             add_target(K::LayerTargetsSpare, t);
         }
-        self.layers.blur_atlas.collect_gpu_resources(out);
-        let pool_bytes = self.layers.blur_pool.bytes();
+        fx.blur_atlas.collect_gpu_resources(out);
+        let pool_bytes = fx.blur_pool.bytes();
         if pool_bytes > 0 {
             out.kind_mut(K::LayerBlurScratch)
-                .add(pool_bytes, self.layers.blur_pool.allocations());
+                .add(pool_bytes, fx.blur_pool.allocations());
         }
-        let (proj_bytes, quad_bytes) = self.layers.slabs.buffer_bytes();
+        let (proj_bytes, quad_bytes) = fx.slabs.buffer_bytes();
         if proj_bytes > 0 {
             out.kind_mut(K::UniformBuffers).add(proj_bytes, 1);
         }
         if quad_bytes > 0 {
             out.kind_mut(K::InstanceBuffers).add(quad_bytes, 1);
         }
-        if let Some(m) = &self.layers.mask {
+        if let Some(m) = &fx.mask {
             out.kind_mut(K::UniformBuffers).add(m.uniform_bytes(), 1);
         }
-        if let Some(c) = &self.layers.cutout {
+        if let Some(c) = &fx.cutout {
             out.kind_mut(K::UniformBuffers).add(c.uniform_bytes(), 1);
         }
-        if let Some(mb) = &self.layers.motion_blur {
+        if let Some(mb) = &fx.motion_blur {
             out.kind_mut(K::UniformBuffers).add(mb.uniform_bytes(), 1);
         }
-        self.layers.drop_shadow.collect_gpu_resources(out);
+        fx.drop_shadow.collect_gpu_resources(out);
     }
 }
 
@@ -109,16 +107,17 @@ impl LayersRestResidencyPrivFxExt for crate::Renderer {
         tally: &mut LayerTally<'_>,
         blur_out: &mut OwnerResidency,
     ) {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
         let base_bytes = |t: &Target| crate::residency::texture_logical_bytes(&t.texture);
         let mut active_count = 0u64;
         let mut retained_count = 0u64;
-        for (index, slot) in self.layers.targets.iter().enumerate() {
+        for (index, slot) in fx.targets.iter().enumerate() {
             let Some(t) = slot else { continue };
             active_count += 1;
             let b = base_bytes(t);
             tally.add_pinned(C::ActiveMonolithic, b, b, 1);
             let cached = matches!(
-                self.layers.planner.dispositions.get(index),
+                fx.planner.dispositions.get(index),
                 Some(Disposition::Cached { .. })
             );
             if let Some(s) = &t.shader {
@@ -129,9 +128,7 @@ impl LayersRestResidencyPrivFxExt for crate::Renderer {
                 }
             }
         }
-        for t in self
-            .layers
-            .tiled
+        for t in fx.tiled
             .active
             .iter()
             .flat_map(|al| al.tiles.iter().map(|tile| &tile.target))
@@ -150,39 +147,39 @@ impl LayersRestResidencyPrivFxExt for crate::Renderer {
                 tally.add_evictable(C::ShaderScratch, s.bytes(), 0, 1);
             }
         };
-        for t in &self.layers.retained {
+        for t in &fx.retained {
             retained_count += 1;
             add_evictable(C::RetainedMonolithic, t, true);
         }
-        for rt in &self.layers.tiled.retained {
+        for rt in &fx.tiled.retained {
             retained_count += 1;
             add_evictable(C::RetainedTiled, &rt.target, true);
         }
-        for t in &self.layers.spare {
+        for t in &fx.spare {
             add_evictable(C::Spare, t, false);
         }
-        let pool_bytes = self.layers.blur_pool.bytes();
+        let pool_bytes = fx.blur_pool.bytes();
         if pool_bytes > 0 {
-            let pool_allocs = self.layers.blur_pool.allocations();
-            if self.layers.has_active_render_blur() {
+            let pool_allocs = fx.blur_pool.allocations();
+            if fx.has_active_render_blur() {
                 blur_out.add_pinned(pool_bytes, pool_bytes, pool_allocs);
             } else {
                 blur_out.add_evictable(pool_bytes, 0, pool_allocs);
             }
         }
-        active_count = active_count.saturating_add(self.layers.blur_atlas.collect_residency(tally));
-        let sfb = &self.layers.scroll_fade_blur;
+        active_count = active_count.saturating_add(fx.blur_atlas.collect_residency(tally));
+        let sfb = &fx.scroll_fade_blur;
         active_count = active_count.saturating_add(
             tally.attribute(C::ScrollFadeBlur, |l| sfb.collect_residency(l, blur_out)),
         );
-        self.layers.drop_shadow.collect_residency(blur_out);
-        let (proj_bytes, quad_bytes) = self.layers.slabs.buffer_bytes();
+        fx.drop_shadow.collect_residency(blur_out);
+        let (proj_bytes, quad_bytes) = fx.slabs.buffer_bytes();
         let slab_bytes = proj_bytes.saturating_add(quad_bytes);
         let slab_allocs = u32::from(proj_bytes > 0) + u32::from(quad_bytes > 0);
         if slab_allocs > 0 {
             let used_slots = active_count.saturating_add(retained_count);
             let proj_used = used_slots
-                .saturating_mul(self.layers.slabs.proj_stride())
+                .saturating_mul(fx.slabs.proj_stride())
                 .min(proj_bytes);
             let quad_used = used_slots.saturating_mul(slab::QUAD_STRIDE).min(quad_bytes);
             let slab_used = proj_used.saturating_add(quad_used);

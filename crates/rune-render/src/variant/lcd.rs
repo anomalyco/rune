@@ -228,7 +228,8 @@ impl Renderer {
     /// Cancels and retires an in-flight `Lcd::Building` worker (for hidden rest / park) without
     /// discarding an already-built `Lcd::Built` pipeline or blocking the UI thread.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn cancel_lcd_build(&mut self) {
+    #[doc(hidden)]
+    pub fn cancel_lcd_build(&mut self) {
         if matches!(self.lcd, Lcd::Building(_)) {
             self.replace_lcd(Lcd::Unbuilt);
         }
@@ -236,7 +237,8 @@ impl Renderer {
 
     /// Non-blockingly reaps any finished `rune-subpixel-shader` worker threads.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn reap_lcd_workers(&mut self) {
+    #[doc(hidden)]
+    pub fn reap_lcd_workers(&mut self) {
         self.lcd_draining.reap_finished();
     }
 

@@ -8,6 +8,8 @@ use std::mem::{offset_of, size_of};
 use std::num::NonZeroU64;
 
 use super::plan::Planned;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use super::*;
 
 pub use rune_paint::MAX_MASK_STOPS;
@@ -544,7 +546,10 @@ impl LayersMaskFxExt for crate::Renderer {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 0;
         let mut has_mask = false;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden && l.mask.is_some() {
                 has_mask = true;
                 if !modes[..len].contains(&l.blend_mode) {
@@ -566,11 +571,12 @@ impl LayersMaskFxExt for crate::Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        let need_warmed = fx.mask.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let warmed = if self.layers.mask.is_none() { self.harvest_warmed_mask() } else { None };
+        let warmed = if need_warmed { self.harvest_warmed_mask() } else { None };
         #[cfg(target_arch = "wasm32")]
-        let warmed: Option<MaskPipelines> = None;
-        let cache = self.layers.mask.get_or_insert_with(|| {
+        let warmed: Option<MaskPipelines> = { let _ = need_warmed; None };
+        let cache = self.layers.fx.layers_or_init().mask.get_or_insert_with(|| {
             warmed.unwrap_or_else(|| MaskPipelines::new(device, &self.bind_layout, self.uber_key))
         });
         for &mode in &modes[..len] {
@@ -584,11 +590,13 @@ impl LayersMaskFxExt for crate::Renderer {
 
     /// Uploads uniform blocks for this frame's pending linear-mask draws when the cache is active.
     fn upload_layer_masks(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
-        if self.layers.mask.is_some() && self.layers.plan.iter().any(|l| l.mask.is_some()) {
+        if self.layers.fx.layers_ref().is_some_and(|fx| fx.mask.is_some() && fx.plan.iter().any(|l| l.mask.is_some())) {
             let ctx = self.descriptor_ctx(staging);
-            let layers = &mut self.layers;
-            if let Some(cache) = layers.mask.as_mut() {
-                cache.upload(device, staging, &layers.pending_masks, ctx, &mut layers.descriptor_commit);
+            let core = &mut self.layers;
+            if let Some(layers) = core.fx.layers_mut()
+                && let Some(cache) = layers.mask.as_mut()
+            {
+                cache.upload(device, staging, &core.pending_masks, ctx, &mut core.descriptor_commit);
             }
         }
     }
@@ -613,7 +621,11 @@ impl LayersMaskFxExt for crate::Renderer {
         target: &Target,
         mask_idx: usize,
     ) {
-        let Some(cache) = self.layers.mask.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            debug_assert!(false, "prepared linear mask layer composite cache");
+            return;
+        };
+        let Some(cache) = fx.mask.as_ref() else {
             debug_assert!(false, "prepared linear mask layer composite cache");
             return;
         };
@@ -621,7 +633,7 @@ impl LayersMaskFxExt for crate::Renderer {
             debug_assert!(false, "prepared linear mask layer composite pipeline");
             return;
         };
-        let Some(quad) = self.layers.slabs.quad_slice(target.slab_slot.index()) else {
+        let Some(quad) = fx.slabs.quad_slice(target.slab_slot.index()) else {
             return;
         };
         pass.set_pipeline(pipeline);

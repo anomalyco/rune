@@ -272,6 +272,32 @@ impl Connection {
         cancel_fd: Option<BorrowedFd<'_>>,
         zeroize_buffers: bool,
     ) -> Result<Reply> {
+        self.call_message_with_options(
+            destination,
+            path,
+            interface,
+            member,
+            args,
+            timeout,
+            cancel_fd,
+            zeroize_buffers,
+        )?
+        .decode_body()
+    }
+
+    /// Like [`Self::call_with_options`], returning the raw reply [`Message`] so callers can inspect
+    /// headers such as the serving peer's unique `sender` name before decoding the body.
+    pub fn call_message_with_options<Args: EncodeBody>(
+        &self,
+        destination: Option<&str>,
+        path: &str,
+        interface: Option<&str>,
+        member: &str,
+        args: &Args,
+        timeout: Duration,
+        cancel_fd: Option<BorrowedFd<'_>>,
+        zeroize_buffers: bool,
+    ) -> Result<Message> {
         let encoded = if zeroize_buffers {
             EncodedBody::encode_sensitive(args)?
         } else {
@@ -353,7 +379,7 @@ impl Connection {
         if reply.header.msg_type == MessageType::Error {
             return Err(reply.into_method_error());
         }
-        reply.decode_body()
+        Ok(reply)
     }
 
     /// Sends a one-way `METHOD_CALL` with `NO_REPLY_EXPECTED`.

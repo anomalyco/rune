@@ -1,5 +1,7 @@
 //! Compile-time field-verified `bytemuck::Pod` and `bytemuck::Zeroable` helper macro.
 
+#[macro_export]
+#[doc(hidden)]
 macro_rules! impl_pod_zeroable {
     ($name:ident { $($field:ident : $ty:ty),+ $(,)? }) => {
         const _: () = {
@@ -25,4 +27,5 @@ macro_rules! impl_pod_zeroable {
     };
 }
 
-pub(crate) use impl_pod_zeroable;
+#[doc(hidden)]
+pub use crate::impl_pod_zeroable;

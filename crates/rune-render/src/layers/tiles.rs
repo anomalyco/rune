@@ -568,7 +568,7 @@ impl Layers {
     /// Drops any retained monolithic targets belonging to a `node` that is now backed by tiles,
     /// parking smaller textures into `spare` so tile allocations can reuse them or reclaim VRAM
     /// before `Planner::decide_with_target_cap` and `commit_tiled_layers` run.
-    pub fn drop_monolithic_for_tiled(&mut self, accepted: &[TiledCandidate], spare_cap: u64) {
+    pub fn drop_monolithic_for_tiled(&mut self, accepted: &[TiledCandidate], spare_cap: u64, max_targets: usize) {
         if accepted.is_empty() || self.retained.is_empty() {
             return;
         }
@@ -579,7 +579,7 @@ impl Layers {
                 .is_some_and(|(n, _)| accepted.iter().any(|c| c.node == n));
             if is_tiled {
                 let evicted = self.retained.swap_remove(idx);
-                self.park(evicted, spare_cap);
+                self.park(evicted, spare_cap, max_targets);
             } else {
                 idx += 1;
             }

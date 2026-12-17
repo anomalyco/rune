@@ -756,13 +756,14 @@ fn layer_disables_occlusion(inst: &Instance) -> bool {
 /// Returns `true` when `inst` is a `Kind::Layer` marker with no opacity, blend, isolation,
 /// blur, effect, fade, transform, cutout, or occlusion-disabling flags.
 #[inline]
-pub(crate) fn is_pure_inline_layer_marker(inst: &Instance) -> bool {
+#[doc(hidden)]
+pub fn is_pure_inline_layer_marker(inst: &Instance) -> bool {
     inst.kind() == Some(Kind::Layer)
         && inst.fill[3].clamp(0.0, 1.0) == 1.0
         && inst.layer_blend() == Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
         && !inst.layer_isolated()
-        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && rune_paint::layer_blur_sigma(inst.params[2]) == 0.0
         && inst.params[3] == 0.0
         && inst.fade == [0; 4]
         && inst.layer_transform().is_none()

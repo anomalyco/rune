@@ -484,7 +484,7 @@ fn prepare_flushes_pending_bgr_masks_before_gpu_atlas_upload() {
     sync_ref.glyphs(sample, style, 1.0, [10.0, 20.0], &mut ref_quads);
     assert_eq!(quads.len(), ref_quads.len());
 
-    let gen_before = renderer.layers_fx().atlas_content_gen;
+    let gen_before = renderer.layers.atlas_content_gen;
     renderer.prepare(&device, &queue, &mut text.atlas, &[], (320, 200));
 
     assert!(
@@ -496,7 +496,7 @@ fn prepare_flushes_pending_bgr_masks_before_gpu_atlas_upload() {
         "flushed BGR masks must be uploaded during frame-1 prepare, not left dirty for frame 2"
     );
     assert!(
-        renderer.layers_fx().atlas_content_gen > gen_before,
+        renderer.layers.atlas_content_gen > gen_before,
         "frame-1 upload of flushed BGR masks must advance atlas_content_gen"
     );
 

@@ -4,7 +4,7 @@
 //! redundant writes on steady frames.
 
 use crate::Globals;
-use crate::layers::slab::PROJ_BYTES;
+use crate::layers_core::slab_bind::PROJ_BYTES;
 use crate::upload::Uploads;
 
 use super::{ZERO_PROJECTION, globals_fallback_offset};
@@ -34,7 +34,7 @@ mod gpu {
     use rune_image::pixels::ImageAtlas;
     use rune_text::Atlas;
 
-    use crate::layers::slab::PROJ_BYTES;
+    use crate::layers_core::slab_bind::PROJ_BYTES;
     use crate::{
         EffectPhase, EffectSite, Globals, Instance, KIND_RECT, NO_CLIP, OFFSCREEN_FORMAT,
         Offscreen, Renderer, ScaledPaint, ScaledPaintParts,

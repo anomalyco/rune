@@ -7,6 +7,7 @@ use super::{
     BatchGroup, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
     gap_touches_region, pack_batch, padded_tile, plan_batches, plan_region, rects_overlap, summarize_gap,
 };
+use crate::layers::fx_ext::BackdropBlurDrawFxExt as _;
 use crate::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, NO_CLIP};
 
 fn rect_inst(rect: [f32; 4]) -> Instance {
@@ -424,7 +425,7 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
         rune_core::ColorMatrix::saturate(1.6),
     )]);
     let snapshot = |r: &crate::Renderer| {
-        let blur = r.backdrop_blur.as_ref().expect("backdrop blur");
+        let blur = r.backdrop_blur_fx().expect("backdrop blur");
         let pyr = blur.pyramid.as_ref().expect("pyramid");
         let filter = blur.filter.as_ref().expect("filter gpu");
         (pyr.generation, blur.uniforms.clone_handle(), filter.uniforms.clone_handle())
@@ -448,7 +449,7 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
     assert_ne!(b3, b1);
     assert_ne!(f3, f1);
     {
-        let blur = renderer.backdrop_blur.as_ref().unwrap();
+        let blur = renderer.backdrop_blur_fx().unwrap();
         assert!(blur.has_backdrop_binding(crate::OFFSCREEN_FORMAT));
         let filter = blur.filter.as_ref().unwrap();
         assert!(filter.result.is_some());
@@ -467,7 +468,7 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
 
     // Explicit `has_unsubmitted()` with `unsubmitted_flush == false` also rotates all handles.
     let mut enc2 = device.create_command_encoder(&Default::default());
-    let sync = std::sync::Arc::clone(&renderer.backdrop_blur.as_ref().unwrap().pyramid.as_ref().unwrap().encode_sync);
+    let sync = std::sync::Arc::clone(&renderer.backdrop_blur_fx().unwrap().pyramid.as_ref().unwrap().encode_sync);
     let seq = renderer.layers.encode_tracker.alloc_seq();
     sync.on_record(seq);
     renderer.layers.encode_tracker.record_encoder(&mut enc2, vec![(sync, seq)]);
@@ -489,13 +490,13 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
     // Unsubmitted flush during an empty (`!any`) prepare clears `white_uploaded` so the next
     // active blur re-stages the 1x1 white mask instead of assuming an unsubmitted frame landed.
     renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, (0, 0), false, true, false);
-    assert!(!renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+    assert!(!renderer.backdrop_blur_fx().unwrap().white_uploaded);
     renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, vp, false, false, false);
-    assert!(renderer.backdrop_blur.as_ref().unwrap().white_uploaded);
+    assert!(renderer.backdrop_blur_fx().unwrap().white_uploaded);
 
     // Dropping the pyramid releases reusable `pending_records` scratch capacity and updates `cpu_heap_bytes`.
-    renderer.backdrop_blur.as_mut().unwrap().drop_pyramid();
-    let filter = renderer.backdrop_blur.as_ref().unwrap().filter.as_ref().unwrap();
+    renderer.backdrop_blur_fx_mut().unwrap().drop_pyramid();
+    let filter = renderer.backdrop_blur_fx().unwrap().filter.as_ref().unwrap();
     assert_eq!(filter.pending_records.capacity(), 0);
     assert_eq!(filter.scratch.capacity(), 0);
     assert_eq!(

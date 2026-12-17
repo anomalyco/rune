@@ -2,7 +2,10 @@
 
 use std::num::NonZeroU8;
 
-use super::{Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, Target, descriptor, slab};
+use super::{
+    Blend, Disposition, Instance, Kind, LayerRenderSig, Layers, LayersFxSlotExt as _, Target,
+    descriptor, slab,
+};
 use crate::hash_bits;
 
 impl Target {
@@ -24,33 +27,7 @@ impl Target {
 
 impl Layers {
     #[inline]
-    pub fn bump_atlas_content_gen(&mut self) {
-        self.atlas_content_gen = self.atlas_content_gen.wrapping_add(1);
-        if self.atlas_content_gen == 0 {
-            self.atlas_content_gen = 1;
-        }
-        self.blur_atlas.invalidate_render_reuse();
-    }
-
-    /// Bumps both `atlas_structural_gen` and `atlas_content_gen` when a glyph/outline atlas
-    /// undergoes a structural mutation (page grow/shrink/reset/rebind/eviction) that invalidates
-    /// existing UVs or bind groups.
-    #[inline]
-    pub fn bump_atlas_structural_gen(&mut self) {
-        self.atlas_structural_gen = self.atlas_structural_gen.wrapping_add(1);
-        if self.atlas_structural_gen == 0 {
-            self.atlas_structural_gen = 1;
-        }
-        self.bump_atlas_content_gen();
-    }
-
-    #[inline]
-    pub fn bump_image_content_gen(&mut self) {
-        self.image_content_gen = self.image_content_gen.wrapping_add(1);
-        if self.image_content_gen == 0 {
-            self.image_content_gen = 1;
-        }
-        self.bump_all_image_content_versions();
+    pub(crate) fn on_image_content_bump(&mut self) {
         for t in self.targets.iter_mut().flatten() {
             if t.rendered_sig.is_some_and(|s| s.image_gen != 0) {
                 t.invalidate_render_reuse();
@@ -62,26 +39,6 @@ impl Layers {
             }
         }
         self.scroll_fade_blur.invalidate_image_reuse();
-    }
-
-    /// Advances only `image_structural_gen` when a structural image-atlas page mutation
-    /// (drop, unbind, resize/recreate, compaction, relocation, or ring rotation) already updates
-    /// per-page `image_content_gen` separately.
-    #[inline]
-    pub fn bump_image_structural_gen_only(&mut self) {
-        self.image_structural_gen = self.image_structural_gen.wrapping_add(1);
-        if self.image_structural_gen == 0 {
-            self.image_structural_gen = 1;
-        }
-    }
-
-    /// Bumps both `image_structural_gen` and `image_content_gen` when the image atlas undergoes a
-    /// structural mutation (page drop, unbind, resize/recreate, compaction, relocation, clear, or
-    /// prune) that invalidates existing UVs or bind groups.
-    #[inline]
-    pub fn bump_image_structural_gen(&mut self) {
-        self.bump_image_structural_gen_only();
-        self.bump_image_content_gen();
     }
 
     #[inline]
@@ -105,28 +62,34 @@ impl LayersScanReuseFxExt for crate::Renderer {
         let ctx = self.descriptor_ctx(staging);
         self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        for index in 0..self.layers.plan.len() {
-            let rect = match self.layers.planner.dispositions.get(index).copied() {
-                Some(Disposition::Render { rect, cache: None }) => rect,
-                Some(Disposition::Cached { .. }) => {
-                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                        t.clear_uncached_render_reuse();
+        let Some(plan_len) = self.layers.fx.layers_ref().map(|fx| fx.plan.len()) else {
+            return;
+        };
+        for index in 0..plan_len {
+            let rect = {
+                let fx = self.layers.fx.layers_mut().unwrap();
+                match fx.planner.dispositions.get(index).copied() {
+                    Some(Disposition::Render { rect, cache: None }) => rect,
+                    Some(Disposition::Cached { .. }) => {
+                        if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
+                            t.clear_uncached_render_reuse();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                _ => {
-                    if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
-                        t.invalidate_render_reuse();
+                    _ => {
+                        if let Some(t) = fx.targets.get_mut(index).and_then(Option::as_mut) {
+                            t.invalidate_render_reuse();
+                        }
+                        continue;
                     }
-                    continue;
                 }
             };
             if self.ancestor_skip_render(index) {
-                if let Some(t) = self.layers.targets[index].as_mut() { t.skip_render = true; }
+                if let Some(t) = self.layers.fx.layers_mut().unwrap().targets[index].as_mut() { t.skip_render = true; }
                 continue;
             }
             let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
-            let layers = &mut self.layers;
+            let layers = self.layers.fx.layers_mut().unwrap();
             if let Some(t) = layers.targets[index].as_mut() {
                 let (sig, image_mask) = match sig_and_mask { Some((s, m)) => (Some(s), m), None => (None, 0) };
                 if sig.is_some()
@@ -162,24 +125,30 @@ impl LayersScanReuseFxExt for crate::Renderer {
         let ctx = self.descriptor_ctx(staging);
         self.layers.encode_tracker.prune_finished();
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
-        for index in 0..self.layers.plan.len() {
-            match self.layers.planner.dispositions.get(index).copied() {
+        let Some(plan_len) = self.layers.fx.layers_ref().map(|fx| fx.plan.len()) else {
+            return;
+        };
+        for index in 0..plan_len {
+            let disp = self.layers.fx.layers_ref().unwrap().planner.dispositions.get(index).copied();
+            match disp {
                 Some(Disposition::Cached { .. }) => {
-                    let layers = &mut self.layers;
+                    let core = &mut self.layers;
+                    let layers = core.fx.layers_mut().unwrap();
                     if let Some(t) = layers.targets[index].as_ref() {
-                        layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut layers.descriptor_commit);
+                        layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut core.descriptor_commit);
                     }
                 }
                 Some(Disposition::Render { cache: None, .. }) => {
                     let ancestor_skip = self.ancestor_skip_render(index);
-                    let layers = &mut self.layers;
+                    let core = &mut self.layers;
+                    let layers = core.fx.layers_mut().unwrap();
                     let Some(t) = layers.targets[index].as_mut() else { continue; };
                     let slot = t.slab_slot.index();
                     let confirmed = Self::target_render_confirmed(t, slot, ctx, &layers.slabs, unsubmitted_flush);
                     if ancestor_skip {
                         t.skip_render = true;
                     } else {
-                        let expected_img = layers.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
+                        let expected_img = core.page_bindings.image_content_hash(t.rendered_image_mask, image_gen);
                         let valid = t.rendered_sig.is_some_and(|sig| {
                             sig.matches_format_and_srgb(format, srgb_blend)
                                 && sig.fade_stops == fade_stops
@@ -199,18 +168,20 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         }
                     }
                     if !t.skip_render {
-                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
+                        layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
                     }
-                    layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut layers.descriptor_commit);
+                    layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
                 }
                 _ => {}
             }
         }
-        let active_pages = self.layers.blur_atlas.active_pages;
+        let core = &mut self.layers;
+        let fx = core.fx.layers_mut().unwrap();
+        let active_pages = fx.blur_atlas.active_pages;
         for page_idx in 0..active_pages {
-            let slot_idx = self.layers.blur_atlas.pages[page_idx].capture.slab_slot.index();
-            let proj_ok = self.layers.slabs.projection_is_submitted(slot_idx, ctx);
-            let page = &mut self.layers.blur_atlas.pages[page_idx];
+            let slot_idx = fx.blur_atlas.pages[page_idx].capture.slab_slot.index();
+            let proj_ok = fx.slabs.projection_is_submitted(slot_idx, ctx);
+            let page = &mut fx.blur_atlas.pages[page_idx];
             let valid = page.capture_valid
                 && page.rendered_fade_stops == fade_stops
                 && page.composite_binding == bindings;
@@ -230,30 +201,30 @@ impl LayersScanReuseFxExt for crate::Renderer {
                 page.encoded_lost_gen = ctx.lost_gen;
                 page.encoded_error_gen = ctx.error_gen;
                 page.encode_sync.invalidate();
-                self.layers.slabs.reupload_projection_if_unconfirmed(
+                fx.slabs.reupload_projection_if_unconfirmed(
                     slot_idx,
                     ctx,
-                    &mut self.layers.descriptor_commit,
+                    &mut core.descriptor_commit,
                 );
             } else {
                 page.invalidate_render_reuse();
-                self.layers.slabs.reupload_projection_if_unconfirmed(
+                fx.slabs.reupload_projection_if_unconfirmed(
                     slot_idx,
                     ctx,
-                    &mut self.layers.descriptor_commit,
+                    &mut core.descriptor_commit,
                 );
             }
-            for ts in self.layers.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
-                if self.layers.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
-                    self.layers.slabs.reupload_projection_if_unconfirmed(
+            for ts in fx.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
+                if fx.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
+                    fx.slabs.reupload_projection_if_unconfirmed(
                         ts.slab_slot.index(),
                         ctx,
-                        &mut self.layers.descriptor_commit,
+                        &mut core.descriptor_commit,
                     );
                 }
             }
         }
-        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
+        fx.slabs.flush_cached(staging, ctx, &mut core.descriptor_commit);
     }
 }
 
@@ -273,7 +244,8 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
         rect: [f32; 4],
         instances: &[Instance],
     ) -> Option<(LayerRenderSig, u64)> {
-        let l = self.layers.plan[index];
+        let fx = self.layers.fx.layers_ref()?;
+        let l = fx.plan[index];
         if l.cache.is_some()
             || !l.blur.is_finite()
             || l.shader.is_some()
@@ -304,7 +276,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             return None;
         }
         let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-        for (child_idx, child) in self.layers.plan.iter().enumerate().skip(index + 1) {
+        for (child_idx, child) in fx.plan.iter().enumerate().skip(index + 1) {
             if child.begin >= l.end {
                 break;
             }
@@ -322,7 +294,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             // mode (after breaker fallbacks and ancestor clip/support clamping) so changes to
             // breaker health or enclosing filter support invalidate the parent even when raw
             // instance bytes are unchanged.
-            let disp = self.layers.planner.dispositions.get(child_idx).copied()?;
+            let disp = fx.planner.dispositions.get(child_idx).copied()?;
             let (disp_tag, disp_rect) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
@@ -403,10 +375,10 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
     }
 
     fn ancestor_skip_render(&self, index: usize) -> bool {
-        let mut cur = self.layers.plan[index].parent;
+        let Some(fx) = self.layers.fx.layers_ref() else { return false };
+        let mut cur = fx.plan[index].parent;
         while let Some(p) = cur {
-            if self
-                .layers
+            if fx
                 .targets
                 .get(p)
                 .and_then(Option::as_ref)
@@ -414,7 +386,7 @@ impl LayersScanReusePrivFxExt for crate::Renderer {
             {
                 return true;
             }
-            cur = self.layers.plan[p].parent;
+            cur = fx.plan[p].parent;
         }
         false
     }

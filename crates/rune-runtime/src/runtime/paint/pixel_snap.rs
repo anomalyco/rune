@@ -50,7 +50,10 @@ use layer::{IDENTITY, Layer, LayerPhase, LayerPose, LayerSnap, NO_LAYER, affine,
 use edges::{snap_with_shift_cap, start};
 #[cfg(any(test, feature = "test-helpers"))]
 use edges::snap_with;
-#[doc(hidden)] pub use edges::{frames, hairline, line_width, offset_delta_px, offset_snap_rect, resting, snap, snap_with_shift};
+#[doc(hidden)] pub use crate::runtime::paint::state::pixel_snap::{
+    Parent, Rest, frames, hairline, line_width, offset_delta_px, offset_snap_rect, quantize_px,
+    resting, round, snap, snap_with_shift, text_glide,
+};
 #[doc(hidden)] pub use rigid::{RIGID_EPS, rigid_shift_px};
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use rigid::RIGID_SETTLE;
@@ -141,14 +144,6 @@ use edges::snap_with;
     })
 }
 
-/// How far a gliding box's top (device px) sits below its nearest whole pixel: its glyphs lay
-/// out from that pixel (moved by the fraction its resting box sits off the grid, as at rest) and
-/// move down by this ([`crate::text::TextSystem::set_glide`]), so they keep their place against
-/// the box instead of stepping a pixel at a time, and its last frame lays out as rest does.
-#[doc(hidden)] pub fn text_glide(top: f32) -> f32 {
-    let g = top - top.round();
-    if g.abs() < 1.0 / 64.0 { 0.0 } else { g }
-}
 
 /// One moving node's glide: its edges' corrections go from `from` to `to` (the resting rect's
 /// rounding) as their motion goes from `span` to 0.
@@ -186,73 +181,6 @@ impl Glide {
     }
 }
 
-/// A box's edges (device px, less its rigid translation): `exact`, and `at` where it draws them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)] pub struct Rest {
-    #[doc(hidden)] pub exact: [f32; 4],
-    #[doc(hidden)] pub at: [f32; 4],
-}
-
-/// A box's edges where it comes to rest, which its children centre against, where it is now,
-/// which a child that starts to glide measures the correction it drew with against, and how
-/// much of each edge's glide is left.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[doc(hidden)] pub struct Parent {
-    #[doc(hidden)] pub rest: Rest,
-    #[doc(hidden)] pub now: Rest,
-    #[doc(hidden)] pub left: [f32; 4],
-}
-
-impl Parent {
-    /// Resting exact and snapped edges for child centre-snapping.
-    #[inline]
-    #[doc(hidden)] pub fn rest(&self) -> Rest {
-        self.rest
-    }
-
-    /// How far its exact resting top-left sits from where it rests snapped (device px), `rigid`
-    /// as it was snapped with: where a text inside lays out from, at rest and through a glide alike.
-    #[doc(hidden)] pub fn exact_off(&self, rigid: [f32; 2]) -> [f32; 2] {
-        core::array::from_fn(|a| self.rest.exact[a] + rigid[a] - self.rest.at[a] - round(rigid[a]))
-    }
-
-    /// Whether any edge of this parent is still gliding.
-    #[inline]
-    #[doc(hidden)] pub fn left_moving(&self) -> bool {
-        self.left != [0.0; 4]
-    }
-
-    /// Shifts a non-gliding parent's exact and snapped horizontal edges by `(ddx_px, shift_x)`.
-    #[inline]
-    #[doc(hidden)] pub fn translate_rest_x(mut self, ddx_px: f32, shift_x: f32) -> Self {
-        (self.rest.exact[0], self.rest.exact[2], self.now.exact[0], self.now.exact[2]) = (self.rest.exact[0] + ddx_px, self.rest.exact[2] + ddx_px, self.now.exact[0] + ddx_px, self.now.exact[2] + ddx_px);
-        (self.rest.at[0], self.rest.at[2], self.now.at[0], self.now.at[2]) = (self.rest.at[0] + shift_x, self.rest.at[2] + shift_x, self.now.at[0] + shift_x, self.now.at[2] + shift_x);
-        self
-    }
-    /// Updates a steady-target gliding parent's current horizontal edges and remaining glide progress.
-    #[inline]
-    #[doc(hidden)] pub fn advance_glide_x(mut self, free_x: [f32; 2], at_x: [f32; 2], left: [f32; 4]) -> Self {
-        (self.now.exact[0], self.now.exact[2], self.now.at[0], self.now.at[2], self.left) = (free_x[0], free_x[1], at_x[0], at_x[1], left);
-        self
-    }
-    /// True when `other` kept the same resting/vertical state while translating `now` horizontally by `(ddx_px, shift_x)`.
-    #[inline]
-    #[doc(hidden)] pub fn matches_gliding_x(&self, other: &Self, ddx_px: f32, shift_x: f32) -> bool {
-        let eq = |a: f32, b: f32| a.to_bits() == b.to_bits() && !a.is_nan();
-        (0..4).all(|k| eq(self.rest.exact[k], other.rest.exact[k]) && eq(self.rest.at[k], other.rest.at[k]))
-            && eq(self.now.exact[0] + ddx_px, other.now.exact[0]) && eq(self.now.exact[2] + ddx_px, other.now.exact[2])
-            && eq(self.now.exact[1], other.now.exact[1]) && eq(self.now.exact[3], other.now.exact[3])
-            && eq(self.now.at[0] + shift_x, other.now.at[0]) && eq(self.now.at[2] + shift_x, other.now.at[2])
-            && eq(self.now.at[1], other.now.at[1]) && eq(self.now.at[3], other.now.at[3]) && eq(self.left[1], other.left[1]) && eq(self.left[3], other.left[3])
-    }
-
-    /// Its bits, for `paint_keep`'s comparison of inherited snapping geometry.
-    #[doc(hidden)] pub fn hash_bits(&self, h: &mut impl std::hash::Hasher) {
-        for v in self.rest.exact.iter().chain(&self.rest.at).chain(&self.now.exact).chain(&self.now.at).chain(&self.left) {
-            h.write_u32(v.to_bits());
-        }
-    }
-}
 
 /// Read-only preview of a steady-target horizontal spring glide for `PaintKeep` layout-shift reuse.
 #[derive(Clone, Copy)]
@@ -765,16 +693,4 @@ impl Glides {
 #[inline(always)]
 #[doc(hidden)] pub fn glide_bit(id: NodeId) -> u64 {
     1 << (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58)
-}
-
-/// Rounds half up on the device grid, the same way at every position.
-#[doc(hidden)] pub fn round(v: f32) -> f32 {
-    (v + 0.5).floor()
-}
-
-/// Quantizes a device-pixel offset onto the 1/64 px grid so adding it to a snapped integer
-/// coordinate and translating by an integer scroll shift stays bit-exact across `f32` binades.
-#[inline(always)]
-#[doc(hidden)] pub fn quantize_px(v: f32) -> f32 {
-    if v.abs() < 131_072.0 { (v * 64.0).round() / 64.0 + 0.0 } else { v }
 }

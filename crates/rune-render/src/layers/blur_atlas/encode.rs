@@ -10,6 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use super::super::encode::TargetEncodeSync;
+use super::super::fx_ext::{
+    LayersCutoutFxExt as _, LayersDropShadowEncodeFxExt as _, LayersMaskFxExt as _,
+    LayersMotionBlurGpuFxExt as _,
+};
 use super::super::*;
 use super::{ATLAS_PARENT_ID, BlurAtlasQuad, BlurCompositeSource, CaptureCmd, PageCaptureMode};
 
@@ -25,10 +29,13 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
         recorded_targets: &mut Vec<(Arc<TargetEncodeSync>, u64)>,
     ) {
-        if !self.layers.blur_atlas.has_active() {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        if !fx.blur_atlas.has_active() {
             return;
         }
-        let Some(pipelines) = self.layers.blur_atlas.pipelines.as_ref() else {
+        let Some(pipelines) = fx.blur_atlas.pipelines.as_ref() else {
             return;
         };
         let layer_fmt = self.layer_format();
@@ -45,7 +52,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         let qsize = size_of::<BlurAtlasQuad>() as u64;
         let inst_stride = size_of::<Instance>() as u64;
 
-        for page in self.layers.blur_atlas.active_pages() {
+        for page in fx.blur_atlas.active_pages() {
             if page.depth != depth || (page.tiles.is_empty() && page.cohort_layout.is_empty()) {
                 continue;
             }
@@ -65,8 +72,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                 self.frame_draw_counters.add_pass();
                 #[cfg(any(test, feature = "test-hooks"))]
                 if !page.tiles.is_empty() {
-                    self.layers
-                        .blur_atlas
+                    fx.blur_atlas
                         .capture_passes_encoded
                         .fetch_add(1, Ordering::Relaxed);
                 }
@@ -103,8 +109,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                     let mut active_additive = false;
                     pass.set_pipeline(capture_pipeline);
                     #[cfg(any(test, feature = "test-hooks"))]
-                    self.layers
-                        .blur_atlas
+                    fx.blur_atlas
                         .encoded_pipeline_switches
                         .fetch_add(1, Ordering::Relaxed);
                     pass.set_vertex_buffer(0, page.capture_instances.slice(..));
@@ -121,8 +126,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                     };
                                     pass.set_pipeline(pipe);
                                     #[cfg(any(test, feature = "test-hooks"))]
-                                    self.layers
-                                        .blur_atlas
+                                    fx.blur_atlas
                                         .encoded_pipeline_switches
                                         .fetch_add(1, Ordering::Relaxed);
                                     active_additive = additive;
@@ -142,8 +146,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                 if bound_group != Some(bind) {
                                     pass.set_bind_group(0, bg, &[]);
                                     #[cfg(any(test, feature = "test-hooks"))]
-                                    self.layers
-                                        .blur_atlas
+                                    fx.blur_atlas
                                         .encoded_bind_switches
                                         .fetch_add(1, Ordering::Relaxed);
                                     bound_group = Some(bind);
@@ -162,7 +165,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                 scissor,
                             } => {
                                 if let Some(cp) = composite_pipeline
-                                    && let Some(cpage) = self.layers.blur_atlas.active_pages().get(usize::from(child_page))
+                                    && let Some(cpage) = fx.blur_atlas.active_pages().get(usize::from(child_page))
                                     && let Some(bg) = cpage.composite_bind_for(
                                         source,
                                         Some((ATLAS_PARENT_ID, page.capture.slab_slot.index())),
@@ -177,8 +180,8 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                     pass.set_bind_group(0, bg, &[]);
                                     #[cfg(any(test, feature = "test-hooks"))]
                                     {
-                                        self.layers.blur_atlas.encoded_pipeline_switches.fetch_add(2, Ordering::Relaxed);
-                                        self.layers.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
+                                        fx.blur_atlas.encoded_pipeline_switches.fetch_add(2, Ordering::Relaxed);
+                                        fx.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
                                     }
                                     pass.set_vertex_buffer(0, page.nested_quads.slice(byte_start..byte_start + inst_stride));
                                     self.frame_draw_counters.add_draws(1);
@@ -235,7 +238,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                 // Never overwrites `page.view`; leaves finished Reduced output in `red_out`.
                 if page.reduced_count > 0 {
                     let red_out = if page.pool_exclusive {
-                        self.layers.blur_pool.work_view()
+                        fx.blur_pool.work_view()
                     } else {
                         page.reduced_scratch.as_ref().map(|(_, v)| v)
                     };
@@ -246,7 +249,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                     };
                     if let Some(red_out) = red_out
                         && let Some(red_h_bind) = red_h_bind
-                        && let Some(primary_view) = self.layers.blur_pool.primary_view()
+                        && let Some(primary_view) = fx.blur_pool.primary_view()
                         && let Some(primary_v_bind) = page.primary_v_bind.as_ref()
                     {
                         let r_bytes = u64::from(page.reduced_count) * qsize;
@@ -296,7 +299,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                 // Direct SECOND (always 1 pass): page -> direct_out (composite evaluates inline 1D-V).
                 if page.direct_count > 0 {
                     let direct_out = if page.pool_exclusive {
-                        self.layers.blur_pool.primary_view()
+                        fx.blur_pool.primary_view()
                     } else {
                         page.direct_scratch.as_ref().map(|(_, v)| v)
                     };
@@ -341,17 +344,20 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         if slot_range.is_empty() {
             return;
         }
-        let Some(pipelines) = self.layers.blur_atlas.pipelines.as_ref() else {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        let Some(pipelines) = fx.blur_atlas.pipelines.as_ref() else {
             return;
         };
         let Some(pipeline) = pipelines.get_composite(format) else {
             return;
         };
-        let Some(page) = self.layers.blur_atlas.active_pages().get(page_idx) else {
+        let Some(page) = fx.blur_atlas.active_pages().get(page_idx) else {
             return;
         };
         let parent_key = target
-            .and_then(|p| self.layers.targets.get(p))
+            .and_then(|p| fx.targets.get(p))
             .and_then(Option::as_ref)
             .map(|pt| (pt.identity, pt.slab_slot.index()));
         let Some(bg) = page.composite_bind_for(source, parent_key) else {
@@ -365,8 +371,8 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         pass.set_bind_group(0, bg, &[]);
         #[cfg(any(test, feature = "test-hooks"))]
         {
-            self.layers.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
-            self.layers.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
+            fx.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
+            fx.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
         }
         pass.set_vertex_buffer(0, page.composite_quads.slice(byte_start..byte_end));
         self.frame_draw_counters.add_draws(1);
@@ -382,8 +388,9 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
         child_index: usize,
         tile_blend: Blend,
     ) {
-        let Some(l) = self.layers.plan.get(child_index).copied() else { return };
-        let Some(t) = self.layers.targets.get(child_index).and_then(Option::as_ref) else { return };
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        let Some(l) = fx.plan.get(child_index).copied() else { return };
+        let Some(t) = fx.targets.get(child_index).and_then(Option::as_ref) else { return };
         let blend_mode = if !l.blend_mode.is_normal() {
             l.blend_mode
         } else {
@@ -399,8 +406,8 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
             self.draw_masked_pass(pass, format, blend_mode, t, mask_idx);
             self.frame_draw_counters.add_draws(1);
         } else if matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
-            if let Some(pipeline) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
-                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            if let Some(pipeline) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
             {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &t.composite, &[]);
@@ -409,8 +416,8 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                 pass.draw(0..4, 0..1);
             }
         } else if !l.blend_mode.is_normal() {
-            if let Some((_, _, pipeline)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
-                && let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index())
+            if let Some((_, _, pipeline)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
+                && let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index())
             {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &t.composite, &[]);
@@ -424,7 +431,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
             } else {
                 self.layer_composite_pipeline(format)
             };
-            if let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) {
+            if let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &t.composite, &[]);
                 pass.set_vertex_buffer(0, quad);
@@ -486,9 +493,9 @@ impl LayersBlurAtlasEncodePrivFxExt for crate::Renderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind, &[]);
         #[cfg(any(test, feature = "test-hooks"))]
-        {
-            self.layers.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
-            self.layers.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
+        if let Some(fx) = self.layers.fx.layers_ref() {
+            fx.blur_atlas.encoded_pipeline_switches.fetch_add(1, Ordering::Relaxed);
+            fx.blur_atlas.encoded_bind_switches.fetch_add(1, Ordering::Relaxed);
         }
         pass.set_vertex_buffer(0, quads);
         self.frame_draw_counters.add_draws(1);

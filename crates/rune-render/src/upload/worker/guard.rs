@@ -517,7 +517,8 @@ pub fn evict_image_uploader_by_key(device_key: u64) {
 /// rest eviction on a shared device never drops textures actively shown by another window.
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn touch_active_for_device(
+#[doc(hidden)]
+pub fn touch_active_for_device(
     device_key: u64,
     active_slot_ptrs: &std::collections::HashSet<usize>,
     now: rune_core::time::Instant,
@@ -533,7 +534,8 @@ pub(crate) fn touch_active_for_device(
 /// or any sibling window sharing the device).
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn evict_stale_for_device(
+#[doc(hidden)]
+pub fn evict_stale_for_device(
     device_key: u64,
     keep_slot_ptrs: &std::collections::HashSet<usize>,
     now: rune_core::time::Instant,

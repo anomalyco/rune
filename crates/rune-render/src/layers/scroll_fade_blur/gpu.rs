@@ -6,13 +6,16 @@ use std::sync::atomic::Ordering;
 
 use super::super::descriptor::{DescriptorCtx, DescriptorSlot, QUAD_BYTES, SCROLL_FADE_BLUR_UNIFORM_BYTES};
 use super::super::plan::{Disposition, Planned};
-use super::super::{Target, slab};
+use super::super::{LayersFxSlotExt as _, Target, slab};
 use super::{
     ChildCompositeSpec, ScrollFadeBlurPipelines, ScrollFadeBlurUniforms, ScrollFadeExemptRange,
     StripGeometry, StripLayout, strip_bucket, strip_sync_confirmed, trim_child_composites,
 };
 pub use super::{ChildComposite, ChildCompositeKey, scissor_for_rect};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
 use crate::layers::LayersPrivFxExt as _;
+use crate::layers::fx_ext::LayersBindingsRebindFxExt as _;
 use crate::{BlendMode, Instance, Kind, LayerSpec};
 
 /// Content fingerprint of one active blurred strip's captured source + Pass 1 blur output.
@@ -290,7 +293,10 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
     ) {
         const _: () = assert!(BlendMode::COUNT <= 16);
         let mut mode_bits = 0u16;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden && l.scroll_fade_blur.is_some() {
                 mode_bits |= 1u16 << l.blend_mode.as_u8();
             }
@@ -304,16 +310,19 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        let need_warmed = fx.scroll_fade_blur.pipelines.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let warmed = if self.layers.scroll_fade_blur.pipelines.is_none() {
+        let warmed = if need_warmed {
             self.harvest_warmed_scroll_fade_blur()
         } else {
             None
         };
         #[cfg(target_arch = "wasm32")]
-        let warmed: Option<ScrollFadeBlurPipelines> = None;
+        let warmed: Option<ScrollFadeBlurPipelines> = { let _ = need_warmed; None };
         let cache = self
             .layers
+            .fx
+            .layers_or_init()
             .scroll_fade_blur
             .pipelines
             .get_or_insert_with(|| {
@@ -341,11 +350,14 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
         staging: &rune_staging::Staging,
         instances: &[Instance],
     ) {
-        let mut old_strips: Vec<StripTarget> = std::mem::take(&mut self.layers.scroll_fade_blur.active)
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        let mut old_strips: Vec<StripTarget> = std::mem::take(&mut fx.scroll_fade_blur.active)
             .into_iter()
             .flat_map(|a| a.strips.into_iter().flatten())
             .collect();
-        if self.layers.pending_scroll_fade_blurs.is_empty() || self.layers.scroll_fade_blur.pipelines.is_none() {
+        if self.layers.pending_scroll_fade_blurs.is_empty() || fx.scroll_fade_blur.pipelines.is_none() {
             // Drop any old strips immediately when no scroll-fade blur is active.
             return;
         }
@@ -358,20 +370,24 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
         let mut next_active = Vec::new();
         #[cfg(any(test, feature = "test-hooks"))]
         let mut child_bind_creates = 0u64;
-        for index in 0..self.layers.plan.len() {
-            if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
-                continue;
-            }
-            if !viewport_valid {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
-                continue;
-            }
-            let l = self.layers.plan[index];
+        let plan_len = self.layers.fx.layers_ref().unwrap().plan.len();
+        for index in 0..plan_len {
+            let l = {
+                let fx = self.layers.fx.layers_mut().unwrap();
+                if !matches!(fx.planner.dispositions.get(index), Some(Disposition::ScrollFadeBlur { .. })) {
+                    continue;
+                }
+                if !viewport_valid {
+                    fx.planner.dispositions[index] = Disposition::Inline;
+                    continue;
+                }
+                fx.plan[index]
+            };
             let Some(sfb_idx) = l.scroll_fade_blur else { continue };
             let Some(draw) = self.layers.pending_scroll_fade_blurs.get(sfb_idx).cloned() else { continue };
             let layout = StripLayout::from_draw(&draw);
             if layout.active_count() == 0 {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
+                self.layers.fx.layers_mut().unwrap().planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
             let mut buckets: [Option<([u32; 2], [u32; 2], [u32; 2])>; 4] = [None; 4];
@@ -384,7 +400,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                 }
             }
             if !dims_fit {
-                self.layers.planner.dispositions[index] = Disposition::Inline;
+                self.layers.fx.layers_mut().unwrap().planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
             let mut strips: [Option<StripTarget>; 4] = [None, None, None, None];
@@ -419,9 +435,10 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                         None => { all_fit = false; break; }
                     },
                 };
+                let fx = self.layers.fx.layers_mut().unwrap();
                 if let Some(sig) = sig
                     && st.rendered_sig == Some(sig)
-                    && st.render_confirmed(ctx, &self.layers.slabs, unsubmitted_flush)
+                    && st.render_confirmed(ctx, &fx.slabs, unsubmitted_flush)
                 {
                     st.skip_render = true;
                 } else {
@@ -431,7 +448,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     st.src.encoded_error_gen = ctx.error_gen;
                     st.src.encode_sync.invalidate();
                     let proj = [geom.cap_rect[0], geom.cap_rect[1], cap_ext[0] as f32, cap_ext[1] as f32];
-                    self.layers.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
+                    fx.slabs.write_projection_cached(st.src.slab_slot.index(), proj, ctx, &mut self.layers.descriptor_commit);
                     self.layers.descriptor_commit.write_pod(&mut st.pass1_cache, staging, &st.pass1_uniform, &p1, ctx);
                 }
                 let p2 = geom.pass2_uniforms(draw.clip_rect);
@@ -454,15 +471,15 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                 // overlapping this strip's capture rect, evicting unused or stale entries in place.
                 for entry in &mut st.child_composites { entry.used = false; }
                 let bindings = self.layers.bindings;
-                let slab_gen = self.layers.slabs.generation();
+                let slab_gen = fx.slabs.generation();
                 let src_slot = st.src.slab_slot.index();
-                let src_proj = self.layers.slabs.projection_binding(src_slot);
-                for child_idx in (index + 1)..self.layers.plan.len() {
-                    let c = self.layers.plan[child_idx];
+                let src_proj = fx.slabs.projection_binding(src_slot);
+                for child_idx in (index + 1)..fx.plan.len() {
+                    let c = fx.plan[child_idx];
                     if c.begin >= l.end {
                         break;
                     }
-                    let disp = self.layers.planner.dispositions[child_idx];
+                    let disp = fx.planner.dispositions[child_idx];
                     if !matches!(disp, Disposition::Render { .. } | Disposition::Cached { .. }) {
                         continue;
                     }
@@ -475,12 +492,12 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                             break;
                         }
                         if matches!(
-                            self.layers.planner.dispositions[pi],
+                            fx.planner.dispositions[pi],
                             Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::ScrollFadeBlur { .. }
                         ) {
                             break;
                         }
-                        p = self.layers.plan[pi].parent;
+                        p = fx.plan[pi].parent;
                     }
                     if !direct {
                         continue;
@@ -497,7 +514,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     if !rect_overlaps(child_bounds, geom.cap_rect) {
                         continue;
                     }
-                    if let Some(tc) = self.layers.targets[child_idx].as_ref() {
+                    if let Some(tc) = fx.targets[child_idx].as_ref() {
                         let spec = ChildCompositeSpec::for_target(
                             tc, c.fade_stops, &self.globals, bindings, slab_gen, src_slot, src_proj,
                             &self.image_sampler, &self.bind_layout,
@@ -524,7 +541,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             }
             if !all_fit {
                 old_strips.extend(strips.into_iter().flatten());
-                self.layers.planner.dispositions[index] = Disposition::Inline;
+                self.layers.fx.layers_mut().unwrap().planner.dispositions[index] = Disposition::Inline;
                 continue;
             }
             next_active.push(ActiveScrollFadeBlur {
@@ -534,29 +551,41 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                 exempt_ranges: draw.exempt_ranges,
             });
         }
+        let fx = self.layers.fx.layers_mut().unwrap();
         #[cfg(any(test, feature = "test-hooks"))]
-        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
-        self.layers.scroll_fade_blur.active = next_active;
+        { fx.scroll_fade_blur.child_bind_creates += child_bind_creates; }
+        fx.scroll_fade_blur.active = next_active;
         // Any remaining entries in `old_strips` drop right here, releasing VRAM immediately.
     }
 
     /// Rebinds each active strip's composite bind group to its nearest materialized parent layer.
     fn rebind_scroll_fade_blur_composites(&mut self, device: &rune_gpu::Device) {
-        if self.layers.scroll_fade_blur.active.is_empty() {
+        let Some((slab_gen, active_len)) = self
+            .layers
+            .fx
+            .layers_ref()
+            .filter(|fx| !fx.scroll_fade_blur.active.is_empty())
+            .map(|fx| (fx.slabs.generation(), fx.scroll_fade_blur.active.len()))
+        else {
             return;
-        }
+        };
         let bindings = self.layers.bindings;
-        let slab_gen = self.layers.slabs.generation();
         #[cfg(any(test, feature = "test-hooks"))]
         let mut child_bind_creates = 0u64;
-        for i in 0..self.layers.scroll_fade_blur.active.len() {
-            let layer_index = self.layers.scroll_fade_blur.active[i].layer_index;
-            let parent_info = self.layer_target(self.layers.plan[layer_index].parent).and_then(|p| {
-                self.layers.targets[p].as_ref().map(|t| (t.identity, t.slab_slot.index()))
+        for i in 0..active_len {
+            let parent = {
+                let fx = self.layers.fx.layers_ref().unwrap();
+                let layer_index = fx.scroll_fade_blur.active[i].layer_index;
+                fx.plan[layer_index].parent
+            };
+            let parent_info = self.layer_target(parent).and_then(|p| {
+                self.layers.fx.layers_ref().unwrap().targets[p]
+                    .as_ref()
+                    .map(|t| (t.identity, t.slab_slot.index()))
             });
             let outlines = self.uber.outlines();
             let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
-            let layers = &mut self.layers;
+            let layers = self.layers.fx.layers_mut().unwrap();
             let (plan, slabs, targets) = (&layers.plan, &layers.slabs, &layers.targets);
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
             for st in layers.scroll_fade_blur.active[i].strips.iter_mut().flatten() {
@@ -589,7 +618,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             }
         }
         #[cfg(any(test, feature = "test-hooks"))]
-        { self.layers.scroll_fade_blur.child_bind_creates += child_bind_creates; }
+        { self.layers.fx.layers_mut().unwrap().scroll_fade_blur.child_bind_creates += child_bind_creates; }
     }
 }
 
@@ -641,7 +670,7 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
             usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
-        let pipelines = self.layers.scroll_fade_blur.pipelines.as_ref()?;
+        let pipelines = self.layers.fx.layers_ref()?.scroll_fade_blur.pipelines.as_ref()?;
         let pass1_bind = device.create_bind_group(&rune_gpu::BindGroupDescriptor {
             label: Some("scroll fade blur pass1"),
             layout: &pipelines.pass1_bind_layout,
@@ -699,7 +728,8 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
         exempt: &[ScrollFadeExemptRange],
         instances: &[Instance],
     ) -> Option<StripRenderSig> {
-        let l = self.layers.plan[layer_index];
+        let fx = self.layers.fx.layers_ref()?;
+        let l = fx.plan[layer_index];
         let start = (l.begin as usize).checked_add(1)?;
         let end = l.end as usize;
         if start > end || end > instances.len() {
@@ -719,7 +749,7 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
             return None;
         }
         let (mut child_h1, mut child_h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-        for (child_idx, child) in self.layers.plan.iter().enumerate().skip(layer_index + 1) {
+        for (child_idx, child) in fx.plan.iter().enumerate().skip(layer_index + 1) {
             if child.begin >= l.end {
                 break;
             }
@@ -733,7 +763,7 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
             {
                 return None;
             }
-            let disp = self.layers.planner.dispositions.get(child_idx).copied()?;
+            let disp = fx.planner.dispositions.get(child_idx).copied()?;
             let (tag, dr) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),

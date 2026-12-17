@@ -80,25 +80,7 @@ use crate::runtime::paint::state::PaintState;
     }
 }
 
-/// Shrinks a live vector symmetrically: `headroom_for::<T>(v.len(), floor)` on periodic active
-/// `trim_unused` (`idle_rest = false`) and exact `1.0×` (with `floor`) on idle `rest`
-/// (`idle_rest = true`).
-#[inline]
-#[doc(hidden)] pub fn shrink_live_vec<T>(v: &mut Vec<T>, floor: usize, idle_rest: bool) {
-    let target = if idle_rest { v.len().max(floor) } else { headroom_for::<T>(v.len(), floor) };
-    if v.capacity() > target {
-        v.shrink_to(target);
-    }
-}
-
-/// Clears `v` and shrinks its capacity to `floor` when oversized.
-#[inline]
-#[doc(hidden)] pub fn shrink_tight_clear<T>(v: &mut Vec<T>, floor: usize) {
-    v.clear();
-    if v.capacity() > floor {
-        v.shrink_to(floor);
-    }
-}
+#[doc(hidden)] pub use crate::runtime::paint::state::{shrink_live_vec, shrink_tight_clear};
 
 /// Clears `v` and shrinks its capacity to `headroom_for::<T>(live_len, floor)` on active trim
 /// (matching `reserve_twin_headroom`) or `floor` on idle rest.

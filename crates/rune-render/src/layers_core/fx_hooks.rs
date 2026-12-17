@@ -8,8 +8,22 @@
 
 #![forbid(unsafe_code)]
 
+mod defaults;
+mod renderer;
+
 use std::any::Any;
 use std::sync::OnceLock;
+
+#[doc(hidden)]
+pub use defaults::{
+    DEFAULT_FX_BOOTSTRAP, DEFAULT_FX_BREAKER_HOOKS, DEFAULT_FX_MAKE_HOOKS,
+    DEFAULT_RENDERER_FX_HOOKS,
+};
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use defaults::DEFAULT_FX_WINDFOIL_WARM_HOOKS;
+#[doc(hidden)]
+pub use renderer::RendererFxHooks;
 
 use super::prewarm::PrewarmEffects;
 
@@ -42,7 +56,20 @@ impl TargetBinds {
     pub fn invalidate_render_reuse(&mut self) {}
 }
 
+/// Borrowed view of the five core pending effect-draw slices passed into FX hazard/signature
+/// helpers so callers can split-borrow sibling fields of [`super::LayersCore`] alongside `fx`.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PendingEffectSlices<'a> {
+    pub shaders: &'a [rune_paint::ElementShaderDraw],
+    pub masks: &'a [rune_paint::LayerMaskDraw],
+    pub motion_blurs: &'a [rune_paint::LayerMotionBlurDraw],
+    pub drop_shadows: &'a [rune_paint::LayerDropShadowDraw],
+    pub scroll_fade_blurs: &'a [rune_paint::LayerScrollFadeBlurDraw],
+}
+
 /// Type-erased offscreen-layer FX state owned behind [`super::LayersCore::fx`].
+#[doc(hidden)]
 pub trait LayersFxBackend: Any + FxSend {
     fn as_any(&self) -> &dyn Any;
 
@@ -54,11 +81,55 @@ pub trait LayersFxBackend: Any + FxSend {
 
     fn has_spares(&self) -> bool;
 
+    #[cfg(feature = "media")]
+    fn has_materialized_targets(&self) -> bool;
+
+    fn target_image_bind(&self, index: usize, page: usize) -> &rune_gpu::BindGroup;
+
+    fn target_glyph_bind(
+        &self,
+        index: usize,
+        page: usize,
+    ) -> (Option<&rune_gpu::BindGroup>, &rune_gpu::BindGroup);
+
+    fn clear_blend_and_affine(&mut self);
+
+    #[cfg(feature = "media")]
+    fn invalidate_for_changed_surfaces(&mut self, changed: &[u32]);
+
     fn in_place(&self) -> bool;
+
+    fn plan_is_empty(&self) -> bool;
+
+    fn plan_guard_matches(&self, instance_len: usize) -> bool;
 
     fn has_pending_cache_renders(&self) -> bool;
 
-    fn trim_spare(&mut self, limit: u64);
+    fn has_ready_pose_targets(
+        &self,
+        format: rune_gpu::TextureFormat,
+        instance_count: u32,
+        require_encoded: bool,
+    ) -> bool;
+
+    fn chrome_quads_outside_isolated_layers(&self, plan: &rune_present::PosePlan) -> bool;
+
+    fn plan_disjoint_from_pose_range(&self, retained_start: usize, retained_end: usize) -> bool;
+
+    fn transform_edges_to_screen(
+        &self,
+        start: usize,
+        edges: [f32; 4],
+        include_self_blur: bool,
+    ) -> Option<[f32; 4]>;
+
+    fn enclosing_layer_sig_for_instance(
+        &self,
+        pending: PendingEffectSlices<'_>,
+        at: u32,
+    ) -> Option<Option<crate::hash_bits::EnclosingLayerSig>>;
+
+    fn trim_spare(&mut self, limit: u64, max_targets: usize);
 
     fn drop_effect_shader_modules(&mut self);
 
@@ -66,15 +137,23 @@ pub trait LayersFxBackend: Any + FxSend {
 
     fn invalidate_caches_for_image_page(&mut self, page: usize);
 
-    fn prune_stale_image_bindings(&mut self);
+    fn prune_stale_image_bindings(&mut self, pb: &mut super::page_bindings::PageBindings);
 
-    fn prune_stale_glyph_bindings(&mut self);
+    fn prune_stale_glyph_bindings(&mut self, pb: &mut super::page_bindings::PageBindings);
 
     fn bump_image_page_content_targets(&mut self, page: usize);
 
+    fn on_atlas_content_bump(&mut self);
+
+    fn on_image_content_bump(&mut self);
+
     fn clear_images_targets(&mut self);
 
+    fn on_upload_loss(&mut self);
+
     fn layer_step_at(&self, begin: u32) -> Option<rune_paint::backdrop_math::LayerStep>;
+
+    fn sync_cpu_gauge(&mut self, core_bytes: usize);
 
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     fn clear_all(&mut self);
@@ -82,6 +161,7 @@ pub trait LayersFxBackend: Any + FxSend {
 
 /// Type-erased `El::backdrop_blur` pyramid and filter state owned behind
 /// `Option<Box<dyn BackdropBlurBackend>>`.
+#[doc(hidden)]
 pub trait BackdropBlurBackend: Any + FxSend {
     fn as_any(&self) -> &dyn Any;
 
@@ -95,16 +175,36 @@ pub trait BackdropBlurBackend: Any + FxSend {
 
     fn has_backdrop_binding(&self, format: rune_gpu::TextureFormat) -> bool;
 
+    fn bind_backdrop(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        view: &rune_gpu::TextureView,
+    );
+
+    fn unbind_backdrop(&mut self, format: rune_gpu::TextureFormat);
+
+    fn ensure_composite(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat);
+
+    fn drop_pyramid(&mut self);
+
+    fn give_back(&mut self);
+
+    fn drop_shader_module(&mut self);
+
     fn invalidate_prefix_sig(&mut self);
 
     fn mark_white_unloaded(&mut self);
 }
 
 /// Type-erased background effect-pipeline prewarming state owned behind [`EffectWarmSlot::fx`].
+#[doc(hidden)]
 pub trait EffectWarmBackend: Any + FxSend {
     fn as_any(&self) -> &dyn Any;
 
     fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    fn wanted(&self) -> PrewarmEffects;
 
     fn set_wanted(&mut self, wanted: PrewarmEffects);
 
@@ -114,9 +214,12 @@ pub trait EffectWarmBackend: Any + FxSend {
 }
 
 /// Core slot holding requested [`PrewarmEffects`] and the lazily attached FX prewarming backend.
+#[doc(hidden)]
 #[derive(Default)]
 pub struct EffectWarmSlot {
     pub wanted: PrewarmEffects,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub consumed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub startup_dropped: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -126,8 +229,26 @@ pub struct EffectWarmSlot {
 
 impl EffectWarmSlot {
     #[inline]
+    pub fn effective_wanted(&self) -> PrewarmEffects {
+        self.fx
+            .as_deref()
+            .map_or(self.wanted, EffectWarmBackend::wanted)
+    }
+
+    #[inline]
     pub fn set_wanted(&mut self, wanted: PrewarmEffects) {
+        if self.wanted == wanted {
+            if let Some(fx) = &mut self.fx {
+                fx.set_wanted(wanted);
+            }
+            return;
+        }
         self.wanted = wanted;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.consumed = false;
+            self.startup_dropped = false;
+        }
         if let Some(fx) = &mut self.fx {
             fx.set_wanted(wanted);
         }
@@ -135,6 +256,11 @@ impl EffectWarmSlot {
 
     #[inline]
     pub fn shader_changed(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.consumed = false;
+            self.startup_dropped = false;
+        }
         if let Some(fx) = &mut self.fx {
             fx.shader_changed();
         }
@@ -142,9 +268,18 @@ impl EffectWarmSlot {
 
     #[inline]
     pub fn is_settled_for_trim(&self) -> bool {
-        self.fx
-            .as_deref()
-            .is_none_or(EffectWarmBackend::is_settled_for_trim)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fx
+                .as_deref()
+                .map_or(self.consumed, EffectWarmBackend::is_settled_for_trim)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fx
+                .as_deref()
+                .is_none_or(EffectWarmBackend::is_settled_for_trim)
+        }
     }
 
     #[inline]
@@ -261,9 +396,12 @@ pub struct FxMakeHooks {
     #[cfg(any(
         target_os = "android",
         target_os = "linux",
+        target_os = "macos",
         all(test, not(target_arch = "wasm32")),
     ))]
     pub fx_shader_sources: fn() -> &'static [&'static str],
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub init_test_fx_slots: fn(&mut EffectWarmSlot, &mut super::LayersCore),
 }
 
 /// Companion hook table bridging `breaker` to optional FX layer-blur and blur-atlas pipeline
@@ -316,6 +454,7 @@ static FX_MAKE_HOOKS: OnceLock<FxMakeHooks> = OnceLock::new();
 static FX_BREAKER_HOOKS: OnceLock<FxBreakerHooks> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 static FX_WINDFOIL_WARM_HOOKS: OnceLock<FxWindfoilWarmHooks> = OnceLock::new();
+static FX_RENDERER_HOOKS: OnceLock<RendererFxHooks> = OnceLock::new();
 static FX_BOOTSTRAP: OnceLock<FxBootstrap> = OnceLock::new();
 
 /// Publishes the companion [`FxMakeHooks`] table (first caller wins).
@@ -368,6 +507,83 @@ pub fn fx_breaker_hooks() -> Option<&'static FxBreakerHooks> {
 #[inline]
 pub fn fx_windfoil_warm_hooks() -> Option<&'static FxWindfoilWarmHooks> {
     FX_WINDFOIL_WARM_HOOKS.get()
+}
+
+/// Publishes the companion [`RendererFxHooks`] table (first caller wins). Always call before
+/// publishing the primary [`FxBootstrap`] handle.
+#[doc(hidden)]
+#[inline]
+pub fn register_fx_renderer_hooks(hooks: RendererFxHooks) {
+    FX_RENDERER_HOOKS.set(hooks).ok();
+}
+
+/// Returns the registered [`RendererFxHooks`] table, lazily invoking
+/// [`crate::ensure_fx_bootstrap`] on the cold path without poisoning the `OnceLock` on a miss,
+/// and falling back to [`DEFAULT_RENDERER_FX_HOOKS`] when unregistered (or `layer-effects` is off).
+#[doc(hidden)]
+#[inline(always)]
+pub fn renderer_hooks() -> &'static RendererFxHooks {
+    if let Some(h) = FX_RENDERER_HOOKS.get() {
+        return h;
+    }
+    renderer_hooks_cold()
+}
+
+#[cold]
+#[inline(never)]
+fn renderer_hooks_cold() -> &'static RendererFxHooks {
+    crate::ensure_fx_bootstrap();
+    FX_RENDERER_HOOKS
+        .get()
+        .unwrap_or(&defaults::DEFAULT_RENDERER_FX_HOOKS_REF)
+}
+
+/// Returns whether the lazy backdrop-blur hook is active without eagerly registering it.
+#[inline(always)]
+pub(crate) fn backdrop_blur_active() -> bool {
+    (renderer_hooks().backdrop_blur_active)()
+}
+
+/// Returns whether the lazy shader-backed layer-effects hook is active without eagerly registering it.
+#[inline(always)]
+pub(crate) fn layer_shader_effects_active() -> bool {
+    (renderer_hooks().layer_shader_effects_active)()
+}
+
+/// Lazily registers isolation-only offscreen layer hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_layer_isolation() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_layer_isolation)();
+    }
+}
+
+/// Lazily registers isolation and shader-backed layer-effect hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_layer_shader_effects() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_layer_shader_effects)();
+    }
+}
+
+/// Lazily registers backdrop-blur hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_backdrop_blur() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_backdrop_blur)();
+    }
+}
+
+/// Lazily registers background effect-warm hooks if an FX provider is installed.
+#[inline]
+pub(crate) fn register_effect_warm() {
+    crate::ensure_fx_bootstrap();
+    if let Some(b) = fx_bootstrap() {
+        (b.register_effect_warm)();
+    }
 }
 
 /// Returns the registered primary [`FxBootstrap`] handle, if installed.

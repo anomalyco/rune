@@ -1,6 +1,7 @@
 //! Unchanged layer-plan reuse validation (`Renderer::can_keep_unchanged_layers`).
 
 use super::LayersScanSuperFxExt as _;
+use super::super::fx_ext::LayersBlurAtlasPlanFxExt as _;
 use super::*;
 
 #[inline]
@@ -48,30 +49,33 @@ impl LayersScanKeepFxExt for crate::Renderer {
         staging: &rune_staging::Staging,
         first_changed: usize,
     ) -> bool {
-        let all_inline = !self.layers.plan.is_empty()
-            && self.layers.planner.dispositions.len() == self.layers.plan.len()
-            && self
-                .layers
-                .planner
-                .dispositions
-                .iter()
-                .all(|&d| d == Disposition::Inline);
+        let all_inline = self.layers.fx.layers_ref().is_some_and(|fx| {
+            !fx.plan.is_empty()
+                && fx.planner.dispositions.len() == fx.plan.len()
+                && fx
+                    .planner
+                    .dispositions
+                    .iter()
+                    .all(|&d| d == Disposition::Inline)
+        });
         if !self.can_keep_unchanged_layers_inner(instances.len(), viewport, staging, all_inline) {
             return false;
         }
-        let layers = &self.layers;
-        let viewport_changed = layers.viewport != viewport
+        let Some(layers) = self.layers.fx.layers_ref() else {
+            return false;
+        };
+        let viewport_changed = self.layers.viewport != viewport
             || layers.plan_guard.is_some_and(|g| g.viewport != viewport);
         if viewport_changed && !all_inline {
             return false;
         }
         let check_from = if viewport_changed { 0 } else { first_changed };
         if all_inline
-            && (layers.hazards.has_shader
-                || layers.hazards.non_finite
-                || !layers.hazards.entries.is_empty()
-                || !layers.hazards.scopes.is_empty()
-                || !layers.blur_atlas.cohort.is_empty()
+            && (self.layers.hazards.has_shader
+                || self.layers.hazards.non_finite
+                || !self.layers.hazards.entries.is_empty()
+                || !self.layers.hazards.scopes.is_empty()
+                || !self.layers.blur_cohort.is_empty()
                 || layers.blur_atlas.has_active()
                 || !layers.scroll_fade_blur.active.is_empty()
                 || !layers.drop_shadow.active.is_empty()
@@ -82,7 +86,7 @@ impl LayersScanKeepFxExt for crate::Renderer {
             return false;
         }
         // Match `scan_layer_instance`'s `.max(-l.support)` with `support == 0.0` (`-0.0`).
-        let old_vp_clip = [-0.0, -0.0, layers.viewport.0 as f32, layers.viewport.1 as f32];
+        let old_vp_clip = [-0.0, -0.0, self.layers.viewport.0 as f32, self.layers.viewport.1 as f32];
         let vp_clip = [-0.0, -0.0, viewport.0 as f32, viewport.1 as f32];
         let mut any_clip_changed = false;
         let mut any_vis_changed = false;
@@ -205,8 +209,9 @@ impl LayersScanKeepFxExt for crate::Renderer {
             }
         }
         if any_clip_changed || viewport_changed || any_vis_changed {
-            for i in 0..self.layers.plan.len() {
-                let l = self.layers.plan[i];
+            let fx = self.layers.fx.layers_mut().unwrap();
+            for i in 0..fx.plan.len() {
+                let l = fx.plan[i];
                 if (l.end as usize) < check_from {
                     continue;
                 }
@@ -214,7 +219,7 @@ impl LayersScanKeepFxExt for crate::Renderer {
                 let limit = match l.parent {
                     None => NO_CLIP,
                     Some(p) => {
-                        let pl = self.layers.plan[p];
+                        let pl = fx.plan[p];
                         intersect_clip(pl.clip, pl.limit)
                     }
                 };
@@ -223,19 +228,16 @@ impl LayersScanKeepFxExt for crate::Renderer {
                 } else {
                     vis_overflow[i - INLINE_CLIP_STACK]
                 };
-                self.layers.plan[i].clip = clip;
-                self.layers.plan[i].limit = limit;
-                self.layers.plan[i].vis = vis;
-                self.layers.plan[i].edges = vis;
+                fx.plan[i].clip = clip;
+                fx.plan[i].limit = limit;
+                fx.plan[i].vis = vis;
+                fx.plan[i].edges = vis;
             }
         }
         if viewport_changed {
             self.layers.viewport = viewport;
-            self.layers.plan_guard = Some(self.layer_plan_guard_with_lost(
-                instances.len(),
-                viewport,
-                staging.lost(),
-            ));
+            let guard = self.layer_plan_guard_with_lost(instances.len(), viewport, staging.lost());
+            self.layers.fx.layers_mut().unwrap().plan_guard = Some(guard);
         }
         true
     }
@@ -265,25 +267,28 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         staging: &rune_staging::Staging,
         ignore_guard_viewport: bool,
     ) -> bool {
-        let layers = &self.layers;
+        let Some(layers) = self.layers.fx.layers_ref() else {
+            return false;
+        };
+        let core = &self.layers;
         let ctx = self.descriptor_ctx(staging);
-        let has_retained_effects = !layers.pending_masks.is_empty()
-            || !layers.pending_scroll_fade_blurs.is_empty()
+        let has_retained_effects = !core.pending_masks.is_empty()
+            || !core.pending_scroll_fade_blurs.is_empty()
             || !layers.tiled.active.is_empty()
             || !layers.inline_cutouts.is_empty();
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
-            || !layers.pending_shaders.is_empty()
-            || !layers.pending_motion_blurs.is_empty()
-            || !layers.pending_drop_shadows.is_empty()
-            || !layers.pending_masks.is_sorted_by_key(|m| m.layer_instance)
-            || !layers
+            || !core.pending_shaders.is_empty()
+            || !core.pending_motion_blurs.is_empty()
+            || !core.pending_drop_shadows.is_empty()
+            || !core.pending_masks.is_sorted_by_key(|m| m.layer_instance)
+            || !core
                 .pending_scroll_fade_blurs
                 .is_sorted_by_key(|m| m.layer_instance)
             || (has_retained_effects && ctx.device_lost)
             || self.breakers.checking()
-            || layers
+            || core
                 .element_shaders
                 .as_ref()
                 .is_some_and(element_shader::Cache::checking)
@@ -362,7 +367,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || !al.tiles.iter().all(|tile| {
                             !tile.needs_render
                                 && tile.target.cache == Some((al.node, al.sig))
-                                && tile.target.binding == layers.bindings
+                                && tile.target.binding == core.bindings
                                 && layers.slabs.quad_has_bytes(tile.target.slab_slot.index())
                                 && layers
                                     .slabs
@@ -378,7 +383,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     let Some(sfb_idx) = l.scroll_fade_blur else {
                         return false;
                     };
-                    let Some(draw) = layers.pending_scroll_fade_blurs.get(sfb_idx) else {
+                    let Some(draw) = core.pending_scroll_fade_blurs.get(sfb_idx) else {
                         return false;
                     };
                     if l.mask.is_some() || l.fade_stops.is_some() || draw.layer_instance != l.begin
@@ -396,8 +401,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || active.exempt_ranges != draw.exempt_ranges
                         || !active.strips.iter().flatten().all(|st| {
                             st.skip_render
-                                && st.src.binding == layers.bindings
-                                && st.composite_binding == layers.bindings
+                                && st.src.binding == core.bindings
+                                && st.composite_binding == core.bindings
                                 && st.sync_confirmed(ctx, unsubmitted_flush)
                                 && layers
                                     .slabs
@@ -466,7 +471,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     return false;
                 };
                 if !mask_cache.is_confirmed_for(ctx)
-                    || layers
+                    || core
                         .pending_masks
                         .get(mask_idx)
                         .is_none_or(|m| m.layer_instance != l.begin)
@@ -482,7 +487,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
             }
             let uses_standard_composite =
                 l.mask.is_none() && !matches!(disp, Disposition::ScrollFadeBlur { .. });
-            if (l.blend == Blend::PlusLighter && layers.additive.is_none())
+            if (l.blend == Blend::PlusLighter && core.additive.is_none())
                 || (l.blur > 0.0 && layers.blur.is_none())
                 || (uses_standard_composite
                     && matches!(

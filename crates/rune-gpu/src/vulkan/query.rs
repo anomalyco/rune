@@ -304,6 +304,7 @@ impl VulkanCommandEncoder {
         let dst_base_layer = if dst_is_3d { 0 } else { dst_origin.z };
         let src_layer_count = if src_is_3d { 1 } else { slices };
         let dst_layer_count = if dst_is_3d { 1 } else { slices };
+        self.flush_pending_transfer_barrier();
 
         let (src_layout, dst_layout) = if same_3d_subresource {
             self.transition_subresources(src, src_mip, 1, 0, 1, state_for_layout(vk::ImageLayout::GENERAL));
@@ -396,6 +397,7 @@ impl VulkanCommandEncoder {
         if len == 0 {
             return Ok(());
         }
+        self.flush_pending_transfer_barrier();
         // SAFETY: `buffer` is bounds-checked, 4-byte aligned, and retained.
         unsafe {
             self.shared
@@ -423,6 +425,7 @@ impl VulkanCommandEncoder {
             return Ok(());
         };
         let (mip_count, layer_count) = (vk_range.level_count, vk_range.layer_count);
+        self.flush_pending_transfer_barrier();
         self.transition_subresources(
             texture, range.base_mip_level, mip_count, range.base_array_layer, layer_count,
             state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
@@ -473,6 +476,7 @@ impl VulkanCommandEncoder {
         if count == 0 {
             return Ok(());
         }
+        self.flush_pending_transfer_barrier();
         // SAFETY: `query_set` is valid on `self.shared.raw` and reset outside a render pass.
         unsafe {
             self.shared
@@ -498,6 +502,7 @@ impl VulkanCommandEncoder {
             query_index,
             self.shared.features,
         )?;
+        self.flush_pending_transfer_barrier();
         // SAFETY: `query_set` is a timestamp pool on `self.shared.raw` with `query_index` in bounds,
         // timestamp queries are supported by `self.shared.features`, and `query_set` is retained.
         unsafe {
@@ -548,6 +553,7 @@ impl VulkanCommandEncoder {
                 "resolve_query_set cannot resolve unwritten queries (would stall WAIT)",
             ));
         }
+        self.flush_pending_transfer_barrier();
         // SAFETY: `query_set` and `destination` are validated and retained.
         unsafe {
             self.shared.raw.cmd_copy_query_pool_results(
@@ -593,6 +599,7 @@ impl VulkanCommandEncoder {
         &mut self,
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> R {
+        self.flush_pending_transfer_barrier();
         self.record_cmd(1);
         f(&self.shared.raw, self.active)
     }

@@ -17,7 +17,7 @@ use super::{
     should_retain_work_r8, take_pooled_blur_jobs,
 };
 use crate::layers::encode::TargetEncodeSync;
-use crate::layers::{Disposition, Planned};
+use crate::layers::{Disposition, LayersFxSlotExt as _, Planned};
 use crate::{Blend, BlendMode, Instance, Kind, Renderer};
 
 const MAX_CACHED_BLURS: usize = 128;
@@ -349,10 +349,11 @@ fn analyze_drop_shadow_content(
     renderer: &Renderer, layer_index: usize, layer_rect: [f32; 4],
     draw: &LayerDropShadowDraw, instances: &[Instance], bounds_stack: &mut Vec<ChildScopeBounds>,
 ) -> ([f32; 2], [u32; 2], Option<u64>, u64) {
-    let l = renderer.layers.plan[layer_index];
+    let fx = renderer.layers.fx.layers_ref().expect("active layers FX state");
+    let l = fx.plan[layer_index];
     let start = (l.begin as usize).saturating_add(1);
     let end = (l.end as usize).min(instances.len());
-    let raw = compute_content_bounds(&renderer.layers.plan, &renderer.layers.pending_drop_shadows, layer_index, draw, instances, bounds_stack);
+    let raw = compute_content_bounds(&fx.plan, &renderer.layers.pending_drop_shadows, layer_index, draw, instances, bounds_stack);
     let raw_ok = raw.iter().all(|v| v.is_finite()) && raw[2] > raw[0] && raw[3] > raw[1];
     let clipped = !raw_ok
         || layer_rect[0] > raw[0] + 0.5 || layer_rect[1] > raw[1] + 0.5
@@ -435,7 +436,10 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         let mut modes = [BlendMode::Normal; BlendMode::COUNT];
         let mut len = 0;
         let mut has_ds = false;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden && l.drop_shadow.is_some() {
                 has_ds = true;
                 if !modes[..len].contains(&l.blend_mode) {
@@ -459,6 +463,8 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         let main_fmt = self.format;
         let pipes = self
             .layers
+            .fx
+            .layers_or_init()
             .drop_shadow
             .pipelines
             .get_or_insert_with(|| DropShadowPipelines::new_with_key(device, &self.bind_layout, Some(self.uber_key)));
@@ -483,26 +489,29 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
     fn prepare_drop_shadows(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging, instances: &[Instance]) {
         self.layers.encode_tracker.prune_finished();
         let rotate_in_flight = self.take_drop_shadow_in_flight();
-        let stamp = self.layers.drop_shadow.advance_clock(self.layers.frame_stamp, false);
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        let stamp = fx.drop_shadow.advance_clock(fx.frame_stamp, false);
         let allow_spare = !rotate_in_flight;
-        let mut active = std::mem::take(&mut self.layers.drop_shadow.active);
+        let mut active = std::mem::take(&mut fx.drop_shadow.active);
         for mut a in active.drain(..) {
             if let Some(acc) = a.accum.take()
                 && can_park_sync(&acc.encode_sync, acc.borrowed_read.load(Ordering::Acquire), allow_spare)
             {
-                self.layers.drop_shadow.park_accum(acc.texture, acc.view, stamp);
+                fx.drop_shadow.park_accum(acc.texture, acc.view, stamp);
             }
-            self.layers.drop_shadow.scratch.recycle_blur_jobs(a.blur_jobs);
+            fx.drop_shadow.scratch.recycle_blur_jobs(a.blur_jobs);
         }
-        self.layers.drop_shadow.active = active;
-        let has_any = self.layers.plan.iter().enumerate().any(|(i, l)| {
+        fx.drop_shadow.active = active;
+        let has_any = fx.plan.iter().enumerate().any(|(i, l)| {
             l.drop_shadow.is_some()
-                && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. } | Disposition::Cached { .. }))
+                && matches!(fx.planner.dispositions.get(i), Some(Disposition::Render { .. } | Disposition::Cached { .. }))
         });
-        self.layers.drop_shadow.trim_cache(stamp, allow_spare && has_any);
-        let _ = self.layers.drop_shadow.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
-        if !has_any || self.max_texture_dim == 0 || self.layers.drop_shadow.pipelines.is_none() {
-            let ds = &mut self.layers.drop_shadow;
+        fx.drop_shadow.trim_cache(stamp, allow_spare && has_any);
+        let _ = fx.drop_shadow.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
+        if !has_any || self.max_texture_dim == 0 || fx.drop_shadow.pipelines.is_none() {
+            let ds = &mut fx.drop_shadow;
             ds.spare_accum.clear();
             ds.trim_idle_work(stamp, rotate_in_flight);
             if rotate_in_flight && let Some(p) = ds.pipelines.as_mut() { p.mark_rotate_pending(); }
@@ -517,19 +526,26 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         let (max_dim, srgb_blend) = (self.max_texture_dim, self.srgb_blend);
         let fade_stops = [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()];
         let (bindings, atlas_gen, image_content_gen) = (self.layers.bindings, self.layers.atlas_content_gen, self.layers.image_content_gen);
-        let mut scratch = std::mem::take(&mut self.layers.drop_shadow.scratch);
+        let mut scratch = std::mem::take(&mut fx.drop_shadow.scratch);
         scratch.begin_frame();
         let mut max_work: Option<[u32; 2]> = None;
+        let plan_len = fx.plan.len();
 
-        for layer_index in 0..self.layers.plan.len() {
-            let l = self.layers.plan[layer_index];
+        for layer_index in 0..plan_len {
+            let (l, rect) = {
+                let fx = self.layers.fx.layers_ref().unwrap();
+                let l = fx.plan[layer_index];
+                if l.drop_shadow.is_none() { continue; }
+                let Some(Disposition::Render { rect, .. } | Disposition::Cached { rect, .. }) = fx.planner.dispositions.get(layer_index).copied() else { continue };
+                if fx.targets.get(layer_index).and_then(Option::as_ref).is_none() || !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 { continue; }
+                (l, rect)
+            };
             let Some(ds_idx) = l.drop_shadow else { continue };
-            let Some(Disposition::Render { rect, .. } | Disposition::Cached { rect, .. }) = self.layers.planner.dispositions.get(layer_index).copied() else { continue };
-            if self.layers.targets.get(layer_index).and_then(Option::as_ref).is_none() || !rect.iter().all(|v| v.is_finite()) || rect[2] <= 0.0 || rect[3] <= 0.0 { continue; }
             let Some(draw) = self.layers.pending_drop_shadows.get(ds_idx).cloned() else { continue };
             if !draw.reach_px.iter().all(|v| v.is_finite()) { continue; }
             let (content_origin, content_size, content_hash_opt, image_mask) =
                 analyze_drop_shadow_content(self, layer_index, rect, &draw, instances, &mut scratch.bounds_stack);
+            let fx = self.layers.fx.layers_mut().unwrap();
             if !content_origin.iter().all(|v| v.is_finite()) || content_size[0] == 0 || content_size[1] == 0 { continue; }
             let image_gen = self.layers.page_bindings.image_content_hash(image_mask, image_content_gen);
             let additive = l.blend == Blend::PlusLighter;
@@ -559,14 +575,14 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             }
             if !layer_valid { continue; }
             let pass_start = scratch.blur_passes.len();
-            let (blur_u_start, cache_start) = (scratch.blur_uniforms.len(), self.layers.drop_shadow.cache.len());
+            let (blur_u_start, cache_start) = (scratch.blur_uniforms.len(), fx.drop_shadow.cache.len());
             let mut layer_work = None;
             for (slot, vs) in valid_slots[..distinct_count].iter().copied().enumerate() {
                 let key = content_hash_opt.map(|content_hash| DropShadowBlurKey {
                     content_hash, content_size, sigma_bits: canon_bits(vs.sigma),
                     atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive,
                 });
-                let ds = &mut self.layers.drop_shadow;
+                let ds = &mut fx.drop_shadow;
                 if let Some(cache_idx) = key.and_then(|k| ds.cache.iter().position(|e| {
                     e.key == Some(k) && can_hit_cached_blur(&e.encode_sync, e.lost_gen, e.error_gen, lost_gen, error_gen, device_lost)
                 })) {
@@ -598,7 +614,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             ) else {
                 scratch.blur_passes.truncate(pass_start);
                 scratch.blur_uniforms.truncate(blur_u_start);
-                self.layers.drop_shadow.cache.truncate(cache_start);
+                fx.drop_shadow.cache.truncate(cache_start);
                 continue;
             };
             if let Some(w) = layer_work { max_work = merge_work(max_work, w); }
@@ -611,7 +627,9 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         }
 
         // Phase 2: grow/rotate slabs once, batch-upload uniforms, and prepare/reclaim `work_r8`.
-        let ds = &mut self.layers.drop_shadow;
+        let layer_fmt = self.layer_format();
+        let fx = self.layers.fx.layers_mut().unwrap();
+        let ds = &mut fx.drop_shadow;
         let pipes = ds.pipelines.as_mut().expect("drop shadow pipelines checked above");
         let (blur_cap, blur_replaced) = pipes.ensure_blur_capacity_or_recreate(device, scratch.blur_uniforms.len(), rotate_in_flight);
         let (comp_cap, comp_replaced) = pipes.ensure_comp_capacity_or_recreate(device, scratch.comp_uniforms.len(), rotate_in_flight);
@@ -651,7 +669,6 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         }
 
         // Phase 3: materialize bind groups against final rotated slabs.
-        let layer_fmt = self.layer_format();
         let mut any_accum = false;
         let (staged, blur_passes, accum_batches, jobs_pool) = (
             &mut scratch.staged, &scratch.blur_passes, &scratch.accum_batches, &mut scratch.blur_jobs_pool,
@@ -661,7 +678,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             let passes_slice = &blur_passes[item.blur_passes];
             let passes_ok = passes_slice.iter().all(|bp| {
                 let n = if bp.direct { 2 } else { 3 };
-                self.layers.targets.get(bp.layer_index).and_then(Option::as_ref).is_some()
+                fx.targets.get(bp.layer_index).and_then(Option::as_ref).is_some()
                     && bp.uniform_indices[..n].iter().all(|&u| u < blur_cap)
             });
             if !passes_ok { continue; }
@@ -670,9 +687,9 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                 let batch_slice = &accum_batches[acc_spec.batches];
                 if batch_slice.iter().any(|b| b.comp_uniform_idx >= comp_cap) { continue; }
                 any_accum = true;
-                let (texture, view) = self.layers.drop_shadow.alloc_accum(device, layer_fmt, want, allow_spare);
-                let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
-                let cache = &self.layers.drop_shadow.cache;
+                let (texture, view) = fx.drop_shadow.alloc_accum(device, layer_fmt, want, allow_spare);
+                let pipes = fx.drop_shadow.pipelines.as_ref().unwrap();
+                let cache = &fx.drop_shadow.cache;
                 let batches = batch_slice.iter().map(|b| {
                     let views = std::array::from_fn(|slot| b.cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
                     AccumBatch { comp_uniform_idx: b.comp_uniform_idx, comp_bind: pipes.make_composite_bind(device, views), cache_indices: b.cache_indices }
@@ -685,7 +702,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             } else {
                 let comp_bind = match item.distinct_count {
                     0 => {
-                        let pipes = self.layers.drop_shadow.pipelines.as_mut().unwrap();
+                        let pipes = fx.drop_shadow.pipelines.as_mut().unwrap();
                         if pipes.zero_blur_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
                             let views = [&pipes.dummy_view; MAX_DROP_SHADOW_BLUR_SLOTS];
                             pipes.zero_blur_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
@@ -694,17 +711,17 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                     }
                     1 => {
                         let Some(c_idx) = item.blur_cache_indices[0] else { continue };
-                        let entry = &mut self.layers.drop_shadow.cache[c_idx];
+                        let entry = &mut fx.drop_shadow.cache[c_idx];
                         if entry.single_composite_bind.as_ref().is_none_or(|(g, _)| *g != comp_gen) {
-                            let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
+                            let pipes = fx.drop_shadow.pipelines.as_ref().unwrap();
                             let views = [&entry.view, &pipes.dummy_view, &pipes.dummy_view, &pipes.dummy_view];
                             entry.single_composite_bind = Some((comp_gen, pipes.make_composite_bind(device, views)));
                         }
                         CompositeBindRef::Single(c_idx)
                     }
                     _ => {
-                        let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
-                        let cache = &self.layers.drop_shadow.cache;
+                        let pipes = fx.drop_shadow.pipelines.as_ref().unwrap();
+                        let cache = &fx.drop_shadow.cache;
                         let views = std::array::from_fn(|slot| item.blur_cache_indices[slot].map_or(&pipes.dummy_view, |ci| &cache[ci].view));
                         CompositeBindRef::Multi { bind: pipes.make_composite_bind(device, views), cache_indices: item.blur_cache_indices }
                     }
@@ -713,23 +730,23 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             };
             let mut blur_jobs = take_pooled_blur_jobs(jobs_pool, passes_slice.len());
             for bp in passes_slice {
-                let target_view = &self.layers.targets[bp.layer_index].as_ref().unwrap().view;
-                let pipes = self.layers.drop_shadow.pipelines.as_ref().unwrap();
+                let target_view = &fx.targets[bp.layer_index].as_ref().unwrap().view;
+                let pipes = fx.drop_shadow.pipelines.as_ref().unwrap();
                 let src_bind = pipes.make_blur_bind(device, "drop shadow src bind", target_view);
                 if !bp.direct {
-                    let entry = &mut self.layers.drop_shadow.cache[bp.cache_idx];
+                    let entry = &mut fx.drop_shadow.cache[bp.cache_idx];
                     if entry.out_bind.as_ref().is_none_or(|(g, _)| *g != blur_gen) {
                         entry.out_bind = Some((blur_gen, pipes.make_blur_bind(device, "drop shadow out bind", &entry.view)));
                     }
                 }
                 blur_jobs.push(PendingBlurJob { cache_idx: bp.cache_idx, direct: bp.direct, used: bp.used, pass_uniforms: bp.uniform_indices, src_bind });
             }
-            self.layers.drop_shadow.active.push(ActiveDropShadow {
+            fx.drop_shadow.active.push(ActiveDropShadow {
                 layer_index: item.layer_index, comp_uniform_idx: item.comp_uniform_idx, comp_bind, blur_jobs, accum,
             });
         }
-        if !any_accum { self.layers.drop_shadow.spare_accum.clear(); }
-        self.layers.drop_shadow.scratch = scratch;
+        if !any_accum { fx.drop_shadow.spare_accum.clear(); }
+        fx.drop_shadow.scratch = scratch;
     }
 }
 
@@ -744,9 +761,9 @@ impl LayersDropShadowGpuLayerFxExt for crate::Renderer {
     /// Advances idle reclamation on kept non-shadow frames that bypass `prepare_drop_shadows`.
     #[inline]
     fn tick_drop_shadow_idle(&mut self) {
-        if !self.layers.drop_shadow.has_targets()
-            || !self.layers.drop_shadow.active.is_empty()
-            || !self.layers.pending_drop_shadows.is_empty()
+        if self.layers.fx.layers_ref().is_none_or(|fx| {
+            !fx.drop_shadow.has_targets() || !fx.drop_shadow.active.is_empty()
+        }) || !self.layers.pending_drop_shadows.is_empty()
         {
             return;
         }
@@ -766,8 +783,9 @@ impl LayersDropShadowGpuPrivFxExt for crate::Renderer {
     fn tick_drop_shadow_idle_cold(&mut self) {
         self.layers.encode_tracker.prune_finished();
         let rotate_in_flight = self.take_drop_shadow_in_flight();
-        let layer_stamp = self.layers.frame_stamp;
-        let ds = &mut self.layers.drop_shadow;
+        let Some(fx) = self.layers.fx.layers_mut() else { return };
+        let layer_stamp = fx.frame_stamp;
+        let ds = &mut fx.drop_shadow;
         let stamp = ds.advance_clock(layer_stamp, true);
         ds.trim_cache(stamp, false);
         let _ = ds.spare_r8.expire_idle(stamp, SPARE_R8_IDLE_FRAMES);
@@ -779,10 +797,11 @@ impl LayersDropShadowGpuPrivFxExt for crate::Renderer {
 
     #[inline]
     fn take_drop_shadow_in_flight(&self) -> bool {
-        self.layers.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel)
+        let fx = self.layers.fx.layers_ref();
+        fx.is_some_and(|fx| fx.drop_shadow.borrowed_read_pending.swap(false, Ordering::AcqRel))
             || self.uploads.unsubmitted_flush.load(Ordering::Acquire)
             || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
-            || self.layers.drop_shadow.has_unsubmitted_work()
+            || fx.is_some_and(|fx| fx.drop_shadow.has_unsubmitted_work())
     }
 }
 

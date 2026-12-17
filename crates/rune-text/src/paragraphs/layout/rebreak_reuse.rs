@@ -73,6 +73,122 @@ impl RebreakReuseCache {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FreshRowSlot {
+    idx: usize,
+    start: usize,
+    end: usize,
+    key: u64,
+    flow: Flow,
+    epoch: u64,
+}
+
+/// Single-slot pass-local reuse of the immediately preceding identical plain nonempty paragraph
+/// during a fresh layout pass (`source.prev().is_none() && other.is_none() && !pretty_active`).
+///
+/// Stores the preceding output index in `paragraphs` rather than an `Rc` clone so unique rows keep
+/// `Rc::strong_count == 1` (preserving in-place rebreak and avoiding `has_shaped_blank` when no
+/// adjacent duplicate occurs).
+pub(in crate::paragraphs) struct FreshRowReuse {
+    enabled: bool,
+    epoch: u64,
+    slot: Option<FreshRowSlot>,
+}
+
+impl FreshRowReuse {
+    #[inline]
+    pub(in crate::paragraphs) const fn new(enabled: bool, epoch: u64) -> Self {
+        Self { enabled, epoch, slot: None }
+    }
+
+    #[inline]
+    pub(in crate::paragraphs) fn clear(&mut self) {
+        self.slot = None;
+    }
+
+    /// Evaluates whether the current row is eligible for fresh adjacent reuse, clearing any armed
+    /// slot whenever the row breaks adjacency (non-plain, blank, non-fresh pass, or epoch change).
+    #[inline]
+    pub(in crate::paragraphs) fn begin_row(
+        &mut self,
+        eligible_fast: bool,
+        check_plain: impl FnOnce() -> bool,
+    ) -> bool {
+        if self.enabled && eligible_fast && check_plain() {
+            true
+        } else {
+            self.slot = None;
+            false
+        }
+    }
+
+    /// Returns `(layout, height, widths, base_clean)` from the immediately preceding fresh plain
+    /// paragraph when its key, flow, epoch, exact UTF-8 bytes, and integral-`y` phase match.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn lookup(
+        &self,
+        paragraphs: &[Paragraph],
+        content: &str,
+        words: &str,
+        key: u64,
+        flow: Flow,
+        epoch: u64,
+        y: f64,
+    ) -> Option<(Rc<BrokenParagraph>, f32, [f32; 2], bool)> {
+        let slot = self.slot?;
+        if !self.enabled
+            || epoch != self.epoch
+            || slot.epoch != epoch
+            || slot.key != key
+            || slot.flow != flow
+            || slot.end.saturating_sub(slot.start) != words.len()
+        {
+            return None;
+        }
+        if content.get(slot.start..slot.end) != Some(words) {
+            return None;
+        }
+        let p = paragraphs.get(slot.idx)?;
+        if !p.is_shaped()
+            || p.key != key
+            || p.flow() != flow
+            || p.y_frac != 0.0
+            || (p.layout.len() > 1 && y.fract() != 0.0)
+        {
+            return None;
+        }
+        Some((Rc::clone(&p.layout), p.height, p.widths, p.is_base_clean()))
+    }
+
+    /// Records the newly shaped row as the adjacent candidate when the pass is enabled, the row is
+    /// eligible, `epoch` matches pass start, and any wrapped layout sits on an integral `y`
+    /// (`want_frac == 0.0`); otherwise clears the slot.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn record(
+        &mut self,
+        eligible: bool,
+        idx: usize,
+        start: usize,
+        end: usize,
+        key: u64,
+        flow: Flow,
+        epoch: u64,
+        layout: &BrokenParagraph,
+        y: f64,
+    ) {
+        if self.enabled
+            && eligible
+            && start < end
+            && epoch == self.epoch
+            && (layout.len() <= 1 || y.fract() == 0.0)
+        {
+            self.slot = Some(FreshRowSlot { idx, start, end, key, flow, epoch });
+        } else {
+            self.slot = None;
+        }
+    }
+}
+
 /// Whether paragraph byte range `a..b` has no per-row block, indent, `LineLayout`, pill/isolate,
 /// line-widget, span, box, or no-wrap overrides and may share a pass-local `Rc<BrokenParagraph>`.
 #[allow(clippy::too_many_arguments)]

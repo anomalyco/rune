@@ -198,10 +198,10 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
     // A second renderer with the same UberKey must hit `DevicePipelineCache` for
     // `BlurAtlasPipelines` inside `breaker.rs::build_blur_atlas_pipelines_impl`.
     let mut second = Renderer::try_new(&device, OFFSCREEN_FORMAT).expect("create second renderer");
-    assert!(second.layers.blur_atlas.pipelines.is_none());
+    assert!(second.layers_fx().blur_atlas.pipelines.is_none());
     crate::layers::hooks::build_blur_atlas_pipelines_impl(&mut second, &device);
     let installed = second
-        .layers
+        .layers_fx()
         .blur_atlas
         .pipelines
         .as_ref()
@@ -221,7 +221,7 @@ fn web_effect_warm_context_populates_device_pipeline_cache_including_blur_atlas(
             device_cache.get_blur_atlas(classic.uber_key, classic_layer_fmt, format).is_none(),
             "build_blur_atlas_pipelines_impl must not populate DevicePipelineCache before error-scope validation",
         );
-        classic.layers.blur_atlas.clear_all();
+        classic.layers_fx_mut().blur_atlas.clear_all();
         crate::layers::register_layer_effects();
         classic.run_blur_atlas_breaker(&device, crate::breaker::Event::Wanted);
         let classic_cached = device_cache

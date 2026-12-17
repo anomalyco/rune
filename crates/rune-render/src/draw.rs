@@ -67,7 +67,8 @@ impl Renderer {
 
     /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
     /// enabled), stopping at any effect/backdrop-blur slot in `range`.
-    pub(crate) fn draw_plain(
+    #[doc(hidden)]
+    pub fn draw_plain(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -135,7 +136,7 @@ impl Renderer {
             // Scissor to the slot's clip rectangle (and, for opted-in bounded backdrop slots, its
             // clipped screen-space copy rect so shaders can never sample stale uncopied texels).
             let outer = pass.scissor();
-            let Some((scissor, copy_px)) = effect_backdrop::slot_scissor(
+            let Some((scissor, copy_px)) = rune_paint::backdrop_math::slot_scissor(
                 instance,
                 draw_cfg,
                 origin,
@@ -178,7 +179,7 @@ impl Renderer {
                         None => true,
                     };
                     if in_bound
-                        && let Some((nscissor, Some(ncopy))) = effect_backdrop::slot_scissor(
+                        && let Some((nscissor, Some(ncopy))) = rune_paint::backdrop_math::slot_scissor(
                             ninst,
                             ndraw,
                             origin,

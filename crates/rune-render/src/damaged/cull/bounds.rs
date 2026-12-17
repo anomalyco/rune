@@ -102,7 +102,7 @@ fn layer_has_spatial_spread(inst: &Instance) -> bool {
     !inst.rect.iter().all(|v| v.is_finite())
         || !inst.clip.iter().all(|v| v.is_finite())
         || !inst.params[2].is_finite()
-        || crate::layer_blur::sigma(inst.params[2]) > 0.0
+        || rune_paint::layer_blur_sigma(inst.params[2]) > 0.0
         || inst.layer_transform().is_some()
         || inst.params[3] == crate::LAYER_MOTION_BLUR_PARAM
         || inst.params[3] == crate::LAYER_DROP_SHADOW_PARAM
@@ -146,7 +146,7 @@ impl LayerUnitFrame {
 fn project_layer_frame(layer: &Instance, frame: LayerUnitFrame) -> (Option<[f32; 4]>, bool, bool) {
     let mut full_vp = frame.full_viewport;
     let sigma = if layer.params[2].is_finite() {
-        crate::layer_blur::sigma(layer.params[2])
+        rune_paint::layer_blur_sigma(layer.params[2])
     } else {
         full_vp = true;
         0.0
@@ -415,7 +415,7 @@ pub fn is_plain_inline_layer(inst: &Instance) -> bool {
         && inst.layer_blend() == crate::Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
         && !inst.layer_isolated()
-        && crate::layer_blur::sigma(inst.params[2]) == 0.0
+        && rune_paint::layer_blur_sigma(inst.params[2]) == 0.0
         && inst.layer_transform().is_none()
         && inst.fade == [0; 4]
         && valid_scissor

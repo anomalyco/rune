@@ -311,6 +311,27 @@ pub(in crate::paragraphs) fn advance_waiting_y(mut y: f64, lines: u32, line_h: f
     y
 }
 
+/// Advances vertical cursor `y` across paragraph `p` in `f64`, reading the shaped layout's exact
+/// `f64` height so materialized paragraphs agree with [`advance_waiting_y`] to 0 ULP at fractional
+/// scales instead of accumulating per-paragraph `f32` rounding. Preserves `f64::from(p.height)`
+/// when `p.height` differs from `p.layout.height` (blank `max(line)` floors or interior widget
+/// gaps), independent of `waiting_line_h` so styled multi-line paragraphs whose `f64` height
+/// rounds to an integer `f32` never drift across `Some(int)` vs `None` callers.
+#[inline]
+pub(crate) fn advance_paragraph_y(y: f64, p: &Paragraph, waiting_line_h: Option<f32>) -> f64 {
+    if p.is_shaped() {
+        if p.height.to_bits() == p.layout.height.to_bits() {
+            y + p.layout.exact_height()
+        } else {
+            y + f64::from(p.height)
+        }
+    } else if let Some(lh) = waiting_line_h {
+        advance_waiting_y(y, p.lines, lh)
+    } else {
+        y + f64::from(p.height)
+    }
+}
+
 /// One line of printable ASCII in a style: each character's advance and the line's height
 /// (device px), read from one shaped line, and an empty layout to stand in for a paragraph not
 /// shaped yet.

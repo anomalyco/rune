@@ -70,13 +70,15 @@ pub fn current_observer_id() -> Option<u64> {
 /// RAII guard marking the current thread as an off-UI pipeline-warming thread (`warm_thread: true`)
 /// optionally bound to an originating window's `observer_id`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct WarmThreadGuard {
+#[doc(hidden)]
+pub struct WarmThreadGuard {
     prev_observer: Option<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
-pub(crate) fn enter_warm_thread_for(observer_id: Option<u64>) -> WarmThreadGuard {
+#[doc(hidden)]
+pub fn enter_warm_thread_for(observer_id: Option<u64>) -> WarmThreadGuard {
     WARM_THREAD_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
     let prev_observer = WARM_OBSERVER_ID.with(|id| {
         let prev = id.get();
@@ -210,7 +212,8 @@ pub(crate) fn observe_pipeline_build<T>(
 /// Emits `FrameObservation::LayerTargetAllocated` on UI-thread offscreen layer-target allocations
 /// and spare-pool reuses when observation is active. Zero format/byte work when disabled.
 #[inline(always)]
-pub(crate) fn emit_layer_target_allocated(
+#[doc(hidden)]
+pub fn emit_layer_target_allocated(
     size: [u32; 2],
     format: rune_gpu::TextureFormat,
     reused_pool: bool,

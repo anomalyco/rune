@@ -127,7 +127,8 @@ impl TargetEncodeSync {
     }
 
     #[inline]
-    pub(crate) fn on_read(&self) {
+    #[doc(hidden)]
+    pub fn on_read(&self) {
         self.unsubmitted_readers.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -143,7 +144,8 @@ impl TargetEncodeSync {
     }
 
     #[inline]
-    pub(crate) fn on_record(&self, seq: u64) {
+    #[doc(hidden)]
+    pub fn on_record(&self, seq: u64) {
         self.unsubmitted.fetch_add(1, Ordering::AcqRel);
         self.confirmed_seq.store(0, Ordering::Release);
         self.latest_seq.store(seq, Ordering::Release);
@@ -323,7 +325,8 @@ impl EncodeTracker {
 
     /// Registers one encoder holding read dependencies on multiple physical targets in a single
     /// pending token and completion guard (used by tiled cache compositing).
-    pub(crate) fn record_readers(
+    #[doc(hidden)]
+    pub fn record_readers(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
         readers: Vec<Arc<TargetEncodeSync>>,

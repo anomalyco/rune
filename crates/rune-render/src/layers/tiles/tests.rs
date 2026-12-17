@@ -217,37 +217,37 @@ fn unconfirmed_or_dropped_tile_encoder_never_poisons_cache_while_confirmed_hits(
 
     // 1. Prepare-only frame (never encoded) must not become a warm hit on the next frame.
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
-    assert!(renderer.layers.tiled.active[0].tiles[0].needs_render);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
 
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    assert!(renderer.layers.tiled.retained.is_empty());
-    assert!(renderer.layers.tiled.active[0].tiles[0].needs_render);
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
 
     // 2. Encoder dropped before `before_submit` must not poison the slot (full or elided next frame).
     let mut enc_drop = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_drop);
-    assert!(renderer.layers.tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
     drop(enc_drop);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
 
     renderer.prepare(&device, &queue, &mut atlas, &elided, vp);
-    assert!(renderer.layers.tiled.active.is_empty());
-    assert!(renderer.layers.tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
     assert!(!atlas.resident_cache_tiles.contains_key(&77));
     assert!(!atlas.resident_caches.contains_key(&77));
 
     // 3. Held unsubmitted encoder forces a fresh physical target so the old encoder cannot overwrite it.
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    let held_id = renderer.layers.tiled.active[0].tiles[0].target.identity;
+    let held_id = renderer.layers_fx().tiled.active[0].tiles[0].target.identity;
     let mut enc_held = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_held);
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    assert!(renderer.layers.tiled.active[0].tiles[0].needs_render);
-    assert_ne!(renderer.layers.tiled.active[0].tiles[0].target.identity, held_id);
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
+    assert_ne!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, held_id);
     drop(enc_held);
 
     // 4. Encoder dropped after `before_submit` without submission also invalidates confirmation.
@@ -255,53 +255,53 @@ fn unconfirmed_or_dropped_tile_encoder_never_poisons_cache_while_confirmed_hits(
     renderer.encode_layers(&mut enc_abort);
     renderer.before_submit(&mut enc_abort);
     drop(enc_abort);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    assert!(renderer.layers.tiled.active[0].tiles[0].needs_render);
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
 
     // 5. Submitted encoder confirms the tile; subsequent frames reuse it with zero extra passes.
-    let ok_id = renderer.layers.tiled.active[0].tiles[0].target.identity;
+    let ok_id = renderer.layers_fx().tiled.active[0].tiles[0].target.identity;
     let mut enc_ok = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_ok);
     renderer.submit(&queue, enc_ok);
-    assert!(renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
 
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
     assert_eq!(renderer.layer_stats().extra_passes, 0);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].needs_render);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, ok_id);
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, ok_id);
 
     renderer.prepare(&device, &queue, &mut atlas, &elided, vp);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, ok_id);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].needs_render);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, ok_id);
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
     assert!(atlas.resident_cache_tiles.contains_key(&77));
 
     // 6. Invalidating an already-retained tile rejects it on the next frame and omits it from sync.
     renderer.prepare(&device, &queue, &mut atlas, &[], vp);
-    assert_eq!(renderer.layers.tiled.retained.len(), 1);
-    renderer.layers.tiled.retained[0].target.encode_sync.invalidate();
+    assert_eq!(renderer.layers_fx().tiled.retained.len(), 1);
+    renderer.layers_fx().tiled.retained[0].target.encode_sync.invalidate();
     let mut out = HashMap::new();
     renderer.sync_resident_cache_tiles(&mut out);
     assert!(out.is_empty());
 
     renderer.prepare(&device, &queue, &mut atlas, &scene, vp);
-    assert!(renderer.layers.tiled.retained.is_empty());
-    assert!(renderer.layers.tiled.active[0].tiles[0].needs_render);
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
 
     // 7. Over-budget `<= max_dim` elided scope also ignores unconfirmed retained tiles.
-    renderer.layers.tiled.clear();
+    renderer.layers_fx_mut().tiled.clear();
     renderer.set_cache_budget(2 * 1024 * 1024);
     let ob_rect = [0.0, 0.0, 1000.0, 1200.0];
     let ob_scene = cached_scene(88, 1, ob_rect, clip, true);
     let ob_elided = cached_scene(88, 1, ob_rect, clip, false);
     renderer.prepare(&device, &queue, &mut atlas, &ob_scene, vp);
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
     let mut enc_ob = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_ob);
     drop(enc_ob);
     renderer.prepare(&device, &queue, &mut atlas, &ob_elided, vp);
-    assert!(renderer.layers.tiled.active.is_empty());
-    assert!(renderer.layers.tiled.retained.is_empty());
+    assert!(renderer.layers_fx().tiled.active.is_empty());
+    assert!(renderer.layers_fx().tiled.retained.is_empty());
     assert!(!atlas.resident_cache_tiles.contains_key(&88));
 }
 
@@ -322,7 +322,7 @@ fn sync_resident_cache_tiles_reuses_vec_capacity_across_160hz_frames() {
     let mut enc_a = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_a);
     renderer.submit(&queue, enc_a);
-    let tile_count = renderer.layers.tiled.active[0].tiles.len();
+    let tile_count = renderer.layers_fx().tiled.active[0].tiles.len();
     assert!(tile_count >= 1);
 
     let mut out = HashMap::new();
@@ -346,8 +346,8 @@ fn sync_resident_cache_tiles_reuses_vec_capacity_across_160hz_frames() {
     let mut enc_b = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_b);
     renderer.submit(&queue, enc_b);
-    renderer.layers.tiled.retained.clear();
-    renderer.layers.tiled.resident_coords_pool.clear();
+    renderer.layers_fx_mut().tiled.retained.clear();
+    renderer.layers_fx_mut().tiled.resident_coords_pool.clear();
 
     renderer.sync_resident_cache_tiles(&mut out);
     assert!(!out.contains_key(&77));
@@ -357,13 +357,13 @@ fn sync_resident_cache_tiles_reuses_vec_capacity_across_160hz_frames() {
     assert_eq!(entry_b.3, expected_coords);
 
     // Clearing all tiled targets returns the buffer to `resident_coords_pool` with capacity intact.
-    renderer.layers.tiled.clear();
+    renderer.layers_fx_mut().tiled.clear();
     renderer.sync_resident_cache_tiles(&mut out);
     assert!(out.is_empty());
-    assert_eq!(renderer.layers.tiled.resident_coords_pool.len(), 1);
-    assert!(renderer.layers.tiled.resident_coords_pool[0].is_empty());
-    assert_eq!(renderer.layers.tiled.resident_coords_pool[0].as_ptr(), ptr_a);
-    assert_eq!(renderer.layers.tiled.resident_coords_pool[0].capacity(), cap_a);
+    assert_eq!(renderer.layers_fx().tiled.resident_coords_pool.len(), 1);
+    assert!(renderer.layers_fx().tiled.resident_coords_pool[0].is_empty());
+    assert_eq!(renderer.layers_fx().tiled.resident_coords_pool[0].as_ptr(), ptr_a);
+    assert_eq!(renderer.layers_fx().tiled.resident_coords_pool[0].capacity(), cap_a);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -380,7 +380,7 @@ fn sync_resident_cache_tiles_omits_unsubmitted_tiles_until_confirmed() {
 
     // Prepare-only frame must not advertise unconfirmed tiles in either residency map.
     renderer.prepare(&device, &queue, &mut atlas, &scene_one, vp);
-    assert!(matches!(renderer.layers.planner.dispositions[0], Disposition::Tiled { .. }));
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
     assert!(!atlas.resident_cache_tiles.contains_key(&77));
     assert!(!atlas.resident_caches.contains_key(&77));
 
@@ -394,8 +394,8 @@ fn sync_resident_cache_tiles_omits_unsubmitted_tiles_until_confirmed() {
     // Encoded-but-unsubmitted tile must remain omitted until submitted.
     let mut enc_unsubmitted = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_unsubmitted);
-    assert!(renderer.layers.tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
-    assert!(!renderer.layers.tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
+    assert!(renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.has_unsubmitted());
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync.is_confirmed());
     renderer.sync_resident_cache_tiles(&mut tiles_out);
     renderer.sync_resident_caches(&mut caches_out);
     assert!(tiles_out.is_empty());
@@ -453,16 +453,16 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
     let mut enc1 = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc1);
     renderer.submit(&queue, enc1);
-    let id1 = renderer.layers.tiled.active[0].tiles[0].target.identity;
-    let sync1 = Arc::clone(&renderer.layers.tiled.active[0].tiles[0].target.encode_sync);
+    let id1 = renderer.layers_fx().tiled.active[0].tiles[0].target.identity;
+    let sync1 = Arc::clone(&renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync);
     assert!(sync1.is_confirmed());
     assert!(!sync1.has_unsubmitted());
     assert!(!sync1.has_unsubmitted_readers());
 
     // Compositing the warm tile via `draw` records an unsubmitted reader on `enc_read`.
     renderer.prepare(&device, &queue, &mut atlas, &s1, vp);
-    assert!(!renderer.layers.tiled.active[0].tiles[0].needs_render);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id1);
+    assert!(!renderer.layers_fx().tiled.active[0].tiles[0].needs_render);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, id1);
     let mut enc_read = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_read, &target.view, [0.0; 4]);
     assert!(!sync1.has_unsubmitted());
@@ -470,12 +470,12 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
 
     // Another warm hit with the same signature may still read `id1` concurrently.
     renderer.prepare(&device, &queue, &mut atlas, &s1, vp);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id1);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, id1);
 
     // Invalidating signature 1 -> 2 while `enc_read` is held must allocate a fresh target instead
     // of recycling `id1` (or parking it in `spare`).
     renderer.prepare(&device, &queue, &mut atlas, &s2, vp);
-    let id2 = renderer.layers.tiled.active[0].tiles[0].target.identity;
+    let id2 = renderer.layers_fx().tiled.active[0].tiles[0].target.identity;
     assert_ne!(id2, id1);
     assert_eq!(renderer.spare_layers(), 0);
     drop(enc_read);
@@ -485,7 +485,7 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
     let mut enc2 = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc2);
     renderer.submit(&queue, enc2);
-    let sync2 = Arc::clone(&renderer.layers.tiled.active[0].tiles[0].target.encode_sync);
+    let sync2 = Arc::clone(&renderer.layers_fx().tiled.active[0].tiles[0].target.encode_sync);
     renderer.prepare(&device, &queue, &mut atlas, &s2, vp);
     let mut enc_read2 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_read2, &target.view, [0.0; 4]);
@@ -494,7 +494,7 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
     assert!(!sync2.has_unsubmitted_readers());
 
     renderer.prepare(&device, &queue, &mut atlas, &s3, vp);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id2);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, id2);
 
     // `draw_target_range_with` (`ActivePass::Owned`) tracks readers and releases them on drop.
     let mut enc3 = device.create_command_encoder(&Default::default());
@@ -515,7 +515,7 @@ fn unsubmitted_tile_reader_blocks_slot_recycling_until_submitted_or_dropped() {
     assert!(!sync2.has_unsubmitted_readers());
 
     renderer.prepare(&device, &queue, &mut atlas, &s4, vp);
-    assert_eq!(renderer.layers.tiled.active[0].tiles[0].target.identity, id2);
+    assert_eq!(renderer.layers_fx().tiled.active[0].tiles[0].target.identity, id2);
 
     // `encode_layers` + caller-owned `draw_range` also tracks warm tiles on `encoder`.
     let mut enc4 = device.create_command_encoder(&Default::default());

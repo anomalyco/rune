@@ -36,9 +36,9 @@ impl RuntimeCore {
         }
         let z = z.max(1e-4);
         let s = self.env.scale.max(1e-4);
-        let style = crate::runtime::paint::helpers::highlight_caret_style(h);
-        let w_pt = crate::runtime::paint::helpers::caret_width_px(Some(style), z, s) / s;
-        let half_pt = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), w_pt);
+        let style = crate::runtime::paint::state::highlight_caret_style(h);
+        let w_pt = crate::runtime::paint::state::caret_width_px(Some(style), z, s) / s;
+        let half_pt = crate::runtime::paint::state::caret_center_offset_px(Some(style), w_pt);
         let ins = self.tree.tables.node_inset(n);
         if let Some(pt) = spec.positioned() {
             #[cfg(any(test, feature = "test-helpers"))]
@@ -48,7 +48,7 @@ impl RuntimeCore {
             let local_x = if half_pt > 0.0 { (cx_s * tf.sx - half_pt).max(0.0) } else { cx_s * tf.sx };
             let x0 = tf.ox + local_x;
             let raw_h_px = (ch_s * tf.sy * s).max(1.0);
-            let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+            let (y0_px, h_px) = crate::runtime::paint::state::caret_vertical_span(
                 (tf.oy + cy_s * tf.sy) * s,
                 raw_h_px,
                 z,
@@ -77,7 +77,7 @@ impl RuntimeCore {
         let unshifted_x = bb.x0 / px;
         let local_x = if half_pt > 0.0 { (unshifted_x - half_pt).max(0.0) } else { unshifted_x };
         let x0 = ox + local_x;
-        let (y0_px, h_px) = crate::runtime::paint::helpers::caret_vertical_span(
+        let (y0_px, h_px) = crate::runtime::paint::state::caret_vertical_span(
             oy * s + bb.y0 * z,
             line_h_px * z,
             z,

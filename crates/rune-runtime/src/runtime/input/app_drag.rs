@@ -5,7 +5,7 @@
 //! cancelled, escaped, or completed remotely in another window).
 
 use rune_el::app_drag::{
-    AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome, PayloadHoverFn,
+    ActiveAppDragInfo, AppDragId, AppDragWindowId, DragPayload, PayloadDragEndFn, PayloadDragOutcome, PayloadHoverFn,
 };
 use crate::machine::Effects;
 
@@ -193,7 +193,7 @@ struct HoveredAppDrop {
     #[doc(hidden)] pub hovered: Option<HoveredAppDrop>,
     handoff: Option<handoff::DualDragOut>,
     fallbacks: handoff::HandoffFallbacks,
-    #[doc(hidden)] pub preview: super::paint::build::drag_preview::AppDragPreviewState,
+    #[doc(hidden)] pub preview: super::paint::state::AppDragPreviewState,
 }
 
 impl AppDragState {
@@ -247,6 +247,27 @@ impl Drop for AppDragState {
 }
 
 impl RuntimeCore {
+    /// Read-only snapshot of the currently active in-app payload drag session, if any.
+    pub fn active_app_drag(&self) -> Option<ActiveAppDragInfo> {
+        crate::app_drag::active_info_at(self.app_drag_window_pointer().map(|(x, y)| [x, y]))
+    }
+
+    /// Logical rect `[x, y, w, h]` of the in-app drag preview drawn on the last frame, if any.
+    #[inline]
+    pub fn app_drag_preview_rect(&self) -> Option<[f32; 4]> {
+        self.pointer.app_drag.preview.drawn_rect()
+    }
+
+    /// Logical `[x, y, w, h]` of `node_idx` from the latest paint (falling back to layout target).
+    #[doc(hidden)] pub fn source_drag_rect(&self, node_idx: usize) -> Option<[f32; 4]> {
+        if let Some(d) = self.paint.drawn.get(node_idx).copied() && (d[2] > 0.0 || d[3] > 0.0) {
+            return Some(d);
+        }
+        let n = self.tree.nodes.get(node_idx)?;
+        let (w, h) = ((n.target[2] - n.target[0]).max(0.0), (n.target[3] - n.target[1]).max(0.0));
+        (w > 0.0 || h > 0.0).then_some([n.target[0], n.target[1], w, h])
+    }
+
     /// Reconciles cross-window drag outcomes and stale hovers at the start of a frame.
     /// Zero lock acquisition when this window is neither dragging nor hovering a drop target.
     #[doc(hidden)] pub fn sync_remote_app_drag(&mut self) {

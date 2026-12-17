@@ -53,65 +53,6 @@ impl Target {
 }
 
 impl Layers {
-    pub fn resize_image_versions(&mut self, len: usize) {
-        self.page_bindings.image_versions.resize(len, 0);
-        self.page_bindings.image_content_versions.resize(len, 0);
-        self.page_bindings.uploaded_image_slots.resize_with(len, Vec::new);
-    }
-
-    pub fn clear_image_version(&mut self, index: usize) {
-        self.page_bindings.image_versions[index] = 0;
-        self.page_bindings.bump_image_mutation();
-        if let Some(slots) = self.page_bindings.uploaded_image_slots.get_mut(index) {
-            slots.clear();
-        }
-        self.bump_image_structural_gen_only();
-    }
-
-    pub fn sync_uploaded_image_slots(&mut self, page: usize, images: &rune_image::pixels::ImageAtlas) {
-        self.page_bindings.sync_uploaded_image_slots(page, images);
-    }
-
-    /// Advances the per-page bind-group version for `index` and bumps `image_structural_gen`
-    /// (fail-closed default whenever an existing page slot is replaced with a different allocation,
-    /// format, or dimensions).
-    pub fn bump_image_version(&mut self, index: usize) {
-        let v = self.page_bindings.alloc_version();
-        self.page_bindings.image_versions[index] = v;
-        self.page_bindings.bump_image_mutation();
-        self.bump_image_structural_gen_only();
-    }
-
-    /// Advances the per-page bind-group version for `index` without bumping
-    /// `image_structural_gen`, reserved strictly for proven UV-preserving texture refreshes:
-    /// newly appended pages (`index >= old_len`), append-only shelf height growth (`0..old_h`
-    /// texel UVs preserved on `Rgba8UnormSrgb` with identical width), and same-allocation
-    /// `PageTextureRing` spare rotations.
-    pub fn bump_image_version_preserving_uvs(&mut self, index: usize) {
-        let v = self.page_bindings.alloc_version();
-        self.page_bindings.image_versions[index] = v;
-        self.page_bindings.bump_image_mutation();
-    }
-
-    pub fn bump_all_image_content_versions(&mut self) {
-        self.page_bindings.bump_image_mutation();
-        for index in 0..self.page_bindings.image_content_versions.len() {
-            self.page_bindings.image_content_versions[index] = self.page_bindings.alloc_version();
-        }
-    }
-
-    /// Bumps the content version for image atlas `page` and invalidates only isolated targets that
-    /// actually sampled `page` (plus `scroll_fade_blur`), leaving layers on other pages reusable.
-    pub fn bump_image_page_content(&mut self, page: usize) {
-        let v = self.page_bindings.alloc_version();
-        if let Some(slot) = self.page_bindings.image_content_versions.get_mut(page) { *slot = v; }
-        self.page_bindings.bump_image_mutation();
-        self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
-        if let Some(h) = super::hooks::get() {
-            (h.bump_image_page_content_targets)(self, page);
-        }
-    }
-
     pub(crate) fn bump_image_page_content_targets_impl(&mut self, page: usize) {
         let bit = 1u64 << page.min(63);
         for t in self.targets.iter_mut().flatten() {
@@ -119,28 +60,6 @@ impl Layers {
         }
         self.scroll_fade_blur.invalidate_image_reuse();
         self.blur_atlas.invalidate_image_page(page);
-    }
-
-    pub fn truncate_glyph_versions(&mut self, len: usize) {
-        self.page_bindings.glyph_versions.truncate(len);
-    }
-
-    pub fn push_glyph_version(&mut self) {
-        let v = self.page_bindings.alloc_version();
-        self.page_bindings.glyph_versions.push(v);
-    }
-
-    pub fn bump_glyph_version(&mut self, index: usize) {
-        let v = self.page_bindings.alloc_version();
-        self.page_bindings.glyph_versions[index] = v;
-    }
-
-    pub fn bump_all_glyph_versions(&mut self, len: usize) {
-        self.page_bindings.glyph_versions.resize(len, 0);
-        for index in 0..len {
-            let v = self.page_bindings.alloc_version();
-            self.page_bindings.glyph_versions[index] = v;
-        }
     }
 
     /// Invalidates every cached `El::cache` target (monolithic or tiled) whose raster baked
@@ -165,14 +84,13 @@ impl Layers {
     /// Releases stale image bind groups across live, retained, and spare targets without touching
     /// still-valid pages, so dropped or recreated GPU image textures are freed promptly.
     #[inline]
-    pub fn prune_stale_image_bindings(&mut self) {
+    pub fn prune_stale_image_bindings(&mut self, pb: &mut PageBindings) {
         if let Some(h) = super::hooks::get() {
-            (h.prune_stale_image_bindings)(self);
+            (h.prune_stale_image_bindings)(self, pb);
         }
     }
 
-    pub(crate) fn prune_stale_image_bindings_impl(&mut self) {
-        let pb = &mut self.page_bindings;
+    pub(crate) fn prune_stale_image_bindings_impl(&mut self, pb: &mut PageBindings) {
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.images, &mut t.bound_images, &pb.image_versions, None, &mut pb.image_bits);
             if let Some(sh) = &mut t.shader {
@@ -190,29 +108,18 @@ impl Layers {
     /// Releases stale secondary glyph bind groups across live, retained, and spare targets without
     /// touching still-valid pages, so truncated or grown glyph atlas textures are freed promptly.
     #[inline]
-    pub fn prune_stale_glyph_bindings(&mut self) {
+    pub fn prune_stale_glyph_bindings(&mut self, pb: &mut PageBindings) {
         if let Some(h) = super::hooks::get() {
-            (h.prune_stale_glyph_bindings)(self);
+            (h.prune_stale_glyph_bindings)(self, pb);
         }
     }
 
-    pub(crate) fn prune_stale_glyph_bindings_impl(&mut self) {
-        let pb = &mut self.page_bindings;
+    pub(crate) fn prune_stale_glyph_bindings_impl(&mut self, pb: &mut PageBindings) {
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             drop_stale_slots(&mut t.glyphs, &mut t.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
         }
         for page in &mut self.blur_atlas.pages {
             drop_stale_slots(&mut page.capture.glyphs, &mut page.capture.bound_glyphs, &pb.glyph_versions, None, &mut pb.glyph_bits);
-        }
-    }
-
-    pub fn clear_images(&mut self) {
-        self.page_bindings.image_versions.clear();
-        self.page_bindings.image_content_versions.clear();
-        self.page_bindings.uploaded_image_slots.clear();
-        self.page_bindings.bump_image_mutation();
-        if let Some(h) = super::hooks::get() {
-            (h.clear_images_targets)(self);
         }
     }
 
@@ -240,11 +147,10 @@ impl Layers {
     /// `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
     ///
     /// Runs in O(plan.len() + instances inside `Render` layers) with zero steady-state allocations.
-    pub fn record_pages(&mut self, instances: &[Instance]) {
+    pub fn record_pages(&mut self, pb: &mut PageBindings, instances: &[Instance]) {
         if self.plan.is_empty() {
             return;
         }
-        let pb = &mut self.page_bindings;
         pb.build_skip_table_from_ranges(self.plan.len(), |i| (self.plan[i].begin, self.plan[i].end));
         for (index, slot) in self.targets.iter_mut().enumerate() {
             let Some(t) = slot else { continue };

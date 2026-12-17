@@ -5,6 +5,7 @@
 
 use bytemuck::Zeroable;
 
+use super::LayersScanFxExt as _;
 use crate::layers::Disposition;
 use crate::{
     Blend, BlendMode, Instance, KIND_GLYPH, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT,
@@ -64,9 +65,9 @@ fn inline_layer(bounds: [f32; 4], clip: [f32; 4]) -> Instance {
 }
 
 fn assert_inline_plan_parity(got: &Renderer, reference: &Renderer, ctx: &str) {
-    assert_eq!(got.layers.plan.len(), reference.layers.plan.len(), "{ctx}: plan len");
+    assert_eq!(got.layers_fx().plan.len(), reference.layers_fx().plan.len(), "{ctx}: plan len");
     assert_eq!(
-        got.layers.planner.dispositions, reference.layers.planner.dispositions,
+        got.layers_fx().planner.dispositions, reference.layers_fx().planner.dispositions,
         "{ctx}: dispositions"
     );
     assert_eq!(got.layers.top_scopes, reference.layers.top_scopes, "{ctx}: top_scopes");
@@ -78,7 +79,7 @@ fn assert_inline_plan_parity(got: &Renderer, reference: &Renderer, ctx: &str) {
         got.layers.hazards.scopes, reference.layers.hazards.scopes,
         "{ctx}: hazards.scopes"
     );
-    for (i, (a, b)) in got.layers.plan.iter().zip(&reference.layers.plan).enumerate() {
+    for (i, (a, b)) in got.layers_fx().plan.iter().zip(&reference.layers_fx().plan).enumerate() {
         assert_eq!(a.begin, b.begin, "{ctx}: plan[{i}].begin");
         assert_eq!(a.end, b.end, "{ctx}: plan[{i}].end");
         assert_eq!(a.parent, b.parent, "{ctx}: plan[{i}].parent");
@@ -126,11 +127,11 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     renderer.next_instances(1, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
     reference.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
-    assert_eq!(renderer.layers.planner.dispositions, vec![Disposition::Inline, Disposition::Inline]);
+    assert_eq!(renderer.layers_fx().planner.dispositions, vec![Disposition::Inline, Disposition::Inline]);
     assert_inline_plan_parity(&renderer, &reference, "initial inline scene");
 
     // Frame 2: scroll glyphs inside the scrollport (with zero offscreen layers and zero occluders).
-    let prepares_1 = renderer.layers.prepares;
+    let prepares_1 = renderer.layers_fx().prepares;
     let occ_rebuilds_1 = renderer.uploads.occlusion.rebuilds;
     scene[3].rect[1] -= 16.0;
     scene[5].rect[1] -= 16.0;
@@ -138,11 +139,11 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     scene[8].rect[1] -= 16.0;
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
-    reference.layers.plan_guard = None;
+    reference.layers_fx_mut().plan_guard = None;
     reference.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
 
     assert_eq!(
-        renderer.layers.prepares, prepares_1,
+        renderer.layers_fx().prepares, prepares_1,
         "scrolling inside pure inline scrollport must skip prepare_layers_inner"
     );
     assert_eq!(
@@ -155,11 +156,11 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     scene[4] = inline_layer([220.0, 64.0, 500.0, 120.0], [220.0, 64.0, 720.0, 184.0]);
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
-    reference.layers.plan_guard = None;
+    reference.layers_fx_mut().plan_guard = None;
     reference.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
 
     assert_eq!(
-        renderer.layers.prepares, prepares_1,
+        renderer.layers_fx().prepares, prepares_1,
         "moving nested integer scissor clip in inline-only plan must reuse plan in O(#layers)"
     );
     assert_inline_plan_parity(&renderer, &reference, "moved nested inline scissor clip");
@@ -172,9 +173,9 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
     );
     renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
-    reference.layers.plan_guard = None;
+    reference.layers_fx_mut().plan_guard = None;
     reference.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
-    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "opacity < 1 must fail closed");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1 + 1, "opacity < 1 must fail closed");
     assert_inline_plan_parity(&renderer, &reference, "fail closed on opacity < 1");
 
     // Reset back to inline-only, then verify fail-closed on blur, PlusLighter, BlendMode,
@@ -190,16 +191,16 @@ fn inline_only_scrollport_reuses_layer_plan_and_updates_moved_inline_scissor_cli
         *paint += 1;
         renderer.next_instances(*paint, None, scene);
         renderer.prepare_ui(&device, &queue, atlas, scene, viewport);
-        reference.layers.plan_guard = None;
+        reference.layers_fx_mut().plan_guard = None;
         reference.prepare_ui(&device, &queue, atlas, scene, viewport);
-        let p_before = renderer.layers.prepares;
+        let p_before = renderer.layers_fx().prepares;
         scene[4] = mutated;
         *paint += 1;
         renderer.next_instances(*paint, None, scene);
         renderer.prepare_ui(&device, &queue, atlas, scene, viewport);
-        reference.layers.plan_guard = None;
+        reference.layers_fx_mut().plan_guard = None;
         reference.prepare_ui(&device, &queue, atlas, scene, viewport);
-        assert_eq!(renderer.layers.prepares, p_before + 1, "{label}: must fail closed");
+        assert_eq!(renderer.layers_fx().prepares, p_before + 1, "{label}: must fail closed");
         assert_inline_plan_parity(renderer, reference, label);
     };
     let mut paint = 5u64;
@@ -303,12 +304,12 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
     renderer.submit(&queue, enc);
     rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).unwrap();
 
-    let prepares_1 = renderer.layers.prepares;
+    let prepares_1 = renderer.layers_fx().prepares;
     scene[4].rect[1] += 24.0;
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
     assert_eq!(
-        renderer.layers.prepares, prepares_1,
+        renderer.layers_fx().prepares, prepares_1,
         "scrolling inside trailing inline layer must keep untouched prefix isolated layer plan"
     );
 
@@ -317,7 +318,7 @@ fn mixed_untouched_isolated_prefix_and_scrolled_inline_tail_reuses_layer_plan() 
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, viewport);
     assert_eq!(
-        renderer.layers.prepares,
+        renderer.layers_fx().prepares,
         prepares_1 + 1,
         "mutating inside isolated layer must fail closed"
     );
@@ -348,8 +349,8 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     renderer.next_instances(1, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 600));
     reference.prepare_layers(&device, &queue, &scene, (800, 600));
-    let prepares_1 = renderer.layers.prepares;
-    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 600.0]);
+    let prepares_1 = renderer.layers_fx().prepares;
+    assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 800.0, 600.0]);
     assert_inline_plan_parity(&renderer, &reference, "initial inline resize scene");
 
     // 1. Height shrink keeping both inline layers visible reuses plan and refreshes vis/edges/guard.
@@ -358,11 +359,11 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     renderer.next_instances(2, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 560));
     reference.prepare_layers(&device, &queue, &scene, (800, 560));
-    assert_eq!(renderer.layers.prepares, prepares_1, "inline-only resize must reuse layer plan");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1, "inline-only resize must reuse layer plan");
     assert_eq!(renderer.layers.viewport, (800, 560));
-    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 560.0]);
+    assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 800.0, 560.0]);
     assert!(
-        renderer.layers.plan_guard == Some(renderer.layer_plan_guard(scene.len(), (800, 560))),
+        renderer.layers_fx().plan_guard == Some(renderer.layer_plan_guard(scene.len(), (800, 560))),
         "plan_guard must refresh to resized viewport"
     );
     assert_inline_plan_parity(&renderer, &reference, "inline-only viewport shrink");
@@ -372,14 +373,14 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     scene[1] = inline_layer([200.0, 0.0, 600.0, 700.0], [200.0, 0.0, 800.0, 700.0]);
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 560));
-    assert_eq!(renderer.layers.prepares, prepares_1);
+    assert_eq!(renderer.layers_fx().prepares, prepares_1);
     scene[0].rect[3] = 720.0;
     renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 720));
     reference.prepare_layers(&device, &queue, &scene, (800, 720));
-    assert_eq!(renderer.layers.prepares, prepares_1, "untouched inline-only grow must reuse plan");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1, "untouched inline-only grow must reuse plan");
     assert_eq!(renderer.layers.viewport, (800, 720));
-    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 800.0, 700.0]);
+    assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 800.0, 700.0]);
     assert_inline_plan_parity(&renderer, &reference, "untouched inline-only viewport grow");
 
     // `can_keep_unchanged_layers` remains strict on viewport changes.
@@ -391,7 +392,7 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     renderer.next_instances(5, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, (800, 400));
     reference.prepare_layers(&device, &queue, &scene, (800, 400));
-    assert_eq!(renderer.layers.prepares, prepares_1 + 1, "off-screen inline clip must fail closed");
+    assert_eq!(renderer.layers_fx().prepares, prepares_1 + 1, "off-screen inline clip must fail closed");
     assert_eq!(renderer.layers.viewport, (800, 400));
     assert_inline_plan_parity(&renderer, &reference, "off-screen inline clip after resize");
 
@@ -405,13 +406,13 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     ];
     renderer.next_instances(6, None, &overflow_scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &overflow_scene, (800, 560));
-    let prepares_ov = renderer.layers.prepares;
+    let prepares_ov = renderer.layers_fx().prepares;
     overflow_scene[0].rect[3] = 720.0;
     renderer.next_instances(7, None, &overflow_scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &overflow_scene, (800, 720));
     reference.prepare_layers(&device, &queue, &overflow_scene, (800, 720));
     assert_eq!(
-        renderer.layers.prepares,
+        renderer.layers_fx().prepares,
         prepares_ov + 1,
         "clamped overflow child must fail closed on viewport grow"
     );
@@ -427,21 +428,21 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     ];
     renderer.next_instances(8, None, &move_scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
-    let prepares_mv = renderer.layers.prepares;
-    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 300.0]);
+    let prepares_mv = renderer.layers_fx().prepares;
+    assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 500.0, 300.0]);
 
     move_scene[2] = glyph_inst(220.0, 650.0); // extends past marker rect & clamps to 560
     renderer.next_instances(9, None, &move_scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 560));
     reference.prepare_layers(&device, &queue, &move_scene, (800, 560));
-    assert_eq!(renderer.layers.prepares, prepares_mv + 1, "child move past marker rect must fail closed");
+    assert_eq!(renderer.layers_fx().prepares, prepares_mv + 1, "child move past marker rect must fail closed");
     assert_inline_plan_parity(&renderer, &reference, "child move past marker rect");
 
     move_scene[0].rect[3] = 720.0;
     renderer.next_instances(10, None, &move_scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &move_scene, (800, 720));
     reference.prepare_layers(&device, &queue, &move_scene, (800, 720));
-    assert_eq!(renderer.layers.prepares, prepares_mv + 2, "grow after clamped child move must rescan");
-    assert_eq!(renderer.layers.plan[0].vis, [200.0, 0.0, 500.0, 662.0]);
+    assert_eq!(renderer.layers_fx().prepares, prepares_mv + 2, "grow after clamped child move must rescan");
+    assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 500.0, 662.0]);
     assert_inline_plan_parity(&renderer, &reference, "viewport grow after child move");
 }

@@ -286,4 +286,14 @@ impl NSOpenPanel {
                 msg_send![self.as_objc_ptr(), setAllowsMultipleSelection: objc_bool(allows)];
         }
     }
+
+    /// Sets whether the panel's accessory view is initially disclosed.
+    #[inline]
+    pub fn set_accessory_view_disclosed(&self, disclosed: bool) {
+        // SAFETY: `self` is a valid `NSOpenPanel`.
+        unsafe {
+            let (): () =
+                msg_send![self.as_objc_ptr(), setAccessoryViewDisclosed: objc_bool(disclosed)];
+        }
+    }
 }

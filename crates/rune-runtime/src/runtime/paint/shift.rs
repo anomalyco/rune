@@ -2,7 +2,6 @@
 //! only by a rigid scroll offset copies its last paint (shifting its instances, hits, drawn
 //! rects, inherited scratch and sticky frames) instead of walking and painting its descendants.
 
-use std::hash::Hasher;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
@@ -164,35 +163,7 @@ impl Default for ShiftRec {
     s == 1.0 || s == 2.0 || s == 4.0
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn inh_key_from_base(
-    base: u64,
-    origin: [f32; 4],
-    scroll_err: [f64; 2],
-    snap_shift_int: i64,
-    contain_x: [f32; 4],
-    group_rect: [f32; 4],
-    clip: [f32; 4],
-    paint_clip: [f32; 4],
-    fade_origin: [f32; 4],
-    paint_fade_origin: [f32; 4],
-) -> u64 {
-    let mut h = rune_motion::Fx::default();
-    h.write_u64(base);
-    bits(&mut h, &origin);
-    for v in scroll_err {
-        h.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
-    }
-    h.write_i64(snap_shift_int);
-    bits(&mut h, &contain_x);
-    bits(&mut h, &group_rect);
-    bits(&mut h, &clip);
-    bits(&mut h, &paint_clip);
-    bits(&mut h, &fade_origin);
-    bits(&mut h, &paint_fade_origin);
-    h.finish()
-}
+#[doc(hidden)] pub use crate::runtime::paint::inh::inh_key_from_base;
 
 /// Where instance `q` can draw: its rect padded 2 px (a shadow by its blur), and whatever its
 /// softness, an effect's bleed or a turned glyph reach past that (`Instance::damage_quad_bounds`).

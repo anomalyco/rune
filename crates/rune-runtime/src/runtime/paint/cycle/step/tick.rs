@@ -119,7 +119,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         // records a tick unchanged, so only an ordinary frame may move the tape.
         let shape_plan = if self.has_dirty_shape_for_mode() {
             if self.motion.has_rewind() { return false; }
-            match self.plan_loop_shape_splices() {
+            match crate::runtime::paint::hooks::plan_loop_shape_splices(self) {
                 Ok(plan) => Some(plan),
                 Err(_) => return false,
             }
@@ -138,7 +138,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let spliced_shape = shape_plan.is_some();
         self.paint.keep.or_insert().cycles.shape_spliced = spliced_shape;
         if let Some(plan) = shape_plan {
-            self.apply_loop_shape_splices(plan);
+            crate::runtime::paint::hooks::apply_loop_shape_splices(self, plan);
         }
         for range in &self.paint.keep.or_init().cycles.spliced_shape_ranges {
             patched.extend(range.start..range.end);

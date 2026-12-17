@@ -13,6 +13,7 @@ use crate::ot::aat::{
     Ankr, Feat, Kerx, Morx, TAG_ANKR, TAG_FEAT, TAG_KERX, TAG_MORX, TAG_TRAK, Trak,
 };
 use crate::ot::buffer::{GlyphBuffer, GlyphInfo, GlyphPosition, UnicodeBuffer, Variation};
+use crate::ot::digest::{GsubSig, hash_gsub};
 use crate::ot::features::Feature;
 use crate::ot::gdef::Gdef;
 use crate::ot::gpos::Gpos;
@@ -28,6 +29,7 @@ pub struct ShaperData {
     pub(crate) hmtx: Option<(u32, u32)>,
     pub(crate) gdef: Option<(u32, u32)>,
     pub(crate) gsub: Option<(u32, u32)>,
+    pub(crate) gsub_sig: Option<GsubSig>,
     pub(crate) gpos: Option<(u32, u32)>,
     pub(crate) hvar: Option<(u32, u32)>,
     pub(crate) kern: Option<(u32, u32)>,
@@ -55,6 +57,9 @@ impl ShaperData {
         let cmap = valid(tags::CMAP, font.cmap().is_ok());
         let gdef = valid(tags::GDEF, font.gdef().is_ok_and(|t| t.is_some()));
         let gsub = valid(tags::GSUB, font.gsub().is_ok_and(|t| t.is_some()));
+        let gsub_sig = gsub
+            .and_then(|(off, len)| slice_at(font.data(), off as usize, len as usize))
+            .and_then(hash_gsub);
         let gpos = valid(tags::GPOS, font.gpos().is_ok_and(|t| t.is_some()));
         let hvar = valid(tags::HVAR, font.hvar().is_ok_and(|t| t.is_some()));
         let kern = valid(tags::KERN, font.kern().is_ok_and(|t| t.is_some()));
@@ -100,6 +105,7 @@ impl ShaperData {
             hmtx,
             gdef,
             gsub,
+            gsub_sig,
             gpos,
             hvar,
             kern,

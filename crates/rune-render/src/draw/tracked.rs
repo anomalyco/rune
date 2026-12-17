@@ -12,8 +12,8 @@
 pub struct TrackedEncoder {
     key: u64,
     descriptor_scope: Option<(
-        crate::layers::descriptor::TrackedDescriptorTable,
-        crate::layers::encode::EncoderKey,
+        crate::layers_core::descriptor::TrackedDescriptorTable,
+        crate::layers_core::encode_tracker::EncoderKey,
     )>,
     encoder: Option<rune_gpu::CommandEncoder>,
     settled: bool,
@@ -41,11 +41,11 @@ impl TrackedEncoder {
     #[inline]
     pub(super) fn from_encoder_for(
         encoder: rune_gpu::CommandEncoder,
-        table: crate::layers::descriptor::TrackedDescriptorTable,
+        table: crate::layers_core::descriptor::TrackedDescriptorTable,
     ) -> Self {
         let key = rune_staging::OwnedBuffer::register_guarded_encoder(&encoder);
-        let dk = crate::layers::encode::EncoderKey::from_encoder(&encoder);
-        crate::layers::descriptor::register_tracked_encoder(&table, dk.clone());
+        let dk = crate::layers_core::encode_tracker::EncoderKey::from_encoder(&encoder);
+        crate::layers_core::descriptor::register_tracked_encoder(&table, dk.clone());
         Self {
             key,
             descriptor_scope: Some((table, dk)),
@@ -80,7 +80,7 @@ impl TrackedEncoder {
     pub(super) fn settle_submitted(mut self) {
         self.settled = true;
         if let Some((table, dk)) = self.descriptor_scope.take() {
-            crate::layers::descriptor::confirm_tracked_encoder(&table, &dk);
+            crate::layers_core::descriptor::confirm_tracked_encoder(&table, &dk);
         }
         rune_staging::flush_retired_for_encoder(self.key);
     }
@@ -111,7 +111,7 @@ impl Drop for TrackedEncoder {
         // Drop any unsubmitted encoder first, then settle its retired resources synchronously.
         drop(self.encoder.take());
         if let Some((table, dk)) = self.descriptor_scope.take() {
-            crate::layers::descriptor::drop_tracked_encoder(&table, &dk);
+            crate::layers_core::descriptor::drop_tracked_encoder(&table, &dk);
         }
         rune_staging::flush_retired_for_encoder(self.key);
     }

@@ -17,7 +17,16 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use super::Layers;
+use super::bindings::PageBindings;
+use super::fx_ext::{
+    LayersAffineFxExt as _, LayersBindingsRebindFxExt as _, LayersCutoutFxExt as _,
+    LayersDropShadowGpuFxExt as _, LayersEncodeFxExt as _, LayersFxExt as _, LayersMaskFxExt as _,
+    LayersMotionBlurGpuFxExt as _, LayersPrepareFxExt as _, LayersRestFxExt as _,
+    LayersRestSpare2FxExt as _, LayersRestSpareFxExt as _, LayersScrollFadeBlurGpuFxExt as _,
+};
+use super::{Layers, LayersFxSlotExt as _};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::effect_warm::worker::EffectWarmWorkerFxExt as _;
 #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-hooks")))]
 use crate::breaker;
 use crate::layer_blur;
@@ -76,15 +85,15 @@ pub(crate) struct LayerEffectsHooks {
     pub(crate) give_back_layers_post: fn(&mut Renderer, bool),
     pub(crate) trim_unused_layers_pre: fn(&mut Renderer, &mut HashMap<u64, u64>),
     pub(crate) trim_unused_layers_post: fn(&mut Renderer, u64, bool),
-    pub(crate) trim_spare: fn(&mut Layers, u64),
+    pub(crate) trim_spare: fn(&mut Layers, u64, usize),
     pub(crate) trim_spare_to_warm: fn(&mut Renderer),
     pub(crate) trim_layer_slabs: fn(&mut Renderer),
     pub(crate) refresh_layer_bindings: fn(&mut Renderer, &rune_gpu::Device),
-    pub(crate) sync_layers_cpu_gauge: fn(&mut Layers),
+    pub(crate) sync_layers_cpu_gauge: fn(&mut Layers, usize),
     pub(crate) bump_image_page_content_targets: fn(&mut Layers, usize),
     pub(crate) invalidate_caches_for_image_page: fn(&mut Layers, usize),
-    pub(crate) prune_stale_image_bindings: fn(&mut Layers),
-    pub(crate) prune_stale_glyph_bindings: fn(&mut Layers),
+    pub(crate) prune_stale_image_bindings: fn(&mut Layers, &mut PageBindings),
+    pub(crate) prune_stale_glyph_bindings: fn(&mut Layers, &mut PageBindings),
     pub(crate) clear_images_targets: fn(&mut Layers),
     pub(crate) layer_step_at: fn(&Layers, u32) -> Option<backdrop_blur::LayerStep>,
     #[cfg(any(target_arch = "wasm32", any(test, feature = "test-hooks")))]
@@ -264,9 +273,9 @@ pub fn register_layer_effects() {
     register_layer_shader_effects();
 }
 
-/// Publishes the FX companion hook tables (`FxBreakerHooks`, `FxWindfoilWarmHooks`, `FxMakeHooks`)
-/// before the primary `FxBootstrap` handle into `crate::layers_core::fx_hooks` without eagerly
-/// activating any lazy effect hook.
+/// Publishes the FX companion hook tables (`FxBreakerHooks`, `FxWindfoilWarmHooks`,
+/// `RendererFxHooks`, `FxMakeHooks`) before the primary `FxBootstrap` handle into
+/// `crate::layers_core::fx_hooks` without eagerly activating any lazy effect hook.
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
@@ -276,132 +285,36 @@ pub fn install_fx_bootstrap() {
     crate::layers_core::fx_hooks::register_fx_windfoil_warm_hooks(
         crate::effect_warm::hooks::fx_windfoil_warm_hooks_table(),
     );
-    crate::layers_core::register_fx_bootstrap(
-        crate::layers_core::FxBootstrap {
-            register_layer_isolation,
-            register_layer_shader_effects,
-            register_backdrop_blur: crate::backdrop_blur::register_backdrop_blur,
-            register_effect_warm: crate::effect_warm::register_effect_warm,
-        },
-        crate::layers_core::FxMakeHooks {
-            make_backdrop_filter_composite: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::backdrop_blur::filter::compile_wgsl_now(d, l, f);
-            },
-            make_affine_layer: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::affine::compile_wgsl_now(d, l, f);
-            },
-            make_layer_mask: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::mask::compile_wgsl_now(d, l, f);
-            },
-            make_scroll_fade_blur_pass1: |d, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::scroll_fade_blur::compile_pass1_wgsl_now(d, f);
-            },
-            make_scroll_fade_blur_composite: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::scroll_fade_blur::compile_composite_wgsl_now(d, l, f);
-            },
-            make_drop_shadow_alpha_blur: |d| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::drop_shadow::compile_blur_wgsl_now(d);
-            },
-            make_drop_shadow_composite: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::drop_shadow::compile_composite_wgsl_now(d, l, f);
-            },
-            make_cutout: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::cutout::compile_wgsl_now(d, l, f);
-            },
-            make_motion_blur: |d, l, f| {
-                rune_gpu::register_effects_metallib();
-                crate::layers::motion_blur::compile_wgsl_now(d, l, f);
-            },
-            make_backdrop_blur: |d, l, k, lf, f| {
-                backdrop_blur::BackdropBlur::new(d, l, k, lf).ensure_composite(d, f);
-            },
-            make_backdrop_filter: |d, l, k, f| {
-                let mut filter = backdrop_blur::filter::BackdropFilterGpu::new(d, l, k);
-                filter.ensure_composite(d, f);
-            },
-            make_blur_atlas: |d, l, k, lf, f| {
-                rune_gpu::register_effects_metallib();
-                let mut p = super::blur_atlas::BlurAtlasPipelines::new_with_key(d, l, k);
-                p.ensure_blur(d, lf);
-                p.ensure_for_format(d, f);
-                p.ensure_for_format(d, lf);
-            },
-            make_layer_blur: |d, lf| {
-                drop(layer_blur::Pipeline::new(d, lf));
-            },
-            make_layer_effects_builtins,
-            #[cfg(any(
-                target_os = "android",
-                target_os = "linux",
-                all(test, not(target_arch = "wasm32")),
-            ))]
-            fx_shader_sources: || &crate::uber_wgsl::fx_wgsl::SHADER_SOURCES,
-        },
+    crate::layers_core::fx_hooks::register_fx_renderer_hooks(
+        super::fx_table::renderer_fx_hooks_table(),
     );
-}
-
-fn make_layer_effects_builtins(
-    device: &rune_gpu::Device,
-    bind_layout: &rune_gpu::BindGroupLayout,
-    uber_key: crate::pipelines::cache::UberKey,
-    layer_format: rune_gpu::TextureFormat,
-    format: rune_gpu::TextureFormat,
-    include_drop_shadow_blur: bool,
-) {
-    let mut ds = super::drop_shadow::DropShadowPipelines::new_with_key(
-        device,
-        bind_layout,
-        Some(uber_key),
-    );
-    if include_drop_shadow_blur {
-        ds.ensure_blur_pipeline(device);
-    }
-    ds.ensure_for_format(device, format);
-    let mut sfb = super::scroll_fade_blur::ScrollFadeBlurPipelines::new(
-        device,
-        bind_layout,
-        uber_key,
-    );
-    sfb.ensure_pass1(device, layer_format);
-    sfb.ensure_for_format(device, format);
-    let mut mask = super::mask::MaskPipelines::new(device, bind_layout, uber_key);
-    mask.ensure_for_format(device, format);
-    let mut affine = super::affine::AffinePipelines::new(device, bind_layout, uber_key);
-    affine.ensure_for_format(device, format);
-    let mut cutout = super::cutout::InlineCutoutPipelines::new_with_key(
-        device,
-        bind_layout,
-        Some(uber_key),
-    );
-    cutout.ensure_for_format(device, format);
-    let mut mb = super::motion_blur::MotionBlurPipelines::new_with_key(
-        device,
-        bind_layout,
-        Some(uber_key),
-    );
-    mb.ensure_for_format(device, format);
+    #[allow(clippy::needless_update)]
+    let bootstrap = crate::layers_core::FxBootstrap {
+        register_layer_isolation,
+        register_layer_shader_effects,
+        register_backdrop_blur: crate::backdrop_blur::register_backdrop_blur,
+        register_effect_warm: crate::effect_warm::register_effect_warm,
+        ..crate::layers_core::fx_hooks::DEFAULT_FX_BOOTSTRAP
+    };
+    crate::layers_core::register_fx_bootstrap(bootstrap, super::fx_table::fx_make_hooks_table());
 }
 
 fn fx_breaker_hooks_table() -> crate::layers_core::fx_hooks::FxBreakerHooks {
+    #[allow(clippy::needless_update)]
     crate::layers_core::fx_hooks::FxBreakerHooks {
         layer_effects_active: || get().is_some(),
         build_blur_atlas: build_blur_atlas_for_breaker,
         clear_blur_atlas_all: |renderer| {
-            if let Some(h) = shader_effects() {
-                (h.clear_blur_atlas_all)(&mut renderer.layers);
+            if let Some(fx) = renderer.layers.fx.layers_mut()
+                && let Some(h) = shader_effects()
+            {
+                (h.clear_blur_atlas_all)(fx);
             }
         },
         cache_validated_blur_atlas: cache_validated_blur_atlas_pipelines,
         build_layer_blur: build_layer_blur_for_breaker,
         cache_layer_blur: cache_layer_blur_for_breaker,
+        ..crate::layers_core::fx_hooks::DEFAULT_FX_BREAKER_HOOKS
     }
 }
 
@@ -421,7 +334,12 @@ fn build_blur_atlas_for_breaker(renderer: &mut Renderer, device: &rune_gpu::Devi
 fn cache_validated_blur_atlas_pipelines(renderer: &Renderer, device: &rune_gpu::Device) {
     use crate::effect_warm::DevicePipelineCacheFxExt;
 
-    let Some(ba) = renderer.layers.blur_atlas.pipelines.as_ref() else {
+    let Some(ba) = renderer
+        .layers
+        .fx
+        .layers_ref()
+        .and_then(|fx| fx.blur_atlas.pipelines.as_ref())
+    else {
         return;
     };
     let layer_fmt = renderer.layer_format();
@@ -446,14 +364,15 @@ pub(crate) fn build_blur_atlas_pipelines_impl(renderer: &mut Renderer, device: &
     let main_fmt = renderer.format;
     let blur_fmt = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { layer_fmt };
     let comp_main = if refused { rune_gpu::TextureFormat::Rgba8Snorm } else { main_fmt };
+    let fx = renderer.layers.fx.layers_or_init();
     if !refused
-        && renderer.layers.blur_atlas.pipelines.is_none()
+        && fx.blur_atlas.pipelines.is_none()
         && let Some(cached) = crate::pipelines::cache::for_device(device)
             .and_then(|c| c.get_blur_atlas(renderer.uber_key, layer_fmt, main_fmt))
     {
-        renderer.layers.blur_atlas.pipelines = Some(cached);
+        fx.blur_atlas.pipelines = Some(cached);
     }
-    let cache = renderer.layers.blur_atlas.pipelines.get_or_insert_with(|| {
+    let cache = fx.blur_atlas.pipelines.get_or_insert_with(|| {
         super::blur_atlas::BlurAtlasPipelines::new_with_key(
             device,
             &renderer.bind_layout,
@@ -483,25 +402,28 @@ fn ensure_blur_atlas_format_checked(
     device: &rune_gpu::Device,
     format: rune_gpu::TextureFormat,
 ) {
-    if !renderer.breakers.blur_atlas.working() || renderer.layers.blur_atlas.pipelines.is_none() {
+    if !renderer.breakers.blur_atlas.working() {
         return;
     }
-    if renderer
-        .layers
-        .blur_atlas
-        .pipelines
-        .as_ref()
-        .is_some_and(|p| p.get_composite(format).is_some())
+    let Some(fx) = renderer.layers.fx.layers_mut() else {
+        return;
+    };
+    if fx.blur_atlas.pipelines.is_none()
+        || fx
+            .blur_atlas
+            .pipelines
+            .as_ref()
+            .is_some_and(|p| p.get_composite(format).is_some())
     {
         return;
     }
     let verdict = crate::breaker::checked_sync_scopes(device, || {
-        if let Some(ba) = &mut renderer.layers.blur_atlas.pipelines {
+        if let Some(ba) = &mut fx.blur_atlas.pipelines {
             ba.ensure_for_format(device, format);
         }
     });
     if let crate::breaker::Verdict::Now(Some(why)) = verdict {
-        renderer.layers.blur_atlas.clear_all();
+        fx.blur_atlas.clear_all();
         renderer.breakers.blur_atlas = crate::breaker::Health::Broken;
         crate::breaker::report_blur_atlas(device, &why);
     }
@@ -530,7 +452,7 @@ fn build_layer_blur_for_breaker(
         "Feature::LayerBlur built without LAYER_SHADER_EFFECTS_HOOK registered"
     );
     if let Some(blur) = blur {
-        renderer.layers.blur = Some(blur);
+        renderer.layers.fx.layers_or_init().blur = Some(blur);
     }
 }
 
@@ -541,7 +463,7 @@ fn cache_layer_blur_for_breaker(
 ) {
     use crate::effect_warm::DevicePipelineCacheFxExt;
 
-    if let Some(blur) = &renderer.layers.blur {
+    if let Some(blur) = renderer.layers.fx.layers_ref().and_then(|fx| fx.blur.as_ref()) {
         device_cache.put_layer_blur(
             layer_fmt,
             crate::pipelines::cache::pass_precompiled(),
@@ -567,23 +489,25 @@ fn ensure_shader_layer_formats_impl(
     device: &rune_gpu::Device,
     format: rune_gpu::TextureFormat,
 ) {
-    if let Some(a) = &mut renderer.layers.affine {
-        a.ensure_for_format(device, format);
-    }
-    if let Some(m) = &mut renderer.layers.mask {
-        m.ensure_for_format(device, format);
-    }
-    if let Some(c) = &mut renderer.layers.cutout {
-        c.ensure_for_format(device, format);
-    }
-    if let Some(mb) = &mut renderer.layers.motion_blur {
-        mb.ensure_for_format(device, format);
-    }
-    if let Some(sfb) = &mut renderer.layers.scroll_fade_blur.pipelines {
-        sfb.ensure_for_format(device, format);
-    }
-    if let Some(ds) = &mut renderer.layers.drop_shadow.pipelines {
-        ds.ensure_for_format(device, format);
+    if let Some(fx) = renderer.layers.fx.layers_mut() {
+        if let Some(a) = &mut fx.affine {
+            a.ensure_for_format(device, format);
+        }
+        if let Some(m) = &mut fx.mask {
+            m.ensure_for_format(device, format);
+        }
+        if let Some(c) = &mut fx.cutout {
+            c.ensure_for_format(device, format);
+        }
+        if let Some(mb) = &mut fx.motion_blur {
+            mb.ensure_for_format(device, format);
+        }
+        if let Some(sfb) = &mut fx.scroll_fade_blur.pipelines {
+            sfb.ensure_for_format(device, format);
+        }
+        if let Some(ds) = &mut fx.drop_shadow.pipelines {
+            ds.ensure_for_format(device, format);
+        }
     }
     ensure_blur_atlas_format_checked(renderer, device, format);
 }
@@ -593,7 +517,12 @@ fn ensure_cutout_format_impl(
     device: &rune_gpu::Device,
     format: rune_gpu::TextureFormat,
 ) {
-    if let Some(c) = &mut renderer.layers.cutout {
+    if let Some(c) = renderer
+        .layers
+        .fx
+        .layers_mut()
+        .and_then(|fx| fx.cutout.as_mut())
+    {
         c.ensure_for_format(device, format);
     }
 }
@@ -677,9 +606,9 @@ pub(crate) fn ensure_shader_layer_pipelines(
 ) {
     if let Some(h) = shader_effects() {
         (h.ensure_shader_layer_pipelines)(renderer, device, plus_lighter);
-    } else {
+    } else if let Some(fx) = renderer.layers.fx.layers_mut() {
         debug_assert!(
-            !renderer.layers.plan.iter().any(|l| {
+            !fx.plan.iter().any(|l| {
                 l.planned != super::Planned::Hidden
                     && (matches!(
                         l.turn,
@@ -694,7 +623,7 @@ pub(crate) fn ensure_shader_layer_pipelines(
             }),
             "shader-backed layer prepared without LAYER_SHADER_EFFECTS_HOOK registered"
         );
-        for l in &mut renderer.layers.plan {
+        for l in &mut fx.plan {
             l.mask = None;
             l.motion_blur = None;
             l.motion_blur_reach = [0.0; 2];
@@ -722,7 +651,7 @@ pub(crate) fn ensure_cutout_format(
     device: &rune_gpu::Device,
     format: rune_gpu::TextureFormat,
 ) {
-    if renderer.layers.cutout.is_some()
+    if renderer.layers.fx.layers_ref().is_some_and(|fx| fx.cutout.is_some())
         && let Some(h) = shader_effects()
     {
         (h.ensure_cutout_format)(renderer, device, format);
@@ -733,12 +662,12 @@ impl Layers {
     /// Drops spare targets that individually exceed `limit` first, then the least recently used
     /// until the pool holds at most `limit` bytes.
     #[inline]
-    pub fn trim_spare(&mut self, limit: u64) {
+    pub fn trim_spare(&mut self, limit: u64, max_targets: usize) {
         if self.spare.is_empty() {
             return;
         }
         if let Some(h) = get() {
-            (h.trim_spare)(self, limit);
+            (h.trim_spare)(self, limit, max_targets);
         }
     }
 

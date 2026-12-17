@@ -6,7 +6,6 @@
 //! out of line so the main `step_motion` body stays small for fast WebAssembly compilation.
 
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 
 impl RuntimeCore {
     #[cold]
@@ -62,16 +61,10 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn invalidate_resident_cache_idle_cold(&mut self) {
-        if self.paint.node_caches.get().is_some_and(|m| {
-            m.iter().any(|(id, c)| {
-                c.awaiting_elision
-                    && self.text.atlas.resident_caches.get(&id.0) == Some(&c.signature)
-            })
-        }) {
-            if let Some(fast) = self.paint.fast_mut() {
-                fast.clear_idle_stamp();
-            }
-        }
+        hooks::paint::invalidate_resident_cache_idle(
+            &mut self.paint,
+            &self.text.atlas.resident_caches,
+        );
     }
 
     #[cold]
@@ -120,13 +113,17 @@ impl RuntimeCore {
             if !self.follow_keeps() {
                 break;
             }
+            if self.materialize_eager_scroll_culls() {
+                self.paint
+                    .record_moved(self.scene.paint_changed().iter().copied());
+            }
             if self.project_kept_chrome(instant_scroll) {
                 *chrome_projected = true;
                 self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
             }
-            if !forced_off && self.paint.fast().is_none_or(|fast| fast.can_reuse_keep_same_frame()) {
+            if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
             *build_anim |= hooks::paint::build(self);
@@ -155,7 +152,7 @@ impl RuntimeCore {
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
         }
-        if !forced_off && self.paint.fast().is_none_or(|fast| fast.can_reuse_keep_same_frame()) {
+        if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let repaint_anim = hooks::paint::build(self);

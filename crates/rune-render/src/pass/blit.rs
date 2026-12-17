@@ -414,7 +414,8 @@ impl BackdropBlit {
 /// Uncached [`BackdropBlit`] pipelines built inside an effect-warm error scope, published into
 /// `DevicePipelineCache` only after GPU error scopes confirm zero errors.
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "layer-effects", test)))]
-pub(crate) struct WarmedBackdropBlit {
+#[doc(hidden)]
+pub struct WarmedBackdropBlit {
     base: Option<super::super::pipelines::cache::BackdropBlitBase>,
     pipelines: Vec<(rune_gpu::TextureFormat, rune_gpu::RenderPipeline)>,
 }
@@ -423,7 +424,7 @@ pub(crate) struct WarmedBackdropBlit {
 impl WarmedBackdropBlit {
     /// Builds missing `BackdropBlit` pipelines for `format` (and `layer_format` when distinct)
     /// without mutating `DevicePipelineCache`, dropping the temporary WGSL shader module.
-    pub(crate) fn build_uncached(
+    pub fn build_uncached(
         device: &rune_gpu::Device,
         format: rune_gpu::TextureFormat,
         layer_format: rune_gpu::TextureFormat,
@@ -474,7 +475,7 @@ impl WarmedBackdropBlit {
 
     /// Publishes validated `BackdropBlit` layouts (`module: None`) and pipelines into
     /// `DevicePipelineCache`.
-    pub(crate) fn publish(self, device: &rune_gpu::Device) {
+    pub fn publish(self, device: &rune_gpu::Device) {
         let Some(cache) = super::super::pipelines::cache::for_device(device) else {
             return;
         };

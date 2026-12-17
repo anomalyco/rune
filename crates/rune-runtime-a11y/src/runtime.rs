@@ -57,16 +57,9 @@ use self::motion::tracks::{
 #[allow(unused_imports)]
 use self::motion::{content_slide, flights, growth_runs, timer_wake, tracks};
 #[allow(unused_imports)]
-use self::paint::helpers::*;
-#[allow(unused_imports)]
 use self::paint::inh::{Inh, InhCold, ScaleMotion};
 #[allow(unused_imports)]
 use self::paint::soft_edges::{in_fade, inherit_fade};
-#[allow(unused_imports)]
-use self::paint::{
-    border as border_paint, content as paint_content, exit_mask, keep as paint_keep, pixel_snap,
-    shadow as shadow_paint, slots as paint_slots, state as paint_state, tracks as paint_tracks,
-};
 #[allow(unused_imports)]
 use self::scroll::drawn::{PixelHold, SnapEvent, SnapPhase};
 #[allow(unused_imports)]

@@ -1,7 +1,6 @@
 //! Wheel, notch, glide and fling entry, and the scroll chain they target.
 
 use super::*;
-use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::scroll::snap as scroll_snap;
 
 /// The viewport a wheel delta scrolls (`id`) at `now`, whether it continues the run, and whether it sticks to its bottom.
@@ -462,8 +461,8 @@ impl RuntimeCore {
         if moved || interrupted_motion {
             self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         }
-        if moved && snap_rigid && let Some(snap) = self.paint.pixel_snap.get_mut() {
-            snap.snap_rigid_y(id);
+        if moved && snap_rigid {
+            crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
         }
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self

@@ -260,7 +260,7 @@ impl RuntimeCore {
         if self.scene.contains(row_id) {
             self.scene.land_frame(row_id, row_local);
         }
-        self.tree.nodes[row_start].epoch = crate::runtime::paint_keep::next_epoch();
+        self.tree.nodes[row_start].epoch = crate::runtime::paint::state::next_epoch();
         self.paint.record_moved([row_id]);
         for j in (row_start + 1)..row_end {
             let has_inline = {
@@ -285,7 +285,7 @@ impl RuntimeCore {
                 );
             }
             let n = &mut self.tree.nodes[j];
-            n.epoch = crate::runtime::paint_keep::next_epoch();
+            n.epoch = crate::runtime::paint::state::next_epoch();
             let nid = n.id;
             let local = n.local;
             let target = n.target;

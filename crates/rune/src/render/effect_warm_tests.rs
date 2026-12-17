@@ -298,7 +298,7 @@ fn first_frame_starts_no_effect_compilation_before_completion() {
     assert!(renderer.effect_warm_fx().is_idle(), "first frame prepare must not start effect warming");
     assert!(!renderer.extra.iter().any(|(f, _)| *f == renderer.layer_format()));
     assert!(renderer.backdrop_blur_fx().is_none());
-    assert!(renderer.layers_fx().additive.is_none());
+    assert!(renderer.layers.additive.is_none());
     assert!(renderer.layers_fx().blur.is_none());
 
     // After frame 1 finishes, post-first-frame warm_effects starts warming when opted in.
@@ -756,7 +756,7 @@ fn breaker_refusal_on_background_worker_drops_invalid_pipelines() {
         assert!(matches!(renderer.breakers.health(feature), breaker::Health::Broken));
         match feature {
             breaker::Feature::Isolation => assert!(!renderer.extra.iter().any(|(f, _)| *f == renderer.layer_format())),
-            breaker::Feature::PlusLighter => assert!(renderer.layers_fx().additive.is_none()),
+            breaker::Feature::PlusLighter => assert!(renderer.layers.additive.is_none()),
             breaker::Feature::LayerBlur => assert!(renderer.layers_fx().blur.is_none()),
         }
     }

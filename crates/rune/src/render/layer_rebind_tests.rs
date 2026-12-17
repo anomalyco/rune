@@ -54,7 +54,7 @@ fn a_parked_target_binds_the_outline_texture_when_it_is_taken_back() {
     let slot = renderer.layers_fx().targets[0].as_ref().expect("the layer has its target");
     assert_eq!(slot.identity, parked, "the layer took the parked target back");
     assert_eq!(slot.outline_rows, tall, "and draws through the taller outline store");
-    assert_eq!(slot.binding, renderer.layers_fx().bindings, "bound in this frame's generation");
+    assert_eq!(slot.binding, renderer.layers.bindings, "bound in this frame's generation");
 }
 
 /// Switching the outline on a layerless frame (text's first records build Windfoil) rebinds the
@@ -80,7 +80,7 @@ fn a_texture_switch_binds_no_parked_target_until_one_returns() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert!(renderer.uber.outlines().is_some(), "the frame switched to Windfoil");
     assert_eq!(renderer.layers_fx().binds, binds, "a parked target makes no bind group");
-    let generation = renderer.layers_fx().bindings;
+    let generation = renderer.layers.bindings;
     assert!(renderer.layers_fx().spare.iter().all(|t| t.binding < generation), "every spare waits stale");
 
     // One layer comes back and takes one of them: that target binds, once, and only it.
@@ -251,10 +251,10 @@ fn a_layer_binds_only_the_extra_glyph_pages_it_draws() {
     assert_eq!(renderer.layers_fx().page_binds, 2, "only the two secondary glyph pages were bound");
 
     // Steady-state repeat frame must create zero bind groups and leave scratch capacities flat.
-    let caps = renderer.layers_fx().page_bindings.scratch_capacities();
+    let caps = renderer.layers.page_bindings.scratch_capacities();
     renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (64, 16));
     assert_eq!(renderer.layers_fx().page_binds, 2, "steady frame creates no page bind groups");
-    assert_eq!(renderer.layers_fx().page_bindings.scratch_capacities(), caps, "scratch capacities stay flat");
+    assert_eq!(renderer.layers.page_bindings.scratch_capacities(), caps, "scratch capacities stay flat");
 }
 
 /// Recreating an image page (resized or dropped-and-reused at the same size) or growing a
@@ -308,7 +308,7 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)]);
     let v1_resized = renderer.layers_fx().targets[1].as_ref().unwrap().bound_images[0].1;
     assert_ne!(v1_resized, v1_init, "layer 1 received a fresh version for resized page 1");
-    assert_eq!(Some(v1_resized), renderer.layers_fx().page_bindings.image_version(1));
+    assert_eq!(Some(v1_resized), renderer.layers.page_bindings.image_version(1));
 
     // Drop middle page 1 (`None` with len == 3), upload, then recreate page 1 at the EXACT SAME
     // dimensions (1280×1280).
@@ -361,7 +361,7 @@ fn updating_a_page_refreshes_only_targets_that_draw_it() {
     assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().bound_images, vec![(0, v0_init)], "image layer untouched");
     let vg_grown = renderer.layers_fx().targets[1].as_ref().unwrap().bound_glyphs[0].1;
     assert!(vg_grown > vg_init, "grown glyph page gets a new monotonic version");
-    assert_eq!(Some(vg_grown), renderer.layers_fx().page_bindings.glyph_version(0));
+    assert_eq!(Some(vg_grown), renderer.layers.page_bindings.glyph_version(0));
 }
 
 /// Shrinking/pruning image pages, truncating secondary glyph pages, and parking/dropping a layer

@@ -28,12 +28,7 @@ const MIN_SCALE_DIM: f32 = 1.0;
 /// Maximum backdrop-blur standard deviation supported by `rune_render::backdrop_blur::SIGMAS`.
 const MAX_BACKDROP_SIGMA: f32 = 156.2;
 
-/// Isolated scale-override paint payload bound to Rune's concrete surface handle.
-#[cfg(feature = "media")]
-pub type ScaledPaint = rune_render::ScaledPaint<crate::NativeSurface>;
-/// Isolated scale-override paint payload when the `media` feature is disabled.
-#[cfg(not(feature = "media"))]
-pub type ScaledPaint = rune_render::ScaledPaint;
+pub use crate::runtime::paint::ScaledPaint;
 
 #[cfg(feature = "media")]
 type ScaledPaintParts = rune_render::ScaledPaintParts<crate::NativeSurface>;
@@ -275,7 +270,6 @@ struct ScaledGuard<'a> {
     write_drawn: bool,
     text_rows: HashMap<NodeId, (f32, f32)>,
     pending_shape_slot: Option<super::super::content::shape_patch::PendingShapeSlot>,
-    caret_pulse: Option<paint_keep::cycle::CaretPulseSlot>,
     node_image: paint_keep::NodeImage,
     caret_blink_seen: bool,
     input_scroll: Option<HashMap<String, f32>>,
@@ -329,7 +323,6 @@ impl<'a> ScaledGuard<'a> {
         let marks = std::mem::take(&mut core.marks);
         let text_rows = std::mem::take(&mut core.paint.text_rows);
         let pending_shape_slot = core.paint.fast.get_mut().and_then(|fast| fast.pending_shape_slot.take());
-        let caret_pulse = core.paint.keep.get_mut().and_then(|keep| keep.cycles.caret_pulse.take());
         let node_image = std::mem::replace(&mut core.paint.node_image, paint_keep::NodeImage::None);
         let caret_blink_seen = core.paint.caret_blink_seen;
         let isolated_scale_ratio = core.paint.fast.or_insert().isolated_scale_ratio.replace(ratio);
@@ -345,7 +338,6 @@ impl<'a> ScaledGuard<'a> {
             write_drawn,
             text_rows,
             pending_shape_slot,
-            caret_pulse,
             node_image,
             caret_blink_seen,
             input_scroll,
@@ -412,11 +404,6 @@ impl Drop for ScaledGuard<'_> {
             self.core.paint.fast.or_insert().pending_shape_slot = Some(pending);
         } else if let Some(fast) = self.core.paint.fast.get_mut() {
             fast.pending_shape_slot = None;
-        }
-        if let Some(caret_pulse) = self.caret_pulse.take() {
-            self.core.paint.keep.or_insert().cycles.caret_pulse = Some(caret_pulse);
-        } else if let Some(keep) = self.core.paint.keep.get_mut() {
-            keep.cycles.caret_pulse = None;
         }
         self.core.paint.node_image = self.node_image;
         self.core.paint.caret_blink_seen = self.caret_blink_seen;

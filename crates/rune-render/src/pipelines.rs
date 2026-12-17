@@ -2,7 +2,8 @@
 //! the sampled textures the CPU fills, and the bind group the uber shader reads.
 
 pub mod cache;
-pub(crate) mod descriptors;
+#[doc(hidden)]
+pub mod descriptors;
 pub mod fullscreen;
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
 pub mod vulkan_cache;
@@ -292,8 +293,24 @@ impl Renderer {
             256,
             0,
         );
+        let spare_policy = super::layers_core::policy::SparePolicy::for_adapter_info(&adapter_info);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (effect_warm, layers) = {
+            let mut ew = super::layers_core::EffectWarmSlot::default();
+            let mut l = super::layers_core::LayersCore::with_spare_policy(spare_policy);
+            crate::ensure_fx_bootstrap();
+            let hooks = super::layers_core::fx_make_hooks()
+                .expect("test-hooks initializes FX slots via FxMakeHooks");
+            (hooks.init_test_fx_slots)(&mut ew, &mut l);
+            (ew, l)
+        };
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let (effect_warm, layers) = (
+            super::layers_core::EffectWarmSlot::default(),
+            super::layers_core::LayersCore::with_spare_policy(spare_policy),
+        );
         Ok(WarmRenderer {
-            effect_warm: Default::default(),
+            effect_warm,
             first_frame_submitted: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "media")]
             surfaces_building: None,
@@ -334,9 +351,7 @@ impl Renderer {
             compact_glyphs_enabled: true,
             count: 0,
             span_run_policy: crate::draw::SpanRunPolicy::for_backend(adapter_info.backend),
-            layers: super::layers::Layers::with_spare_policy(
-                super::layers::SparePolicy::for_adapter_info(&adapter_info),
-            ),
+            layers,
             srgb_blend: default_srgb_blend(format),
             effects: Vec::new(),
             backdrops: Vec::new(),
@@ -493,7 +508,7 @@ impl Renderer {
 
     fn register_dependent_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat, seed_backdrop: bool) {
         if self.layers.has_targets() { self.add_layer_format(device, format); }
-        super::layers::hooks::ensure_cutout_format(self, device, format);
+        (super::layers_core::fx_hooks::renderer_hooks().ensure_cutout_format)(self, device, format);
         let [vw, vh] = self.target_frame(None).1;
         // A format that joins while backdrops are active gets its copy before the next draw, at
         // the place and size of an active copy from the last frame (never an idle-counting one).
@@ -513,7 +528,7 @@ impl Renderer {
         {
             self.ensure_backdrop(device, format, origin, size);
             if let Some(blur) = &mut self.backdrop_blur {
-                super::backdrop_blur::hooks::ensure_composite(blur, device, format);
+                blur.ensure_composite(device, format);
             }
         }
         #[cfg(feature = "media")]
@@ -559,7 +574,7 @@ impl Renderer {
     pub fn add_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
         let old_layer_fmt = self.layer_format();
         self.layers.note_explicit_format(format);
-        if !super::layers::is_sdr_8bit(format) {
+        if !super::layers_core::policy::is_sdr_8bit(format) {
             self.layers.secondary_hdr = true;
         }
         if self.layer_format() != old_layer_fmt {
