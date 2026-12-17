@@ -25,7 +25,7 @@ use super::pool::{SubmitPool, SubmitSlots};
 use super::resource::ViewRaw;
 use super::{Obj, Shared};
 
-pub(super) use self::encoders::blit_encoders_created;
+pub(super) use self::encoders::{MAX_IN_FLIGHT_CHUNK_CBS, blit_encoders_created};
 pub(super) use self::pace::{DrainOutcome, FrameEntry, IN_FLIGHT, PaceWake};
 pub(super) use self::retire::shared_texture_waits;
 
