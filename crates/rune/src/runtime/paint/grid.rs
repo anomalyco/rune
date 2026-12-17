@@ -525,9 +525,11 @@ pub(in crate::runtime) struct LaidRow {
 
 impl ErasedLaidRow for LaidRow {
     fn retained_vec_bytes(&self) -> usize {
-        self.cells
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Rc<crate::text::BrokenParagraph>>())
+        std::mem::size_of::<Self>().saturating_add(
+            self.cells
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Rc<crate::text::BrokenParagraph>>()),
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

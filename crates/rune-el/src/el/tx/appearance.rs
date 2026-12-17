@@ -166,7 +166,7 @@ impl Tx {
     ///
     /// Empty slices, blobs larger than 64 MiB, and unrecognised font data are ignored and return
     /// an empty list. Registering bytes that are already registered returns their family names
-    /// without duplicating data or triggering a relayout.
+    /// without duplicating data or triggering a relayout (requires initialized host hooks; no-op before `App`/`Runtime` or `rune::ensure_el_hooks`).
     ///
     /// ```
     /// # use rune::Tx;

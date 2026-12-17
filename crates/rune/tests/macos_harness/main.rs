@@ -26,7 +26,7 @@ mod labels;
 #[cfg(target_os = "macos")]
 use labels::Label;
 #[cfg(target_os = "macos")]
-use rune::{Direction, PhysicalKeyCode, Shortcut};
+use rune::{Direction, PhysicalKeyCode, Shortcut, ensure_el_hooks};
 
 #[cfg(target_os = "macos")]
 mod accessibility_macos;

@@ -102,7 +102,7 @@ impl GridCell {
 /// `rune-text::BrokenParagraph`.
 #[doc(hidden)]
 pub trait ErasedLaidRow: Any {
-    /// Heap capacity retained by the cached cell-layout vector, in bytes.
+    /// Heap bytes retained by the boxed row layout and its cached cell-layout vector.
     fn retained_vec_bytes(&self) -> usize;
     fn as_any(&self) -> &dyn Any;
 }

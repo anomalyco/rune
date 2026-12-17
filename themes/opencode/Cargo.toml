@@ -12,7 +12,7 @@ description = "OpenCode's design language (@opencode/ui tokens, fonts, icons) as
 slim-web-icons = []
 
 [dependencies]
-rune = { workspace = true, features = ["json"] }
+rune = { workspace = true, features = ["json", "text-full"] }
 rune-json = { workspace = true }
 rune-kit-core = { workspace = true }
 

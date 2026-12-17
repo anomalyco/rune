@@ -1059,8 +1059,9 @@ mod color_reexport_tests {
 }
 
 #[cfg(not(all(feature = "flat-core", not(feature = "full-runtime"))))]
+#[doc(hidden)]
 #[inline]
-pub(crate) fn ensure_el_hooks() {
+pub fn ensure_el_hooks() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(init_rune_el_hooks_cold);
 }
@@ -1096,6 +1097,8 @@ fn init_rune_el_hooks_cold() {
         add_font_checked: crate::text::full_faces::add_font_checked,
         add_static_font_checked: crate::text::full_faces::add_static_font_checked,
     });
+    #[cfg(feature = "text-full")]
+    rune_el::text::segmenter::register_words_hook(crate::text::segmenter::words);
     #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
     rune_el::hooks::register_macos_shortcut_label(shortcuts::macos_shortcut_label);
     #[cfg(target_arch = "wasm32")]
