@@ -167,19 +167,22 @@ impl FileTree {
             }
         }
         let mut model = TreeModel::new().key(self.key);
-        fn prune_collisions<D>(dir: &mut Dir<D>) {
+        fn prune_collisions<D>(root: &mut Dir<D>) {
             // Drop any file colliding with a sibling directory name before compacting merges
             // single-child folders into `a/b`, so the folder branch always wins cleanly.
-            if !dir.dirs.is_empty() && !dir.files.is_empty() {
-                if dir.dirs.len() <= 8 {
-                    dir.files.retain(|(name, _)| !dir.dirs.iter().any(|(d, _)| d == name));
-                } else {
-                    let dir_names: HashSet<&str> = dir.dirs.iter().map(|(d, _)| d.as_str()).collect();
-                    dir.files.retain(|(name, _)| !dir_names.contains(name.as_str()));
+            let mut stack = vec![root];
+            while let Some(dir) = stack.pop() {
+                if !dir.dirs.is_empty() && !dir.files.is_empty() {
+                    if dir.dirs.len() <= 8 {
+                        dir.files.retain(|(name, _)| !dir.dirs.iter().any(|(d, _)| d == name));
+                    } else {
+                        let dir_names: HashSet<&str> = dir.dirs.iter().map(|(d, _)| d.as_str()).collect();
+                        dir.files.retain(|(name, _)| !dir_names.contains(name.as_str()));
+                    }
                 }
-            }
-            for (_, child) in &mut dir.dirs {
-                prune_collisions(child);
+                for (_, child) in &mut dir.dirs {
+                    stack.push(child);
+                }
             }
         }
         fn emit<D>(

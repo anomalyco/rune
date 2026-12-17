@@ -149,7 +149,11 @@ fn handle_editor_preview_key<S>(
         if let Some(edit) = out.edit {
             dispatch_commit_single(s, edit, &hooks.on_commit_cell, &hooks.on_commit_batch, tx);
         }
+        let (rows, cols) = ((hooks.len)(s), hooks.vis_cols.len());
+        clamp_selection((hooks.get_mut)(s), rows, cols);
         if out.moved_to != coord
+            && out.moved_to.row < rows
+            && out.moved_to.col < cols
             && let Some(sel) = &hooks.on_select
         {
             sel(s, out.moved_to, tx);

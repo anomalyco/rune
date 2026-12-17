@@ -28,8 +28,7 @@ struct GuardApp {
     commits: Vec<(CellCoord, String)>,
     selects: Vec<CellCoord>,
     locked_row: Option<usize>,
-    eat_tab: bool,
-    tabs_seen: usize,
+    skip_grid_tab: bool,
 }
 
 impl GuardApp {
@@ -45,8 +44,7 @@ impl GuardApp {
             commits: Vec::new(),
             selects: Vec::new(),
             locked_row: None,
-            eat_tab: false,
-            tabs_seen: 0,
+            skip_grid_tab: false,
         }
     }
 }
@@ -59,8 +57,8 @@ fn guard_view(s: &GuardApp, _: &mut Cx<GuardApp>) -> El {
         |a: &GuardApp| a.rows.len(),
         |a: &GuardApp, i| Cow::Borrowed(a.rows[i].0.as_str()),
     )
-    .column(GridColumn::new("id", "ID").width(64.0).editable(false))
-    .column(GridColumn::new("name", "Name").flex(1.0))
+    .column(GridColumn::new("id", "ID").width(64.0).editable(false).resizable(false))
+    .column(GridColumn::new("name", "Name").flex(1.0).resizable(false))
     .editable(|a: &GuardApp, coord, _| {
         let _ = &a.rows[coord.row];
         a.locked_row != Some(coord.row)
@@ -73,6 +71,7 @@ fn guard_view(s: &GuardApp, _: &mut Cx<GuardApp>) -> El {
         a.commits.push((edit.coord, edit.value.clone()));
         match edit.value.as_str() {
             "shrink2" => a.rows.truncate(2),
+            "shrink1" => a.rows.truncate(1),
             "shrink0" => a.rows.clear(),
             "lock1" => {
                 a.rows[edit.coord.row].1 = edit.value;
@@ -87,17 +86,11 @@ fn guard_view(s: &GuardApp, _: &mut Cx<GuardApp>) -> El {
     })
     .on_select(|a: &mut GuardApp, coord, _| a.selects.push(coord));
 
-    col()
-        .size(360.0, 220.0)
-        .on_key(|a: &mut GuardApp, ev: &KeyEvent, _| {
-            if a.eat_tab && ev.key == Key::Tab {
-                a.tabs_seen += 1;
-                true
-            } else {
-                false
-            }
-        })
-        .child(grid.build(s, &k).h(220.0))
+    let mut grid_el = grid.build(s, &k).h(220.0);
+    if s.skip_grid_tab {
+        grid_el = grid_el.tab_index(-1);
+    }
+    col().size(360.0, 220.0).child(grid_el)
 }
 
 fn start_editing(count: usize, draft: Option<&str>) -> Runtime<GuardApp> {
@@ -120,6 +113,11 @@ fn start_editing(count: usize, draft: Option<&str>) -> Runtime<GuardApp> {
 #[test]
 fn editable_grid_ime_composition_skips_preview_commit_and_cancel() {
     let mut rt = start_editing(3, None);
+    // Keep the inline editor as the sole Tab stop so unhandled Tab does not blur to the grid root;
+    // programmatic focus still targets the grid via `Tx::focus("g", true)`.
+    rt.update(|s, _| s.skip_grid_tab = true);
+    rt.frame(0.0);
+    assert!(rt.state.grid.editor().focused);
 
     rt.ime(Ime::Preedit("nihon".into(), Some((5, 5)), Vec::new()));
     rt.frame(1.0 / 60.0);
@@ -129,27 +127,20 @@ fn editable_grid_ime_composition_skips_preview_commit_and_cancel() {
         KeyEvent::from(Key::Enter),
         KeyEvent { key: Key::Enter, mods: Mods::SHIFT },
         KeyEvent::from(Key::Escape),
+        KeyEvent::from(Key::Tab),
+        KeyEvent { key: Key::Tab, mods: Mods::SHIFT },
     ] {
         rt.key(ev);
         rt.frame(1.0 / 60.0);
+        assert!(rt.state.grid.is_editing());
         assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 1)));
+        assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(0, 1)));
         assert!(rt.state.grid.editor().is_composing());
         assert!(rt.state.commits.is_empty());
+        assert!(rt.state.selects.is_empty());
         assert_eq!(rt.state.rows[0].1, "Item 0");
     }
 
-    // Intercept Tab/Shift+Tab on the wrapper so focus traversal does not blur the input;
-    // seeing both events proves `handle_editor_preview_key` returned `false` while composing.
-    rt.state.eat_tab = true;
-    rt.key(KeyEvent::from(Key::Tab));
-    rt.key(KeyEvent { key: Key::Tab, mods: Mods::SHIFT });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.tabs_seen, 2);
-    assert_eq!(rt.state.grid.editing_cell(), Some(CellCoord::new(0, 1)));
-    assert!(rt.state.grid.editor().is_composing());
-    assert!(rt.state.commits.is_empty());
-
-    rt.state.eat_tab = false;
     rt.ime(Ime::Commit("日本".into()));
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.grid.editor().is_composing());
@@ -160,6 +151,17 @@ fn editable_grid_ime_composition_skips_preview_commit_and_cancel() {
     assert_eq!(rt.state.commits.len(), 1);
     assert_eq!(rt.state.rows[0].1, "日本");
     assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(1, 1)));
+    assert_eq!(rt.state.selects, [CellCoord::new(1, 1)]);
+
+    // Once preedit is clear, Tab also commits and advances cleanly.
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    rt.key(KeyEvent::from(Key::Text("Next".into())));
+    rt.key(KeyEvent::from(Key::Tab));
+    settle(&mut rt);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.rows[1].1, "Next");
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(2, 0)));
 }
 
 #[test]
@@ -220,6 +222,27 @@ fn editable_grid_row_shrinking_commit_clamps_selection_and_skips_oob_switch() {
     settle(&mut rt);
     assert_eq!(rt.state.commits.len(), 1);
     assert!(!rt.state.grid.is_editing());
+
+    // 5. Enter commit shrinking 3 -> 1 clamps selection and skips OOB on_select for (1, 1).
+    let mut rt = start_editing(3, Some("shrink1"));
+    rt.key(KeyEvent::from(Key::Enter));
+    settle(&mut rt);
+    assert_eq!(rt.state.rows.len(), 1);
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.grid.active_cell(), Some(CellCoord::new(0, 1)));
+    assert_eq!(rt.state.grid.table().focused_row(), Some(0));
+    assert!(rt.state.selects.is_empty());
+
+    // 6. Tab commit shrinking 3 -> 0 clears selection/focused_row and skips OOB on_select.
+    let mut rt = start_editing(3, Some("shrink0"));
+    rt.key(KeyEvent::from(Key::Tab));
+    settle(&mut rt);
+    assert!(rt.state.rows.is_empty());
+    assert!(!rt.state.grid.is_editing());
+    assert_eq!(rt.state.grid.active_cell(), None);
+    assert_eq!(rt.state.grid.cells().anchor, None);
+    assert_eq!(rt.state.grid.table().focused_row(), None);
+    assert!(rt.state.selects.is_empty());
 }
 
 #[test]
@@ -265,19 +288,16 @@ fn grid_column_ignores_non_finite_and_clamps_inverted_bounds() {
     assert_eq!((default_spec.min_width, default_spec.max_width), (64.0, 2000.0));
 
     let ovr = GridColumn::new("ovr", "Ovr").flex(1.0).min(180.0).max(90.0);
-    let mut rt = Runtime::new(
-        (),
-        move |_: &(), _: &mut Cx<()>| {
-            row()
-                .size(800.0, 40.0)
-                .child(inv.size_el(el().key("inv").h_full(), None))
-                .child(ovr.size_el(el().key("ovr-nan").h_full(), Some(f32::NAN)))
-                .child(ovr.size_el(el().key("ovr-hi").h_full(), Some(400.0)))
-                .child(ovr.size_el(el().key("ovr-flex").h_full(), None))
-        },
-        (800.0, 40.0),
-        Env::new(true, 1.0),
-    );
+    fn col_view(cols: &(GridColumn, GridColumn), _: &mut Cx<(GridColumn, GridColumn)>) -> El {
+        let (inv, ovr) = cols;
+        row()
+            .size(800.0, 40.0)
+            .child(inv.size_el(el().key("inv").h_full(), None))
+            .child(ovr.size_el(el().key("ovr-nan").h_full(), Some(f32::NAN)))
+            .child(ovr.size_el(el().key("ovr-hi").h_full(), Some(400.0)))
+            .child(ovr.size_el(el().key("ovr-flex").h_full(), None))
+    }
+    let mut rt = Runtime::new((inv, ovr), col_view, (800.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let width_of = |key: &str| {
         rt.elements()
