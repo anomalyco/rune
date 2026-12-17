@@ -14,6 +14,7 @@ use crate::types::{
     RequestedAxis, RunMode, SizingMode,
 };
 
+use super::fast_row::{is_finite_non_neg_rect, is_finite_rect, opt_is_finite, size_opt_is_finite};
 use super::resolve_normal_alignment;
 
 /// Minimum direct child count before offscreen column culling engages.
@@ -33,6 +34,34 @@ pub struct ScrollCullTarget {
     pub result: Option<ScrollCullResult>,
 }
 
+/// Sorts and deduplicates pinned child indices in place without monomorphizing `ipnsort`.
+#[inline(never)]
+pub(crate) fn normalize_pinned_children(v: &mut Vec<u32>) {
+    if v.len() <= 1 {
+        return;
+    }
+    if !v.is_sorted() {
+        let n = v.len();
+        let mut gap = 1usize;
+        while gap < n / 3 {
+            gap = gap * 3 + 1;
+        }
+        while gap >= 1 {
+            for i in gap..n {
+                let key = v[i];
+                let mut j = i;
+                while j >= gap && v[j - gap] > key {
+                    v[j] = v[j - gap];
+                    j -= gap;
+                }
+                v[j] = key;
+            }
+            gap /= 3;
+        }
+    }
+    v.dedup();
+}
+
 impl ScrollCullTarget {
     #[must_use]
     pub fn new(
@@ -41,8 +70,9 @@ impl ScrollCullTarget {
         scroll_y: f32,
         overscan_viewports: f32,
         pinned_bottom: bool,
-        pinned_children: Vec<u32>,
+        mut pinned_children: Vec<u32>,
     ) -> Self {
+        normalize_pinned_children(&mut pinned_children);
         Self {
             list_slot,
             vp_slot,
@@ -166,9 +196,18 @@ fn resolve_child_fixed(
         return None;
     }
     let margin = rm.resolve_or_zero(Some(inner_w));
+    if !is_finite_rect(margin)
+        || !margin.horizontal_axis_sum().is_finite()
+        || !margin.vertical_axis_sum().is_finite()
+    {
+        return None;
+    }
     let pad = fixed_rect_lp(cs.padding())?;
     let border = fixed_rect_lp(cs.border())?;
     let pb = (pad + border).sum_axes();
+    if !pb.width.is_finite() || !pb.height.is_finite() {
+        return None;
+    }
     let sz = cs.size();
     let h_dim = if whole_rows { round_dim(sz.height) } else { sz.height };
     let h_raw = h_dim.into_raw();
@@ -194,9 +233,15 @@ fn resolve_child_fixed(
         }
         _ => return None,
     };
-    let cw = w
-        .maybe_clamp(cs.min_size().width.maybe_resolve(Some(inner_w)), cs.max_size().width.maybe_resolve(Some(inner_w)))
-        .max(pb.width);
+    let min_w = cs.min_size().width.maybe_resolve(Some(inner_w));
+    let max_w = cs.max_size().width.maybe_resolve(Some(inner_w));
+    if !opt_is_finite(min_w) || !opt_is_finite(max_w) {
+        return None;
+    }
+    let cw = w.maybe_clamp(min_w, max_w).max(pb.width);
+    if !cw.is_finite() {
+        return None;
+    }
     Some((cw, v, pad, border, margin, aself))
 }
 
@@ -242,20 +287,33 @@ pub(super) fn try_enter_culled_column(
     }
     let pad = st.padding().resolve_or_zero(inputs.parent_size.width);
     let border = st.border().resolve_or_zero(inputs.parent_size.width);
-    let inset = pad + border;
-    let inset_sum = inset.sum_axes();
-    let raw_w = inputs.known_dimensions.width?;
-    if !raw_w.is_finite() {
+    if !is_finite_non_neg_rect(pad) || !is_finite_non_neg_rect(border) {
         return None;
     }
-    let outer_w = raw_w
-        .maybe_clamp(st.min_size().width.maybe_resolve(inputs.parent_size.width), st.max_size().width.maybe_resolve(inputs.parent_size.width))
-        .max(inset_sum.width);
-    let inner_w = (outer_w - inset_sum.width).max(0.0);
+    let inset = pad + border;
+    let inset_sum = inset.sum_axes();
+    if !inset_sum.width.is_finite() || !inset_sum.height.is_finite() {
+        return None;
+    }
+    let known = inputs.known_dimensions;
+    if !size_opt_is_finite(known) {
+        return None;
+    }
+    let outer_w = known.width?;
+    if outer_w < inset_sum.width || known.height.is_some_and(|h| h < inset_sum.height) {
+        return None;
+    }
+    let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
+    let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
+    if !size_opt_is_finite(min_sz) || !size_opt_is_finite(max_sz) {
+        return None;
+    }
     let list_margin_top = st.margin().top.resolve_or_zero(inputs.parent_size.width);
+    if !list_margin_top.is_finite() {
+        return None;
+    }
+    let inner_w = (outer_w - inset_sum.width).max(0.0);
     let align_items = resolve_normal_alignment(st.align_items());
-    let min_h = st.min_size().height.maybe_resolve(inputs.parent_size.height);
-    let max_h = st.max_size().height.maybe_resolve(inputs.parent_size.height);
     let ov = st.overflow();
     let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
 
@@ -267,7 +325,19 @@ pub(super) fn try_enter_culled_column(
     }
     total_h += sum_axis_gaps(gap, count);
     let content_h = total_h + inset_sum.height;
-    let outer_h = inputs.known_dimensions.height.unwrap_or(content_h).maybe_clamp(min_h, max_h).max(inset_sum.height);
+    if !content_h.is_finite() {
+        return None;
+    }
+    let outer_h = match known.height {
+        Some(h) => h,
+        None if inputs.sizing_mode == SizingMode::InherentSize => {
+            content_h.maybe_clamp(min_sz.height, max_sz.height).max(inset_sum.height)
+        }
+        None => content_h.max(inset_sum.height),
+    };
+    if !outer_h.is_finite() {
+        return None;
+    }
     if inputs.run_mode == RunMode::ComputeSize {
         return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
     }
@@ -279,15 +349,24 @@ pub(super) fn try_enter_culled_column(
         return None;
     }
     let list_top = if is_direct { 0.0 } else { t.vp_top_inset + list_margin_top };
+    if !list_top.is_finite() {
+        return None;
+    }
     let total_content_h = content_h.max(outer_h);
+    let max_f32 = f64::from(f32::MAX);
+    let vp_h_f64 = f64::from(vp_h);
     let scroll_y = if t.pinned_bottom {
-        (list_top + total_content_h - vp_h).max(0.0)
-    } else {
+        (f64::from(list_top) + f64::from(total_content_h) - vp_h_f64).clamp(0.0, max_f32) as f32
+    } else if t.scroll_y.is_finite() {
         t.scroll_y.max(0.0)
+    } else {
+        0.0
     };
-    let overscan = (vp_h * t.overscan_viewports.max(0.0)).max(vp_h);
-    let mat_y0 = (scroll_y - overscan - list_top).max(0.0);
-    let mat_y1 = (scroll_y + vp_h + overscan - list_top).max(0.0);
+    let overscan_vp = if t.overscan_viewports.is_finite() { t.overscan_viewports.max(0.0) } else { 0.0 };
+    let overscan = (vp_h_f64 * f64::from(overscan_vp)).clamp(vp_h_f64, max_f32) as f32;
+    let mat_y0 = (f64::from(scroll_y) - f64::from(overscan) - f64::from(list_top)).clamp(0.0, max_f32) as f32;
+    let mat_y1 =
+        (f64::from(scroll_y) + vp_h_f64 + f64::from(overscan) - f64::from(list_top)).clamp(0.0, max_f32) as f32;
 
     let mut state = CullResumeState {
         target_idx,
@@ -426,13 +505,15 @@ pub(super) fn step_culled_column(
                     margin,
                 },
             );
-            solver.store.clear_slot_cache(child);
-            s.overflow_rect = s.overflow_rect.union(Rect {
-                left: cx - s.border.left,
-                top: row_y - s.border.top,
-                right: cx - s.border.left + cw,
-                bottom: row_y - s.border.top + ch,
-            });
+            solver.store.clear_culled_subtree_cache(child);
+            s.overflow_rect = s.overflow_rect.union(compute_scrollable_overflow_contribution(
+                Point { x: cx - s.border.left, y: row_y - s.border.top },
+                Size { width: cw, height: ch },
+                Rect { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                cov,
+                contain,
+                s.is_scroll,
+            ));
         }
         s.y += gap_before + margin.vertical_axis_sum() + ch;
         s.cursor += 1;
@@ -441,7 +522,8 @@ pub(super) fn step_culled_column(
         s.overflow_rect.right += s.pad.right;
         s.overflow_rect.bottom += s.pad.bottom;
     }
-    let content_h = (s.y - s.inset.top).max(0.0) + s.inset.vertical_axis_sum();
+    let raw_content_h = (s.y - s.inset.top).max(0.0) + s.inset.vertical_axis_sum();
+    let content_h = if raw_content_h.is_finite() { raw_content_h } else { f32::MAX };
     if let Some(t) = solver.store.scroll_cull_targets.get_mut(s.target_idx) {
         let a_start = if s.active_start == u32::MAX { 0 } else { s.active_start };
         t.result = Some(ScrollCullResult {
