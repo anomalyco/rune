@@ -651,6 +651,14 @@ fn build_shaper_features(style: &SpanInput<'_>, out: &mut Vec<FontFeature>) {
         }
     }
     for f in style.features {
+        // `TextSystem` owns AAT `trak` via `fonts::trak::Trak::spacing`, which assumes the shaper
+        // always applies `trak` at `style.font_size` (matching HarfRust 0.15.0 `planner.rs`, which
+        // ignores `'trak'` toggles). Skip `'trak'` (including entries kept by
+        // `family_features::merge_family_features`) so `rune-font` does not disable it ahead of
+        // `Trak::spacing` and double-cancel tracking.
+        if f.tag == *b"trak" {
+            continue;
+        }
         out.push(FontFeature::new(Tag::new(f.tag), u32::from(f.value)));
     }
 }

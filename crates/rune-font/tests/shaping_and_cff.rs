@@ -51,11 +51,14 @@ fn real_inter_shaping_kern_tnum_mark_and_reuse() {
     let without_calt: Vec<GlyphId> = buf.glyphs().iter().map(|g| g.gid).collect();
     assert_ne!(with_calt, without_calt, "Inter calt should alter '->'");
 
-    // ccmp composes "e\u{0301}" in Inter; with ccmp disabled, mark positions the combining accent.
+    // Canonical normalization composes "e\u{0301}" in Inter even with ccmp disabled (matching
+    // HarfRust ComposedDiacritics); an uncomposed pair ("q\u{0301}") stays 2 glyphs for GPOS mark.
     p_calt.shape(&font, "e\u{0301}", &[], &mut buf).unwrap();
     assert_eq!(buf.len(), 1);
     let p_mark = ShapePlan::new(&font, tags::LATN, None, Direction::Ltr, &[FeatureSetting::off(tags::CCMP)], &[]).unwrap();
     p_mark.shape(&font, "e\u{0301}", &[], &mut buf).unwrap();
+    assert_eq!(buf.len(), 1);
+    p_mark.shape(&font, "q\u{0301}", &[], &mut buf).unwrap();
     assert_eq!(buf.len(), 2);
     assert!(buf.glyphs()[1].x_offset != 0.0 || buf.glyphs()[1].y_offset != 0.0);
 
@@ -92,7 +95,7 @@ fn real_geist_ibm_plex_and_inter_variable() {
     p_zero.shape(&plex, "0", &[], &mut buf).unwrap();
     assert_ne!(g_def, buf.glyphs()[0].gid);
     p_def.shape(&plex, "e\u{0301}", &[], &mut buf).unwrap();
-    assert_eq!(buf.len(), 2);
+    assert_eq!(buf.len(), 1);
 
     let iv_data = load_repo("themes/opencode/assets/fonts/InterVariable.ttf");
     let iv = FontRef::from_data(&iv_data).unwrap();
