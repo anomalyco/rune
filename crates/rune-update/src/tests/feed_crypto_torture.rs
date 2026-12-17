@@ -885,6 +885,8 @@ fn redirect_origin_comparison_and_sensitive_header_stripping() {
         ("http://localhost/a", "http://LOCALHOST:80/b"),
         ("https://[::1]/a", "https://[::1]:443/b"),
         ("https://[2001:DB8::1]/a", "https://[2001:db8::1]/b"),
+        // Empty port normalizes to the scheme default in `rune_http::Url::parse` (RFC 3986 §3.2.3).
+        ("https://cdn.example.com:/a", "https://cdn.example.com/a"),
     ] {
         assert!(
             UreqTransport::same_url_origin_for_test(a, b),
@@ -902,7 +904,7 @@ fn redirect_origin_comparison_and_sensitive_header_stripping() {
         ("https://[::1]/a", "https://::1/a"),
         ("https://user@cdn.example.com/a", "https://cdn.example.com/a"),
         ("https://user@cdn.example.com/a", "https://user@cdn.example.com/b"),
-        ("https://cdn.example.com:/a", "https://cdn.example.com/a"),
+        ("https://cdn.example.com::/a", "https://cdn.example.com/a"),
         ("https://cdn.example.com:0/a", "https://cdn.example.com/a"),
         ("not-a-url", "https://cdn.example.com/a"),
         ("https://cdn.example.com/a", ""),
