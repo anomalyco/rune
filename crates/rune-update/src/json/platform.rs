@@ -9,7 +9,7 @@ mod linux_codecs {
     use crate::linux::receipt::{ApplyFailure, InstalledLinux, StagedKind, StagedLinux};
     use crate::linux::unpacked::InstallReceipt;
 
-    use super::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
+    use super::super::{JsonDecode, JsonEncode, Obj, field, field_opt, field_slice, jerr};
 
     impl JsonEncode for StagedKind {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
@@ -149,7 +149,7 @@ mod macos_codecs {
 
     use crate::macos::receipt::{ApplyError, InstalledBundle, StagedBundle};
 
-    use super::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
+    use super::super::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for InstalledBundle {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
@@ -242,7 +242,7 @@ mod windows_codecs {
     use crate::windows::bundle::BundleId;
     use crate::windows::receipt::{ApplyFailure, Release};
 
-    use super::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
+    use super::super::{JsonDecode, JsonEncode, Obj, field, field_opt, jerr};
 
     impl JsonEncode for BundleId {
         fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
