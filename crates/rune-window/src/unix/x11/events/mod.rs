@@ -276,7 +276,7 @@ impl X11EventProcessor {
                 }
             }
             XrbEvent::DestroyNotify(ev) => {
-                self.composing_windows.remove(&ev.window);
+                self.on_window_destroyed(ev.window);
                 self.ime_generations.remove(&ev.window);
                 if self
                     .pending_dnd_request

@@ -1,6 +1,6 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Weak;
 
 use rune_core::linux_x11::{xinput, xproto};
@@ -10,6 +10,7 @@ use crate::event::{
     DeviceEvent, DeviceId, ElementState, Modifiers, MouseScrollDelta, Touch, TouchPhase,
     WindowEvent,
 };
+use crate::unix::EventSink;
 
 use super::super::input::{
     DeviceValuators, ScrollAxis, fp1616_to_f64, fp3232_to_f64, ignores_xinput2_focus,
@@ -133,6 +134,25 @@ impl X11EventProcessor {
         }
     }
 
+    fn unfocus_window_ime(&mut self, window: u32) {
+        self.collect_ime_events();
+        self.composing_windows.remove(&window);
+        if let Some(xim) = self.xim.as_mut() {
+            xim.unfocus(window);
+        }
+        self.collect_ime_events();
+        self.bump_ime_generation(window);
+    }
+
+    pub(crate) fn on_window_destroyed(&mut self, xwin: u32) {
+        clear_destroyed_window_focus(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.composing_windows,
+            xwin,
+        );
+    }
+
     pub(super) fn on_xi_focus_in(
         &mut self,
         ev: &xinput::FocusInEvent,
@@ -145,18 +165,30 @@ impl X11EventProcessor {
         let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) else {
             return;
         };
+        if let Some(prev_win) = self.active_window.filter(|&w| w != ev.event) {
+            self.unfocus_window_ime(prev_win);
+        }
+        let handoff = apply_focus_in(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.composing_windows,
+            &mut self.events_sink,
+            ev.event,
+        );
+        if let Some(prev_win) = handoff.prev_win {
+            if let Some(prev) = windows.get(&prev_win).and_then(Weak::upgrade) {
+                prev.state.lock().unwrap().has_focus = false;
+            }
+        }
         if let Some(xim) = self.xim.as_mut() {
             xim.focus(ev.event);
         }
-        if self.active_window != Some(ev.event) {
-            self.active_window = Some(ev.event);
+        if handoff.activate_new {
             win.state.lock().unwrap().has_focus = true;
-            let wid = make_window_id(ev.event);
-            self.events_sink.push_window_event(WindowEvent::Focused(true), wid);
             if let Some(st) = self.xkb.state_mut() {
                 self.events_sink.push_window_event(
                     WindowEvent::ModifiersChanged(Modifiers::from(st.modifiers())),
-                    wid,
+                    make_window_id(ev.event),
                 );
             }
         }
@@ -171,24 +203,16 @@ impl X11EventProcessor {
         if ignores_xinput2_focus(ev.mode, ev.detail) || !windows.contains_key(&ev.event) {
             return;
         }
-        self.collect_ime_events();
-        self.composing_windows.remove(&ev.event);
-        if let Some(xim) = self.xim.as_mut() {
-            xim.unfocus(ev.event);
-        }
-        self.collect_ime_events();
-        self.bump_ime_generation(ev.event);
-
-        if self.active_window == Some(ev.event) {
-            self.active_window = None;
-            self.pressed_keys.clear();
+        self.unfocus_window_ime(ev.event);
+        if apply_focus_out(
+            &mut self.active_window,
+            &mut self.pressed_keys,
+            &mut self.events_sink,
+            ev.event,
+        ) {
             if let Some(win) = windows.get(&ev.event).and_then(Weak::upgrade) {
                 win.state.lock().unwrap().has_focus = false;
             }
-            let wid = make_window_id(ev.event);
-            self.events_sink
-                .push_window_event(WindowEvent::ModifiersChanged(Modifiers::default()), wid);
-            self.events_sink.push_window_event(WindowEvent::Focused(false), wid);
         }
     }
 
@@ -227,6 +251,76 @@ impl X11EventProcessor {
             self.events_sink
                 .push_device_event(DeviceEvent::MouseMotion { delta: (dx, dy) }, device_id);
         }
+    }
+}
+
+/// Outcome of applying an X11 `FocusIn` transition onto `active_window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FocusHandoff {
+    /// Previously active window defocused during handoff before activating the new window.
+    pub(super) prev_win: Option<u32>,
+    /// Whether the target window transitioned from unfocused to focused.
+    pub(super) activate_new: bool,
+}
+
+/// Applies an X11 `FocusIn` handoff, first clearing any distinct previously active window's
+/// composition entry, active state, and pressed keys (emitting default modifiers followed by
+/// `WindowEvent::Focused(false)`) before activating `new_win` and emitting
+/// `WindowEvent::Focused(true)`.
+pub(super) fn apply_focus_in(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    composing_windows: &mut HashSet<u32>,
+    events_sink: &mut EventSink,
+    new_win: u32,
+) -> FocusHandoff {
+    if *active_window == Some(new_win) {
+        return FocusHandoff { prev_win: None, activate_new: false };
+    }
+    let prev_win = *active_window;
+    if let Some(prev) = prev_win {
+        composing_windows.remove(&prev);
+        apply_focus_out(active_window, pressed_keys, events_sink, prev);
+    }
+    *active_window = Some(new_win);
+    events_sink.push_window_event(WindowEvent::Focused(true), make_window_id(new_win));
+    FocusHandoff { prev_win, activate_new: true }
+}
+
+/// Clears `active_window` and `pressed_keys` and emits default modifiers followed by
+/// `WindowEvent::Focused(false)` when `window` is currently active.
+pub(super) fn apply_focus_out(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    events_sink: &mut EventSink,
+    window: u32,
+) -> bool {
+    if *active_window != Some(window) {
+        return false;
+    }
+    *active_window = None;
+    pressed_keys.clear();
+    let wid = make_window_id(window);
+    events_sink.push_window_event(WindowEvent::ModifiersChanged(Modifiers::default()), wid);
+    events_sink.push_window_event(WindowEvent::Focused(false), wid);
+    true
+}
+
+/// Removes `xwin` from `composing_windows` and clears `active_window` and `pressed_keys` when
+/// `xwin` is currently focused.
+pub(super) fn clear_destroyed_window_focus(
+    active_window: &mut Option<u32>,
+    pressed_keys: &mut HashSet<u32>,
+    composing_windows: &mut HashSet<u32>,
+    xwin: u32,
+) -> bool {
+    composing_windows.remove(&xwin);
+    if *active_window == Some(xwin) {
+        *active_window = None;
+        pressed_keys.clear();
+        true
+    } else {
+        false
     }
 }
 

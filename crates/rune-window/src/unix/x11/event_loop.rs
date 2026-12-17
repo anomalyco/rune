@@ -271,7 +271,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
             if let Some(xim) = self.processor.xim.as_mut() {
                 xim.remove_context(xwin);
             }
-            self.processor.composing_windows.remove(&xwin);
+            self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
         }
     }

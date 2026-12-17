@@ -17,6 +17,9 @@ use crate::platform::x11::{
 };
 use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 
+use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
+use super::cursor::plan_put_image_row_band;
+use super::dnd::MAX_DND_URI_LIST_BYTES;
 use super::events::{
     apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
 };
@@ -347,4 +350,79 @@ fn moveresize_sign_extends_negative_root_coords_and_window_coord_math_never_over
         window_center_point(PhysicalPosition::new(i32::MIN, -10), PhysicalSize::new(0, 20)),
         (i32::MIN, 0)
     );
+}
+
+#[test]
+fn plan_put_image_row_band_splits_large_cursors_and_rejects_unfit_inputs() {
+    assert_eq!(plan_put_image_row_band(0, 16, 262_140), None);
+    assert_eq!(plan_put_image_row_band(16, 0, 262_140), None);
+    assert_eq!(plan_put_image_row_band(0, 0, 4_194_300), None);
+
+    assert_eq!(plan_put_image_row_band(1, 1, 0), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 24), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 27), None);
+    assert_eq!(plan_put_image_row_band(1, 1, 28), Some(1));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 24 + 4095), None);
+    assert_eq!(plan_put_image_row_band(1024, 1024, 24 + 4096), Some(1));
+
+    // Core X11 maximum request size (u16::MAX * 4 = 262_140 bytes, no BIG-REQUESTS word).
+    assert_eq!(plan_put_image_row_band(1024, 1024, 262_140), Some(63));
+    assert_eq!(plan_put_image_row_band(2048, 2048, 262_140), Some(31));
+    assert_eq!(plan_put_image_row_band(32, 32, 262_140), Some(32));
+    assert_eq!(plan_put_image_row_band(65_529, 2, 262_140), Some(1));
+    assert_eq!(plan_put_image_row_band(65_530, 2, 262_140), None);
+
+    // BIG-REQUESTS limit (4_194_300 bytes) and exact 4-byte extended-length word boundary.
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_300), Some(1023));
+    assert_eq!(plan_put_image_row_band(2048, 2048, 4_194_300), Some(511));
+    assert_eq!(plan_put_image_row_band(1024, 64, 262_144 + 24), Some(63));
+    assert_eq!(plan_put_image_row_band(1024, 64, 262_144 + 28), Some(64));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_304 + 24), Some(1023));
+    assert_eq!(plan_put_image_row_band(1024, 1024, 4_194_304 + 28), Some(1024));
+    assert_eq!(plan_put_image_row_band(4, 7, 4_194_300), Some(7));
+
+    for (w, h, max_req) in [(1024u16, 1024u16, 4_194_300usize), (2048, 2048, 262_140)] {
+        let band = plan_put_image_row_band(w, h, max_req).expect("band must fit");
+        let total = 24 + usize::from(w) * usize::from(band) * 4;
+        let wire = if total > 262_140 { total + 4 } else { total };
+        assert!(wire <= max_req);
+        assert!(band < h);
+        let next_total = 24 + usize::from(w) * usize::from(band + 1) * 4;
+        let next_wire = if next_total > 262_140 { next_total + 4 } else { next_total };
+        assert!(next_wire > max_req);
+    }
+}
+
+#[test]
+fn bounded_property_helpers_enforce_exact_cap_and_reject_trailing_bytes() {
+    assert_eq!(bounded_property_long_length(0), Some(1));
+    assert_eq!(bounded_property_long_length(1), Some(2));
+    assert_eq!(bounded_property_long_length(4), Some(2));
+    assert_eq!(bounded_property_long_length(5), Some(3));
+    assert_eq!(
+        bounded_property_long_length(MAX_DND_URI_LIST_BYTES),
+        Some((1024 * 1024 / 4) + 1),
+    );
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(bounded_property_long_length((u32::MAX as usize) * 4), Some(u32::MAX));
+        assert_eq!(bounded_property_long_length(usize::MAX), None);
+    }
+
+    let make_reply = |len: usize, bytes_after: u32| GetPropertyReply {
+        format: 8,
+        sequence: 1,
+        length: len.div_ceil(4) as u32,
+        type_: u32::from(AtomEnum::STRING),
+        bytes_after,
+        value_len: len as u32,
+        value: vec![b'a'; len],
+    };
+
+    assert_eq!(take_bounded_property_bytes(make_reply(0, 0), 0), Some(Vec::new()));
+    assert_eq!(take_bounded_property_bytes(make_reply(3, 0), 8), Some(vec![b'a'; 3]));
+    assert_eq!(take_bounded_property_bytes(make_reply(8, 0), 8), Some(vec![b'a'; 8]));
+    assert_eq!(take_bounded_property_bytes(make_reply(9, 0), 8), None);
+    assert_eq!(take_bounded_property_bytes(make_reply(8, 1), 8), None);
+    assert_eq!(take_bounded_property_bytes(make_reply(0, 4), 8), None);
 }

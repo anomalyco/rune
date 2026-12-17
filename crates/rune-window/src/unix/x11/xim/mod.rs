@@ -206,16 +206,22 @@ impl XimInner {
         let Some((im, style)) = self.open_im() else {
             return;
         };
+        // Destroy any retained XICs before installing the new XIM so `destroy_context` still
+        // observes the previous IM's lifecycle state (skipping `XDestroyIC` if it died).
+        let previous = std::mem::take(&mut self.contexts);
+        let mut windows = Vec::with_capacity(previous.len());
+        for (window, ctx) in previous {
+            let old_spot = ctx.as_ref().map(|ic| ic.spot);
+            if let Some(old) = ctx {
+                self.destroy_context(old);
+            }
+            windows.push((window, old_spot));
+        }
         self.install_destroy_cb(im);
         self.im = Some(im);
         self.preedit_style = style;
         self.is_destroyed = false;
 
-        let windows: Vec<(u32, Option<ffi::XPoint>)> = self
-            .contexts
-            .iter()
-            .map(|(&w, c)| (w, c.as_ref().map(|ic| ic.spot)))
-            .collect();
         let mut rebuilt = HashMap::with_capacity(windows.len());
         for (window, old_spot) in windows {
             // Read permission from `allowed_windows` independently of XIC existence so IM
@@ -249,7 +255,11 @@ impl XimInner {
     /// Destroys `ctx`'s XIC BEFORE dropping `ctx` (and its boxed `PreeditClientData`), so Xlib
     /// preedit callbacks invoked during `XDestroyIC` always see valid client data.
     fn destroy_context(&self, ctx: ImeContext) {
-        if !self.is_destroyed && !ctx.ic.is_null() {
+        if !self.is_destroyed
+            && self.im.is_some()
+            && !self.cb_state.im_destroyed.load(Ordering::Acquire)
+            && !ctx.ic.is_null()
+        {
             // SAFETY: `ctx.ic` is a live `XIC` owned by `self.im`, and `ctx._client_data` stays
             // alive until `XDestroyIC` returns.
             unsafe { (self.xlib.XDestroyIC)(ctx.ic) };
@@ -346,7 +356,9 @@ impl XimManager {
         } else {
             None
         };
-        self.inner.contexts.insert(window, ctx);
+        if let Some(Some(old)) = self.inner.contexts.insert(window, ctx) {
+            self.inner.destroy_context(old);
+        }
         if with_ime {
             self.inner.event_sender.send((window, ImeEvent::Enabled)).ok();
         }
@@ -587,7 +599,9 @@ impl Drop for XimManager {
             }
         }
         if let Some(im) = self.inner.im.take() {
-            if !self.inner.is_destroyed {
+            if !self.inner.is_destroyed
+                && !self.inner.cb_state.im_destroyed.load(Ordering::Acquire)
+            {
                 // SAFETY: `im` is live and all its XICs have been destroyed above.
                 unsafe { (self.inner.xlib.XCloseIM)(im) };
             }

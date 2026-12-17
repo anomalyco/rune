@@ -8,6 +8,9 @@ use rune_core::linux_x11::{self as x11, xproto::{self, EventMask}};
 
 use super::connection::XConnection;
 
+/// Maximum `text/uri-list` payload size read from `XdndSelection` (`1 MiB`).
+pub(crate) const MAX_DND_URI_LIST_BYTES: usize = 1024 * 1024;
+
 /// XDND acceptance state sent in `XdndStatus` / `XdndFinished`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DndState {
@@ -113,7 +116,13 @@ impl Dnd {
 
     pub(crate) fn read_data(&self, window: xproto::Window) -> Option<Vec<u8>> {
         let atoms = self.xconn.atoms();
-        self.xconn.get_property_bytes(window, atoms.XdndSelection, atoms.TextUriList)
+        self.xconn.get_property_bytes_bounded(
+            window,
+            atoms.XdndSelection,
+            atoms.TextUriList,
+            true,
+            MAX_DND_URI_LIST_BYTES,
+        )
     }
 
     /// Returns the `XdndStatus` acceptance state for the current drag payload.
