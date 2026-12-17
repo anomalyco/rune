@@ -555,8 +555,8 @@ fn desktop_case(name: &str, script: &str, at: f64, extra: &[&str], windows: impl
 }
 
 /// Window pixels at (20, 20) to (120, 80) of the output, and at (160, 40) to (220, 100).
-fn left() -> crate::WindowOptions { crate::WindowOptions::default().position(Some((20, 20))).physical_size(Some((100, 60))) }
-fn right() -> crate::WindowOptions { crate::WindowOptions::default().position(Some((160, 40))).physical_size(Some((60, 60))) }
+fn left() -> crate::WindowOptions { crate::WindowOptions::default().position((20, 20)).physical_size((100, 60)) }
+fn right() -> crate::WindowOptions { crate::WindowOptions::default().position((160, 40)).physical_size((60, 60)) }
 fn focus_of(run: &HeadlessRun, t: f64, key: &str) -> (bool, bool) {
     let f = run.windows_at(t).into_iter().find(|f| f.key == key).unwrap();
     (f.visible, f.focused)
