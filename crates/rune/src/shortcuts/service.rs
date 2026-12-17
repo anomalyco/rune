@@ -304,15 +304,15 @@ impl ShortcutsGuardHost for Guard {
     }
 }
 
-pub(super) fn core_new() -> Arc<HubCore> {
+pub(crate) fn core_new() -> Arc<HubCore> {
     hub::HubCoreInner::new_erased()
 }
 
-pub(super) fn hub_new(core: Arc<HubCore>) -> ErasedShellCore {
+pub(crate) fn hub_new(core: Arc<HubCore>) -> ErasedShellCore {
     Arc::new(Hub::from_core(core))
 }
 
-pub(super) fn guard_attach(
+pub(crate) fn guard_attach(
     hub: &ErasedShellCore,
     queue_update: QueueStateUpdate,
     wake: Waker,

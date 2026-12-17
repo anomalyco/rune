@@ -576,6 +576,8 @@ impl<S: 'static> MenusHub<S> {
 pub(crate) trait NativeMenuGuardHost {
     #[cfg(target_os = "windows")]
     fn attach_window(&mut self, window: &winit::window::Window);
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
+    fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND);
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     fn attach_window(&mut self, window: &winit::window::Window, wake: Waker);
     #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -611,6 +613,8 @@ impl MenuGuard {
     }
     #[cfg(target_os = "windows")]
     #[inline] pub(crate) fn attach_window(&mut self, window: &winit::window::Window) { if let Some(inner) = self.inner.as_deref_mut() { inner.attach_window(window); } }
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
+    #[inline] pub(crate) fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND) { if let Some(inner) = self.inner.as_deref_mut() { inner.attach_hwnd(hwnd); } }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     #[inline] pub(crate) fn attach_window(&mut self, window: &winit::window::Window, wake: Waker) { if let Some(inner) = self.inner.as_deref_mut() { inner.attach_window(window, wake); } }
     #[cfg(all(target_os = "linux", feature = "dbus"))]

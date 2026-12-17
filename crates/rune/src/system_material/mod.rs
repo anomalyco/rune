@@ -48,7 +48,7 @@ pub(crate) use rune_el::system_material::MAX_NATIVE_MATERIALS_CAP;
 
 pub use rune_el::runtime_pods::system_material::MaterialDraw;
 pub(crate) use rune_el::runtime_pods::system_material::{
-    WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur, clamp_max_native_materials, clamp_radius,
+    WAYLAND_BLUR_MIN_OPACITY, WaylandMaterialBlur, clamp_radius,
     fallback_fill, fallback_notice,
 };
 

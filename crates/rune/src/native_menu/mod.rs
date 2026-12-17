@@ -554,6 +554,8 @@ pub(crate) fn attach_erased(
 impl crate::app::shell_hooks::NativeMenuGuardHost for guard::MenuGuard {
     #[cfg(target_os = "windows")]
     #[inline] fn attach_window(&mut self, window: &winit::window::Window) { Self::attach_window(self, window); }
+    #[cfg(all(test, target_os = "windows", feature = "desktop-shell"))]
+    #[inline] fn attach_hwnd(&mut self, hwnd: rune_win32::Win32::Foundation::HWND) { Self::attach_hwnd(self, hwnd); }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
     #[inline] fn attach_window(&mut self, window: &winit::window::Window, wake: crate::runtime::Waker) { Self::attach_window(self, window, wake); }
     #[cfg(all(target_os = "linux", feature = "dbus"))]
