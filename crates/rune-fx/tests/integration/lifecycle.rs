@@ -50,6 +50,7 @@ fn an_idle_frame_submits_nothing() {
     }
     let idle = fx.upload_stats().unwrap();
     assert_eq!((idle.writes, idle.submits), (first.writes, first.submits), "frames with nothing to upload submit nothing");
+    gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("poll");
 }
 
 /// Draws `layers` into a fresh target, preparing them with `prepare` or `prepare_with_encoder`.
