@@ -16,7 +16,7 @@
 
 use crate::time::Instant;
 use crate::window::host::Host;
-use crate::window::surface::{Redraw, Win, poll_wake_wall_core};
+use crate::window::surface::{Redraw, Win};
 use crate::window::win32::handover::{GpuJob, SurfaceMode};
 
 use super::post_frame_machine::{
@@ -140,6 +140,11 @@ impl Host {
                 .is_some_and(|at| at <= now)
     }
 
+    /// True only when an actual OS wake or deadline within `NEAR_FRAME_HORIZON` is armed (or will
+    /// be armed in `turn_ends` for `Redraw::Wants | PaintingAgain`), guaranteeing `draw_inner` or
+    /// `new_events`'s due `poll_deadline` branch will wake the loop and call `note_frame_turn()`.
+    /// Bare runtime staleness / `live_pending` / `compositor_animating` without an armed wake
+    /// deliberately return `false` so yielded chores can never wait indefinitely.
     fn next_frame_scheduled(&self, now: Instant) -> bool {
         let Some(w) = self.drawable_win(now) else {
             return false;
@@ -147,30 +152,21 @@ impl Host {
         if w.paced() || w.waits_for_slot() {
             return true;
         }
-        if matches!(w.redraw.get(), Redraw::Asked { .. })
-            || (!w.frame_cap_would_defer(now)
-                && matches!(w.redraw.get(), Redraw::Wants | Redraw::PaintingAgain))
+        let horizon = now.checked_add(NEAR_FRAME_HORIZON);
+        let soon = |at: Instant| horizon.is_none_or(|limit| at <= limit);
+        if matches!(w.redraw.get(), Redraw::Asked { .. } | Redraw::Painting)
+            || (matches!(w.redraw.get(), Redraw::Wants | Redraw::PaintingAgain)
+                && w.native.frame_cap.get().next_allowed_at(now).is_none_or(soon))
         {
             return true;
         }
-        let horizon = now.checked_add(NEAR_FRAME_HORIZON);
-        let soon = |at: Instant| horizon.is_none_or(|limit| at <= limit);
+        // `w.frame_cap_deadline(now)` already folds `frame_cap`, `settle_pace`, and
+        // `cpu_pace_deadline`, matching `wake_deadline()` and `flush_due_frame_cap(now)`.
         if w.frame_cap_deadline(now).is_some_and(soon) {
             return true;
         }
-        let rt = self.app.rt();
-        if w.timer_frame.wait(self.poll_deadline(), now).is_some_and(soon)
-            || (!w.frame_cap_enabled()
-                && poll_wake_wall_core(rt)
-                    .and_then(|(_, due)| w.timer_frame.wait(Some(due), now))
-                    .is_some_and(soon))
-        {
-            return true;
-        }
-        !w.frame_cap_would_defer(now)
-            && w.native.settle_pace.get().deadline().is_none()
-            && w.cpu_pace_deadline().is_none()
-            && (rt.stale() || rt.live_pending() || self.app.compositor_animating())
+        // Matches the exact timer deadline armed by `Host::wake_deadline()`.
+        w.timer_frame.wait(self.poll_deadline(), now).is_some_and(soon)
     }
 
     fn run_drop_target_hook(&mut self) {

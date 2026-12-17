@@ -15,6 +15,12 @@ use core::time::Duration;
 /// comfortably above 60 Hz's 16.67 ms interval and well below 500 ms caret blinks or rest timers).
 pub(crate) const NEAR_FRAME_HORIZON: Duration = Duration::from_millis(25);
 
+/// Maximum consecutive turns a ready chore defers strictly for `draw_due_now` before running
+/// anyway so continuous unpaced redraws (`vsync = false` / `SettlePaceAction::ImmediateRedraw`)
+/// cannot starve startup hooks indefinitely. Actual queued user input (`input_waiting`) still
+/// takes priority on every turn.
+pub(crate) const MAX_CONSECUTIVE_DRAW_DEFERRALS: u8 = 1;
+
 /// Individual Windows startup hooks installed across separate post-frame turns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HookStep {
@@ -39,6 +45,7 @@ pub(crate) enum ChorePhase {
 pub(crate) struct Chores {
     pub(crate) phase: ChorePhase,
     pub(crate) yielded_for_frame: bool,
+    pub(crate) draw_skips: u8,
 }
 
 impl Chores {
@@ -48,6 +55,7 @@ impl Chores {
         Self {
             phase: ChorePhase::Ready,
             yielded_for_frame: false,
+            draw_skips: 0,
         }
     }
 
@@ -58,6 +66,9 @@ impl Chores {
     }
 
     /// Unlocks the next single-piece chore slot once a draw or due poll deadline has executed.
+    ///
+    /// Leaves `draw_skips` intact so continuous unpaced frames that immediately queue another
+    /// redraw still reach [`MAX_CONSECUTIVE_DRAW_DEFERRALS`] and make forward progress.
     #[inline]
     pub(crate) fn note_frame_turn(&mut self) {
         self.yielded_for_frame = false;
@@ -72,25 +83,38 @@ impl Chores {
         let owed = !self.is_done() || inputs.gpu_owed || inputs.a11y_owed || inputs.text_idle_owed;
         if !owed {
             self.yielded_for_frame = false;
+            self.draw_skips = 0;
             return PostFrameStep {
                 piece: None,
                 poll_again: false,
             };
         }
-        if inputs.input_waiting || inputs.draw_due_now {
-            self.yielded_for_frame = false;
-            return PostFrameStep {
-                piece: None,
-                poll_again: true,
-            };
+        if !inputs.draw_due_now {
+            self.draw_skips = 0;
         }
+        // Keep `yielded_for_frame` latched across mid-gap wakes (including `input_waiting` and
+        // `draw_due_now`) until `note_frame_turn()` runs or no armed frame remains scheduled.
         if self.yielded_for_frame && inputs.next_frame_scheduled {
             return PostFrameStep {
                 piece: None,
                 poll_again: false,
             };
         }
+        if inputs.input_waiting {
+            return PostFrameStep {
+                piece: None,
+                poll_again: true,
+            };
+        }
+        if inputs.draw_due_now && self.draw_skips < MAX_CONSECUTIVE_DRAW_DEFERRALS {
+            self.draw_skips += 1;
+            return PostFrameStep {
+                piece: None,
+                poll_again: true,
+            };
+        }
         self.yielded_for_frame = false;
+        self.draw_skips = 0;
         if inputs.gpu_owed {
             return PostFrameStep {
                 piece: Some(PostFramePiece::GpuStart),
@@ -137,6 +161,7 @@ impl Chores {
     pub(crate) fn finish_turn(&mut self, still_owed: bool, next_frame_scheduled: bool) -> bool {
         if !still_owed {
             self.yielded_for_frame = false;
+            self.draw_skips = 0;
             false
         } else if next_frame_scheduled {
             self.yielded_for_frame = true;
