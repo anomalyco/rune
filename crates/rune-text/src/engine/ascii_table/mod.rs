@@ -41,6 +41,15 @@ pub(crate) const TOTAL_SLOTS: usize = 97;
 pub(crate) const PRINTABLE_MASK: u128 = ((1_u128 << ASCII_COUNT) - 1) << ASCII_START;
 pub(crate) const ALL_AUDITED_MASK: u128 = PRINTABLE_MASK | (1_u128 << b'\r') | (1_u128 << b'\n');
 pub(crate) const MAX_SEGMENT_PAD: u8 = 24;
+/// Maximum byte distance between any two bytes matched by a single [`AsciiShapeTable::can_shape`]
+/// rejection (`17 - 1 = 16` bytes: `MAX_CTX_BACK + MAX_CTX_REST + MAX_CTX_LOOK`).
+///
+/// Soundness invariant: `can_shape` checks only strictly positive, contiguous, anchor-free
+/// predicates (single-byte `eligible_mask`, 2-byte pairs, and bounded positive `ContextRule`s).
+/// If `old` is certified and `new` matches `old` outside `[start, old_end)` / `[start, new_end)`,
+/// any new rejection in `new` lies within `MAX_CONTEXT_PAD` bytes on either side of the edit.
+pub(crate) const MAX_CONTEXT_PAD: usize =
+    context::MAX_CTX_BACK + context::MAX_CTX_REST + context::MAX_CTX_LOOK;
 
 #[inline]
 pub(crate) const fn slot_to_byte(slot: usize) -> u8 {
