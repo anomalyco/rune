@@ -13,7 +13,10 @@ use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_custom_decoder_order;
 use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
 use super::pool::PlaneBufferPool;
-use super::state::{DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time};
+use super::state::{
+    DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time,
+    should_drop_queued_frame_on_pause,
+};
 use crate::lock::lock;
 use crate::native_surface::linux as ns_linux;
 use rune_core::time::Instant;
@@ -473,6 +476,7 @@ impl WorkerHandle {
 
     pub(super) fn set_rate(&self, rate: f32) {
         let now = rune_core::time::now();
+        let mut stale = None;
         self.channel.edit(|s| {
             if rate > 0.0 {
                 if !s.want_playing {
@@ -483,10 +487,21 @@ impl WorkerHandle {
                 s.want_playing = true;
                 s.want_rate = rate;
             } else {
+                let was_playing = s.want_playing;
                 s.want_playing = false;
                 s.position_at = None;
+                if was_playing
+                    && should_drop_queued_frame_on_pause(
+                        s.seeking,
+                        s.pending_seek.is_some(),
+                        s.first_frame_hold.is_holding(),
+                    )
+                {
+                    stale = s.latest_frame.take();
+                }
             }
         });
+        drop(stale);
     }
 
     pub(super) fn seek_to(&self, at: f64, exact: bool, rate: f32) {
