@@ -517,7 +517,7 @@ pub(crate) fn start<S: 'static>(mut spec: WindowSpec<S>, handle: Option<WindowHa
         crate::app::finish_start(super::tooling_hooks::headless_window_spec(erased, args, scale));
         return None;
     }
-    let incoming = crate::open_url::incoming::listen(&spec.app);
+    let incoming = super::shell_hooks::incoming_listen(&spec.app);
     Some(Box::new(Host::new(spec, handle, args, cx, keeps_loop, incoming)))
 }
 
