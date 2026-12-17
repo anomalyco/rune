@@ -403,6 +403,9 @@ fn parse_colr<'a>(payload: &'a [u8], limits: &ParseLimits) -> Result<Property<'a
     }
 }
 
+// Legacy HEIF alpha auxiliary type URN (ISO/IEC 23008-12).
+const HEIF_ALPHA_AUX_URN: &[u8] = b"urn:mpeg:hevc:2015:auxid:1";
+
 fn parse_auxc(payload: &[u8]) -> Result<Property<'_>> {
     let fb = split_fullbox(payload)?;
     if fb.version != 0 || fb.flags != 0 {
@@ -410,7 +413,7 @@ fn parse_auxc(payload: &[u8]) -> Result<Property<'_>> {
     }
     let mut d = fb.body;
     let urn = read_cstr(&mut d)?;
-    if urn == ALPHA_AUX_URN.as_bytes() {
+    if urn == ALPHA_AUX_URN.as_bytes() || urn == HEIF_ALPHA_AUX_URN {
         Ok(Property::AuxAlpha)
     } else {
         Ok(Property::Ignored)
@@ -421,12 +424,18 @@ fn parse_irot(payload: &[u8]) -> Result<Property<'_>> {
     if payload.len() != 1 {
         return Err(AvifError::InvalidBox("irot box must be 1 byte"));
     }
+    if (payload[0] & 0xfc) != 0 {
+        return Err(AvifError::InvalidBox("irot reserved bits must be zero"));
+    }
     Ok(Property::Irot(ImageRotation { angle: payload[0] & 0x03 }))
 }
 
 fn parse_imir(payload: &[u8]) -> Result<Property<'_>> {
     if payload.len() != 1 {
         return Err(AvifError::InvalidBox("imir box must be 1 byte"));
+    }
+    if (payload[0] & 0xfe) != 0 {
+        return Err(AvifError::InvalidBox("imir reserved bits must be zero"));
     }
     Ok(Property::Imir(ImageMirror { axis: payload[0] & 0x01 }))
 }
