@@ -531,7 +531,7 @@ fn fs_mask(@builtin(sample_index) sid: u32, @builtin(sample_mask) in_mask: u32) 
     let body = fn_insts(&spv, idx.entry_points[0].1);
     let loaded_arr = body
         .iter()
-        .find_map(|(op, i)| (*op == OP_LOAD && i[3] == mask_in).then_some(i[2]))
+        .find_map(|(op, i)| (*op == OP_LOAD && i.len() >= 4 && i[3] == mask_in).then(|| i[2]))
         .expect("OpLoad on SampleMask input");
     assert!(
         body.iter().any(|(op, i)| *op == OP_COMPOSITE_EXTRACT && i.len() == 5 && i[3] == loaded_arr && i[4] == 0),
@@ -539,7 +539,7 @@ fn fs_mask(@builtin(sample_index) sid: u32, @builtin(sample_mask) in_mask: u32) 
     );
     let stored_arr = body
         .iter()
-        .find_map(|(op, i)| (*op == OP_STORE && i[1] == mask_out).then_some(i[2]))
+        .find_map(|(op, i)| (*op == OP_STORE && i.len() >= 3 && i[1] == mask_out).then(|| i[2]))
         .expect("OpStore on SampleMask output");
     assert!(
         body.iter().any(|(op, i)| *op == OP_COMPOSITE_CONSTRUCT && i.len() == 4 && i[2] == stored_arr),
@@ -627,5 +627,125 @@ struct CsIn { @builtin(num_workgroups) nwg: vec3<u32> }
         ("num_workgroups u32", "@compute @workgroup_size(1) fn cs(@builtin(num_workgroups) n: u32) { _ = n; }"),
     ] {
         compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
+    }
+}
+
+#[test]
+fn deep_helper_chain_4000_emits_workgroup_zero_init_and_barrier() {
+    use std::fmt::Write as _;
+
+    const DEPTH: usize = 4_000;
+    let mut src = format!(
+        "var<workgroup> wg_deep: u32;\n@compute @workgroup_size(1) fn main() {{ f{}(); }}\n",
+        DEPTH - 1
+    );
+    for i in (1..DEPTH).rev() {
+        writeln!(src, "fn f{i}() {{ f{}(); }}", i - 1).ok();
+    }
+    src.push_str("fn f0() { wg_deep = 1u; }\n");
+
+    let spv = compile_to_spv(
+        &src,
+        &SpvOptions { entry_point: Some("main".to_owned()), ..Default::default() },
+    )
+    .expect("4000-deep helper chain reaching var<workgroup> must compile");
+    let idx = SpvIndex::parse(&spv);
+    let wg_count = idx.vars.iter().filter(|&&(_, sc, _, _)| sc == SC_WORKGROUP).count();
+    assert_eq!(wg_count, 1, "reachable var<workgroup> at depth 4000 must be retained");
+    let main_ep = idx.entry_points.iter().find(|e| e.2 == "main").expect("main ep");
+    let li_count = main_ep
+        .3
+        .iter()
+        .copied()
+        .filter(|id| idx.builtins.get(id) == Some(&BI_LOCAL_INVOCATION_INDEX))
+        .count();
+    assert_eq!(li_count, 1, "main must synthesize LocalInvocationIndex at depth 4000");
+    assert!(
+        fn_insts(&spv, main_ep.1).iter().any(|(op, _)| *op == OP_CONTROL_BARRIER),
+        "main must emit workgroup zero-init barrier for depth-4000 helper chain"
+    );
+}
+
+#[test]
+fn ptr_call_args_evaluate_left_to_right_and_guard_subobject_aliasing() {
+    // Phase 1 evaluates all args left-to-right; phase 2 loads copy-in strictly after bump0().
+    let order_src = r#"
+var<private> g_arr: array<u32, 2>;
+fn bump0() -> u32 { g_arr[0u] = g_arr[0u] + 1u; return g_arr[0u]; }
+fn take(p: ptr<private, u32>, v: u32) { *p = *p + v; }
+@compute @workgroup_size(1)
+fn cs() { take(&g_arr[0u], bump0()); }
+"#;
+    let order_spv = compile_to_spv(order_src, &SpvOptions::default()).expect("order test compile");
+    let order_idx = SpvIndex::parse(&order_spv);
+    let body = fn_insts(&order_spv, order_idx.entry_points[0].1);
+    let (ac_pos, ac_id) = body
+        .iter()
+        .enumerate()
+        .find_map(|(pos, (op, i))| (*op == OP_ACCESS_CHAIN && i.len() >= 4).then(|| (pos, i[2])))
+        .expect("OpAccessChain for &g_arr[0u]");
+    let calls: Vec<usize> = body
+        .iter()
+        .enumerate()
+        .filter_map(|(pos, (op, _))| (*op == OP_FUNCTION_CALL).then_some(pos))
+        .collect();
+    assert_eq!(calls.len(), 2, "expected bump0() then take()");
+    let copy_in_pos = body
+        .iter()
+        .enumerate()
+        .find_map(|(pos, (op, i))| (*op == OP_LOAD && i.len() >= 4 && i[3] == ac_id).then_some(pos))
+        .expect("copy-in OpLoad from OpAccessChain");
+    assert!(
+        ac_pos < calls[0] && calls[0] < copy_in_pos && copy_in_pos < calls[1],
+        "expected access chain ({ac_pos}) < bump0 ({}) < copy-in load ({copy_in_pos}) < take ({})",
+        calls[0],
+        calls[1]
+    );
+    verify_spirv_with_spirv_val("ptr_call_two_phase_order", &order_spv);
+
+    // Identical static paths (including 0u vs 0i and aliases) share one scratch; disjoint get two.
+    let dedup_src = r#"
+struct S { x: u32, y: u32 }
+fn two(a: ptr<function, u32>, b: ptr<function, u32>) { *a = *a + 1u; *b = *b + 2u; }
+@compute @workgroup_size(1)
+fn cs(@builtin(local_invocation_index) i: u32) {
+    var s: S;
+    var arr: array<u32, 2>;
+    let ps = &s;
+    let qi = &arr[i];
+    two(&s.x, &s.x);
+    two(&arr[0u], &arr[0i]);
+    two(&ps.x, &s.x);
+    two(qi, qi);
+    two(&s.x, &s.y);
+}
+"#;
+    let dedup_spv = compile_to_spv(dedup_src, &SpvOptions::default()).expect("dedup test compile");
+    let dedup_idx = SpvIndex::parse(&dedup_spv);
+    let cs_calls: Vec<(u32, u32)> = fn_insts(&dedup_spv, dedup_idx.entry_points[0].1)
+        .iter()
+        .filter_map(|(op, i)| (*op == OP_FUNCTION_CALL && i.len() == 6).then(|| (i[4], i[5])))
+        .collect();
+    assert_eq!(cs_calls.len(), 5);
+    assert_eq!(cs_calls[0].0, cs_calls[0].1, "two(&s.x, &s.x) must share scratch");
+    assert_eq!(cs_calls[1].0, cs_calls[1].1, "two(&arr[0u], &arr[0i]) must share scratch");
+    assert_eq!(cs_calls[2].0, cs_calls[2].1, "two(&ps.x, &s.x) must share scratch");
+    assert_eq!(cs_calls[3].0, cs_calls[3].1, "two(qi, qi) must share scratch");
+    assert_ne!(cs_calls[4].0, cs_calls[4].1, "two(&s.x, &s.y) must use distinct scratch");
+    verify_spirv_with_spirv_val("ptr_call_subobject_dedup", &dedup_spv);
+
+    for (label, bad) in [
+        ("dyn same arr", "var<private> a: array<u32, 4>; fn two(x: ptr<private, u32>, y: ptr<private, u32>) {} @compute @workgroup_size(1) fn cs(@builtin(local_invocation_index) i: u32) { two(&a[i], &a[i]); }"),
+        ("dyn diff idx", "var<private> a: array<u32, 4>; fn two(x: ptr<private, u32>, y: ptr<private, u32>) {} @compute @workgroup_size(1) fn cs(@builtin(local_invocation_index) i: u32) { let j = i + 1u; two(&a[i], &a[j]); }"),
+        ("dyn and const", "fn two(x: ptr<function, u32>, y: ptr<function, u32>) {} @compute @workgroup_size(1) fn cs(@builtin(local_invocation_index) i: u32) { var a: array<u32, 4>; two(&a[i], &a[0u]); }"),
+        ("nested prefix", "struct I { x: u32 } struct O { i: I } fn f(a: ptr<function, I>, b: ptr<function, u32>) {} @compute @workgroup_size(1) fn cs() { var o: O; f(&o.i, &o.i.x); }"),
+        ("whole and field", "struct S { x: u32 } fn f(a: ptr<function, S>, b: ptr<function, u32>) {} @compute @workgroup_size(1) fn cs() { var s: S; f(&s, &s.x); }"),
+        ("field and whole", "struct S { x: u32 } fn f(a: ptr<function, u32>, b: ptr<function, S>) {} @compute @workgroup_size(1) fn cs() { var s: S; f(&s.x, &s); }"),
+    ] {
+        let err = compile_to_spv(bad, &SpvOptions::default()).expect_err(label);
+        assert!(
+            err.message.contains("potentially aliasing pointer arguments"),
+            "{label}: {err}"
+        );
     }
 }

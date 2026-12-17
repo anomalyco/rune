@@ -160,18 +160,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         // User-defined helper function call (checked before builtins to match `check/body.rs`)
         if let Some((fn_id, ret_ty, param_tys)) = self.b.helper_fns.get(callee).cloned() {
             let mut arg_ids = Vec::with_capacity(args.len());
-            let mut copy_backs = Vec::new();
-            for (a, pt) in args.iter().zip(&param_tys) {
+            let mut ptr_args = Vec::new();
+            for (idx, (a, pt)) in args.iter().zip(&param_tys).enumerate() {
                 if is_handle_type(pt) {
                     arg_ids.push(self.emit_handle_ptr(a)?);
                 } else if let Type::Ptr { space, inner, .. } = pt {
-                    arg_ids.push(self.emit_ptr_call_arg(a, *space, inner, &mut copy_backs)?);
+                    let pending = self.prepare_ptr_call_arg(idx, a, *space, inner)?;
+                    arg_ids.push(pending.ptr_id);
+                    ptr_args.push(pending);
                 } else {
                     let hint = (!is_float(pt) || accepts_f32_hint(a)).then_some(pt);
                     let v = self.emit_expr(a, hint)?;
                     arg_ids.push(self.coerce(v, pt)?.id);
                 }
             }
+            let copy_backs = self.copy_in_ptr_call_args(&ptr_args, &mut arg_ids)?;
             let rty_id = self.b.intern_type(self.b.spv_type_for(&ret_ty, false)?)?;
             let id = self.b.alloc_id();
             let mut w = Vec::with_capacity(3 + arg_ids.len());

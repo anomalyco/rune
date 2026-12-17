@@ -25,12 +25,34 @@ use crate::wgsl::{WgslError, WgslStage};
 
 const MAX_WALK_DEPTH: usize = 256;
 
+const ALIAS_PTR_ERR: &str = "SPIR-V: potentially aliasing pointer arguments share the same root variable";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainStep { Const(u32), Dyn }
+
+#[derive(Clone, Default)]
+struct AccessPath { root: u32, steps: Vec<ChainStep> }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathRel { Disjoint, Same, Overlap }
+
+/// Phase-1 evaluated pointer argument awaiting phase-2 copy-in before `OpFunctionCall`.
+pub(super) struct PendingPtrArg {
+    arg_idx: usize,
+    pub(super) ptr_id: u32,
+    sc: u32,
+    is_mem_obj: bool,
+    ty: Type,
+    spv_ty: SpvType,
+}
+
 /// Deferred copy-out record for a sub-object `Function` or `Private` pointer call argument.
 pub(super) struct PtrCopyBack {
     orig_ptr: u32,
     tmp_ptr: u32,
     sc: u32,
     ty: Type,
+    path: AccessPath,
 }
 
 /// Resolves `ptr<space, T[, access]>` using `resolve_inner` for the pointee type.
@@ -156,163 +178,134 @@ fn type_contains_atomic<'a>(module: &'a ValidatedModule, ty: &'a Type) -> Result
     Ok(false)
 }
 
-/// Returns `(reachable_fns, reachable_globals)` statically reachable from `entry_name`,
-/// honoring lexical shadowing across parameters, blocks, loops, and switch cases.
-pub(super) fn collect_reachable<'a>(
-    module: &'a ValidatedModule,
-    entry_name: &str,
-) -> (HashSet<&'a str>, HashSet<&'a str>) {
-    let mut walker = ReachWalker {
-        helpers: module
-            .ast
-            .functions
-            .iter()
-            .filter(|f| entry_stage(&f.attrs).is_none())
-            .map(|f| (f.name.as_str(), f))
-            .collect(),
-        globals: module.globals().iter().map(|g| g.name.as_str()).collect(),
-        visited_fns: HashSet::new(),
-        reachable_globals: HashSet::new(),
-    };
-    if let Some(ep) = module
-        .ast
-        .functions
-        .iter()
-        .find(|f| f.name == entry_name && entry_stage(&f.attrs).is_some())
-    {
-        walker.visit_fn(ep, 0);
-    }
-    (walker.visited_fns, walker.reachable_globals)
+enum ReachWork<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+    Bind(&'a str),
+    PushScope,
+    PopScope,
 }
 
-struct ReachWalker<'a> {
-    helpers: HashMap<&'a str, &'a FnDecl>,
-    globals: HashSet<&'a str>,
-    visited_fns: HashSet<&'a str>,
-    reachable_globals: HashSet<&'a str>,
+fn push_scoped_block<'a>(work: &mut Vec<ReachWork<'a>>, stmts: &'a [Stmt]) {
+    work.push(ReachWork::PopScope);
+    work.extend(stmts.iter().rev().map(ReachWork::Stmt));
+    work.push(ReachWork::PushScope);
 }
 
 fn is_shadowed(scopes: &[HashSet<&str>], name: &str) -> bool {
     scopes.iter().rev().any(|s| s.contains(name))
 }
 
-impl<'a> ReachWalker<'a> {
-    fn visit_fn(&mut self, decl: &'a FnDecl, depth: usize) {
-        if depth > MAX_WALK_DEPTH || !self.visited_fns.insert(decl.name.as_str()) {
-            return;
+/// Returns `(reachable_fns, reachable_globals)` statically reachable from `entry_name`,
+/// traversing helper calls, statements, and expressions iteratively (no depth cap) while
+/// honoring lexical shadowing across parameters, blocks, loops, and switch cases.
+pub(super) fn collect_reachable<'a>(
+    module: &'a ValidatedModule,
+    entry_name: &str,
+) -> (HashSet<&'a str>, HashSet<&'a str>) {
+    let helpers: HashMap<&'a str, &'a FnDecl> = module.ast.functions.iter()
+        .filter(|f| entry_stage(&f.attrs).is_none()).map(|f| (f.name.as_str(), f)).collect();
+    let globals: HashSet<&'a str> = module.globals().iter().map(|g| g.name.as_str()).collect();
+    let (mut visited_fns, mut reachable_globals) = (HashSet::new(), HashSet::new());
+    let mut fn_worklist: Vec<&'a FnDecl> = module.ast.functions.iter()
+        .filter(|f| f.name == entry_name && entry_stage(&f.attrs).is_some()).collect();
+    let mut scopes: Vec<HashSet<&'a str>> = Vec::new();
+    let mut work: Vec<ReachWork<'a>> = Vec::new();
+    while let Some(decl) = fn_worklist.pop() {
+        if !visited_fns.insert(decl.name.as_str()) {
+            continue;
         }
-        let params: HashSet<&'a str> = decl.params.iter().map(|p| p.name.as_str()).collect();
-        let mut scopes = vec![params];
-        self.visit_block(&decl.body, &mut scopes, depth + 1);
-    }
-
-    fn visit_block(&mut self, stmts: &'a [Stmt], scopes: &mut Vec<HashSet<&'a str>>, depth: usize) {
-        if depth > MAX_WALK_DEPTH {
-            return;
-        }
+        scopes.clear();
+        scopes.push(decl.params.iter().map(|p| p.name.as_str()).collect());
         scopes.push(HashSet::new());
-        for s in stmts {
-            self.visit_stmt(s, scopes, depth + 1);
-        }
-        scopes.pop();
-    }
-
-    fn visit_stmt(&mut self, stmt: &'a Stmt, scopes: &mut Vec<HashSet<&'a str>>, depth: usize) {
-        if depth > MAX_WALK_DEPTH {
-            return;
-        }
-        match stmt {
-            Stmt::Block(stmts) => self.visit_block(stmts, scopes, depth + 1),
-            Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
-                self.visit_expr(init, scopes, depth + 1);
-                if let Some(top) = scopes.last_mut() {
-                    top.insert(name.as_str());
-                }
-            }
-            Stmt::Var { name, init, .. } => {
-                if let Some(e) = init {
-                    self.visit_expr(e, scopes, depth + 1);
-                }
-                if let Some(top) = scopes.last_mut() {
-                    top.insert(name.as_str());
-                }
-            }
-            Stmt::Assign { lhs, rhs, .. } => {
-                self.visit_expr(lhs, scopes, depth + 1);
-                self.visit_expr(rhs, scopes, depth + 1);
-            }
-            Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => {
-                self.visit_expr(rhs, scopes, depth + 1);
-            }
-            Stmt::IncrDecr { lhs, .. } => self.visit_expr(lhs, scopes, depth + 1),
-            Stmt::Return { value: Some(e), .. } => self.visit_expr(e, scopes, depth + 1),
-            Stmt::If { cond, then_body, else_body, .. } => {
-                self.visit_expr(cond, scopes, depth + 1);
-                self.visit_block(then_body, scopes, depth + 1);
-                if let Some(eb) = else_body {
-                    self.visit_block(eb, scopes, depth + 1);
-                }
-            }
-            Stmt::For { init, cond, update, body, .. } => {
-                scopes.push(HashSet::new());
-                if let Some(i) = init { self.visit_stmt(i, scopes, depth + 1); }
-                if let Some(c) = cond { self.visit_expr(c, scopes, depth + 1); }
-                self.visit_block(body, scopes, depth + 1);
-                if let Some(u) = update { self.visit_stmt(u, scopes, depth + 1); }
-                scopes.pop();
-            }
-            Stmt::While { cond, body, .. } => {
-                self.visit_expr(cond, scopes, depth + 1);
-                self.visit_block(body, scopes, depth + 1);
-            }
-            Stmt::Loop { body, continuing, .. } => {
-                scopes.push(HashSet::new());
-                for s in body { self.visit_stmt(s, scopes, depth + 1); }
-                if let Some(cont) = continuing { self.visit_block(cont, scopes, depth + 1); }
-                scopes.pop();
-            }
-            Stmt::Switch { selector, cases, .. } => {
-                self.visit_expr(selector, scopes, depth + 1);
-                for case in cases {
-                    for sel in &case.selectors { self.visit_expr(sel, scopes, depth + 1); }
-                    self.visit_block(&case.body, scopes, depth + 1);
-                }
-            }
-            Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &'a Expr, scopes: &[HashSet<&'a str>], depth: usize) {
-        if depth > MAX_WALK_DEPTH {
-            return;
-        }
-        match expr {
-            Expr::Lit(_) => {}
-            Expr::Ident(name) => {
-                if !is_shadowed(scopes, name) && self.globals.contains(name.as_str()) {
-                    self.reachable_globals.insert(name.as_str());
-                }
-            }
-            Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
-                self.visit_expr(expr, scopes, depth + 1);
-            }
-            Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
-                self.visit_expr(left, scopes, depth + 1);
-                self.visit_expr(right, scopes, depth + 1);
-            }
-            Expr::Call { callee, template_args, args } => {
-                for ta in template_args {
-                    if let TemplateArg::Expr(e) = ta { self.visit_expr(e, scopes, depth + 1); }
-                }
-                for arg in args { self.visit_expr(arg, scopes, depth + 1); }
-                if !is_shadowed(scopes, callee)
-                    && let Some(&target) = self.helpers.get(callee.as_str())
-                {
-                    self.visit_fn(target, depth + 1);
-                }
+        work.extend(decl.body.iter().rev().map(ReachWork::Stmt));
+        while let Some(item) = work.pop() {
+            match item {
+                ReachWork::PushScope => scopes.push(HashSet::new()),
+                ReachWork::PopScope => { scopes.pop(); }
+                ReachWork::Bind(name) => { if let Some(top) = scopes.last_mut() { top.insert(name); } }
+                ReachWork::Stmt(stmt) => match stmt {
+                    Stmt::Block(stmts) => push_scoped_block(&mut work, stmts),
+                    Stmt::Let { name, init, .. } | Stmt::Const { name, init, .. } => {
+                        work.push(ReachWork::Bind(name.as_str()));
+                        work.push(ReachWork::Expr(init));
+                    }
+                    Stmt::Var { name, init, .. } => {
+                        work.push(ReachWork::Bind(name.as_str()));
+                        if let Some(e) = init { work.push(ReachWork::Expr(e)); }
+                    }
+                    Stmt::Assign { lhs, rhs, .. } => {
+                        work.push(ReachWork::Expr(rhs));
+                        work.push(ReachWork::Expr(lhs));
+                    }
+                    Stmt::PhonyAssign { rhs, .. } | Stmt::Expr(rhs) => {
+                        work.push(ReachWork::Expr(rhs));
+                    }
+                    Stmt::IncrDecr { lhs, .. } => work.push(ReachWork::Expr(lhs)),
+                    Stmt::Return { value: Some(e), .. } => work.push(ReachWork::Expr(e)),
+                    Stmt::If { cond, then_body, else_body, .. } => {
+                        if let Some(eb) = else_body { push_scoped_block(&mut work, eb); }
+                        push_scoped_block(&mut work, then_body);
+                        work.push(ReachWork::Expr(cond));
+                    }
+                    Stmt::For { init, cond, update, body, .. } => {
+                        work.push(ReachWork::PopScope);
+                        if let Some(u) = update { work.push(ReachWork::Stmt(u)); }
+                        push_scoped_block(&mut work, body);
+                        if let Some(c) = cond { work.push(ReachWork::Expr(c)); }
+                        if let Some(i) = init { work.push(ReachWork::Stmt(i)); }
+                        work.push(ReachWork::PushScope);
+                    }
+                    Stmt::While { cond, body, .. } => {
+                        push_scoped_block(&mut work, body);
+                        work.push(ReachWork::Expr(cond));
+                    }
+                    Stmt::Loop { body, continuing, .. } => {
+                        work.push(ReachWork::PopScope);
+                        if let Some(cont) = continuing { push_scoped_block(&mut work, cont); }
+                        work.extend(body.iter().rev().map(ReachWork::Stmt));
+                        work.push(ReachWork::PushScope);
+                    }
+                    Stmt::Switch { selector, cases, .. } => {
+                        for case in cases.iter().rev() {
+                            push_scoped_block(&mut work, &case.body);
+                            work.extend(case.selectors.iter().rev().map(ReachWork::Expr));
+                        }
+                        work.push(ReachWork::Expr(selector));
+                    }
+                    Stmt::Return { value: None, .. } | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Discard(_) => {}
+                },
+                ReachWork::Expr(expr) => match expr {
+                    Expr::Lit(_) => {}
+                    Expr::Ident(name) => {
+                        if !is_shadowed(&scopes, name) && globals.contains(name.as_str()) {
+                            reachable_globals.insert(name.as_str());
+                        }
+                    }
+                    Expr::Unary { expr, .. } | Expr::Member { base: expr, .. } => {
+                        work.push(ReachWork::Expr(expr));
+                    }
+                    Expr::Binary { left, right, .. } | Expr::Index { base: left, index: right } => {
+                        work.push(ReachWork::Expr(right));
+                        work.push(ReachWork::Expr(left));
+                    }
+                    Expr::Call { callee, template_args, args } => {
+                        if !is_shadowed(&scopes, callee)
+                            && let Some(&target) = helpers.get(callee.as_str())
+                            && !visited_fns.contains(target.name.as_str())
+                        {
+                            fn_worklist.push(target);
+                        }
+                        work.extend(args.iter().rev().map(ReachWork::Expr));
+                        for ta in template_args.iter().rev() {
+                            if let TemplateArg::Expr(e) = ta { work.push(ReachWork::Expr(e)); }
+                        }
+                    }
+                },
             }
         }
     }
+    (visited_fns, reachable_globals)
 }
 
 /// Collects reachable `var<workgroup>` globals for `f` and ensures a loaded `LocalInvocationIndex`
@@ -594,13 +587,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         Ok((ptr_id, sc, scalar))
     }
 
-    pub(super) fn emit_ptr_call_arg(
+    /// Phase 1: evaluates `expr` to a pointer SSA ID without allocating or loading scratch storage.
+    pub(super) fn prepare_ptr_call_arg(
         &mut self,
+        arg_idx: usize,
         expr: &Expr,
         space: AddressSpace,
         inner: &Type,
-        copy_backs: &mut Vec<PtrCopyBack>,
-    ) -> Result<u32, WgslError> {
+    ) -> Result<PendingPtrArg, WgslError> {
         let expected_sc = ptr_param_storage_class(space)?;
         let Some((ptr_id, got_sc, got_ty, is_mem_obj)) = self.emit_ptr_expr(expr)? else {
             return Err(WgslError::msg("SPIR-V: expected pointer argument"));
@@ -617,48 +611,129 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 "SPIR-V: pointer argument type mismatch: expected {inner:?}, got {got_ty:?}"
             )));
         }
-        if is_mem_obj {
-            return Ok(ptr_id);
-        }
-        if expected_sc == SC_WORKGROUP {
+        if !is_mem_obj && expected_sc == SC_WORKGROUP {
             return Err(WgslError::msg(
                 "SPIR-V: sub-object ptr<workgroup, ...> call argument requires whole workgroup variable",
             ));
         }
-        if type_contains_atomic(self.b.module, inner)? {
+        if !is_mem_obj && type_contains_atomic(self.b.module, inner)? {
             return Err(WgslError::msg(
                 "SPIR-V: cannot copy-in/copy-out sub-object pointer containing atomic",
             ));
         }
-        if let Some(existing) =
-            copy_backs.iter().find(|cb| cb.orig_ptr == ptr_id && cb.sc == expected_sc)
-        {
-            return Ok(existing.tmp_ptr);
-        }
-        let ptr_ty = self.b.intern_type(SpvType::Ptr(expected_sc, Box::new(expected_spv)))?;
-        let tmp_ptr = self.b.alloc_id();
-        let target_buf =
-            if expected_sc == SC_FUNCTION { &mut self.vars } else { &mut self.b.types_consts };
-        push_inst(target_buf, OP_VARIABLE, &[ptr_ty, tmp_ptr, expected_sc]);
-        let init = self.load_from_ptr(ptr_id, inner, expected_sc)?;
-        push_inst(&mut self.body, OP_STORE, &[tmp_ptr, init.id]);
-        copy_backs.push(PtrCopyBack {
-            orig_ptr: ptr_id,
-            tmp_ptr,
-            sc: expected_sc,
-            ty: inner.clone(),
-        });
-        Ok(tmp_ptr)
+        Ok(PendingPtrArg { arg_idx, ptr_id, sc: expected_sc, is_mem_obj, ty: inner.clone(), spv_ty: expected_spv })
     }
 
-    pub(super) fn flush_ptr_copy_backs(
+    /// Phase 2: emits copy-in scratch `OpVariable`s for sub-object `Function`/`Private` arguments
+    /// right before `OpFunctionCall`, sharing scratch for identical static paths and rejecting
+    /// potentially overlapping sub-object pointer arguments on the same root variable.
+    pub(super) fn copy_in_ptr_call_args(
         &mut self,
-        copy_backs: &[PtrCopyBack],
-    ) -> Result<(), WgslError> {
+        ptr_args: &[PendingPtrArg],
+        arg_ids: &mut [u32],
+    ) -> Result<Vec<PtrCopyBack>, WgslError> {
+        if ptr_args.iter().all(|p| p.is_mem_obj) { return Ok(Vec::new()); }
+        let paths = (ptr_args.len() >= 2).then(|| {
+            let ac_map = build_access_chain_map(&self.body);
+            ptr_args.iter().map(|p| trace_access_path(self.b, &ac_map, p.ptr_id)).collect::<Vec<_>>()
+        });
+        if let Some(paths) = &paths
+            && ptr_args.iter().enumerate().any(|(i, a)| {
+                !a.is_mem_obj && ptr_args.iter().enumerate().any(|(j, b)| {
+                    b.is_mem_obj && a.sc == b.sc && path_rel(&paths[i], &paths[j]) != PathRel::Disjoint
+                })
+            })
+        {
+            return Err(WgslError::msg(ALIAS_PTR_ERR));
+        }
+        let mut copy_backs: Vec<PtrCopyBack> = Vec::new();
+        for (i, arg) in ptr_args.iter().enumerate() {
+            if arg.is_mem_obj { continue; }
+            if let Some(cb) = copy_backs.iter().find(|cb| cb.sc == arg.sc && cb.orig_ptr == arg.ptr_id) {
+                arg_ids[arg.arg_idx] = cb.tmp_ptr;
+                continue;
+            }
+            if let Some(paths) = &paths
+                && let Some(tmp_ptr) = find_or_reject_alias(&copy_backs, arg.sc, &paths[i])?
+            {
+                arg_ids[arg.arg_idx] = tmp_ptr;
+                continue;
+            }
+            let ptr_ty = self.b.intern_type(SpvType::Ptr(arg.sc, Box::new(arg.spv_ty.clone())))?;
+            let tmp_ptr = self.b.alloc_id();
+            let buf = if arg.sc == SC_FUNCTION { &mut self.vars } else { &mut self.b.types_consts };
+            push_inst(buf, OP_VARIABLE, &[ptr_ty, tmp_ptr, arg.sc]);
+            let init = self.load_from_ptr(arg.ptr_id, &arg.ty, arg.sc)?;
+            push_inst(&mut self.body, OP_STORE, &[tmp_ptr, init.id]);
+            arg_ids[arg.arg_idx] = tmp_ptr;
+            let path = paths.as_ref().map_or_else(AccessPath::default, |ps| ps[i].clone());
+            copy_backs.push(PtrCopyBack { orig_ptr: arg.ptr_id, tmp_ptr, sc: arg.sc, ty: arg.ty.clone(), path });
+        }
+        Ok(copy_backs)
+    }
+
+    pub(super) fn flush_ptr_copy_backs(&mut self, copy_backs: &[PtrCopyBack]) -> Result<(), WgslError> {
         for cb in copy_backs {
             let updated = self.load_from_ptr(cb.tmp_ptr, &cb.ty, cb.sc)?;
             push_inst(&mut self.body, OP_STORE, &[cb.orig_ptr, updated.id]);
         }
         Ok(())
     }
+}
+
+fn find_or_reject_alias(cbs: &[PtrCopyBack], sc: u32, path: &AccessPath) -> Result<Option<u32>, WgslError> {
+    for cb in cbs.iter().filter(|cb| cb.sc == sc) {
+        match path_rel(&cb.path, path) {
+            PathRel::Same => return Ok(Some(cb.tmp_ptr)),
+            PathRel::Overlap => return Err(WgslError::msg(ALIAS_PTR_ERR)),
+            PathRel::Disjoint => {}
+        }
+    }
+    Ok(None)
+}
+
+fn build_access_chain_map(body: &[u32]) -> HashMap<u32, (u32, &[u32])> {
+    let (mut map, mut idx) = (HashMap::new(), 0usize);
+    while idx < body.len() {
+        let (wc, op) = ((body[idx] >> 16) as usize, (body[idx] & 0xffff) as u16);
+        if wc == 0 || idx + wc > body.len() { break; }
+        if op == OP_ACCESS_CHAIN && wc >= 4 {
+            map.insert(body[idx + 2], (body[idx + 3], &body[idx + 4..idx + wc]));
+        }
+        idx += wc;
+    }
+    map
+}
+
+fn const_index_val(b: &SpvBuilder<'_>, id: u32) -> Option<u32> {
+    if let Some((&v, _)) = b.const_u32.iter().find(|&(_, &cid)| cid == id) {
+        return Some(v);
+    }
+    b.const_i32.iter().find(|&(_, &cid)| cid == id).and_then(|(&v, _)| u32::try_from(v).ok())
+}
+
+fn trace_access_path(b: &SpvBuilder<'_>, ac_map: &HashMap<u32, (u32, &[u32])>, ptr_id: u32) -> AccessPath {
+    let (mut rev_chunks, mut seen, mut cur) = (Vec::new(), HashSet::new(), ptr_id);
+    while seen.insert(cur) && let Some(&(base, idxs)) = ac_map.get(&cur) {
+        rev_chunks.push(idxs);
+        cur = base;
+    }
+    let steps = rev_chunks.into_iter().rev().flatten()
+        .map(|&id| const_index_val(b, id).map_or(ChainStep::Dyn, ChainStep::Const)).collect();
+    AccessPath { root: cur, steps }
+}
+
+fn path_rel(a: &AccessPath, b: &AccessPath) -> PathRel {
+    if a.root != b.root {
+        return PathRel::Disjoint;
+    }
+    let mut all_const_eq = a.steps.len() == b.steps.len();
+    for (&sa, &sb) in a.steps.iter().zip(&b.steps) {
+        match (sa, sb) {
+            (ChainStep::Const(x), ChainStep::Const(y)) if x != y => return PathRel::Disjoint,
+            (ChainStep::Const(_), ChainStep::Const(_)) => {}
+            _ => all_const_eq = false,
+        }
+    }
+    if all_const_eq { PathRel::Same } else { PathRel::Overlap }
 }
