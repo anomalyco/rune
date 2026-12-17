@@ -328,9 +328,9 @@ fn check_spv(
             ("motion_blur", short(&format!("{}\n{}", wgsl.clip, precompiled_check::extract_const(&mb_rs, "WGSL")))),
             ("rune-gpu/mipmap", short(precompiled_check::extract_const(&mipmap_rs, "DOWNSAMPLE_WGSL"))),
         ];
-        if fx_root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file() {
-            let hdr_rs = read_lf_rel(fx_root, "../rune/src/tooling/headless/hdr_encode.rs", on_path);
-            let vd_rs = read_lf_rel(fx_root, "../rune/src/tooling/virtual_desktop/composite.rs", on_path);
+        if fx_root.join("../rune-devtools/src/tooling/headless/hdr_encode.rs").is_file() {
+            let hdr_rs = read_lf_rel(fx_root, "../rune-devtools/src/tooling/headless/hdr_encode.rs", on_path);
+            let vd_rs = read_lf_rel(fx_root, "../rune-devtools/src/tooling/virtual_desktop/composite.rs", on_path);
             expected_effects.push(("rune/hdr_encode", short(precompiled_check::extract_const(&hdr_rs, "WGSL"))));
             expected_effects.push(("rune/virtual_desktop_composite", short(precompiled_check::extract_const(&vd_rs, "SHADER"))));
         }

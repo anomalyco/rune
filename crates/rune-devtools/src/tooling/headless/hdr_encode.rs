@@ -93,7 +93,8 @@ impl HdrEncodeUniforms {
 
 /// Self-contained WGSL fullscreen pass converting extended linear sRGB (`Rgba16Float`) to
 /// ITU-R BT.2020 PQ (SMPTE ST 2084) or HLG (ARIB STD-B67 / ITU-R BT.2100).
-#[doc(hidden)] pub const WGSL: &str = r#"
+#[doc(hidden)]
+pub const WGSL: &str = r#"
 struct HdrEncodeUniforms {
     params: vec4<f32>,
     flags: vec4<u32>,

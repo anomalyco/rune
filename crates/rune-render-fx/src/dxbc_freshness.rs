@@ -230,9 +230,9 @@ pub(crate) fn check_all_dxbc_keys(
             ("mipmap", precompiled_check::extract_const(&mip_rs, "DOWNSAMPLE_WGSL"), &[]),
         ];
         let (hdr_rs, vd_rs);
-        if root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file() {
-            hdr_rs = read_lf_rel(root, "../rune/src/tooling/headless/hdr_encode.rs", on_path);
-            vd_rs = read_lf_rel(root, "../rune/src/tooling/virtual_desktop/composite.rs", on_path);
+        if root.join("../rune-devtools/src/tooling/headless/hdr_encode.rs").is_file() {
+            hdr_rs = read_lf_rel(root, "../rune-devtools/src/tooling/headless/hdr_encode.rs", on_path);
+            vd_rs = read_lf_rel(root, "../rune-devtools/src/tooling/virtual_desktop/composite.rs", on_path);
             eff_srcs.push(("hdr_encode", precompiled_check::extract_const(&hdr_rs, "WGSL"), &[]));
             eff_srcs.push(("virtual_desktop", precompiled_check::extract_const(&vd_rs, "SHADER"), &[]));
         }
@@ -308,7 +308,7 @@ pub(crate) fn check_all_dxbc_keys(
         checked += check_source_entries("rune-media-av", &grade_keys, &grade_refs, report);
     }
 
-    if root.join("../rune/src/tooling/headless/hdr_encode.rs").is_file()
+    if root.join("../rune-devtools/src/tooling/headless/hdr_encode.rs").is_file()
         && root.join("../rune-fx").is_dir()
         && root.join("../rune-light").is_dir()
         && root.join("../rune-media-surface").is_dir()

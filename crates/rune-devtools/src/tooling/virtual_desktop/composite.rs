@@ -48,7 +48,8 @@ const _: () = {
     assert!(offset_of!(Uniform, _unused) == 60);
 };
 
-#[doc(hidden)] pub const SHADER: &str = r#"
+#[doc(hidden)]
+pub const SHADER: &str = r#"
 struct W {
     origin: vec2<f32>,
     size: vec2<f32>,
