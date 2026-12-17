@@ -97,8 +97,13 @@ fn several_in_a_line_and_around_emphasis_and_links() {
     assert_eq!(maths("*$a$* and **b $c$**"), ["$a$", "$c$"]);
     assert_eq!(para("$a$ **b**").text, "$a$ b");
     assert_eq!(maths("[$x$](https://a.b)"), ["$x$"]);
-    // Never across an emphasis's edge.
-    assert!(maths("*x $a* b$").is_empty());
+    // Inline math is opaque to emphasis delimiters (matching OpenCode/GFM/KaTeX and code spans),
+    // but still never crosses a link's edge.
+    assert_eq!(maths("*x $a* b$"), ["$a* b$"]);
+    let cross_emph = para("*x $a* b$");
+    assert_eq!(cross_emph.text, "*x $a* b$");
+    assert!(!cross_emph.spans.iter().any(|&(_, _, st)| st == Style::Em));
+    assert!(maths("[a $x](https://a.b) and [y$ b](https://c.d)").is_empty());
     // Emphasis markers inside math are TeX.
     assert_eq!(maths("$a*b*c$ d"), ["$a*b*c$"]);
     assert_eq!(para("$a*b*c$ d").text, "$a*b*c$ d");
@@ -749,4 +754,76 @@ fn math_allow_suffix_cache_keys_and_dialect_search_stay_isolated() {
         let entry = c.peek(final_src, opt_in).expect("opt-in stream entry cached");
         assert_eq!(maths_in(&entry.doc.0), ["$(2+1)$"]);
     });
+}
+
+#[test]
+fn inline_math_is_opaque_to_emphasis_strong_and_strikethrough() {
+    for (src, expected) in [
+        ("$a^*$ and $b^*$", vec!["$a^*$", "$b^*$"]),
+        (r"$\dot{x}_i$ and $u_{nj}$", vec![r"$\dot{x}_i$", "$u_{nj}$"]),
+        (r"see \(a^*\) and \(b^*\)", vec![r"\(a^*\)", r"\(b^*\)"]),
+        ("$$a^*$$ and $$b^*$$", vec!["$$a^*$$", "$$b^*$$"]),
+        ("$a^*$ and $b^*$ and $c^*$", vec!["$a^*$", "$b^*$", "$c^*$"]),
+        ("$a~~b$ and $c~~d$", vec!["$a~~b$", "$c~~d$"]),
+    ] {
+        assert_eq!(maths(src), expected, "{src:?}");
+        let p = para(src);
+        assert_eq!(p.text, src, "{src:?}");
+        assert!(
+            !p.spans.iter().any(|&(_, _, st)| matches!(st, Style::Em | Style::Strong | Style::Strike)),
+            "{src:?}: {:?}",
+            p.spans
+        );
+    }
+
+    // Surrounding emphasis and strikethrough stay intact when TeX delimiters sit inside math.
+    let wrapped = para("*$a^*$*");
+    assert_eq!(maths("*$a^*$*"), ["$a^*$"]);
+    assert_eq!(wrapped.text, "$a^*$");
+    assert!(wrapped.spans.iter().any(|&(_, _, st)| st == Style::Em), "{:?}", wrapped.spans);
+
+    let wrapped_pair = para("*$a^*$ and $b^*$*");
+    assert_eq!(maths("*$a^*$ and $b^*$*"), ["$a^*$", "$b^*$"]);
+    assert_eq!(wrapped_pair.text, "$a^*$ and $b^*$");
+    assert!(
+        wrapped_pair.spans.iter().any(|&(a, b, st)| st == Style::Em && a == 0 && b as usize == wrapped_pair.text.len()),
+        "{:?}",
+        wrapped_pair.spans
+    );
+
+    let struck = para("~~$a~b$~~");
+    assert_eq!(maths("~~$a~b$~~"), ["$a~b$"]);
+    assert_eq!(struck.text, "$a~b$");
+    assert!(struck.spans.iter().any(|&(_, _, st)| st == Style::Strike), "{:?}", struck.spans);
+
+    // Masking all kept spans when triggered prevents a third span from stealing later emphasis.
+    let third = para("$a^*$ and $b^*$ and $c^*$ *d*");
+    assert_eq!(maths("$a^*$ and $b^*$ and $c^*$ *d*"), ["$a^*$", "$b^*$", "$c^*$"]);
+    assert_eq!(third.text, "$a^*$ and $b^*$ and $c^*$ d");
+    assert!(
+        third.spans.iter().any(|&(a, b, st)| st == Style::Em && &third.text[a as usize..b as usize] == "d"),
+        "{:?}",
+        third.spans
+    );
+
+    // Multi-byte UTF-8 inside masked math preserves exact source text and SpanMap byte offsets.
+    let utf8 = "$α^*$ and $β^*$";
+    assert_eq!(maths(utf8), ["$α^*$", "$β^*$"]);
+    let p_utf8 = para(utf8);
+    assert_eq!(p_utf8.text, utf8);
+    assert!(!p_utf8.spans.iter().any(|&(_, _, st)| st == Style::Em));
+    let (_, _, _, _, _, maps) = parse_doc(utf8, true);
+    let BlockMap::Inline(m) = &maps[0] else { panic!("{maps:?}") };
+    let second = utf8.find("$β").unwrap();
+    assert!(m.0.iter().any(|e| e.src().contains(&second) && e.out().contains(&second)), "{m:?}");
+
+    // Normal emphasis outside math remains unaffected.
+    let normal = para("$a$ *b* $c$");
+    assert_eq!(maths("$a$ *b* $c$"), ["$a$", "$c$"]);
+    assert_eq!(normal.text, "$a$ b $c$");
+    assert!(
+        normal.spans.iter().any(|&(a, b, st)| st == Style::Em && &normal.text[a as usize..b as usize] == "b"),
+        "{:?}",
+        normal.spans
+    );
 }

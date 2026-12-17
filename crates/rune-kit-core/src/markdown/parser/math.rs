@@ -9,8 +9,10 @@
 //! found first and masked in-place (exact byte length preserved) before rune-markdown parses the
 //! document, so TeX lines like `=`, `---`, `- x`, or `> 0` cannot split an equation into Setext
 //! headings, lists, or quotes. A second pass over the masked parse finds single-line `$$…$$`
-//! paragraphs and inline math runs (less code spans, raw HTML, and autolinks, and never across an
-//! emphasis or link's edge). The walk then hands [`Math::claim`] each event before its own
+//! paragraphs and inline math runs (less code spans, raw HTML, and autolinks, and never across a
+//! link or image's edge). Inline math is opaque to emphasis, strong, and strikethrough delimiters:
+//! when any span crosses one, kept inline spans are masked in-place in `parse_src` (exact byte
+//! length preserved) before the final walk, which hands [`Math::claim`] each event before its own
 //! handling.
 
 mod display;
@@ -76,8 +78,12 @@ impl Math {
                     found.opaque.push(r.clone());
                     true
                 }
-                Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. }) => {
-                    found.elements.push(r.clone());
+                Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
+                    found.emph.push(r.clone());
+                    true
+                }
+                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                    found.links.push(r.clone());
                     true
                 }
                 Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image) => true,
@@ -107,7 +113,7 @@ impl Math {
             }
         }
         found.end_run();
-        let Found { runs, opaque, elements, blocks: single_blocks, .. } = found;
+        let Found { runs, opaque, links, emph, blocks: single_blocks, .. } = found;
         let mut spans = Vec::new();
         for run in runs {
             if !single_blocks.iter().any(|b| b.opener.start <= run.start && run.end <= b.opener.end) {
@@ -115,10 +121,23 @@ impl Math {
             }
         }
         blocks.extend(single_blocks);
-        // Never across an emphasis or link's edge: only around one, or inside one.
+        // Never across a link or image's edge: only around one, or inside one.
         let apart = |a: &Range<usize>, b: &Range<usize>| a.end <= b.start || b.end <= a.start;
         let holds = |a: &Range<usize>, b: &Range<usize>| a.start <= b.start && b.end <= a.end;
-        spans.retain(|m| elements.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m)));
+        spans.retain(|m| links.iter().all(|e| apart(e, m) || holds(m, e) || holds(e, m)));
+        let mask_inline = spans
+            .iter()
+            .any(|m| emph.iter().any(|e| !apart(e, m) && !holds(m, e) && !holds(e, m)));
+        let parse_src = if mask_inline {
+            let mut bytes = parse_src.into_owned().into_bytes();
+            for m in &spans {
+                debug_assert!(src.is_char_boundary(m.start) && src.is_char_boundary(m.end));
+                bytes[m.clone()].fill(b'a');
+            }
+            Cow::Owned(String::from_utf8(bytes).expect("masked inline math spans lie on UTF-8 boundaries"))
+        } else {
+            parse_src
+        };
         let spans = spans.into_iter().map(|m| (m, false)).collect();
         (parse_src, Math { spans, blocks, block: None, open_display_from })
     }
@@ -131,7 +150,7 @@ impl Math {
 
     /// Takes event `ev` at source `r` when it is math's: true when the walk should do nothing
     /// more with it.
-    pub(super) fn claim(&mut self, b: &mut Builder, src: &str, ev: &Event<'_>, r: &Range<usize>) -> bool {
+    pub(super) fn claim(&mut self, b: &mut Builder, src: &str, parse_src: &str, ev: &Event<'_>, r: &Range<usize>) -> bool {
         if self.block.is_some() {
             if matches!(ev, Event::End(TagEnd::Paragraph)) {
                 push_block(b, src, &self.block.take().unwrap_or_default());
@@ -176,8 +195,9 @@ impl Math {
         }
         match ev {
             Event::Text(t) if !hit.is_empty() => {
-                // The text is the source as written, or that after an escape's backslash.
-                let shown = &src[r.clone()];
+                // The text is `parse_src` as written (which may mask inline math spans), or that
+                // after an escape's backslash; emitted slices still come from original `src`.
+                let shown = &parse_src[r.clone()];
                 let mut at = if shown == &**t {
                     r.start
                 } else if shown.ends_with(&**t) {
@@ -218,7 +238,8 @@ struct Found {
     run: Option<Range<usize>>,
     runs: Vec<Range<usize>>,
     opaque: Vec<Range<usize>>,
-    elements: Vec<Range<usize>>,
+    links: Vec<Range<usize>>,
+    emph: Vec<Range<usize>>,
     /// The paragraph being read: each event's range and whether it breaks a line.
     para: Option<Vec<(bool, Range<usize>)>>,
     blocks: Vec<DisplayBlock>,
