@@ -539,3 +539,115 @@ fn linux_rename_over_watched_dir_relocates_subtree_and_detaches_target() {
         ev.paths.iter().any(|p| p.ends_with("dst/nested/after.txt"))
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_follow_symlinks_dual_aliases_survive_first_symlink_removal() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("linux-dual-symlinks");
+    let root = tmp.path().join("root");
+    let shared = tmp.path().join("shared");
+    let shared_nested = shared.join("nested");
+    let shared2 = tmp.path().join("shared2");
+    let outside_pair = tmp.path().join("outside_pair");
+    fs::create_dir_all(&root).expect("mkdir root");
+    fs::create_dir_all(&shared_nested).expect("mkdir shared/nested");
+    fs::create_dir_all(&shared2).expect("mkdir shared2");
+    fs::create_dir_all(&outside_pair).expect("mkdir outside_pair");
+
+    let link_a = root.join("link_a");
+    let link_b = root.join("link_b");
+    symlink(&shared, &link_a).expect("symlink link_a");
+    symlink(&shared, &link_b).expect("symlink link_b");
+    symlink(&root, shared.join("cycle")).expect("symlink cycle");
+    symlink(&shared2, outside_pair.join("d1")).expect("symlink d1");
+    symlink(&shared2, outside_pair.join("d2")).expect("symlink d2");
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = Watcher::with_config(
+        move |event| {
+            tx.send(event).ok();
+        },
+        rune_fs_watch::WatchConfig::new().follow_symlinks(true),
+    )
+    .expect("create watcher");
+    watcher
+        .watch(&root, RecursiveMode::Recursive)
+        .expect("watch root");
+
+    // While both aliases exist, nested changes must dispatch under both link_a and link_b.
+    fs::write(shared_nested.join("before_a.txt"), "both").expect("write before_a.txt");
+    let mut saw_before_a = false;
+    let mut saw_before_b = false;
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        saw_before_a |= ev.paths.iter().any(|p| p.ends_with("link_a/nested/before_a.txt"));
+        saw_before_b |= ev.paths.iter().any(|p| p.ends_with("link_b/nested/before_a.txt"));
+        saw_before_a && saw_before_b
+    });
+
+    // Adding a recursive symlink to a directory already watched non-recursively must still walk
+    // and attach its descendants.
+    let flat_target = tmp.path().join("flat_target");
+    let flat_deep = flat_target.join("deep");
+    fs::create_dir_all(&flat_deep).expect("mkdir flat_target/deep");
+    watcher
+        .watch(&flat_target, RecursiveMode::NonRecursive)
+        .expect("watch flat_target non-recursively");
+    symlink(&flat_target, root.join("link_flat")).expect("symlink link_flat");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_create() && has_file_name(ev, "link_flat")
+    });
+    fs::write(flat_deep.join("nested.txt"), "ok").expect("write flat_target/deep/nested.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths.iter().any(|p| p.ends_with("link_flat/deep/nested.txt"))
+    });
+
+    fs::remove_file(&link_a).expect("remove link_a");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_remove() && has_file_name(ev, "link_a")
+    });
+
+    fs::write(shared.join("after_a.txt"), "ok").expect("write after_a.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths.iter().any(|p| p.ends_with("link_b/after_a.txt"))
+    });
+    fs::write(shared_nested.join("after_a_nested.txt"), "ok").expect("write after_a_nested.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths
+            .iter()
+            .any(|p| p.ends_with("link_b/nested/after_a_nested.txt"))
+    });
+
+    // Dynamic subtree registration via moved-in directory with dual symlinks.
+    let pair = root.join("pair");
+    fs::rename(&outside_pair, &pair).expect("rename outside_pair into root");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_rename() && has_file_name(ev, "pair")
+    });
+    fs::remove_file(pair.join("d1")).expect("remove pair/d1");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_remove() && has_file_name(ev, "d1")
+    });
+    fs::write(shared2.join("pair_ok.txt"), "ok").expect("write pair_ok.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.paths.iter().any(|p| p.ends_with("pair/d2/pair_ok.txt"))
+    });
+
+    // Removing the last surviving alias drops its watch descriptor.
+    fs::remove_file(&link_b).expect("remove link_b");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        ev.kind.is_remove() && has_file_name(ev, "link_b")
+    });
+    fs::write(shared.join("after_b.txt"), "nope").expect("write after_b.txt");
+    fs::write(shared_nested.join("after_b_nested.txt"), "nope").expect("write after_b_nested.txt");
+    fs::write(root.join("sentinel.txt"), "done").expect("write sentinel.txt");
+    wait_for(&rx, Duration::from_secs(3), |ev| {
+        assert!(!has_file_name(ev, "after_b.txt"), "unexpected event after last alias removed: {ev:?}");
+        assert!(
+            !has_file_name(ev, "after_b_nested.txt"),
+            "unexpected nested event after last alias removed: {ev:?}"
+        );
+        has_file_name(ev, "sentinel.txt")
+    });
+}

@@ -32,7 +32,7 @@ pub use crate::walk::IntoIter;
 pub use crate::walk::WalkDir;
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Monotonic host clock helper (`rune-fs-watch` intentionally does not depend on `rune-core`).
@@ -48,9 +48,21 @@ pub(crate) type EventCallback = Box<dyn FnMut(Result<WatchEvent>) + Send + 'stat
 /// Lexically normalizes a path without hitting the filesystem so `unwatch` matches even after
 /// the target directory is deleted.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
-    let normalized: PathBuf = path.components().collect();
+    let mut normalized = PathBuf::new();
+    let mut has_cur_dir = false;
+    for component in path.components() {
+        if component == Component::CurDir {
+            has_cur_dir = true;
+        } else {
+            normalized.push(component);
+        }
+    }
     if normalized.as_os_str().is_empty() {
-        path.to_path_buf()
+        if has_cur_dir {
+            PathBuf::from(".")
+        } else {
+            path.to_path_buf()
+        }
     } else {
         normalized
     }
@@ -229,5 +241,34 @@ impl fmt::Debug for Watcher {
             Backend::Poll(_) => "poll",
         };
         f.debug_struct("Watcher").field("backend", &kind).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_path_strips_cur_dir_and_preserves_dot_and_empty() {
+        assert_eq!(normalize_path(Path::new("./dir")), normalize_path(Path::new("dir")));
+        assert_eq!(normalize_path(Path::new("./dir")), Path::new("dir"));
+        assert_eq!(normalize_path(Path::new("./dir/")), Path::new("dir"));
+        assert_eq!(normalize_path(Path::new("./dir/./sub")), Path::new("dir").join("sub"));
+        assert_eq!(normalize_path(Path::new("./..")), Path::new(".."));
+        assert_eq!(normalize_path(Path::new(".")), Path::new("."));
+        assert_eq!(normalize_path(Path::new("./")), Path::new("."));
+        assert_eq!(normalize_path(Path::new("././.")), Path::new("."));
+        assert_eq!(normalize_path(Path::new("")), Path::new(""));
+        #[cfg(unix)]
+        {
+            assert_eq!(normalize_path(Path::new("/")), Path::new("/"));
+            assert_eq!(normalize_path(Path::new("/.")), Path::new("/"));
+            assert_eq!(normalize_path(Path::new("/./dir")), Path::new("/dir"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_path(Path::new(r".\dir")), Path::new("dir"));
+            assert_eq!(normalize_path(Path::new(r".\.\.")), Path::new("."));
+        }
     }
 }
