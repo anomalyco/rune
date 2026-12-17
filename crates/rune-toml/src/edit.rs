@@ -8,7 +8,7 @@ use core::str::FromStr;
 
 use crate::error::{TomlError, TomlErrorKind};
 use crate::parser::{ParseOptions, parse_indexed};
-use crate::span::SpanIndex;
+use crate::span::{InlineTableSpan, SpanIndex};
 use crate::value::{Value, values_identical};
 use crate::writer::{
     format_kv_line, format_table_section, format_value, validate_value, write_dotted_key,
@@ -187,8 +187,7 @@ impl DocumentMut {
                     let end = it.entries[pos + 1].start;
                     self.apply_replace(start, end, "")?;
                 } else {
-                    let start = it.entries[pos - 1].end;
-                    let end = it.entries[pos].end;
+                    let (start, end) = inline_last_removal_range(&self.source, it, pos);
                     self.apply_replace(start, end, "")?;
                 }
                 return Ok(Some(prev));
@@ -330,9 +329,8 @@ impl DocumentMut {
                 let repl = format!("{{ {pair} }}");
                 return self.apply_replace(open, close + 1, &repl);
             }
-            let insert_at = it.entries[it.entries.len() - 1].end;
-            let repl = format!(", {pair}");
-            return self.apply_replace(insert_at, insert_at, &repl);
+            let (start, end, repl) = inline_append_edit(&self.source, it, &pair, eol);
+            return self.apply_replace(start, end, &repl);
         }
 
         // Case B: inserting a new table as a `[section]` block.
@@ -349,9 +347,19 @@ impl DocumentMut {
 
         // Case C: parent is an existing `[section]` (including the root headerless section).
         if let Some(sec_idx) = self.find_section(parent) {
-            let insert_at = self.index.sections[sec_idx].last_entry_end;
+            let (insert_at, append_blank) = if sec_idx == 0
+                && self.index.sections[0].last_entry_end == 0
+                && !self.source.is_empty()
+            {
+                root_insert_pos(&self.source, &self.index)
+            } else {
+                (self.index.sections[sec_idx].last_entry_end, false)
+            };
             let line = format_kv_line(&[leaf], &value, eol);
-            let text = prepend_eol_if_needed(&self.source, insert_at, eol, &line);
+            let mut text = prepend_eol_if_needed(&self.source, insert_at, eol, &line);
+            if append_blank {
+                text.push_str(eol);
+            }
             return self.apply_replace(insert_at, insert_at, &text);
         }
 
@@ -463,6 +471,177 @@ fn path_is_prefix(prefix: &[String], full: &[&str]) -> bool {
             .iter()
             .zip(full.iter())
             .all(|(x, y)| x.as_str() == *y)
+}
+
+/// Computes the byte range to delete when removing the final entry (`pos > 0`)
+/// of an inline table while preserving the preceding entry's comma and comment.
+fn inline_last_removal_range(source: &str, it: &InlineTableSpan, pos: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    let prev_end = it.entries[pos - 1].end;
+    let curr = it.entries[pos];
+    let close = it.close_brace;
+    let comma = find_comma_uncommented(bytes, prev_end, curr.start);
+    let last_nl = bytes[prev_end..curr.start]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|rel| prev_end + rel);
+    if let (Some(comma_pos), Some(nl_pos)) = (comma, last_nl)
+        && comma_pos < nl_pos
+    {
+        return (nl_pos + 1, consume_same_line_entry_tail(bytes, curr.end, close));
+    }
+    if let Some(trailing_comma) = find_same_line_comma(bytes, curr.end, close) {
+        let mut end = trailing_comma + 1;
+        while end < close && is_ws(bytes[end]) {
+            end += 1;
+        }
+        return (curr.start, end);
+    }
+    (comma.unwrap_or(prev_end), curr.end)
+}
+
+/// Advances past optional same-line `[ws][,][ws][# comment](\r\n|\n)` without crossing `limit`.
+fn consume_same_line_entry_tail(bytes: &[u8], start: usize, limit: usize) -> usize {
+    let mut i = start;
+    while i < limit && is_ws(bytes[i]) {
+        i += 1;
+    }
+    if i < limit && bytes[i] == b',' {
+        i += 1;
+        while i < limit && is_ws(bytes[i]) {
+            i += 1;
+        }
+    }
+    if i < limit && bytes[i] == b'#' {
+        while i < limit && bytes[i] != b'\r' && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
+    if bytes[i..limit].starts_with(b"\r\n") {
+        i + 2
+    } else if bytes[i..limit].starts_with(b"\n") {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// Computes `(start, end, replacement)` to append `pair` to a non-empty inline table,
+/// keeping single-line tables compact and multiline tables aligned with comments intact.
+fn inline_append_edit(
+    source: &str,
+    it: &InlineTableSpan,
+    pair: &str,
+    eol: &str,
+) -> (usize, usize, String) {
+    let bytes = source.as_bytes();
+    let last = it.entries[it.entries.len() - 1];
+    let trailing_comma = find_same_line_comma(bytes, last.end, it.close_brace);
+    if !source[it.open_brace..=it.close_brace].contains('\n') {
+        if let Some(comma_pos) = trailing_comma {
+            return (comma_pos + 1, comma_pos + 1, format!(" {pair},"));
+        }
+        return (last.end, last.end, format!(", {pair}"));
+    }
+    let indent = inline_entry_indent(source, it.open_brace, last.start);
+    if let Some(comma_pos) = trailing_comma {
+        let line_end = line_end_before(bytes, comma_pos + 1, it.close_brace);
+        return (line_end, line_end, format!("{eol}{indent}{pair},"));
+    }
+    let line_end = line_end_before(bytes, last.end, it.close_brace);
+    let tail = &source[last.end..line_end];
+    (last.end, line_end, format!(",{tail}{eol}{indent}{pair}"))
+}
+
+fn inline_entry_indent(source: &str, open_brace: usize, entry_start: usize) -> &str {
+    let Some(nl_rel) = source[open_brace..entry_start].rfind('\n') else {
+        return "    ";
+    };
+    let line_start = open_brace + nl_rel + 1;
+    let bytes = source.as_bytes();
+    let mut end = line_start;
+    while end < entry_start && is_ws(bytes[end]) {
+        end += 1;
+    }
+    &source[line_start..end]
+}
+
+fn find_comma_uncommented(bytes: &[u8], start: usize, end: usize) -> Option<usize> {
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b',' => return Some(i),
+            b'#' => {
+                i += 1;
+                while i < end && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_same_line_comma(bytes: &[u8], start: usize, limit: usize) -> Option<usize> {
+    let mut i = start;
+    while i < limit && is_ws(bytes[i]) {
+        i += 1;
+    }
+    (i < limit && bytes[i] == b',').then_some(i)
+}
+
+fn line_end_before(bytes: &[u8], start: usize, limit: usize) -> usize {
+    let mut i = start;
+    while i < limit && bytes[i] != b'\r' && bytes[i] != b'\n' {
+        i += 1;
+    }
+    i
+}
+
+/// Returns `(insert_at, append_blank)` for inserting the first root-level entry
+/// below any top-of-file comment block while keeping section comments attached.
+fn root_insert_pos(source: &str, index: &SpanIndex) -> (usize, bool) {
+    let limit = index
+        .sections
+        .get(1)
+        .and_then(|s| s.header_line)
+        .map_or(source.len(), |h| h.start);
+    let bytes = source.as_bytes();
+    let mut pos = 0usize;
+    let mut saw_comment = false;
+    while pos < limit {
+        let end = next_line_end(bytes, pos, limit);
+        if is_blank_line(bytes, pos, end) {
+            if saw_comment {
+                let next_is_blank =
+                    end < limit && is_blank_line(bytes, end, next_line_end(bytes, end, limit));
+                return (end, end < source.len() && !next_is_blank);
+            }
+        } else {
+            saw_comment = true;
+        }
+        pos = end;
+    }
+    if saw_comment { (limit, false) } else { (0, false) }
+}
+
+#[inline]
+const fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn is_blank_line(bytes: &[u8], start: usize, end: usize) -> bool {
+    bytes[start..end]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn next_line_end(bytes: &[u8], start: usize, limit: usize) -> usize {
+    bytes[start..limit]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(limit, |rel| start + rel + 1)
 }
 
 fn detect_eol(source: &str) -> &'static str {
