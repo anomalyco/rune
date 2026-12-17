@@ -447,10 +447,10 @@ fn direct_view_expiry_followed_by_app_ax_activation_upgrades_to_reactivate() {
 
 #[test]
 fn rune_a11y_macos_tracks_per_adapter_ax_queries() {
-    const CONTEXT_RS: &str = include_str!("../../../../../rune-a11y/src/macos/context.rs");
-    const ADAPTER_RS: &str = include_str!("../../../../../rune-a11y/src/macos/adapter.rs");
-    const NODE_RS: &str = include_str!("../../../../../rune-a11y/src/macos/node.rs");
-    const NODE_ACTIONS_RS: &str = include_str!("../../../../../rune-a11y/src/macos/node/actions.rs");
+    const CONTEXT_RS: &str = include_str!("../../../../rune-a11y/src/macos/context.rs");
+    const ADAPTER_RS: &str = include_str!("../../../../rune-a11y/src/macos/adapter.rs");
+    const NODE_RS: &str = include_str!("../../../../rune-a11y/src/macos/node.rs");
+    const NODE_ACTIONS_RS: &str = include_str!("../../../../rune-a11y/src/macos/node/actions.rs");
 
     for (file, src, snippets) in [
         (

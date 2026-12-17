@@ -428,7 +428,7 @@ pub(in crate::render) fn apply_pipeline_cache(
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reopen_prewarm() {
     #[cfg(all(target_os = "windows", feature = "accessibility"))]
-    crate::a11y::register_screen_reader_probe(crate::platform::win32::screen_reader);
+    crate::a11y_host::register_screen_reader_probe(crate::platform::win32::screen_reader);
     prewarm::reopen();
 }
 

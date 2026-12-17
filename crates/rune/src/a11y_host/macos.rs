@@ -3,7 +3,7 @@
 //! through `MacosA11yViewHandler`, and `NSApplication` observes `AXManualAccessibility` and
 //! `AXEnhancedUserInterface` for lazy accessibility activation.
 
-pub(in crate::a11y) mod state;
+pub(crate) mod state;
 
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 mod app;

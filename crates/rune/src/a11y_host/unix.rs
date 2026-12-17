@@ -59,7 +59,7 @@ impl Adapter {
 
 /// Whether AT-SPI currently reports `org.a11y.Status.ScreenReaderEnabled == true` on the Linux
 /// session bus. Returns `false` when `dbus` is disabled or `org.a11y.Bus` is unavailable.
-pub(in crate::a11y) fn screen_reader_active() -> bool {
+pub(super) fn screen_reader_active() -> bool {
     #[cfg(feature = "dbus")]
     {
         status::screen_reader_active()
@@ -71,7 +71,7 @@ pub(in crate::a11y) fn screen_reader_active() -> bool {
 }
 
 #[cfg(feature = "dbus")]
-pub(in crate::a11y) mod status {
+pub(super) mod status {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
@@ -87,8 +87,8 @@ pub(in crate::a11y) mod status {
     const SCREEN_READER_PROP: &str = "ScreenReaderEnabled";
     const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-    pub(in crate::a11y) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-    pub(in crate::a11y) const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    pub(in crate::a11y_host) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+    pub(in crate::a11y_host) const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
     static SCREEN_READER: AtomicBool = AtomicBool::new(false);
     static WATCH_STARTED: AtomicBool = AtomicBool::new(false);
@@ -118,17 +118,17 @@ pub(in crate::a11y) mod status {
     }
 
     /// Extracts a `bool` from a D-Bus `Value`, unwrapping nested variant layers.
-    pub(in crate::a11y) fn decode_bool_value(value: &Value) -> Option<bool> {
+    pub(in crate::a11y_host) fn decode_bool_value(value: &Value) -> Option<bool> {
         value.as_bool()
     }
 
     /// Decodes a `Get("org.a11y.Status", "ScreenReaderEnabled")` reply, defaulting to `false`.
-    pub(in crate::a11y) fn decode_screen_reader_reply(value: &Value) -> bool {
+    pub(in crate::a11y_host) fn decode_screen_reader_reply(value: &Value) -> bool {
         decode_bool_value(value).unwrap_or(false)
     }
 
     /// Decodes an `org.freedesktop.DBus.Properties.PropertiesChanged` map for `org.a11y.Status`.
-    pub(in crate::a11y) fn decode_properties_changed(
+    pub(in crate::a11y_host) fn decode_properties_changed(
         iface: &str,
         changed: &VarDict,
     ) -> Option<bool> {
@@ -140,7 +140,7 @@ pub(in crate::a11y) mod status {
 
     /// Bounded exponential backoff (`1 s, 2 s, 4 s, 8 s, 16 s, 30 s, ...`) between D-Bus
     /// reconnect attempts.
-    pub(in crate::a11y) fn reconnect_backoff(attempt: u32) -> Duration {
+    pub(in crate::a11y_host) fn reconnect_backoff(attempt: u32) -> Duration {
         let shift = attempt.min(5);
         let secs = INITIAL_BACKOFF.as_secs().saturating_mul(1u64 << shift);
         Duration::from_secs(secs).min(MAX_BACKOFF)
@@ -149,7 +149,7 @@ pub(in crate::a11y) mod status {
     /// Resolves a `Get("org.a11y.Status", "ScreenReaderEnabled")` refresh after an invalidation
     /// signal into `(screen_reader_enabled, should_reconnect)`. Failures and timeouts reset the
     /// cached state to `false` and request a reconnect so a dead bus never leaves `true` stale.
-    pub(in crate::a11y) fn resolve_invalidation_read(
+    pub(in crate::a11y_host) fn resolve_invalidation_read(
         reply: Option<Result<&Value, ()>>,
     ) -> (bool, bool) {
         match reply {
@@ -159,7 +159,7 @@ pub(in crate::a11y) mod status {
     }
 
     /// Updates `flag` to `enabled` and returns `true` only when the value changed.
-    pub(in crate::a11y) fn update_cached_flag(flag: &AtomicBool, enabled: bool) -> bool {
+    pub(in crate::a11y_host) fn update_cached_flag(flag: &AtomicBool, enabled: bool) -> bool {
         flag.swap(enabled, Ordering::AcqRel) != enabled
     }
 

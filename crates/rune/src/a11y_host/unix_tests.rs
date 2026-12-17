@@ -3,7 +3,7 @@
 
 use rune_a11y::Role;
 
-use super::tests_support::ak_node;
+use crate::a11y::tests_support::ak_node;
 use crate::{Cx, El, Env, Runtime, col, row, text};
 
 const LINUX_NODE_RS: &str = include_str!("../../../rune-a11y/src/linux/node.rs");

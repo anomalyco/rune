@@ -97,7 +97,7 @@ pub(in crate::window) struct CpuOpen {
 
 type HandoverRejected = (
     Arc<Window>,
-    Option<crate::a11y::Adapter>,
+    Option<crate::a11y_host::Adapter>,
     Option<crate::platform::wayland::transient::TransientGuard>,
 );
 
@@ -112,7 +112,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -128,7 +128,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
     ) -> Result<(), HandoverRejected> {
@@ -140,7 +140,7 @@ impl Host {
         &mut self,
         event_loop: &ActiveEventLoop,
         window: Arc<Window>,
-        a11y: Option<crate::a11y::Adapter>,
+        a11y: Option<crate::a11y_host::Adapter>,
         wayland_transient: Option<crate::platform::wayland::transient::TransientGuard>,
         open: CpuOpen,
         job: GpuJob,

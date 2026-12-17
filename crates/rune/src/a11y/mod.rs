@@ -15,9 +15,6 @@ use crate::runtime::Runtime;
 pub(crate) use semantic::{SemanticActionFence, SemanticActionRejection, SemanticRevision};
 
 pub(crate) mod actions;
-mod host;
-#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
-pub(crate) use host::Adapter;
 #[cfg(test)]
 mod actions_tests;
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -35,7 +32,8 @@ mod checked_tests;
 pub(crate) mod config;
 #[cfg(test)]
 mod config_tests;
-pub(crate) use config::env_a11y_disabled;
+#[doc(hidden)]
+pub use config::env_a11y_disabled;
 use config::log;
 pub(crate) mod covered;
 #[cfg(test)]
@@ -72,61 +70,19 @@ mod semantic_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_support;
+pub(crate) mod tests_support;
 pub(crate) mod text;
-pub(crate) mod throttle;
-pub(crate) mod tree;
+#[doc(hidden)]
+pub mod throttle;
+#[doc(hidden)]
+pub mod tree;
 #[cfg(test)]
 mod tree_tests;
 #[cfg(test)]
-mod unix_tests;
-#[cfg(test)]
 mod virtual_set_pos_tests;
 
-#[cfg(any(all(feature = "accessibility", target_os = "macos"), test))]
-use host::macos;
-
-/// Installs the macOS `NSApplication` hooks for `AXManualAccessibility` and
-/// `AXEnhancedUserInterface` once per process so assistive and window-management clients
-/// can activate Rune's accessibility tree before querying any window's `NSView`.
-#[cfg(all(feature = "accessibility", target_os = "macos"))]
-pub(crate) fn install_macos_app_accessibility() {
-    if !env_a11y_disabled() { macos::install_app_accessibility(); }
-}
-/// Whether macOS reports an active assistive client (VoiceOver, Switch Control, or app-level AX).
-#[cfg(all(feature = "accessibility", target_os = "macos"))]
-pub(crate) fn macos_assistive_client_active() -> bool { !env_a11y_disabled() && macos::assistive_client_active() }
-#[cfg(all(not(feature = "accessibility"), target_os = "macos"))]
-pub(crate) fn macos_assistive_client_active() -> bool { false }
-
-#[cfg(all(feature = "accessibility", target_os = "windows"))]
-static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
-
-/// Registers the host Windows screen-reader probe (`SPI_GETSCREENREADER`) once per process so
-/// `a11y` stays decoupled from `crate::platform::win32`. Returns `false` until registered.
-#[cfg(all(feature = "accessibility", target_os = "windows"))]
-#[inline]
-pub(crate) fn register_screen_reader_probe(probe: fn() -> bool) {
-    WINDOWS_SCREEN_READER.get_or_init(|| probe);
-}
-
-/// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
-/// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
-/// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
-#[cfg_attr(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))), allow(dead_code))]
-pub(crate) fn system_screen_reader_active() -> bool {
-    if env_a11y_disabled() { return false; }
-    #[cfg(all(feature = "accessibility", target_os = "macos"))]
-    return macos::screen_reader_active();
-    #[cfg(all(feature = "accessibility", target_os = "windows"))]
-    return WINDOWS_SCREEN_READER.get().is_some_and(|probe| probe());
-    #[cfg(all(feature = "accessibility", target_os = "linux"))]
-    return unix::screen_reader_active();
-    #[allow(unreachable_code)]
-    false
-}
-#[cfg(all(feature = "accessibility", target_os = "linux"))]
-use host::unix;
+#[cfg(test)]
+use crate::a11y_host::macos;
 
 mod announcement;
 pub(crate) use announcement::Announcement;
@@ -166,19 +122,22 @@ struct PendingInbox {
 }
 
 /// What the adapter's handlers heard since the host last looked.
+#[doc(hidden)]
 #[derive(Default)]
-pub(crate) struct Inbox {
+pub struct Inbox {
     asked: Asked,
     actions: Vec<QueuedAction>,
     /// The system's accessibility settings or colours changed (reduced motion, a contrast
     /// theme): the runtime reads them again.
-    settings: bool,
+    #[doc(hidden)]
+    pub settings: bool,
     /// Latest [`SemanticRevision`] emitted through this link, used to tag async adapter actions.
     published_revision: SemanticRevision,
 }
 
 impl Inbox {
-    fn activate(&mut self) {
+    #[doc(hidden)]
+    pub fn activate(&mut self) {
         self.asked = match self.asked {
             Asked::Deactivate | Asked::Reactivate => Asked::Reactivate,
             Asked::Nothing | Asked::Activate => Asked::Activate,
@@ -186,13 +145,15 @@ impl Inbox {
     }
 
     #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
-    fn deactivate(&mut self) {
+    #[doc(hidden)]
+    pub fn deactivate(&mut self) {
         self.asked = Asked::Deactivate;
         self.actions.clear();
         self.published_revision = SemanticRevision::NONE;
     }
 
-    fn push_action(&mut self, request: ActionRequest) {
+    #[doc(hidden)]
+    pub fn push_action(&mut self, request: ActionRequest) {
         let fence = SemanticActionFence::Generation(self.published_revision);
         self.actions.push(QueuedAction { action: InboxAction::Request(request), fence });
     }
@@ -208,7 +169,8 @@ impl Inbox {
     }
 
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
-    fn push_partial_scroll_offset(&mut self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
+    #[doc(hidden)]
+    pub fn push_partial_scroll_offset(&mut self, target_tree: rune_a11y::TreeId, target_node: rune_a11y::NodeId, x: Option<f64>, y: Option<f64>) {
         let fence = SemanticActionFence::Generation(self.published_revision);
         self.actions.push(QueuedAction { action: InboxAction::SetScrollOffset { target_tree, target_node, x, y }, fence });
     }
@@ -235,30 +197,36 @@ enum Asked {
 }
 
 /// The queue between the adapter's handlers (any thread) and the host's thread.
-pub(crate) struct Shared {
-    inbox: Mutex<Inbox>,
+#[doc(hidden)]
+pub struct Shared {
+    #[doc(hidden)]
+    pub inbox: Mutex<Inbox>,
     wake: crate::Waker,
 }
 
 impl Shared {
-    fn push(&self, f: impl FnOnce(&mut Inbox)) {
+    #[doc(hidden)]
+    pub fn push(&self, f: impl FnOnce(&mut Inbox)) {
         self.enqueue(f);
         self.wake();
     }
 
-    fn enqueue(&self, f: impl FnOnce(&mut Inbox)) {
+    #[doc(hidden)]
+    pub fn enqueue(&self, f: impl FnOnce(&mut Inbox)) {
         if let Ok(mut inbox) = self.inbox.lock() {
             f(&mut inbox);
         }
     }
 
-    fn wake(&self) {
+    #[doc(hidden)]
+    pub fn wake(&self) {
         (self.wake)();
     }
 }
 
 #[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-pub(super) struct Activation(pub(super) Arc<Shared>);
+#[doc(hidden)]
+pub struct Activation(#[doc(hidden)] pub Arc<Shared>);
 #[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
@@ -270,7 +238,8 @@ impl ActivationHandler for Activation {
 }
 
 #[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
-pub(super) struct Actions(pub(super) Arc<Shared>);
+#[doc(hidden)]
+pub struct Actions(#[doc(hidden)] pub Arc<Shared>);
 #[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
@@ -279,7 +248,8 @@ impl ActionHandler for Actions {
 }
 
 #[cfg_attr(not(all(feature = "accessibility", target_os = "linux")), allow(dead_code))]
-pub(super) struct Deactivation(pub(super) Arc<Shared>);
+#[doc(hidden)]
+pub struct Deactivation(#[doc(hidden)] pub Arc<Shared>);
 impl DeactivationHandler for Deactivation {
     fn deactivate_accessibility(&mut self) {
         self.0.push(Inbox::deactivate);
@@ -293,7 +263,8 @@ impl DeactivationHandler for Deactivation {
 /// its own client asks, and the update then holds the whole tree. Tests drive one in place of
 /// an OS adapter.
 pub struct AccessibilityLink {
-    pub(super) shared: Arc<Shared>,
+    #[doc(hidden)]
+    pub shared: Arc<Shared>,
     adopted: bool,
 }
 
@@ -305,7 +276,8 @@ impl AccessibilityLink {
     /// A link no OS adapter wakes: tests call [`AccessibilityLink::activate`] themselves.
     pub fn new() -> Self { Self::default() }
 
-    pub(crate) fn with_wake(wake: crate::Waker) -> Self {
+    #[doc(hidden)]
+    pub fn with_wake(wake: crate::Waker) -> Self {
         AccessibilityLink { shared: Arc::new(Shared { inbox: Mutex::default(), wake }), adopted: false }
     }
 
@@ -397,7 +369,9 @@ impl AccessibilityLink {
         self.receive(rt, name)
     }
 
-    pub(super) fn receive(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    pub fn receive(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
         let inbox = self.take();
         let view_was_current = (!self.adopted || inbox.asked != Asked::Nothing)
             && !rt.a11y_view_changed();
@@ -508,7 +482,9 @@ impl AccessibilityLink {
         )),
         allow(dead_code)
     )]
-    fn sync_in_place(
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    pub fn sync_in_place(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         target: &mut dyn tree::TreeCommitTarget,
@@ -665,7 +641,9 @@ impl AccessibilityLink {
         )),
         allow(dead_code)
     )]
-    fn sync_paced_in_place(
+    #[doc(hidden)]
+    #[allow(private_interfaces, private_bounds)]
+    pub fn sync_paced_in_place(
         &mut self,
         rt: &mut crate::runtime::RuntimeCore,
         throttle: &mut throttle::State,

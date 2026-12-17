@@ -664,8 +664,8 @@ impl Drop for Adapter {
 }
 
 #[cfg(test)]
-#[path = "../windows_tests.rs"]
+#[path = "windows_tests.rs"]
 mod tests;
 #[cfg(test)]
-#[path = "../windows_pacing_tests.rs"]
+#[path = "windows_pacing_tests.rs"]
 mod pacing_tests;

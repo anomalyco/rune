@@ -15,7 +15,7 @@ const RUNE_WINDOW_MACOS_A11Y_RS: &str = include_str!("../../../rune-window/src/m
 const RUNE_WINDOW_MACOS_VIEW_RS: &str = include_str!("../../../rune-window/src/macos/view.rs");
 const SYSTEM_MATERIAL_MACOS_RS: &str = include_str!("../system_material/macos.rs");
 
-#[path = "host/macos/roles_tests.rs"]
+#[path = "../a11y_host/macos/roles_tests.rs"]
 mod roles_tests;
 
 fn ns_role_body() -> &'static str {

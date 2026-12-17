@@ -20,11 +20,11 @@ impl OverlayCore {
         } else {
             let wake = crate::sync::lock_unpoisoned(&self.shared.wake).clone();
             wake.and_then(|wake| match &backing {
-                Backing::Window(window) => crate::a11y::Adapter::new(window, wake),
+                Backing::Window(window) => crate::a11y_host::Adapter::new(window, wake),
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-                Backing::Layer(_) => crate::a11y::Adapter::windowless(wake),
+                Backing::Layer(_) => crate::a11y_host::Adapter::windowless(wake),
                 #[cfg(x11)]
-                Backing::Xwayland(_) => crate::a11y::Adapter::windowless(wake),
+                Backing::Xwayland(_) => crate::a11y_host::Adapter::windowless(wake),
             })
         };
         #[cfg(target_os = "macos")]

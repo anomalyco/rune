@@ -144,7 +144,7 @@ pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, Surfac
 /// and `window` (`HWND`).
 pub(in crate::window) struct Win {
     /// The OS accessibility adapter, which goes before the window it answers for.
-    pub(in crate::window) a11y: Option<crate::a11y::Adapter>,
+    pub(in crate::window) a11y: Option<crate::a11y_host::Adapter>,
     #[cfg_attr(
         not(any(
             target_os = "macos",

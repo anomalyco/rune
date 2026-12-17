@@ -105,30 +105,8 @@ impl AccessibilityLink {
     #[inline(always)] pub fn service<S: 'static>(&mut self, _rt: &mut crate::runtime::Runtime<S>, _name: &str) -> Option<TreeUpdate> { None }
 }
 
-/// Uninhabited desktop accessibility adapter (`size_of::<Option<Adapter>>() == 0`).
-pub(crate) enum Adapter {}
-
-impl Adapter {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    #[inline(always)] pub(crate) fn new(_window: &crate::winit::window::Window, _wake: crate::Waker) -> Option<Self> { None }
-    #[inline(always)] pub(crate) fn windowless(_wake: crate::Waker) -> Option<Self> { None }
-    #[inline(always)] pub(crate) fn focus(&mut self, _focused: bool) { match *self {} }
-    #[inline(always)] pub(crate) fn bounds(&mut self, _outer: [f64; 4], _inner: [f64; 4]) { match *self {} }
-    #[inline(always)] pub(crate) fn service_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
-    #[inline(always)] pub(crate) fn receive_core(&mut self, _rt: &mut crate::runtime::RuntimeCore, _name: &str) -> bool { match *self {} }
-    #[cfg(target_os = "windows")]
-    #[inline(always)] pub(crate) fn notify_structure(&self) { match *self {} }
-    #[inline(always)] pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> { match *self {} }
-    #[inline(always)] pub(crate) fn is_deferred(&self) -> bool { match *self {} }
-    #[inline(always)] pub(crate) fn sync_core(&mut self, _rt: &mut crate::runtime::RuntimeCore) { match *self {} }
-}
-
-#[inline(always)] pub(crate) const fn env_a11y_disabled() -> bool { true }
-#[cfg(target_os = "macos")]
-#[inline(always)] pub(crate) const fn install_macos_app_accessibility() {}
-#[cfg(target_os = "macos")]
-#[inline(always)] pub(crate) const fn macos_assistive_client_active() -> bool { false }
-#[inline(always)] pub(crate) const fn system_screen_reader_active() -> bool { false }
+#[doc(hidden)]
+#[inline(always)] pub const fn env_a11y_disabled() -> bool { true }
 
 /// No-op window-scoped announcement queue when `a11y-tree` is disabled.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -443,7 +421,8 @@ pub(crate) mod text {
     #[inline(always)] pub(crate) fn caret_active_descendant(_view: SemanticView<'_>, _host: usize) -> Option<usize> { None }
 }
 
-pub(crate) mod tree {
+#[doc(hidden)]
+pub mod tree {
     use super::{NodeId as AkId, Role, TreeId, TreeUpdate, UpdateKind};
     use crate::runtime::semantic::{SemanticHost, SemanticView};
     use rune_motion::NodeId;
@@ -465,8 +444,12 @@ pub(crate) mod tree {
         #[inline(always)] pub(crate) fn rest(&mut self) {}
     }
 
+    #[doc(hidden)]
+    pub trait TreeCommitTarget {}
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) struct Changes { pub(crate) structure: bool, pub(crate) moved: bool }
+    #[doc(hidden)]
+    pub struct Changes { pub structure: bool, pub moved: bool }
 
     #[derive(Clone, Copy, Default)]
     pub(crate) struct Walk;

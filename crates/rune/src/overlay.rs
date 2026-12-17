@@ -328,7 +328,7 @@ impl Backing {
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 struct Live {
     /// The OS accessibility adapter for this surface.
-    a11y: Option<crate::a11y::Adapter>,
+    a11y: Option<crate::a11y_host::Adapter>,
     /// Per-surface Wayland behind-window blur controller; drops strictly before `backing`.
     #[cfg(all(
         unix,

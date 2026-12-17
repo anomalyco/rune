@@ -38,7 +38,9 @@ pub(crate) use cache::A11yWalkStats;
 pub(crate) use cache::input_focus_hash_impl;
 pub(crate) use stamp::focused_input_hash_impl;
 pub(super) use scroll::is_transform_container;
-pub(super) use update::{BoundsMode, TreeCommitTarget, sync_in_place, update_with_revision};
+#[doc(hidden)]
+pub use update::TreeCommitTarget;
+pub(super) use update::{BoundsMode, sync_in_place, update_with_revision};
 pub(crate) use walk::virtual_set_pos;
 pub(super) use walk::own_content_print;
 
@@ -318,9 +320,10 @@ impl A11yTree {
 /// removed or reordered, and boxes that moved (a scroll). Windows hosts raise WinEvents for
 /// them, so tools waiting on a reaction to their input see one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Changes {
-    pub(crate) structure: bool,
-    pub(crate) moved: bool,
+#[doc(hidden)]
+pub struct Changes {
+    pub structure: bool,
+    pub moved: bool,
 }
 
 /// Bit-packed inherited flags carried by [`Walk`] so [`Walk`] stays `<= 80 B` (keeping

@@ -116,7 +116,7 @@ mod live {
     /// Owned resources returned to `Host::try_create` if `Frames::new_macos` cannot attach a layer.
     pub(in crate::window) type CpuOpenRejected = (
         Arc<Window>,
-        Option<crate::a11y::Adapter>,
+        Option<crate::a11y_host::Adapter>,
         Option<crate::platform::macos::Panel>,
     );
 
@@ -147,7 +147,7 @@ mod live {
             &mut self,
             event_loop: &ActiveEventLoop,
             window: Arc<Window>,
-            a11y: Option<crate::a11y::Adapter>,
+            a11y: Option<crate::a11y_host::Adapter>,
             panel: Option<crate::platform::macos::Panel>,
             stage: OpenStage,
         ) -> Result<(), CpuOpenRejected> {

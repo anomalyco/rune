@@ -33,12 +33,12 @@ pub(super) fn macos_post_frame_needs_a11y(start: native::A11yStart, has_adapter:
 
 impl Host {
     /// UI Automation's (or AT-SPI's) accessibility adapter for the window.
-    pub(in crate::window) fn a11y_adapter(&self, window: &Window) -> Option<crate::a11y::Adapter> {
+    pub(in crate::window) fn a11y_adapter(&self, window: &Window) -> Option<crate::a11y_host::Adapter> {
         if !a11y_adapter_allowed(crate::a11y::env_a11y_disabled()) {
             return None;
         }
         let handle = self.native_handle.clone();
-        crate::a11y::Adapter::new(window, Arc::new(move || handle.send(WakeEvent::A11y)))
+        crate::a11y_host::Adapter::new(window, Arc::new(move || handle.send(WakeEvent::A11y)))
     }
 
     /// Whether the window opened without its accessibility adapter and its first frame is up.
