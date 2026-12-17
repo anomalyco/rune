@@ -50,7 +50,7 @@ use crate::runtime::web::ext::*;
 /// UTF-8 byte offsets (falling back to the end of `text` if an offset is out of range or splits
 /// a surrogate pair).
 #[doc(hidden)] pub fn parse_web_ime_event(event: &impl crate::AsRuneJson) -> Option<crate::Ime> {
-    let event = event.as_serde_json();
+    let event = event.as_rune_json();
     match event["phase"].as_str()? {
         "enabled" => Some(crate::Ime::Enabled),
         "disabled" => Some(crate::Ime::Disabled),
@@ -569,7 +569,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
     }
 
     fn web_key<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E) -> bool {
-        let event = event.as_serde_json();
+        let event = event.as_rune_json();
         let flag = |key: &str| event[key].as_bool().unwrap_or(false);
         let mods = crate::input::key_table::web_mods(flag("shift"), flag("ctrl"), flag("alt"), flag("meta"));
         let name = event["key"].as_str().unwrap_or_default();
@@ -698,7 +698,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
     }
 
     fn web_edit<E: crate::AsRuneJson>(&mut self, app: &mut dyn AppDriver, event: &E, mirror: &mut Mirror) {
-        let event = event.as_serde_json();
+        let event = event.as_rune_json();
         let kind = event["kind"].as_str().unwrap_or_default();
         let Some(key) = event["key"].as_str() else { if kind == "edit" { mirror.invalidate(); } return; };
         let matches_focus = self.kbd.focus.path() == Some(key);

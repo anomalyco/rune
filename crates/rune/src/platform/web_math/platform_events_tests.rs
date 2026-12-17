@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use serde_json::json;
+use rune_json::json;
 use crate::{App, AppSpec, Cx, El, Env, Runtime, el};
 use crate::app::SharedCore;
 use super::*;
@@ -61,7 +61,7 @@ fn motion_contrast_languages_and_focus_short_circuit_unchanged_values() {
     assert!(!apply_contrast(rt.core_mut(), &json!({ "kind": "contrast", "colors": null, "increased": false })));
     assert!(!rt.core().system_increased_contrast());
     // Forced colors sets both system_contrast and system_increased_contrast, even if "increased" is omitted.
-    assert!(apply_contrast(rt.core_mut(), &json!({ "kind": "contrast", "colors": colors })));
+    assert!(apply_contrast(rt.core_mut(), &json!({ "kind": "contrast", "colors": &colors })));
     assert!(rt.core().system_contrast().is_some());
     assert!(rt.core().system_increased_contrast());
     assert!(!apply_contrast(rt.core_mut(), &json!({ "kind": "contrast", "colors": colors, "increased": true })));

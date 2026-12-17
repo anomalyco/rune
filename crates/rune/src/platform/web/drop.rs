@@ -47,13 +47,13 @@ fn format_drop_effect(op: Option<DragOperation>) -> &'static str {
     }
 }
 
-fn drag_point(rt: &crate::runtime::RuntimeCore, event: &serde_json::Value) -> Option<(f32, f32)> {
+fn drag_point(rt: &crate::runtime::RuntimeCore, event: &rune_json::Value) -> Option<(f32, f32)> {
     let (x, y) = event["x"].as_f64().zip(event["y"].as_f64())?;
     let (vx, vy) = crate::input::host_events::window_point(rt, x as f32, y as f32);
     Some((vx, vy + rt.page_window().0))
 }
 
-fn drag_mods(event: &serde_json::Value) -> crate::Mods {
+fn drag_mods(event: &rune_json::Value) -> crate::Mods {
     crate::input::key_table::web_mods(
         event["shift"].as_bool().unwrap_or(false),
         event["ctrl"].as_bool().unwrap_or(false),
@@ -62,7 +62,7 @@ fn drag_mods(event: &serde_json::Value) -> crate::Mods {
     )
 }
 
-fn claim_drop_handles(files: &serde_json::Value) -> Vec<FileHandle> {
+fn claim_drop_handles(files: &rune_json::Value) -> Vec<FileHandle> {
     let Some(files) = files.as_array() else { return Vec::new() };
     files
         .iter()
@@ -89,7 +89,7 @@ impl Running {
         self.sync_input(false);
     }
 
-    pub(super) fn handle_file_drop(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
+    pub(super) fn handle_file_drop(&mut self, event: &rune_json::Value, window: &Arc<Window>) -> bool {
         match event["kind"].as_str() {
             Some("file_drag_over") => {
                 let (at, mods, allowed) = {

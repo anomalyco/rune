@@ -511,19 +511,19 @@ fn web_platform_event_parses_and_applies_shortcuts_inhibit_status() {
     };
 
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "active" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "active" })),
         ShortcutsInhibitStatus::Active
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "permission_required" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "permission_required" })),
         ShortcutsInhibitStatus::PermissionRequired
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "unsupported" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "unsupported" })),
         ShortcutsInhibitStatus::Unsupported
     );
     assert_eq!(
-        parse_shortcuts_inhibit_status(&serde_json::json!({ "status": "inactive" })),
+        parse_shortcuts_inhibit_status(&rune_json::json!({ "status": "inactive" })),
         ShortcutsInhibitStatus::Inactive
     );
 
@@ -532,10 +532,10 @@ fn web_platform_event_parses_and_applies_shortcuts_inhibit_status() {
         el()
     }, (100.0, 100.0), Env::default());
     rt.frame(0.0);
-    assert!(apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "active" })));
+    assert!(apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "active" })));
     assert_eq!(rt.shortcuts_inhibit_status(), ShortcutsInhibitStatus::Active);
-    assert!(!apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "active" })));
-    assert!(apply_shortcuts_inhibit(rt.core_mut(), &serde_json::json!({ "status": "unsupported" })));
+    assert!(!apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "active" })));
+    assert!(apply_shortcuts_inhibit(rt.core_mut(), &rune_json::json!({ "status": "unsupported" })));
     assert_eq!(rt.shortcuts_inhibit_status(), ShortcutsInhibitStatus::Unsupported);
 }
 

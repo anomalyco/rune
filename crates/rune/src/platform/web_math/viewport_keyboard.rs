@@ -349,7 +349,7 @@ pub(crate) fn resolve_scaled_visual_viewport(
 /// Parses a `platform.js` `visual` JSON array (`[top, bottom, layout_h]` when unzoomed or
 /// unclamped `[top, top + vh, layout_h, scale]` when pinch-zoomed past `1.01`), returning the
 /// resolved unscaled band + zoom flag, or `None` on pure pinch-zoom / invalid input.
-pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<WebVisualViewport> {
+pub(crate) fn parse_web_visual_viewport(value: &rune_json::Value) -> Option<WebVisualViewport> {
     let [top, bottom, layout_h] = super::platform_events::parse_visual_viewport(value)?;
     let scale = match value.as_array()?.get(3) {
         None => 1.0,
@@ -468,11 +468,11 @@ pub(crate) fn sanitize_pinch_scale(scale: f32) -> f32 {
 
 /// Parses the optional 4th element (`scale`) of `platform.js`'s `visual` JSON array, returning
 /// `1.0` when absent, invalid, or at/below the pinch-zoom threshold (`1.01`).
-pub(crate) fn parse_web_pinch_scale(value: &serde_json::Value) -> f32 {
+pub(crate) fn parse_web_pinch_scale(value: &rune_json::Value) -> f32 {
     value
         .as_array()
         .and_then(|v| v.get(3))
-        .and_then(serde_json::Value::as_f64)
+        .and_then(rune_json::Value::as_f64)
         .map_or(1.0, |s| sanitize_pinch_scale(s as f32))
 }
 

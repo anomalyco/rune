@@ -473,7 +473,7 @@ function syncEmbeddedMirrorBox(h) {
 }
 
 // Direct typed numeric bridge tags matching `platform/web/input/dom.rs` so high-frequency
-// non-text DOM events bypass `JSON.stringify` -> `Zeroizing<String>` -> `serde_json::from_str`.
+// non-text DOM events bypass `JSON.stringify` -> `Zeroizing<String>` -> `rune_json::parse_owned`.
 const FAST_MODS = 1;
 const FAST_POINTER_CANCEL = 2;
 const FAST_A11Y_SETTLE = 3;

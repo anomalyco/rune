@@ -37,20 +37,25 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
     let filters_json: std::borrow::Cow<'static, str> = if options.filters.is_empty() {
         std::borrow::Cow::Borrowed("[]")
     } else {
-        let mut buf = Vec::with_capacity(options.filters.len() * 48);
-        buf.push(b'[');
+        let mut buf = String::with_capacity(options.filters.len() * 48);
+        buf.push('[');
         for (i, (name, extensions)) in options.filters.iter().enumerate() {
             if i > 0 {
-                buf.push(b',');
+                buf.push(',');
             }
-            buf.extend_from_slice(br#"{"name":"#);
-            serde_json::to_writer(&mut buf, name).ok();
-            buf.extend_from_slice(br#","extensions":"#);
-            serde_json::to_writer(&mut buf, extensions).ok();
-            buf.push(b'}');
+            buf.push_str(r#"{"name":"#);
+            rune_json::write_escaped_str(&mut buf, name);
+            buf.push_str(r#","extensions":["#);
+            for (j, ext) in extensions.iter().enumerate() {
+                if j > 0 {
+                    buf.push(',');
+                }
+                rune_json::write_escaped_str(&mut buf, ext);
+            }
+            buf.push_str("]}");
         }
-        buf.push(b']');
-        std::borrow::Cow::Owned(String::from_utf8(buf).unwrap_or_else(|_| "[]".into()))
+        buf.push(']');
+        std::borrow::Cow::Owned(buf)
     };
     let kind_str = match kind {
         FileDialogKind::Open => "open",
@@ -69,7 +74,7 @@ pub(super) fn flush(rt: &mut RuntimeCore, bridge_handle: &JsValue) {
 }
 
 /// Delivers the browser picker's answer (`kind: "file_dialog"`) back to the runtime.
-pub(super) fn handle_event(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+pub(super) fn handle_event(rt: &mut RuntimeCore, event: &rune_json::Value) -> bool {
     let Some(id) = event["id"].as_u64() else { return false };
     if let Some(err) = event["error"].as_str() {
         rt.answer_file_dialog(id, Err(FileDialogError(err.to_owned())));

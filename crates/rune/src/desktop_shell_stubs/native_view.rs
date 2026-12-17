@@ -325,7 +325,7 @@ pub(crate) mod web {
         }
 
         #[inline(always)]
-        pub(crate) fn parse_focus_event(_event: &serde_json::Value) -> Option<WebFocusSignal> {
+        pub(crate) fn parse_focus_event(_event: &rune_json::Value) -> Option<WebFocusSignal> {
             None
         }
     }

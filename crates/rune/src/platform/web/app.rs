@@ -237,7 +237,7 @@ impl dyn WebApp + '_ {
     pub(super) fn apply_init(
         &mut self,
         shared: &SharedCore,
-        event: &serde_json::Value,
+        event: &rune_json::Value,
         viewport_changed: bool,
         pointer_changed: bool,
     ) -> super::web_math::platform_events::InitOutcome {
@@ -263,7 +263,7 @@ impl dyn WebApp + '_ {
 
     pub(super) fn apply_focus(
         &mut self,
-        event: &serde_json::Value,
+        event: &rune_json::Value,
     ) -> super::web_math::platform_events::FocusChange {
         self.driver(|rt, app| super::web_math::platform_events::apply_focus(rt, app, event))
     }
@@ -278,7 +278,7 @@ impl dyn WebApp + '_ {
     pub(super) fn apply_visibility(
         &mut self,
         shared: &SharedCore,
-        event: &serde_json::Value,
+        event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction {
         self.driver(|rt, app| super::web_math::platform_events::apply_visibility(rt, app, shared, event))
     }
@@ -287,7 +287,7 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.notify_url_change(app, url))
     }
 
-    pub(super) fn apply_clock_change(&mut self, event: &serde_json::Value) -> bool {
+    pub(super) fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool {
         self.driver(|rt, app| super::web_math::platform_events::apply_clock_change(rt, app, event))
     }
 
@@ -384,7 +384,7 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.web_edit_context(app, mirror))
     }
 
-    pub(super) fn web_key(&mut self, event: &serde_json::Value) -> bool {
+    pub(super) fn web_key(&mut self, event: &rune_json::Value) -> bool {
         self.driver(|rt, app| rt.web_key(app, event))
     }
 
@@ -392,11 +392,11 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| rt.web_tab_enter(app, backward))
     }
 
-    pub(super) fn web_ime(&mut self, event: &serde_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool {
+    pub(super) fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool {
         self.driver(|rt, app| rt.web_ime(app, event, mirror))
     }
 
-    pub(super) fn web_edit(&mut self, event: &serde_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
+    pub(super) fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
         self.driver(|rt, app| rt.web_edit(app, event, mirror));
     }
 
