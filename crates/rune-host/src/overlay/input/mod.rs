@@ -187,7 +187,7 @@ impl OverlayCore {
         if prewarm.is_empty() {
             return;
         }
-        let changed = rune_render::element_shader::merge_prewarm_specs(
+        let changed = rune_render_core::element_shader::merge_prewarm_specs(
             &mut self.prewarm_shaders,
             prewarm.iter().cloned(),
         );

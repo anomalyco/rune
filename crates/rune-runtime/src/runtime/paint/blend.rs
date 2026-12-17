@@ -241,7 +241,7 @@ impl RuntimeCore {
 
     /// Derives the pass clear colour from `self.instances[0]` when it is a plain, opaque,
     /// unclipped `KIND_RECT` covering all of `target` (device pixels) per
-    /// [`rune_render::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
+    /// [`rune_render_core::draw::ground::ground_of`], so transparent-root shells (such as zoom wrappers
     /// whose first child paints the window background) match `cleared_ground_range` and skip
     /// shading `instances[0]`.
     #[inline]
@@ -255,7 +255,7 @@ impl RuntimeCore {
             return None;
         }
         let viewport = (w as u32, h as u32);
-        rune_render::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
+        rune_render_core::draw::ground::ground_of(self.instances.first(), viewport, self.paint.srgb_blend)
             .map(|g| g.fill)
     }
 }

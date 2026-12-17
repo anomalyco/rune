@@ -1,5 +1,5 @@
 //! Preserved WebGL2 / GLSL ES 3.00 shader compatibility regression suite (moved from
-//! `crates/rune-render/src/webgl_shader_tests.rs` so `rune-render` drops its `naga` dev-dep
+//! `crates/rune-render-core/src/webgl_shader_tests.rs` so `rune-render` drops its `naga` dev-dep
 //! without losing any GLSL ES 3.00 coverage).
 
 use std::path::PathBuf;
@@ -120,16 +120,16 @@ fn check_webgl2_shader(
     Ok(outputs)
 }
 
-#[path = "../../../crates/rune-render/src/wgsl_minify.rs"]
+#[path = "../../../crates/rune-render-core/src/wgsl_minify.rs"]
 mod wgsl_minify;
 
 use wgsl_minify::minify as minify_wgsl;
 #[test]
 fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     let root = repo_root();
-    let clip = read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-    let shader = read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
-    let outline = read_lf(&root, "crates/rune-render/src/shaders/outline.wgsl");
+    let clip = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let shader = read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
+    let outline = read_lf(&root, "crates/rune-render-core/src/shaders/outline.wgsl");
     let classic = format!("{clip}\n{shader}");
     let windfoil = windfoil_wgsl(&clip, &shader, &outline);
     let el_prelude = extract_raw_wgsl(
@@ -140,24 +140,24 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
     let mut cases: Vec<(String, String, Vec<(&str, f64)>)> = vec![
         ("uber_wgsl::classic".into(), classic.clone(), Vec::new()),
         ("uber_wgsl::windfoil".into(), windfoil.clone(), Vec::new()),
-        ("backdrop_blur.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/backdrop_blur.wgsl"), Vec::new()),
-        ("backdrop_composite.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render/src/shaders/backdrop_composite.wgsl")), Vec::new()),
-        ("backdrop_composite_filter.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/backdrop_blur/filter.rs"), "pub const FILTER_COMPOSITE_WGSL: &str = r#\"")), Vec::new()),
-        ("surface_alpha.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/surface_alpha.wgsl"), Vec::new()),
-        ("damaged_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/damaged.rs"), "pub const BLIT_WGSL: &str = r#\""), Vec::new()),
-        ("backdrop_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/pass/blit.rs"), "pub const BACKDROP_BLIT_WGSL: &str = r#\""), Vec::new()),
+        ("backdrop_blur.wgsl".into(), read_lf(&root, "crates/rune-render-fx/src/shaders/backdrop_blur.wgsl"), Vec::new()),
+        ("backdrop_composite.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render-fx/src/shaders/backdrop_composite.wgsl")), Vec::new()),
+        ("backdrop_composite_filter.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render-fx/src/backdrop_blur/filter.rs"), "pub const FILTER_COMPOSITE_WGSL: &str = r#\"")), Vec::new()),
+        ("surface_alpha.wgsl".into(), read_lf(&root, "crates/rune-render-core/src/shaders/surface_alpha.wgsl"), Vec::new()),
+        ("damaged_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render-core/src/damaged.rs"), "pub const BLIT_WGSL: &str = r#\""), Vec::new()),
+        ("backdrop_blit.wgsl".into(), extract_raw_wgsl(&read_lf(&root, "crates/rune-render-core/src/pass/blit.rs"), "pub const BACKDROP_BLIT_WGSL: &str = r#\""), Vec::new()),
         ("video.wgsl".into(), read_lf(&root, "crates/rune-media-surface/src/native_surface/video.wgsl"), Vec::new()),
-        ("image_fast.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/image_fast.wgsl"), Vec::new()),
-        ("rect_opaque.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/rect_opaque.wgsl"), Vec::new()),
-        ("rect_fast.wgsl".into(), read_lf(&root, "crates/rune-render/src/shaders/rect_fast.wgsl"), Vec::new()),
-        ("inline_cutout.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render/src/layers/cutout/wgsl.rs"), "pub const WGSL: &str = r#\"")), Vec::new()),
-        ("glyph_compact.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render/src/shaders/glyph_compact.wgsl")), Vec::new()),
+        ("image_fast.wgsl".into(), read_lf(&root, "crates/rune-render-core/src/shaders/image_fast.wgsl"), Vec::new()),
+        ("rect_opaque.wgsl".into(), read_lf(&root, "crates/rune-render-core/src/shaders/rect_opaque.wgsl"), Vec::new()),
+        ("rect_fast.wgsl".into(), read_lf(&root, "crates/rune-render-core/src/shaders/rect_fast.wgsl"), Vec::new()),
+        ("inline_cutout.wgsl".into(), format!("{clip}\n{}", extract_raw_wgsl(&read_lf(&root, "crates/rune-render-fx/src/layers/cutout/wgsl.rs"), "pub const WGSL: &str = r#\"")), Vec::new()),
+        ("glyph_compact.wgsl".into(), format!("{clip}\n{}", read_lf(&root, "crates/rune-render-core/src/shaders/glyph_compact.wgsl")), Vec::new()),
     ];
     for kind in [0u32, 1, 2, 7, 8] {
         cases.push((format!("uber_pinned_k{kind}"), pinned_wgsl(&windfoil, kind), Vec::new()));
         cases.push((format!("uber_pinned_classic_k{kind}"), pinned_wgsl(&classic, kind), Vec::new()));
     }
-    let layer_blur = read_lf(&root, "crates/rune-render/src/shaders/layer_blur.wgsl");
+    let layer_blur = read_lf(&root, "crates/rune-render-fx/src/shaders/layer_blur.wgsl");
     for (i, &(mode, additive)) in [(0.0, 0.0), (0.0, 1.0), (2.0, 0.0), (2.0, 1.0), (3.0, 0.0)].iter().enumerate() {
         cases.push((format!("layer_blur[{i}]"), layer_blur.clone(), vec![("MODE", mode), ("ADDITIVE", additive)]));
     }
@@ -199,13 +199,13 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     let nested = "let/* outer /* inner */ outer */x: f32 = 1.0; // trailing\n\n   let   y = x;\n";
     assert_eq!(minify_wgsl(nested), "let x: f32 = 1.0;\nlet y = x;");
 
-    let clip_raw = read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-    let shader_raw = read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
-    let outline_raw = read_lf(&root, "crates/rune-render/src/shaders/outline.wgsl");
-    let blur_raw = read_lf(&root, "crates/rune-render/src/shaders/backdrop_blur.wgsl");
-    let comp_raw = read_lf(&root, "crates/rune-render/src/shaders/backdrop_composite.wgsl");
-    let lblur_raw = read_lf(&root, "crates/rune-render/src/shaders/layer_blur.wgsl");
-    let salpha_raw = read_lf(&root, "crates/rune-render/src/shaders/surface_alpha.wgsl");
+    let clip_raw = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let shader_raw = read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
+    let outline_raw = read_lf(&root, "crates/rune-render-core/src/shaders/outline.wgsl");
+    let blur_raw = read_lf(&root, "crates/rune-render-fx/src/shaders/backdrop_blur.wgsl");
+    let comp_raw = read_lf(&root, "crates/rune-render-fx/src/shaders/backdrop_composite.wgsl");
+    let lblur_raw = read_lf(&root, "crates/rune-render-fx/src/shaders/layer_blur.wgsl");
+    let salpha_raw = read_lf(&root, "crates/rune-render-core/src/shaders/surface_alpha.wgsl");
 
     let clip = minify_wgsl(&clip_raw);
     let shader = minify_wgsl(&shader_raw);
@@ -256,10 +256,10 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
 #[test]
 fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
     let root = repo_root();
-    let clip = read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-    let shader = read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
-    let outline = read_lf(&root, "crates/rune-render/src/shaders/outline.wgsl");
-    let variant_rs = read_lf(&root, "crates/rune-render/src/variant.rs");
+    let clip = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let shader = read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
+    let outline = read_lf(&root, "crates/rune-render-core/src/shaders/outline.wgsl");
+    let variant_rs = read_lf(&root, "crates/rune-render-core/src/variant.rs");
 
     let rgb_start = outline.find("fn outline_rgb(").expect("outline_rgb");
     let rgb_tail = &outline[rgb_start..];
@@ -278,11 +278,11 @@ fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
     let dual = dual_wgsl(&windfoil, &variant_rs);
     let lcd = format!(
         "enable dual_source_blending;\n{clip}\n{}",
-        read_lf(&root, "crates/rune-render/src/shaders/glyph_compact_lcd.wgsl")
+        read_lf(&root, "crates/rune-render-core/src/shaders/glyph_compact_lcd.wgsl")
     );
     let lcd_atlas = format!(
         "enable dual_source_blending;\n{clip}\n{}",
-        read_lf(&root, "crates/rune-render/src/shaders/glyph_lcd_atlas.wgsl")
+        read_lf(&root, "crates/rune-render-core/src/shaders/glyph_lcd_atlas.wgsl")
     );
     for (name, src) in [("dual_wgsl", dual.as_str()), ("glyph_compact_lcd", &lcd), ("glyph_lcd_atlas", &lcd_atlas)] {
         let m = wgsl::parse_str(src).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -295,9 +295,9 @@ fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
 #[test]
 fn blur_atlas_shaders_translate_to_valid_webgl2_glsl() {
     let root = repo_root();
-    let clip = read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-    let blur = read_lf(&root, "crates/rune-render/src/shaders/blur_atlas.wgsl");
-    let comp = format!("{clip}\n{}", read_lf(&root, "crates/rune-render/src/shaders/blur_atlas_composite.wgsl"));
+    let clip = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+    let blur = read_lf(&root, "crates/rune-render-fx/src/shaders/blur_atlas.wgsl");
+    let comp = format!("{clip}\n{}", read_lf(&root, "crates/rune-render-fx/src/shaders/blur_atlas_composite.wgsl"));
     check_webgl2_shader("blur_atlas_blur", &blur, &[]).unwrap_or_else(|e| panic!("{e}"));
     check_webgl2_shader("blur_atlas_composite", &comp, &[]).unwrap_or_else(|e| panic!("{e}"));
 }

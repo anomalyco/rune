@@ -37,7 +37,7 @@ pub struct Gpu {
     /// dropping `Gpu` unregisters the worker, evicts resident image handles, and joins every
     /// active upload task strictly before `wgpu::Device` drops (#6107).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[doc(hidden)] pub image_uploader: rune_render::ImageUploadGuard,
+    #[doc(hidden)] pub image_uploader: rune_render_core::ImageUploadGuard,
     pub device: rune_gpu::Device,
     pub queue: rune_gpu::Queue,
     /// Cached adapter backend so per-frame checks avoid `adapter.get_info()` heap allocations.

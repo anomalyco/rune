@@ -592,7 +592,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
         assert_eq!(fast.instances[caret_at].rect, base_rect, "{label}: caret rect must stay stable");
 
         // Verify scissor damage bounds cover the caret even when fill == [0.0; 4] on Hidden.
-        let dmg = rune_render::damaged::cull::patched_bounds(&fast.instances, caret_at, 240, 120);
+        let dmg = rune_render_core::damaged::cull::patched_bounds(&fast.instances, caret_at, 240, 120);
         assert!(dmg[2] > dmg[0] && dmg[3] > dmg[1], "{label}: empty damage rect {dmg:?}");
         assert!(
             (dmg[0] as f32) <= base_rect[0] + 0.5

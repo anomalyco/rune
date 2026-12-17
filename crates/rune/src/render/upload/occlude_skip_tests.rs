@@ -250,7 +250,7 @@ fn skip_occlusion_rebuild_on_color_and_phase_updates_matches_full_rebuild() {
 #[test]
 fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -319,7 +319,7 @@ fn skip_prepare_layers_when_changes_are_outside_layer_scopes() {
 #[test]
 fn rebind_all_and_clear_layer_cache_tags_invalidate_kept_layer_plan() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
@@ -426,7 +426,7 @@ fn changes_layer_structure_ignores_same_kind_run_reclassification() {
 #[test]
 fn rect_large_rebatch_preserves_scoped_layer_scan_while_structural_change_invalidates() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let (device, queue) = (&gpu.device, &gpu.queue);
     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));

@@ -249,8 +249,8 @@ fn unfocused_quiet_blit_probe_fails_closed_on_every_ineligible_input() {
 #[test]
 fn active_unfocused_synthetic_present_primes_blits_and_releases_on_idle_rest() {
     use super::prepare::{UnfocusedQuietArm, prepare_unfocused_synthetic_quiet_blit};
-    use rune_render::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
-    use rune_render::damaged::{RetainedDamagePolicy, RetainedState};
+    use rune_render_core::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
+    use rune_render_core::damaged::{RetainedDamagePolicy, RetainedState};
     use std::time::Duration;
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };

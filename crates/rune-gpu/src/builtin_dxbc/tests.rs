@@ -159,7 +159,7 @@ fn register_builtin_dxbc_library_is_idempotent_and_validates_inputs() {
 #[test]
 fn layer_blur_dxbc_specialization_constants_resolve_distinct_blobs() {
     register_effects_dxbc_library();
-    let lb = include_str!("../../../rune-render/src/shaders/layer_blur.wgsl");
+    let lb = include_str!("../../../rune-render-fx/src/shaders/layer_blur.wgsl");
     let def_fs = lookup_builtin_dxbc_with_constants(lb, "fs", &[])
         .expect("layer_blur default fs DXBC must resolve");
     let mode2_add_fs =

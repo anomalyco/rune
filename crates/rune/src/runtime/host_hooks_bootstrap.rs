@@ -378,6 +378,8 @@ pub(crate) fn register_bootstraps() {
         ),
     ))]
     crate::window::tooling_hooks::register_bootstrap(crate::tooling::ensure_window_hooks);
+    #[cfg(any(feature = "layer-effects", test))]
+    rune_render_fx::register_fx_bootstrap();
     rune_runtime_paint::register_paint_hooks();
     rune_runtime_a11y::register_a11y_hooks();
     rune_runtime_a11y::register_web_hooks();

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use rune::render::{Gpu, KIND_GLYPH, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, Live, Runtime, TextStyle, col, el, text};
-use rune_render::gpu_timer::summarize_strict_gpu_series_ms;
+use rune_render_core::gpu_timer::summarize_strict_gpu_series_ms;
 
 const WARMUP_FRAMES: usize = 20;
 const MEASURED_FRAMES: usize = 200;

@@ -728,7 +728,7 @@ fn drop_effect_shader_modules_releases_modules_keeps_pipelines_and_recreates_on_
     use crate::render::layers::scroll_fade_blur::ScrollFadeBlurPipelines;
 
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    rune_render::layers::register_layer_effects();
+    rune_render_fx::layers::register_layer_effects();
     let device = &gpu.device;
     let mut r = Renderer::new(device, OFFSCREEN_FORMAT);
 

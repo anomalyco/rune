@@ -246,7 +246,7 @@ impl Damage {
             return pct;
         }
         let pct = most_pct_for_policy(
-            rune_render::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
+            rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter)),
         );
         self.most_pct_cache = Some((key, pct));
         pct

@@ -60,16 +60,16 @@ fn windfoil_wgsl(clip: &str, shader: &str, outline: &str) -> String {
 /// backdrop-blur, and mipmap shaders), `"media"` (`rune-media-surface`), `"fx"` (`rune-fx`), and
 /// `"light"` (`rune-light`).
 fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
-    let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
-    let shader = include_str!("../../rune-render/src/shaders/shader.wgsl");
-    let outline = include_str!("../../rune-render/src/shaders/outline.wgsl");
+    let clip = include_str!("../../rune-render-core/src/shaders/clip.wgsl");
+    let shader = include_str!("../../rune-render-core/src/shaders/shader.wgsl");
+    let outline = include_str!("../../rune-render-core/src/shaders/outline.wgsl");
     let windfoil = windfoil_wgsl(clip, shader, outline);
     let fx_common = include_str!("../../rune-fx/src/shaders/common.wgsl");
     let light_common = include_str!("../src/shaders/common.wgsl");
     let gi = include_str!("../src/shaders/gi.wgsl");
     let glass = include_str!("../src/shaders/glass.wgsl");
-    let drop_shadow_rs = include_str!("../../rune-render/src/layers/drop_shadow/wgsl.rs");
-    let scroll_fade_rs = include_str!("../../rune-render/src/layers/scroll_fade_blur/wgsl.rs");
+    let drop_shadow_rs = include_str!("../../rune-render-fx/src/layers/drop_shadow/wgsl.rs");
+    let scroll_fade_rs = include_str!("../../rune-render-fx/src/layers/scroll_fade_blur/wgsl.rs");
     let sfb_gauss = extract_raw_wgsl(
         scroll_fade_rs,
         "const PROGRESSIVE_GAUSSIAN_WGSL: &str = r#\"",
@@ -90,26 +90,26 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "rune/glyph_compact.wgsl",
             format!(
                 "{clip}\n{}",
-                include_str!("../../rune-render/src/shaders/glyph_compact.wgsl")
+                include_str!("../../rune-render-core/src/shaders/glyph_compact.wgsl")
             ),
         ),
         (
             "core",
             "rune/glyph_compact_unfaded.wgsl",
-            include_str!("../../rune-render/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
+            include_str!("../../rune-render-core/src/shaders/glyph_compact_unfaded.wgsl").to_owned(),
         ),
         // effects (lazily registered via rune_gpu::register_effects_metallib)
         (
             "effects",
             "rune/backdrop_blur.wgsl",
-            include_str!("../../rune-render/src/shaders/backdrop_blur.wgsl").to_owned(),
+            include_str!("../../rune-render-fx/src/shaders/backdrop_blur.wgsl").to_owned(),
         ),
         (
             "effects",
             "rune/backdrop_composite.wgsl",
             format!(
                 "{clip}\n{}",
-                include_str!("../../rune-render/src/shaders/backdrop_composite.wgsl")
+                include_str!("../../rune-render-fx/src/shaders/backdrop_composite.wgsl")
             ),
         ),
         (
@@ -118,7 +118,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    include_str!("../../rune-render/src/backdrop_blur/filter.rs"),
+                    include_str!("../../rune-render-fx/src/backdrop_blur/filter.rs"),
                     "pub const FILTER_COMPOSITE_WGSL: &str = r#\""
                 )
             ),
@@ -126,26 +126,26 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
         (
             "effects",
             "rune/layer_blur.wgsl",
-            include_str!("../../rune-render/src/shaders/layer_blur.wgsl").to_owned(),
+            include_str!("../../rune-render-fx/src/shaders/layer_blur.wgsl").to_owned(),
         ),
         (
             "effects",
             "rune/blur_atlas.wgsl",
-            include_str!("../../rune-render/src/shaders/blur_atlas.wgsl").to_owned(),
+            include_str!("../../rune-render-fx/src/shaders/blur_atlas.wgsl").to_owned(),
         ),
         (
             "effects",
             "rune/blur_atlas_composite.wgsl",
             format!(
                 "{clip}\n{}",
-                include_str!("../../rune-render/src/shaders/blur_atlas_composite.wgsl")
+                include_str!("../../rune-render-fx/src/shaders/blur_atlas_composite.wgsl")
             ),
         ),
         (
             "core",
             "rune/damage_blit",
             extract_raw_wgsl(
-                include_str!("../../rune-render/src/damaged.rs"),
+                include_str!("../../rune-render-core/src/damaged.rs"),
                 "pub const BLIT_WGSL: &str = r#\"",
             ),
         ),
@@ -153,7 +153,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "core",
             "rune/backdrop_blit",
             extract_raw_wgsl(
-                include_str!("../../rune-render/src/pass/blit.rs"),
+                include_str!("../../rune-render-core/src/pass/blit.rs"),
                 "pub const BACKDROP_BLIT_WGSL: &str = r#\"",
             ),
         ),
@@ -161,7 +161,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "core",
             "rune/damage_clear",
             extract_raw_wgsl(
-                include_str!("../../rune-render/src/damaged/retained/blit.rs"),
+                include_str!("../../rune-render-core/src/damaged/retained/blit.rs"),
                 "const CLEAR_WGSL: &str = r#\"",
             ),
         ),
@@ -169,7 +169,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             "core",
             "rune/csd_corners",
             extract_raw_wgsl(
-                include_str!("../../rune-render/src/csd_corners.rs"),
+                include_str!("../../rune-render-core/src/csd_corners.rs"),
                 "Some(\"rounded corners\"),\n                            r#\"",
             ),
         ),
@@ -202,7 +202,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    include_str!("../../rune-render/src/layers/mask.rs"),
+                    include_str!("../../rune-render-fx/src/layers/mask.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -213,7 +213,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    include_str!("../../rune-render/src/layers/affine.rs"),
+                    include_str!("../../rune-render-fx/src/layers/affine.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -224,7 +224,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    include_str!("../../rune-render/src/layers/cutout/wgsl.rs"),
+                    include_str!("../../rune-render-fx/src/layers/cutout/wgsl.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -235,7 +235,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
             format!(
                 "{clip}\n{}",
                 extract_raw_wgsl(
-                    include_str!("../../rune-render/src/layers/motion_blur/wgsl.rs"),
+                    include_str!("../../rune-render-fx/src/layers/motion_blur/wgsl.rs"),
                     "pub const WGSL: &str = r#\""
                 )
             ),
@@ -251,7 +251,7 @@ fn builtin_shader_inventory() -> Vec<(&'static str, &'static str, String)> {
         (
             "core",
             "rune/surface_alpha.wgsl",
-            include_str!("../../rune-render/src/shaders/surface_alpha.wgsl").to_owned(),
+            include_str!("../../rune-render-core/src/shaders/surface_alpha.wgsl").to_owned(),
         ),
         // rune-media-surface
         (

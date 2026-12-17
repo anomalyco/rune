@@ -6,7 +6,7 @@ license.workspace = true
 description = "Resolved 128-byte device-pixel paint ABI, WGSL-derived shader constants, and pure packing/bounds helpers for Rune."
 
 [features]
-# Exposes test-only `TileGrid::{cols, rows}` fields to downstream test suites (forwarded by `rune-render/test-hooks`).
+# Exposes test-only `TileGrid::{cols, rows}` fields to downstream test suites (forwarded by `rune-render-core/test-hooks`).
 test-hooks = []
 
 [dependencies]

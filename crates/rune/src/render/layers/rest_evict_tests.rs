@@ -425,7 +425,7 @@ fn rect_only_isolated_layer_after_overflow_glyph_renders_without_missing_page_pa
         renderer
             .image_batches
             .iter()
-            .any(|(r, b)| r.contains(&2) && *b == rune_render::BatchBind::Image(0)),
+            .any(|(r, b)| r.contains(&2) && *b == rune_render_core::BatchBind::Image(0)),
         "rect-only isolated layer must not inherit BatchBind::Glyph(0): {:?}",
         renderer.image_batches,
     );

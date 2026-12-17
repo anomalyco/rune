@@ -26,7 +26,7 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # separate 1-thread group alongside other macOS GPU tests.
 [[profile.default.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'package(rune-gpu) | package(rune-render) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+filter = 'package(rune-gpu) | package(rune-render-core) | package(rune-render-fx) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
 test-group = 'macos-gpu'
 
 # Serialize heavy GPU burst tests so concurrent Metal submissions do not hit watchdog hangs.
@@ -45,7 +45,7 @@ final-status-level = "slow"
 
 [[profile.ci.overrides]]
 platform = 'cfg(target_os = "macos")'
-filter = 'package(rune-gpu) | package(rune-render) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+filter = 'package(rune-gpu) | package(rune-render-core) | package(rune-render-fx) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
 test-group = 'macos-gpu'
 
 [[profile.ci.overrides]]

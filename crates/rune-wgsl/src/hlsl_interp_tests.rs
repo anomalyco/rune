@@ -252,9 +252,9 @@ fn rejects_non_vec4_f32_invariant_position() {
 
 #[test]
 fn blur_atlas_and_backdrop_composite_emit_nointerpolation_and_compile_with_fxc() {
-    let clip = include_str!("../../rune-render/src/shaders/clip.wgsl");
-    let blur_body = include_str!("../../rune-render/src/shaders/blur_atlas_composite.wgsl");
-    let backdrop_body = include_str!("../../rune-render/src/shaders/backdrop_composite.wgsl");
+    let clip = include_str!("../../rune-render-core/src/shaders/clip.wgsl");
+    let blur_body = include_str!("../../rune-render-fx/src/shaders/blur_atlas_composite.wgsl");
+    let backdrop_body = include_str!("../../rune-render-fx/src/shaders/backdrop_composite.wgsl");
 
     let blur_src = format!("{clip}\n{blur_body}");
     let blur_hlsl = compile_to_hlsl(&blur_src, &HlslOptions::default())

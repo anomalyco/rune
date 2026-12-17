@@ -25,15 +25,15 @@ use super::*;
 /// Minimum target pixel dimension accepted by `paint_at_scale` / `paint_rect_at_scale` /
 /// `paint_subtree_at_scale`.
 const MIN_SCALE_DIM: f32 = 1.0;
-/// Maximum backdrop-blur standard deviation supported by `rune_render::backdrop_blur::SIGMAS`.
+/// Maximum backdrop-blur standard deviation supported by `rune_render_core::backdrop_blur::SIGMAS`.
 const MAX_BACKDROP_SIGMA: f32 = 156.2;
 
 pub use crate::runtime::paint::ScaledPaint;
 
 #[cfg(feature = "media")]
-#[doc(hidden)] pub type ScaledPaintParts = rune_render::ScaledPaintParts<crate::NativeSurface>;
+#[doc(hidden)] pub type ScaledPaintParts = rune_render_core::ScaledPaintParts<crate::NativeSurface>;
 #[cfg(not(feature = "media"))]
-#[doc(hidden)] pub type ScaledPaintParts = rune_render::ScaledPaintParts;
+#[doc(hidden)] pub type ScaledPaintParts = rune_render_core::ScaledPaintParts;
 
 /// Returns the grayscale twin for a subpixel RGB `FontSmoothing` mode, or `None` when already
 /// grayscale.

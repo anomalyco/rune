@@ -304,7 +304,7 @@ fn filter_composite_wgsl_validates_with_naga_and_matches_uniform_abi() {
     assert!(!luma_u.preserves_alpha());
 
     // Validate WGSL and assert exact struct sizes & std140/WGSL field offsets.
-    let source = rune_render::backdrop_blur::filter_composite_wgsl();
+    let source = rune_render_fx::backdrop_blur::filter_composite_wgsl();
     let module = parse_and_validate(&source)
         .unwrap_or_else(|e| panic!("filter_composite_wgsl validation failed: {e}"));
 

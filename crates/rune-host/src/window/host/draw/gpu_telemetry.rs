@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rune_render::gpu_timer::TimerPollMode;
+use rune_render_core::gpu_timer::TimerPollMode;
 
 use crate::time::Instant;
 
@@ -673,7 +673,7 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use rune_render::gpu_timer::TimerPollMode;
+    use rune_render_core::gpu_timer::TimerPollMode;
 
     use super::{AcquireMissKind, WindowGpuTelemetry, post_frame_timer_poll_mode};
 

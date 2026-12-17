@@ -1,4 +1,4 @@
-//! Concrete `rune-media-surface` implementation of [`rune_render::surface_hooks`], registered lazily on
+//! Concrete `rune-media-surface` implementation of [`rune_render_core::surface_hooks`], registered lazily on
 //! first native-surface or video entry point so `rune-render` compiles without depending on
 //! `rune-media-surface` and Thin LTO dead-strips the native-surface backend from apps without surfaces.
 
@@ -8,7 +8,7 @@ use std::any::Any;
 
 use rune_core::Blend;
 use rune_image::place::ImportResidency;
-use rune_render::surface_hooks::{
+use rune_render_core::surface_hooks::{
     HostedSurface, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
     SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
     surface_backend_hooks,

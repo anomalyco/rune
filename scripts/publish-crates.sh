@@ -213,7 +213,8 @@ CRATES=(
   "crates/rune-el|rune-el|rune-ui-el|rune_ui_el|MIT"
   "crates/rune-media-surface|rune-media-surface|rune-ui-media-surface|rune_ui_media_surface|MIT"
   "crates/rune-media-av|rune-media-av|rune-ui-media-av|rune_ui_media_av|MIT"
-  "crates/rune-render|rune-render|rune-ui-render|rune_ui_render|MIT"
+  "crates/rune-render-core|rune-render-core|rune-ui-render-core|rune_ui_render_core|MIT"
+  "crates/rune-render-fx|rune-render-fx|rune-ui-render-fx|rune_ui_render_fx|MIT"
   "crates/rune-preview|rune-preview|rune-ui-preview|rune_ui_preview|MIT"
   "crates/rune-runtime|rune-runtime|rune-ui-runtime|rune_ui_runtime|MIT"
   "crates/rune-runtime-paint|rune-runtime-paint|rune-ui-runtime-paint|rune_ui_runtime_paint|MIT"
@@ -336,7 +337,7 @@ if [ "$local_font_count" -lt 7 ]; then
 fi
 
 # Verify crate-local WGSL shader copies in crates/rune-paint/shaders/ exist and match the
-# canonical shaders in crates/rune-render/src/shaders/ (byte-exact after CRLF -> LF).
+# canonical shaders in crates/rune-render-{core,fx}/src/shaders/ (byte-exact after CRLF -> LF).
 echo "==> Verifying crate-local WGSL shader sources in staged rune-ui-paint"
 PAINT_SHADER_FILES=(
   "clip.wgsl"
@@ -368,12 +369,16 @@ shaders_equal_lf() {
   esac
 }
 for rel in "${PAINT_SHADER_FILES[@]}"; do
-  src_f="$SRC/crates/rune-render/src/shaders/$rel"
+  case "$rel" in
+    layer_blur.wgsl|backdrop_blur.wgsl|backdrop_composite.wgsl) owner="rune-render-fx" ;;
+    *) owner="rune-render-core" ;;
+  esac
+  src_f="$SRC/crates/$owner/src/shaders/$rel"
   dst_f="$SRC/crates/rune-paint/shaders/$rel"
-  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
+  [ -f "$src_f" ] || { printf 'error: expected shader source missing at %s: crates/%s/src/shaders/%s\n' "$SHORT_SHA" "$owner" "$rel" >&2; exit 1; }
   [ -f "$dst_f" ] || { printf 'error: expected crate-local rune-paint shader missing at %s: %s\n' "$SHORT_SHA" "$rel" >&2; exit 1; }
   if ! shaders_equal_lf "$src_f" "$dst_f"; then
-    printf 'error: crates/rune-paint/shaders/%s differs from crates/rune-render/src/shaders/%s at %s\n' "$rel" "$rel" "$SHORT_SHA" >&2
+    printf 'error: crates/rune-paint/shaders/%s differs from crates/%s/src/shaders/%s at %s\n' "$rel" "$owner" "$rel" "$SHORT_SHA" >&2
     exit 1
   fi
 done

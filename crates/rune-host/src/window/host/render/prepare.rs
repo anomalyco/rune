@@ -175,9 +175,9 @@ use super::*;
             let rt = host.app.rt();
             let surface_damage = renderer.core.plan_surface_damage(&rt.instances, size);
             let (surface_whole, surface_rects): (bool, &[[u32; 4]]) = match &surface_damage {
-                rune_render::upload::surfaces::SurfaceDamagePlan::Unchanged => (false, &[]),
-                rune_render::upload::surfaces::SurfaceDamagePlan::Rects(r) => (false, r.as_slice()),
-                rune_render::upload::surfaces::SurfaceDamagePlan::Whole => (true, &[]),
+                rune_render_core::upload::surfaces::SurfaceDamagePlan::Unchanged => (false, &[]),
+                rune_render_core::upload::surfaces::SurfaceDamagePlan::Rects(r) => (false, r.as_slice()),
+                rune_render_core::upload::surfaces::SurfaceDamagePlan::Whole => (true, &[]),
             };
             let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
             let copy_dst = crate::render::damage_restore_via_copy(l.config.usage, gpu.backend());
@@ -599,8 +599,8 @@ impl UnfocusedQuietBlitProbe {
     copy_dst: bool,
     now: crate::time::Instant,
 ) -> UnfocusedQuietArm {
-    use rune_render::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
-    use rune_render::damaged::{
+    use rune_render_core::damaged::retained::UNFOCUSED_RETAINED_RELEASE_AFTER;
+    use rune_render_core::damaged::{
         Blit, Clear, Retained, RetainedDamagePolicy, RetainedHazards, RetainedSpec, RetainedState,
     };
 
@@ -636,7 +636,7 @@ impl UnfocusedQuietBlitProbe {
         }
         let mobile_tbdr_gated = d.policy == RetainedDamagePolicy::MobileTbdr
             && d.policy.gates_small_area_for(size, format);
-        let step = if !rune_render::damaged::supports_clear(clear) {
+        let step = if !rune_render_core::damaged::supports_clear(clear) {
             Step::Reject("clear")
         } else if size.0 == 0 || size.1 == 0 {
             Step::Reject("size")

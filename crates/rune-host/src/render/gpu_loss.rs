@@ -274,7 +274,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
-        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
+        rune_render_core::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -299,7 +299,7 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
-        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
+        rune_render_core::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
@@ -409,7 +409,7 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
-        rune_render::evict_image_uploader_by_key(image_uploader_key);
+        rune_render_core::evict_image_uploader_by_key(image_uploader_key);
         if let Some(cache) = pipelines.upgrade() {
             cache.evict();
         }

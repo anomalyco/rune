@@ -30,16 +30,21 @@ pub struct LoadedShaders {
 /// When built inside the Rune workspace where `../rune-render/src/shaders` exists, requires all
 /// six canonical files to exist and match (after LF normalization), recording each path for Cargo
 /// rerun tracking.
+pub fn canonical_crate_for(name: &str) -> &'static str {
+    match name {
+        "layer_blur.wgsl" | "backdrop_blur.wgsl" | "backdrop_composite.wgsl" => "rune-render-fx",
+        _ => "rune-render-core",
+    }
+}
+
 pub fn load_shaders(manifest_dir: &Path) -> Result<LoadedShaders, String> {
     let local_dir = manifest_dir.join("shaders");
-    let workspace_render_dir = manifest_dir.join("../rune-render/src/shaders");
-    let check_workspace = workspace_render_dir.is_dir();
+    let core_dir = manifest_dir.join("../rune-render-core/src/shaders");
+    let fx_dir = manifest_dir.join("../rune-render-fx/src/shaders");
+    let check_core = core_dir.is_dir();
+    let check_fx = fx_dir.is_dir();
 
-    let mut rerun_paths = Vec::with_capacity(if check_workspace {
-        SHADER_FILES.len() * 2
-    } else {
-        SHADER_FILES.len()
-    });
+    let mut rerun_paths = Vec::with_capacity(SHADER_FILES.len() * 2);
     let mut contents = Vec::with_capacity(SHADER_FILES.len());
 
     for name in SHADER_FILES {
@@ -47,13 +52,19 @@ pub fn load_shaders(manifest_dir: &Path) -> Result<LoadedShaders, String> {
         let local_path = local_dir.join(name);
         let local = read_lf(&local_path, "crate-local")?;
 
-        if check_workspace {
-            let workspace_path = workspace_render_dir.join(name);
-            rerun_paths.push(format!("../rune-render/src/shaders/{name}"));
+        let owner = canonical_crate_for(name);
+        let (check_owner, owner_dir) = if owner == "rune-render-fx" {
+            (check_fx, &fx_dir)
+        } else {
+            (check_core, &core_dir)
+        };
+        if check_owner {
+            let workspace_path = owner_dir.join(name);
+            rerun_paths.push(format!("../{owner}/src/shaders/{name}"));
             let canonical = read_lf(&workspace_path, "workspace")?;
             if local != canonical {
                 return Err(format!(
-                    "crates/rune-paint/shaders/{name} differs from crates/rune-render/src/shaders/{name}; copy crates/rune-render/src/shaders/{name} to crates/rune-paint/shaders/{name}"
+                    "crates/rune-paint/shaders/{name} differs from crates/{owner}/src/shaders/{name}; copy crates/{owner}/src/shaders/{name} to crates/rune-paint/shaders/{name}"
                 ));
             }
         }

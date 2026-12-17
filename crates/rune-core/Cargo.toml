@@ -10,7 +10,7 @@ default = ["jspi", "json"]
 # JSON serialization and parsing (`rune-json`): `prefs::Prefs`, `Theme::from_json`, and
 # `Theme::from_value`.
 # On by default; disable with `default-features = false` so lower-level crates (`rune-gpu`,
-# `rune-image`, `rune-paint`, `rune-present`, `rune-render`, `rune-spell`, `rune-text`) build
+# `rune-image`, `rune-paint`, `rune-present`, `rune-render-core`, `rune-render-fx`, `rune-spell`, `rune-text`) build
 # without `rune-json` (`handoff::ReadyReceipt` keeps working either way).
 json = ["dep:rune-json"]
 # Web (`wasm32`): run `task::start_runners` on JS Promise Integration (JSPI) fibers so `task::wait`

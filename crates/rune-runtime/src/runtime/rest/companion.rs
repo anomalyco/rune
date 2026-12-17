@@ -165,7 +165,7 @@ impl CompanionStore {
 
     #[doc(hidden)] pub fn push_prewarm_shaders(&self, specs: Vec<crate::ShaderSpec>) {
         let mut dst = self.prewarm_shaders.borrow_mut();
-        let _ = rune_render::element_shader::merge_prewarm_specs(&mut dst, specs);
+        let _ = rune_render_core::element_shader::merge_prewarm_specs(&mut dst, specs);
     }
 
     #[inline]

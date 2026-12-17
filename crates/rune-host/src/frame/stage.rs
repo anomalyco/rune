@@ -43,7 +43,7 @@ pub use rune_present::timing::stage::{
 /// process.
 fn install_observability_hooks() {
     crate::frame::profile::install_text_hook();
-    rune_render::build_obs::install_default();
+    rune_render_core::build_obs::install_default();
 }
 
 /// Creates a `HostObservability` and installs Rune's text-stage and render build-observation

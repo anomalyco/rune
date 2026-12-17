@@ -1,6 +1,6 @@
 //! Offscreen render targets (`rune-render`), runtime-to-offscreen submission, and PNG writing.
 
-pub use rune_render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
+pub use rune_render_core::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, Offscreen};
 
 impl super::Renderer {
     /// Publishes newly confirmed tiled `El::cache` residency into `atlas` immediately after

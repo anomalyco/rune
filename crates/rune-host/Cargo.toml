@@ -45,32 +45,32 @@ accessibility = [
     "rune-el/accessibility",
     "rune-runtime/accessibility",
 ]
-alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render/alloc-sites"]
+alloc-sites = ["procwatch/alloc-sites", "rune-gpu/test-gpu-counters", "rune-render-core/alloc-sites", "rune-render-fx?/alloc-sites"]
 cpu-boot = ["dep:rune-cpu-boot"]
 dbus = ["dep:rune-dbus", "rune-el/dbus", "rune-runtime/dbus"]
 desktop-shell = ["rune-el/desktop-shell", "rune-runtime/desktop-shell"]
 devtools = ["headless", "json", "rune-el/devtools", "rune-runtime/devtools"]
-frame-profile = ["tooling", "rune-el/frame-profile", "rune-render/frame-profile", "rune-runtime/frame-profile"]
+frame-profile = ["tooling", "rune-el/frame-profile", "rune-render-core/frame-profile", "rune-render-fx?/frame-profile", "rune-runtime/frame-profile"]
 headless = ["rune-el/headless", "rune-runtime/headless"]
 hot = ["devtools", "rune-runtime/hot"]
 json = ["dep:rune-json", "rune-core/json", "rune-el/json", "rune-image/json", "rune-runtime/json"]
 keys-overlay = ["tooling"]
-layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "rune-render/layer-effects"]
+layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
 macos-background-cursor = ["desktop-shell"]
 macos-standard-menus = ["desktop-shell"]
 media = [
     "dep:rune-media-surface",
     "dep:rune-media-av",
     "rune-el/media",
-    "rune-render/media",
+    "rune-render-core/media", "rune-render-fx?/media",
     "rune-runtime/media",
 ]
-metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core/metal-backend", "rune-render-fx?/metal-backend"]
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]
-partial-damage = ["rune-render/partial-damage"]
+partial-damage = ["rune-render-core/partial-damage"]
 png = ["text-full", "dep:rune-codecs", "rune-image/png", "rune-text/png", "rune-transfer/png"]
 retained-paint = ["rune-runtime/retained-paint"]
-test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render/test-gpu-noop"]
+test-gpu-noop = ["rune-gpu/test-gpu-noop", "rune-render-core/test-gpu-noop", "rune-render-fx?/test-gpu-noop"]
 # Internal test hooks enabled by `rune`'s `[dev-dependencies]` for retained unit tests.
 test-hooks = [
     "a11y-tree",
@@ -78,7 +78,9 @@ test-hooks = [
     "dep:rune-json",
     "rune-cpu-boot?/test-hooks",
     "rune-el/test-helpers",
-    "rune-render/test-hooks",
+    "dep:rune-render-fx",
+    "rune-render-core/test-hooks",
+    "rune-render-fx/test-hooks",
     "rune-runtime/test-helpers",
 ]
 text-compare = ["png", "json"]
@@ -115,7 +117,8 @@ rune-media-surface = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
-rune-render = { workspace = true, default-features = false }
+rune-render-core = { workspace = true, default-features = false }
+rune-render-fx = { workspace = true, default-features = false, optional = true }
 rune-runtime = { workspace = true }
 rune-staging = { workspace = true }
 rune-text = { workspace = true, default-features = false, features = ["lite-api"] }

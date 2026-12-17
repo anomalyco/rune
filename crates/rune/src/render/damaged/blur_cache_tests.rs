@@ -142,7 +142,7 @@ fn blur_hits_rects_reuses_cached_pyramid_only_when_after_blur_and_cached() {
 #[test]
 fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zero_blur_passes() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240, 180);
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
@@ -222,7 +222,7 @@ fn gpu_partial_damage_reuses_cached_backdrop_blur_on_foreground_updates_with_zer
 #[test]
 fn gpu_partial_damage_backdrop_blur_falls_back_on_background_mutation_eviction_and_multi_batch() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240, 160);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -307,7 +307,7 @@ fn render_whole_owned(
     instances: &[Instance],
     clear: [f32; 4],
     size: (u32, u32),
-) -> (Vec<u8>, rune_render::FrameDrawStats) {
+) -> (Vec<u8>, rune_render_core::FrameDrawStats) {
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, OFFSCREEN_FORMAT);
     renderer.prepare_ui(&gpu.device, &gpu.queue, atlas, instances, size);
     renderer.reset_frame_draw_stats();
@@ -341,7 +341,7 @@ fn cached_layer_begin(rect: [f32; 4], clip: [f32; 4], node_id: u64, sig: u64) ->
 #[test]
 fn gpu_owned_pass_reuses_backdrop_blur_during_nested_sheet_scroll_filter_and_mobile_tbdr() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);
     let atlas = &mut rt.core_mut().text.atlas;
@@ -481,7 +481,7 @@ fn gpu_owned_pass_reuses_backdrop_blur_during_nested_sheet_scroll_filter_and_mob
 #[test]
 fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_cache() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (240u32, 160u32);
     let clear = [0.05, 0.05, 0.08, 1.0];
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
@@ -659,7 +659,7 @@ fn gpu_owned_pass_backdrop_blur_invalidates_on_bg_rect_images_page64_shader_and_
 #[test]
 fn gpu_owned_pass_backdrop_blur_fails_closed_on_clear_draw_over_dropped_encoder_evict_and_detached() {
     let Some(gpu) = Gpu::test_headless() else { return };
-    rune_render::backdrop_blur::register_backdrop_blur();
+    rune_render_fx::backdrop_blur::register_backdrop_blur();
     let size = (200u32, 120u32);
     let mut rt = crate::Runtime::new((), |_: &(), _| crate::el().size(1.0, 1.0), (1.0, 1.0), crate::Env::default());
     rt.frame(0.0);

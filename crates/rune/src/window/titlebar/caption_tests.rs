@@ -296,7 +296,7 @@ fn flat_caption_symbols_leave_vector_and_layer_hooks_unregistered_child() {
         "flat caption symbols and chrome must keep USED_VECTOR unlatched",
     );
     assert!(
-        !rune_render::layers::layer_effects_registered(),
+        !rune_render_fx::layers::layer_effects_registered(),
         "flat caption symbols and no_transition chrome must keep LAYER_EFFECTS_HOOK unregistered",
     );
     println!("{HOOK_PROBE_SENTINEL}");

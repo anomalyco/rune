@@ -18,7 +18,8 @@ rune-image = { path = "../rune-image" }
 rune-motion = { path = "../rune-motion" }
 rune-paint = { path = "../rune-paint" }
 rune-present = { path = "../rune-present" }
-rune-render = { path = "../rune-render" }
+rune-render-core = { path = "../rune-render-core" }
+rune-render-fx = { path = "../rune-render-fx" }
 rune-spell = { path = "../rune-spell" }
 rune-staging = { path = "../rune-staging" }
 rune-layout = { path = "../rune-layout" }

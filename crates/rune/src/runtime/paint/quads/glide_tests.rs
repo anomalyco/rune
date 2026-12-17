@@ -69,7 +69,7 @@ fn sidebar_view(x: &f32, _: &mut Cx<f32>) -> El {
 #[test]
 fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     note_dual_source(true);
     let configs: &[(FontSmoothing, SubpixelOrder, Option<Support>, f32)] = &[
@@ -184,7 +184,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
 #[test]
 fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_cleartype() {
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
         col()
@@ -561,7 +561,7 @@ fn signed_zero_negative_pen_y_with_nonnegative_origin_and_neg_glide_matches_fres
 fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_uses_compact_atlas() {
     use crate::live::Live;
     use crate::text::outline::Support;
-    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+    use rune_render_core::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
 
     fn press_view(pressed: &u32, _: &mut Cx<u32>) -> El {
         let _ = pressed;

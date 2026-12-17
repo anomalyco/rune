@@ -1021,7 +1021,7 @@ override INFERRED_FLAG = false;
     #[test]
     fn image_fast_dxbc_binds_images_at_t1_and_images_plain_at_t3() {
         let root = repo_root();
-        let src = inventory::read_lf(&root, "crates/rune-render/src/shaders/image_fast.wgsl");
+        let src = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/image_fast.wgsl");
         let module = naga::front::wgsl::parse_str(&src).expect("parse image_fast.wgsl");
         let info = Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
@@ -1060,8 +1060,8 @@ override INFERRED_FLAG = false;
     #[test]
     fn pinned_classic_k7_dxbc_binds_images_plain_at_t3() {
         let root = repo_root();
-        let clip = inventory::read_lf(&root, "crates/rune-render/src/shaders/clip.wgsl");
-        let shader = inventory::read_lf(&root, "crates/rune-render/src/shaders/shader.wgsl");
+        let clip = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
+        let shader = inventory::read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
         let src = inventory::pinned_wgsl(&format!("{clip}\n{shader}"), 7);
         let module = naga::front::wgsl::parse_str(&src).expect("parse pin_c7");
         let opts = dxbc_gen::build_hlsl_options(&module, inventory::DxbcLayoutKind::WindfoilGroup0);

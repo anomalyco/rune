@@ -18,7 +18,7 @@
 
 use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
-use rune_render::effect_warm::WebEffectWarmContext;
+use crate::render::effect_warm::WebEffectWarmContext;
 use crate::render::{PrewarmEffects, Renderer};
 
 #[wasm_bindgen(module = "/src/platform/web/pipelines.js")]
@@ -210,7 +210,7 @@ pub(super) async fn warm(
     // Phase 2 (detached post-handover background warm): kick off optional effect pipeline compiles
     // in a background microtask so handover and Frame 1 never wait on unused blur/backdrop shaders.
     if !effects.is_empty() && !shared.quitting.load(Ordering::Acquire) {
-        let ctx = renderer.core.web_effect_warm_context();
+        let ctx = renderer.web_effect_warm_context();
         let bg_device = device.clone();
         let bg_shared = std::sync::Arc::clone(shared);
         rune_core::web_promise::spawn_local(async move {

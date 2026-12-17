@@ -275,7 +275,7 @@ pub struct Frame<'a, S: 'static> {
 
 pub use gpu_handle::GpuHandle;
 #[doc(hidden)] pub use gpu_handle::Lease;
-pub use rune_render::DeviceKey;
+pub use rune_render_core::DeviceKey;
 
 impl<S: 'static> Frame<'_, S> {
     /// Key of the window rendering this frame ([`Runtime::window_key`], [`Cx::window_key`](crate::Cx::window_key), [`Tx::window_key`](crate::Tx::window_key)).
@@ -631,8 +631,8 @@ fn draw_scaled_range_core(ctx: ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &r
 ///     }
 /// }
 /// ```
-pub use rune_render::EffectSlot;
-#[doc(hidden)] pub use rune_render::effect_slots_in;
+pub use rune_render_core::EffectSlot;
+#[doc(hidden)] pub use rune_render_core::effect_slots_in;
 
 #[inline(never)]
 #[doc(hidden)] pub fn find_effect_slot(instances: &[Instance], mark: u32) -> Option<EffectSlot<'_>> {

@@ -139,7 +139,7 @@ fn visible_overlay_gives_back_spare_layer_targets_at_rest_and_reuses_them_across
     overlay.presence = Presence::Shown { occluded: false };
     overlay.core.gpu = Some(gpu.clone());
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    renderer.layers.spare_policy = rune_render::layers::SparePolicy::STANDARD;
+    renderer.layers.spare_policy = rune_render_fx::layers::SparePolicy::STANDARD;
     overlay.core.renderer = Some(renderer);
     let target = Offscreen::new(&gpu.device, 440, 208);
 

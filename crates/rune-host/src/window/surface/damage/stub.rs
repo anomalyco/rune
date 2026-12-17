@@ -10,7 +10,7 @@
 
 use crate::pixels::DirtyAtlasRect;
 use crate::render::Instance;
-#[doc(hidden)] pub use rune_render::damaged::RectList;
+#[doc(hidden)] pub use rune_render_core::damaged::RectList;
 
 /// Above this integer percentage of the window, a frame draws all of it.
 #[doc(hidden)] pub const MOST_PCT: u32 = 60;
@@ -20,7 +20,7 @@ use crate::render::Instance;
 /// Returns [`MOST_PCT`] when partial-damage planning is disabled.
 #[inline(always)]
 #[doc(hidden)] pub const fn most_pct_for_policy(
-    _policy: rune_render::damaged::RetainedDamagePolicy,
+    _policy: rune_render_core::damaged::RetainedDamagePolicy,
 ) -> u32 {
     MOST_PCT
 }

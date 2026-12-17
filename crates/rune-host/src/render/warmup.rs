@@ -1,7 +1,7 @@
 //! Making a GPU device ahead of a surface (`warm_gpu`, `prewarm_gpu_with`, `warm_gpu_cache`,
-//! `shutdown_gpu`), wrapping [`rune_render::WarmRenderer`].
+//! `shutdown_gpu`), wrapping [`rune_render_core::WarmRenderer`].
 
-#[doc(hidden)] pub use rune_render::WarmRenderer;
+#[doc(hidden)] pub use rune_render_core::WarmRenderer;
 
 use super::Renderer;
 
@@ -20,7 +20,7 @@ impl Renderer {
     #[doc(hidden)] pub fn from_warm(warm: WarmRenderer) -> Renderer {
         super::ensure_host_services();
         Renderer {
-            core: rune_render::RendererCore::from_warm(warm),
+            core: rune_render_core::RendererCore::from_warm(warm),
             gpu_host: None,
         }
     }
@@ -36,7 +36,7 @@ impl Renderer {
     #[doc(hidden)] pub fn from_warm_boxed(warm: Box<WarmRenderer>) -> Box<Renderer> {
         super::ensure_host_services();
         Box::new(Renderer {
-            core: rune_render::RendererCore::from_warm(*warm),
+            core: rune_render_core::RendererCore::from_warm(*warm),
             gpu_host: None,
         })
     }

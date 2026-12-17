@@ -820,7 +820,7 @@ fn save_coordinator_deferred_release_borrows_pins_reopen_gen_and_fast_worker() {
 
 #[test]
 fn pipeline_cache_policy_chooses_before_invalidating_and_skips_when_unchanged() {
-    assert!(rune_render::pipelines::vulkan_cache::pipeline_cache_enabled());
+    assert!(rune_render_core::pipelines::vulkan_cache::pipeline_cache_enabled());
     let log = std::cell::RefCell::new(Vec::new());
     crate::render::device::apply_pipeline_cache(
         false,
@@ -861,7 +861,7 @@ fn set_pipeline_cache_parked_child() {
     crate::render::prewarm::park(gpu, renderer, crate::render::prewarm::PARKED);
 
     crate::set_pipeline_cache(false);
-    assert!(!rune_render::pipelines::vulkan_cache::pipeline_cache_enabled());
+    assert!(!rune_render_core::pipelines::vulkan_cache::pipeline_cache_enabled());
     match mode.as_str() {
         "default-env" => {
             #[cfg(any(target_os = "android", target_os = "linux"))]

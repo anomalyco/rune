@@ -17,13 +17,18 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("read crates/rune/Cargo.toml");
     let render_manifest = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../rune-render/Cargo.toml"
+        "/../rune-render-core/Cargo.toml"
     ))
-    .expect("read crates/rune-render/Cargo.toml");
+    .expect("read crates/rune-render-core/Cargo.toml");
+    let render_fx_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-render-fx/Cargo.toml"
+    ))
+    .expect("read crates/rune-render-fx/Cargo.toml");
 
     assert!(
-        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]"#),
-        "rune must define media feature enabling full-runtime, dep:rune-media-surface, dep:rune-media-av, rune-render/media, rune-el/media, and rune-runtime/media"
+        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media"]"#),
+        "rune must define media feature enabling full-runtime, dep:rune-media-surface, dep:rune-media-av, rune-render-core/media, rune-render-fx?/media, rune-el/media, and rune-runtime/media"
     );
 
     let rune_default = rune_manifest
@@ -80,7 +85,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     ))
     .expect("read crates/rune-runtime/Cargo.toml");
     assert!(
-        runtime_manifest.contains(r#"media = ["dep:rune-media-surface", "rune-render/media", "rune-el/media"]"#),
+        runtime_manifest.contains(r#"media = ["dep:rune-media-surface", "rune-render-core/media", "rune-el/media"]"#),
         "rune-runtime media feature must depend only on rune-media-surface"
     );
     assert!(
@@ -97,34 +102,41 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
 
     assert!(
         render_manifest.lines().any(|line| line.trim() == "media = []"),
-        "rune-render must define media = [] with zero rune-media dependency"
+        "rune-render-core must define media = [] with zero rune-media dependency"
     );
     let render_default = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("default = ["))
-        .expect("crates/rune-render/Cargo.toml must define default features");
+        .expect("crates/rune-render-core/Cargo.toml must define default features");
     assert!(
         render_default.contains(r#""media""#),
-        "media must stay enabled by default in crates/rune-render/Cargo.toml: {render_default}"
+        "media must stay enabled by default in crates/rune-render-core/Cargo.toml: {render_default}"
     );
     assert!(
         !render_default.contains("rune-media"),
-        "crates/rune-render/Cargo.toml default must not reference rune-media: {render_default}"
+        "crates/rune-render-core/Cargo.toml default must not reference rune-media: {render_default}"
     );
     assert!(
         !render_manifest
             .lines()
             .filter(|line| !line.trim_start().starts_with('#'))
             .any(|line| line.contains("rune-media")),
-        "crates/rune-render/Cargo.toml must have zero non-comment rune-media references"
+        "crates/rune-render-core/Cargo.toml must have zero non-comment rune-media references"
     );
     let render_metal = render_manifest
         .lines()
         .find(|line| line.trim_start().starts_with("metal-backend = ["))
-        .expect("crates/rune-render/Cargo.toml must define metal-backend feature");
+        .expect("crates/rune-render-core/Cargo.toml must define metal-backend feature");
     assert!(
         !render_metal.contains("rune-media"),
-        "rune-render metal-backend must not reference rune-media: {render_metal}"
+        "rune-render-core metal-backend must not reference rune-media: {render_metal}"
+    );
+    assert!(
+        !render_fx_manifest
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("rune-media")),
+        "crates/rune-render-fx/Cargo.toml must have zero non-comment rune-media references"
     );
 }
 
