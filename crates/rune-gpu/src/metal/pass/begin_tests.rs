@@ -367,63 +367,166 @@ fn shared_r8_pending_discard_is_cancelled_by_msaa_resolve() {
         assert!(!has_uninit(&r8), "shared R8Unorm must stay initialized after resolve");
         assert_eq!(r8.raw.raw.zero_count(), 0, "resolved shared R8Unorm must not be CPU-zeroed");
 
-        let mtl = r8.raw.raw.raw.clone().expect("valid shared MTLTexture");
-        let alias = device.texture_from_metal(
-            mtl,
-            &exports::TextureDescriptor {
-                label: Some("shared_r8_alias"),
-                size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::R8Unorm,
-                usage: TextureUsages::COPY_SRC,
-                view_formats: &[],
-            },
-            Arc::new(r8.clone()),
-        );
-        let mut enc_rb = device.create_command_encoder(&CommandEncoderDescriptor::default());
-        let rb = encode_copy_subresource(&device, &mut enc_rb, &alias, 0, 0, 4, 4);
-        queue.submit([enc_rb.finish()]);
-        device.poll(PollType::wait_indefinitely()).expect("poll shared r8 readback");
-        let stride = COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-        {
-            let mapped = rb.slice(..).get_mapped_range().expect("mapped shared r8");
-            for y in 0..4usize {
-                for (x, &byte) in mapped[y * stride..y * stride + 4].iter().enumerate() {
-                    assert!((127..=128).contains(&byte), "shared r8 ({x}, {y}) expected ~128, got {byte}");
-                }
-            }
-        }
-        rb.unmap();
+        assert_shared_r8_in_range(&device, &queue, &r8, 127..=128, "shared r8 resolve");
     });
 }
 
+fn assert_shared_r8_in_range(
+    device: &exports::Device,
+    queue: &exports::Queue,
+    r8: &exports::Texture,
+    expected: std::ops::RangeInclusive<u8>,
+    ctx: &str,
+) {
+    let mtl = r8.raw.raw.raw.clone().expect("valid shared MTLTexture");
+    let alias = device.texture_from_metal(
+        mtl,
+        &exports::TextureDescriptor {
+            label: Some("shared_r8_alias"),
+            size: Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsages::COPY_SRC,
+            view_formats: &[],
+        },
+        Arc::new(r8.clone()),
+    );
+    let mut enc_rb = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    let rb = encode_copy_subresource(device, &mut enc_rb, &alias, 0, 0, 4, 4);
+    queue.submit([enc_rb.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll shared r8 readback");
+    let stride = COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+    {
+        let mapped = rb.slice(..).get_mapped_range().expect("mapped shared r8");
+        for y in 0..4usize {
+            for (x, &byte) in mapped[y * stride..y * stride + 4].iter().enumerate() {
+                assert!(expected.contains(&byte), "{ctx}: ({x}, {y}) expected {expected:?}, got {byte}");
+            }
+        }
+    }
+    rb.unmap();
+}
+
 #[test]
-fn dropped_unsubmitted_encoder_and_buffer_keep_resolve_target_uninit() {
+fn pre_recorded_split_encoders_preserve_resolved_pixels_on_batch_submit() {
     let Some((device, queue)) = open_metal() else { return };
     with_no_errors(&device, || {
         let msaa = make_tex_2d(&device, "msaa", 4, 4, 1, 1, 4, TextureFormat::Rgba8UnormSrgb, TextureUsages::RENDER_ATTACHMENT);
         let msaa_view = msaa.create_view(&TextureViewDescriptor::default());
+        for store in [StoreOp::Store, StoreOp::Discard] {
+            // Encoder A resolves and Encoder B records `copy_texture_to_buffer` before either submits.
+            let target_copy = make_tex_2d(&device, "split_copy", 4, 4, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, RESOLVE_USAGE);
+            let copy_view = target_copy.create_view(&TextureViewDescriptor::default());
+            let mut enc_a = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            encode_color_pass(&mut enc_a, &msaa_view, Some(&copy_view), LoadOp::Clear(Color::BLUE), store);
+            let mut enc_b = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            let rb_copy = encode_copy_subresource(&device, &mut enc_b, &target_copy, 0, 0, 4, 4);
+            queue.submit([enc_a.finish(), enc_b.finish()]);
+            device.poll(PollType::wait_indefinitely()).expect("poll split copy");
+            assert_rgba8_solid(&rb_copy, 4, 4, BLUE_RGBA8, &format!("split copy {store:?}"));
+
+            // Encoder A resolves and Encoder B records `LoadOp::Load` + copy before either submits.
+            let target_load = make_tex_2d(&device, "split_load", 4, 4, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, RESOLVE_USAGE);
+            let load_view = target_load.create_view(&TextureViewDescriptor::default());
+            let mut enc_c = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            encode_color_pass(&mut enc_c, &msaa_view, Some(&load_view), LoadOp::Clear(Color::BLUE), store);
+            let mut enc_d = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            encode_color_pass(&mut enc_d, &load_view, None, LoadOp::Load, StoreOp::Store);
+            let rb_load = encode_copy_subresource(&device, &mut enc_d, &target_load, 0, 0, 4, 4);
+            queue.submit([enc_c.finish(), enc_d.finish()]);
+            device.poll(PollType::wait_indefinitely()).expect("poll split load");
+            assert_rgba8_solid(&rb_load, 4, 4, BLUE_RGBA8, &format!("split load {store:?}"));
+        }
+
+        if !device.raw_metal_device().supports_family(MTLGPUFamily::Apple1) {
+            return;
+        }
+        device.0.shared.set_shared_textures(true);
+        let shared_usage = TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::TEXTURE_BINDING;
+        let r8 = make_tex_2d(&device, "split_r8", 4, 4, 1, 1, 1, TextureFormat::R8Unorm, shared_usage);
+        assert!(r8.raw.raw.is_shared(), "expected Shared storage for split R8Unorm target");
+        let r8_view = r8.create_view(&TextureViewDescriptor::default());
+        let msaa_r8 = make_tex_2d(&device, "split_msaa_r8", 4, 4, 1, 1, 4, TextureFormat::R8Unorm, TextureUsages::RENDER_ATTACHMENT);
+        let msaa_r8_view = msaa_r8.create_view(&TextureViewDescriptor::default());
+        let scratch = make_tex_2d(&device, "split_scratch_r8", 4, 4, 1, 1, 1, TextureFormat::R8Unorm, TextureUsages::RENDER_ATTACHMENT);
+        let scratch_view = scratch.create_view(&TextureViewDescriptor::default());
+        let bgl = sampled_2d_bgl(&device);
+        let r8_bg = bind_texture(&device, &bgl, &r8_view);
+
+        let mut enc_a = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        encode_color_pass(&mut enc_a, &r8_view, None, LoadOp::Clear(Color::WHITE), StoreOp::Discard);
+        let half = Color { r: 0.5, g: 0.0, b: 0.0, a: 1.0 };
+        encode_color_pass(&mut enc_a, &msaa_r8_view, Some(&r8_view), LoadOp::Clear(half), StoreOp::Discard);
+
+        let mut enc_b = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        {
+            let mut rp = enc_b.begin_render_pass(&exports::RenderPassDescriptor {
+                color_attachments: &[Some(exports::RenderPassColorAttachment {
+                    view: &scratch_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Discard },
+                })],
+                ..Default::default()
+            });
+            rp.set_bind_group(0, &r8_bg, &[]);
+        }
+        encode_color_pass(&mut enc_b, &r8_view, None, LoadOp::Load, StoreOp::Store);
+        assert!(has_uninit(&r8), "shared resolve stays deferred until Queue::submit");
+
+        queue.submit([enc_a.finish(), enc_b.finish()]);
+        device.poll(PollType::wait_indefinitely()).expect("poll split shared r8");
+        assert!(!has_uninit(&r8), "batch submit must commit shared resolve pending init");
+        assert_eq!(r8.raw.raw.zero_count(), 0, "prepare_pending_cpu_zeroes must skip resolved shared R8Unorm");
+        assert_shared_r8_in_range(&device, &queue, &r8, 127..=128, "split shared r8");
+    });
+}
+
+/// Shared `resolve_target` transitions stay deferred to `Queue::submit` so dropping an unsubmitted
+/// encoder or finished command buffer keeps `lazy_init` uninitialized and forces the next reader
+/// to zero-initialize. (`Private` resolve targets intentionally match `resolve_lazy_load_op` and
+/// `clear::mark_range_initialized` by committing `Event::WriteFull` eagerly once the pass opens so
+/// pre-recorded split encoders `[A, B]` do not bake a lazy-clear or `LoadOp::Clear` into `B`.)
+#[test]
+fn dropped_unsubmitted_encoder_and_buffer_keep_shared_resolve_target_uninit() {
+    let Some((device, queue)) = open_metal() else { return };
+    if !device.raw_metal_device().supports_family(MTLGPUFamily::Apple1) {
+        return;
+    }
+    device.0.shared.set_shared_textures(true);
+    with_no_errors(&device, || {
+        let shared_usage = TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::TEXTURE_BINDING;
+        let msaa_r8 = make_tex_2d(&device, "msaa_r8", 4, 4, 1, 1, 4, TextureFormat::R8Unorm, TextureUsages::RENDER_ATTACHMENT);
+        let msaa_r8_view = msaa_r8.create_view(&TextureViewDescriptor::default());
+        let half = Color { r: 0.5, g: 0.0, b: 0.0, a: 1.0 };
         for finish_before_drop in [false, true] {
-            let target = make_tex_2d(&device, "unsubmitted", 4, 4, 1, 1, 1, TextureFormat::Rgba8UnormSrgb, RESOLVE_USAGE);
-            let target_view = target.create_view(&TextureViewDescriptor::default());
-            assert!(has_uninit(&target));
+            let r8 = make_tex_2d(&device, "unsubmitted_r8", 4, 4, 1, 1, 1, TextureFormat::R8Unorm, shared_usage);
+            assert!(r8.raw.raw.is_shared(), "expected Shared storage for unsubmitted R8Unorm target");
+            let r8_view = r8.create_view(&TextureViewDescriptor::default());
+            assert!(has_uninit(&r8));
 
             let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
-            encode_color_pass(&mut enc, &msaa_view, Some(&target_view), LoadOp::Clear(Color::BLUE), StoreOp::Discard);
+            encode_color_pass(&mut enc, &msaa_r8_view, Some(&r8_view), LoadOp::Clear(half), StoreOp::Discard);
             if finish_before_drop {
                 drop(enc.finish());
             } else {
                 drop(enc);
             }
-            assert!(has_uninit(&target), "unsubmitted resolve (finish={finish_before_drop}) must remain uninitialized");
+            assert!(has_uninit(&r8), "unsubmitted shared resolve (finish={finish_before_drop}) must remain uninitialized");
 
-            let mut enc_cp = device.create_command_encoder(&CommandEncoderDescriptor::default());
-            let rb = encode_copy_subresource(&device, &mut enc_cp, &target, 0, 0, 4, 4);
-            queue.submit([enc_cp.finish()]);
-            device.poll(PollType::wait_indefinitely()).expect("poll unsubmitted readback");
-            assert_rgba8_solid(&rb, 4, 4, ZERO_RGBA8, &format!("unsubmitted finish={finish_before_drop}"));
+            let mut enc_load = device.create_command_encoder(&CommandEncoderDescriptor::default());
+            encode_color_pass(&mut enc_load, &r8_view, None, LoadOp::Load, StoreOp::Store);
+            queue.submit([enc_load.finish()]);
+            device.poll(PollType::wait_indefinitely()).expect("poll unsubmitted shared load");
+            assert!(!has_uninit(&r8));
+            assert_eq!(r8.raw.raw.zero_count(), 1, "subsequent load after dropped resolve (finish={finish_before_drop}) must CPU-zero");
+            assert_shared_r8_in_range(&device, &queue, &r8, 0..=0, &format!("unsubmitted shared finish={finish_before_drop}"));
         }
     });
 }
