@@ -243,7 +243,8 @@ fn finish_mips_from_straight(
 /// streaming animation workers that store `Arc<[Mip]>`).
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    any(feature = "gif", feature = "webp", feature = "png")
+    any(feature = "gif", feature = "webp", feature = "png"),
+    any(feature = "animated", test)
 ))]
 pub(crate) fn mip_chain_eager(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<Mip>, ImageError> {
     let (mip0, _) = build_mip0(width, height, bytes)?;
@@ -535,9 +536,11 @@ pub(super) fn maybe_downsample_rgba_with_max_source(
     not(any(
         test,
         all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"),
-        feature = "gif",
-        feature = "webp",
-        feature = "png"
+        all(
+            feature = "animated",
+            not(all(target_arch = "wasm32", target_os = "unknown")),
+            any(feature = "gif", feature = "webp", feature = "png")
+        )
     )),
     allow(dead_code)
 )]
@@ -592,7 +595,7 @@ fn build_mip0_alive(width: u32, height: u32, bytes: &[u8], alive: &dyn Fn() -> b
 }
 
 /// Builds mip 1 directly from straight-alpha `src` so translucent edges premultiply once.
-#[cfg_attr(not(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", feature = "png"))), allow(dead_code))]
+#[cfg_attr(not(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp", feature = "png"), any(feature = "animated", test))), allow(dead_code))]
 fn build_mip1_straight(w: u32, h: u32, src: &[u8]) -> Mip {
     build_mip1_straight_alive(w, h, src, &|| true).expect("always alive")
 }
