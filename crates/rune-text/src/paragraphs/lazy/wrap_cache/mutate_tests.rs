@@ -170,8 +170,9 @@ fn single_row_edit_replaces_in_place_unique_cow_and_drops_only_edited_groups() {
                 if !p.is_shaped() {
                     return None;
                 }
-                let idx = snap.binary_search_by_key(&p.start, |r| r.0).ok()?;
-                (idx >= CHUNK_ROWS && idx + CHUNK_ROWS * 4 < snap.len()).then_some((idx, p.start, p.end))
+                let (start, end) = (p.start as usize, p.end as usize);
+                let idx = snap.binary_search_by_key(&start, |r| r.0).ok()?;
+                (idx >= CHUNK_ROWS && idx + CHUNK_ROWS * 4 < snap.len()).then_some((idx, start, end))
             })
             .expect("shaped cached middle row");
         assert!(c.row_has_groups_at(cache_idx));
@@ -393,7 +394,10 @@ fn active_shifts_small_budget_crlf_eof_and_fail_closed_fallbacks() {
     let snap_cr = wc_of(&pl_cr).borrow().row_snapshot();
     let cr_at = pl_cr
         .resolved_paragraphs()
-        .find_map(|p| (p.is_shaped() && snap_cr.binary_search_by_key(&p.start, |r| r.0).is_ok()).then_some(p.start))
+        .find_map(|p| {
+            let start = p.start as usize;
+            (p.is_shaped() && snap_cr.binary_search_by_key(&start, |r| r.0).is_ok()).then_some(start)
+        })
         .expect("shaped CRLF row");
     cr_doc.insert(cr_at + 10, 'Z');
     let _ = take_row_chunk_allocs();
