@@ -347,8 +347,9 @@ pub struct ImportTarget {
 }
 
 /// PCI vendor ID and optional DRM render node of the Vulkan physical device Rune draws windows on.
+#[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RenderGpuInfo {
+pub struct RenderGpuInfo {
     pub vendor_id: u32,
     pub render_node: Option<String>,
 }
@@ -358,7 +359,8 @@ static TARGET: Mutex<Option<ImportTarget>> = Mutex::new(None);
 static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 /// The Vulkan render GPU recorded by the last window Rune created, when available.
-pub(crate) fn render_gpu_info() -> Option<RenderGpuInfo> {
+#[doc(hidden)]
+pub fn render_gpu_info() -> Option<RenderGpuInfo> {
     crate::native_surface::lock::lock(&RENDER_GPU).clone()
 }
 

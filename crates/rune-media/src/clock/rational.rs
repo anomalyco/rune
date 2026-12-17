@@ -1,11 +1,83 @@
 //! Exact rational frame rates, signed integer frame indices, and overflow-safe rational timestamps.
 
-use crate::audio::AudioPosition;
 use std::cmp::Ordering;
 use std::fmt;
 use std::time::Duration;
 
 const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// Monotonic playback position snapshot reported by `AudioOutput::position`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioPosition {
+    heard_frames: u64,
+    accepted_frames: u64,
+    sample_rate: u32,
+    queued_frames: u64,
+    latency: Duration,
+}
+
+impl AudioPosition {
+    /// Constructs a raw `AudioPosition` snapshot for internal media-crate producers.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn new_raw(
+        heard_frames: u64,
+        accepted_frames: u64,
+        sample_rate: u32,
+        queued_frames: u64,
+        latency: Duration,
+    ) -> Self {
+        Self {
+            heard_frames,
+            accepted_frames,
+            sample_rate,
+            queued_frames,
+            latency,
+        }
+    }
+
+    /// Monotonic count of frames heard at the speakers since open or the last `AudioOutput::flush`.
+    pub fn heard_frames(&self) -> u64 {
+        self.heard_frames
+    }
+
+    /// Cumulative frames confirmed accepted by the OS output device since open or the last
+    /// `AudioOutput::flush`. Distinct from app-ring acceptance in push mode; rolls back to
+    /// [`heard_frames`](Self::heard_frames) on pause or default output device handoff.
+    pub fn accepted_frames(&self) -> u64 {
+        self.accepted_frames
+    }
+
+    /// Playback time corresponding to [`heard_frames`](Self::heard_frames).
+    pub fn duration(&self) -> Duration {
+        frames_to_duration(self.heard_frames, self.sample_rate)
+    }
+
+    /// Unread frames still buffered in the app push ring waiting to be written to the device
+    /// (always `0` in pull / render callback mode).
+    pub fn queued_frames(&self) -> u64 {
+        self.queued_frames
+    }
+
+    /// Estimated latency of audio already accepted by the device and not yet heard.
+    pub fn latency(&self) -> Duration {
+        self.latency
+    }
+}
+
+/// Converts a frame count at `sample_rate` Hz into an exact `Duration` using integer math.
+#[doc(hidden)]
+pub fn frames_to_duration(frames: u64, sample_rate: u32) -> Duration {
+    if sample_rate == 0 || frames == 0 {
+        return Duration::ZERO;
+    }
+    let rate = u128::from(sample_rate);
+    let f = u128::from(frames);
+    let secs = f / rate;
+    let rem = f % rate;
+    let nanos = (rem * NANOS_PER_SEC) / rate;
+    Duration::new(secs.min(u128::from(u64::MAX)) as u64, nanos as u32)
+}
 
 /// Exact rational frame rate represented as a reduced positive integer pair `num / den` frames per
 /// second.

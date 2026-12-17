@@ -15,6 +15,8 @@
 mod barrier;
 mod rational;
 #[cfg(test)]
+mod rational_tests;
+#[cfg(test)]
 mod tests;
 
 pub use barrier::BarrierFailure;
@@ -24,11 +26,13 @@ pub use barrier::ReadinessKind;
 pub use barrier::ReadinessToken;
 pub use barrier::SeekReceipt;
 pub use barrier::TokenResolution;
+pub use rational::AudioPosition;
 pub use rational::FrameIndex;
 pub use rational::FrameRate;
 pub use rational::RationalTime;
+#[doc(hidden)]
+pub use rational::frames_to_duration;
 
-use crate::audio::AudioPosition;
 use std::fmt;
 use std::time::Duration;
 

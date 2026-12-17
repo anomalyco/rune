@@ -28,9 +28,9 @@ pub use rune_gpu::win_com::{
 };
 pub use d3d11::D3d11FrameBridge;
 pub use device::adapter_luid;
-pub(crate) use device::{DecodedPlanes, note_adapter, release_decoded, release_removed_device};
-#[cfg(feature = "windows-media")]
-pub(crate) use device::{VideoFences, device_generation, presenting_device};
+#[doc(hidden)]
+pub use device::{DecodedPlanes, VideoFences, device_generation, presenting_device};
+pub(crate) use device::{note_adapter, release_decoded, release_removed_device};
 pub use shared::SharedTexture;
 
 use super::*;

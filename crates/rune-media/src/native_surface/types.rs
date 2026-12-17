@@ -280,7 +280,8 @@ pub(crate) enum Source {
 /// Returns owned [`ByteFrame`] plane buffers to a producer's pool when the last handle to a
 /// [`Frame`] drops.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) trait PlaneRecycler: Send + Sync {
+#[doc(hidden)]
+pub trait PlaneRecycler: Send + Sync {
     fn recycle(&self, planes: [Vec<u8>; 2]);
 }
 
@@ -298,6 +299,15 @@ pub struct Frame {
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
     #[cfg(any(target_os = "linux", test))]
     pub(crate) recycler: Option<Arc<dyn PlaneRecycler>>,
+}
+
+#[cfg(target_os = "windows")]
+impl Frame {
+    /// Returns `true` when this frame wraps a Windows decoder-owned `DecodedPlanes` texture pair.
+    #[doc(hidden)]
+    pub fn is_decoded_source(&self) -> bool {
+        matches!(self.source, Source::Decoded(..))
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
