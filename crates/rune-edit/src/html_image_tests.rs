@@ -517,3 +517,79 @@ fn pill_id_and_link_href_escape_control_chars_and_quotes_in_html_attributes() {
         ]
     );
 }
+
+#[test]
+fn self_closing_and_void_html_tags_do_not_leak_block_or_mark_state() {
+    // Self-closing block tags leave subsequent text as plain paragraphs.
+    for html in [
+        "<pre/>plain",
+        "<ul/>plain",
+        "<ol/>plain",
+        "<li/>plain",
+        "<blockquote/>plain",
+        "<h1/>plain",
+        "<pre/><ul/><ol/><li/><blockquote/><h1/>plain",
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.blocks(), &[Block::Paragraph], "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+    assert_eq!(TextEdit::from_html("<ul/><ul><li>item</li></ul>").blocks(), TextEdit::from_html("<ul><li>item</li></ul>").blocks());
+    assert_eq!(TextEdit::from_html("<ol/><li>item</li>").blocks(), TextEdit::from_html("<li>item</li>").blocks());
+
+    // Self-closing inline tags and styled void tags leak or suppress zero marks.
+    for html in [
+        "<b/>plain",
+        r#"<a href="https://example.com"/>plain"#,
+        r#"<span data-pill="x"/>plain"#,
+        r#"<meta style="color:red">plain"#,
+        r#"<input style="font-weight:bold"/>plain"#,
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, "plain", "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+
+    // Styled `<hr>` emits a rule without leaking bold onto following text.
+    let hr_styled = TextEdit::from_html(r#"<p>a</p><hr style="font-weight:bold"><p>b</p>"#);
+    assert_eq!(hr_styled.blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
+    assert!(hr_styled.marks().is_empty());
+
+    // Self-closing suppression inside `<b>` neither drops nor splits the enclosing `0..2` bold range.
+    let unsplit = TextEdit::from_html(r#"<b>a<b style="font-weight:normal"/>b</b>"#);
+    assert_eq!(unsplit.text, "ab");
+    assert_eq!(unsplit.marks(), &[MarkRange::new(0..2, Mark::Bold)]);
+
+    // Valid void tags (`<hr>`, `<hr/>`, `<br/>`, `<img/>`) keep existing behavior; `<hr/>` in `<pre>` is skipped.
+    assert_eq!(TextEdit::from_html("<p>a</p><hr/><p>b</p>").blocks(), &[Block::Paragraph, Block::Rule, Block::Paragraph]);
+    assert_eq!(TextEdit::from_html("<p>a<br/>b</p>").text, "a\nb");
+    let pre_hr = TextEdit::from_html("<pre>a<hr/>b</pre>");
+    assert_eq!(pre_hr.text, "ab");
+    assert_eq!(pre_hr.blocks(), &[Block::Code]);
+    let img = TextEdit::from_html_with_images(r#"<img src="https://example.com/a.png" alt="pic"/>"#, |_, alt| {
+        Some(HtmlPill::from_alt("img:1", alt))
+    });
+    assert_eq!(pills_of(&img), [(0..3, "img:1".to_owned())]);
+
+    // Flood of `<ul/>` stays bounded (no `list_stack` growth past `MAX_DEPTH`) and malformed `</StYlE/>` still closes.
+    let flood = format!("{}ok", "<ul/>".repeat(10_000));
+    let edit = TextEdit::from_html(&flood);
+    assert_eq!(edit.text, "ok");
+    assert_eq!(edit.blocks(), &[Block::Paragraph]);
+    assert_eq!(TextEdit::from_html("a<style>hidden</StYlE/>b").text, "ab");
+
+    // Unquoted attribute ending in `/` is part of the attribute value, not a self-closing slash.
+    let link = TextEdit::from_html("<a href=https://example.com/>link</a>");
+    assert_eq!(link.text, "link");
+    assert_eq!(link.marks(), &[MarkRange::new(0..4, Mark::Link("https://example.com/".to_owned()))]);
+
+    // Quoted attribute followed by `/` and unquoted attribute separated by whitespace before `/` are self-closing.
+    for html in [
+        r#"<a href="https://example.com/"/>after"#,
+        "<a href=https://example.com/ />after",
+    ] {
+        let edit = TextEdit::from_html(html);
+        assert_eq!(edit.text, "after", "input: {html:?}");
+        assert!(edit.marks().is_empty(), "input: {html:?}");
+    }
+}
