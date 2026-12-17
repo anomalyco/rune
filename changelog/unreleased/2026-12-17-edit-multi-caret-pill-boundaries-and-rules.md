@@ -1,0 +1,1 @@
+- Fix multi-caret UTF-8 pill-boundary and horizontal-rule invariants in `rune-edit` by filtering `collect_pill_ranges` through `TextEdit::pills()`, synchronizing invariants and snapping collapsed carets off `Block::Rule` in `set_carets`, `add_selection`, and `normalize_carets`, and stepping `add_caret_above`/`add_caret_below` across `Block::Rule` lines while preserving column.
