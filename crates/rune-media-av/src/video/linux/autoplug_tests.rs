@@ -1,6 +1,7 @@
 use super::caps::{is_audio_caps_media_type, should_continue_autoplug_video_only};
 use super::gpu::{
-    PCI_VENDOR_NVIDIA, RenderGpuInfo, prefers_playbin, select_stream_decision_video_only,
+    PCI_VENDOR_NVIDIA, RenderGpuInfo, is_autoplug_continue_type_name, is_select_stream_type_name,
+    prefers_playbin, select_stream_decision_video_only,
 };
 
 #[test]
@@ -83,4 +84,21 @@ fn select_stream_video_only_excludes_only_pure_audio_streams() {
     assert_eq!(select_stream_decision_video_only(CONTAINER, AUDIO, VIDEO), -1);
     assert_eq!(select_stream_decision_video_only(TEXT, AUDIO, VIDEO), -1);
     assert_eq!(select_stream_decision_video_only(0, AUDIO, VIDEO), -1);
+}
+
+#[test]
+fn signal_element_type_allowlists_reject_unrelated_elements() {
+    for name in ["GstURIDecodeBin", "GstDecodeBin", "GstParseBin"] {
+        assert!(is_autoplug_continue_type_name(name), "expected autoplug-continue type: {name}");
+    }
+    for name in ["", "GstRTSPSrc", "GstPlayBin", "GstDecodeBin3", "GstWebRTCBin"] {
+        assert!(!is_autoplug_continue_type_name(name), "unexpected autoplug-continue type: {name}");
+    }
+    for name in ["GstURIDecodeBin3", "GstDecodeBin3", "GstPlayBin3"] {
+        assert!(is_select_stream_type_name(name), "expected select-stream type: {name}");
+    }
+    // `GstRTSPSrc::select-stream` takes `(guint, GstCaps*)` and must never be connected.
+    for name in ["", "GstRTSPSrc", "GstURIDecodeBin", "GstDecodeBin", "GstPlayBin", "GstWebRTCBin"] {
+        assert!(!is_select_stream_type_name(name), "unexpected select-stream type: {name}");
+    }
 }

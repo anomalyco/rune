@@ -187,6 +187,21 @@ pub(super) const fn select_stream_decision_video_only(
     if (stream_type & audio_mask) != 0 && (stream_type & video_mask) == 0 { 0 } else { -1 }
 }
 
+/// Whether a GLib `GType` name belongs to a GStreamer playback bin whose `autoplug-continue`
+/// signal takes `(GstPad*, GstCaps*) -> gboolean`.
+#[inline]
+pub(super) fn is_autoplug_continue_type_name(name: &str) -> bool {
+    matches!(name, "GstURIDecodeBin" | "GstDecodeBin" | "GstParseBin")
+}
+
+/// Whether a GLib `GType` name belongs to a GStreamer playback bin whose `select-stream` signal
+/// takes `(GstStreamCollection*, GstStream*) -> gint` (excluding elements such as `GstRTSPSrc`,
+/// whose `select-stream` signal takes `(guint, GstCaps*)`).
+#[inline]
+pub(super) fn is_select_stream_type_name(name: &str) -> bool {
+    matches!(name, "GstURIDecodeBin3" | "GstDecodeBin3" | "GstPlayBin3")
+}
+
 /// Computes a stable index permutation ordering `factory_names` from highest to lowest preference
 /// for `gpu`, preserving GStreamer's original rank order among equal-score factories.
 ///

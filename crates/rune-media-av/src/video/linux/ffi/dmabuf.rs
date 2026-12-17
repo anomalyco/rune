@@ -5,14 +5,16 @@ use crate::native_surface::linux::{
     DRM_FORMAT_MOD_INVALID, Dmabuf, DmabufBuffer, DmabufPlane, RenderGpuInfo,
 };
 use crate::video::linux::abi::{
-    GST_ITERATOR_OK, GST_ITERATOR_RESYNC, GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO, GTypeClass,
-    GTypeInstance, GValue, GValueArray, GstApi, GstVideoMeta,
+    G_SIGNAL_TYPE_STATIC_SCOPE, G_TYPE_BOOLEAN, G_TYPE_INT, GST_ITERATOR_OK, GST_ITERATOR_RESYNC,
+    GST_STREAM_TYPE_AUDIO, GST_STREAM_TYPE_VIDEO, GSignalQuery, GTypeClass, GTypeInstance, GValue,
+    GValueArray, GstApi, GstVideoMeta,
 };
 use crate::video::linux::caps::{
     DrmFormatCaps, NegotiatedCaps, VIDEO_APPSINK_CAPS, should_continue_autoplug_video_only,
 };
 use crate::video::linux::gpu::{
-    prefers_custom_decoder_order, select_stream_decision_video_only, sort_decoder_factory_indices,
+    is_autoplug_continue_type_name, is_select_stream_type_name, prefers_custom_decoder_order,
+    select_stream_decision_video_only, sort_decoder_factory_indices,
 };
 use std::ffi::{CStr, CString, c_int, c_uint, c_void};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -448,13 +450,80 @@ unsafe fn connect_skip_audio_signal(
     }
 }
 
+fn g_type_name_str(api: GstApi, g_type: usize) -> Option<&'static str> {
+    let type_name = api.g_type_name?;
+    if g_type == 0 {
+        return None;
+    }
+    // SAFETY: `g_type` is non-zero; `g_type_name` returns NULL or a static interned
+    // NUL-terminated string owned by GLib's type registry.
+    let ptr = unsafe { type_name(g_type) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is non-null, NUL-terminated, and lives for the process lifetime.
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn has_verified_signal(
+    api: GstApi,
+    obj: *mut c_void,
+    allowed_type: fn(&str) -> bool,
+    signal_name: &CStr,
+    expected_ret: usize,
+    expected_params: [&str; 2],
+) -> bool {
+    let (Some(signal_lookup), Some(signal_query)) = (api.g_signal_lookup, api.g_signal_query)
+    else {
+        return false;
+    };
+    // SAFETY: `obj` is checked for null inside `g_type_from_instance`.
+    let g_type = unsafe { g_type_from_instance(obj) };
+    if !g_type_name_str(api, g_type).is_some_and(allowed_type) {
+        return false;
+    }
+    // SAFETY: `g_type` is a valid GLib `GType` and `signal_name` is NUL-terminated.
+    let signal_id = unsafe { signal_lookup(signal_name.as_ptr(), g_type) };
+    if signal_id == 0 {
+        return false;
+    }
+    let mut query = GSignalQuery::zeroed();
+    // SAFETY: `signal_id` is non-zero and `query` is a valid writable `GSignalQuery`.
+    unsafe { signal_query(signal_id, &mut query) };
+    if query.signal_id != signal_id
+        || query.n_params != 2
+        || query.param_types.is_null()
+        || (query.return_type & !G_SIGNAL_TYPE_STATIC_SCOPE) != expected_ret
+    {
+        return false;
+    }
+    // SAFETY: `query.param_types` is non-null and holds `query.n_params == 2` `GType` entries.
+    let params = unsafe { std::slice::from_raw_parts(query.param_types, 2) };
+    let p0 = params[0] & !G_SIGNAL_TYPE_STATIC_SCOPE;
+    let p1 = params[1] & !G_SIGNAL_TYPE_STATIC_SCOPE;
+    g_type_name_str(api, p0) == Some(expected_params[0])
+        && g_type_name_str(api, p1) == Some(expected_params[1])
+}
+
 unsafe fn attach_skip_audio_hooks(api: GstApi, sub_bin: *mut c_void, element: *mut c_void) {
+    const AUTOPLUG_PARAMS: [&str; 2] = ["GstPad", "GstCaps"];
+    const SELECT_PARAMS: [&str; 2] = ["GstStreamCollection", "GstStream"];
     if element.is_null() {
         return;
     }
+    let has_autoplug = |obj| {
+        has_verified_signal(
+            api,
+            obj,
+            is_autoplug_continue_type_name,
+            c"autoplug-continue",
+            G_TYPE_BOOLEAN,
+            AUTOPLUG_PARAMS,
+        )
+    };
     if api.gst_structure_get_name.is_some()
-        && has_signal(api, element, c"autoplug-continue")
-        && (sub_bin.is_null() || !has_signal(api, sub_bin, c"autoplug-continue"))
+        && has_autoplug(element)
+        && (sub_bin.is_null() || !has_autoplug(sub_bin))
     {
         let handler: unsafe extern "C" fn(
             *mut c_void,
@@ -462,15 +531,25 @@ unsafe fn attach_skip_audio_hooks(api: GstApi, sub_bin: *mut c_void, element: *m
             *const c_void,
             *mut c_void,
         ) -> c_int = on_autoplug_continue;
-        // SAFETY: `element` exposes `autoplug-continue` with signature
+        // SAFETY: `element`'s GType and signal signature were verified above as
         // `gboolean(GstElement*, GstPad*, GstCaps*, gpointer)`.
         unsafe {
             connect_skip_audio_signal(api, element, c"autoplug-continue", handler as *const c_void);
         }
     }
+    let has_select = |obj| {
+        has_verified_signal(
+            api,
+            obj,
+            is_select_stream_type_name,
+            c"select-stream",
+            G_TYPE_INT,
+            SELECT_PARAMS,
+        )
+    };
     if api.gst_stream_get_stream_type.is_some()
-        && has_signal(api, element, c"select-stream")
-        && (sub_bin.is_null() || !has_signal(api, sub_bin, c"select-stream"))
+        && has_select(element)
+        && (sub_bin.is_null() || !has_select(sub_bin))
     {
         let handler: unsafe extern "C" fn(
             *mut c_void,
@@ -478,7 +557,7 @@ unsafe fn attach_skip_audio_hooks(api: GstApi, sub_bin: *mut c_void, element: *m
             *mut c_void,
             *mut c_void,
         ) -> c_int = on_select_stream;
-        // SAFETY: `element` exposes `select-stream` with signature
+        // SAFETY: `element`'s GType and signal signature were verified above as
         // `gint(GstElement*, GstStreamCollection*, GstStream*, gpointer)`.
         unsafe {
             connect_skip_audio_signal(api, element, c"select-stream", handler as *const c_void);
@@ -570,16 +649,17 @@ unsafe fn for_each_existing_child(api: GstApi, bin_ptr: *mut c_void, mut f: impl
 pub(super) fn connect_skip_audio_autoplug(api: GstApi, playbin_ptr: *mut c_void) {
     if playbin_ptr.is_null()
         || api.g_signal_lookup.is_none()
+        || api.g_signal_query.is_none()
+        || api.g_type_name.is_none()
         || (api.gst_structure_get_name.is_none() && api.gst_stream_get_stream_type.is_none())
     {
         return;
     }
-    // SAFETY: `playbin_ptr` is a freshly constructed `GstBin*` in `GST_STATE_NULL`.
+    // SAFETY: `playbin_ptr` is a freshly constructed `GstBin*` in `GST_STATE_NULL`; each `child`
+    // passed to the closure is a live ref-counted `GstElement*` held alive for the callback.
     unsafe {
         for_each_existing_child(api, playbin_ptr, |child| {
-            // SAFETY: `child` is a live ref-counted `GstElement*` for this callback, and
-            // `playbin_ptr` is its live parent `GstBin*`.
-            unsafe { attach_skip_audio_hooks(api, playbin_ptr, child) };
+            attach_skip_audio_hooks(api, playbin_ptr, child);
         });
     }
     let handler: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) =
