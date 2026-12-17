@@ -19,6 +19,11 @@ use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
 use super::{Clears, Held, Keep, Pending, State, TextureUses, Uploads, completed};
 
+/// Maximum uncompleted command buffers kept in flight ahead of a multi-buffer encoder chunk or
+/// rotated lazy-clear commit, preventing a single large submission from queuing dozens of buffers
+/// onto the shared Metal queue at once and tripping watchdog hangs.
+pub(in super::super) const MAX_IN_FLIGHT_CHUNK_CBS: usize = 4;
+
 /// Total `MTLBlitCommandEncoder` instances created across Metal devices in this process.
 static BLIT_ENCODERS_CREATED: AtomicU64 = AtomicU64::new(0);
 
@@ -135,6 +140,52 @@ impl Shared {
             COMPUTE_ENCODER,
             cb.compute_command_encoder_with_descriptor(d)
         )
+    }
+
+    /// Waits on the oldest uncompleted command buffer in `st.retire` while at least
+    /// `MAX_IN_FLIGHT_CHUNK_CBS` remain uncompleted, without popping `st.retire` or dispatching
+    /// callbacks.
+    ///
+    /// Returns without waiting when any uncompleted entry carries `has_external_wait`, because its
+    /// signaler may live on another queue, device, API, or later on this thread. Safe to call while
+    /// holding `Shared::state`: command buffers here register no Metal completion handlers that
+    /// acquire `Shared::state`, the shared `MTLCommandQueue` runs committed buffers in FIFO order,
+    /// and every `MTLEvent` wait goes through `MetalEncoder::wait_for_event` (setting
+    /// `has_external_wait`).
+    pub(in super::super) fn pace_chunk_commits(&self, st: &State) {
+        if st.retire.len() < MAX_IN_FLIGHT_CHUNK_CBS
+            || st
+                .retire
+                .iter()
+                .any(|p| p.has_external_wait && !completed(&p.cb))
+        {
+            return;
+        }
+        loop {
+            let mut in_flight = 0usize;
+            let mut oldest: Option<&MTLCommandBuffer> = None;
+            for p in &st.retire {
+                if !completed(&p.cb) {
+                    if oldest.is_none() {
+                        oldest = Some(&p.cb);
+                    }
+                    in_flight += 1;
+                    if in_flight >= MAX_IN_FLIGHT_CHUNK_CBS {
+                        break;
+                    }
+                }
+            }
+            if in_flight < MAX_IN_FLIGHT_CHUNK_CBS {
+                break;
+            }
+            let Some(cb) = oldest else {
+                break;
+            };
+            cb.wait_until_completed();
+            if !completed(cb) {
+                break;
+            }
+        }
     }
 
     /// Signals `value` on the shared event, commits `cb`, and tracks `cb` with its unretained
@@ -420,6 +471,7 @@ impl Shared {
                 // Preserve FIFO submission and shared-event ordering: any held frame buffer owns
                 // the last assigned serial and must commit before the rotated clears buffer.
                 self.flush_held(&mut st);
+                self.pace_chunk_commits(&st);
                 self.commit_clears(&mut st);
                 touched_current_cb = false;
                 if !alloc_clears(&mut st) {

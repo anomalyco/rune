@@ -4,6 +4,9 @@
 [test-groups.heavy-gpu-burst]
 max-threads = 1
 
+[test-groups.macos-gpu]
+max-threads = 1
+
 [profile.default]
 retries = 0
 fail-fast = false
@@ -18,6 +21,14 @@ final-status-level = "flaky"
 filter = 'binary(macos_harness)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Serialize macOS GPU tests in one group so concurrent Metal submissions do not hit watchdog hangs.
+# Listed before `heavy-gpu-burst` so macOS burst tests share `macos-gpu` instead of running in a
+# separate 1-thread group alongside other macOS GPU tests.
+[[profile.default.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(rune-gpu) | package(rune-render) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+test-group = 'macos-gpu'
+
 # Serialize heavy GPU burst tests so concurrent Metal submissions do not hit watchdog hangs.
 [[profile.default.overrides]]
 filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'
@@ -31,6 +42,11 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 leak-timeout = "1s"
 status-level = "skip"
 final-status-level = "slow"
+
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(rune-gpu) | package(rune-render) | package(rune-staging) | package(rune-fx) | package(rune-light) | package(rune-media-surface) | package(rune-media-av) | (package(rune) & (binary(integration) | test(/(^|::)(render|compose|overlay|window|frame::capture|drag_out|present::pose_gpu_tests|platform::(embed|embed_frame|macos::surface)|app::headless_stepper::stepper::sinks_tests::gpu_tests|runtime::paint::blend::blend_mode_tests|tooling::(tests|window_tests|virtual_desktop|record))(|::)/)))'
+test-group = 'macos-gpu'
 
 [[profile.ci.overrides]]
 filter = 'test(/(plan_frame_tests::(cached_target_count_cap|high_layer_count_burst)|framebuffer_tests::layer_host_recovers_from_simulated_gpu_loss)/)'

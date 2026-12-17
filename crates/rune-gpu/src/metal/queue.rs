@@ -210,7 +210,13 @@ impl MetalQueue {
             }
             recorded.commit_pending_inits();
             recorded.commit_pending_discards();
+            let pace_chunks = !recorded.prior_cbs.is_empty()
+                && !has_external_wait
+                && !recorded.prior_cbs.iter().any(|(_, prior_wait)| *prior_wait);
             for (prior_cb, prior_wait) in recorded.prior_cbs.drain(..) {
+                if pace_chunks {
+                    self.0.pace_chunk_commits(&st);
+                }
                 st.last += 1;
                 let value = st.last;
                 self.0.commit_pending(
@@ -228,6 +234,9 @@ impl MetalQueue {
             st.last += 1;
             let value = st.last;
             keep.stamp_submit_with_pool(value, Some(&self.0.pool));
+            if pace_chunks {
+                self.0.pace_chunk_commits(&st);
+            }
             if drawable {
                 st.held = Some(Held { cb: raw_cb, value, keep, has_external_wait });
             } else {
