@@ -332,3 +332,118 @@ fn toast_stack_place_collapsed_and_expanded_geometry() {
     let e2 = stack.place(2, heights).expect("third expanded");
     assert_eq!(e2, ToastPlacement { lift: (70.0 + GAP) + (60.0 + GAP), scale: 1.0, height: 50.0, content: true, visible: true, index: 2 });
 }
+
+#[test]
+fn toast_stack_guards_non_finite_timers_clocks_and_placement() {
+    let mut stack = ToastStack::<&str>::default();
+
+    // Non-finite `secs`, overflowing `now + secs`, and non-finite `now` become `Forever`.
+    for (key, secs, now) in [
+        ("nan-s", Some(f64::NAN), 1.0),
+        ("inf-s", Some(f64::INFINITY), 1.0),
+        ("ninf-s", Some(f64::NEG_INFINITY), 1.0),
+        ("ovf", Some(1e308), f64::MAX),
+        ("nan-now", Some(5.0), f64::NAN),
+    ] {
+        assert_eq!(
+            effects(stack.step(ToastEvent::Shown { key: key.into(), options: key, secs, now })),
+            vec![]
+        );
+        assert_eq!(stack.front().map(|e| e.timer), Some(ToastTimer::Forever));
+    }
+
+    // Negative finite `secs` clamps to 0.0 (due immediately at `now`).
+    assert_eq!(
+        effects(stack.step(ToastEvent::Shown {
+            key: "neg".into(),
+            options: "neg",
+            secs: Some(-3.0),
+            now: 10.0,
+        })),
+        vec![ToastEffect::WakeAt(10.0)]
+    );
+    assert_eq!(stack.front().map(|e| e.timer), Some(ToastTimer::Running { due: 10.0 }));
+
+    // Non-finite `now` on pause/resume preserves active `Running` due and finite `Paused` left.
+    let mut s2 = ToastStack::<&str>::default();
+    drop(s2.step(ToastEvent::Shown { key: "t".into(), options: "T", secs: Some(5.0), now: 10.0 }));
+    drop(s2.step(ToastEvent::PointerOver { now: f64::NAN }));
+    assert_eq!(s2.entries()[0].timer, ToastTimer::Running { due: 15.0 });
+    drop(s2.step(ToastEvent::PointerLeft { now: 11.0 }));
+    assert_eq!(s2.entries()[0].timer, ToastTimer::Running { due: 15.0 });
+
+    drop(s2.step(ToastEvent::PointerOver { now: 12.0 }));
+    assert_eq!(s2.entries()[0].timer, ToastTimer::Paused { left: 3.0 });
+    assert_eq!(effects(s2.step(ToastEvent::PointerLeft { now: f64::INFINITY })), vec![]);
+    assert_eq!(s2.entries()[0].timer, ToastTimer::Paused { left: 3.0 });
+    assert_eq!(s2.next_due(), None);
+
+    // Overflowing `now + left` on resume falls back to `Forever` instead of emitting `WakeAt(Inf)`.
+    drop(s2.step(ToastEvent::PointerOver { now: 12.0 }));
+    s2.entries_mut()[0].timer = ToastTimer::Paused { left: 1e308 };
+    assert_eq!(effects(s2.step(ToastEvent::PointerLeft { now: f64::MAX })), vec![]);
+    assert_eq!(s2.entries()[0].timer, ToastTimer::Forever);
+
+    // Injected non-finite `Running` due timestamps are filtered by `next_due` and cleared on `Tick`.
+    for bad_due in [f64::NAN, f64::INFINITY] {
+        s2.entries_mut()[0].timer = ToastTimer::Running { due: bad_due };
+        assert_eq!(s2.next_due(), None);
+        assert_eq!(effects(s2.step(ToastEvent::Tick { now: 20.0 })), vec![]);
+        assert_eq!(s2.entries()[0].timer, ToastTimer::Forever);
+    }
+
+    // Non-finite `Tick` clock does not spuriously expire a finite running timer.
+    drop(s2.step(ToastEvent::Shown { key: "ok".into(), options: "OK", secs: Some(5.0), now: 20.0 }));
+    let fx = effects(s2.step(ToastEvent::Tick { now: f64::INFINITY }));
+    assert_eq!(fx, vec![ToastEffect::WakeAt(25.0)]);
+    assert_eq!(s2.entries().len(), 2);
+
+    // `place` sanitizes heights to finite >= 0.0 and clamps collapsed scale to 0.05..=1.0.
+    let mut deep = ToastStack::<usize>::default();
+    for i in 0..25 {
+        drop(deep.step(ToastEvent::Shown {
+            key: format!("d{i}"),
+            options: i,
+            secs: None,
+            now: 0.0,
+        }));
+    }
+    let oldest = deep.entries()[0].id;
+    let bad_heights = |id: u64| match id % 3 {
+        0 => f32::NAN,
+        1 => -40.0,
+        _ => f32::INFINITY,
+    };
+    let placed = deep.place(oldest, bad_heights).expect("oldest placed");
+    assert_eq!(placed.height, 0.0);
+    assert_eq!(placed.scale, 0.05);
+    assert!(placed.lift.is_finite());
+
+    drop(deep.step(ToastEvent::PointerOver { now: 1.0 }));
+    let expanded = deep.place(oldest, bad_heights).expect("oldest expanded");
+    assert_eq!(expanded.height, 0.0);
+    assert_eq!(expanded.scale, 1.0);
+    assert_eq!(expanded.lift, 24.0 * GAP);
+    let huge = deep.place(oldest, |_| f32::MAX).expect("oldest huge expanded");
+    assert_eq!(huge.lift, f32::MAX);
+    assert!(huge.lift.is_finite());
+
+    // Desynced timers from a non-finite expand/collapse reconcile on the next finite `Tick`.
+    let mut s3 = ToastStack::<&str>::default();
+    drop(s3.step(ToastEvent::Shown { key: "a".into(), options: "A", secs: Some(5.0), now: 10.0 }));
+    let id = s3.entries()[0].id;
+    drop(s3.step(ToastEvent::PointerOver { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 110.0 })), vec![]);
+    assert_eq!(s3.entries().len(), 1);
+    assert_eq!(s3.entries()[0].timer, ToastTimer::Paused { left: 0.0 });
+    drop(s3.step(ToastEvent::PointerLeft { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 115.0 })), vec![ToastEffect::Closed(id)]);
+    assert!(s3.entries().is_empty());
+
+    drop(s3.step(ToastEvent::Shown { key: "b".into(), options: "B", secs: Some(5.0), now: 120.0 }));
+    let id_b = s3.entries()[0].id;
+    drop(s3.step(ToastEvent::PointerOver { now: 122.0 }));
+    drop(s3.step(ToastEvent::PointerLeft { now: f64::NAN }));
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 130.0 })), vec![ToastEffect::WakeAt(133.0)]);
+    assert_eq!(effects(s3.step(ToastEvent::Tick { now: 133.0 })), vec![ToastEffect::Closed(id_b)]);
+}

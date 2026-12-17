@@ -582,3 +582,129 @@ fn custom_port_view_preserves_hit_box_aria_and_drag_and_keyboard_connect() {
     assert_eq!(rt.state.graph.edges().len(), 1);
     assert_eq!(rt.state.stolen_presses, 0);
 }
+
+#[test]
+fn grid_and_overscan_guard_non_finite_and_extreme_bounds() {
+    use super::layers::build_grid_shape;
+
+    let empty = |grid, viewport, scale, origin| {
+        build_grid_shape(rune::Shape::new(), grid, viewport, scale, origin, Color::WHITE)
+            .is_empty()
+    };
+    let dots = GridStyle::Dots { spacing: 20.0 };
+    let lines = GridStyle::Lines { spacing: 20.0 };
+
+    // Non-finite viewport, origin, scale, or spacing return an empty shape.
+    assert!(empty(dots, [f32::NAN, 400.0], 1.0, [0.0, 0.0]));
+    assert!(empty(dots, [400.0, f32::INFINITY], 1.0, [0.0, 0.0]));
+    assert!(empty(lines, [400.0, 400.0], 1.0, [f32::NAN, 0.0]));
+    assert!(empty(lines, [400.0, 400.0], 1.0, [0.0, f32::NEG_INFINITY]));
+    assert!(empty(dots, [400.0, 400.0], f32::INFINITY, [0.0, 0.0]));
+    assert!(empty(GridStyle::Dots { spacing: f32::NAN }, [400.0, 400.0], 1.0, [0.0, 0.0]));
+    assert!(empty(GridStyle::Lines { spacing: f32::INFINITY }, [400.0, 400.0], 1.0, [0.0, 0.0]));
+
+    // Overflowing or underflowing `spacing * scale` returns an empty shape.
+    assert!(empty(GridStyle::Dots { spacing: f32::MAX }, [400.0, 400.0], 4.0, [0.0, 0.0]));
+    assert!(empty(GridStyle::Lines { spacing: f32::MAX }, [400.0, 400.0], 4.0, [0.0, 0.0]));
+    assert!(empty(
+        GridStyle::Dots { spacing: f32::MIN_POSITIVE },
+        [400.0, 400.0],
+        1e-10,
+        [0.0, 0.0],
+    ));
+    assert!(empty(
+        GridStyle::Lines { spacing: f32::MIN_POSITIVE },
+        [400.0, 400.0],
+        1e-10,
+        [0.0, 0.0],
+    ));
+
+    // Non-finite `(extent - start) / step` and over-cap dot grids bail out without overflowing.
+    assert!(empty(
+        GridStyle::Dots { spacing: f32::MIN_POSITIVE },
+        [f32::MAX, f32::MAX],
+        1.0,
+        [0.0, 0.0],
+    ));
+    assert!(empty(
+        GridStyle::Lines { spacing: f32::MIN_POSITIVE },
+        [f32::MAX, f32::MAX],
+        1.0,
+        [0.0, 0.0],
+    ));
+    assert!(empty(GridStyle::Dots { spacing: 10.0 }, [1_000_000.0, 100.0], 1.0, [0.0, 0.0]));
+
+    // Large finite line grids remain bounded to at most 512 lines per axis.
+    let wide = build_grid_shape(
+        rune::Shape::new(),
+        GridStyle::Lines { spacing: 12.0 },
+        [100_000.0, 100_000.0],
+        1.0,
+        [0.0, 0.0],
+        Color::WHITE,
+    );
+    assert!(!wide.is_empty() && wide.ops.len() <= 1024);
+
+    // `prepare_build` clamps negative and non-finite overscan to 0.0.
+    let g = NodeGraphState::new();
+    let look = NodeGraphLook::dark();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -24.0] {
+        g.prepare_build(look, GridStyle::None, bad);
+        assert_eq!(g.cached_overscan.get(), 0.0);
+    }
+    g.prepare_build(look, GridStyle::None, 36.0);
+    assert_eq!(g.cached_overscan.get(), 36.0);
+}
+
+#[test]
+fn geometry_guards_non_finite_anchors_bezier_and_large_segments() {
+    let mut nan_port = PortSpec::input("nan", "NaN").side(PortSide::Top);
+    nan_port.offset = Some(f32::NAN);
+    let mut inf_port = PortSpec::input("inf", "Inf").side(PortSide::Top);
+    inf_port.offset = Some(f32::INFINITY);
+    let node = GraphNode::new("n", "N", [0.0, 0.0])
+        .size(300.0, 100.0)
+        .port(nan_port)
+        .port(inf_port);
+    // Non-finite explicit offsets fall back to auto-placement (1/3 and 2/3 along width 300).
+    let a_nan = port_local_anchor(&node, &"nan".into()).expect("nan port anchor");
+    let a_inf = port_local_anchor(&node, &"inf".into()).expect("inf port anchor");
+    assert!(close2(a_nan, [100.0, 0.0]));
+    assert!(close2(a_inf, [200.0, 0.0]));
+
+    // Non-finite endpoints sanitize to 0.0 and non-finite endpoint distance falls back to 32.0.
+    let (c1, c2) =
+        cubic_bezier_controls([f32::NAN, 0.0], PortSide::Right, [100.0, 50.0], PortSide::Left);
+    assert!(c1[0].is_finite() && c1[1].is_finite() && c2[0].is_finite() && c2[1].is_finite());
+    assert!(close(c1[1], 0.0) && close(c2[1], 50.0));
+    let (c1_inf, c2_inf) = cubic_bezier_controls(
+        [f32::INFINITY, f32::NEG_INFINITY],
+        PortSide::Right,
+        [f32::NAN, 10.0],
+        PortSide::Left,
+    );
+    assert!(close2(c1_inf, [32.0, 0.0]));
+    assert!(close2(c2_inf, [-32.0, 10.0]));
+    let (c1_far, c2_far) = cubic_bezier_controls(
+        [-f32::MAX, 0.0],
+        PortSide::Bottom,
+        [f32::MAX, 0.0],
+        PortSide::Top,
+    );
+    assert!(
+        c1_far[0].is_finite()
+            && c1_far[1].is_finite()
+            && c2_far[0].is_finite()
+            && c2_far[1].is_finite()
+    );
+    assert!(close(c1_far[1], 32.0));
+    assert!(close(c2_far[1], -32.0));
+
+    // `distance_to_segment` computes in f64 without overflow or underflow and rejects non-finite inputs.
+    assert_eq!(distance_to_segment([f32::NAN, 0.0], [0.0, 0.0], [10.0, 0.0]), f32::INFINITY);
+    assert_eq!(distance_to_segment([0.0, 0.0], [f32::INFINITY, 0.0], [10.0, 0.0]), f32::INFINITY);
+    assert_eq!(distance_to_segment([0.0, 0.0], [0.0, 0.0], [0.0, f32::NEG_INFINITY]), f32::INFINITY);
+    assert!(close(distance_to_segment([6.0, 8.0], [3.0, 4.0], [3.0, 4.0]), 5.0));
+    assert!(close(distance_to_segment([0.0, 5.0], [-1e20, 0.0], [1e20, 0.0]), 5.0));
+    assert!(distance_to_segment([5e-5, 0.0], [0.0, 0.0], [1e-4, 0.0]) < 1e-10);
+}
