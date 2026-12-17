@@ -732,10 +732,13 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
         rt.frame(DT);
     }
 
+    let y0 = culled.scroll_offset_f64("vp").expect("culled y0").1;
+
     // 1. Explicit `keep_on_screen` on nested child `title-220` while prepending 100 rows pushes
     //    `row-220` past the old overscan band: anchor + visible neighbors materialize same-frame.
     for rt in [&mut culled, &mut reference] {
         rt.update(|s, tx| {
+            tx.instant();
             tx.keep_on_screen("title-220");
             s.ids.splice(0..0, 100..200);
             s.tick += 1;
@@ -744,6 +747,8 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
     }
     let y1 = culled.scroll_offset_f64("vp").expect("culled y1").1;
     let y1_ref = reference.scroll_offset_f64("vp").expect("ref y1").1;
+    let expected_y1 = y0 + 100.0 * f64::from(ROW_H);
+    assert!((y1 - expected_y1).abs() <= 0.5, "keep_on_screen shift mismatch: {y1} vs {expected_y1}");
     assert!((y1 - y1_ref).abs() <= 0.5, "keep_on_screen offset mismatch: {y1} vs {y1_ref}");
     assert!(!culled.core().commit.eager_scroll_cull.is_empty());
     assert_title_materialized(&culled, "title-220");
@@ -755,7 +760,8 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
     // 2. `scroll_anchor` with primary `row-220` removed + 100 rows prepended: fallback `row-221`
     //    holds position, visible neighbors materialize, and cull stays active.
     for rt in [&mut culled, &mut reference] {
-        rt.update(|s, _| {
+        rt.update(|s, tx| {
+            tx.instant();
             s.ids.retain(|&id| id != 220);
             s.ids.splice(0..0, 0..100);
             s.tick += 1;
@@ -764,6 +770,8 @@ fn keep_on_screen_and_scroll_anchor_fallback_pin_without_undef_all() {
     }
     let y2 = culled.scroll_offset_f64("vp").expect("culled y2").1;
     let y2_ref = reference.scroll_offset_f64("vp").expect("ref y2").1;
+    let expected_y2 = y1 + 99.0 * f64::from(ROW_H);
+    assert!((y2 - expected_y2).abs() <= 0.5, "scroll_anchor shift mismatch: {y2} vs {expected_y2}");
     assert!((y2 - y2_ref).abs() <= 0.5, "scroll_anchor fallback mismatch: {y2} vs {y2_ref}");
     assert!(!culled.core().commit.eager_scroll_cull.is_empty());
     assert_title_materialized(&culled, "title-221");
@@ -883,7 +891,14 @@ fn scoped_reveal_and_request_pin_merging_stay_isolated() {
     let nodes = &rt.core().tree.nodes;
     assert!(row_matches_reveal(nodes, rows[260].start as usize, rows[260].end as usize, Some("scope-a"), "row-260", None));
     assert!(!row_matches_reveal(nodes, rows[260].start as usize, rows[260].end as usize, Some("scope-b"), "row-260", None));
-    let mut pinned = vec![150, 200];
+    // Do not pre-pin 150 so the nested `Keep.path` match (`title-150`) is genuinely exercised.
+    let mut pinned = vec![200];
     merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
     assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
+    // Verify deduplication separately (idempotent re-merge and pre-existing duplicate targets).
+    merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut pinned);
+    assert_eq!(pinned, vec![150, 180, 200, 210, 260, 320]);
+    let mut dup_pinned = vec![150, 200, 260];
+    merge_scroll_request_pins(nodes, list_idx, &rows, &vp_a_path, &reqs, &mut dup_pinned);
+    assert_eq!(dup_pinned, vec![150, 180, 200, 210, 260, 320]);
 }
