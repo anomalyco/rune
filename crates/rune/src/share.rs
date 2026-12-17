@@ -1,4 +1,4 @@
-//! The system's share sheet: [`Tx::share`]. iOS shows `UIActivityViewController`, macOS an
+//! The system's share sheet: [`Tx::share`](crate::Tx::share). iOS shows `UIActivityViewController`, macOS an
 //! `NSSharingServicePicker` beside the element it is anchored to, and the web `navigator.share`
 //! where the browser has it. Windows, Linux, Android, overlays and embedded views without host
 //! support answer [`ShareError::Unsupported`]. Headless runs keep the request until a test or
@@ -31,7 +31,7 @@ pub use incoming::SharedContent;
 
 pub use rune_el::share::{Share, ShareError, ShareResult};
 #[allow(unused_imports)]
-pub(crate) use rune_el::share::{Call, DoneFn, Request};
+pub(crate) use rune_el::share::{DoneFn, Request};
 #[allow(unused_imports)]
 pub(crate) use rune_el::runtime_pods::share::{Effect, Event, Pending, Sharing, State, step};
 #[cfg(any(test, target_os = "ios", target_os = "macos", target_arch = "wasm32"))]

@@ -36,6 +36,7 @@ struct NativeViewMacHooks {
     ) -> bool,
     present: fn(&mut dyn Any, &[NativeViewDraw], f32, &mut dyn FnMut()),
     present_cpu: fn(&mut dyn Any, &winit::window::Window, &[NativeViewDraw], f32, &mut dyn FnMut()),
+    #[cfg(test)]
     detach_all: fn(&mut dyn Any),
     drop_inner: fn(Box<dyn Any>),
 }
@@ -129,6 +130,7 @@ fn present_cpu_impl(
     downcast_mut(inner).present_cpu(window, draws, scale, present);
 }
 
+#[cfg(test)]
 fn detach_all_impl(inner: &mut dyn Any) {
     downcast_mut(inner).detach_all();
 }
@@ -163,6 +165,7 @@ fn register_native_views_cold() {
         update_draws: update_draws_impl,
         present: present_impl,
         present_cpu: present_cpu_impl,
+        #[cfg(test)]
         detach_all: detach_all_impl,
         drop_inner: drop_inner_impl,
     });
@@ -347,6 +350,7 @@ impl NativeViews {
         out.expect("NativeViews::present_cpu must invoke present closure")
     }
 
+    #[cfg(test)]
     pub(crate) fn detach_all(&mut self) {
         if let Some(inner) = self.inner.get_mut().as_deref_mut()
             && let Some(h) = MAC_NATIVE_VIEW_HOOK.get()

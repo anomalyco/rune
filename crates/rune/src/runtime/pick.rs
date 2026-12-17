@@ -1,5 +1,4 @@
 use super::*;
-use super::types::{NodeKey, NodePath};
 pub use rune_el::runtime::pick::{Pick, Picked};
 
 impl RuntimeCore {

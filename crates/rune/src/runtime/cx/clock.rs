@@ -1,5 +1,3 @@
-use super::*;
-
 impl crate::runtime::RuntimeCore {
     /// Whether the committed view or any mounted `RetainedRegion` (or reused `memo` / `region`)
     /// read `Cx::clock_generation`.

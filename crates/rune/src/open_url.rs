@@ -23,10 +23,16 @@ pub(crate) mod instance;
 pub(crate) mod scheme;
 pub(crate) mod wayland;
 
-const MAX_LEN: usize = 8192;
-
 pub use rune_el::open_url::{HistoryAction, HistoryRequest, OpenUrlError};
-pub(crate) use rune_el::open_url::{Link, Opened, OpenedFn, check, check_history_url, check_link, opened, check_href, check_image_url, check_same_tab, format_failure_log, has_scheme, redact_url_for_log};
+pub(crate) use rune_el::open_url::{
+    Link, Opened, OpenedFn, check, check_href, check_image_url, format_failure_log,
+};
+#[cfg(target_arch = "wasm32")]
+pub(crate) use rune_el::open_url::check_history_url;
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use rune_el::open_url::check_same_tab;
+#[cfg(test)]
+pub(crate) use rune_el::open_url::{check_link, has_scheme, opened, redact_url_for_log};
 
 /// Opens `link` through the platform handler (or browser on web) and logs failures.
 pub(crate) fn open_system(link: &Link) -> Result<(), OpenUrlError> {

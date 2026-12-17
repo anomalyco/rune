@@ -53,7 +53,6 @@ pub(crate) use grid::grid;
 #[cfg_attr(not(any(feature = "a11y-tree", test)), allow(unused_imports))]
 pub(crate) use grid::{a11y_grid_rows, a11y_grid_sub_print, a11y_hash_grid_node};
 pub(in crate::runtime) use grid::paint_grid;
-pub(crate) use icon::register_icon;
 #[cfg(test)]
 pub(in crate::runtime) use icon::icon;
 pub(in crate::runtime) use icon::{

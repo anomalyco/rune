@@ -1,4 +1,3 @@
-use super::*;
 use crate::runtime::RuntimeCore;
 pub use rune_el::runtime::cx::edr_headroom::EdrHeadroom;
 
@@ -11,7 +10,7 @@ impl RuntimeCore {
 
     /// Updates the stored [`EdrHeadroom`] (sanitized), marking the view dirty only when the value
     /// changed and the last committed view (or a reused `memo` / `region`) read
-    /// [`Cx::edr_headroom`]. Returns whether the stored value changed.
+    /// [`Cx::edr_headroom`](crate::Cx::edr_headroom). Returns whether the stored value changed.
     #[inline]
     pub(crate) fn sync_edr_headroom(&mut self, headroom: EdrHeadroom) -> bool {
         let clean = headroom.sanitized();
@@ -25,7 +24,7 @@ impl RuntimeCore {
         true
     }
 
-    /// Sets [`EdrHeadroom`] for [`Cx::edr_headroom`],
+    /// Sets [`EdrHeadroom`] for [`Cx::edr_headroom`](crate::Cx::edr_headroom),
     /// [`Frame::edr_headroom`](crate::compose::Frame::edr_headroom), and
     /// [`Runtime::edr_headroom`](crate::Runtime::edr_headroom), dirtying the view only when
     /// changed and previously read.

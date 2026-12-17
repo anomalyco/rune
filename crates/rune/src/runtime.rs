@@ -73,7 +73,9 @@ mod commit;
 mod core_prefix;
 use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, WindowSizeRead, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
+pub(crate) use cx::PrimaryPointer;
+#[cfg(test)]
+pub(crate) use cx::viewport::ViewportMetrics;
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;
@@ -184,7 +186,6 @@ pub(crate) use input::physical::Unhandled;
 pub(crate) use input::pointer_lock::LockEffect;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use input::pointer_lock::LockPolicy;
-pub(crate) use input::pointer_lock::RawPointerInput;
 pub(crate) use input::titlebar::WindowMenu;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use input::titlebar::WindowMenuTrigger;
@@ -204,7 +205,6 @@ use input::{
 use input::action::*;
 use input::pointer::CLICK_SLOP;
 
-pub(crate) use motion::completion::AnimCompleteRequest;
 pub(crate) use motion::live_check::{fold_live, fold_local};
 pub(crate) use motion::timer_wake::PreparedUiConsume;
 pub use motion::motion_elements::MotionElement;
@@ -274,8 +274,6 @@ pub use selection::touch_ui::{
     TouchHandleAnchor, TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot,
 };
 pub use selection::field_lines::TextLine;
-#[cfg(any(feature = "text-selection", test))]
-pub(crate) use selection::highlight_reads::HighlightReadRequest;
 pub use selection::highlight_reads::{HighlightAnchor, HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery};
 pub use selection::image_menu::ImageMenu;
 pub use selection::text_marks::TextMark;
@@ -296,7 +294,6 @@ pub(crate) use web::runtime as web_runtime;
 
 pub(crate) use anchor::anchor_position;
 use anchor::{anchor_ancestors, anchor_index, anchor_index_live, anchor_index_live_in, step_up};
-pub(crate) use cx::CxCore;
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
@@ -304,8 +301,7 @@ pub use cx::keyboard_inset::KeyboardCurve;
 #[cfg(any(target_os = "ios", test))]
 pub(crate) use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
-pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
-pub(crate) use cx::caret_of;
+pub(crate) use cx::provided::with_provided;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
 pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
@@ -319,7 +315,9 @@ pub use pick::{Pick, Picked};
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
 use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, has_uniform_press_scale, is_3d_culled_or_singular, open_turned_layer, presented_press_scale_xy, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
-pub(crate) use types::{AnimSource, Node, NodeKey};
+pub(crate) use types::{AnimSource, Node};
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) use types::NodeKey;
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;
 pub use types::{FrameStats, TitlebarAction};

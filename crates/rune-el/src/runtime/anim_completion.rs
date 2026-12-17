@@ -8,7 +8,6 @@ use std::cell::Cell;
 use std::fmt;
 use std::rc::Rc;
 use crate::Tx;
-use crate::states::StateAccess;
 
 /// Maximum pending one-shot `Tx::on_anim_complete` callbacks retained before oldest entries are
 /// evicted so registrations for tokens that never animate cannot grow unboundedly.

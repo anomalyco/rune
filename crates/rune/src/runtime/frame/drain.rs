@@ -169,7 +169,7 @@ impl RuntimeCore {
                 self.0.scroll.clear_wheel_drain();
             }
         }
-        let mut rt = ClearWheelDrain(self);
+        let rt = ClearWheelDrain(self);
         rt.0.run_action_queue_inner(
             app, queue, tx, ran, ran_shared, ran_layout, why, pointer_hover, handler_ran,
             drag_cancelled,

@@ -48,7 +48,9 @@ use macos::build_macos_file_url;
 use windows_shell::build_shell_execute_info;
 
 pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
-use rune_el::open_path::{SUPPORTED_PLATFORM, check_for_platform, make_open_with_request, make_request};
+#[cfg(test)]
+use rune_el::open_path::check_for_platform;
+use rune_el::open_path::{SUPPORTED_PLATFORM, make_open_with_request, make_request};
 
 /// Open a local file or folder in the system's default application without a [`crate::Tx`], for
 /// windowless app-half services and background worker callers.

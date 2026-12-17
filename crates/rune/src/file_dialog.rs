@@ -2,21 +2,28 @@
 //! Native futures use AppKit `NSOpenPanel` / `NSSavePanel` on macOS, Win32 `IFileDialog` on Windows,
 //! and the XDG desktop portal's FileChooser over `rune-dbus` on Linux.
 //!
-//! A handler can also ask with [`Tx::open_file`], [`Tx::open_files`], [`Tx::save_file`],
-//! [`Tx::open_folder`] or [`Tx::open_folders`]: the window shows the dialog once the handler's frame is done, and the
+//! A handler can also ask with [`Tx::open_file`](crate::Tx::open_file), [`Tx::open_files`](crate::Tx::open_files), [`Tx::save_file`](crate::Tx::save_file),
+//! [`Tx::open_folder`](crate::Tx::open_folder) or [`Tx::open_folders`](crate::Tx::open_folders): the window shows the dialog once the handler's frame is done, and the
 //! answer runs the callback as an action on a later frame. Headless runs keep the dialog open in
 //! `--tree` (`fileDialog`) until a script's `{"type": "file-dialog", "path": …}`,
 //! `{"type": "file-dialog", "paths": […]}` or `{"type": "file-dialog-cancel"}` answers it.
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
 use crate::Tx;
 
 pub(crate) use rune_el::file_dialog::choice;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(
+        all(feature = "native-file-dialog", any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        target_os = "android",
+        target_os = "ios",
+        test,
+    ),
+))]
 pub(crate) use rune_el::file_dialog::filter;
 mod handle;
 #[cfg(test)]
@@ -423,7 +430,7 @@ async fn native_choice(_: FileDialogKind, _: bool, _: FileDialogOptions) -> File
 
 
 pub use rune_el::file_dialog::{FileDialogError, FileDialogKind, FileDialogOptions};
-pub(crate) use rune_el::file_dialog::{AnswerFn, Call, DialogState, Pending, Request};
+pub(crate) use rune_el::file_dialog::{AnswerFn, DialogState, Pending, Request};
 
 #[cfg(test)]
 mod tests;

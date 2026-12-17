@@ -1,7 +1,6 @@
 //! `Cx`'s layout reads for views: where layout puts an element, unscrolled or in the window,
 //! and the resolved placement of an anchored overlay.
 use crate::Cx;
-use super::*;
 
 impl<S> Cx<S> {
     /// The laid-out rect `[x, y, w, h]` of the element keyed `key` (or named by a key path such

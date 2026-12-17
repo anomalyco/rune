@@ -1,7 +1,7 @@
 #[cfg(any(test, target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
 pub use rune_el::web_image::{WebImageClip, WebImageDraw};
-pub(crate) use rune_el::web_image::{WebImage, css_fit, css_position};
+pub(crate) use rune_el::web_image::{css_fit, css_position};
 
 /// Rounds `v` to 0.01 CSS pixels so bridge JSON stays compact and avoids float noise.
 #[cfg(any(test, target_arch = "wasm32"))]

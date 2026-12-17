@@ -10,10 +10,9 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod win32;
 
-pub(crate) use rune_core::clock_conv::{
-    NS_PER_SEC, system_time_to_unix_ns, unix_ms_to_unix_ns, unix_ns_to_system_time,
-    unix_ns_to_unix_ms,
-};
+pub(crate) use rune_core::clock_conv::{NS_PER_SEC, system_time_to_unix_ns, unix_ns_to_system_time};
+#[cfg(test)]
+pub(crate) use rune_core::clock_conv::{unix_ms_to_unix_ns, unix_ns_to_unix_ms};
 
 pub use rune_core::runtime_pods::clock::ClockChangeKind;
 

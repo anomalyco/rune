@@ -1,5 +1,3 @@
-use super::SystemMaterial;
-use crate::Color;
 use crate::native_view::cutout::{ClipCutout, ClipMask, MaskPlan};
 pub use rune_el::system_material::params::*;
 
@@ -92,7 +90,7 @@ impl<V> BoundedMaskCache<V> {
     }
 }
 
-/// Resolved per-slot filter parameters for [`SystemMaterial::Backdrop`].
+/// Resolved per-slot filter parameters for [`SystemMaterial::Backdrop`](super::SystemMaterial::Backdrop).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BackdropConfig {
@@ -153,7 +151,7 @@ pub(crate) fn backdrop_color_matrix(config: BackdropConfig) -> Option<BackdropCo
     ]))
 }
 
-/// One declarative stage in a [`SystemMaterial::Backdrop`] QuartzCore `CAFilter` chain.
+/// One declarative stage in a [`SystemMaterial::Backdrop`](super::SystemMaterial::Backdrop) QuartzCore `CAFilter` chain.
 #[cfg_attr(not(any(test, all(target_os = "macos", feature = "macos-backdrop"))), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BackdropFilterSpec {

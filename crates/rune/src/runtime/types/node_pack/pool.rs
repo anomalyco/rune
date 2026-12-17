@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use super::{NodeColdSlot, NodeExtra, NodePath, NodeText};
-pub(in crate::runtime) use rune_el::runtime::node_pack::RetiredPathBatch;
 
 const MAX_EXTRA_POOL_LEN: usize = 131_072;
 
