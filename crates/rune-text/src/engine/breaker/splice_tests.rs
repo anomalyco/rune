@@ -96,18 +96,24 @@ fn assert_broken_eq_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph) 
         assert_eq!(ea.justify_end_cluster, eb.justify_end_cluster, "{label}: extra {i} justify_end_cluster");
         assert_eq!(ea.num_justify_gaps, eb.num_justify_gaps, "{label}: extra {i} num_justify_gaps");
     }
-    assert_eq!(a.line_glyph_ranges, b.line_glyph_ranges, "{label}: line_glyph_ranges");
-    assert_eq!(a.broken_runs.len(), b.broken_runs.len(), "{label}: broken_runs.len");
-    for (i, (ra, rb)) in a.broken_runs.iter().zip(b.broken_runs.iter()).enumerate() {
-        assert_eq!((ra.coords_key, ra.run_index, ra.baseline.to_bits()), (rb.coords_key, rb.run_index, rb.baseline.to_bits()), "{label}: broken_run {i}");
-    }
-    assert_eq!(a.broken_glyphs.len(), b.broken_glyphs.len(), "{label}: broken_glyphs.len");
-    for (i, (ga, gb)) in a.broken_glyphs.iter().zip(b.broken_glyphs.iter()).enumerate() {
-        assert_eq!(
-            (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, ga.run_meta),
-            (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, gb.run_meta),
-            "{label}: broken_glyph {i}",
-        );
+    let mut bt = Vec::new();
+    let sa = a.borrow_inline_glyphs(&mut bt).0;
+    let sb = b.borrow_inline_glyphs(&mut bt).0;
+    assert_eq!(sa.is_some(), sb.is_some(), "{label}: has_inline_glyphs");
+    if let (Some(sa), Some(sb)) = (sa, sb) {
+        assert_eq!(sa.line_glyph_ranges, sb.line_glyph_ranges, "{label}: line_glyph_ranges");
+        assert_eq!(sa.broken_runs.len(), sb.broken_runs.len(), "{label}: broken_runs.len");
+        for (i, (ra, rb)) in sa.broken_runs.iter().zip(sb.broken_runs.iter()).enumerate() {
+            assert_eq!((ra.coords_key, ra.run_index, ra.baseline.to_bits()), (rb.coords_key, rb.run_index, rb.baseline.to_bits()), "{label}: broken_run {i}");
+        }
+        assert_eq!(sa.broken_glyphs.len(), sb.broken_glyphs.len(), "{label}: broken_glyphs.len");
+        for (i, (ga, gb)) in sa.broken_glyphs.iter().zip(sb.broken_glyphs.iter()).enumerate() {
+            assert_eq!(
+                (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, ga.run_meta),
+                (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, gb.run_meta),
+                "{label}: broken_glyph {i}",
+            );
+        }
     }
 }
 
@@ -222,7 +228,8 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
         AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
     );
     let old_bp = scratch.break_paragraph(old_shaped, &params);
-    assert!(old_bp.has_inline_glyphs());
+    assert!(!old_bp.has_inline_glyphs());
+    assert!(old_bp.ensure_inline_glyphs(&mut Vec::new()));
     assert!(old_bp.lines.len() > 100);
 
     // Stamp warm `MASK_PLACED` onto every glyph in `old_bp` and set a valid `mask_stamp`.
@@ -232,7 +239,7 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
         0,
     )
     .expect("valid packed mask");
-    for slot in &old_bp.glyph_masks {
+    for slot in &old_bp.inline_glyphs.borrow().glyph_masks {
         slot.set(fake_mask);
     }
     let stamp = MaskEpochStamp { owner_id: 42, k_bits: 1.0_f32.to_bits(), ..MaskEpochStamp::default() };
@@ -280,18 +287,20 @@ fn stage2_32k_preserves_warm_prefix_and_suffix_packed_masks_and_bounds_rebuilt_l
     assert!(out.rebuilt_lines <= 6, "rebuilt_lines={} > 6", out.rebuilt_lines);
     assert_eq!(last_rebuilt_lines(), out.rebuilt_lines);
     assert_eq!(target.mask_stamp.get(), stamp, "warm mask_stamp must be preserved");
-    let first_line_end = target.line_glyph_ranges[0].1 as usize;
-    let last_line_start = target.line_glyph_ranges.last().unwrap().0 as usize;
+    let tg = target.inline_glyphs.borrow();
+    let first_line_end = tg.line_glyph_ranges[0].1 as usize;
+    let last_line_start = tg.line_glyph_ranges.last().unwrap().0 as usize;
     assert!(first_line_end > 0);
     assert!(
-        target.glyph_masks[..first_line_end].iter().all(|m| m.get().state() == MASK_PLACED),
+        tg.glyph_masks[..first_line_end].iter().all(|m| m.get().state() == MASK_PLACED),
         "untouched prefix MASK_PLACED must be preserved",
     );
     assert!(
-        target.glyph_masks[last_line_start..].iter().all(|m| m.get().state() == MASK_PLACED),
+        tg.glyph_masks[last_line_start..].iter().all(|m| m.get().state() == MASK_PLACED),
         "untouched suffix MASK_PLACED must be preserved",
     );
-    assert!(target.placed_inline_mask_count() > old_bp.broken_glyphs.len() - 600);
+    drop(tg);
+    assert!(target.placed_inline_mask_count() > old_bp.inline_glyphs.borrow().broken_glyphs.len() - 600);
 }
 
 #[test]
@@ -308,7 +317,7 @@ fn stage2_inline_glyph_overflow_above_32768_clears_and_shrinks() {
         AnalysisMode::default(), LineBreakConfig::default(), true, &fonts,
     );
     let old_bp = scratch.break_paragraph(old_shaped, &params);
-    assert!(old_bp.has_inline_glyphs());
+    assert!(old_bp.ensure_inline_glyphs(&mut Vec::new()));
 
     let mid = text.len() / 2;
     let mut next = text.clone();
@@ -344,14 +353,15 @@ fn stage2_inline_glyph_overflow_above_32768_clears_and_shrinks() {
         run_delta: s1.run_delta,
     };
     let mut target = BrokenParagraph::empty();
-    target.glyph_masks.push(Cell::new(PackedMask::UNKNOWN));
+    target.inline_glyphs.get_mut().glyph_masks.push(Cell::new(PackedMask::UNKNOWN));
     let _ = rebreak_incremental_from(
         &old_bp, &mut target, &s1.shaped, diff, &params, None, &mut scratch.breaker_scratch,
     )
     .expect("s2 hit");
     assert!(!target.has_inline_glyphs());
-    assert_eq!(target.broken_glyphs.capacity(), 0);
-    assert_eq!(target.glyph_masks.capacity(), 0);
+    let tg = target.inline_glyphs.borrow();
+    assert_eq!(tg.broken_glyphs.capacity(), 0);
+    assert_eq!(tg.glyph_masks.capacity(), 0);
 }
 
 #[test]

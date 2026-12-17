@@ -245,7 +245,8 @@ impl ParagraphRetireQueue {
                 let added = BrokenParagraphPool::push_rc_within_budget(pool, p.layout, budget);
                 if added > 0 {
                     budget = budget.saturating_sub(added);
-                    slots_left -= 1;
+                    slots_left = RECYCLE_POOL_MAX_SLOTS
+                        .saturating_sub(pool.as_deref().map_or(0, BrokenParagraphPool::len_slots));
                     recycled_bytes = recycled_bytes.saturating_add(added);
                 }
             }

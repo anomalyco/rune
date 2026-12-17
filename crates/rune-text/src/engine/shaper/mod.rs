@@ -742,7 +742,9 @@ fn emit_platform_run(
             if is_nl { 0 } else { 1 }, !is_nl, info.whitespace, info.is_soft_wrap_before(),
             info.is_word_boundary(), false, true,
         ));
-        builder.cluster_style_indices.push(c_style);
+        if !char_style_indices.is_empty() {
+            builder.cluster_style_indices.push(c_style);
+        }
     }
     let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
     builder.run_style_indices.push(run_style_idx);

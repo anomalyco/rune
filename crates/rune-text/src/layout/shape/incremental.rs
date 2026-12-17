@@ -33,6 +33,9 @@ use crate::{CodeBlockLayout, Keep, LineHeightMode, TextInput, TextSystem};
 use super::{LINE_BREAK_CONFIG, justify, line_break};
 
 const INCR_SLOTS: usize = 2;
+/// Minimum UTF-8 byte length eligible for incremental shaping/retention (below this floor,
+/// windowed shaping covers nearly the whole string and full shaping + reuse is cheaper).
+pub(crate) const MIN_INCR_TEXT_BYTES: usize = 256;
 /// Maximum UTF-8 byte length eligible for retention in a single [`IncrementalEditCache`] slot.
 pub(crate) const MAX_INCR_TEXT_BYTES: usize = 256 * 1024;
 const TEXT_GROWTH_HEADROOM: usize = 512;
@@ -417,7 +420,16 @@ impl TextSystem {
         default_span: OwnedDefaultSpan,
     ) {
         let text = spec.content;
-        if keep == Keep::Secret || spec.redacted || !stamp_id || text.is_empty() || text.len() > MAX_INCR_TEXT_BYTES {
+        if keep == Keep::Secret
+            || spec.redacted
+            || !stamp_id
+            || text.len() < MIN_INCR_TEXT_BYTES
+            || text.len() > MAX_INCR_TEXT_BYTES
+        {
+            return;
+        }
+        let hint = lookup_edit_hint(text);
+        if keep != Keep::Owned && hint.is_none() {
             return;
         }
         let Some(layout_id) = crate::layout::id::of(layout) else { return };
@@ -430,7 +442,6 @@ impl TextSystem {
             self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
             byte_order, no_wrap_analysis, allow_keyboard_route, spec.language.or(self.font_state.language),
         );
-        let hint = lookup_edit_hint(text);
         let model_id = hint.map(|h| h.model_id);
         let text_hash = hint.map_or_else(|| fx_hash_bytes(text.as_bytes()), |h| h.content_hash());
         let (is_plain_ascii, has_bidi, has_brackets_or_explicit) = scan_text_flags(text);
@@ -453,9 +464,6 @@ impl TextSystem {
             .unwrap_or_else(|| {
                 let len0 = self.incremental_edit.slots[0].as_ref().map_or(0, |s| s.text.len());
                 let len1 = self.incremental_edit.slots[1].as_ref().map_or(0, |s| s.text.len());
-                if text.len() < 64 && len0 >= 128 && len1 >= 128 {
-                    return INCR_SLOTS;
-                }
                 if len0 != len1 {
                     usize::from(len1 < len0)
                 } else {
@@ -483,27 +491,27 @@ impl TextSystem {
         cache: bool,
         prev_hint: Option<&BrokenParagraph>,
     ) -> Option<(usize, Option<u64>)> {
-        for pass in 0..2 {
-            for (idx, slot_opt) in self.incremental_edit.slots.iter().enumerate() {
-                let Some(slot) = slot_opt else { continue };
-                if slot.config != *cfg { continue; }
-                if pass == 0 && (hint_model.is_none() || slot.model_id != hint_model) { continue; }
-                if let Some(prev_bp) = prev_hint {
-                    if crate::layout::id::of(prev_bp) == Some(slot.layout_id) {
-                        return Some((idx, None));
-                    }
-                } else if cache {
-                    let is_match = |e: &crate::Entry<Rc<BrokenParagraph>>| {
-                        e.shape() == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
-                    };
-                    if self.layouts.get(&slot.last_key).is_some_and(is_match) {
-                        return Some((idx, Some(slot.last_key)));
-                    }
-                    if let Some(&sk_key) = self.shape_index.get(&slot.shape_key)
-                        && self.layouts.get(&sk_key).is_some_and(is_match)
-                    {
-                        return Some((idx, Some(sk_key)));
-                    }
+        if hint_model.is_none() && prev_hint.is_none() {
+            return None;
+        }
+        for (idx, slot_opt) in self.incremental_edit.slots.iter().enumerate() {
+            let Some(slot) = slot_opt else { continue };
+            if slot.config != *cfg { continue; }
+            if let Some(prev_bp) = prev_hint {
+                if crate::layout::id::of(prev_bp) == Some(slot.layout_id) {
+                    return Some((idx, None));
+                }
+            } else if cache && hint_model.is_some() && slot.model_id == hint_model {
+                let is_match = |e: &crate::Entry<Rc<BrokenParagraph>>| {
+                    e.shape() == slot.shape_key && crate::layout::id::of(&e.value) == Some(slot.layout_id)
+                };
+                if self.layouts.get(&slot.last_key).is_some_and(is_match) {
+                    return Some((idx, Some(slot.last_key)));
+                }
+                if let Some(&sk_key) = self.shape_index.get(&slot.shape_key)
+                    && self.layouts.get(&sk_key).is_some_and(is_match)
+                {
+                    return Some((idx, Some(sk_key)));
                 }
             }
         }
@@ -537,8 +545,10 @@ impl TextSystem {
         prev_hint: Option<&BrokenParagraph>,
     ) -> Option<Rc<BrokenParagraph>> {
         let text = spec.content;
-        if keep == Keep::Secret || spec.redacted || !stamp_id || text.is_empty()
-            || text.len() > MAX_INCR_TEXT_BYTES || !spec.spans.is_empty()
+        if keep == Keep::Secret || spec.redacted || !stamp_id
+            || text.len() < MIN_INCR_TEXT_BYTES || text.len() > MAX_INCR_TEXT_BYTES
+            || self.incremental_edit.slots.iter().all(Option::is_none)
+            || !spec.spans.is_empty()
             || !spec.span_styles.is_empty() || !no_inline_extras || !spec.inline_boxes.is_empty()
             || fit || has_indented_blocks || pretty || !spec.line_layouts.is_empty()
             || spec.code_block != CodeBlockLayout::DEFAULT || spec.style.size <= 0.0
@@ -547,12 +557,15 @@ impl TextSystem {
         {
             return None;
         }
+        let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
+        if hint_model.is_none() && prev_hint.is_none() {
+            return None;
+        }
         let base_lang = spec.language.or(self.font_state.language);
         let cfg = IncrementalConfigKey::build(
             self.shaped_epoch, self.font_state.family_features_hash, spec, scale, base,
             byte_order, no_wrap_analysis, allow_keyboard_route, base_lang,
         );
-        let hint_model = lookup_edit_hint(text).map(|h| h.model_id);
         let (slot_idx, old_cache_key) =
             self.find_matching_incremental_slot(&cfg, hint_model, cache, prev_hint)?;
 

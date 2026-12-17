@@ -192,8 +192,19 @@ impl TextSystem {
         let g = self.generation;
         let mut prev = prev;
         if let Some(e) = self.paragraphs.get_mut_touch(&key, g) {
-            if e.value.shaped_epoch.get() == self.shaped_epoch {
+            if e.value.shaped_epoch.get() == self.shaped_epoch
+                && (!spec.redacted
+                    || (e.value.lazy.as_deref().is_none_or(|l| l.redacted)
+                        && e.value.keyed.as_ref().and_then(|k| k.lazy_meta.as_deref()).is_none_or(|m| m.redacted)))
+            {
                 let cached = &e.value;
+                if spec.redacted {
+                    for p in cached.paragraphs.iter() {
+                        if p.is_shaped() {
+                            p.layout.redacted.set(true);
+                        }
+                    }
+                }
                 if let Some(k) = cached.keyed.as_ref()
                     && k.model_id.is_some()
                     && let Some(h) = lookup_edit_hint(spec.content)
@@ -219,6 +230,13 @@ impl TextSystem {
                 return TextLayout::Paragraphs(refreshed);
             }
             if let Some(old) = self.paragraphs.remove(&key) {
+                if spec.redacted {
+                    for p in old.value.paragraphs.iter() {
+                        if p.is_shaped() {
+                            p.layout.redacted.set(true);
+                        }
+                    }
+                }
                 self.retire_paragraph_layout(old.value);
             }
         }
@@ -596,6 +614,7 @@ impl TextSystem {
                         } else {
                             twin.expect("checked Some").layout.clone()
                         };
+                        if spec.redacted { l.redacted.set(true); }
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
                         line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         // Re-broken, in place or as a copy: the lines it draws now are new.
@@ -619,6 +638,7 @@ impl TextSystem {
                     }
                 } else if reused_exact {
                     let o = &source.old_slice()[kept_idx.expect("checked Some")];
+                    if spec.redacted { o.layout.redacted.set(true); }
                     if blank_eligible && shared_blank.is_none() && o.y_frac == 0.0 {
                         shared_blank = Some((o.layout.clone(), o.height, o.widths));
                     }
@@ -635,7 +655,7 @@ impl TextSystem {
                     let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
                     let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &spans, style) };
                     let prev_hint = if old_len == n && before + 1 + after == n && k == before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
                     let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);

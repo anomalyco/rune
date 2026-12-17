@@ -630,7 +630,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
         vec![(10, 1), (20, 2)],
     );
     assert_eq!(
-        fi_shaped.logical_items.as_ref(),
+        fi_shaped.logical_items.as_slice(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -673,7 +673,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
         vec![(0, 1), (1, 3), (2, 3), (3, 5)],
     );
     assert_eq!(
-        utf8_shaped.logical_items.as_ref(),
+        utf8_shaped.logical_items.as_slice(),
         &[
             LogicalItem::TextRun(0),
             LogicalItem::InlineBox(0),
@@ -711,7 +711,7 @@ fn unsorted_and_mid_utf8_inline_boxes_split_runs_prevent_ligation_and_preserve_o
     assert_eq!(ov_shaped.runs.iter().map(|r| r.byte_range()).collect::<Vec<_>>(), vec![0..5]);
     assert_eq!(ov_shaped.inline_boxes.len(), 1);
     assert_eq!((ov_shaped.inline_boxes[0].inline_box.id, ov_shaped.inline_boxes[0].inline_box.index), (42, 3));
-    assert_eq!(ov_shaped.logical_items.as_ref(), &[LogicalItem::TextRun(0)]);
+    assert_eq!(ov_shaped.logical_items.as_slice(), &[LogicalItem::TextRun(0)]);
 }
 
 #[test]

@@ -468,6 +468,9 @@ impl TextSystem {
         };
         let g = self.generation;
         if cache && let Some(l) = self.layouts.get_hit_rc(key, g) {
+            if spec.redacted {
+                l.redacted.set(true);
+            }
             self.layouts.remove_culled_shape(shape_key);
             if self.shape_index.evict_debt() > 0 {
                 self.shape_index.entry(shape_key).or_insert(key);
@@ -551,6 +554,9 @@ impl TextSystem {
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
             && let Some(entry) = self.layouts.get_mut(&prev)
         {
+            if spec.redacted {
+                entry.value.redacted.set(true);
+            }
             if plain_single && entry.fits_single_line(max_width) {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
@@ -591,6 +597,9 @@ impl TextSystem {
             if let Some(sk_remove) = source_key
                 && let Some(old) = self.layouts.remove(&sk_remove)
             {
+                if spec.redacted {
+                    old.value.redacted.set(true);
+                }
                 removed = Some((sk_remove, crate::layout::id::of(&old.value)));
                 let pass = old.prepared_pass();
                 let promoted = old.is_promoted() || old.used != g;
@@ -598,11 +607,19 @@ impl TextSystem {
                 let repeat_probe = max_width.is_none() && old.used != g;
                 (shaped, old.value, Source::Moved(pass, promoted, stage2_floor, owned_s1, repeat_probe))
             } else {
-                let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+                let (recycled, cap, _) = if spec.redacted {
+                    (Rc::new(BrokenParagraph::default()), 0, false)
+                } else {
+                    self.layouts.take_recycled(spec.content.len(), false)
+                };
                 (shaped, recycled, Source::Pooled(promoted_prev, cap, 0))
             }
         } else if let Some(shaped) = self.layouts.take_culled_shape(shape_key) {
-            let (recycled, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (recycled, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             (shaped, recycled, Source::Culled(cap))
         } else {
             let probe_key = hash::break_key(shape_key, None, align, None, 0.0, crate::HangingIndent::None);
@@ -621,7 +638,11 @@ impl TextSystem {
                 Source::Culled(_) => (true, 0),
                 Source::Intrinsic => (false, 0),
             };
-            let (mut fresh, cap, _) = self.layouts.take_recycled(spec.content.len(), false);
+            let (mut fresh, cap, _) = if spec.redacted {
+                (Rc::new(BrokenParagraph::default()), 0, false)
+            } else {
+                self.layouts.take_recycled(spec.content.len(), false)
+            };
             if Rc::get_mut(&mut fresh).is_none() {
                 fresh = Rc::new(BrokenParagraph::default());
             }
@@ -633,6 +654,9 @@ impl TextSystem {
             };
         }
         let target = Rc::get_mut(&mut l).expect("exclusive BrokenParagraph");
+        if spec.redacted {
+            target.redacted.set(true);
+        }
         let eligible_for_rebreak = !fit
             && !pretty
             && !indented

@@ -409,10 +409,16 @@ pub(crate) fn rebreak_rc_at_y_with_gaps(
     line_gaps: &[(usize, f64)],
 ) {
     let shaped = Arc::clone(&l.shaped);
+    let redacted = l.redacted.get();
     if Rc::get_mut(l).is_none() {
-        *l = layouts.take_recycled(text.len(), false).0;
+        *l = if redacted {
+            Rc::new(BrokenParagraph::default())
+        } else {
+            layouts.take_recycled(text.len(), false).0
+        };
     }
     let target = Rc::get_mut(l).expect("exclusive BrokenParagraph");
+    target.redacted.set(redacted);
     rebreak_at_y_with_gaps(
         scratch, target, shaped, text, blocks, code_block, text_indent, hanging_indent,
         line_layouts, font_size, scale, max_width, wrap_anywhere, align, y_frac, line_gaps,

@@ -57,6 +57,7 @@ pub(crate) struct Lazy {
     pub(super) element_features: Box<[([u8; 4], u16)]>,
     pub(super) mono_tab_columns: std::num::NonZeroU8,
     pub(super) byte_order: bool,
+    pub(super) redacted: bool,
     /// Conservative `O(1)` flag set whenever any waiting record in this layout carries `FLAG_FIXED_WRAP`.
     pub(super) has_fixed_wrap_runs: bool,
     pub(super) ascii: Rc<AsciiLine>,
@@ -114,6 +115,7 @@ impl Lazy {
             && self.wrap_anywhere == spec.wrap_anywhere
             && self.mono_tab_columns == spec.mono_tab_columns
             && self.byte_order == spec.is_byte_order()
+            && self.redacted == spec.redacted
             && &*self.element_features == spec.element_features
             && (!spec.by_line || self.ascii.fixed_pitch)
     }
@@ -669,7 +671,7 @@ impl TextSystem {
                 reused
             } else {
                 let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow()) };
-                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(&words, &spans, lazy.style) };
+                let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: meta.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, redacted: lazy.redacted, ..TextInput::plain(&words, &spans, lazy.style) };
                 let l = self.layout_input(&para_in, lazy.scale, meta.max_width, meta.align, Keep::Owned);
                 let new_height = l.height();
                 let new_widths = [l.width(), l.full_width()];

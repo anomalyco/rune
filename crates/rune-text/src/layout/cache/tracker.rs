@@ -17,6 +17,21 @@ use crate::{BrokenParagraph, Paragraph, RunLayout, ShapedParagraph};
 /// intervening `end_commit()` / `rest()`).
 const DETACHED_PRUNE_FLOOR: usize = 64;
 
+/// Applies a signed byte delta to a `u32` entry cost without overflow, returning
+/// `(new_cost, magnitude_applied, grew)`.
+#[inline]
+pub(super) fn apply_cost_delta(cost: u32, delta: i64) -> (u32, u64, bool) {
+    if delta > 0 {
+        let add = delta.min(i64::from(u32::MAX)) as u32;
+        let next = cost.saturating_add(add);
+        (next, u64::from(next - cost), true)
+    } else {
+        let sub = delta.unsigned_abs().min(u64::from(u32::MAX)) as u32;
+        let next = cost.saturating_sub(sub);
+        (next, u64::from(cost - next), false)
+    }
+}
+
 /// Exact Rust heap bytes owned by a Stage-2 [`BrokenParagraph`] alone (excluding Stage-1).
 #[inline]
 pub(crate) fn stage2_heap_bytes(layout: &BrokenParagraph) -> usize {
@@ -262,6 +277,40 @@ impl LayoutTracker {
         }
         self.track_detached(addr, weak, cost);
     }
+    /// Adjusts an `active` or `detached` entry's recorded cost in `O(1)` after lazy inline glyph
+    /// allocation or oversized shrink.
+    #[inline]
+    pub(super) fn adjust_ptr(&mut self, addr: usize, delta: i64) {
+        if !procwatch::gauges_enabled() || delta == 0 {
+            return;
+        }
+        if let Some(e) = self.active.get_mut(&addr) {
+            let (next, diff_bytes, grew) = apply_cost_delta(e.cost, delta);
+            if diff_bytes > 0 {
+                e.cost = next;
+                if grew {
+                    self.active_bytes = self.active_bytes.saturating_add(diff_bytes);
+                } else {
+                    self.active_bytes = self.active_bytes.saturating_sub(diff_bytes);
+                }
+                self.sync_active_gauge();
+            }
+            return;
+        }
+        if let Some(e) = self.detached.get_mut(&addr) {
+            let (next, diff_bytes, grew) = apply_cost_delta(e.cost, delta);
+            if diff_bytes > 0 {
+                e.cost = next;
+                if grew {
+                    self.detached_bytes = self.detached_bytes.saturating_add(diff_bytes);
+                } else {
+                    self.detached_bytes = self.detached_bytes.saturating_sub(diff_bytes);
+                }
+                self.sync_detached_gauge();
+            }
+        }
+    }
+
     /// Charges `addr` once across all caches sharing this tracker, moving it out of `detached` if
     /// it was previously evicted while externally pinned.
     pub(super) fn acquire_ptr(&mut self, addr: usize, cost: u32) {
@@ -407,6 +456,7 @@ pub(crate) trait CacheValue {
     #[inline] fn tracker_acquire_whole(&self, tracker: &mut LayoutTracker, entry_cost: u32) -> bool { self.tracker_acquire(tracker, entry_cost); false }
     #[inline] fn tracker_release_whole(&self, tracker: &mut LayoutTracker) { self.tracker_release(tracker); }
     #[inline] fn stamp_shape_key(&self, _shape: u64) {}
+    #[inline] fn stamp_cache_key(&self, _key: u64) {}
 }
 
 impl<T: CacheValue> Entry<T> {
@@ -456,6 +506,11 @@ impl CacheValue for Rc<BrokenParagraph> {
         if shape != 0 {
             self.cache_shape_key.set(shape);
         }
+    }
+
+    #[inline]
+    fn stamp_cache_key(&self, key: u64) {
+        self.cache_key.set(key);
     }
 
     #[inline]
@@ -551,6 +606,7 @@ impl<T: CacheValue> Cache<T> {
             v.prepared |= PROMOTED_BIT;
         }
         v.value.stamp_shape_key(v.shape);
+        v.value.stamp_cache_key(k);
         let (v_used, v_cost, v_promoted) = (v.used, v.cost, v.is_promoted());
         let added = v_cost as u64;
         let added_direct = v.value.direct_gauge_bytes(v_cost) as u64;

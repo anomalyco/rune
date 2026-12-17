@@ -580,14 +580,14 @@ pub(super) fn splice_shaped_paragraph(
     }
 
     // 5. Splice cluster_style_indices (empty if old had none).
-    let cluster_style_indices: Box<[u32]> = if old.cluster_style_indices.is_empty() {
-        Box::new([])
+    let cluster_style_indices: Vec<u32> = if old.cluster_style_indices.is_empty() {
+        Vec::new()
     } else {
         let mut csi = Vec::with_capacity(total_clusters);
         csi.extend_from_slice(&old.cluster_style_indices[..left_seam]);
         csi.resize(left_seam + mid_clusters_len, default_style_idx);
         csi.extend_from_slice(&old.cluster_style_indices[old_right_seam..]);
-        csi.into_boxed_slice()
+        csi
     };
 
     // 6. Splice sparse sorted tables (`ligature_advances`, `large_cluster_byte_lens`,
@@ -646,7 +646,7 @@ pub(super) fn splice_shaped_paragraph(
         );
     }
 
-    let logical_items: Box<[LogicalItem]> = (0..emitter.runs.len() as u32)
+    let logical_items: Vec<LogicalItem> = (0..emitter.runs.len() as u32)
         .map(LogicalItem::TextRun)
         .collect();
 
@@ -654,25 +654,25 @@ pub(super) fn splice_shaped_paragraph(
         text_len: new_text_len_u32,
         base_level: old.base_level,
         quantize: old.quantize,
-        runs: emitter.runs.into_boxed_slice(),
-        clusters: clusters.into_boxed_slice(),
-        glyphs: glyphs.into_boxed_slice(),
-        faces: emitter.faces.into_boxed_slice(),
-        font_metrics: emitter.font_metrics.into_boxed_slice(),
-        normalized_coords: emitter.normalized_coords.into_boxed_slice(),
+        runs: emitter.runs,
+        clusters,
+        glyphs,
+        faces: emitter.faces,
+        font_metrics: emitter.font_metrics,
+        normalized_coords: emitter.normalized_coords,
         span_metrics: old.span_metrics.clone(),
         span_flags: old.span_flags.clone(),
         style_span_ids: old.style_span_ids.clone(),
-        run_style_indices: emitter.run_style_indices.into_boxed_slice(),
+        run_style_indices: emitter.run_style_indices,
         cluster_style_indices,
         ligature_advances,
         large_cluster_byte_lens,
         large_cluster_glyph_lens,
-        large_run_coords: emitter.large_run_coords.into_boxed_slice(),
-        para_base_levels: Box::new([]),
+        large_run_coords: emitter.large_run_coords,
+        para_base_levels: Vec::new(),
         l1_resettable_clusters,
-        isolate_events: Box::new([]),
-        inline_boxes: Box::new([]),
+        isolate_events: Vec::new(),
+        inline_boxes: Vec::new(),
         logical_items,
     });
 
@@ -689,9 +689,9 @@ fn splice_pair_table<T: Copy>(
     win_right_seam: u32,
     mid_delta: isize,
     suffix_delta: isize,
-) -> Option<Box<[(u32, T)]>> {
+) -> Option<Vec<(u32, T)>> {
     if old.is_empty() && win.is_empty() {
-        return Some(Box::new([]));
+        return Some(Vec::new());
     }
     let old_pre = old.partition_point(|&(c, _)| c < left_seam);
     let old_suf = old.partition_point(|&(c, _)| c < old_right_seam);
@@ -705,7 +705,7 @@ fn splice_pair_table<T: Copy>(
     for &(c, v) in &old[old_suf..] {
         out.push((shift_u32(c, suffix_delta)?, v));
     }
-    Some(out.into_boxed_slice())
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,9 +718,9 @@ fn splice_l1_table(
     win_right_seam: u32,
     mid_delta: isize,
     suffix_delta: isize,
-) -> Option<Box<[u32]>> {
+) -> Option<Vec<u32>> {
     if old.is_empty() && win.is_empty() {
-        return Some(Box::new([]));
+        return Some(Vec::new());
     }
     let idx_of = |e: u32| e & L1_ENTRY_INDEX_MASK;
     let old_pre = old.partition_point(|&e| idx_of(e) < left_seam);
@@ -743,5 +743,5 @@ fn splice_l1_table(
         }
         out.push(shifted | (e & L1_ENTRY_X9_BIT));
     }
-    Some(out.into_boxed_slice())
+    Some(out)
 }

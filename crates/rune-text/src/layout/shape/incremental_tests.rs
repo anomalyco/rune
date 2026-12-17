@@ -30,6 +30,22 @@ use crate::{
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift     under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
 
+fn next_test_model_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x8115_8116_1000);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_test_hint(text: &str, model: u64, rev: u64) {
+    ParagraphLayout::note_edit_hint(
+        text.as_ptr().addr(),
+        text.len(),
+        model,
+        rev,
+        fx_hash_bytes(text.as_bytes()),
+        None,
+    );
+}
+
 struct XorShift64(u64);
 impl XorShift64 {
     fn next(&mut self) -> u64 {
@@ -205,13 +221,19 @@ fn assert_layout_0ulp(label: &str, a: &BrokenParagraph, b: &BrokenParagraph, tex
         assert_eq!(la.break_reason(), lb.break_reason(), "{label}: line {li} reason");
         assert_eq!(la.text_range(), lb.text_range(), "{label}: line {li} text_range");
     }
-    assert_eq!(a.broken_glyphs.len(), b.broken_glyphs.len(), "{label}: broken_glyphs.len");
-    for (i, (ga, gb)) in a.broken_glyphs.iter().zip(b.broken_glyphs.iter()).enumerate() {
-        assert_eq!(
-            (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, a.inline_glyph_id(i), ga.run_meta),
-            (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, b.inline_glyph_id(i), gb.run_meta),
-            "{label}: broken_glyph {i}",
-        );
+    let mut bt = Vec::new();
+    let sa = a.borrow_inline_glyphs(&mut bt).0;
+    let sb = b.borrow_inline_glyphs(&mut bt).0;
+    assert_eq!(sa.is_some(), sb.is_some(), "{label}: has_inline_glyphs");
+    if let (Some(sa), Some(sb)) = (sa, sb) {
+        assert_eq!(sa.broken_glyphs.len(), sb.broken_glyphs.len(), "{label}: broken_glyphs.len");
+        for (i, (ga, gb)) in sa.broken_glyphs.iter().zip(sb.broken_glyphs.iter()).enumerate() {
+            assert_eq!(
+                (ga.pen_x.to_bits(), ga.y.to_bits(), ga.byte, ga.id, sa.glyph_id(i), ga.run_meta),
+                (gb.pen_x.to_bits(), gb.y.to_bits(), gb.byte, gb.id, sb.glyph_id(i), gb.run_meta),
+                "{label}: broken_glyph {i}",
+            );
+        }
     }
     if !text.is_empty() {
         let mid = text.floor_char_boundary(text.len() / 2);
@@ -264,7 +286,9 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         let mut inc = isolated_inter_no_gsub();
         let mut text = "AV To WA fi ffi office workflow wraps across columns cleanly. ".repeat(14);
         let max_w = Some(280.0 * scale);
+        let model = next_test_model_id();
         let _ = take_incremental_hits();
+        note_test_hint(&text, model, 1);
         let _ = inc.layout_rich(&text, &[], style, scale, max_w);
         inc.end_commit();
         for step in 0..40 {
@@ -272,6 +296,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             let del_end = char_boundary_at(&text, (pos + rng.range(7)).min(text.len()));
             let ins = ascii_ops[rng.range(ascii_ops.len())];
             text.replace_range(pos..del_end, ins);
+            note_test_hint(&text, model, (step + 2) as u64);
             let l_inc = inc.layout_rich(&text, &[], style, scale, max_w);
             inc.end_commit();
             let mut cold = isolated_inter_no_gsub();
@@ -289,6 +314,8 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         let mut inc = isolated_inter();
         let mut text = CLEAN_GAP.repeat(6);
         let max_w = Some(280.0);
+        let model = next_test_model_id();
+        note_test_hint(&text, model, 1);
         let _ = inc.layout_rich(&text, &[], style, 1.0, max_w);
         inc.end_commit();
         let _ = take_incremental_hits();
@@ -296,6 +323,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             let pos = char_boundary_at(&text, rng.range(text.len() + 1));
             let del_end = char_boundary_at(&text, (pos + rng.range(5)).min(text.len()));
             text.replace_range(pos..del_end, clean_ops[rng.range(clean_ops.len())]);
+            note_test_hint(&text, model, (step + 2) as u64);
             let l_inc = inc.layout_rich(&text, &[], style, 1.0, max_w);
             inc.end_commit();
             let mut cold = isolated_inter();
@@ -308,12 +336,15 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         total_hits += clean_hits;
 
         let mut lig_text = "AV To WA fi ffi office workflow a->b wraps cleanly. ".repeat(14);
+        let lig_model = next_test_model_id();
+        note_test_hint(&lig_text, lig_model, 1);
         let _ = inc.layout_rich(&lig_text, &[], style, 1.0, max_w);
         inc.end_commit();
         for step in 0..50 {
             let pos = char_boundary_at(&lig_text, rng.range(lig_text.len() + 1));
             let del_end = char_boundary_at(&lig_text, (pos + rng.range(5)).min(lig_text.len()));
             lig_text.replace_range(pos..del_end, ascii_ops[rng.range(ascii_ops.len())]);
+            note_test_hint(&lig_text, lig_model, (step + 2) as u64);
             let l_inc = inc.layout_rich(&lig_text, &[], style, 1.0, max_w);
             inc.end_commit();
             let mut cold = isolated_inter();
@@ -329,7 +360,9 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         inc.engine_scratch.shaper.ascii_fast_path = false;
         let mut text = "Synthetic AAT trak font edits stay bit-exact at both 1x and 2x scale. ".repeat(12);
         let max_w = Some(260.0 * scale);
+        let model = next_test_model_id();
         let _ = take_incremental_hits();
+        note_test_hint(&text, model, 1);
         let _ = inc.layout_rich(&text, &[], style, scale, max_w);
         inc.end_commit();
         for step in 0..60 {
@@ -337,6 +370,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             let del_end = char_boundary_at(&text, (pos + rng.range(5)).min(text.len()));
             let ins = ascii_ops[rng.range(ascii_ops.len())];
             text.replace_range(pos..del_end, ins);
+            note_test_hint(&text, model, (step + 2) as u64);
             let l_inc = inc.layout_rich(&text, &[], style, scale, max_w);
             inc.end_commit();
             let mut cold = make_trak_font_system();
@@ -361,6 +395,8 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         .repeat(6);
         let uni_ops = ["x", "é", " ", "word ", "مرحبا", "日本語", "🇺🇸", ""];
         let max_w = Some(290.0);
+        let model = next_test_model_id();
+        note_test_hint(&text, model, 1);
         let _ = inc.layout_rich(&text, &[], style, 1.0, max_w);
         inc.end_commit();
         let _ = take_incremental_hits();
@@ -369,6 +405,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
             let del_end = char_boundary_at(&text, (pos + rng.range(6)).min(text.len()));
             let ins = uni_ops[rng.range(uni_ops.len())];
             text.replace_range(pos..del_end, ins);
+            note_test_hint(&text, model, (step + 2) as u64);
             let l_inc = inc.layout_rich(&text, &[], style, 1.0, max_w);
             inc.end_commit();
             let mut cold = isolated_inter_no_gsub();
@@ -385,6 +422,7 @@ fn prng_500_edit_trace_0ulp_parity_ascii_trak_unicode_bidi_and_scales() {
         for step in 0..10 {
             let pos = char_boundary_at(&bracket_text, bracket_text.len() / 2);
             bracket_text.insert_str(pos, if step == 0 { "()" } else { "x" });
+            note_test_hint(&bracket_text, model, (step + 100) as u64);
             let l_inc = inc.layout_rich(&bracket_text, &[], style, 1.0, max_w);
             inc.end_commit();
             let mut cold = isolated_inter_no_gsub();
@@ -411,17 +449,19 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
         text.truncate(target_len);
         let max_w = Some(340.0);
 
+        let model = next_test_model_id();
+        note_test_hint(&text, model, 1);
         let l0 = ts.layout_rich(&text, &[], style, 1.0, max_w);
         // Simulate warm inline masks when within MAX_INLINE_GLYPHS.
         let stamp = MaskEpochStamp { owner_id: 7, k_bits: 1.0_f32.to_bits(), ..MaskEpochStamp::default() };
-        if l0.has_inline_glyphs() {
+        if l0.ensure_inline_glyphs(&mut Vec::new()) {
             let mask = PackedMask::pack_atlas(
                 AtlasGlyph { x: 4, y: 8, w: 6, h: 10, left: 0, top: 8, page: 0, lcd: false },
                 [0, 0],
                 0,
             )
             .unwrap();
-            for s in &l0.glyph_masks { s.set(mask); }
+            for s in &l0.inline_glyphs.borrow().glyph_masks { s.set(mask); }
             l0.mask_stamp.set(stamp);
         }
         ts.end_commit();
@@ -433,6 +473,7 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
         let mid = text.len() / 2;
         let mut next = text.clone();
         next.insert(mid, 'q');
+        note_test_hint(&next, model, 2);
         let l1 = ts.layout_rich(&next, &[], style, 1.0, max_w);
         let (inc_hits, _) = take_incremental_hits();
         let d_analyzed = ts.engine_scratch.analyzer.analyzed_bytes() - before_analyzed;
@@ -444,10 +485,11 @@ fn scaling_2k_vs_32k_bounded_work_and_warm_mask_preservation() {
         assert!(last_rebuilt_lines() <= 6, "len={target_len}: rebuilt_lines={} > 6", last_rebuilt_lines());
         if l0.has_inline_glyphs() && l1.has_inline_glyphs() {
             assert_eq!(l1.mask_stamp.get(), stamp);
-            let pre_end = l1.line_glyph_ranges[0].1 as usize;
-            let suf_start = l1.line_glyph_ranges.last().unwrap().0 as usize;
-            assert!(l1.glyph_masks[..pre_end].iter().all(|m| m.get().state() == MASK_PLACED));
-            assert!(l1.glyph_masks[suf_start..].iter().all(|m| m.get().state() == MASK_PLACED));
+            let g1 = l1.inline_glyphs.borrow();
+            let pre_end = g1.line_glyph_ranges[0].1 as usize;
+            let suf_start = g1.line_glyph_ranges.last().unwrap().0 as usize;
+            assert!(g1.glyph_masks[..pre_end].iter().all(|m| m.get().state() == MASK_PLACED));
+            assert!(g1.glyph_masks[suf_start..].iter().all(|m| m.get().state() == MASK_PLACED));
         }
 
         let mut cold = isolated_inter_no_gsub();
@@ -465,6 +507,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
     // 1. Keep::Secret and spec.redacted retain exact 0 B in IncrementalEditCache.
     {
         let mut ts = isolated_inter();
+        note_test_hint(&base, next_test_model_id(), 1);
         let mut redacted = TextInput::plain(&base, &[], style);
         redacted.redacted = true;
         let _ = ts.layout_input(&redacted, 1.0, Some(280.0), Alignment::Start, Keep::Cached);
@@ -481,6 +524,8 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
     //    two-pass MinContent -> Definite(w).
     {
         let mut ts = isolated_inter();
+        let model = next_test_model_id();
+        note_test_hint(&base, model, 1);
         let l0 = ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
         let sk0 = ts.layouts.values().next().expect("cached layout").shape();
         let mut ref_ts = isolated_inter();
@@ -500,6 +545,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         let _ = take_incremental_hits();
         let mut edited = base.clone();
         edited.insert(edited.len() / 2, 'm');
+        note_test_hint(&edited, model, 2);
         ts.supersede(sk0);
         // Pass 1: Taffy MinContent probe (Some(0.0)).
         let min_l = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
@@ -528,6 +574,7 @@ fn gauge_pool_mincontent_to_definite_paragraph_layout_and_secret_zero_retention(
         assert!(LAYOUTS_GAUGE.get() >= 0);
         assert!(CACHES_GAUGE.get() >= 0);
 
+        note_test_hint(&edited, model, 3);
         let _ = ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
         assert!(ts.incremental_edit.gauge_bytes() > 0);
         ts.release_hidden();
@@ -610,11 +657,13 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
     let style = TextStyle::new(14.0, 400.0);
     let base = CLEAN_GAP.repeat(8);
     let mut ts = isolated_inter();
+    let model = next_test_model_id();
     let in0 = TextInput {
         text_indent: 18.0,
         hanging_indent: HangingIndent::Points(12.0),
         ..TextInput::plain(&base, &[], style)
     };
+    note_test_hint(&base, model, 1);
     let _ = ts.layout_input(&in0, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
     ts.end_commit();
 
@@ -627,6 +676,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
         ..TextInput::plain(&edited, &[], style)
     };
     let _ = take_incremental_hits();
+    note_test_hint(&edited, model, 2);
     let l_inc = ts.layout_input(&in1, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
     let (hits_on_indent_change, _) = take_incremental_hits();
     assert_eq!(hits_on_indent_change, 0, "indent change must bypass stale IncrementalConfigKey slot");
@@ -644,6 +694,7 @@ fn changing_text_or_hanging_indent_alongside_edit_never_reuses_stale_positions()
         hanging_indent: HangingIndent::Points(24.0),
         ..TextInput::plain(&edited2, &[], style)
     };
+    note_test_hint(&edited2, model, 3);
     let l_inc2 = ts.layout_input(&in2, 1.0, Some(260.0), Alignment::Start, Keep::Cached);
     let (hits_steady, _) = take_incremental_hits();
     assert_eq!(hits_steady, 1, "steady edit at new indentation must hit incremental");
@@ -661,12 +712,15 @@ fn run_advance_0ulp_parity_2048_n_to_h_14px_kern_disabled() {
     new_text.replace_range(1_024..1_025, "h");
 
     let mut inc = isolated_inter();
+    let model = next_test_model_id();
     let in0 = TextInput { element_features: &no_kern, ..TextInput::plain(&old_text, &[], style) };
+    note_test_hint(&old_text, model, 1);
     let _ = inc.layout_input(&in0, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
     inc.end_commit();
 
     let _ = take_incremental_hits();
     let in1 = TextInput { element_features: &no_kern, ..TextInput::plain(&new_text, &[], style) };
+    note_test_hint(&new_text, model, 2);
     let l_inc = inc.layout_input(&in1, 1.0, Some(320.0), Alignment::Start, Keep::Cached);
     let (hits, _) = take_incremental_hits();
     assert_eq!(hits, 1, "2048 'n'->'h' edit must hit incremental path");
@@ -793,26 +847,31 @@ fn contextual_calt_long_lookahead_never_leaves_stale_glyph_at_index_512() {
     new_text.push('d');
 
     let mut ts = make_calt_long_lookahead_system();
+    let model = next_test_model_id();
+    note_test_hint(&old_text, model, 1);
     let l0 = ts.layout_rich(&old_text, &[], style, 1.0, Some(600.0));
-    let before_gid = l0.broken_glyphs[512].id;
+    let before_gid = l0.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
     drop(l0);
     ts.end_commit();
 
     let _ = take_incremental_hits();
+    note_test_hint(&new_text, model, 2);
     let l1 = ts.layout_rich(&new_text, &[], style, 1.0, Some(600.0));
     let (hits, _) = take_incremental_hits();
     assert_eq!(hits, 0, "contextual calt rule touching 'A'+'b' must fail closed to full-run shaping");
 
     let mut fresh_ts = make_calt_long_lookahead_system();
     let fresh = fresh_ts.layout_rich(&new_text, &[], style, 1.0, Some(600.0));
+    let fresh_gid = fresh.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
+    let l1_gid = l1.borrow_inline_glyphs(&mut Vec::new()).0.unwrap().broken_glyphs[512].id;
     assert_ne!(
-        fresh.broken_glyphs[512].id,
+        fresh_gid,
         before_gid,
         "sanity: calt rule sub A' b*40 d by Z must substitute 'A' -> 'Z' when 'c' becomes 'd'",
     );
     assert_eq!(
-        l1.broken_glyphs[512].id,
-        fresh.broken_glyphs[512].id,
+        l1_gid,
+        fresh_gid,
         "broken_glyphs[512].id must not remain stale after distant c->d edit",
     );
     assert_layout_0ulp("calt_long_lookahead", &l1, &fresh, &new_text, style.size);
@@ -827,6 +886,8 @@ fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() 
     // 1. Cold two-pass MinContent -> Definite(w) where MinContent is dropped before Definite(w)
     //    (evicted via Source::Moved): rebinding unlocks both Stage-1 and Stage-2 hits on edit 1.
     let mut ts = isolated_inter();
+    let model1 = next_test_model_id();
+    note_test_hint(&base, model1, 1);
     let min0 = ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
     drop(min0);
     let def0 = ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
@@ -836,6 +897,7 @@ fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() 
     let mut edited = base.clone();
     edited.push('a');
     let _ = take_incremental_hits();
+    note_test_hint(&edited, model1, 2);
     let min1 = ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
     drop(min1);
     let def1 = ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
@@ -850,12 +912,15 @@ fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() 
     // 2. When a caller keeps an Rc clone of MinContent alive across Definite(w), can_rebreak_in_place
     //    declines moving it so MinContent stays live in self.layouts and still gets an incremental hit.
     let mut held_ts = isolated_inter();
+    let model2 = next_test_model_id();
+    note_test_hint(&base, model2, 1);
     let held_min0 = held_ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
     let held_def0 = held_ts.layout_rich(&base, &[], style, 1.0, Some(300.0));
     let _ = held_def0;
     drop(held_min0);
     held_ts.end_commit();
     let _ = take_incremental_hits();
+    note_test_hint(&edited, model2, 2);
     let held_min1 = held_ts.layout_rich(&edited, &[], style, 1.0, Some(0.0));
     drop(held_min1);
     let held_def1 = held_ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
@@ -864,12 +929,15 @@ fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() 
 
     // 3. Ineligible rebreak (pretty = true) must NOT bind the slot to the pretty layout.
     let mut p_ts = isolated_inter();
+    let model3 = next_test_model_id();
+    note_test_hint(&base, model3, 1);
     let p_min = p_ts.layout_rich(&base, &[], style, 1.0, Some(0.0));
     drop(p_min);
     let pretty_in = TextInput { pretty: true, ..TextInput::plain(&base, &[], style) };
     let _ = p_ts.layout_input(&pretty_in, 1.0, Some(300.0), Alignment::Start, Keep::Cached);
     p_ts.end_commit();
     let _ = take_incremental_hits();
+    note_test_hint(&edited, model3, 2);
     let _ = p_ts.layout_rich(&edited, &[], style, 1.0, Some(300.0));
     assert_eq!(take_incremental_hits().0, 0, "ineligible pretty rebreak must not rebind incremental slot");
 
@@ -878,8 +946,52 @@ fn fallback_rebreak_rebinds_moved_incremental_slot_without_binding_ineligible() 
     ts.end_commit();
     let mut edited2 = edited.clone();
     edited2.push('b');
+    note_test_hint(&edited2, model1, 3);
     let _min2 = ts.layout_rich(&edited2, &[], style, 1.0, Some(0.0));
     let prev_def = ts.incremental_edit.slots.iter().flatten().find_map(|s| s.same_commit_diff).expect("same_commit_diff recorded");
     ts.rebind_moved_rebreak(prev_def.prev_definite_key, prev_def.prev_definite_layout_id, 999_999, 999_999, true);
     assert!(ts.incremental_edit.slots.iter().flatten().all(|s| s.same_commit_diff.is_none()), "same_commit_diff referencing evicted definite entry must be cleared");
+}
+#[test]
+fn short_unhinted_and_distinct_model_strings_bypass_incremental_cache() {
+    let style = TextStyle::new(14.0, 400.0);
+
+    // 1. Short strings below `MIN_INCR_TEXT_BYTES` bypass incremental retention even when hinted.
+    let mut ts = isolated_inter();
+    let short_model = next_test_model_id();
+    let s0 = "slot-0 #12";
+    let s1 = "slot-1 #12";
+    note_test_hint(s0, short_model, 1);
+    drop(ts.layout_rich(s0, &[], style, 1.0, None));
+    assert_eq!(ts.incremental_edit.slot_count(), 0);
+    ts.end_commit();
+    let _ = take_incremental_hits();
+    note_test_hint(s1, short_model, 2);
+    drop(ts.layout_rich(s1, &[], style, 1.0, None));
+    assert_eq!(take_incremental_hits().0, 0);
+
+    // 2. Unhinted long sibling strings do not populate or hijack `IncrementalEditCache`.
+    let body = CLEAN_GAP.repeat(4);
+    assert!(body.len() >= super::MIN_INCR_TEXT_BYTES);
+    let u0 = format!("[000000] {body}");
+    let u1 = format!("[000001] {body}");
+    drop(ts.layout_rich(&u0, &[], style, 1.0, Some(360.0)));
+    assert_eq!(ts.incremental_edit.slot_count(), 0);
+    ts.end_commit();
+    let _ = take_incremental_hits();
+    drop(ts.layout_rich(&u1, &[], style, 1.0, Some(360.0)));
+    assert_eq!(take_incremental_hits().0, 0);
+
+    // 3. Distinct edit models with identical style/config never cross-match slots.
+    let mut ts = isolated_inter();
+    let model_a = next_test_model_id();
+    let model_b = next_test_model_id();
+    note_test_hint(&u0, model_a, 1);
+    drop(ts.layout_rich(&u0, &[], style, 1.0, Some(360.0)));
+    assert_eq!(ts.incremental_edit.slot_count(), 1);
+    ts.end_commit();
+    let _ = take_incremental_hits();
+    note_test_hint(&u1, model_b, 1);
+    drop(ts.layout_rich(&u1, &[], style, 1.0, Some(360.0)));
+    assert_eq!(take_incremental_hits().0, 0);
 }

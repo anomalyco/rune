@@ -186,6 +186,7 @@ impl TextSystem {
                     pretty: para_pretty,
                     dir: para_dir,
                     language: spec.language,
+                    redacted: spec.redacted,
                     ..TextInput::plain(words, &spans_vec, spec.style)
                 };
                 self.reshape_dirty_para(&mut pl, i, &para_in, scale, max_width, align, a == b, line, primary, spans_vec.is_empty());

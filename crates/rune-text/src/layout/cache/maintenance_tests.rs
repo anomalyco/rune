@@ -515,7 +515,9 @@ fn flushing_evict_debt_repoints_surviving_repeat_probe_and_pool_rejects_oversize
     let mut ts = TextSystem::default();
     let big = "Long streaming paragraph content ".repeat(140); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
-    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(400.0));
+    ts.glyphs_in_lines_cached(&big_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(big_layout);
     ts.end_commit();
     ts.supersede(big_shape);
     ts.end_commit();
@@ -586,6 +588,28 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
         "Keep::Secret must bypass LayoutPool",
     );
     assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    let mut redacted_spec = crate::TextInput::plain("r3d4ct3d-cached-never-pooled", &[], style);
+    redacted_spec.redacted = true;
+    let red_sk = crate::shape_key(redacted_spec.content, &[], style, 1.0, false, &[]);
+    drop(text.layout_input(&redacted_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    assert_eq!(text.layouts.recycled_count(), 12, "redacted spec must bypass LayoutPool");
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    text.end_commit();
+    text.supersede(red_sk);
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 12, "evicted redacted layout must not enter LayoutPool");
+    assert_eq!(text.layouts.recycled_gauge_bytes(), pooled_before_secret);
+    let plain_then_red = "plain-then-redacted-hit-never-pooled";
+    let ptr_sk = crate::shape_key(plain_then_red, &[], style, 1.0, false, &[]);
+    let ptr_spec = crate::TextInput::plain(plain_then_red, &[], style);
+    drop(text.layout_input(&ptr_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    let mut ptr_red_spec = crate::TextInput::plain(plain_then_red, &[], style);
+    ptr_red_spec.redacted = true;
+    drop(text.layout_input(&ptr_red_spec, 1.0, Some(300.0), crate::Alignment::Start, crate::Keep::Cached));
+    text.end_commit();
+    text.supersede(ptr_sk);
+    text.end_commit();
+    assert_eq!(text.layouts.recycled_count(), 11, "evicted layout tainted by redacted hit must not return to LayoutPool");
 
     // Overflowing RECYCLE_POOL_MAX_BYTES with medium layouts must stay strictly within both caps.
     let body = "overflow pool payload ".repeat(24);
@@ -601,9 +625,9 @@ fn byte_bounded_layout_pool_holds_many_slots_respects_byte_cap_and_bypasses_secr
     }
     text.end_commit();
     assert!(
-        text.layouts.recycled_count() <= RECYCLE_POOL_MAX_SLOTS,
-        "recycled slots {} exceeded cap {}",
-        text.layouts.recycled_count(),
+        text.layouts.recycled_total_slots() <= RECYCLE_POOL_MAX_SLOTS,
+        "combined recycled slots {} exceeded cap {}",
+        text.layouts.recycled_total_slots(),
         RECYCLE_POOL_MAX_SLOTS,
     );
     assert!(
@@ -821,7 +845,9 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
     let mut ts = TextSystem::default();
     let big = "Long streaming paragraph content ".repeat(160); // > 64 KiB real heap bytes
     let big_shape = crate::shape_key(&big, &[], style, 1.0, false, &[]);
-    drop(ts.layout_rich(&big, &[], style, 1.0, Some(400.0)));
+    let big_layout = ts.layout_rich(&big, &[], style, 1.0, Some(400.0));
+    ts.glyphs_in_lines_cached(&big_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(big_layout);
     ts.end_commit();
     ts.supersede(big_shape);
     ts.end_commit();
@@ -844,7 +870,9 @@ fn paragraph_eviction_preserves_shared_ids_keeps_recycled_cap_and_preserves_prom
     let mut owned_ts = TextSystem::default();
     let seed = "Seeded medium line content ".repeat(25); // > 8 KiB real heap bytes
     let seed_shape = crate::shape_key(&seed, &[], style, 1.0, false, &[]);
-    drop(owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0)));
+    let seed_layout = owned_ts.layout_rich(&seed, &[], style, 1.0, Some(480.0));
+    owned_ts.glyphs_in_lines_cached(&seed_layout, 0..1, [0.0, 0.0], 1.0, false, &mut Vec::new());
+    drop(seed_layout);
     owned_ts.end_commit();
     owned_ts.supersede(seed_shape);
     owned_ts.end_commit();

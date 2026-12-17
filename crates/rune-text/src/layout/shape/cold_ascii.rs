@@ -458,12 +458,17 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let (mut layout_rc, recycled_cap, from_ephemeral) = if keep == Keep::Secret {
+        let is_secret = keep == Keep::Secret || spec.redacted;
+        let (mut layout_rc, recycled_cap, from_ephemeral) = if is_secret {
             (Rc::new(BrokenParagraph::default()), 0, false)
         } else {
             self.layouts.take_recycled(text.len(), keep == Keep::Owned)
         };
+        let recycled_shaped = (!is_secret)
+            .then(|| self.layouts.take_recycled_shaped(text.len()))
+            .flatten();
         let layout = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
+        layout.redacted.set(is_secret);
         let default_vars = super::compose::resolve_engine_variations(style, style.size, &plan.base_axes);
         let mut default_span = crate::engine::SpanInput::plain(plan.resolved_families.clone(), style.size * scale);
         default_span.weight = crate::fonts::locale::FontWeight::new(style.weight);
@@ -493,7 +498,7 @@ impl TextSystem {
         let shaped = crate::fonts::web_fallback::with_platform_family_scope(
             text, sans, &[], mono_style, &[], &[],
             || {
-                self.engine_scratch.shape_paragraph(
+                self.engine_scratch.shape_paragraph_with_recycled(
                     text,
                     &default_span,
                     &[],
@@ -504,6 +509,7 @@ impl TextSystem {
                     LINE_BREAK_CONFIG,
                     true,
                     &self.font_state.fonts,
+                    recycled_shaped,
                 )
             },
         );
@@ -551,7 +557,9 @@ impl TextSystem {
         let owned_span = (keep != Keep::Secret
             && !spec.redacted
             && stamp_id
-            && text.len() <= super::super::incremental::MAX_INCR_TEXT_BYTES)
+            && text.len() >= super::super::incremental::MIN_INCR_TEXT_BYTES
+            && text.len() <= super::super::incremental::MAX_INCR_TEXT_BYTES
+            && (keep == Keep::Owned || crate::paragraphs::keying::hints::lookup_edit_hint(text).is_some()))
             .then(|| super::super::incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, plan.hint));
         let finished = self.finish_cold_layout(
             layout_rc,
