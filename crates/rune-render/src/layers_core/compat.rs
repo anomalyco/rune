@@ -351,6 +351,7 @@ impl Renderer {
             #[cfg(target_os = "android")]
             if self.defer_effects_for_android_windfoil(device) { return; }
             self.warm_element_shaders(device);
+            self.effect_warm.consumed = true;
             self.take_pinned();
             self.maybe_drop_startup_shader_modules(device);
         }

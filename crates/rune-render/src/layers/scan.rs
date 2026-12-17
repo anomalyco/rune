@@ -259,6 +259,7 @@ impl LayersScanSuperFxExt for crate::Renderer {
         #[cfg(not(feature = "media"))]
         let (surface_count, mut h1, mut h2) = (0u32, 0u64, 0u64);
         let layers = &self.layers;
+        let fx = layers.fx.layers_ref();
         let ba_bits = match self.breakers.blur_atlas {
             breaker::Health::Untried => 0u64,
             breaker::Health::Checking { .. } => 1,
@@ -270,8 +271,7 @@ impl LayersScanSuperFxExt for crate::Renderer {
         }
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
-            || !layers.tiled.active.is_empty()
-            || !layers.inline_cutouts.is_empty();
+            || fx.is_some_and(|fx| !fx.tiled.active.is_empty() || !fx.inline_cutouts.is_empty());
         if has_retained_effects {
             if !layers.pending_masks.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x4d41_534b);
@@ -343,13 +343,13 @@ impl LayersScanSuperFxExt for crate::Renderer {
                     &mut h2,
                     pack_u32(self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()),
                 );
-                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
+                mix_u64(&mut h1, &mut h2, fx.map_or(0, |fx| fx.slabs.generation()));
             }
-            if !layers.tiled.active.is_empty() {
+            if let Some(fx) = fx && !fx.tiled.active.is_empty() {
                 mix_u64(&mut h1, &mut h2, 0x5449_4c45);
-                mix_u64(&mut h1, &mut h2, layers.tiled.active.len() as u64);
-                mix_u64(&mut h1, &mut h2, layers.slabs.generation());
-                for al in &layers.tiled.active {
+                mix_u64(&mut h1, &mut h2, fx.tiled.active.len() as u64);
+                mix_u64(&mut h1, &mut h2, fx.slabs.generation());
+                for al in &fx.tiled.active {
                     mix_u64(
                         &mut h1,
                         &mut h2,
@@ -428,11 +428,13 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     super::hooks::register_layer_isolation();
                 }
             }
-            let parent = self.layers.stack.last().copied();
-            let parent_cached_hit = parent.is_some_and(|p| self.layers.plan[p].cached_hit);
+            let core = &mut self.layers;
+            let fx = core.fx.layers_or_init();
+            let parent = fx.stack.last().copied();
+            let parent_cached_hit = parent.is_some_and(|p| fx.plan[p].cached_hit);
             let opacity = super::policy::sanitize_layer_opacity(i.fill[3]);
             let empty_clip = !(i.clip[2] > i.clip[0] && i.clip[3] > i.clip[1]);
-            let planned = match parent.map(|p| self.layers.plan[p].planned) {
+            let planned = match parent.map(|p| fx.plan[p].planned) {
                 _ if opacity == 0.0 || empty_clip => Planned::Hidden,
                 Some(Planned::Hidden) => Planned::Hidden,
                 Some(Planned::Covered) => Planned::Covered,
@@ -442,7 +444,7 @@ impl LayersScanPrivFxExt for crate::Renderer {
             // Bound storage by the ancestor's required input, including filter support.
             // Keep the actual clip separate so rounded corners never move.
             let limit = parent.map_or(NO_CLIP, |p| {
-                let p = &self.layers.plan[p];
+                let p = &fx.plan[p];
                 let eff = [
                     p.clip[0].max(p.limit[0]),
                     p.clip[1].max(p.limit[1]),
@@ -466,52 +468,47 @@ impl LayersScanPrivFxExt for crate::Renderer {
             let cache =
                 (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
             let cached_hit =
-                cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
+                cache.is_some_and(|key| fx.retained.iter().any(|t| t.cache == Some(key)));
             let shader = (i.params[3] == LAYER_SHADER_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_shaders
+                    core.pending_shaders
                         .binary_search_by_key(&(index as u32), |s| s.layer_instance)
                         .ok()
                 })
                 .flatten();
             let mask = (i.params[3] == LAYER_MASK_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_masks
+                    core.pending_masks
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let motion_blur = (i.params[3] == LAYER_MOTION_BLUR_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_motion_blurs
+                    core.pending_motion_blurs
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let scroll_fade_blur = (i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_scroll_fade_blurs
+                    core.pending_scroll_fade_blurs
                         .binary_search_by_key(&(index as u32), |m| m.layer_instance)
                         .ok()
                 })
                 .flatten();
             let drop_shadow = (i.params[3] == LAYER_DROP_SHADOW_PARAM)
                 .then(|| {
-                    self.layers
-                        .pending_drop_shadows
+                    core.pending_drop_shadows
                         .binary_search_by_key(&(index as u32), |d| d.layer_instance)
                         .ok()
                 })
                 .flatten();
             let motion_blur_reach = motion_blur
-                .and_then(|idx| self.layers.pending_motion_blurs.get(idx))
+                .and_then(|idx| core.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
             let drop_shadow_reach = drop_shadow
-                .and_then(|idx| self.layers.pending_drop_shadows.get(idx))
+                .and_then(|idx| core.pending_drop_shadows.get(idx))
                 .map_or([0.0; 4], |d| d.reach_px);
             let turn = i.layer_transform();
             let planned = if turn.is_some_and(LayerTransform::is_singular) {
@@ -519,13 +516,13 @@ impl LayersScanPrivFxExt for crate::Renderer {
             } else {
                 planned
             };
-            let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
+            let parent_free = parent.is_some_and(|p| fx.plan[p].free);
             let free = turn.is_some() || parent_free;
             let frame = if free {
                 let outer = match parent {
-                    Some(p) if parent_free => self.layers.plan[p].frame,
+                    Some(p) if parent_free => fx.plan[p].frame,
                     _ => {
-                        let support = parent.map_or(0.0, |p| self.layers.plan[p].support);
+                        let support = parent.map_or(0.0, |p| fx.plan[p].support);
                         [
                             -support,
                             -support,
@@ -556,8 +553,8 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 planned
             };
             let limit = if parent_free { NO_CLIP } else { limit };
-            self.layers.stack.push(self.layers.plan.len());
-            self.layers.plan.push(Layer {
+            fx.stack.push(fx.plan.len());
+            fx.plan.push(Layer {
                 begin: index as u32,
                 end: 0,
                 parent,
@@ -585,7 +582,7 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 drop_shadow,
                 drop_shadow_reach,
                 fade_stops: i.layer_fade_stops(),
-                support: parent.map_or(0.0, |p| self.layers.plan[p].support)
+                support: parent.map_or(0.0, |p| fx.plan[p].support)
                     + (3.0 * blur).ceil()
                     + motion_blur_reach[0].max(motion_blur_reach[1]).ceil()
                     + drop_shadow_reach[0]
@@ -605,13 +602,17 @@ impl LayersScanPrivFxExt for crate::Renderer {
                 inline_cutout: cutout::InlineCutout::None,
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
-            let Some(at) = self.layers.stack.pop() else {
+            let core = &mut self.layers;
+            let Some(fx) = core.fx.layers_mut() else {
+                return;
+            };
+            let Some(at) = fx.stack.pop() else {
                 return;
             }; // A stray end closes nothing.
-            let l = &mut self.layers.plan[at];
+            let l = &mut fx.plan[at];
             l.end = index as u32;
             if record_top_scopes && l.parent.is_none() {
-                self.layers.top_scopes.push((l.begin, l.end));
+                core.top_scopes.push((l.begin, l.end));
             }
             let grow = (3.0 * l.blur).ceil();
             let rx = l.motion_blur_reach[0].ceil();
@@ -718,15 +719,17 @@ impl LayersScanPrivFxExt for crate::Renderer {
                     edges[3] + ry + dsb,
                 ];
             }
-            if let Some(parent) = l.parent.filter(|&p| self.layers.plan[p].cache.is_none()) {
-                union(&mut self.layers.plan[parent].edges, edges);
+            if let Some(parent) = l.parent.filter(|&p| fx.plan[p].cache.is_none()) {
+                union(&mut fx.plan[parent].edges, edges);
             }
-        } else if let Some(&at) = self.layers.stack.last() {
-            if self.layers.plan[at].cache.is_some() {
+        } else if let Some(fx) = self.layers.fx.layers_mut()
+            && let Some(&at) = fx.stack.last()
+        {
+            if fx.plan[at].cache.is_some() {
                 return;
             }
             let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
-            union(&mut self.layers.plan[at].edges, [x0, y0, x1, y1]);
+            union(&mut fx.plan[at].edges, [x0, y0, x1, y1]);
         }
     }
 }

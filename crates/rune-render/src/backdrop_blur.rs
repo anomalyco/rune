@@ -792,6 +792,29 @@ impl BackdropBlur {
 }
 
 #[cfg(any(feature = "layer-effects", test))]
+#[doc(hidden)]
+#[allow(dead_code)]
+pub trait BackdropBlurFxExt {
+    fn blur_ref(&self) -> Option<&BackdropBlur>;
+    fn blur_mut(&mut self) -> Option<&mut BackdropBlur>;
+}
+
+#[cfg(any(feature = "layer-effects", test))]
+impl BackdropBlurFxExt for Option<Box<dyn crate::layers_core::BackdropBlurBackend>> {
+    #[inline]
+    fn blur_ref(&self) -> Option<&BackdropBlur> {
+        self.as_deref()?.as_any().downcast_ref::<BackdropBlur>()
+    }
+
+    #[inline]
+    fn blur_mut(&mut self) -> Option<&mut BackdropBlur> {
+        self.as_deref_mut()?
+            .as_any_mut()
+            .downcast_mut::<BackdropBlur>()
+    }
+}
+
+#[cfg(any(feature = "layer-effects", test))]
 impl crate::layers_core::BackdropBlurBackend for BackdropBlur {
     fn as_any(&self) -> &dyn std::any::Any { self }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
@@ -801,6 +824,23 @@ impl crate::layers_core::BackdropBlurBackend for BackdropBlur {
     fn has_backdrop_binding(&self, format: rune_gpu::TextureFormat) -> bool {
         BackdropBlur::has_backdrop_binding(self, format)
     }
+    fn bind_backdrop(
+        &mut self,
+        device: &rune_gpu::Device,
+        format: rune_gpu::TextureFormat,
+        view: &rune_gpu::TextureView,
+    ) {
+        hooks::bind_backdrop(self, device, format, view);
+    }
+    fn unbind_backdrop(&mut self, format: rune_gpu::TextureFormat) {
+        hooks::unbind_backdrop(self, format);
+    }
+    fn ensure_composite(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
+        hooks::ensure_composite(self, device, format);
+    }
+    fn drop_pyramid(&mut self) { hooks::drop_pyramid(self); }
+    fn give_back(&mut self) { hooks::give_back(self); }
+    fn drop_shader_module(&mut self) { hooks::drop_shader_module(self); }
     fn invalidate_prefix_sig(&mut self) { self.prepared_prefix_sig = None; }
     fn mark_white_unloaded(&mut self) { self.white_uploaded = false; }
 }

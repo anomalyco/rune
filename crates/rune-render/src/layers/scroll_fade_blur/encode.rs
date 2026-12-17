@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::super::encode::TargetEncodeSync;
 use super::super::plan::Disposition;
-use super::super::Target;
+use super::super::{LayersFxSlotExt as _, Target};
 use super::gpu::{StripTarget, for_each_non_exempt_span, is_range_exempt, scissor_for_rect};
 use super::{
     ChildCompositeSpec, ScrollFadeExemptRange, clamp_scissor_rect, intersect_scissor_rects,
@@ -25,11 +25,12 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         first: &mut bool,
         timestamps: Option<&rune_gpu::RenderPassTimestampWrites<'_>>,
     ) {
-        let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else { return };
-        let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref() else { return };
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        let Some(active) = fx.scroll_fade_blur.get(layer_index) else { return };
+        let Some(pipelines) = fx.scroll_fade_blur.pipelines.as_ref() else { return };
         let layer_fmt = self.layer_format();
         let pass1_pipeline = pipelines.get_pass1(layer_fmt);
-        let l = self.layers.plan[layer_index];
+        let l = fx.plan[layer_index];
         let mut recorded: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         for (edge, slot) in active.strips.iter().enumerate() {
             let Some(st) = slot else { continue };
@@ -142,8 +143,9 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         target: Option<usize>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
-        let l = self.layers.plan[layer_index];
-        let Some(active) = self.layers.scroll_fade_blur.get(layer_index) else {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        let l = fx.plan[layer_index];
+        let Some(active) = fx.scroll_fade_blur.get(layer_index) else {
             self.draw_layer_range(pass, format, l.begin + 1..l.end, target, hook);
             return;
         };
@@ -193,7 +195,7 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
         } else {
             BlendMode::from(self.layer_blend(target))
         };
-        if let Some(pipelines) = self.layers.scroll_fade_blur.pipelines.as_ref()
+        if let Some(pipelines) = fx.scroll_fade_blur.pipelines.as_ref()
             && let Some(pipeline) = pipelines.get_pass2(format, blend_mode)
         {
             for st in active.strips.iter().flatten() {
@@ -273,9 +275,10 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
         size: [u32; 2],
         outer_scissor: Option<[u32; 4]>,
     ) {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
         let mut cursor = range.start;
-        let plan_start = self.layers.plan.partition_point(|l| l.begin < range.start);
-        for (offset, l) in self.layers.plan[plan_start..].iter().enumerate() {
+        let plan_start = fx.plan.partition_point(|l| l.begin < range.start);
+        for (offset, l) in fx.plan[plan_start..].iter().enumerate() {
             let child_idx = plan_start + offset;
             if l.begin >= range.end {
                 break;
@@ -287,18 +290,18 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                 self.draw_strip_instances(pass, format, span, layer_index, &st.src, range.end);
             });
             if !is_range_exempt(l.begin..l.end + 1, exempt, Some(edge_bit)) {
-                let disp = self.layers.planner.dispositions.get(child_idx).copied().unwrap_or(Disposition::Skip);
+                let disp = fx.planner.dispositions.get(child_idx).copied().unwrap_or(Disposition::Skip);
                 match disp {
                     Disposition::Render { .. } | Disposition::Cached { .. } => {
-                        let child_bg = self.layers.targets[child_idx].as_ref().and_then(|t| {
+                        let child_bg = fx.targets[child_idx].as_ref().and_then(|t| {
                             let spec = ChildCompositeSpec::for_target(
                                 t,
                                 l.fade_stops,
                                 &self.globals,
                                 self.layers.bindings,
-                                self.layers.slabs.generation(),
+                                fx.slabs.generation(),
                                 st.src.slab_slot.index(),
-                                self.layers.slabs.projection_binding(st.src.slab_slot.index()),
+                                fx.slabs.projection_binding(st.src.slab_slot.index()),
                                 &self.image_sampler,
                                 &self.bind_layout,
                             );
@@ -313,7 +316,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                             } else {
                                 BlendMode::from(self.layer_blend(Some(layer_index)))
                             };
-                            let Some(quad) = self.layers.slabs.quad_slice(t.slab_slot.index()) else {
+                            let Some(quad) = fx.slabs.quad_slice(t.slab_slot.index()) else {
                                 cursor = l.end + 1;
                                 continue;
                             };
@@ -321,7 +324,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 self.frame_draw_counters.add_draws(1);
                                 self.draw_drop_shadow_pass_with_bind(pass, format, blend_mode, t, bg, child_idx);
                             } else if let Some(mb_idx) = l.motion_blur
-                                && let Some(cache) = self.layers.motion_blur.as_ref()
+                                && let Some(cache) = fx.motion_blur.as_ref()
                                 && let Some(p) = cache.get(format, blend_mode)
                             {
                                 pass.set_pipeline(p);
@@ -331,7 +334,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if let Some(mask_idx) = l.mask
-                                && let Some(cache) = self.layers.mask.as_ref()
+                                && let Some(cache) = fx.mask.as_ref()
                                 && let Some(p) = cache.get(format, blend_mode)
                             {
                                 pass.set_pipeline(p);
@@ -341,7 +344,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if matches!(l.turn, Some(crate::LayerTransform::Affine(_) | crate::LayerTransform::Perspective(_)))
-                                && let Some(p) = self.layers.affine.as_ref().and_then(|a| a.get(format, blend_mode))
+                                && let Some(p) = fx.affine.as_ref().and_then(|a| a.get(format, blend_mode))
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);
@@ -349,7 +352,7 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 self.frame_draw_counters.add_draws(1);
                                 pass.draw(0..4, 0..1);
                             } else if !l.blend_mode.is_normal()
-                                && let Some((_, _, p)) = self.layers.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
+                                && let Some((_, _, p)) = fx.blend_pipelines.iter().find(|(f, m, _)| *f == format && *m == blend_mode)
                             {
                                 pass.set_pipeline(p);
                                 pass.set_bind_group(0, bg, &[]);

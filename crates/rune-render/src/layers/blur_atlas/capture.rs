@@ -83,7 +83,8 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
         inner_sigs: &[Option<(u64, u64)>],
     ) -> ((u64, u64), u64, bool) {
         use crate::hash_bits::{f32_bits, f32x4_bits, hash_instances, mix_words};
-        let l = self.layers.plan[layer_index];
+        let fx = self.layers.fx.layers_ref().expect("active layers FX state");
+        let l = fx.plan[layer_index];
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
         let fmt_tag = u32::from(super::super::policy::layer_format_tag(self.layer_format()));
@@ -134,10 +135,9 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
 
         let mut needs_tile_slot = false;
         let mut c = layer_index + 1;
-        while c < self.layers.plan.len() && self.layers.plan[c].begin < l.end {
-            let cl = self.layers.plan[c];
-            let disp = self
-                .layers
+        while c < fx.plan.len() && fx.plan[c].begin < l.end {
+            let cl = fx.plan[c];
+            let disp = fx
                 .planner
                 .dispositions
                 .get(c)
@@ -156,7 +156,7 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
                 }
                 Disposition::InlineCutout(slot) => {
                     needs_tile_slot = true;
-                    if let Some(draw) = self.layers.inline_cutouts.get(slot as usize) {
+                    if let Some(draw) = fx.inline_cutouts.get(slot as usize) {
                         if draw.leaf_is_image {
                             image_mask |= 1u64 << (draw.image_page as usize).min(63);
                         }
@@ -265,10 +265,11 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
         out_nested: &mut Vec<Instance>,
         out_cmds: &mut Vec<CaptureCmd>,
     ) {
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
         let additive = tile_blend == Blend::PlusLighter;
         let mut cursor = range.start;
-        let plan_start = self.layers.plan.partition_point(|l| l.begin < range.start);
-        for (offset, l) in self.layers.plan[plan_start..].iter().enumerate() {
+        let plan_start = fx.plan.partition_point(|l| l.begin < range.start);
+        for (offset, l) in fx.plan[plan_start..].iter().enumerate() {
             let child_idx = plan_start + offset;
             if l.begin >= range.end {
                 break;
@@ -292,8 +293,7 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
                     out_cmds,
                 );
             }
-            let disp = self
-                .layers
+            let disp = fx
                 .planner
                 .dispositions
                 .get(child_idx)
@@ -301,8 +301,8 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
                 .unwrap_or(Disposition::Skip);
             match disp {
                 Disposition::BlurAtlas { .. } => {
-                    if let Some((cp_idx, cs_idx)) = self.layers.blur_atlas.lookup(child_idx)
-                        && let Some(cpage) = self.layers.blur_atlas.pages.get(cp_idx)
+                    if let Some((cp_idx, cs_idx)) = fx.blur_atlas.lookup(child_idx)
+                        && let Some(cpage) = fx.blur_atlas.pages.get(cp_idx)
                         && let Some(ctile) = cpage.tiles.get(cs_idx)
                     {
                         let nq_idx = out_nested.len() as u32;
@@ -316,7 +316,7 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
                     }
                 }
                 Disposition::Render { .. } | Disposition::Cached { .. } => {
-                    if self.layers.targets.get(child_idx).is_some_and(Option::is_some) {
+                    if fx.targets.get(child_idx).is_some_and(Option::is_some) {
                         out_cmds.push(CaptureCmd::ChildLayer {
                             child_index: child_idx as u32,
                             tile_blend,
@@ -393,13 +393,14 @@ impl LayersBlurAtlasCaptureSuperFxExt for crate::Renderer {
     /// Marks uncached `Disposition::Render` descendants of a `BlurAtlas` tile whose sharp capture
     /// is skipped this frame with `skip_render = true` so their own offscreen passes skip too.
     fn mark_skipped_tile_descendants(&mut self, tile_layer_index: usize) {
-        let end = self.layers.plan[tile_layer_index].end;
+        let Some(fx) = self.layers.fx.layers_mut() else { return };
+        let end = fx.plan[tile_layer_index].end;
         let mut c = tile_layer_index + 1;
-        while c < self.layers.plan.len() && self.layers.plan[c].begin < end {
+        while c < fx.plan.len() && fx.plan[c].begin < end {
             if matches!(
-                self.layers.planner.dispositions.get(c),
+                fx.planner.dispositions.get(c),
                 Some(Disposition::Render { cache: None, .. })
-            ) && let Some(t) = self.layers.targets.get_mut(c).and_then(Option::as_mut)
+            ) && let Some(t) = fx.targets.get_mut(c).and_then(Option::as_mut)
             {
                 t.skip_render = true;
             }

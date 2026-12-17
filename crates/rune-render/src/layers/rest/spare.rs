@@ -174,17 +174,6 @@ impl Layers {
             .saturating_add(vec_cap_bytes(&self.pipelines))
             .saturating_add(vec_cap_bytes(&self.blend_pipelines))
             .saturating_add(vec_cap_bytes(&self.inline_cutouts))
-            .saturating_add(vec_cap_bytes(&self.pending_shaders))
-            .saturating_add(vec_cap_bytes(&self.pending_masks))
-            .saturating_add(vec_cap_bytes(&self.pending_motion_blurs))
-            .saturating_add(vec_cap_bytes(&self.pending_scroll_fade_blurs))
-            .saturating_add(vec_cap_bytes(&self.pending_drop_shadows))
-            .saturating_add(vec_cap_bytes(&self.pending_backdrop_filters))
-            .saturating_add(self.effect_backdrops.heap_bytes())
-            .saturating_add(vec_cap_bytes(&self.explicit_formats))
-            .saturating_add(vec_cap_bytes(&self.top_scopes))
-            .saturating_add(vec_cap_bytes(&self.hazards.entries))
-            .saturating_add(vec_cap_bytes(&self.hazards.scopes))
             .saturating_add(vec_cap_bytes(&self.tiled.active))
             .saturating_add(vec_cap_bytes(&self.tiled.retained))
             .saturating_add(vec_cap_bytes(&self.tiled.by_layer))
@@ -210,15 +199,15 @@ impl Layers {
 
     /// Syncs this renderer's per-owner `rune.render.layers_cpu` lease.
     #[inline]
-    pub fn sync_cpu_gauge(&mut self) {
+    pub fn sync_cpu_gauge(&mut self, core_bytes: usize) {
         if let Some(h) = super::super::hooks::get() {
-            (h.sync_layers_cpu_gauge)(self);
+            (h.sync_layers_cpu_gauge)(self, core_bytes);
         }
     }
 
-    pub(crate) fn sync_cpu_gauge_impl(&mut self) {
+    pub(crate) fn sync_cpu_gauge_impl(&mut self, core_bytes: usize) {
         if procwatch::gauges_enabled() {
-            let bytes = self.cpu_heap_bytes();
+            let bytes = self.cpu_heap_bytes().saturating_add(core_bytes);
             self.layers_cpu_gauge.set(bytes);
         }
     }
@@ -230,29 +219,32 @@ impl LayersRestSpareFxExt for crate::Renderer {
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
     fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
-        let stamp = self.layers.frame_stamp;
-        if self.layers.spare.is_empty() {
+        let policy = self.layers.spare_policy;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return false;
+        };
+        let stamp = fx.frame_stamp;
+        if fx.spare.is_empty() {
             return false;
         }
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
-            self.layers
-                .expire_aged_spares(stamp, self.layers.spare_policy.trim_grace_frames)
+            fx.expire_aged_spares(stamp, policy.trim_grace_frames)
         } else {
             0
         };
-        if let Some(excess_grace) = self.layers.spare_policy.excess_trim_grace_frames
-            && self.layers.spare.len() > WARM_SPARE_TARGETS
+        if let Some(excess_grace) = policy.excess_trim_grace_frames
+            && fx.spare.len() > WARM_SPARE_TARGETS
         {
-            evicted += self
-                .layers
-                .expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
+            evicted += fx.expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
         }
-        if (sweep_due || evicted > 0) && self.layers.compact_spare_slots() {
+        if (sweep_due || evicted > 0) && fx.compact_spare_slots() {
             self.rebind_stale_slab_targets(device);
         }
-        if evicted > 0 && !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
+        if evicted > 0 && !self.layers.has_any_targets()
+            && let Some(fx) = self.layers.fx.layers_mut()
+        {
+            fx.slabs.clear();
         }
         evicted > 0
     }
@@ -285,9 +277,13 @@ impl LayersRestSpareFxExt for crate::Renderer {
             WARM_SPARE_TARGETS
         };
         let max_bytes = warm_spare_bytes(bpp);
-        self.layers.trim_spare_to(max_targets, max_bytes);
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.trim_spare_to(max_targets, max_bytes);
+        }
         self.trim_layer_slabs();
-        self.layers.forget_descriptors();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.forget_descriptors();
+        }
         self.sync_layers_and_staging_gauges();
     }
 
@@ -340,28 +336,32 @@ pub(crate) trait LayersRestSpareFxExt {
 impl LayersRestSpare2FxExt for crate::Renderer {
     fn invalidate_layer_format_layers_impl(&mut self) {
         self.layers.plan.clear();
-        self.layers.inline_cutouts.clear();
-        self.layers.planner.dispositions.clear();
-        self.layers.targets.clear();
-        self.layers.retained.clear();
-        self.layers.tiled.clear();
-        self.layers.scroll_fade_blur.clear_all();
-        self.layers.drop_shadow.clear_all();
-        self.layers.blur_atlas.clear_all();
-        self.layers.spare.clear();
-        self.layers.slabs.clear();
+        self.layers.target_binds.clear();
         self.layers.hazards.clear();
         self.layers.top_scopes = Vec::new();
-        self.layers.plan_guard = None;
-        self.layers.pipelines.clear();
-        self.layers.blend_pipelines.clear();
         self.layers.additive = None;
-        self.layers.blur = None;
-        self.layers.release_blur_pool();
-        self.layers.mask = None;
-        self.layers.cutout = None;
-        self.layers.motion_blur = None;
-        self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            fx.plan.clear();
+            fx.inline_cutouts.clear();
+            fx.planner.dispositions.clear();
+            fx.targets.clear();
+            fx.retained.clear();
+            fx.tiled.clear();
+            fx.scroll_fade_blur.clear_all();
+            fx.drop_shadow.clear_all();
+            fx.blur_atlas.clear_all();
+            fx.spare.clear();
+            fx.slabs.clear();
+            fx.plan_guard = None;
+            fx.pipelines.clear();
+            fx.blend_pipelines.clear();
+            fx.blur = None;
+            fx.release_blur_pool();
+            fx.mask = None;
+            fx.cutout = None;
+            fx.motion_blur = None;
+            fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn give_back_layers_pre_impl(
@@ -370,35 +370,43 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         evict_active_caches: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
     ) {
-        for t in self.layers.retained.drain(..) {
+        if all && evict_active_caches {
+            self.layers.plan.clear();
+            self.layers.target_binds.clear();
+            self.layers.hazards.clear();
+            self.layers.top_scopes = Vec::new();
+        }
+        let max_targets = self.layers.spare_policy.max_targets;
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        for t in fx.retained.drain(..) {
             if let Some((node, _)) = t.cache {
                 resident.remove(&node);
             }
         }
-        for rt in self.layers.tiled.retained.drain(..) {
+        for rt in fx.tiled.retained.drain(..) {
             resident.remove(&rt.key.node);
         }
-        self.layers.trim_spare_impl(0);
+        fx.trim_spare_impl(0, max_targets);
         if all {
             if evict_active_caches {
-                for slot in self.layers.targets.drain(..) {
+                for slot in fx.targets.drain(..) {
                     if let Some((node, _)) = slot.and_then(|t| t.cache) {
                         resident.remove(&node);
                     }
                 }
-                for al in self.layers.tiled.active.drain(..) {
+                for al in fx.tiled.active.drain(..) {
                     resident.remove(&al.node);
                 }
-                self.layers.tiled.by_layer.clear();
-                self.layers.plan.clear();
-                self.layers.inline_cutouts.clear();
-                self.layers.planner.dispositions.clear();
-                self.layers.hazards.clear();
-                self.layers.top_scopes = Vec::new();
-                self.layers.plan_guard = None;
-                self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+                fx.tiled.by_layer.clear();
+                fx.plan.clear();
+                fx.inline_cutouts.clear();
+                fx.planner.dispositions.clear();
+                fx.plan_guard = None;
+                fx.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
             } else {
-                for slot in &mut self.layers.targets {
+                for slot in &mut fx.targets {
                     if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
                         *slot = None;
                     } else if let Some(t) = slot.as_mut() {
@@ -412,23 +420,25 @@ impl LayersRestSpare2FxExt for crate::Renderer {
                         }
                     }
                 }
-                let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
+                let _ = fx.tiled.evict_image_backed_active(Some(resident));
             }
-            self.layers.scroll_fade_blur.release_targets();
-            self.layers.drop_shadow.release_targets();
-            self.layers.blur_atlas.release_targets();
-            self.layers.release_blur_pool();
+            fx.scroll_fade_blur.release_targets();
+            fx.drop_shadow.release_targets();
+            fx.blur_atlas.release_targets();
+            fx.release_blur_pool();
         }
     }
 
     fn give_back_layers_post_impl(&mut self, all: bool) {
-        if !all {
-            self.layers.blur_atlas.scratch.clear_and_shrink();
+        if !all && let Some(fx) = self.layers.fx.layers_mut() {
+            fx.blur_atlas.scratch.clear_and_shrink();
         }
         self.trim_layer_slabs_impl();
         self.drop_cached_hit_scratches();
-        if !self.layers.has_active_render_blur() {
-            self.layers.release_blur_pool();
+        if let Some(fx) = self.layers.fx.layers_mut()
+            && !fx.has_active_render_blur()
+        {
+            fx.release_blur_pool();
         }
     }
 
@@ -436,40 +446,48 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         &mut self,
         resident: &mut std::collections::HashMap<u64, u64>,
     ) {
-        let stamp = self.layers.frame_stamp;
-        self.layers.retained.retain(|t| {
+        let Some(fx) = self.layers.fx.layers_mut() else {
+            return;
+        };
+        let stamp = fx.frame_stamp;
+        fx.retained.retain(|t| {
             let keep = stamp.saturating_sub(t.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
             if !keep && let Some((node, _)) = t.cache {
                 resident.remove(&node);
             }
             keep
         });
-        self.layers.tiled.retained.retain(|rt| {
+        fx.tiled.retained.retain(|rt| {
             let keep = stamp.saturating_sub(rt.target.last_used) < super::RETAINED_TRIM_GRACE_FRAMES;
             if !keep {
                 resident.remove(&rt.key.node);
             }
             keep
         });
-        for t in self.layers.retained.iter_mut().chain(&mut self.layers.spare) {
+        for t in fx.retained.iter_mut().chain(&mut fx.spare) {
             t.blur = None;
             t.shader = None;
         }
         self.drop_cached_hit_scratches();
-        if !self.layers.blur_atlas.has_active() {
-            self.layers.blur_atlas.release_targets();
-        }
-        if !self.layers.has_active_render_blur() {
-            self.layers.release_blur_pool();
+        if let Some(fx) = self.layers.fx.layers_mut() {
+            if !fx.blur_atlas.has_active() {
+                fx.blur_atlas.release_targets();
+            }
+            if !fx.has_active_render_blur() {
+                fx.release_blur_pool();
+            }
         }
     }
 
     fn trim_unused_layers_post_impl(&mut self, bpp: u64, trimmed_unfocused: bool) {
-        if !trimmed_unfocused {
-            let stamp = self.layers.frame_stamp;
-            self.layers.trim_spare_aged(
+        let grace = self.layers.spare_policy.trim_grace_frames;
+        if !trimmed_unfocused
+            && let Some(fx) = self.layers.fx.layers_mut()
+        {
+            let stamp = fx.frame_stamp;
+            fx.trim_spare_aged(
                 stamp,
-                self.layers.spare_policy.trim_grace_frames,
+                grace,
                 WARM_SPARE_TARGETS,
                 warm_spare_bytes(bpp),
             );

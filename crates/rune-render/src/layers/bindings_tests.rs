@@ -1,8 +1,8 @@
-use super::Layers;
+use crate::layers_core::LayersCore;
 
 #[test]
 fn uv_preserving_version_bump_keeps_structural_gen_while_replacement_clear_and_loss_bump_it() {
-    let mut layers = Layers::default();
+    let mut layers = LayersCore::default();
     layers.resize_image_versions(3);
 
     let gen0 = layers.image_structural_gen;

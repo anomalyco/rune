@@ -72,7 +72,7 @@ fn a_layer_inside_a_cache_that_misses_its_budget_still_draws() {
     assert_eq!(renderer.layers_fx().planner.dispositions[1], Disposition::Skip);
 
     // The kept texture no longer fits, but stays in the pool for this frame's walk to find.
-    renderer.layers_fx_mut().cache_budget = 1;
+    renderer.layers.cache_budget = 1;
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (32, 16));
     near(&pixels(&gpu, &renderer, &target)[at..at + 4], rgba([0.5; 4]));
     assert!(matches!(renderer.layers_fx().planner.dispositions[1], Disposition::Render { .. }));

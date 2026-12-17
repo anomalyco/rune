@@ -1,6 +1,7 @@
 //! Pooled [`PackedPage`] recycling, `O(C log C)` depth-0 cohort layout reuse, and scratch-backed
 //! Frame-1 depth-0 cohort packing.
 
+use crate::layers::LayersFxSlotExt as _;
 use crate::layers::plan::rect_of;
 
 use super::super::pack::{
@@ -726,7 +727,8 @@ impl LayersBlurAtlasPlanReuseSuperFxExt for crate::Renderer {
         pages: &mut Vec<PackedPage>,
     ) -> bool {
         let layer_fmt = self.layer_format();
-        let active_pages = self.layers.blur_atlas.active_pages();
+        let Some(fx) = self.layers.fx.layers_ref() else { return false };
+        let active_pages = fx.blur_atlas.active_pages();
         scratch.depth0_page_indices.clear();
         for (idx, p) in active_pages.iter().enumerate() {
             if p.depth == 0 && p.format == layer_fmt && p.capture_valid {
@@ -749,7 +751,7 @@ impl LayersBlurAtlasPlanReuseSuperFxExt for crate::Renderer {
                 }
             },
             active,
-            &self.layers.blur_atlas.cohort,
+            &self.layers.blur_cohort,
             atlas_max_dim,
             scratch,
             pages,
@@ -768,10 +770,11 @@ impl LayersBlurAtlasPlanReuseSuperFxExt for crate::Renderer {
         scratch: &mut BlurAtlasScratch,
         pages: &mut Vec<PackedPage>,
     ) {
-        let plan = &self.layers.plan;
+        let Some(fx) = self.layers.fx.layers_ref() else { return };
+        let plan = &fx.plan;
         pack_depth0_with_cohort_into(
             active,
-            &self.layers.blur_atlas.cohort,
+            &self.layers.blur_cohort,
             plan.len(),
             atlas_max_dim,
             |li| rect_to_i32(rect_of(plan[li].edges)),

@@ -549,7 +549,7 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert_eq!(renderer.atlas_pages.len(), 1);
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
-    let gen_after_overflow = renderer.layers_fx().atlas_content_gen;
+    let gen_after_overflow = renderer.layers.atlas_content_gen;
 
     // Purging stale-scale masks keeps GPU backing and drops overflow GPU page textures cleanly.
     text.release_masks_keeping_backing();
@@ -558,7 +558,7 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(renderer.atlas_pages.is_empty(), "overflow GPU page texture reclaimed");
-    assert!(renderer.layers_fx().atlas_content_gen > gen_after_overflow);
+    assert!(renderer.layers.atlas_content_gen > gen_after_overflow);
 
     // Re-populate page 0 only (zero flat CPU shadow allocation), then purge again with zero new
     // uploads on the following prepare: atlas_content_gen must still bump for LayerRenderSig.
@@ -566,12 +566,12 @@ fn scale_purge_reclaims_overflow_gpu_pages_and_invalidates_layer_render_sig() {
     assert!(text.icon_quad(&ICON, 40, [0.0, 0.0]).is_some());
     assert!(text.atlas.data.is_empty() && text.atlas.data.capacity() == 0);
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
-    let gen_before_page0_purge = renderer.layers_fx().atlas_content_gen;
+    let gen_before_page0_purge = renderer.layers.atlas_content_gen;
 
     text.release_masks_keeping_backing();
     renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
     assert!(
-        renderer.layers_fx().atlas_content_gen > gen_before_page0_purge,
+        renderer.layers.atlas_content_gen > gen_before_page0_purge,
         "page-0-only reset bumps atlas_content_gen even when zero new glyphs upload",
     );
     assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);

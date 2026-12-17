@@ -387,7 +387,7 @@ pub enum BatchBind {
 macro_rules! def_renderer {
     ($vis:vis) => {
         pub struct Renderer {
-            $vis effect_warm: effect_warm::EffectWarm,
+            $vis effect_warm: layers_core::EffectWarmSlot,
             $vis pinned_building: variant::PinnedState,
             $vis element_shader_worker: element_shader::CompileWorker,
             $vis lcd: variant::Lcd,
@@ -435,13 +435,13 @@ macro_rules! def_renderer {
             $vis count: u32,
             $vis span_run_policy: draw::SpanRunPolicy,
             $vis ground: Option<draw::ground::GroundFill>,
-            $vis layers: layers::Layers,
+            $vis layers: layers_core::LayersCore,
             $vis srgb_blend: bool,
             $vis fade_stops: [f32; 2],
             $vis effects: Vec<(u32, Instance)>,
             $vis backdrops: Vec<Backdrop>,
             $vis backdrop_used: bool,
-            $vis backdrop_blur: Option<backdrop_blur::BackdropBlur>,
+            $vis backdrop_blur: Option<Box<dyn layers_core::BackdropBlurBackend>>,
             $vis breakers: breaker::Breakers,
             $vis uber_check: shader_check::UberCheck,
             $vis uber_check_seq: rune_core::machine::Seq,
@@ -590,42 +590,52 @@ impl Renderer {
     #[doc(hidden)]
     #[inline]
     pub fn layers_fx(&self) -> &layers::Layers {
-        &self.layers
+        use crate::layers::LayersFxStateExt as _;
+        self.layers
+            .fx_state()
+            .expect("test-hooks initializes Layers FX slot")
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn layers_fx_mut(&mut self) -> &mut layers::Layers {
-        &mut self.layers
+        use crate::layers::LayersFxStateExt as _;
+        self.layers.fx_state_or_init()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn backdrop_blur_fx(&self) -> Option<&backdrop_blur::BackdropBlur> {
-        self.backdrop_blur.as_ref()
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_ref()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn backdrop_blur_fx_mut(&mut self) -> Option<&mut backdrop_blur::BackdropBlur> {
-        self.backdrop_blur.as_mut()
+        use crate::backdrop_blur::BackdropBlurFxExt as _;
+        self.backdrop_blur.blur_mut()
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn effect_warm_fx(&self) -> &effect_warm::EffectWarm {
-        &self.effect_warm
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm
+            .state_ref()
+            .expect("test-hooks initializes EffectWarm FX slot")
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     #[inline]
     pub fn effect_warm_fx_mut(&mut self) -> &mut effect_warm::EffectWarm {
-        &mut self.effect_warm
+        use crate::effect_warm::EffectWarmSlotFxExt as _;
+        self.effect_warm.state_or_init()
     }
 
     #[doc(hidden)]

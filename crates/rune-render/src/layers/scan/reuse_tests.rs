@@ -121,9 +121,9 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     renderer.draw(&mut enc, &target.view, [0.0; 4]);
     renderer.submit(&queue, enc);
 
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
-    assert_ne!(renderer.layers.targets[1].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
-    assert_ne!(renderer.layers.targets[2].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_ne!(renderer.layers_fx().targets[1].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_ne!(renderer.layers_fx().targets[2].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
 
     // Bump global glyph atlas content generation (e.g. an unrelated hover tooltip rasterized a glyph).
     renderer.layers.bump_atlas_content_gen();
@@ -132,15 +132,15 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     // direct-glyph layer 1 and nested-glyph parent layer 2 both invalidate and re-render.
     renderer.prepare(&device, &queue, &mut atlas, &frame1, size);
     assert!(
-        renderer.layers.targets[0].as_ref().unwrap().skip_render,
+        renderer.layers_fx().targets[0].as_ref().unwrap().skip_render,
         "kept-layer fast path must keep glyph-free layer skipped after atlas bump",
     );
     assert!(
-        !renderer.layers.targets[1].as_ref().unwrap().skip_render,
+        !renderer.layers_fx().targets[1].as_ref().unwrap().skip_render,
         "kept-layer fast path must invalidate direct glyph layer after atlas bump",
     );
     assert!(
-        !renderer.layers.targets[2].as_ref().unwrap().skip_render,
+        !renderer.layers_fx().targets[2].as_ref().unwrap().skip_render,
         "kept-layer fast path must invalidate parent of nested glyph layer after atlas bump",
     );
     let mut enc = device.create_command_encoder(&Default::default());
@@ -153,9 +153,9 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     let mut enc = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc, &target.view, [0.0; 4]);
     renderer.submit(&queue, enc);
-    assert_eq!(renderer.layers.targets[0].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
-    assert_ne!(renderer.layers.targets[1].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
-    assert_ne!(renderer.layers.targets[2].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_eq!(renderer.layers_fx().targets[0].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_ne!(renderer.layers_fx().targets[1].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
+    assert_ne!(renderer.layers_fx().targets[2].as_ref().unwrap().rendered_sig.unwrap().atlas_gen, 0);
 
     // Frame 4: bump atlas generation and mutate layer opacity so full `update_layer_render_reuse`
     // runs against live `Some(sig)` targets (glyph-free stays skipped; glyph-bearing invalidates).
@@ -163,15 +163,15 @@ fn glyph_free_layers_survive_atlas_content_gen_bump_while_glyph_layers_invalidat
     let frame4 = build_scene(0.85);
     renderer.prepare(&device, &queue, &mut atlas, &frame4, size);
     assert!(
-        renderer.layers.targets[0].as_ref().unwrap().skip_render,
+        renderer.layers_fx().targets[0].as_ref().unwrap().skip_render,
         "update_layer_render_reuse must keep glyph-free layer skipped after atlas bump",
     );
     assert!(
-        !renderer.layers.targets[1].as_ref().unwrap().skip_render,
+        !renderer.layers_fx().targets[1].as_ref().unwrap().skip_render,
         "update_layer_render_reuse must invalidate direct glyph layer after atlas bump",
     );
     assert!(
-        !renderer.layers.targets[2].as_ref().unwrap().skip_render,
+        !renderer.layers_fx().targets[2].as_ref().unwrap().skip_render,
         "update_layer_render_reuse must invalidate parent of nested glyph layer after atlas bump",
     );
 }

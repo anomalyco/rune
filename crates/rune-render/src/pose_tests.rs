@@ -110,12 +110,16 @@ fn plan_disjoint_from_pose_range_rejects_overlapping_enclosing_and_effects() {
     // Disjoint prefix layer with any pending backdrop filter fails closed.
     layers.plan[0].shader = None;
     assert!(layers.plan_disjoint_from_pose_range(10, 50));
-    layers.pending_backdrop_filters.push(BackdropFilterDraw {
+    let mut core = crate::layers_core::LayersCore {
+        fx: Some(Box::new(layers)),
+        ..Default::default()
+    };
+    core.pending_backdrop_filters.push(BackdropFilterDraw {
         instance: 4,
         matrix: rune_core::ColorMatrix::IDENTITY,
         state_hash: 1,
     });
-    assert!(!layers.plan_disjoint_from_pose_range(10, 50));
+    assert!(!core.plan_disjoint_from_pose_range(10, 50));
 }
 
 #[test]

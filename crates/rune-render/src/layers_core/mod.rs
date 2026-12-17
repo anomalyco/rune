@@ -20,8 +20,8 @@ pub mod slab_bind;
 
 pub use fx_hooks::{
     BackdropBlurBackend, EffectWarmBackend, EffectWarmSlot, FxBootstrap, FxMakeHooks, FxSend,
-    LayersFxBackend, TargetBinds, fx_bootstrap, fx_make_hooks, register_fx_bootstrap,
-    register_fx_make_hooks,
+    LayersFxBackend, PendingEffectSlices, TargetBinds, fx_bootstrap, fx_make_hooks,
+    register_fx_bootstrap, register_fx_make_hooks,
 };
 pub use prewarm::PrewarmEffects;
 
@@ -100,7 +100,6 @@ pub struct LayersCore {
     pub effect_backdrops: rune_paint::EffectBackdropState,
     pub blur_cohort: Vec<rune_paint::BlurCohortSlot>,
     pub descriptor_commit: DescriptorCommit,
-    #[cfg_attr(any(feature = "layer-effects", test), allow(dead_code))]
     pub(crate) staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
@@ -149,7 +148,6 @@ const _: fn() = || {
     assert_send::<LayersCore>();
 };
 
-#[cfg_attr(any(feature = "layer-effects", test), allow(dead_code))]
 impl LayersCore {
     pub fn with_spare_policy(spare_policy: SparePolicy) -> Self {
         Self {
@@ -196,16 +194,36 @@ impl LayersCore {
         self.fx.as_deref().is_some_and(LayersFxBackend::has_spares)
     }
 
+    #[inline]
+    pub fn pending_effect_slices(&self) -> PendingEffectSlices<'_> {
+        PendingEffectSlices {
+            shaders: &self.pending_shaders,
+            masks: &self.pending_masks,
+            motion_blurs: &self.pending_motion_blurs,
+            drop_shadows: &self.pending_drop_shadows,
+            scroll_fade_blurs: &self.pending_scroll_fade_blurs,
+        }
+    }
+
+    #[inline]
+    pub fn layer_step_at(&self, begin: u32) -> Option<rune_paint::backdrop_math::LayerStep> {
+        self.fx.as_deref().and_then(|fx| fx.layer_step_at(begin))
+    }
+
     #[cfg(feature = "media")]
     #[inline]
     pub(crate) fn has_materialized_targets(&self) -> bool {
-        self.target_binds.iter().any(Option::is_some)
+        self.fx
+            .as_deref()
+            .is_some_and(LayersFxBackend::has_materialized_targets)
     }
 
     #[inline]
     pub(crate) fn target_image_bind(&self, index: usize, page: usize) -> &rune_gpu::BindGroup {
-        let t = self.target_binds[index].as_ref().unwrap();
-        t.images.get(page).and_then(Option::as_ref).unwrap_or(&t.base)
+        self.fx
+            .as_deref()
+            .expect("target_image_bind requires active Layers FX state")
+            .target_image_bind(index, page)
     }
 
     #[inline]
@@ -214,8 +232,10 @@ impl LayersCore {
         index: usize,
         page: usize,
     ) -> (Option<&rune_gpu::BindGroup>, &rune_gpu::BindGroup) {
-        let t = self.target_binds[index].as_ref().unwrap();
-        (t.glyphs.get(page).and_then(Option::as_ref), &t.base)
+        self.fx
+            .as_deref()
+            .expect("target_glyph_bind requires active Layers FX state")
+            .target_glyph_bind(index, page)
     }
 
     #[inline]
@@ -230,17 +250,17 @@ impl LayersCore {
     }
 
     #[inline]
-    pub(crate) fn clear_blend_and_affine(&mut self) {}
+    pub(crate) fn clear_blend_and_affine(&mut self) {
+        if let Some(fx) = &mut self.fx {
+            fx.clear_blend_and_affine();
+        }
+    }
 
     #[cfg(feature = "media")]
     #[inline]
     pub(crate) fn invalidate_for_changed_surfaces(&mut self, changed: &[u32]) {
-        for (idx, l) in self.plan.iter().enumerate() {
-            if changed.iter().any(|&b| b > l.begin && b <= l.end)
-                && let Some(t) = self.target_binds.get_mut(idx).and_then(Option::as_mut)
-            {
-                t.invalidate_render_reuse();
-            }
+        if let Some(fx) = &mut self.fx {
+            fx.invalidate_for_changed_surfaces(changed);
         }
     }
 
@@ -253,7 +273,9 @@ impl LayersCore {
 
     #[inline]
     pub fn plan_is_empty(&self) -> bool {
-        self.plan.is_empty()
+        self.fx
+            .as_deref()
+            .is_none_or(LayersFxBackend::plan_is_empty)
     }
 
     #[inline]
@@ -269,8 +291,11 @@ impl LayersCore {
     }
 
     #[inline]
-    pub fn top_scopes_for(&self, _: usize) -> Option<&[(u32, u32)]> {
-        None
+    pub fn top_scopes_for(&self, instance_len: usize) -> Option<&[(u32, u32)]> {
+        self.fx
+            .as_deref()
+            .is_some_and(|fx| fx.plan_guard_matches(instance_len))
+            .then_some(self.top_scopes.as_slice())
     }
 
     #[inline]
@@ -287,14 +312,19 @@ impl LayersCore {
 
     #[inline]
     pub fn trim_spare(&mut self, limit: u64) {
+        let max_targets = self.spare_policy.max_targets;
         if let Some(fx) = &mut self.fx {
-            fx.trim_spare(limit);
+            fx.trim_spare(limit, max_targets);
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     #[inline]
     pub fn clear_all(&mut self) {
+        self.plan.clear();
+        self.target_binds.clear();
+        self.hazards.clear();
+        self.top_scopes = Vec::new();
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }
@@ -310,30 +340,37 @@ impl LayersCore {
     #[inline]
     pub fn prune_stale_image_bindings(&mut self) {
         if let Some(fx) = &mut self.fx {
-            fx.prune_stale_image_bindings();
+            fx.prune_stale_image_bindings(&mut self.page_bindings);
         }
     }
 
     #[inline]
     pub fn prune_stale_glyph_bindings(&mut self) {
         if let Some(fx) = &mut self.fx {
-            fx.prune_stale_glyph_bindings();
+            fx.prune_stale_glyph_bindings(&mut self.page_bindings);
         }
     }
 
     #[inline]
     pub(crate) fn has_ready_pose_targets(
         &self,
-        _: rune_gpu::TextureFormat,
-        _: u32,
-        _: bool,
+        format: rune_gpu::TextureFormat,
+        instance_count: u32,
+        require_encoded: bool,
     ) -> bool {
-        true
+        self.fx
+            .as_deref()
+            .is_none_or(|fx| fx.has_ready_pose_targets(format, instance_count, require_encoded))
     }
 
     #[inline]
-    pub(crate) fn chrome_quads_outside_isolated_layers(&self, _: &rune_present::PosePlan) -> bool {
-        true
+    pub(crate) fn chrome_quads_outside_isolated_layers(
+        &self,
+        plan: &rune_present::PosePlan,
+    ) -> bool {
+        self.fx
+            .as_deref()
+            .is_none_or(|fx| fx.chrome_quads_outside_isolated_layers(plan))
     }
 
     #[inline]
@@ -353,11 +390,18 @@ impl LayersCore {
             && self.effect_backdrops.pending.is_empty()
             && self.pending_scroll_fade_blurs.is_empty()
             && self.pending_shaders.is_empty()
+            && self
+                .fx
+                .as_deref()
+                .is_none_or(|fx| fx.plan_disjoint_from_pose_range(start, end))
     }
 
     #[inline]
     pub fn bump_atlas_content_gen(&mut self) {
         self.atlas_content_gen = self.atlas_content_gen.wrapping_add(1).max(1);
+        if let Some(fx) = &mut self.fx {
+            fx.on_atlas_content_bump();
+        }
     }
 
     #[inline]
@@ -378,6 +422,9 @@ impl LayersCore {
     pub fn bump_image_content_gen(&mut self) {
         self.image_content_gen = self.image_content_gen.wrapping_add(1).max(1);
         self.bump_all_image_content_versions();
+        if let Some(fx) = &mut self.fx {
+            fx.on_image_content_bump();
+        }
     }
 
     #[inline]
@@ -476,23 +523,73 @@ impl LayersCore {
     pub fn on_upload_loss(&mut self) {
         self.bump_atlas_structural_gen();
         self.bump_image_structural_gen();
+        if let Some(fx) = &mut self.fx {
+            fx.on_upload_loss();
+        }
+    }
+
+    pub fn core_cpu_heap_bytes(&self) -> usize {
+        fn vec_cap<T>(v: &Vec<T>) -> usize {
+            v.capacity().saturating_mul(std::mem::size_of::<T>())
+        }
+        vec_cap(&self.plan)
+            .saturating_add(vec_cap(&self.blur_cohort))
+            .saturating_add(vec_cap(&self.pending_shaders))
+            .saturating_add(vec_cap(&self.pending_masks))
+            .saturating_add(vec_cap(&self.pending_motion_blurs))
+            .saturating_add(vec_cap(&self.pending_scroll_fade_blurs))
+            .saturating_add(vec_cap(&self.pending_drop_shadows))
+            .saturating_add(vec_cap(&self.pending_backdrop_filters))
+            .saturating_add(self.effect_backdrops.heap_bytes())
+            .saturating_add(vec_cap(&self.explicit_formats))
+            .saturating_add(vec_cap(&self.top_scopes))
+            .saturating_add(vec_cap(&self.hazards.entries))
+            .saturating_add(vec_cap(&self.hazards.scopes))
+    }
+
+    #[inline]
+    pub fn sync_cpu_gauge(&mut self) {
+        if procwatch::gauges_enabled() && self.fx.is_some() {
+            let core_bytes = self.core_cpu_heap_bytes();
+            if let Some(fx) = &mut self.fx {
+                fx.sync_cpu_gauge(core_bytes);
+            }
+        }
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    #[inline]
+    pub fn descriptor_writes(&self) -> u64 {
+        self.descriptor_commit.writes
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    #[inline]
+    pub fn descriptor_skips(&self) -> u64 {
+        self.descriptor_commit.skips
     }
 
     #[inline]
     pub fn transform_edges_to_screen(
         &self,
-        _: usize,
+        start: usize,
         edges: [f32; 4],
-        _: bool,
+        include_self_blur: bool,
     ) -> Option<[f32; 4]> {
-        edges.iter().all(|v| v.is_finite()).then_some(edges)
+        match self.fx.as_deref() {
+            Some(fx) => fx.transform_edges_to_screen(start, edges, include_self_blur),
+            None => edges.iter().all(|v| v.is_finite()).then_some(edges),
+        }
     }
 
     #[inline]
     pub fn enclosing_layer_sig_for_instance(
         &self,
-        _: u32,
+        at: u32,
     ) -> Option<Option<crate::hash_bits::EnclosingLayerSig>> {
-        Some(None)
+        match self.fx.as_deref() {
+            Some(fx) => fx.enclosing_layer_sig_for_instance(self.pending_effect_slices(), at),
+            None => Some(None),
+        }
     }
 }

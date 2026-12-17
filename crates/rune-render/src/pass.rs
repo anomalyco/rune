@@ -642,7 +642,7 @@ impl Renderer {
             if let Some(blur) = &mut self.backdrop_blur
                 && !blur.has_backdrop_binding(format)
             {
-                super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &b.view);
+                blur.bind_backdrop(device, format, &b.view);
             }
             return;
         }
@@ -671,7 +671,7 @@ impl Renderer {
         }));
         let view = texture.create_view(&Default::default());
         if let Some(blur) = &mut self.backdrop_blur {
-            super::backdrop_blur::hooks::bind_backdrop(blur, device, format, &view);
+            blur.bind_backdrop(device, format, &view);
         }
         let entry = Backdrop {
             format,

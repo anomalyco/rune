@@ -351,7 +351,10 @@ impl LayersAffineFxExt for crate::Renderer {
     fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
         let mut modes: Vec<BlendMode> = Vec::new();
         let mut has_affine = false;
-        for l in &self.layers.plan {
+        let Some(fx) = self.layers.fx.layers_ref() else {
+            return;
+        };
+        for l in &fx.plan {
             if l.planned != Planned::Hidden
                 && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
             {
@@ -372,11 +375,12 @@ impl LayersAffineFxExt for crate::Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        let need_warmed = fx.affine.is_none();
         #[cfg(not(target_arch = "wasm32"))]
-        let warmed = if self.layers.affine.is_none() { self.harvest_warmed_affine() } else { None };
+        let warmed = if need_warmed { self.harvest_warmed_affine() } else { None };
         #[cfg(target_arch = "wasm32")]
-        let warmed: Option<AffinePipelines> = None;
-        let cache = self.layers.affine.get_or_insert_with(|| {
+        let warmed: Option<AffinePipelines> = { let _ = need_warmed; None };
+        let cache = self.layers.fx.layers_or_init().affine.get_or_insert_with(|| {
             warmed.unwrap_or_else(|| AffinePipelines::new(device, &self.bind_layout, self.uber_key))
         });
         for &mode in &modes {
