@@ -28,6 +28,8 @@ mod fallback_retain;
 #[cfg(test)]
 mod fallback_retain_tests;
 #[cfg(test)]
+mod fill_idle_spin_tests;
+#[cfg(test)]
 mod fill_reuse_tests;
 #[cfg(test)]
 mod fill_reuse_wrap_tests;

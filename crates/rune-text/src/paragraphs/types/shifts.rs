@@ -669,6 +669,112 @@ impl ParagraphLayout {
     }
 }
 
+/// Inclusive vertical band `[top, bottom]` matching `has_waiting_in_reach` /
+/// [`ParagraphLayout::has_waiting_in_rows`] so deferred fill never disagrees on `f32` rounding.
+#[inline]
+pub(in crate::paragraphs) fn fill_band(rows: (f32, f32), reach: f32) -> Option<(f32, f32)> {
+    if reach.is_infinite() {
+        return reach.is_sign_positive().then_some((f32::NEG_INFINITY, f32::INFINITY));
+    }
+    let (top, bottom) = (rows.0 - reach, rows.1 + reach);
+    (!top.is_nan() && !bottom.is_nan()).then_some((top, bottom))
+}
+
+/// Starting index for outward deferred fill around `target`, preserving
+/// [`ParagraphLayout::has_waiting_in_rows`]'s `SAFE_F32_MONO_LIMIT` and `height < 1.0` guards
+/// while keeping `top = -inf` anchored at `target`.
+pub(in crate::paragraphs) fn fill_anchor(
+    paragraphs: &[Paragraph],
+    shifts: &ShiftTable,
+    target: f32,
+    top: f32,
+    height: f32,
+) -> usize {
+    let Some(first) = paragraphs.first() else { return 0 };
+    let first_y = first.y_shifted(shifts.delta_at(0));
+    let last_y_abs = paragraphs
+        .last()
+        .map_or(0.0, |l| l.y_shifted(shifts.delta_at(paragraphs.len() - 1)).abs());
+    if first_y + first.height >= target
+        || target.is_nan()
+        || height >= SAFE_F32_MONO_LIMIT
+        || (target.is_finite() && target.abs() >= SAFE_F32_MONO_LIMIT)
+        || (top.is_finite() && top.abs() >= SAFE_F32_MONO_LIMIT)
+        || last_y_abs >= SAFE_F32_MONO_LIMIT
+    {
+        return 0;
+    }
+    let mut mid = shifts.partition_point(paragraphs, |p, sh| p.y_shifted(sh) + p.height < target);
+    while mid > 0 {
+        let prev = &paragraphs[mid - 1];
+        let py = prev.y_shifted(shifts.delta_at(mid - 1));
+        if prev.height < 1.0 || py + prev.height >= target { mid -= 1; } else { break; }
+    }
+    mid
+}
+
+/// Picks the closest unshaped paragraph overlapping `[top, bottom]` using the exact inclusive
+/// bounds of [`ParagraphLayout::has_waiting_in_rows`]. Sets `*skipped_waiting = true` whenever
+/// `fwd` or `bwd` skips past an out-of-band unshaped paragraph so `left` stays exact.
+pub(in crate::paragraphs) fn pick_in_fill_band(
+    paragraphs: &[Paragraph],
+    shifts: &ShiftTable,
+    fwd: &mut Option<usize>,
+    bwd: &mut Option<usize>,
+    skipped_waiting: &mut bool,
+    rows: (f32, f32),
+    (top, bottom): (f32, f32),
+) -> Option<usize> {
+    let mut fwd_in = None;
+    if let Some(u0) = *fwd {
+        let mut cur = u0;
+        while let Some(off) = paragraphs[cur..].iter().position(|p| !p.is_shaped()) {
+            let idx = cur + off;
+            let p = &paragraphs[idx];
+            let py = p.y_shifted(shifts.delta_at(idx));
+            if py > bottom { break; }
+            if py + p.height >= top {
+                if idx != u0 {
+                    *skipped_waiting = true;
+                    *fwd = Some(idx);
+                }
+                fwd_in = Some(idx);
+                break;
+            }
+            cur = idx + 1;
+        }
+    }
+    let mut bwd_in = None;
+    if let Some(d0) = *bwd {
+        let mut cur = d0 + 1;
+        while let Some(idx) = paragraphs[..cur].iter().rposition(|p| !p.is_shaped()) {
+            let p = &paragraphs[idx];
+            let py = p.y_shifted(shifts.delta_at(idx));
+            if py + p.height < top { break; }
+            if py <= bottom {
+                if idx != d0 {
+                    *skipped_waiting = true;
+                    *bwd = Some(idx);
+                }
+                bwd_in = Some(idx);
+                break;
+            }
+            cur = idx;
+        }
+    }
+    let dist = |idx: usize| {
+        let p = &paragraphs[idx];
+        let py = p.y_shifted(shifts.delta_at(idx));
+        if py + p.height >= rows.0 && py <= rows.1 { 0.0 } else { (rows.0 - py - p.height).max(py - rows.1) }
+    };
+    match (fwd_in, bwd_in) {
+        (Some(u), Some(d)) => Some(if dist(u) <= dist(d) { u } else { d }),
+        (Some(u), None) => Some(u),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "shifts_tests.rs"]
 mod tests;

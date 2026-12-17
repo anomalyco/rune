@@ -711,18 +711,17 @@ fn layout_text_and_fill_paragraphs_share_unified_cache_cost() {
     };
     let want_before_fill = expected_cost(pl1);
 
-    // Zero-work fill (rows out of reach): shapes 0 new lines, replaces the cache entry.
-    let (noop_filled, noop_moved) = ts
-        .fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0)
-        .expect("noop fill returns layout");
-    assert!(!noop_moved);
+    // Zero-work fill (rows out of reach): returns None without replacing the cache entry.
+    let id_before_noop = pl1.id();
+    assert!(ts.fill_paragraphs(pl1, std::time::Duration::MAX, (-1000.0, -900.0), 0.0).is_none());
+    assert_eq!(pl1.id(), id_before_noop);
     let cost_after_noop = ts.paragraphs.get(&cache_key).expect("cached after noop fill").cost;
     assert_eq!(cost_after_layout, want_before_fill, "layout_text cost must match unified shaped-bytes formula");
-    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must agree with layout_text cost");
+    assert_eq!(cost_after_noop, cost_after_layout, "zero-work fill_paragraphs must preserve layout_text cost");
 
     // Full fill updates cache cost to match the fully shaped layout.
     let (full_filled, full_moved) = ts
-        .fill_paragraphs(&noop_filled, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .fill_paragraphs(pl1, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
         .expect("full fill");
     assert!(!full_moved);
     assert!(!full_filled.waiting());

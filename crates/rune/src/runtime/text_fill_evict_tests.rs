@@ -360,6 +360,33 @@ fn pinning_preserves_caret_extra_selections_highlights_and_ime_across_trim_and_r
 }
 
 #[test]
+fn stale_epoch_fill_none_marks_relayout_and_stops_text_fill_due() {
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let (doc, _) = make_doc(2_000, "stale epoch payload text padding 0123456789");
+    let mut rt = Runtime::with_text(
+        EditorApp { edit: TextEdit::new(&doc), override_fill: Some(true), highlights: Vec::new(), editor_w: 360.0 },
+        editor_view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+        embedded_text(),
+    );
+    rt.frame(0.0);
+    scroll_to(&mut rt, "scroll", 500.0 * 18.0);
+    assert!(rt.core().text_fill_due(), "scrolled waiting editor must initially report text_fill_due");
+
+    // Advance `shaped_epoch` via a non-system-fallback family switch so `fill_paragraphs_in_place`
+    // rejects the stale layout and returns `None`.
+    assert!(rt.core_mut().text.set_families("IBM Plex Mono", "Inter"));
+    assert_ne!(rt.core().text.text_epoch(), editor_node(&rt, "editor").text_epoch());
+    assert!(!rt.core().commit.relayout);
+
+    let more = rt.core_mut().fill_text_within(Duration::MAX, None, TextFillScope::All);
+    assert!(!more, "stale-epoch None must not keep fill_text_within returning true");
+    assert!(rt.core().commit.relayout, "stale-epoch None must schedule commit.relayout");
+    assert!(rt.core().stale(), "scheduled relayout must mark runtime stale for the next frame");
+    assert!(!rt.core().text_fill_due(), "stale-epoch None must clear text_rows so text_fill_due stops spinning");
+}
+#[test]
 fn non_ascii_offscreen_paragraphs_settle_to_idle_in_bounded_frames() {
     let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
     let doc: String = (0..1_000)
