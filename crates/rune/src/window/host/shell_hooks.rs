@@ -28,9 +28,12 @@ use std::sync::{Arc, OnceLock};
 ))]
 use crate::MaterialDraw;
 use crate::NativeViewDraw;
-// Temporary type-preserving bridge re-exports while these `pub(crate)` handles remain in
-// `native_view`, `open_url::incoming`, `shortcuts`, and `system_material`; replace with
-// type-erased handles once `rune-shell` splits out and remaining window callers switch over.
+// Temporary type-preserving bridge re-exports while these `pub(crate)` handles (and generic
+// `open_url::incoming::listen<S>`, whose `Listeners` fields, static inboxes, and native glue
+// stay private to `open_url::incoming`) remain in `native_view`, `open_url::incoming`,
+// `shortcuts`, and `system_material`; replace with type-erased handles and a non-generic
+// `WindowShellHooks` entry once `open_url::incoming` exposes a non-generic sink constructor and
+// `rune-shell` splits out.
 #[cfg(all(
     unix,
     not(target_os = "macos"),
@@ -42,7 +45,9 @@ pub(crate) use crate::native_view::linux::NativeViews as LinuxNativeViews;
 pub(crate) use crate::native_view::macos::NativeViews as MacosNativeViews;
 #[cfg(target_os = "windows")]
 pub(crate) use crate::native_view::windows::NativeViews as WindowsNativeViews;
-pub(crate) use crate::open_url::incoming::{Listeners as IncomingListeners, OnOpenArgs};
+pub(crate) use crate::open_url::incoming::{
+    Listeners as IncomingListeners, OnOpenArgs, listen as incoming_listen,
+};
 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
 use crate::platform::win32::dcomp_handover::Handover;
 use crate::runtime::RuntimeCore;
