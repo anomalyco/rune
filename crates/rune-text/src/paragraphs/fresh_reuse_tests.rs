@@ -128,8 +128,9 @@ fn assert_full_parity(
     }
 }
 
-/// Layouts `doc` with a non-matching dummy `prev` so `FreshRowReuse` is disabled (`source.prev()`
-/// is `Some`), giving an exact un-reused oracle on an isolated `TextSystem`.
+/// Layouts `doc` with a non-matching multiline dummy `prev` (`TextLayout::Paragraphs`) so
+/// `FreshRowReuse` is disabled (`source.prev()` is `Some`), giving an exact un-reused oracle on
+/// an isolated `TextSystem`.
 fn layout_oracle(
     doc: &str,
     spans: &[Span],
@@ -143,15 +144,32 @@ fn layout_oracle(
     align: Alignment,
 ) -> Rc<ParagraphLayout> {
     let mut ts = local_text_system();
-    let dummy = ts.layout_text(&make_spec("!", &[], style, by_line, dir, pretty), input, scale, max_w, align, None);
-    expect_paragraphs(ts.layout_text(
+    let dummy = ts.layout_text(
+        &make_spec("__oracle_a__\n__oracle_b__", &[], style, by_line, dir, pretty),
+        input,
+        scale,
+        max_w,
+        align,
+        None,
+    );
+    assert!(matches!(dummy, TextLayout::Paragraphs(_)), "oracle dummy must be ParagraphLayout");
+    let oracle = expect_paragraphs(ts.layout_text(
         &make_spec(doc, spans, style, by_line, dir, pretty),
         input,
         scale,
         max_w,
         align,
         Some(&dummy),
-    ))
+    ));
+    for w in oracle.paragraphs.windows(2) {
+        if w[0].is_shaped() && w[1].is_shaped() && !w[0].is_blank() && !w[1].is_blank() {
+            assert!(
+                !Rc::ptr_eq(&w[0].layout, &w[1].layout),
+                "oracle must not share adjacent nonempty layouts",
+            );
+        }
+    }
+    oracle
 }
 
 #[test]
