@@ -163,6 +163,7 @@ pub use dock::DockNode;
 pub use dock::DockOutcome;
 pub use dock::DockPath;
 pub use dock::DockZoneConfig;
+pub use dock::MAX_DOCK_DEPTH;
 pub use dock::clamp_dock_ratio;
 pub use dock::hit_test_leaf;
 pub use dock::hit_test_outer_edge;
