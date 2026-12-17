@@ -1,6 +1,6 @@
 //! First-party `#[repr(C)]` DirectWrite COM interfaces, structs, constants, and System32 loader.
 //!
-//! Replaces `windows` / `windows-core` across `rune-text` using `rune_core::com` and `rune-win32`.
+//! Replaces `windows` / `windows-core` across `rune-text` using `crate::com` and `rune-win32`.
 //! Every IID, slot offset, and calling signature matches the Windows SDK `dwrite*.h` ABI with
 //! compile-time vtable slot-count assertions.
 
@@ -15,7 +15,7 @@ use core::mem::{self, size_of};
 use core::ptr;
 use std::sync::OnceLock;
 
-use rune_core::com::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl};
+use super::{ComInterface, ComPtr, Guid, HResult, IUnknownVtbl};
 use rune_win32::Win32::Foundation::RECT;
 use rune_win32::Win32::Graphics::Gdi::HMONITOR;
 use rune_win32::Win32::System::LibraryLoader::{
@@ -23,40 +23,40 @@ use rune_win32::Win32::System::LibraryLoader::{
 };
 use rune_win32::core::{BOOL, PCWSTR, PWSTR};
 
-pub(crate) type DWRITE_FACTORY_TYPE = i32;
-pub(crate) type DWRITE_FONT_FAMILY_MODEL = i32;
-pub(crate) type DWRITE_FONT_WEIGHT = i32;
-pub(crate) type DWRITE_FONT_STRETCH = i32;
-pub(crate) type DWRITE_FONT_STYLE = i32;
-pub(crate) type DWRITE_FONT_SIMULATIONS = i32;
-pub(crate) type DWRITE_MEASURING_MODE = i32;
-pub(crate) type DWRITE_GRID_FIT_MODE = i32;
-pub(crate) type DWRITE_TEXT_ANTIALIAS_MODE = i32;
-pub(crate) type DWRITE_TEXTURE_TYPE = i32;
-pub(crate) type DWRITE_RENDERING_MODE = i32;
-pub(crate) type DWRITE_READING_DIRECTION = i32;
-pub(crate) type DWRITE_PIXEL_GEOMETRY = i32;
-pub(crate) type DWRITE_FONT_AXIS_TAG = u32;
+pub type DWRITE_FACTORY_TYPE = i32;
+pub type DWRITE_FONT_FAMILY_MODEL = i32;
+pub type DWRITE_FONT_WEIGHT = i32;
+pub type DWRITE_FONT_STRETCH = i32;
+pub type DWRITE_FONT_STYLE = i32;
+pub type DWRITE_FONT_SIMULATIONS = i32;
+pub type DWRITE_MEASURING_MODE = i32;
+pub type DWRITE_GRID_FIT_MODE = i32;
+pub type DWRITE_TEXT_ANTIALIAS_MODE = i32;
+pub type DWRITE_TEXTURE_TYPE = i32;
+pub type DWRITE_RENDERING_MODE = i32;
+pub type DWRITE_READING_DIRECTION = i32;
+pub type DWRITE_PIXEL_GEOMETRY = i32;
+pub type DWRITE_FONT_AXIS_TAG = u32;
 
-pub(crate) const DWRITE_FACTORY_TYPE_SHARED: DWRITE_FACTORY_TYPE = 0;
-pub(crate) const DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC: DWRITE_FONT_FAMILY_MODEL = 0;
-pub(crate) const DWRITE_FONT_WEIGHT_NORMAL: DWRITE_FONT_WEIGHT = 400;
-pub(crate) const DWRITE_FONT_STRETCH_NORMAL: DWRITE_FONT_STRETCH = 5;
-pub(crate) const DWRITE_FONT_STYLE_NORMAL: DWRITE_FONT_STYLE = 0;
-pub(crate) const DWRITE_FONT_STYLE_OBLIQUE: DWRITE_FONT_STYLE = 1;
-pub(crate) const DWRITE_FONT_SIMULATIONS_NONE: DWRITE_FONT_SIMULATIONS = 0;
-pub(crate) const DWRITE_FONT_AXIS_TAG_WEIGHT: DWRITE_FONT_AXIS_TAG = u32::from_le_bytes(*b"wght");
-pub(crate) const DWRITE_MEASURING_MODE_NATURAL: DWRITE_MEASURING_MODE = 0;
-pub(crate) const DWRITE_GRID_FIT_MODE_ENABLED: DWRITE_GRID_FIT_MODE = 2;
-pub(crate) const DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE: DWRITE_TEXT_ANTIALIAS_MODE = 0;
-pub(crate) const DWRITE_TEXTURE_CLEARTYPE_3x1: DWRITE_TEXTURE_TYPE = 1;
-pub(crate) const DWRITE_RENDERING_MODE_NATURAL: DWRITE_RENDERING_MODE = 4;
-pub(crate) const DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC: DWRITE_RENDERING_MODE = 5;
-pub(crate) const DWRITE_READING_DIRECTION_LEFT_TO_RIGHT: DWRITE_READING_DIRECTION = 0;
+pub const DWRITE_FACTORY_TYPE_SHARED: DWRITE_FACTORY_TYPE = 0;
+pub const DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC: DWRITE_FONT_FAMILY_MODEL = 0;
+pub const DWRITE_FONT_WEIGHT_NORMAL: DWRITE_FONT_WEIGHT = 400;
+pub const DWRITE_FONT_STRETCH_NORMAL: DWRITE_FONT_STRETCH = 5;
+pub const DWRITE_FONT_STYLE_NORMAL: DWRITE_FONT_STYLE = 0;
+pub const DWRITE_FONT_STYLE_OBLIQUE: DWRITE_FONT_STYLE = 1;
+pub const DWRITE_FONT_SIMULATIONS_NONE: DWRITE_FONT_SIMULATIONS = 0;
+pub const DWRITE_FONT_AXIS_TAG_WEIGHT: DWRITE_FONT_AXIS_TAG = u32::from_le_bytes(*b"wght");
+pub const DWRITE_MEASURING_MODE_NATURAL: DWRITE_MEASURING_MODE = 0;
+pub const DWRITE_GRID_FIT_MODE_ENABLED: DWRITE_GRID_FIT_MODE = 2;
+pub const DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE: DWRITE_TEXT_ANTIALIAS_MODE = 0;
+pub const DWRITE_TEXTURE_CLEARTYPE_3x1: DWRITE_TEXTURE_TYPE = 1;
+pub const DWRITE_RENDERING_MODE_NATURAL: DWRITE_RENDERING_MODE = 4;
+pub const DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC: DWRITE_RENDERING_MODE = 5;
+pub const DWRITE_READING_DIRECTION_LEFT_TO_RIGHT: DWRITE_READING_DIRECTION = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DWRITE_FONT_AXIS_RANGE {
+pub struct DWRITE_FONT_AXIS_RANGE {
     pub axisTag: DWRITE_FONT_AXIS_TAG,
     pub minValue: f32,
     pub maxValue: f32,
@@ -64,21 +64,21 @@ pub(crate) struct DWRITE_FONT_AXIS_RANGE {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DWRITE_FONT_AXIS_VALUE {
+pub struct DWRITE_FONT_AXIS_VALUE {
     pub axisTag: DWRITE_FONT_AXIS_TAG,
     pub value: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DWRITE_GLYPH_OFFSET {
+pub struct DWRITE_GLYPH_OFFSET {
     pub advanceOffset: f32,
     pub ascenderOffset: f32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(crate) struct DWRITE_GLYPH_RUN {
+pub struct DWRITE_GLYPH_RUN {
     pub fontFace: *mut c_void,
     pub fontEmSize: f32,
     pub glyphCount: u32,
@@ -91,7 +91,7 @@ pub(crate) struct DWRITE_GLYPH_RUN {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub(crate) struct DWRITE_MATRIX {
+pub struct DWRITE_MATRIX {
     pub m11: f32,
     pub m12: f32,
     pub m21: f32,
@@ -102,7 +102,7 @@ pub(crate) struct DWRITE_MATRIX {
 
 macro_rules! com_iface {
     ($name:ident, $vtbl:ident, $iid:expr) => {
-        pub(crate) struct $name;
+        pub struct $name;
         // SAFETY: `$vtbl` is `#[repr(C)]` with `IUnknownVtbl` at byte offset 0 and matches the
         // Windows SDK DirectWrite vtable layout for `$iid` (verified by slot-count assertions).
         unsafe impl ComInterface for $name {
@@ -115,7 +115,7 @@ macro_rules! com_iface {
 // --- Factory chain (IDWriteFactory .. IDWriteFactory6) ---
 
 #[repr(C)]
-pub(crate) struct IDWriteFactoryVtbl {
+pub struct IDWriteFactoryVtbl {
     pub base: IUnknownVtbl,
     pub _slots_3_9: [usize; 7],
     pub CreateRenderingParams: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
@@ -132,14 +132,14 @@ pub(crate) struct IDWriteFactoryVtbl {
 com_iface!(IDWriteFactory, IDWriteFactoryVtbl, 0xb859ee5a_d838_4b5b_a2e8_1adc7d93db48);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory1Vtbl {
+pub struct IDWriteFactory1Vtbl {
     pub base: IDWriteFactoryVtbl,
     pub _slots_24_25: [usize; 2],
 }
 com_iface!(IDWriteFactory1, IDWriteFactory1Vtbl, 0x30572f99_dac6_41db_a16e_0486307e606a);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory2Vtbl {
+pub struct IDWriteFactory2Vtbl {
     pub base: IDWriteFactory1Vtbl,
     pub GetSystemFontFallback: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
     pub _slots_27_29: [usize; 3],
@@ -159,7 +159,7 @@ pub(crate) struct IDWriteFactory2Vtbl {
 com_iface!(IDWriteFactory2, IDWriteFactory2Vtbl, 0x0439fc60_ca44_4994_8dee_3a9af7b732ec);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory3Vtbl {
+pub struct IDWriteFactory3Vtbl {
     pub base: IDWriteFactory2Vtbl,
     pub _slots_31_37: [usize; 7],
     pub GetSystemFontCollection:
@@ -169,14 +169,14 @@ pub(crate) struct IDWriteFactory3Vtbl {
 com_iface!(IDWriteFactory3, IDWriteFactory3Vtbl, 0x9a1b41c3_d3bb_466a_87fc_fe67556a3b65);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory4Vtbl {
+pub struct IDWriteFactory4Vtbl {
     pub base: IDWriteFactory3Vtbl,
     pub _slots_40_42: [usize; 3],
 }
 com_iface!(IDWriteFactory4, IDWriteFactory4Vtbl, 0x4b0b5bd3_0797_4549_8ac5_fe915cc53856);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory5Vtbl {
+pub struct IDWriteFactory5Vtbl {
     pub base: IDWriteFactory4Vtbl,
     pub _create_font_set_builder5: usize,
     pub CreateInMemoryFontFileLoader:
@@ -186,7 +186,7 @@ pub(crate) struct IDWriteFactory5Vtbl {
 com_iface!(IDWriteFactory5, IDWriteFactory5Vtbl, 0x958db99a_be2a_4f09_af7d_65189803d1d3);
 
 #[repr(C)]
-pub(crate) struct IDWriteFactory6Vtbl {
+pub struct IDWriteFactory6Vtbl {
     pub base: IDWriteFactory5Vtbl,
     pub _create_font_face_reference6: usize,
     pub CreateFontResource:
@@ -205,7 +205,7 @@ com_iface!(IDWriteFactory6, IDWriteFactory6Vtbl, 0xf3744d80_21f7_42eb_b35d_995bc
 // --- Rendering params ---
 
 #[repr(C)]
-pub(crate) struct IDWriteRenderingParamsVtbl {
+pub struct IDWriteRenderingParamsVtbl {
     pub base: IUnknownVtbl,
     pub _slots_3_5: [usize; 3],
     pub GetPixelGeometry: unsafe extern "system" fn(*mut c_void) -> DWRITE_PIXEL_GEOMETRY,
@@ -216,7 +216,7 @@ com_iface!(IDWriteRenderingParams, IDWriteRenderingParamsVtbl, 0x2f0da53a_2add_4
 // --- Font collections, lists, families ---
 
 #[repr(C)]
-pub(crate) struct IDWriteFontCollectionVtbl {
+pub struct IDWriteFontCollectionVtbl {
     pub base: IUnknownVtbl,
     pub GetFontFamilyCount: unsafe extern "system" fn(*mut c_void) -> u32,
     pub _get_font_family: usize,
@@ -227,7 +227,7 @@ pub(crate) struct IDWriteFontCollectionVtbl {
 com_iface!(IDWriteFontCollection, IDWriteFontCollectionVtbl, 0xa84cee02_3eea_4eee_a827_87c1a02a0fcc);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontCollection1Vtbl {
+pub struct IDWriteFontCollection1Vtbl {
     pub base: IDWriteFontCollectionVtbl,
     pub _get_font_set: usize,
     pub GetFontFamily: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
@@ -235,14 +235,14 @@ pub(crate) struct IDWriteFontCollection1Vtbl {
 com_iface!(IDWriteFontCollection1, IDWriteFontCollection1Vtbl, 0x53585141_d9f8_4095_8321_d73cf6bd116c);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontCollection2Vtbl {
+pub struct IDWriteFontCollection2Vtbl {
     pub base: IDWriteFontCollection1Vtbl,
     pub _slots_9_12: [usize; 4],
 }
 com_iface!(IDWriteFontCollection2, IDWriteFontCollection2Vtbl, 0x514039c6_4617_4064_bf8b_92ea83e506e0);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontListVtbl {
+pub struct IDWriteFontListVtbl {
     pub base: IUnknownVtbl,
     pub _get_font_collection: usize,
     pub GetFontCount: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -251,7 +251,7 @@ pub(crate) struct IDWriteFontListVtbl {
 com_iface!(IDWriteFontList, IDWriteFontListVtbl, 0x1a0d8438_1d97_4ec1_aef9_a2fb86ed6acb);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFamilyVtbl {
+pub struct IDWriteFontFamilyVtbl {
     pub base: IDWriteFontListVtbl,
     pub GetFamilyNames: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
     pub GetFirstMatchingFont: unsafe extern "system" fn(
@@ -266,7 +266,7 @@ pub(crate) struct IDWriteFontFamilyVtbl {
 com_iface!(IDWriteFontFamily, IDWriteFontFamilyVtbl, 0xda20d8ef_812a_4c43_9802_62ec4abd7add);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFamily1Vtbl {
+pub struct IDWriteFontFamily1Vtbl {
     pub base: IDWriteFontFamilyVtbl,
     pub _get_font_locality: usize,
     pub GetFont: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
@@ -276,7 +276,7 @@ pub(crate) struct IDWriteFontFamily1Vtbl {
 com_iface!(IDWriteFontFamily1, IDWriteFontFamily1Vtbl, 0xda20d8ef_812a_4c43_9802_62ec4abd7adf);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFamily2Vtbl {
+pub struct IDWriteFontFamily2Vtbl {
     pub base: IDWriteFontFamily1Vtbl,
     pub _get_matching_fonts2: usize,
     pub GetFontSet: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
@@ -286,7 +286,7 @@ com_iface!(IDWriteFontFamily2, IDWriteFontFamily2Vtbl, 0x3ed49e77_a398_4261_b9cf
 // --- Font, face, file, loaders, resource ---
 
 #[repr(C)]
-pub(crate) struct IDWriteFontVtbl {
+pub struct IDWriteFontVtbl {
     pub base: IUnknownVtbl,
     pub GetFontFamily: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
     pub GetWeight: unsafe extern "system" fn(*mut c_void) -> DWRITE_FONT_WEIGHT,
@@ -299,7 +299,7 @@ pub(crate) struct IDWriteFontVtbl {
 com_iface!(IDWriteFont, IDWriteFontVtbl, 0xacd16696_8c14_4f5d_877e_fe3fc1d32737);
 
 #[repr(C)]
-pub(crate) struct IDWriteFont1Vtbl {
+pub struct IDWriteFont1Vtbl {
     pub base: IDWriteFontVtbl,
     pub _slots_14_16: [usize; 3],
     pub IsMonospacedFont: unsafe extern "system" fn(*mut c_void) -> BOOL,
@@ -307,14 +307,14 @@ pub(crate) struct IDWriteFont1Vtbl {
 com_iface!(IDWriteFont1, IDWriteFont1Vtbl, 0xacd16696_8c14_4f5d_877e_fe3fc1d32738);
 
 #[repr(C)]
-pub(crate) struct IDWriteFont2Vtbl {
+pub struct IDWriteFont2Vtbl {
     pub base: IDWriteFont1Vtbl,
     pub _is_color_font: usize,
 }
 com_iface!(IDWriteFont2, IDWriteFont2Vtbl, 0x29748ed6_8c9c_4a6a_be0b_d912e8538944);
 
 #[repr(C)]
-pub(crate) struct IDWriteFont3Vtbl {
+pub struct IDWriteFont3Vtbl {
     pub base: IDWriteFont2Vtbl,
     pub _slots_19_20: [usize; 2],
     pub GetFontFaceReference: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
@@ -324,14 +324,14 @@ pub(crate) struct IDWriteFont3Vtbl {
 com_iface!(IDWriteFont3, IDWriteFont3Vtbl, 0x29748ed6_8c9c_4a6a_be0b_d912e8538944);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFaceVtbl {
+pub struct IDWriteFontFaceVtbl {
     pub base: IUnknownVtbl,
     pub _slots_3_17: [usize; 15],
 }
 com_iface!(IDWriteFontFace, IDWriteFontFaceVtbl, 0x5f49804d_7024_4d43_bfa9_d25984f53849);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFaceReferenceVtbl {
+pub struct IDWriteFontFaceReferenceVtbl {
     pub base: IUnknownVtbl,
     pub _slots_3_5: [usize; 3],
     pub GetFontFaceIndex: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -346,7 +346,7 @@ com_iface!(
 );
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFileVtbl {
+pub struct IDWriteFontFileVtbl {
     pub base: IUnknownVtbl,
     pub GetReferenceKey:
         unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut u32) -> HResult,
@@ -356,14 +356,14 @@ pub(crate) struct IDWriteFontFileVtbl {
 com_iface!(IDWriteFontFile, IDWriteFontFileVtbl, 0x739d886a_cef5_47dc_8769_1a8b41bebbb0);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFileLoaderVtbl {
+pub struct IDWriteFontFileLoaderVtbl {
     pub base: IUnknownVtbl,
     pub _create_stream_from_key: usize,
 }
 com_iface!(IDWriteFontFileLoader, IDWriteFontFileLoaderVtbl, 0x727cad4e_d6af_4c9e_8a08_d695b11caa49);
 
 #[repr(C)]
-pub(crate) struct IDWriteLocalFontFileLoaderVtbl {
+pub struct IDWriteLocalFontFileLoaderVtbl {
     pub base: IDWriteFontFileLoaderVtbl,
     pub GetFilePathLengthFromKey:
         unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32) -> HResult,
@@ -378,7 +378,7 @@ com_iface!(
 );
 
 #[repr(C)]
-pub(crate) struct IDWriteInMemoryFontFileLoaderVtbl {
+pub struct IDWriteInMemoryFontFileLoaderVtbl {
     pub base: IDWriteFontFileLoaderVtbl,
     pub CreateInMemoryFontFileReference: unsafe extern "system" fn(
         *mut c_void,
@@ -397,7 +397,7 @@ com_iface!(
 );
 
 #[repr(C)]
-pub(crate) struct IDWriteFontResourceVtbl {
+pub struct IDWriteFontResourceVtbl {
     pub base: IUnknownVtbl,
     pub _slots_3_12: [usize; 10],
     pub CreateFontFace: unsafe extern "system" fn(
@@ -414,7 +414,7 @@ com_iface!(IDWriteFontResource, IDWriteFontResourceVtbl, 0x1f803a76_6871_48e8_98
 // --- Font sets, strings, fallback, analysis, glyph run analysis ---
 
 #[repr(C)]
-pub(crate) struct IDWriteFontSetVtbl {
+pub struct IDWriteFontSetVtbl {
     pub base: IUnknownVtbl,
     pub GetFontCount: unsafe extern "system" fn(*mut c_void) -> u32,
     pub _slots_4_12: [usize; 9],
@@ -422,7 +422,7 @@ pub(crate) struct IDWriteFontSetVtbl {
 com_iface!(IDWriteFontSet, IDWriteFontSetVtbl, 0x53585141_d9f8_4095_8321_d73cf6bd116b);
 
 #[repr(C)]
-pub(crate) struct IDWriteFontSet1Vtbl {
+pub struct IDWriteFontSet1Vtbl {
     pub base: IDWriteFontSetVtbl,
     pub _slots_13_19: [usize; 7],
     /// Slot 20: per-face overload `(this, font_index, ranges, max, actual)` (MSVC reverse order).
@@ -438,7 +438,7 @@ pub(crate) struct IDWriteFontSet1Vtbl {
 com_iface!(IDWriteFontSet1, IDWriteFontSet1Vtbl, 0x7e9fda85_6c92_4053_bc47_7ae3530db4d3);
 
 #[repr(C)]
-pub(crate) struct IDWriteLocalizedStringsVtbl {
+pub struct IDWriteLocalizedStringsVtbl {
     pub base: IUnknownVtbl,
     pub GetCount: unsafe extern "system" fn(*mut c_void) -> u32,
     pub FindLocaleName:
@@ -454,7 +454,7 @@ com_iface!(
 );
 
 #[repr(C)]
-pub(crate) struct IDWriteFontFallbackVtbl {
+pub struct IDWriteFontFallbackVtbl {
     pub base: IUnknownVtbl,
     pub MapCharacters: unsafe extern "system" fn(
         *mut c_void,
@@ -474,7 +474,7 @@ pub(crate) struct IDWriteFontFallbackVtbl {
 com_iface!(IDWriteFontFallback, IDWriteFontFallbackVtbl, 0xefa008f9_f7a1_48bf_b05c_f224713cc0ff);
 
 #[repr(C)]
-pub(crate) struct IDWriteTextAnalysisSourceVtbl {
+pub struct IDWriteTextAnalysisSourceVtbl {
     pub base: IUnknownVtbl,
     pub GetTextAtPosition:
         unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16, *mut u32) -> HResult,
@@ -494,7 +494,7 @@ com_iface!(
 );
 
 #[repr(C)]
-pub(crate) struct IDWriteGlyphRunAnalysisVtbl {
+pub struct IDWriteGlyphRunAnalysisVtbl {
     pub base: IUnknownVtbl,
     pub GetAlphaTextureBounds:
         unsafe extern "system" fn(*mut c_void, DWRITE_TEXTURE_TYPE, *mut RECT) -> HResult,
@@ -575,9 +575,7 @@ fn dwrite_create_factory_fn() -> Option<DWriteCreateFactoryFn> {
 }
 
 /// Calls `DWriteCreateFactory` from System32's `dwrite.dll` for interface `I`.
-pub(crate) fn create_factory<I: ComInterface>(
-    factory_type: DWRITE_FACTORY_TYPE,
-) -> Option<ComPtr<I>> {
+pub fn create_factory<I: ComInterface>(factory_type: DWRITE_FACTORY_TYPE) -> Option<ComPtr<I>> {
     let f = dwrite_create_factory_fn()?;
     let mut out = ptr::null_mut();
     // SAFETY: `I::IID` and `out` are valid pointers; `DWriteCreateFactory` writes an owned ref.
@@ -590,6 +588,6 @@ pub(crate) fn create_factory<I: ComInterface>(
 }
 
 /// Encodes a Rust `&str` into a NUL-terminated UTF-16 buffer for DirectWrite calls.
-pub(crate) fn to_wide(s: &str) -> Vec<u16> {
+pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
 }

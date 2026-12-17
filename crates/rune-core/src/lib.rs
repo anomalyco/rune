@@ -86,6 +86,7 @@ pub mod runtime_pods;
 pub mod selector;
 pub mod shape;
 pub mod sort;
+pub mod svg_sanitize;
 pub mod sync;
 pub mod system_prefs;
 pub mod task;
@@ -116,6 +117,9 @@ pub use color::oklcha;
 pub use color::oklcha_mapped;
 pub use color::oklcha_wide;
 pub use color_matrix::ColorMatrix;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use com::dwrite as dwrite_com;
 pub use diagnostic::{Diagnostic, DiagnosticCode, DiagnosticGuard, DiagnosticSeverity, DiagnosticSubsystem, MAX_DIAGNOSTIC_MESSAGE_BYTES, clear_diagnostic_hook, on_diagnostic, tap_diagnostics};
 pub use fx::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};

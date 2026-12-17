@@ -201,7 +201,7 @@ mod svg {
         )
     ))]
     pub(crate) mod header;
-    pub(crate) mod sanitize;
+    pub use rune_core::svg_sanitize as sanitize;
 
     /// Options for rasterizing an SVG or SVGZ document with [`crate::svg_rgba_with_options`].
     #[derive(Clone, Debug)]

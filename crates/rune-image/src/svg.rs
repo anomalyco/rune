@@ -23,9 +23,9 @@ use rune_svg::DecodedRaster;
 ))]
 pub(crate) mod header;
 mod options;
-pub(crate) mod sanitize;
 
 pub use options::SvgRasterOptions;
+pub use rune_core::svg_sanitize as sanitize;
 
 use crate::{Decoded, ImageError, ImageLimits, header as raster_header};
 

@@ -704,5 +704,4 @@ fn classify_tag(name: &str) -> SanitizeResult<TagKind> {
 }
 
 #[cfg(test)]
-#[path = "sanitize_tests.rs"]
 mod tests;
