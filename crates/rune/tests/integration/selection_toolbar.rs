@@ -264,19 +264,19 @@ fn w(word: &str) -> String {
 
 #[test]
 fn marker_anchor_walks_through_roleless_wrappers_to_enclosing_list() {
-    let style = TextStyle::new(14.0, 400.0).lh(20.0);
-    let checkbox_row = |li_key: &'static str, mk_key: &'static str, label: &'static str| {
-        rune::row()
-            .key(li_key)
-            .role("checkbox")
-            .w_full()
-            .h(20.0)
-            .child(rune::el().key(mk_key).size(16.0, 16.0).a11y_hidden())
-            .child(text(label.to_owned()).font(style).shrink().selectable(true))
-    };
     let mut rt = Runtime::new(
         (),
-        move |_: &(), _| {
+        |_: &(), _| {
+            let style = TextStyle::new(14.0, 400.0).lh(20.0);
+            let checkbox_row = |li_key: &'static str, mk_key: &'static str, label: &'static str| {
+                rune::row()
+                    .key(li_key)
+                    .role("checkbox")
+                    .w_full()
+                    .h(20.0)
+                    .child(rune::el().key(mk_key).size(16.0, 16.0).a11y_hidden())
+                    .child(text(label.to_owned()).font(style).shrink().selectable(true))
+            };
             col()
                 .w(240.0)
                 .gap(8.0)
