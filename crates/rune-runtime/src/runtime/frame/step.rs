@@ -188,7 +188,7 @@ impl RuntimeCore {
             ended,
             &mut self.pointer.drags_open,
         );
-        let mut queue = self.hold_files(queue, ran || self.commit.dirty);
+        let mut queue = self.hold_files(queue, ran || self.commit.dirty || self.scroll_tell_pending());
         // Something besides a checked live-only event wants this frame's commit, so a change
         // it makes isn't the live-only handler's.
         #[cfg(debug_assertions)]
@@ -297,7 +297,8 @@ impl RuntimeCore {
         let settling = self.commit.is_settling();
         let has_scroll_request = tx.scroll_asked() || self.edit.caret_follow;
         let retained_dirty = self.commit.retained.prune_and_has_live();
-        let shifted = !(self.commit.dirty || self.commit.relayout || settling)
+        let scroll_tell_deferred = self.scroll_tell_pending();
+        let shifted = !(self.commit.dirty || scroll_tell_deferred || self.commit.relayout || settling)
             && self.virtual_window_changed();
         // When a scroll request is about to move viewports and nothing else needs a commit,
         // wait for the request so we remount once at the new offset instead of filling the old one.
@@ -311,7 +312,6 @@ impl RuntimeCore {
         if ran_shared {
             app.notify_state_changed();
         }
-        let scroll_tell_deferred = self.scroll.tell_followups & super::motion::SCROLL_TELL_PENDING != 0;
         self.scroll.tell_followups &= !super::motion::SCROLL_TELL_PENDING;
         let besides = self.commit.dirty
             || self.commit.relayout
@@ -319,16 +319,15 @@ impl RuntimeCore {
             || retained_dirty
             || (shifted && !defer_shift);
         let other = ran || besides;
-        let non_scroll_tell_other = other && (!scroll_tell_deferred || ran || self.commit.relayout || settling || retained_dirty || (shifted && !defer_shift));
-        if non_scroll_tell_other {
+        if other {
             self.scroll.tell_followups = 0;
         }
         self.count_layout_echo(
-            ran_layout || read_moved || (scroll_tell_deferred && !non_scroll_tell_other),
-            non_scroll_tell_other,
+            ran_layout || read_moved || (scroll_tell_deferred && !other),
+            other,
         );
-        if other || ran_layout || read_moved {
-            if self.commit.relayout && !ran && !self.commit.dirty {
+        if other || ran_layout || read_moved || scroll_tell_deferred {
+            if self.commit.relayout && !ran && !self.commit.dirty && !scroll_tell_deferred {
                 if self.commit.is_viewport_stepped() {
                     tx.window_step = true
                 } else {
@@ -342,16 +341,21 @@ impl RuntimeCore {
                 }
                 commit::PendingSettle::None => {}
             }
-            if scroll_tell_deferred && !non_scroll_tell_other {
+            if scroll_tell_deferred
+                && !other
+                && !tx.asked_motion
+                && tx.motion.is_none()
+                && tx.color_motion.is_none()
+            {
                 tx.commit = tx.commit.instant();
                 tx.preserve_scroll_slack = true;
             }
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(
-                !ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0,
+                !ran && !self.commit.dirty && !scroll_tell_deferred && !ran_layout && !settling && self.commit.commits > 0,
             );
             #[cfg(debug_assertions)]
-            if ran_other || besides || ran_layout || read_moved {
+            if ran_other || besides || ran_layout || read_moved || scroll_tell_deferred {
                 self.frame.clear_live_check();
             }
             let tracing = self.tracing();
@@ -390,7 +394,7 @@ impl RuntimeCore {
             self.commit_for(
                 app,
                 &tx,
-                why | flag(self.commit.dirty, CommitWhy::DIRTY)
+                why | flag(self.commit.dirty || scroll_tell_deferred, CommitWhy::DIRTY)
                     | flag(self.commit.relayout, CommitWhy::RELAYOUT)
                     | flag(settling, CommitWhy::SETTLE)
                     | flag(retained_dirty, CommitWhy::RETAINED)
@@ -602,7 +606,7 @@ impl RuntimeCore {
         );
         let filling = self.virtual_filling();
         let retiring_text = self.text.has_retired_paragraphs();
-        let scroll_tell_pending = self.scroll.tell_followups & super::motion::SCROLL_TELL_PENDING != 0;
+        let scroll_tell_pending = self.scroll_tell_pending();
         if live_animating {
             self.motion.add_anim_sources(AnimSource::LIVE);
         }
