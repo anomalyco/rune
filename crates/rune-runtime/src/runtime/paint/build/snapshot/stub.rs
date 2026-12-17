@@ -32,27 +32,27 @@ impl SnapshotRecorder {
     }
 }
 
-impl paint_state::PaintState {
+impl PaintStateBuildSnapshotStubExt for paint_state::PaintState {
     #[inline(always)]
-    #[doc(hidden)] pub fn is_snapshot(&self) -> bool {
+    fn is_snapshot(&self) -> bool {
         false
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn is_masked_snapshot_pass(&self) -> bool {
+    fn is_masked_snapshot_pass(&self) -> bool {
         false
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn snapshot_reset_pass(&mut self, _n_nodes: usize) {}
+    fn snapshot_reset_pass(&mut self, _n_nodes: usize) {}
 
     #[inline(always)]
     #[allow(dead_code)]
-    #[doc(hidden)] pub fn snapshot_warn(&mut self, _feature: &'static str, _key: Option<&str>) {}
+    fn snapshot_warn(&mut self, _feature: &'static str, _key: Option<&str>) {}
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_push_child_clip(
+    fn snapshot_push_child_clip(
         &mut self,
         _i: usize,
         _key: Option<&str>,
@@ -65,6 +65,15 @@ impl paint_state::PaintState {
         _s: f32,
     ) {
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateBuildSnapshotStubExt {
+    fn is_snapshot(&self) -> bool;
+    fn is_masked_snapshot_pass(&self) -> bool;
+    fn snapshot_reset_pass(&mut self, _n_nodes: usize);
+    fn snapshot_warn(&mut self, _feature: &'static str, _key: Option<&str>);
+    fn snapshot_push_child_clip(&mut self, _i: usize, _key: Option<&str>, _prev_clip: [f32; 4], _next_clip: [f32; 4], _child_round: Option<([f32; 4], [f32; 4])>, _own_fade: [f32; 4], _skip_paint: bool, _effective_opacity: f32, _s: f32);
 }
 
 #[inline(always)]
@@ -107,17 +116,24 @@ impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
         let build_gen0 = self.tree.build_gen;
         let commits0 = self.commit.commits;
         let splices0 = self.commit.retained.stats.splices;
-        let pre_stamp = self.paint.fast.idle_stamp;
-        self.paint.fast.last_idle_quiet_skip = false;
+        let pre_stamp = self.paint.fast.get().and_then(|fast| fast.idle_stamp);
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.last_idle_quiet_skip = false;
+        }
         let animating = self.frame(app, dt);
-        let quiet_skip = self.paint.fast.last_idle_quiet_skip
+        let (last_idle_quiet_skip, cur_stamp) = self
+            .paint
+            .fast
+            .get()
+            .map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
+        let quiet_skip = last_idle_quiet_skip
             && !animating
             && was_built
             && self.tree.build_gen == build_gen0
             && self.commit.commits == commits0
             && self.commit.retained.stats.splices == splices0
             && pre_stamp.is_some()
-            && self.paint.fast.idle_stamp == pre_stamp;
+            && cur_stamp == pre_stamp;
         !quiet_skip
     }
 

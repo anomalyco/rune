@@ -84,7 +84,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
                 None => (sc, r),
             };
             let tk = if cover.is_some() { 1.0 } else { sc };
-            let ratio = self.paint.fast.isolated_scale_ratio.unwrap_or(1.0).max(1e-4);
+            let ratio = self.paint.fast.get().and_then(|fast| fast.isolated_scale_ratio).unwrap_or(1.0).max(1e-4);
             let raster = if cover.is_some() {
                 1.0
             } else {

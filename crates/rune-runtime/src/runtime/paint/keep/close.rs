@@ -9,7 +9,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
     fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
         let node_unquantized_tri = std::mem::take(&mut self.paint.keep.or_insert().node_unquantized_tri);
-        let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
+        let node_unshiftable_shape = self.paint.fast.get_mut().is_some_and(|fast| std::mem::take(&mut fast.node_unshiftable_shape));
         if !self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted { return; }
         debug_assert_eq!(self.paint.keep.or_init().open.last().copied(), Some(i));
         let Some(&open_start) = self.paint.keep.or_init().open_starts.last() else { return; };

@@ -3,6 +3,7 @@
 //! non-clock `element_shaders`), `Slide` + `shape_with_rev` co-splicing with `Rewind` attached,
 //! and quiet-frame `FrameStage::Commit` attribution with mounted `virtual_rows`.
 
+use crate::runtime::paint::PaintSlotExt as _;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -134,7 +135,7 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
     assert!(expected.frame(0.0));
     assert_eq!(fast.state.polls, 1);
     assert!(
-        fast.core().paint.fast.idle_stamp.is_some(),
+        fast.core().paint.fast.or_init().idle_stamp.is_some(),
         "initial frame with animated icon + pulsing caret + shape_with_rev must arm idle_stamp",
     );
     assert_ne!(
@@ -162,12 +163,12 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
             .expect("animated icon + pulsing caret + shape_with_rev must step inside loop_step");
         assert!(!patched.is_empty(), "step {step}: loop_step must patch instances");
         assert!(
-            fast.core().paint.fast.idle_stamp.is_some(),
+            fast.core().paint.fast.or_init().idle_stamp.is_some(),
             "step {step}: loop_step must keep idle_stamp armed",
         );
 
         expected.core_mut().frame.test_clock_mut().unwrap().seek(now);
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         expected.frame(DT_60);
         assert_bit_identical(&fast, &expected, &format!("loop_step {step}"));
     }
@@ -185,7 +186,7 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
     fast.core_mut().frame.test_clock_mut().unwrap().seek(wake_now);
     let anim_fast = fast.frame(DT_60);
     expected.core_mut().frame.test_clock_mut().unwrap().seek(wake_now);
-    expected.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     let anim_exp = expected.frame(DT_60);
     assert!(anim_fast && anim_exp);
     assert_eq!(fast.state.polls, 2, "background poll wake must fire");
@@ -195,7 +196,7 @@ fn loop_step_icon_and_caret_pulse_sync_idle_stamp_so_next_poll_wake_skips_build(
         "post-loop_step poll wake must skip full build()",
     );
     assert_eq!(
-        fast.core().paint.fast.quiet_loop_patches,
+        fast.core().paint.fast.or_init().quiet_loop_patches,
         1,
         "post-loop_step poll wake must hit quiet in-place loop patch",
     );
@@ -303,18 +304,18 @@ fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blu
     assert!(!rt.core().element_shaders().is_empty(), "expected static non-clock shader");
     assert!(!rt.core().paint.shader_clocks_active());
     assert!(
-        rt.core().paint.fast.idle_stamp.is_some(),
+        rt.core().paint.fast.or_init().idle_stamp.is_some(),
         "stationary compositor layers must allow idle_stamp recording",
     );
 
     let build0 = rt.core().tree.build_gen;
     let paint0 = rt.core().paint_count();
     assert!(!rt.frame(DT_60));
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(!reference.frame(DT_60));
     assert_eq!(rt.core().tree.build_gen, build0, "static layers must skip full build()");
     assert_eq!(rt.core().paint_count(), paint0);
-    assert_eq!(rt.core().paint.fast.idle_build_skips, 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, 1);
     assert_bit_identical(&rt, &reference, "static compositor layers idle skip");
     assert_eq!(rt.core().layer_masks(), reference.core().layer_masks());
     assert_eq!(rt.core().layer_drop_shadows(), reference.core().layer_drop_shadows());
@@ -338,24 +339,24 @@ fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blu
     assert!(clocked.frame(0.0));
     assert!(clocked.core().paint.shader_clocks_active());
     assert!(
-        clocked.core().paint.fast.idle_stamp.is_none(),
+        clocked.core().paint.fast.or_init().idle_stamp.is_none(),
         "clocked shader must never arm idle_stamp",
     );
     let clock_build0 = clocked.core().tree.build_gen;
     assert!(clocked.frame(DT_60));
-    assert_eq!(clocked.core().paint.fast.idle_build_skips, 0);
+    assert_eq!(clocked.core().paint.fast.or_init().idle_build_skips, 0);
     assert!(clocked.core().tree.build_gen > clock_build0);
 
     for (label, mode) in [("live-uniform", Mode::LiveShader), ("texture-backed", Mode::TextureShader)] {
         let mut dyn_sh = make(mode);
         assert!(!dyn_sh.frame(0.0));
         assert!(
-            dyn_sh.core().paint.fast.idle_stamp.is_none(),
+            dyn_sh.core().paint.fast.or_init().idle_stamp.is_none(),
             "{label} shader must fail closed and never arm idle_stamp",
         );
         let dyn_build0 = dyn_sh.core().tree.build_gen;
         assert!(!dyn_sh.frame(DT_60));
-        assert_eq!(dyn_sh.core().paint.fast.idle_build_skips, 0, "{label} shader");
+        assert_eq!(dyn_sh.core().paint.fast.or_init().idle_build_skips, 0, "{label} shader");
         assert!(dyn_sh.core().tree.build_gen > dyn_build0, "{label} shader");
     }
 
@@ -364,12 +365,12 @@ fn static_compositor_layers_allow_idle_skip_while_dynamic_shaders_and_motion_blu
     assert!(!mb.frame(0.0));
     assert!(!mb.core().layer_motion_blurs().is_empty());
     assert!(
-        mb.core().paint.fast.idle_stamp.is_none(),
+        mb.core().paint.fast.or_init().idle_stamp.is_none(),
         "layer_motion_blurs must fail closed and never arm idle_stamp",
     );
     let mb_build0 = mb.core().tree.build_gen;
     assert!(!mb.frame(DT_60));
-    assert_eq!(mb.core().paint.fast.idle_build_skips, 0);
+    assert_eq!(mb.core().paint.fast.or_init().idle_build_skips, 0);
     assert!(mb.core().tree.build_gen > mb_build0);
 }
 
@@ -456,7 +457,7 @@ fn quiet_loop_cosplices_dirty_shape_with_rev_and_slide_loop_with_rewind_attached
     assert!(expected.frame(0.0));
     assert_eq!(fast.core().motion.anim_sources(), AnimSource::LOOP);
     assert!(
-        fast.core().paint.fast.idle_stamp.is_some(),
+        fast.core().paint.fast.or_init().idle_stamp.is_some(),
         "active Slide loop must arm idle_stamp right on initial build",
     );
     assert_bit_identical(&fast, &expected, "initial slide+shape+rewind build");
@@ -465,7 +466,7 @@ fn quiet_loop_cosplices_dirty_shape_with_rev_and_slide_loop_with_rewind_attached
     for step in 1..=6u64 {
         rev_fast.set(step);
         rev_exp.set(step);
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         let anim_fast = fast.frame(DT_60);
         let anim_exp = expected.frame(DT_60);
         assert!(anim_fast && anim_exp, "step {step}: slide loop stays animating");
@@ -474,7 +475,7 @@ fn quiet_loop_cosplices_dirty_shape_with_rev_and_slide_loop_with_rewind_attached
             build0,
             "step {step}: dirty shape_with_rev + Slide loop with Rewind must skip full build()",
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, step);
         assert!(!fast.core().has_dirty_versioned_shape());
         assert_bit_identical(&fast, &expected, &format!("slide+shape+rewind step {step}"));
     }

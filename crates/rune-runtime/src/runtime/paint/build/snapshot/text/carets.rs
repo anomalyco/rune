@@ -94,7 +94,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
         if !spec.cold.highlights.iter().any(crate::text::TextHighlight::is_caret) {
             return;
         }
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else {
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else {
             return;
         };
         let flow = laid.view();
@@ -165,7 +165,7 @@ impl PaintBuildSnapshotTextCaretsCoreExt for RuntimeCore {
             CaretKind::Browse
         };
         let cc = scale_color_alpha(c, o * blink_alpha);
-        if cc.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if cc.a > 0.0005 && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             let mut emit = |caret: SnapshotCaret, kind: CaretKind| {
                 if Self::caret_rect_in_clip(caret.rect, clip) {
                     rec.push(PaintCommand::Caret {

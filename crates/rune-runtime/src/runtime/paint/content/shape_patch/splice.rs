@@ -115,7 +115,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
 
     fn splice_versioned_leaves(&mut self, pass: SplicePass) -> bool {
         let retained_active = self.paint.has_active_retained_layers();
-        let has_loops = self.paint.fast.had_painted_loop || self.paint.animated_icons_shown();
+        let has_loops = self.paint.fast.get().is_some_and(|fast| fast.had_painted_loop) || self.paint.animated_icons_shown();
         if !self.quiet_splice_frame_preconditions() {
             return false;
         }
@@ -143,7 +143,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
         let inst_len = self.instances.len();
-        let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
+        let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
         scratch.clear();
         let mut patches: Vec<PreparedSplice> =
             Vec::with_capacity(self.tree.versioned_shape_nodes.len());
@@ -171,7 +171,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             };
-            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else {
+            let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else {
                 ok = false;
                 break;
             };
@@ -299,7 +299,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     .get(base_end)
                     .is_some_and(|q| q.params[1] == KIND_LAYER_END);
             if new_len != old_len {
-                let out_of_preorder = self.paint.fast.last_build_tree_order
+                let out_of_preorder = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order)
                     || self.tree.has_raise
                     || self.paint.has_lifted_anchors();
                 if !self.is_unlifted_shape_leaf(i)
@@ -400,7 +400,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
 
         if !ok {
             scratch.clear();
-            self.paint.fast.splice_scratch = scratch;
+            if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
             return false;
         }
 
@@ -497,7 +497,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     }
                     self.paint
                         .shift_selection_rect_indices_signed(p.abs_end, delta);
-                    if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                    if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                         slot.rel_inst[1] = shift_u32(slot.rel_inst[1], delta);
                     }
                     {
@@ -547,11 +547,12 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         self.track_marks.then_some(p.mark),
                     );
                 }
-                if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                     slot.had_overlaps = p.new_overlaps;
                 }
                 self.paint
                     .fast
+                    .or_insert()
                     .record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
@@ -585,6 +586,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             } else {
                 self.paint
                     .fast
+                    .or_insert()
                     .record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
@@ -617,7 +619,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             }
         }
         if any_active {
-            self.paint.fast.clear_idle_stamp();
+            if let Some(fast) = self.paint.fast.get_mut() { fast.clear_idle_stamp(); }
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
@@ -640,10 +642,10 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;
         }
         scratch.clear();
-        self.paint.fast.splice_scratch = scratch;
+        if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.paint.fast.last_repaint_spliced = true;
+            self.paint.fast.or_insert().last_repaint_spliced = true;
         }
         true
     }

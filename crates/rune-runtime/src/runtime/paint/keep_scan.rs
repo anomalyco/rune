@@ -692,17 +692,17 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 }
 
 /// Releases excess scratch and cache capacity on `PaintState` when a window or overlay rests.
-impl state::PaintState {
+impl PaintStateKeepScanExt for state::PaintState {
     #[inline]
-    #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool {
+    fn idle_paint_state_ready(&self) -> bool {
         self.keep.get().is_none_or(|keep| keep.moved.is_empty())
             && self.idle_paint_state_ready_ignoring_moved()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
         (self.keep.get().is_none_or(|keep| !keep.off_once)
-            || (self.fast.headless_step && self.fast.headless_geom_only))
+            || self.fast.get().is_some_and(|fast| fast.headless_step && fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self
@@ -714,7 +714,7 @@ impl state::PaintState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn material_flags_bits(&self) -> u8 {
+    fn material_flags_bits(&self) -> u8 {
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material"))))]
@@ -728,33 +728,33 @@ impl state::PaintState {
 
     /// Whether the next paint has been forced fresh via `PaintKeep::off_once`.
     #[inline]
-    #[doc(hidden)] pub fn keep_off_once(&self) -> bool {
+    fn keep_off_once(&self) -> bool {
         self.keep.get().is_some_and(|keep| keep.off_once)
     }
 
     /// Advances `PaintKeep::frame` without clearing `drawn_rect_wrote`, preserving
     /// `layout_settle_pending()` across same-frame Hold -> Live fallback repaints.
     #[inline]
-    #[doc(hidden)] pub fn advance_keep_frame(&mut self) {
+    fn advance_keep_frame(&mut self) {
         self.keep.or_insert().frame += 1;
     }
 
     #[inline]
-    #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) {
+    fn record_idle_skip_hits(&mut self, node_count: usize) {
         let keep = self.keep.or_insert();
         keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
         keep.frame_misses = 0;
     }
 
-    #[inline] #[doc(hidden)] pub fn clear_web_images(&mut self) { self.web_images.clear(); }
-    #[inline] #[doc(hidden)] pub fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) { self.web_images.push(draw); }
-    #[inline] #[doc(hidden)] pub fn web_images(&self) -> &[crate::web_image::WebImageDraw] { &self.web_images }
-    #[inline] #[doc(hidden)] pub fn clear_native_views(&mut self) { self.native_views.clear(); }
-    #[inline] #[doc(hidden)] pub fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
-    #[inline] #[doc(hidden)] pub fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
-    #[inline] #[doc(hidden)] pub fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
+    #[inline] fn clear_web_images(&mut self) { self.web_images.clear(); }
+    #[inline] fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) { self.web_images.push(draw); }
+    #[inline] fn web_images(&self) -> &[crate::web_image::WebImageDraw] { &self.web_images }
+    #[inline] fn clear_native_views(&mut self) { self.native_views.clear(); }
+    #[inline] fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) { self.native_views.push(draw); }
+    #[inline] fn native_views(&self) -> &[crate::native_view::NativeViewDraw] { &self.native_views }
+    #[inline] fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw] { &mut self.native_views }
 
-    #[doc(hidden)] pub fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self.unresolved_anchor_warnings.iter().any(|(p, k)| p == path && k == key) {
             return false;
         }
@@ -765,9 +765,29 @@ impl state::PaintState {
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
+    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw) {
         self.element_shaders.push(draw);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateKeepScanExt {
+    fn idle_paint_state_ready(&self) -> bool;
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool;
+    fn material_flags_bits(&self) -> u8;
+    fn keep_off_once(&self) -> bool;
+    fn advance_keep_frame(&mut self);
+    fn record_idle_skip_hits(&mut self, node_count: usize);
+    fn clear_web_images(&mut self);
+    fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw);
+    fn web_images(&self) -> &[crate::web_image::WebImageDraw];
+    fn clear_native_views(&mut self);
+    fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw);
+    fn native_views(&self) -> &[crate::native_view::NativeViewDraw];
+    fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw];
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool;
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn push_element_shader_for_test(&mut self, draw: crate::render::ElementShaderDraw);
 }
 
 #[path = "build/upload_prefix.rs"]

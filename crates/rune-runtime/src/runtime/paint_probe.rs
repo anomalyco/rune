@@ -29,26 +29,23 @@ impl crate::runtime::paint::state::PaintEngineSlot for PixelProbesSlot {
     }
 }
 
-impl crate::runtime::paint::state::PaintState {
+impl PaintStateProbeExt for crate::runtime::paint::state::PaintState {
     #[inline]
-    #[doc(hidden)]
-    pub fn pixel_probes(&self) -> Option<&Vec<Option<PixelProbe>>> {
+    fn pixel_probes(&self) -> Option<&Vec<Option<PixelProbe>>> {
         self.pixel_probes_slot()
             .and_then(|slot| slot.as_any().downcast_ref::<PixelProbesSlot>())
             .map(|slot| &slot.0)
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn pixel_probes_mut(&mut self) -> Option<&mut Vec<Option<PixelProbe>>> {
+    fn pixel_probes_mut(&mut self) -> Option<&mut Vec<Option<PixelProbe>>> {
         self.pixel_probes_slot_mut()
             .and_then(|slot| slot.as_any_mut().downcast_mut::<PixelProbesSlot>())
             .map(|slot| &mut slot.0)
     }
 
     #[inline]
-    #[doc(hidden)]
-    pub fn pixel_probes_or_insert(&mut self) -> &mut Vec<Option<PixelProbe>> {
+    fn pixel_probes_or_insert(&mut self) -> &mut Vec<Option<PixelProbe>> {
         &mut self
             .pixel_probes_slot_or_insert_with(|| {
                 Box::<PixelProbesSlot>::default()
@@ -59,6 +56,13 @@ impl crate::runtime::paint::state::PaintState {
             .expect("PaintState::pixel_probes slot must hold PixelProbesSlot")
             .0
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateProbeExt {
+    fn pixel_probes(&self) -> Option<&Vec<Option<PixelProbe>>>;
+    fn pixel_probes_mut(&mut self) -> Option<&mut Vec<Option<PixelProbe>>>;
+    fn pixel_probes_or_insert(&mut self) -> &mut Vec<Option<PixelProbe>>;
 }
 
 impl PaintProbeCoreExt for RuntimeCore {

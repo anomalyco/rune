@@ -206,7 +206,7 @@ impl PaintBuildSnapshotTextRedactedCoreExt for RuntimeCore {
         let identity = |_: usize, c: Option<Color>| c;
         let no_deco = |_: usize, _: bool| RunDeco::default();
         let no_link = |_: usize| None;
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             emit_layout_runs(
                 rec,
                 &masked.layout,

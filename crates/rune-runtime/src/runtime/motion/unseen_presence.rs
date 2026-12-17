@@ -347,7 +347,7 @@ impl RuntimeCore {
             self.commit.sync_virtuals_gauge();
         }
         if !land.is_empty() {
-            self.paint.fast.last_build_landed_entrance = true;
+            self.paint.fast.or_insert().last_build_landed_entrance = true;
             let tracing = self.tracing();
             for id in land {
                 if tracing {

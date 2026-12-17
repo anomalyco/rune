@@ -57,17 +57,17 @@ fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool 
     false
 }
 
-impl state::PaintState {
+impl PaintStateKeepStubRuntimeExt for state::PaintState {
     #[inline]
-    #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool {
+    fn idle_paint_state_ready(&self) -> bool {
         self.keep.get().is_none_or(|keep| keep.moved.is_empty())
             && self.idle_paint_state_ready_ignoring_moved()
     }
 
     #[inline]
-    #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool {
         (self.keep.get().is_none_or(|keep| !keep.off_once)
-            || (self.fast.headless_step && self.fast.headless_geom_only))
+            || self.fast.get().is_some_and(|fast| fast.headless_step && fast.headless_geom_only))
             && self.paint_rank.is_none()
             && self.layer_motion_blurs.is_empty()
             && self
@@ -79,7 +79,7 @@ impl state::PaintState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn material_flags_bits(&self) -> u8 {
+    fn material_flags_bits(&self) -> u8 {
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let acrylic = (self.windows_acrylic_materials as u8) << 2;
         #[cfg(not(all(target_os = "windows", feature = "windows-system-material")))]
@@ -92,52 +92,52 @@ impl state::PaintState {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn keep_off_once(&self) -> bool {
+    fn keep_off_once(&self) -> bool {
         self.keep.get().is_some_and(|keep| keep.off_once)
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn advance_keep_frame(&mut self) {
+    fn advance_keep_frame(&mut self) {
         self.keep.or_insert().frame += 1;
     }
     #[inline]
-    #[doc(hidden)] pub fn record_idle_skip_hits(&mut self, node_count: usize) {
+    fn record_idle_skip_hits(&mut self, node_count: usize) {
         let keep = self.keep.or_insert();
         keep.frame_hits = node_count.min(u32::MAX as usize) as u32;
         keep.frame_misses = 0;
     }
 
     #[inline]
-    #[doc(hidden)] pub fn clear_web_images(&mut self) {
+    fn clear_web_images(&mut self) {
         self.web_images.clear();
     }
     #[inline]
-    #[doc(hidden)] pub fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
+    fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw) {
         self.web_images.push(draw);
     }
     #[inline]
-    #[doc(hidden)] pub fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
+    fn web_images(&self) -> &[crate::web_image::WebImageDraw] {
         &self.web_images
     }
     #[inline]
-    #[doc(hidden)] pub fn clear_native_views(&mut self) {
+    fn clear_native_views(&mut self) {
         self.native_views.clear();
     }
     #[inline]
-    #[doc(hidden)] pub fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) {
+    fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw) {
         self.native_views.push(draw);
     }
     #[inline]
-    #[doc(hidden)] pub fn native_views(&self) -> &[crate::native_view::NativeViewDraw] {
+    fn native_views(&self) -> &[crate::native_view::NativeViewDraw] {
         &self.native_views
     }
     #[inline]
-    #[doc(hidden)] pub fn native_views_mut(
+    fn native_views_mut(
         &mut self,
     ) -> &mut [crate::native_view::NativeViewDraw] {
         &mut self.native_views
     }
 
-    #[doc(hidden)] pub fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool {
         if self
             .unresolved_anchor_warnings
             .iter()
@@ -154,7 +154,7 @@ impl state::PaintState {
 
     /// Closes an ordinary layer at `start` without cycle/track slot capture. Returns `true` when
     /// `end_layer` removed the layer marker (`instances.len() < before`).
-    #[doc(hidden)] pub fn end_paint_layer(
+    fn end_paint_layer(
         &mut self,
         _nodes: &[Node],
         instances: &mut Vec<Instance>,
@@ -238,7 +238,7 @@ impl state::PaintState {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn slide_glides(
+    fn slide_glides(
         _nodes: &[Node],
         _motion: &crate::runtime::tracks::MotionState,
         _reduced_motion: bool,
@@ -247,7 +247,7 @@ impl state::PaintState {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn slide_pair(
+    fn slide_pair(
         _nodes: &[Node],
         _motion: &crate::runtime::tracks::MotionState,
         _i: usize,
@@ -255,7 +255,7 @@ impl state::PaintState {
         false
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn slide_counter_parent(
+    fn slide_counter_parent(
         _nodes: &[Node],
         _motion: &crate::runtime::tracks::MotionState,
         _i: usize,
@@ -263,7 +263,7 @@ impl state::PaintState {
         None
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn slide_anchor(
+    fn slide_anchor(
         &mut self,
         _nodes: &[Node],
         _motion: &crate::runtime::tracks::MotionState,
@@ -279,7 +279,7 @@ impl state::PaintState {
         r
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn note_slide(
+    fn note_slide(
         &mut self,
         _nodes: &[Node],
         _motion: &crate::runtime::tracks::MotionState,
@@ -297,7 +297,7 @@ impl state::PaintState {
     ) {
     }
     #[inline]
-    #[doc(hidden)] pub fn marquee_snaps(
+    fn marquee_snaps(
         nodes: &[Node],
         motion: &crate::runtime::tracks::MotionState,
         reduced_motion: bool,
@@ -322,7 +322,7 @@ impl state::PaintState {
         has_stationary_clip_ancestor(nodes, n.parent())
     }
     #[inline(always)]
-    #[doc(hidden)] pub fn note_marquee(
+    fn note_marquee(
         &mut self,
         _nodes: &[Node],
         _anchors: (bool, Option<&KeyIndex>),
@@ -338,6 +338,32 @@ impl state::PaintState {
         _outer: [[f32; 4]; 3],
     ) {
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateKeepStubRuntimeExt {
+    fn idle_paint_state_ready(&self) -> bool;
+    fn idle_paint_state_ready_ignoring_moved(&self) -> bool;
+    fn material_flags_bits(&self) -> u8;
+    fn keep_off_once(&self) -> bool;
+    fn advance_keep_frame(&mut self);
+    fn record_idle_skip_hits(&mut self, node_count: usize);
+    fn clear_web_images(&mut self);
+    fn push_web_image(&mut self, draw: crate::web_image::WebImageDraw);
+    fn web_images(&self) -> &[crate::web_image::WebImageDraw];
+    fn clear_native_views(&mut self);
+    fn push_native_view(&mut self, draw: crate::native_view::NativeViewDraw);
+    fn native_views(&self) -> &[crate::native_view::NativeViewDraw];
+    fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw];
+    fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool;
+    fn end_paint_layer(&mut self, _nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
+    fn slide_glides(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _reduced_motion: bool, _i: usize) -> bool;
+    fn slide_pair(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> bool;
+    fn slide_counter_parent(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> Option<usize>;
+    fn slide_anchor(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
+    fn note_slide(&mut self, _nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
+    fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
+    fn note_marquee(&mut self, _nodes: &[Node], _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }
 
 impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
@@ -392,7 +418,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) {
         self.paint.node_image = NodeImage::None;
         self.paint.keep.or_insert().node_unquantized_tri = false;
-        self.paint.fast.node_unshiftable_shape = false;
+        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
     }
 
     #[inline(always)]
@@ -498,7 +524,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         {
             return;
         }
-        self.paint.fast.had_painted_loop = true;
+        self.paint.fast.or_insert().had_painted_loop = true;
         if let Some(dt) = spec.frame_interval() {
             if node_time_scale > 0.0 {
                 match ambient_slot {
@@ -622,7 +648,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     }
     #[inline(always)]
     fn has_running_painted_loop(&self) -> bool {
-        self.paint.fast.had_painted_loop
+        self.paint.fast.get().is_some_and(|fast| fast.had_painted_loop)
     }
     #[inline]
     fn quiet_moved_clean(&self) -> bool {
@@ -663,7 +689,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         (
             self.tree.build_gen,
             self.paint_count(),
-            self.paint.fast.loop_steps,
+            self.paint.fast.get().map_or(0, |fast| fast.loop_steps),
             self.instances.len(),
         )
     }

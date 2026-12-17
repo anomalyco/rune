@@ -460,7 +460,7 @@ fn runtime_loop_step_syncs_stream_gen_and_clamps_next_build_prefix_to_loop_dirty
         assert_eq!((loop_p1.prefix_len, loop_p1.suffix_len), (0, 0));
         let min_slot = patched1[0] as usize;
         assert_eq!(
-            rt.core().paint.fast.upload_prefix.loop_dirty_min_inst,
+            rt.core().paint.fast.or_init().upload_prefix.loop_dirty_min_inst,
             min_slot
         );
 
@@ -474,7 +474,7 @@ fn runtime_loop_step_syncs_stream_gen_and_clamps_next_build_prefix_to_loop_dirty
         assert_eq!(loop_p2.base_stream_gen, loop_p1.next_stream_gen);
         assert_ne!(loop_p2.next_stream_gen, loop_p1.next_stream_gen);
         assert_eq!(
-            rt.core().paint.fast.upload_prefix.loop_dirty_min_inst,
+            rt.core().paint.fast.or_init().upload_prefix.loop_dirty_min_inst,
             min_slot
         );
 
@@ -565,7 +565,7 @@ fn runtime_in_place_shape_splices_preserve_prefix_and_suffix_proofs() {
         build0,
         "active splice must skip build()"
     );
-    assert_eq!(rt.core().paint.fast.active_shape_splices, 1);
+    assert_eq!(rt.core().paint.fast.or_init().active_shape_splices, 1);
     let p_active = rt.upload_prefix_proof().expect("active splice proof");
     assert_eq!(p_active.base_stream_gen, p0.next_stream_gen);
     assert!(
@@ -587,7 +587,7 @@ fn runtime_in_place_shape_splices_preserve_prefix_and_suffix_proofs() {
     passive_bars.set(6);
     passive_rev.set(1);
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     let p_delta = rt.upload_prefix_proof().expect("delta!=0 splice proof");
     assert_eq!(p_delta.base_stream_gen, p_active.next_stream_gen);
     assert_eq!(p_delta.base_len, prev1.len());
@@ -695,7 +695,7 @@ fn runtime_paint_order_reordered_sibling_certifies_full_prefix_past_unchanged_su
         rt.set_paint_keep_strict(true);
         rt.set_paint_keep_copies(copies_mode);
         rt.frame(0.0);
-        assert!(rt.core().paint.fast.last_build_tree_order);
+        assert!(rt.core().paint.fast.or_init().last_build_tree_order);
 
         // 1. Streaming text edit in composer certifies past early `.paint_order(1)` siblings
         //    (`side_toggle` and `session_header_overlay`) across the entire 56-row timeline.
@@ -949,7 +949,7 @@ fn empty_patched_loop_tick_replaces_stale_proof_and_hold_promote_requires_flag()
         ),
         (p1.next_stream_gen, p1.next_stream_gen, 0, 0)
     );
-    let hold_frame = |r: &Runtime<HoldScene>| r.core().paint.fast.upload_prefix.hold_build_frame;
+    let hold_frame = |r: &Runtime<HoldScene>| r.core().paint.fast.or_init().upload_prefix.hold_build_frame;
     let hold_step = |r: &mut Runtime<HoldScene>, msg: &str| {
         r.state.tail.set(msg);
         crate::runtime::RuntimeCore::with_passive_shape_mode_in(
@@ -991,7 +991,7 @@ fn empty_patched_loop_tick_replaces_stale_proof_and_hold_promote_requires_flag()
     hold_step(&mut rt, "v4 hold promote");
     let p_hold2 = rt.upload_prefix_proof().expect("hold build #2 proof");
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     let p_prom = rt.upload_prefix_proof().expect("promoted splice proof");
     assert_eq!(p_prom.base_stream_gen, p_hold2.base_stream_gen);
     assert!(p_prom.prefix_len >= 2 * BLOCK);

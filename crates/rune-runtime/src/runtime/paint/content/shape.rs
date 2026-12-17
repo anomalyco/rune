@@ -39,7 +39,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         node_id: NodeId,
         node_epoch: u32,
     ) -> Option<u64> {
-        self.paint.fast.painted_rev(node_id, node_epoch)
+        self.paint.fast.get().and_then(|fast| fast.painted_rev(node_id, node_epoch))
     }
 
     /// Whether any mounted versioned shape (`El::shape_with_rev`, `El::shape_with_live`,
@@ -217,9 +217,9 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             };
             if let Some(rev) = rev {
                 if record_window {
-                    self.paint.fast.record_painted_rev(n.id, n.epoch, rev);
+                    self.paint.fast.or_insert().record_painted_rev(n.id, n.epoch, rev);
                 } else {
-                    self.paint.fast.headless_shape_revs.push((n.id, n.epoch, rev));
+                    self.paint.fast.or_insert().headless_shape_revs.push((n.id, n.epoch, rev));
                 }
             }
         }
@@ -251,7 +251,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     fn repaint_dirty_versioned_shapes(&mut self) -> bool {
         #[cfg(any(test, feature = "test-helpers"))]
         {
-            self.paint.fast.last_repaint_spliced = false;
+            if let Some(fast) = self.paint.fast.get_mut() { fast.last_repaint_spliced = false; }
         }
         if !self.has_dirty_versioned_shape() {
             return false;
@@ -260,14 +260,17 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             self.paint.keep.or_insert().record_shape_splice();
             return true;
         }
-        let was_idle = self.paint.fast.idle_stamp.is_some();
-        self.paint.fast.invalidate_idle();
+        let was_idle = self.paint.fast.get_mut().is_some_and(|fast| {
+            let was = fast.idle_stamp.is_some();
+            fast.invalidate_idle();
+            was
+        });
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Preserve `PaintKeep` reuse across the Hold -> Live fallback `build()`. If the Hold pass
         // mutated interaction tracks or landed off-screen virtual entrances, present those scene
         // deltas and record them in `PaintKeep::moved` before advancing `keep.frame` so only
         // touched nodes repaint instead of disabling `PaintKeep` (`second == true`) window-wide.
-        if !self.paint.fast.can_reuse_keep_same_frame() {
+        if self.paint.fast.get().is_some_and(|fast| !fast.can_reuse_keep_same_frame()) {
             let prev_changed = self.scene.paint_changed().len();
             self.scene.present();
             self.paint
@@ -296,7 +299,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if self.track_marks {
                 self.marks.resize(self.instances.len(), 0);
             }
-            self.paint.fast.invalidate_upload_prefix();
+            if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
         }
         self.note_atlas_miss_recovery();
         self.images.end_frame();
@@ -352,7 +355,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
         let inst_len = self.instances.len();
-        let mut scratch = std::mem::take(&mut self.paint.fast.splice_scratch);
+        let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
         scratch.clear();
         let mut patches: Vec<ActivePatch> = Vec::with_capacity(self.tree.versioned_shape_nodes.len());
         let mut ok = true;
@@ -377,7 +380,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
-            let Some(&slot) = self.paint.fast.shape_slots.get(&n.id) else { ok = false; break };
+            let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else { ok = false; break };
             let Some(inh) = self.paint.inh_scratch.get(i).copied() else { ok = false; break };
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
@@ -486,7 +489,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         if !ok || patches.is_empty() || !self.images.all_shown_current() {
             self.clear_versioned_shape_frame_revs();
             scratch.clear();
-            self.paint.fast.splice_scratch = scratch;
+            if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
             return false;
         }
 
@@ -506,13 +509,13 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                         self.paint.has_compositor_markers = true;
                     }
                 }
-                if let Some(slot) = self.paint.fast.shape_slots.get_mut(&p.node_id) {
+                if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                     slot.had_overlaps = p.new_overlaps;
                 }
-                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             } else {
-                self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
+                self.paint.fast.or_insert().record_painted_rev(p.node_id, p.node_epoch, p.rev);
                 self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
@@ -530,7 +533,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
         self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;
         scratch.clear();
-        self.paint.fast.splice_scratch = scratch;
+        if scratch.capacity() > 0 { self.paint.fast.or_insert().splice_scratch = scratch; }
         if self.has_dirty_active_shape() {
             self.frame.live.waker().notify();
             if !self.frame.live.visible() {
@@ -542,7 +545,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
 
     #[inline]
     fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
-        self.paint.fast.node_unshiftable_shape = false;
+        if let Some(fast) = self.paint.fast.get_mut() { fast.node_unshiftable_shape = false; }
         let n = &self.tree.nodes[i];
         if !n.vis.has_shape() && n.vis.pixels.is_none() {
             return;
@@ -620,18 +623,18 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 if flags.unquantized_tri {
                     self.paint.keep.or_insert().node_unquantized_tri = true;
                     if self.paint.has_open_retained_capture() {
-                        self.paint.fast.retained_unquantized_tri = true;
+                        self.paint.fast.or_insert().retained_unquantized_tri = true;
                     }
                 }
                 if flags.unshiftable {
-                    self.paint.fast.node_unshiftable_shape = true;
+                    self.paint.fast.or_insert().node_unshiftable_shape = true;
                     if self.paint.has_open_retained_capture() {
-                        self.paint.fast.retained_unshiftable_shape = true;
+                        self.paint.fast.or_insert().retained_unshiftable_shape = true;
                     }
                 }
             }
             if is_versioned {
-                self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {
+                self.paint.fast.or_insert().pending_shape_slot = Some(shape_patch::PendingShapeSlot {
                     node_idx: i,
                     node_id,
                     abs_inst: [shape_start, self.instances.len() as u32],

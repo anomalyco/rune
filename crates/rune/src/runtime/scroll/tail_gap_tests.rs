@@ -1,3 +1,4 @@
+use crate::runtime::paint::PaintSlotExt as _;
 use super::*;
 use crate::el::{col, el};
 
@@ -287,7 +288,7 @@ fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_prese
         rt.clock
     );
     assert!(
-        rt.paint.fast.idle_stamp.is_some(),
+        rt.paint.fast.or_init().idle_stamp.is_some(),
         "SlackPhase::Held wake must remain idle_paint_eligible"
     );
     assert!(!rt.frame(0.01));
@@ -354,7 +355,7 @@ fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_prese
             );
             let target_grew_at = f64::from(tick) / 120.0;
             sub_rt.core_mut().motion.clear_loop_wake();
-            sub_rt.core_mut().paint.fast.idle_stamp = None;
+            if let Some(fast) = sub_rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
             sub_rt.core_mut().t = target_grew_at;
             sub_rt.core_mut().clock = target_grew_at;
             sub_rt.core_mut().scene.set_time(target_grew_at);

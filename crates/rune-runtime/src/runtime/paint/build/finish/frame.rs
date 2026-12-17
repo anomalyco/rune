@@ -144,7 +144,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let tree_order = self.paint.needs_tree_order();
         if !masked_pass {
-            self.paint.fast.begin_build(tree_order);
+            self.paint.fast.or_insert().begin_build(tree_order);
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         }
         let active_cache: Option<ActiveCache> = None;
@@ -263,7 +263,11 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             && (self.pointer.pos.is_some() || self.kbd.focus.keyboard() || self.kbd.armed_space.is_held() || !self.pointer.active_tracks_empty() || self.pointer.captured())
             && self.update_interaction(held);
         let build_changed = self.frame.queue.len() > queued || interaction;
-        self.paint.fast.last_build_interaction = build_changed;
+        if build_changed {
+            self.paint.fast.or_insert().last_build_interaction = true;
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            fast.last_build_interaction = false;
+        }
         build_changed
     }
 }

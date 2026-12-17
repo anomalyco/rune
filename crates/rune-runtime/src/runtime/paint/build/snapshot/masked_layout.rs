@@ -141,7 +141,7 @@ struct MaskedSnapshotGuard<'a> {
 
 impl Drop for MaskedSnapshotGuard<'_> {
     fn drop(&mut self) {
-        if let Some(rec) = self.core.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.masked_pass = false;
             rec.masked_poses.clear();
         }
@@ -351,8 +351,8 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
         let preserved_flights: Vec<UnsupportedPaint> = self
             .paint
             .fast
-            .snapshot
-            .as_deref()
+            .get()
+            .and_then(|fast| fast.snapshot.as_deref())
             .map(|rec| {
                 rec.diagnostics
                     .iter()
@@ -554,13 +554,13 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             masked_poses.push(MaskedNodePose { exact, snapped, anchor });
         }
 
-        if let Some(rec) = guard.core.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = guard.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.masked_pass = true;
             rec.masked_poses = masked_poses;
         }
         let _ = guard.core.build();
         if !preserved_flights.is_empty()
-            && let Some(rec) = guard.core.paint.fast.snapshot.as_deref_mut()
+            && let Some(rec) = guard.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
         {
             rec.diagnostics.extend(preserved_flights);
         }

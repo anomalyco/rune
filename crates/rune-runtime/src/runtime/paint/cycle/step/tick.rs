@@ -152,7 +152,8 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         self.record_cycle_rewind();
         if !patched.is_empty() {
-            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+            let fast = self.paint.fast.or_insert();
+            fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(&patched, spliced_shape.then_some((pre_paint, pre_len)));
         patched.clear();

@@ -2,6 +2,7 @@
 //! `UploadPrefixProof` soundness across quiet patches, and `ScrollMode` hand-latch preservation
 //! on clamped wheel events.
 
+use crate::runtime::paint::PaintSlotExt as _;
 use crate::el::{icon, row};
 use crate::render::{Instance, KIND_GLYPH, KIND_RECT};
 use crate::runtime::types::AnimSource;
@@ -154,11 +155,11 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
     assert!(!expected.frame(0.0));
     fast.pointer_move(120.0, 200.0);
     expected.pointer_move(120.0, 200.0);
-    expected.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(!fast.frame(DT_120));
     assert!(!expected.frame(DT_120));
     assert!(
-        fast.core().paint.fast.idle_stamp.is_some(),
+        fast.core().paint.fast.or_init().idle_stamp.is_some(),
         "idle_stamp must arm after initial build with 30 Hz animated icon"
     );
     assert_bit_identical(&fast, &expected, "initial settle");
@@ -178,7 +179,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
     // Phase A: repeated clamped upward wheel at offset == 0.0 across non-tick and 30 Hz icon ticks.
     let paint0 = fast.core().paint_count();
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
     let mut prev_stream_gen = fast
         .upload_prefix_proof()
         .expect("seed upload prefix proof")
@@ -191,8 +192,8 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
         let ev = WheelEvent::new(0.0, 20_000.0).at(120.0, 200.0);
         fast.wheel_event(ev);
         expected.wheel_event(ev);
-        expected.core_mut().paint.fast.idle_stamp = None;
-        let loop_steps_before = fast.core().paint.fast.loop_steps;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
+        let loop_steps_before = fast.core().paint.fast.or_init().loop_steps;
 
         let anim_fast = fast.frame(DT_120);
         let anim_exp = expected.frame(DT_120);
@@ -212,7 +213,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
             "top step {step}: must skip full build"
         );
         assert_eq!(
-            fast.core().paint.fast.quiet_loop_patches,
+            fast.core().paint.fast.or_init().quiet_loop_patches,
             patches0 + step,
             "top step {step}: quiet loop patch count must advance"
         );
@@ -234,7 +235,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
             .expect("upload prefix proof after quiet loop patch");
         assert_eq!(proof.base_stream_gen, prev_stream_gen);
         let cur_uv = fast.core().instances[icon_idx].uv;
-        if fast.core().paint.fast.loop_steps > loop_steps_before {
+        if fast.core().paint.fast.or_init().loop_steps > loop_steps_before {
             saw_icon_tick = true;
             assert_ne!(
                 cur_uv, prev_uv,
@@ -253,8 +254,8 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
                 fast.core().instances.len() - proof.suffix_len > icon_idx,
                 "top step {step}: suffix must exclude patched icon {icon_idx}"
             );
-            assert!(fast.core().paint.fast.upload_prefix.loop_dirty_min_inst <= icon_idx);
-            assert!(fast.core().paint.fast.upload_prefix.loop_dirty_max_end > icon_idx);
+            assert!(fast.core().paint.fast.or_init().upload_prefix.loop_dirty_min_inst <= icon_idx);
+            assert!(fast.core().paint.fast.or_init().upload_prefix.loop_dirty_max_end > icon_idx);
             prev_uv = cur_uv;
         } else {
             saw_non_tick = true;
@@ -280,7 +281,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
     let scroll_ev = WheelEvent::new(0.0, -50_000.0).at(120.0, 200.0);
     fast.wheel_event(scroll_ev);
     expected.wheel_event(scroll_ev);
-    expected.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     fast.frame(DT_120);
     expected.frame(DT_120);
     assert!(
@@ -294,24 +295,24 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
 
     // Advance past HAND_HOLD (0.1 s) so hover hold settles and idle_stamp re-arms at bottom.
     for _ in 0..20 {
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         fast.frame(DT_120);
         expected.frame(DT_120);
     }
     assert!(
-        fast.core().paint.fast.idle_stamp.is_some(),
+        fast.core().paint.fast.or_init().idle_stamp.is_some(),
         "idle_stamp must re-arm at bottom once hand hold settles"
     );
 
     // Repeated clamped downward wheel at offset == max takes the quiet patch fast path again.
     let paint_bot = fast.core().paint_count();
     let build_bot = fast.core().tree.build_gen;
-    let patches_bot = fast.core().paint.fast.quiet_loop_patches;
+    let patches_bot = fast.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=8u64 {
         let ev = WheelEvent::new(0.0, -20_000.0).at(120.0, 200.0);
         fast.wheel_event(ev);
         expected.wheel_event(ev);
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         fast.frame(DT_120);
         expected.frame(DT_120);
         assert_eq!(
@@ -325,7 +326,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
             "bottom step {step}: must skip full build"
         );
         assert_eq!(
-            fast.core().paint.fast.quiet_loop_patches,
+            fast.core().paint.fast.or_init().quiet_loop_patches,
             patches_bot + step
         );
         assert_bit_identical(&fast, &expected, &format!("bottom clamped step {step}"));
@@ -335,7 +336,7 @@ fn clamped_wheel_with_animated_icon_skips_full_build_and_matches_reference_bit_f
     let back_ev = WheelEvent::new(0.0, 120.0).at(120.0, 200.0);
     fast.wheel_event(back_ev);
     expected.wheel_event(back_ev);
-    expected.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     fast.frame(DT_120);
     expected.frame(DT_120);
     assert!(
@@ -404,7 +405,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
 
     let paint0 = fast.core().paint_count();
     let build0 = fast.core().tree.build_gen;
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
     let mut prev_stream_gen = fast
         .upload_prefix_proof()
         .expect("seed proof")
@@ -413,7 +414,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
     for step in 1..=8u64 {
         fast.wheel(120.0, 150.0, 20_000.0);
         expected.wheel(120.0, 150.0, 20_000.0);
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         let anim_fast = fast.frame(DT_120);
         let anim_exp = expected.frame(DT_120);
         assert!(
@@ -435,7 +436,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
             build0,
             "step {step}: must skip full build"
         );
-        assert_eq!(fast.core().paint.fast.quiet_loop_patches, patches0 + step);
+        assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + step);
         assert_bit_identical(&fast, &expected, &format!("continuous cycle step {step}"));
 
         let proof = fast
@@ -458,7 +459,7 @@ fn clamped_wheel_with_continuous_cycle_skips_full_build_bit_identically() {
     // Moving wheel exits fast path immediately.
     fast.wheel(120.0, 150.0, -80.0);
     expected.wheel(120.0, 150.0, -80.0);
-    expected.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(DT_120));
     assert!(expected.frame(DT_120));
     assert!(fast.core().paint_count() > paint0);
@@ -524,16 +525,16 @@ fn clamped_wheel_with_counter_shimmer_patches_in_place_and_matches_reference() {
     assert!(fast.frame(0.0));
     assert!(expected.frame(0.0));
     // Settle the shimmer's slide anchor on one ordinary frame before testing quiet patches.
-    expected.core_mut().paint.fast.idle_stamp = None;
-    fast.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
+    if let Some(fast) = fast.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     assert!(fast.frame(DT_120));
     assert!(expected.frame(DT_120));
 
-    let patches0 = fast.core().paint.fast.quiet_loop_patches;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
     for step in 1..=16u64 {
         fast.wheel(120.0, 160.0, 20_000.0);
         expected.wheel(120.0, 160.0, 20_000.0);
-        expected.core_mut().paint.fast.idle_stamp = None;
+        if let Some(fast) = expected.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
         let anim_fast = fast.frame(DT_120);
         let anim_exp = expected.frame(DT_120);
         assert!(
@@ -558,7 +559,7 @@ fn clamped_wheel_with_counter_shimmer_patches_in_place_and_matches_reference() {
         );
     }
     assert!(
-        fast.core().paint.fast.quiet_loop_patches > patches0,
+        fast.core().paint.fast.or_init().quiet_loop_patches > patches0,
         "expected quiet in-place shimmer patches during clamped scroll"
     );
 }
@@ -792,7 +793,7 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
     let skips_before = fast.core().idle_skip_counts().0;
     let build_before = fast.core().tree.build_gen;
     fast.frame(DT_120);
-    reference.core_mut().paint.fast.idle_stamp = None;
+    if let Some(fast) = reference.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     reference.frame(DT_120);
     assert_eq!(
         fast.core().tree.build_gen, build_before,

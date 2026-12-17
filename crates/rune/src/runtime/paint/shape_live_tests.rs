@@ -356,11 +356,11 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
     let commits0 = rt.stats.commits;
 
     // Quiet frame at rest hits IdlePaintStamp skip.
-    let skips_before = rt.core().paint.fast.idle_build_skips;
+    let skips_before = rt.core().paint.fast.or_init().idle_build_skips;
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(1.0 / 60.0);
     });
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before + 1, "unchanged quiet frame must skip build");
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before + 1, "unchanged quiet frame must skip build");
     assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, false, None));
 
     // Passive bump alone MUST stay held and keep skipping idle build (preserves #4174).
@@ -371,7 +371,7 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(1.0 / 60.0);
     });
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_before + 2, "passive bump must keep idle skip");
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_before + 2, "passive bump must keep idle skip");
     assert!(presented.as_ref().unwrap().unchanged(&rt, &cfg, false, None));
 
     // Background thread updates LiveShape: wakes window, leaves rest, invalidates IdlePaintStamp.
@@ -388,11 +388,11 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
     assert!(rt.core().has_dirty_active_shape());
 
     // Quiet Hold frame repaints the active LiveShape immediately while holding passive rev 1.
-    let skips_mid = rt.core().paint.fast.idle_build_skips;
+    let skips_mid = rt.core().paint.fast.or_init().idle_build_skips;
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(1.0 / 60.0);
     });
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_mid, "active LiveShape must not skip idle build");
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_mid, "active LiveShape must not skip idle build");
     assert!(!rt.core().has_dirty_active_shape());
     assert!(rt.core().has_dirty_versioned_shape(), "passive rev 2 remains pending until on_quiet_will_draw");
     assert!(!presented.as_ref().unwrap().unchanged(&rt, &cfg, false, None), "active update must turn quiet frame Drawn");
@@ -400,7 +400,7 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
 
     // Host promotes dirty passive shape via splice (active shape already painted!).
     assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-    assert!(rt.core().paint.fast.last_repaint_spliced);
+    assert!(rt.core().paint.fast.or_init().last_repaint_spliced);
     assert!(!rt.core().has_dirty_versioned_shape());
     assert_bit_identical(&rt, &make_fresh(4, 1, 2), "after quiet promotion LiveShape=4, passive=2");
     Presented::record(&mut presented, &rt, &cfg, false);
@@ -409,7 +409,7 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(1.0 / 60.0);
     });
-    assert_eq!(rt.core().paint.fast.idle_build_skips, skips_mid + 1);
+    assert_eq!(rt.core().paint.fast.or_init().idle_build_skips, skips_mid + 1);
 
     // Background thread bumps LiveRev; even if the wake bit is drained beforehand, IdlePaintStamp
     // still detects the new active revision and refuses to skip build!
@@ -425,12 +425,12 @@ fn cross_thread_live_shape_and_live_rev_wake_idle_window_and_invalidate_idle_pai
     assert_eq!(woke.load(Ordering::SeqCst), woke1 + 1, "cross-thread LiveRev::bump must wake host");
     assert!(rt.core_mut().take_live_wake(), "wake must be armed before draining");
 
-    let skips_before_lr = rt.core().paint.fast.idle_build_skips;
+    let skips_before_lr = rt.core().paint.fast.or_init().idle_build_skips;
     RuntimeCore::with_passive_shape_mode_in(&mut rt, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         r.frame(1.0 / 60.0);
     });
     assert_eq!(
-        rt.core().paint.fast.idle_build_skips,
+        rt.core().paint.fast.or_init().idle_build_skips,
         skips_before_lr,
         "IdlePaintStamp must reject skip when LiveRev changed even with frame_quiet == true",
     );
@@ -530,8 +530,8 @@ fn live_shape_and_live_rev_empty_non_empty_transitions_and_splice_bit_identity()
         assert!(ls.set(overlapping_rects(sn, BAR_A, Shape::new())));
         assert!(rt.core().has_dirty_active_shape());
         assert!(rt.core_mut().repaint_dirty_versioned_shapes());
-        assert!(rt.core().paint.fast.last_repaint_spliced, "sn={sn}: expected in-place leaf splice");
-        assert!(rt.core().paint.fast.idle_stamp.is_none(), "sn={sn}: active splice must invalidate idle_stamp");
+        assert!(rt.core().paint.fast.or_init().last_repaint_spliced, "sn={sn}: expected in-place leaf splice");
+        assert!(rt.core().paint.fast.or_init().idle_stamp.is_none(), "sn={sn}: active splice must invalidate idle_stamp");
         assert!(!rt.core().has_dirty_active_shape());
         let mut fresh = Runtime::new(
             St {

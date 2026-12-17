@@ -638,7 +638,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             &mut self.paint.layer_masks,
         );
         self.paint.keep.or_insert().cycles.bump_paint();
-        self.paint.fast.invalidate_upload_prefix();
+        if let Some(fast) = self.paint.fast.get_mut() { fast.invalidate_upload_prefix(); }
         if bridge.shifts.fingerprint() != prev_fp {
             self.paint.keep.or_insert().cycles.mark_retained_conflict();
         }

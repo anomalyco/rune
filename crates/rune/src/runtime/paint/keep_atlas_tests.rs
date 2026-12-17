@@ -544,7 +544,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
         Some(std::time::Duration::ZERO),
         "transient atlas miss must schedule an immediate recovery repaint",
     );
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 2 (no user input or state change): `begin_frame(0)` reclaims the low-live overflow
     // pages, recovers all 4 dropped target glyphs, clears the latch, and returns to idle.
@@ -557,7 +557,7 @@ fn transient_atlas_miss_schedules_immediate_recovery_wake_and_recovers_next_fram
         "recovery frame must draw all page anchors plus all 4 recovered target glyphs",
     );
     assert_eq!(rt.next_wake(), None, "recovered runtime must go cleanly idle");
-    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(!rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 }
 
 #[test]
@@ -598,7 +598,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert_eq!(rt.core().text.atlas.missed(), 1);
     assert_eq!(glyph_instance_count(&rt), crate::text::MAX_OVERFLOW_PAGES);
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 2: the recovery frame still genuinely exceeds `MAX_OVERFLOW_PAGES`; it must NOT
     // schedule another wake (zero infinite idle spin).
@@ -612,7 +612,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
         None,
         "consecutive overflowing frames must stop re-waking to avoid an infinite idle spin",
     );
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 3: once a clean frame succeeds, `prev_frame_missed_glyphs` resets to `false`.
     rt.update(|s, tx| {
@@ -624,7 +624,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!rt.core().text.atlas.missed_this_frame());
     assert_eq!(glyph_instance_count(&rt), 2);
     assert_eq!(rt.next_wake(), None);
-    assert!(!rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(!rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 
     // Frame 4: a later overflow after a clean frame is re-armed for one-shot recovery.
     rt.update(|s, tx| {
@@ -635,7 +635,7 @@ fn persistent_atlas_overflow_stops_rewaking_after_second_consecutive_frame() {
     assert!(!animating);
     assert!(rt.core().text.atlas.missed_this_frame());
     assert_eq!(rt.next_wake(), Some(std::time::Duration::ZERO));
-    assert!(rt.core().paint.fast.prev_frame_missed_glyphs);
+    assert!(rt.core().paint.fast.or_init().prev_frame_missed_glyphs);
 }
 
 #[test]

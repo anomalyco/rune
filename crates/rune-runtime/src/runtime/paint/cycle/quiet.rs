@@ -47,7 +47,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
     /// held-still loops).
     #[inline]
     fn has_running_painted_loop(&self) -> bool {
-        if !self.paint.fast.had_painted_loop {
+        if self.paint.fast.get().is_none_or(|fast| !fast.had_painted_loop) {
             return false;
         }
         let Some(paint_keep) = self.paint.keep.get() else {
@@ -364,7 +364,8 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             self.paint.keep.or_insert().moved.dedup();
         }
         if !patched.is_empty() {
-            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+            let fast = self.paint.fast.or_insert();
+            fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         if self.paint.has_active_retained_layers() && !patched.is_empty() {
             self.sync_loop_step_upload_prefix(&patched, None);

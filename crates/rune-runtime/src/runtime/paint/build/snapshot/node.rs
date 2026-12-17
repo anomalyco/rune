@@ -35,7 +35,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
 
         let wrapped_turn = direct_shape_turn.map(|(angle, pivot)| turn_matrix_pt(angle, pivot, inv_s));
         if let Some(mat) = wrapped_turn
-            && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
         {
             rec.push(PaintCommand::PushTransform(mat));
         }
@@ -126,7 +126,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             self.color(node_id, P_SHADOWS[rs.slot as usize], rs.shadow.color).a > 0.0
         }));
         let slant = self.tree.nodes[i].vis.slant;
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if has_visible_shadow {
                 rec.warn("shadow", key_arc.as_deref());
             }
@@ -162,7 +162,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         if layered {
             let base_c = scale_color_alpha(resolved_fill, o);
             if has_area && base_c.a > 0.0005
-                && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
                 rec.push(PaintCommand::Fill {
                     element_index: Some(i),
@@ -208,7 +208,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             let _ = (now, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if has_area && ov[3] > 0.0005
-                && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
                 rec.push(PaintCommand::Fill {
                     element_index: Some(i),
@@ -230,7 +230,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 unpremul_to_color(over(overlay, base_pre).map(|c| c * o), srgb)
             };
             if final_fill.a > 0.0005
-                && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+                && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
             {
                 rec.push(PaintCommand::Fill {
                     element_index: Some(i),
@@ -301,7 +301,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         } else {
             [0.0; 4]
         };
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if has_border_grad && has_area {
                 rec.warn("border_gradient", key_arc.as_deref());
             }
@@ -335,7 +335,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                 {
                     ol_shape.radii = [rr.max(0.0) * sc; 4];
                 }
-                if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.push(PaintCommand::Outline {
                         element_index: Some(i),
                         shape: ol_shape,
@@ -486,7 +486,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         }
 
         if wrapped_turn.is_some()
-            && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
         {
             rec.pop_one();
         }
@@ -510,7 +510,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
     ) {
         if !self.paint.is_masked_snapshot_pass() {
             let (pid, pgen) = pixels.signature();
-            self.paint.fast.headless_pixels.push((i, pid, pgen));
+            self.paint.fast.or_insert().headless_pixels.push((i, pid, pgen));
         }
         let inv_s = inv_scale(s);
         let n = &self.tree.nodes[i];
@@ -542,7 +542,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             return;
         }
         let Some((size_px, rgba8)) = pixels_to_rgba_arc(pixels) else { return };
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         if has_wrap {
             rec.warn("pixels_wrap", key);
         }
@@ -631,7 +631,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         } else {
             (Some(scale_color_alpha(color, o)), false)
         };
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         if wrap_alpha {
             rec.push(PaintCommand::PushOpacityGroup((color.a * o).clamp(0.0, 1.0)));
         }
@@ -728,7 +728,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
                         || dot.x + dot.size > spec.view
                         || dot.y + dot.size > spec.view)
             });
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         if needs_content_clip {
             rec.push(PaintCommand::PushClip(RoundedBox {
                 rect: clip_edges_to_xywh_pt(content_clip, rec.node_open_bounds_px, inv_s),

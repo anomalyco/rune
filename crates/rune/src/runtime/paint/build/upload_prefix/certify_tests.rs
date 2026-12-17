@@ -74,14 +74,14 @@ fn lazy_certification_skips_headless_frames_and_caches_repeated_queries() {
         rt.frame(dt);
     }
     assert_eq!(
-        rt.core().paint.fast.upload_prefix.cert_scans.get(),
+        rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "headless Runtime::frame() without upload_prefix_proof() must perform zero certification walks"
     );
 
     let prev = rt.core().paint.keep.or_init().instances.clone();
     let p1 = rt.upload_prefix_proof().expect("first lazy proof");
-    assert_eq!(rt.core().paint.fast.upload_prefix.cert_scans.get(), 1);
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 1);
     assert!(p1.prefix_len >= 2 * BLOCK, "got {}", p1.prefix_len);
     assert!(same(&rt.instances[..p1.prefix_len], &prev[..p1.prefix_len]));
 
@@ -89,7 +89,7 @@ fn lazy_certification_skips_headless_frames_and_caches_repeated_queries() {
     // must hit the cached proof without re-walking the tree.
     let p2 = rt.upload_prefix_proof().expect("cached proof");
     assert_eq!(p1, p2);
-    assert_eq!(rt.core().paint.fast.upload_prefix.cert_scans.get(), 1);
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 1);
 }
 
 #[test]
@@ -119,7 +119,7 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     assert!(small.instances.len() < super::super::MIN_UPLOAD_PREFIX_INSTANCES);
     let p0 = small.upload_prefix_proof().expect("small seed proof");
     assert_eq!((p0.prefix_len, p0.suffix_len), (0, 0));
-    assert_eq!(small.core().paint.fast.upload_prefix.cert_scans.get(), 0);
+    assert_eq!(small.core().paint.fast.or_init().upload_prefix.cert_scans.get(), 0);
 
     small.state.tail.set("s1");
     small.frame(dt);
@@ -128,7 +128,7 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     assert_ne!(p1.next_stream_gen, p0.next_stream_gen);
     assert_eq!((p1.prefix_len, p1.suffix_len), (0, 0));
     assert_eq!(
-        small.core().paint.fast.upload_prefix.cert_scans.get(),
+        small.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "frames below MIN_UPLOAD_PREFIX_INSTANCES must not run tree certification"
     );
@@ -157,7 +157,7 @@ fn small_and_non_kept_frames_bypass_prefix_certification_scan() {
     let p_zoom = large.upload_prefix_proof().expect("scale change proof");
     assert_eq!((p_zoom.prefix_len, p_zoom.suffix_len), (0, 0));
     assert_eq!(
-        large.core().paint.fast.upload_prefix.cert_scans.get(),
+        large.core().paint.fast.or_init().upload_prefix.cert_scans.get(),
         0,
         "non-kept rebuilds must short-circuit before walking the tree"
     );
@@ -190,9 +190,9 @@ fn wide_sibling_tree_memoizes_parent_inh_check_to_tree_depth() {
         rt.frame(dt);
 
         let prev = rt.core().paint.keep.or_init().instances.clone();
-        let before_inh = rt.core().paint.fast.upload_prefix.inh_eq_calls.get();
+        let before_inh = rt.core().paint.fast.or_init().upload_prefix.inh_eq_calls.get();
         let proof = rt.upload_prefix_proof().expect("wide sibling proof");
-        let inh_calls = rt.core().paint.fast.upload_prefix.inh_eq_calls.get() - before_inh;
+        let inh_calls = rt.core().paint.fast.or_init().upload_prefix.inh_eq_calls.get() - before_inh;
 
         assert!(proof.prefix_len >= 8 * BLOCK, "got {}", proof.prefix_len);
         assert!(same(&rt.instances[..proof.prefix_len], &prev[..proof.prefix_len]));
@@ -739,8 +739,8 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
     //    so `compute_retained_certified_upload_prefix` actually executes and certifies retained
     //    layer + trailing suffix + leading interior block (no 0% collapse).
     let build0 = rt.core().tree.build_gen;
-    let scans0 = rt.core().paint.fast.upload_prefix.cert_scans.get();
-    rt.core_mut().paint.fast.idle_stamp = None;
+    let scans0 = rt.core().paint.fast.or_init().upload_prefix.cert_scans.get();
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
     rt.frame(1.0 / 60.0);
     assert!(
         rt.core().tree.build_gen > build0,
@@ -750,7 +750,7 @@ fn retained_upload_prefix_certifies_suffix_and_interior_spans_past_early_spinner
         .upload_prefix_proof()
         .expect("retained frame past early spinner must emit UploadPrefixProof");
     assert!(
-        rt.core().paint.fast.upload_prefix.cert_scans.get() > scans0,
+        rt.core().paint.fast.or_init().upload_prefix.cert_scans.get() > scans0,
         "retained UploadPrefix certification must execute on full build"
     );
     assert_ne!(p1.base_stream_gen, 0, "must not collapse to base=(0,0,0)");
@@ -868,18 +868,18 @@ fn retained_post_slot_interior_spans_small_prefix_and_invalidate_idle_gate() {
     //    and invalidates fail-closed once CPU diverges.
     let (paint_id, submitted_len) = (rt.core().paint_count(), rt.instances.len());
     rt.core_mut().note_upload_prefix_submitted(paint_id, Some(p), submitted_len);
-    let gen_before = rt.core().paint.fast.upload_prefix.active_stream_gen;
+    let gen_before = rt.core().paint.fast.or_init().upload_prefix.active_stream_gen;
     assert_ne!(gen_before, 0);
-    rt.core_mut().paint.fast.invalidate_idle();
-    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, gen_before);
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.invalidate_idle(); }
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.active_stream_gen, gen_before);
     rt.state.tail.set("t2-unsubmitted");
     rt.frame(1.0 / 60.0);
     assert_ne!(
-        rt.core().paint.fast.upload_prefix.active_stream_gen,
-        rt.core().paint.fast.upload_prefix.uploaded_stream_gen
+        rt.core().paint.fast.or_init().upload_prefix.active_stream_gen,
+        rt.core().paint.fast.or_init().upload_prefix.uploaded_stream_gen
     );
-    rt.core_mut().paint.fast.invalidate_idle();
-    assert_eq!(rt.core().paint.fast.upload_prefix.active_stream_gen, 0);
+    if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.invalidate_idle(); }
+    assert_eq!(rt.core().paint.fast.or_init().upload_prefix.active_stream_gen, 0);
 }
 
 #[test]

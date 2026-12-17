@@ -104,12 +104,13 @@ impl PaintCycleStepCoreExt for RuntimeCore {
     /// passes, `El::shape_with_rev` in-place splices, retained-present recomposites, and `loop_step`.
     #[inline]
     fn instances_digest_key(&self) -> (u64, u64, u64, usize) {
-        (self.tree.build_gen, self.paint_count(), self.paint.fast.loop_steps, self.instances.len())
+        (self.tree.build_gen, self.paint_count(), self.paint.fast.get().map_or(0, |fast| fast.loop_steps), self.instances.len())
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     fn bump_loop_steps_for_test(&mut self) {
-        self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+        let fast = self.paint.fast.or_insert();
+        fast.loop_steps = fast.loop_steps.wrapping_add(1);
     }
 
 
@@ -349,7 +350,8 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         rune_core::sort::sort_u32(patched);
         patched.dedup();
         if !patched.is_empty() {
-            self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);
+            let fast = self.paint.fast.or_insert();
+            fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         self.sync_loop_step_upload_prefix(patched, None);
         if non_quiet_slots {
@@ -370,7 +372,7 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 }
                 self.record_idle_paint_stamp(false, false, false);
             } else {
-                self.paint.fast.clear_idle_stamp();
+                if let Some(fast) = self.paint.fast.get_mut() { fast.clear_idle_stamp(); }
             }
         } else {
             self.sync_idle_stamp_after_loop_step(stamp_snap, applied_caret_pulse, spliced_shape);

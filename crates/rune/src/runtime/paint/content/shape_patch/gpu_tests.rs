@@ -142,7 +142,7 @@ fn arm_loop_inline_partial_draw_with_open_layer_and_tree_order_shape_splice() {
     rt.set_system_reduced_motion(false);
     rt.core_mut().wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    assert!(rt.core().paint.fast.last_build_tree_order);
+    assert!(rt.core().paint.fast.or_init().last_build_tree_order);
     assert!(rt.core().tree.has_raise);
     assert!(
         rt.core()

@@ -3,7 +3,8 @@
 //! rects, inherited scratch and sticky frames) instead of walking and painting its descendants.
 
 use std::hash::Hasher;
-use crate::runtime::paint::PaintSlotExt;
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 use crate::runtime::rect::{inset_edge, union};

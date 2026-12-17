@@ -184,14 +184,20 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
         bridge: &PresentBridge,
         frame: &PresentedFrame,
     ) {
-        self.paint.fast.upload_prefix.active_retained_single =
-            single_retained_sig_for_frame(bridge, frame, &self.instances);
+        let sig = single_retained_sig_for_frame(bridge, frame, &self.instances);
+        if sig.is_some() {
+            self.paint.fast.or_insert().upload_prefix.active_retained_single = sig;
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            fast.upload_prefix.active_retained_single = None;
+        }
     }
 
     /// Clears the active retained-layer upload signature when no retained layer was composited.
     #[inline]
     fn clear_active_retained_upload_sig(&mut self) {
-        self.paint.fast.upload_prefix.active_retained_single = None;
+        if let Some(fast) = self.paint.fast.get_mut() {
+            fast.upload_prefix.active_retained_single = None;
+        }
     }
 
     /// Snapshots the previous frame's composited retained-layer geometry into
@@ -199,17 +205,23 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     /// back into `self.instances`.
     #[inline]
     fn record_retained_upload_prefix_baseline(&mut self) {
-        let active_sig = self.paint.fast.upload_prefix.active_retained_single.take();
+        let active_sig = self.paint.fast.get_mut().and_then(|fast| fast.upload_prefix.active_retained_single.take());
         let Some(bridge) = self.paint.present.as_deref() else {
-            self.paint.fast.upload_prefix.retained_prev = None;
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.retained_prev = None;
+            }
             return;
         };
         if !bridge.has_base_stream() {
-            self.paint.fast.upload_prefix.retained_prev = None;
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.retained_prev = None;
+            }
             return;
         }
         if bridge.is_manual_active() || bridge.has_uncomposited_frame() {
-            self.paint.fast.invalidate_upload_prefix();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.invalidate_upload_prefix();
+            }
             return;
         }
         let first_z_slot = bridge
@@ -225,7 +237,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                 && bridge.contents[0].key == sig.content_key
                 && bridge.contents[0].content_hash == sig.content_hash
         });
-        self.paint.fast.upload_prefix.retained_prev = Some(PrevRetainedUpload {
+        self.paint.fast.or_insert().upload_prefix.retained_prev = Some(PrevRetainedUpload {
             comp_len: self.instances.len(),
             base_len: bridge.base_instances.len(),
             first_z_slot,
@@ -237,9 +249,12 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     /// single stationary `Direct` layer, up to `[0..total)` when the trailing base suffix is also
     /// unchanged) while a stationary retained layer is mounted.
     fn compute_retained_certified_upload_prefix(&self) -> spans::CertifiedUploadRanges {
-        let t = &self.paint.fast.upload_prefix;
+        let Some(fast) = self.paint.fast.get() else {
+            return spans::CertifiedUploadRanges::EMPTY;
+        };
+        let t = &fast.upload_prefix;
         let k = self.paint.keep.or_init();
-        let tree_order = self.paint.fast.last_build_tree_order;
+        let tree_order = fast.last_build_tree_order;
         if t.prev_stream_gen == 0
             || self.instances.len() < MIN_UPLOAD_PREFIX_INSTANCES
             || t.prev_len < MIN_UPLOAD_PREFIX_INSTANCES

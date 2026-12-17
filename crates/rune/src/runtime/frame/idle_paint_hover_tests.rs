@@ -321,12 +321,12 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         "entering hover button must repaint immediately"
     );
     for _ in 0..120 {
-        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+        if !rt.frame(DT) && rt.core().paint.fast.or_init().idle_stamp.is_some() {
             break;
         }
     }
     assert!(
-        rt.core().paint.fast.idle_stamp.is_some(),
+        rt.core().paint.fast.or_init().idle_stamp.is_some(),
         "settled post-hover frame must arm idle_stamp"
     );
 
@@ -358,11 +358,11 @@ fn settled_post_hover_quiet_frame_skips_build_while_hover_change_repaints() {
         "leaving hover button must repaint immediately"
     );
     for _ in 0..120 {
-        if !rt.frame(DT) && rt.core().paint.fast.idle_stamp.is_some() {
+        if !rt.frame(DT) && rt.core().paint.fast.or_init().idle_stamp.is_some() {
             break;
         }
     }
-    assert!(rt.core().paint.fast.idle_stamp.is_some());
+    assert!(rt.core().paint.fast.or_init().idle_stamp.is_some());
     let paints_left = rt.core().paint_count();
     let skips_left = rt.core().idle_skip_counts().0;
     rt.core_mut().paint.passive_shape_mode = crate::el::PassiveShapeMode::Hold;

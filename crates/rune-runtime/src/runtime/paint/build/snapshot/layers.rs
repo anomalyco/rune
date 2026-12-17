@@ -7,11 +7,11 @@ use super::*;
 use super::super::*;
 use crate::runtime::paint::build::layers::{LayerScope, NodeLayers};
 
-impl paint_state::PaintState {
+impl PaintStateBuildSnapshotLayersExt for paint_state::PaintState {
     #[cold]
     #[inline(never)]
     #[allow(clippy::type_complexity)]
-    #[doc(hidden)] pub fn snapshot_open_turned_layer(
+    fn snapshot_open_turned_layer(
         &mut self,
         i: usize,
         key: Option<&str>,
@@ -29,14 +29,14 @@ impl paint_state::PaintState {
             crate::render::LayerTransform::Rotate { angle, pivot } => turn_matrix_pt(angle, pivot, inv_s),
             crate::render::LayerTransform::Affine([a, b, c, d, tx, ty]) => [a, b, c, d, tx * inv_s, ty * inv_s],
             crate::render::LayerTransform::Perspective(h) => {
-                if let Some(rec) = self.fast.snapshot.as_deref_mut() {
+                if let Some(rec) = self.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.warn("perspective_transform", key);
                 }
                 let [a, b, c, d, tx, ty] = crate::render::perspective_approx_affine(h);
                 [a, b, c, d, tx * inv_s, ty * inv_s]
             }
         };
-        if let Some(rec) = self.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if fade.iter().any(|&f| f != 0.0) {
                 rec.warn("soft_clip", key);
             }
@@ -55,7 +55,7 @@ impl paint_state::PaintState {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn snapshot_push_child_clip(
+    fn snapshot_push_child_clip(
         &mut self,
         i: usize,
         key: Option<&str>,
@@ -68,7 +68,7 @@ impl paint_state::PaintState {
         s: f32,
     ) {
         let inv_s = inv_scale(s);
-        let Some(rec) = self.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         if own_fade.iter().any(|&f| f != 0.0) && effective_opacity > 0.001 && !skip_paint {
             rec.warn("soft_clip", key);
         }
@@ -104,6 +104,12 @@ impl paint_state::PaintState {
     }
 }
 
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateBuildSnapshotLayersExt {
+    fn snapshot_open_turned_layer(&mut self, i: usize, key: Option<&str>, turn: crate::render::LayerTransform, outer: (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4], &mut Option<([f32; 4], [f32; 4])>), s: f32);
+    fn snapshot_push_child_clip(&mut self, i: usize, key: Option<&str>, prev_clip: [f32; 4], next_clip: [f32; 4], child_round: Option<([f32; 4], [f32; 4])>, own_fade: [f32; 4], skip_paint: bool, effective_opacity: f32, s: f32);
+}
+
 impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
 
     #[cold]
@@ -137,7 +143,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
             }
             parent = self.tree.nodes[p].parent();
         }
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             for &p_u32 in chain.iter().rev() {
                 let p = p_u32 as usize;
                 let Some(&(start, end)) = rec.node_op_ranges.get(p) else { continue };
@@ -171,7 +177,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         &mut self,
         to_parent: Option<Option<usize>>,
     ) {
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         match to_parent {
             None => {
                 while let Some(scope) = rec.scopes.pop() {
@@ -286,7 +292,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         let mut pushed_round_mask: Option<[f32; 4]> = None;
 
         let open_bounds = self.snapshot_open_bounds_px(node_turn, s);
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.node_round_mask = None;
             rec.node_open_bounds_px = open_bounds;
             if has_soft_clip && visible && effective_opacity > 0.001 {
@@ -358,7 +364,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         let push_opacity = !skip_paint && *isolate && group_alpha < 0.9999;
         let o = if push_opacity { 1.0 } else { group_alpha };
 
-        if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+        if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             if push_opacity {
                 rec.push(PaintCommand::PushOpacityGroup(group_alpha));
                 pushed_pops = pushed_pops.saturating_add(1);
@@ -400,7 +406,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
     ) {
         let srgb = self.paint.srgb_blend;
         let key = self.tree.nodes[i].key.as_deref();
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         let start = rec.node_cmd_start.min(rec.commands.len());
         let scale_c = |c: &mut Color| {
             if brightness <= 0.0 {
@@ -452,7 +458,7 @@ impl PaintBuildSnapshotLayersCoreExt for RuntimeCore {
         matrix: crate::color_matrix::ColorMatrix,
     ) {
         let key = self.tree.nodes[i].key.as_deref();
-        let Some(rec) = self.paint.fast.snapshot.as_deref_mut() else { return };
+        let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
         let start = rec.node_cmd_start.min(rec.commands.len());
         let mut untinted_media = false;
         for cmd in &mut rec.commands[start..] {

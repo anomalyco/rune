@@ -512,7 +512,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         }
         if clip != outer_clip && is_finite_clip(clip)
-            && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
         {
             rec.push(PaintCommand::PushClip(RoundedBox {
                 rect: clip_edges_to_xywh_pt(clip, rec.node_open_bounds_px, inv_s),
@@ -542,7 +542,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         let (rows, has_fx, has_grad, has_path, base_style) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
-                if pushed_text_clip && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if pushed_text_clip && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     rec.pop_one();
                 }
                 return;
@@ -698,7 +698,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                         .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
                         .or_else(|| element_href.clone())
                 };
-                if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {
                         let custom_origin = [rest_origin[0] + glide[0], rest_origin[1] + glide[1]];
@@ -786,7 +786,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         self.snapshot_text_carets(i, inv_s, o, color, clip, carets);
 
         if pushed_text_clip
-            && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()
+            && let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut())
         {
             rec.pop_one();
         }

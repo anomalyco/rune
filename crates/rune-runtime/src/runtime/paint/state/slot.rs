@@ -19,9 +19,9 @@ pub trait PaintEngineSlot: Any {
 
 /// Lazily initialized, zero-allocation-by-default type-erased slot for `PaintState::fast`.
 ///
-/// The concrete `PaintFastState` implementation (`impl PaintEngineSlot`, `Deref`/`DerefMut` bridge,
-/// and `PaintState::{fast, fast_mut, fast_or_insert}`) lives in `paint::content::shape_patch` so
-/// `paint::state` carries zero dependency on it.
+/// The concrete `PaintFastState` definition and `PaintStateShapePatchExt::{fast, fast_mut,
+/// fast_or_insert}` helpers live in `paint::content::shape_patch` (with `PaintSlotExt` implemented
+/// in `paint::caches`) so `paint::state` carries zero dependency on it.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct PaintFastSlot {

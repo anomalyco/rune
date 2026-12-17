@@ -4,7 +4,8 @@
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
 use crate::runtime::paint::keep::PaintKeep;
-use crate::runtime::paint::PaintSlotExt;
+#[allow(unused_imports)]
+use crate::runtime::paint::paint_ext::*;
 use crate::runtime::paint::state::PaintState;
 
 /// Byte threshold (`128 KiB`) where system allocators (notably Darwin `libmalloc`'s
@@ -300,10 +301,10 @@ impl PaintKeep {
     }
 }
 
-impl PaintState {
+impl PaintStateReclipRestExt for PaintState {
     /// Retained heap bytes of `PaintState`'s scratch vectors and auxiliary maps/sets (excluding
     /// `keep`, `text_quads`, and `present`, which report separately).
-    #[doc(hidden)] pub fn scratch_retained_bytes(&self) -> usize {
+    fn scratch_retained_bytes(&self) -> usize {
         #[inline(always)]
         fn vb<T>(v: &Vec<T>) -> usize {
             v.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -377,7 +378,7 @@ impl PaintState {
     /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
     /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
     /// (`RuntimeCore::release_hidden`).
-    #[doc(hidden)] pub fn release_hidden(&mut self) {
+    fn release_hidden(&mut self) {
         use crate::runtime::paint::state::BitVec;
         if let Some(keep) = self.keep.get_mut() {
             keep.release_hidden();
@@ -472,6 +473,12 @@ impl PaintState {
         { self.pixel_probes = None; }
         self.sync_paint_gauge(0, 0);
     }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait PaintStateReclipRestExt {
+    fn scratch_retained_bytes(&self) -> usize;
+    fn release_hidden(&mut self);
 }
 
 #[allow(clippy::too_many_arguments)]

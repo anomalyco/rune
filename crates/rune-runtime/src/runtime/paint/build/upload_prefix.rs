@@ -112,7 +112,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
 
     #[inline]
     fn upload_prefix_build_eligible(&self) -> bool {
-        let t = &self.paint.fast.upload_prefix;
+        let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix) else {
+            return false;
+        };
         let k = self.paint.keep.or_init();
         #[cfg(debug_assertions)]
         let debug_clean = k.check_mismatches == t.check_mismatches_before
@@ -175,7 +177,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     #[inline]
     fn begin_upload_prefix_frame(&mut self) {
         let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
-        let t = &mut self.paint.fast.upload_prefix;
+        let t = &mut self.paint.fast.or_insert().upload_prefix;
         let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
         // When a second `build()` runs in the same frame before GPU upload (`uploaded_stream_gen`
         // is non-zero and still lags `active_stream_gen`), do NOT anchor `prev_stream_gen` to the
@@ -205,10 +207,12 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     /// [`Self::upload_prefix_proof`].
     fn finish_upload_prefix_frame(&mut self) {
         if self.paint.is_snapshot() {
-            self.paint.fast.upload_prefix.invalidate();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.invalidate();
+            }
             return;
         }
-        let next_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
+        let next_gen = self.paint.fast.or_insert().upload_prefix.alloc_stream_gen();
         let hold_frame = (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
             && self.has_dirty_passive_shape())
         .then_some(self.paint.keep.or_init().frame);
@@ -223,7 +227,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             eligible: self.upload_prefix_build_eligible(),
         };
         let paint_count = pending.paint_count;
-        let t = &mut self.paint.fast.upload_prefix;
+        let t = &mut self.paint.fast.or_insert().upload_prefix;
         t.active_paint = paint_count;
         t.active_stream_gen = next_gen;
         t.active_len = self.instances.len();
@@ -239,7 +243,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     }
 
     fn ensure_pending_upload_prefix_proof(&self) {
-        let t = &self.paint.fast.upload_prefix;
+        let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix) else {
+            return;
+        };
         if t.last_proof.get().is_some()
             || t.active_stream_gen == 0
             || t.active_len != self.instances.len()
@@ -285,8 +291,11 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         &self,
         prev: retained::PrevRetainedUpload,
     ) -> spans::CertifiedUploadRanges {
-        let (t, k) = (&self.paint.fast.upload_prefix, self.paint.keep.or_init());
-        let (n, tree_order) = (self.tree.nodes.len(), self.paint.fast.last_build_tree_order);
+        let Some(fast) = self.paint.fast.get() else {
+            return spans::CertifiedUploadRanges::EMPTY;
+        };
+        let (t, k) = (&fast.upload_prefix, self.paint.keep.or_init());
+        let (n, tree_order) = (self.tree.nodes.len(), fast.last_build_tree_order);
         if n == 0
             || t.prev_len != prev.comp_len
             || k.instances.len() != prev.base_len
@@ -345,7 +354,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             sync_failed = true;
         }
         if sync_failed {
-            self.paint.fast.invalidate_upload_prefix();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.invalidate_upload_prefix();
+            }
         } else if let Some((pre_paint, pre_len)) = spliced_pre {
             let (lo, hi) = patched
                 .iter()
@@ -364,22 +375,28 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]) {
         let cur_len = self.instances.len();
         if patched.is_empty() {
-            let t = &self.paint.fast.upload_prefix;
+            let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix) else {
+                return;
+            };
             if !self.paint.is_snapshot() && t.active_stream_gen != 0 && t.active_len == cur_len {
                 let active_gen = t.active_stream_gen;
                 let paint = if t.active_paint != 0 { t.active_paint } else { self.paint_count() };
                 let proof = self.make_upload_prefix_proof((paint, active_gen, cur_len), active_gen, (0, 0), false, 0);
-                let t = &mut self.paint.fast.upload_prefix;
+                let t = &mut self.paint.fast.or_insert().upload_prefix;
                 (t.hold_build_frame, t.pending_build) = (None, None);
                 t.last_proof.set(Some(proof));
-            } else {
-                self.paint.fast.upload_prefix.hold_build_frame = None;
+            } else if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.hold_build_frame = None;
             }
             return;
         }
-        let t = &self.paint.fast.upload_prefix;
+        let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix) else {
+            return;
+        };
         if self.paint.is_snapshot() || t.active_stream_gen == 0 || t.active_len != cur_len {
-            self.paint.fast.upload_prefix.invalidate();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.invalidate();
+            }
             return;
         }
         let (min_slot, max_end) = patched
@@ -389,7 +406,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         let base_gen = t.active_stream_gen;
         let next_gen = crate::render::upload::prefix::next_patched_stream_gen();
         let proof = self.make_upload_prefix_proof((base_paint, base_gen, cur_len), next_gen, (0, 0), false, 0);
-        let t = &mut self.paint.fast.upload_prefix;
+        let t = &mut self.paint.fast.or_insert().upload_prefix;
         (t.prev_paint, t.prev_stream_gen, t.prev_len) = (base_paint, base_gen, cur_len);
         // Preserve `base_paint` across `LoopOnly` patches so post-`Unchanged` loops keep matching
         // the renderer's live shadow `held_paint` instead of jumping to an unsubmitted `paint_count`.
@@ -413,7 +430,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         allow_promote_hold: bool,
     ) {
         if self.paint.is_snapshot() {
-            self.paint.fast.upload_prefix.invalidate();
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.invalidate();
+            }
             return;
         }
         let (pre_paint, pre_len) = pre;
@@ -429,22 +448,26 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 dirty_max_end = dirty_max_end.max(hi);
             }
         }
-        let promoting_hold = {
-            let t = &self.paint.fast.upload_prefix;
+        let promoting_hold = self.paint.fast.get().is_some_and(|fast| {
+            let t = &fast.upload_prefix;
             allow_promote_hold
                 && t.hold_build_frame == Some(self.paint.keep.or_init().frame)
                 && t.active_stream_gen != 0
                 && t.active_len == pre_len
-        };
-        if promoting_hold && self.paint.fast.upload_prefix.last_proof.get().is_none() {
+        });
+        if promoting_hold
+            && self.paint.fast.get().is_none_or(|fast| fast.upload_prefix.last_proof.get().is_none())
+        {
             self.ensure_pending_upload_prefix_proof();
         }
-        let t = &self.paint.fast.upload_prefix;
-        let hold_proof = promoting_hold.then(|| t.last_proof.get()).flatten();
+        let hold_proof = promoting_hold
+            .then(|| self.paint.fast.get().and_then(|fast| fast.upload_prefix.last_proof.get()))
+            .flatten();
         let (base, p_cap, s_cap) = if let Some(hold) = hold_proof {
             let s_cap = if any_delta || cur_len != hold.base_len { 0 } else { hold.suffix_len };
             ((hold.base_paint, hold.base_stream_gen, hold.base_len), hold.prefix_len, s_cap)
-        } else if t.active_stream_gen != 0
+        } else if let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix)
+            && t.active_stream_gen != 0
             && t.active_len == pre_len
             && (t.uploaded_stream_gen == 0
                 || (t.active_stream_gen == t.uploaded_stream_gen
@@ -495,11 +518,11 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 ..spans::CertifiedUploadRanges::EMPTY
             };
         }
-        let next_gen = self.paint.fast.upload_prefix.alloc_stream_gen();
+        let next_gen = self.paint.fast.or_insert().upload_prefix.alloc_stream_gen();
         let proof_base = if ranges.has_clean_ranges() { base } else { (0, 0, 0) };
         let proof = self.make_upload_prefix_proof_ranges(proof_base, next_gen, ranges);
         let cur_paint = self.paint_count();
-        let t = &mut self.paint.fast.upload_prefix;
+        let t = &mut self.paint.fast.or_insert().upload_prefix;
         t.active_paint = cur_paint;
         (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
         t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(dirty_min);
@@ -521,12 +544,15 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             return;
         }
         let cur_len = self.instances.len();
-        let (active_paint, active_gen, active_len) = {
-            let t = &self.paint.fast.upload_prefix;
-            (t.active_paint, t.active_stream_gen, t.active_len)
-        };
+        let (active_paint, active_gen, active_len) =
+            self.paint.fast.get().map_or((0, 0, 0), |fast| {
+                let t = &fast.upload_prefix;
+                (t.active_paint, t.active_stream_gen, t.active_len)
+            });
         if self.paint.is_snapshot() || active_gen == 0 || active_len != cur_len {
-            self.paint.fast.upload_prefix.hold_build_frame = None;
+            if let Some(fast) = self.paint.fast.get_mut() {
+                fast.upload_prefix.hold_build_frame = None;
+            }
             return;
         }
         let base_paint = if active_paint != 0 { active_paint } else { pre.0 };
@@ -537,7 +563,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         }
         let proof_base = if prefix_len > 0 || suffix_len > 0 { (base_paint, active_gen, cur_len) } else { (0, 0, 0) };
         let proof = self.make_upload_prefix_proof(proof_base, active_gen, (prefix_len, suffix_len), prefix_has_layers, 0);
-        let t = &mut self.paint.fast.upload_prefix;
+        let t = &mut self.paint.fast.or_insert().upload_prefix;
         (t.hold_build_frame, t.pending_build) = (None, None);
         t.last_proof.set(Some(proof));
     }
@@ -628,8 +654,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     /// `patched` fast path instead of mismatching against the unsubmitted `paint_count()`.
     #[inline]
     fn upload_baseline_paint(&self, looped: bool) -> u64 {
-        if looped {
-            let t = &self.paint.fast.upload_prefix;
+        if looped
+            && let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix)
+        {
             if t.uploaded_paint != 0 && t.uploaded_len == self.instances.len() {
                 return t.uploaded_paint;
             }
@@ -650,17 +677,18 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         proof: Option<crate::render::UploadPrefixProof>,
         len: usize,
     ) {
-        let t = &mut self.paint.fast.upload_prefix;
         if let Some(p) = proof
             && p.next_stream_gen != 0
         {
+            let t = &mut self.paint.fast.or_insert().upload_prefix;
             t.uploaded_paint = paint;
             t.uploaded_stream_gen = p.next_stream_gen;
             t.uploaded_len = len;
             if t.active_stream_gen == p.next_stream_gen && t.active_len == len {
                 t.active_paint = paint;
             }
-        } else {
+        } else if let Some(fast) = self.paint.fast.get_mut() {
+            let t = &mut fast.upload_prefix;
             (t.uploaded_paint, t.uploaded_stream_gen, t.uploaded_len) = (0, 0, 0);
             (t.active_paint, t.active_stream_gen, t.active_len) = (0, 0, 0);
         }
@@ -678,7 +706,10 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             return;
         }
         let cur_len = self.instances.len();
-        let t = &mut self.paint.fast.upload_prefix;
+        let Some(fast) = self.paint.fast.get_mut() else {
+            return;
+        };
+        let t = &mut fast.upload_prefix;
         if t.active_stream_gen == 0
             || t.uploaded_stream_gen == 0
             || t.active_len != cur_len
@@ -702,7 +733,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         &self,
         looped: bool,
     ) -> Option<crate::render::UploadPrefixProof> {
-        let t = &self.paint.fast.upload_prefix;
+        let Some(t) = self.paint.fast.get().map(|fast| &fast.upload_prefix) else {
+            return None;
+        };
         if t.active_stream_gen == 0 || t.active_len != self.instances.len() {
             return None;
         }
@@ -738,7 +771,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     fn enclosing_layer_bounds_for_instance(&self, inst_idx: usize) -> Option<(usize, usize)> {
         let n = self.tree.nodes.len();
         let k = self.paint.keep.or_init();
-        let tree_order = self.paint.fast.last_build_tree_order;
+        let tree_order = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
         if n == 0
             || k.recs.len() != n
             || k.shift.len() != n
