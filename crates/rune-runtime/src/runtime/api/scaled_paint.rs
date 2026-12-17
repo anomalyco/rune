@@ -25,8 +25,9 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().paint_at_scale(scale)
     }
 
-    /// Like [`Self::paint_at_scale`], but writes into `out` reusing its existing vector
-    /// capacities so repeated steady-state scaled repaints perform zero buffer allocations.
+    /// Like [`Self::paint_at_scale`], but writes into `out`, reusing its `instances`, `marks`,
+    /// and (under `media`) `surfaces` backing buffers across steady-state frames (non-empty
+    /// effect vectors still allocate via `split_off` in `subtree.rs`).
     pub fn paint_at_scale_into(
         &mut self,
         scale: f32,
@@ -56,8 +57,9 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().paint_rect_at_scale(rect, scale)
     }
 
-    /// Like [`Self::paint_rect_at_scale`], but writes into `out` reusing its existing vector
-    /// capacities so repeated steady-state cropped repaints perform zero buffer allocations.
+    /// Like [`Self::paint_rect_at_scale`], but writes into `out`, reusing its `instances`, `marks`,
+    /// and (under `media`) `surfaces` backing buffers across steady-state frames (non-empty
+    /// effect vectors still allocate via `split_off` in `subtree.rs`).
     pub fn paint_rect_at_scale_into(
         &mut self,
         rect: [f32; 4],

@@ -83,47 +83,36 @@ impl FlattenScratch {
 thread_local! {
     static FLATTEN_SCRATCH: RefCell<FlattenScratch> = const { RefCell::new(FlattenScratch::new()) };
     static REST_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static REST_GEN: Cell<u64> = const { Cell::new(0) };
+    static TRIM_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 fn on_thread_rest_flatten_scratch() {
-    FLATTEN_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                slot.stack = Vec::new();
-                slot.side = SideStacks::new();
-                slot.sync_gauge();
-            }
-        })
-        .ok();
+    REST_GEN.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
+    FLATTEN_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.stack = Vec::new();
+            slot.side = SideStacks::new();
+            slot.sync_gauge();
+        }
+    }).ok();
 }
 
 fn on_thread_trim_flatten_scratch() {
-    FLATTEN_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                slot.stack.clear();
-                if slot.stack.capacity() > MAX_RETAINED_STACK_CAP {
-                    slot.stack.shrink_to(MAX_RETAINED_STACK_CAP);
-                }
-                slot.side.trim();
-                slot.sync_gauge();
-            }
-        })
-        .ok();
+    TRIM_GEN.try_with(|c| c.set(c.get().wrapping_add(1))).ok();
+    FLATTEN_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            slot.stack.clear();
+            if slot.stack.capacity() > MAX_RETAINED_STACK_CAP { slot.stack.shrink_to(MAX_RETAINED_STACK_CAP); }
+            slot.side.trim();
+            slot.sync_gauge();
+        }
+    }).ok();
 }
 
 #[inline]
 fn ensure_rest_hooks_registered() {
-    let already = REST_HOOKS_REGISTERED
-        .try_with(|c| {
-            if c.get() {
-                true
-            } else {
-                c.set(true);
-                false
-            }
-        })
-        .unwrap_or(true);
+    let already = REST_HOOKS_REGISTERED.try_with(|c| c.replace(true)).unwrap_or(true);
     if !already {
         crate::runtime::rest::register_thread_rest_hook(on_thread_rest_flatten_scratch);
         crate::runtime::rest::register_thread_trim_hook(on_thread_trim_flatten_scratch);
@@ -133,24 +122,24 @@ fn ensure_rest_hooks_registered() {
 struct FlattenScratchGuard {
     stack: Vec<FlattenFrame<'static>>,
     side: SideStacks,
+    rest_gen: u64,
+    trim_gen: u64,
 }
 
 impl FlattenScratchGuard {
     #[inline]
     fn take() -> Self {
-        let mut out = Self {
-            stack: Vec::new(),
-            side: SideStacks::new(),
-        };
-        FLATTEN_SCRATCH
-            .try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    out.stack = std::mem::take(&mut slot.stack);
-                    out.side = std::mem::take(&mut slot.side);
-                    slot.sync_gauge();
-                }
-            })
-            .ok();
+        ensure_rest_hooks_registered();
+        let rest_gen = REST_GEN.try_with(Cell::get).unwrap_or(0);
+        let trim_gen = TRIM_GEN.try_with(Cell::get).unwrap_or(0);
+        let mut out = Self { stack: Vec::new(), side: SideStacks::new(), rest_gen, trim_gen };
+        FLATTEN_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                out.stack = std::mem::take(&mut slot.stack);
+                out.side = std::mem::take(&mut slot.side);
+                slot.sync_gauge();
+            }
+        }).ok();
         out.stack.clear();
         out.side.clear();
         out
@@ -162,31 +151,29 @@ impl Drop for FlattenScratchGuard {
     fn drop(&mut self) {
         self.stack.clear();
         self.side.clear();
-        let stack = std::mem::take(&mut self.stack);
-        let side = std::mem::take(&mut self.side);
+        let mut stack = std::mem::take(&mut self.stack);
+        let mut side = std::mem::take(&mut self.side);
         if stack.capacity() == 0 && !side.has_capacity() {
             return;
         }
-        ensure_rest_hooks_registered();
-        FLATTEN_SCRATCH
-            .try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    if stack.capacity() > slot.stack.capacity() {
-                        slot.stack = stack;
-                    }
-                    if side.memo_records.capacity() > slot.side.memo_records.capacity() {
-                        slot.side.memo_records = side.memo_records;
-                    }
-                    if side.retained_siblings.capacity() > slot.side.retained_siblings.capacity() {
-                        slot.side.retained_siblings = side.retained_siblings;
-                    }
-                    if side.plain_kids.capacity() > slot.side.plain_kids.capacity() {
-                        slot.side.plain_kids = side.plain_kids;
-                    }
-                    slot.sync_gauge();
-                }
-            })
-            .ok();
+        let rest_now = REST_GEN.try_with(Cell::get).unwrap_or(self.rest_gen.wrapping_add(1));
+        if rest_now != self.rest_gen {
+            return;
+        }
+        let trim_now = TRIM_GEN.try_with(Cell::get).unwrap_or(self.trim_gen.wrapping_add(1));
+        if trim_now != self.trim_gen {
+            if stack.capacity() > MAX_RETAINED_STACK_CAP { stack.shrink_to(MAX_RETAINED_STACK_CAP); }
+            side.trim();
+        }
+        FLATTEN_SCRATCH.try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut() {
+                if stack.capacity() > slot.stack.capacity() { slot.stack = stack; }
+                if side.memo_records.capacity() > slot.side.memo_records.capacity() { slot.side.memo_records = side.memo_records; }
+                if side.retained_siblings.capacity() > slot.side.retained_siblings.capacity() { slot.side.retained_siblings = side.retained_siblings; }
+                if side.plain_kids.capacity() > slot.side.plain_kids.capacity() { slot.side.plain_kids = side.plain_kids; }
+                slot.sync_gauge();
+            }
+        }).ok();
     }
 }
 
