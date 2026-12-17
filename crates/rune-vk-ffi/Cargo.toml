@@ -1,0 +1,12 @@
+[package]
+name = "rune-vk-ffi"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Minimal first-party Vulkan 1.0-1.3 and extension FFI bindings over dlopen/dlsym for Linux and Android."
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

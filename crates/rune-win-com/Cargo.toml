@@ -1,0 +1,13 @@
+[package]
+name = "rune-win-com"
+version = "0.0.1"
+edition.workspace = true
+license.workspace = true
+description = "Minimal first-party Windows DirectX COM vtables (DXGI, D3D12, D3D11, DirectComposition) and System32 DLL loader cache."
+
+[target.'cfg(target_os = "windows")'.dependencies]
+rune-core = { workspace = true }
+rune-win32 = { workspace = true }
+
+[lints]
+workspace = true

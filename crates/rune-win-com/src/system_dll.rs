@@ -81,3 +81,7 @@ impl SystemDllCache {
         Some(winner)
     }
 }
+
+#[cfg(test)]
+#[path = "system_dll_tests.rs"]
+mod tests;

@@ -36,16 +36,6 @@ use crate::win_com::{
 };
 #[cfg(target_os = "windows")]
 pub use crate::win_com::load_system_dll;
-#[cfg(all(target_os = "windows", test))]
-use crate::win_com::system_dll::{SystemDllCache, system_dll_cache_key};
-
-// `win_com` is `cfg(target_os = "windows")` in `lib.rs`; mount the pure-Rust cache directly so
-// `d3d11_interop_tests` exercises the same implementation on non-Windows targets.
-#[cfg(all(not(target_os = "windows"), test))]
-#[path = "win_com/system_dll.rs"]
-mod system_dll;
-#[cfg(all(not(target_os = "windows"), test))]
-use self::system_dll::{SystemDllCache, system_dll_cache_key};
 
 #[cfg(target_os = "windows")]
 type CreateDeviceFn = unsafe extern "system" fn(

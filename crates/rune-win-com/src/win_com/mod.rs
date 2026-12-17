@@ -20,6 +20,8 @@ use core::mem::{offset_of, size_of};
 use core::ptr;
 use std::sync::OnceLock;
 
+use crate::system_dll;
+
 use rune_win32::Win32::Foundation::{FreeLibrary, HMODULE};
 use rune_win32::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
@@ -373,7 +375,6 @@ pub mod d3d11;
 pub mod d3d12;
 pub mod dcomp;
 pub mod dxgi;
-pub(crate) mod system_dll;
 
 pub use d3d11::*;
 pub use d3d12::*;

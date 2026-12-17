@@ -13,7 +13,7 @@ pub mod builtin_dxbc;
 pub mod builtin_spv;
 mod compact_wide_color;
 pub mod configure;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub mod d3d11_interop;
 pub mod direct;
@@ -21,7 +21,7 @@ pub mod direct;
 pub mod dx12;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
-pub mod win_com;
+pub use rune_win_com as win_com;
 #[cfg(any(target_os = "windows", all(test, not(target_arch = "wasm32"))))]
 pub mod dx12_compiler;
 pub mod error_hub;

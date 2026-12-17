@@ -85,6 +85,7 @@ libc = { workspace = true, optional = true }
 rune-objc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rune-win-com = { workspace = true }
 rune-win32 = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -92,6 +93,7 @@ rune-wayland = { workspace = true, features = ["wayland"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }
+rune-vk-ffi = { workspace = true }
 
 [dev-dependencies]
 rune-wgsl = { workspace = true }

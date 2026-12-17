@@ -32,7 +32,7 @@ pub mod surface;
 pub mod swapchain;
 pub mod sync;
 pub mod texture;
-pub mod vk_ffi;
+pub use rune_vk_ffi as vk_ffi;
 
 /// Standalone `rune-gpu` API types (bit-for-bit `wgpu-types` compatible, zero `wgpu` dependency).
 pub mod types {
