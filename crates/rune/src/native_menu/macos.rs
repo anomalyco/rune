@@ -198,7 +198,7 @@ fn current_dock_menu() -> Option<Retained<NSMenu>> {
 /// The jump list as the Dock menu: its tasks, then each category under a disabled title. A pick
 /// arrives as a link the app opens (`App::on_open_url`), as a Windows jump list entry does.
 pub(crate) fn set_jump_menu(list: &crate::jump_list::JumpList) {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     if !NSThread::is_main_thread() {
         return;
     }

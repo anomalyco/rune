@@ -14,24 +14,9 @@ use crate::{PhysicalKeyCode, Shortcut};
 
 // ── UIKit constants (plain Rust so planning & validation tests run on every OS) ─────────────
 
-/// `UIKeyModifierShift` (`1 << 17`).
-pub(crate) const UI_KEY_MODIFIER_SHIFT: isize = 1 << 17;
-/// `UIKeyModifierControl` (`1 << 18`).
-pub(crate) const UI_KEY_MODIFIER_CONTROL: isize = 1 << 18;
-/// `UIKeyModifierAlternate` (Option / Alt, `1 << 19`).
-pub(crate) const UI_KEY_MODIFIER_ALTERNATE: isize = 1 << 19;
-/// `UIKeyModifierCommand` (`⌘`, `1 << 20`).
-pub(crate) const UI_KEY_MODIFIER_COMMAND: isize = 1 << 20;
-
-const _: () = {
-    use crate::platform::ios::keys::{
-        UI_KEY_MODIFIER_ALTERNATE as KEYS_ALT, UI_KEY_MODIFIER_COMMAND as KEYS_CMD,
-        UI_KEY_MODIFIER_CONTROL as KEYS_CTRL, UI_KEY_MODIFIER_SHIFT as KEYS_SHIFT,
-    };
-    assert!(UI_KEY_MODIFIER_SHIFT == KEYS_SHIFT);
-    assert!(UI_KEY_MODIFIER_CONTROL == KEYS_CTRL);
-    assert!(UI_KEY_MODIFIER_ALTERNATE == KEYS_ALT);
-    assert!(UI_KEY_MODIFIER_COMMAND == KEYS_CMD);
+pub(crate) use rune_host::platform::target_hooks::ios_keys::{
+    UI_KEY_MODIFIER_ALTERNATE, UI_KEY_MODIFIER_COMMAND, UI_KEY_MODIFIER_CONTROL,
+    UI_KEY_MODIFIER_SHIFT,
 };
 
 /// `UIMenuOptionsDisplayInline` (`1 << 0`): displays child items inline between native separators.

@@ -579,15 +579,44 @@ pub(super) mod blob {
 
 #[cfg(target_os = "android")]
 mod native {
+    use std::sync::OnceLock;
+
     use rune_core::zeroize::Zeroizing;
 
     use crate::credentials::{Credential, CredentialError};
-    use crate::platform::android::credentials_jni;
 
     use super::{
         AndroidCredOps, delete_account_with, delete_with, read_account_with, read_with,
         write_account_with, write_with,
     };
+
+    /// Host-provided JNI bridge operations for Android Keystore credential storage.
+    #[derive(Clone, Copy)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) struct AndroidCredHooks {
+        pub(crate) get: fn(&str, &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError>,
+        pub(crate) set: fn(&str, &[u8], &[u8], Option<&str>) -> Result<(), CredentialError>,
+        pub(crate) delete: fn(&str) -> Result<bool, CredentialError>,
+        pub(crate) delete_prefix: fn(&str) -> Result<bool, CredentialError>,
+        pub(crate) list: fn(&str) -> Result<Vec<String>, CredentialError>,
+    }
+
+    static HOOKS: OnceLock<AndroidCredHooks> = OnceLock::new();
+
+    /// Registers the Android JNI credential bridge callbacks. The first registration wins.
+    pub(crate) fn register_hooks(hooks: AndroidCredHooks) {
+        HOOKS.get_or_init(|| hooks);
+    }
+
+    fn hooks() -> Result<&'static AndroidCredHooks, CredentialError> {
+        if let Some(hooks) = HOOKS.get() {
+            return Ok(hooks);
+        }
+        rune_host::platform::target_hooks::ensure_registered();
+        HOOKS.get().ok_or_else(|| {
+            CredentialError::Failed("Android credential store is not registered".into())
+        })
+    }
 
     struct RealAndroidKeystore;
 
@@ -597,7 +626,7 @@ mod native {
             storage_key: &str,
             aad: &[u8],
         ) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialError> {
-            credentials_jni::get(storage_key, aad)
+            (hooks()?.get)(storage_key, aad)
         }
 
         fn set(
@@ -607,19 +636,19 @@ mod native {
             secret: &[u8],
             replace_prefix: Option<&str>,
         ) -> Result<(), CredentialError> {
-            credentials_jni::set(storage_key, aad, secret, replace_prefix)
+            (hooks()?.set)(storage_key, aad, secret, replace_prefix)
         }
 
         fn delete(&self, storage_key: &str) -> Result<bool, CredentialError> {
-            credentials_jni::delete(storage_key)
+            (hooks()?.delete)(storage_key)
         }
 
         fn delete_prefix(&self, service_prefix: &str) -> Result<bool, CredentialError> {
-            credentials_jni::delete_prefix(service_prefix)
+            (hooks()?.delete_prefix)(service_prefix)
         }
 
         fn list(&self, service_prefix: &str) -> Result<Vec<String>, CredentialError> {
-            credentials_jni::list(service_prefix)
+            (hooks()?.list)(service_prefix)
         }
     }
 
@@ -662,5 +691,7 @@ mod native {
     }
 }
 
+#[cfg(target_os = "android")]
+pub(crate) use native::{AndroidCredHooks, register_hooks};
 #[cfg(target_os = "android")]
 pub(super) use native::{delete, delete_account, read, read_account, write, write_account};

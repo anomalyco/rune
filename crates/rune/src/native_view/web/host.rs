@@ -4,30 +4,11 @@
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use wasm_bindgen::{JsValue, prelude::*};
+use wasm_bindgen::JsValue;
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, upgrade_inner};
 use super::plan::{WebSlotPlan, build_frame_plan, responder_command_json, to_json};
-
-#[wasm_bindgen(module = "/src/platform/web/bridge.js")]
-extern "C" {
-    #[wasm_bindgen(js_name = attachNativeView)]
-    fn attach_native_view_js(
-        handle: &JsValue,
-        id: &str,
-        clip_el: &web_sys::HtmlElement,
-        container_el: &web_sys::HtmlElement,
-    );
-    #[wasm_bindgen(js_name = syncNativeViews)]
-    fn sync_native_views_js(handle: &JsValue, json: &str);
-    #[wasm_bindgen(js_name = focusNativeView)]
-    fn focus_native_view_js(handle: &JsValue, json: &str);
-    #[wasm_bindgen(js_name = hasNativeViewFocus)]
-    fn has_native_view_focus_js(handle: &JsValue) -> bool;
-    #[wasm_bindgen(js_name = detachNativeViews)]
-    fn detach_native_views_js(handle: &JsValue);
-}
 
 static NEXT_WEB_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -74,7 +55,7 @@ impl NativeViewsInner {
     /// Schedules a deferred DOM focus transition (`Enter` or `Reclaim`) through `bridge.js`.
     pub(crate) fn schedule_focus(&self, cmd: ResponderCommand) {
         let json = responder_command_json(cmd);
-        focus_native_view_js(&self.handle, &json);
+        rune_host::platform::target_hooks::web_focus_native_view(&self.handle, &json);
     }
 
     /// Whether any focus transitions are queued in this canvas's [`FocusInbox`].
@@ -91,7 +72,7 @@ impl NativeViewsInner {
     /// Whether browser keyboard focus currently resides inside any hosted native view on this
     /// canvas.
     pub(crate) fn has_hosted_first_responder(&self) -> bool {
-        has_native_view_focus_js(&self.handle)
+        rune_host::platform::target_hooks::web_has_native_view_focus(&self.handle)
     }
 
     /// Schedules reclaiming DOM focus back to Rune's canvas after a pointer press lands outside
@@ -148,7 +129,12 @@ impl NativeViewsInner {
             *inner.inbox.borrow_mut() = Some(Rc::downgrade(&self.inbox));
             if !inner.backend.is_attached_to(self.host_id) {
                 let id_str = plan.view_id.get().to_string();
-                attach_native_view_js(&self.handle, &id_str, clip_el, container_el);
+                rune_host::platform::target_hooks::web_attach_native_view(
+                    &self.handle,
+                    &id_str,
+                    clip_el.as_ref(),
+                    container_el.as_ref(),
+                );
                 inner.backend.set_attached_host(self.host_id);
             }
             if !self.tracked.iter().any(|t| t.id == plan.view_id) {
@@ -162,7 +148,7 @@ impl NativeViewsInner {
         }
 
         let json = to_json(&effective);
-        sync_native_views_js(&self.handle, &json);
+        rune_host::platform::target_hooks::web_sync_native_views(&self.handle, &json);
         self.last_plans = effective;
     }
 
@@ -186,7 +172,7 @@ impl NativeViewsInner {
         }
         self.last_plans.clear();
         if had_any {
-            detach_native_views_js(&self.handle);
+            rune_host::platform::target_hooks::web_detach_native_views(&self.handle);
         }
     }
 }

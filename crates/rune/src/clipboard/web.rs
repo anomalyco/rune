@@ -3,35 +3,11 @@
 use super::*;
 use std::time::Duration;
 
-mod web_file_js {
-    use wasm_bindgen::prelude::*;
-    #[wasm_bindgen(module = "/src/platform/web/bridge.js")]
-    extern "C" {
-        #[wasm_bindgen(js_name = claimWebFile)]
-        pub(super) fn claim_web_file(id: u32) -> bool;
-        #[wasm_bindgen(js_name = webFile)]
-        pub(super) fn web_file(id: u32) -> JsValue;
-        #[wasm_bindgen(js_name = releaseWebFile)]
-        pub(super) fn release_web_file(id: u32);
-        #[wasm_bindgen(js_name = readWebFile)]
-        pub(super) fn read_web_file(id: u32, max: u32) -> js_sys::Promise;
-    }
-}
-
-pub(super) fn register_web_file_ops() {
-    rune_transfer::clipboard::web_file::register_ops(rune_transfer::clipboard::web_file::WebFileOps {
-        claim_web_file: web_file_js::claim_web_file,
-        web_file: web_file_js::web_file,
-        release_web_file: web_file_js::release_web_file,
-        read_web_file: web_file_js::read_web_file,
-    });
-}
-
 impl Client {
     pub(super) fn read_for(&self, purpose: Purpose) {
         // Start the permission-sensitive operation before yielding the input handler.
         let forms = purpose.forms();
-        let promise = crate::platform::web::platform::read_clipboard(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
+        let promise = rune_host::platform::target_hooks::web_read_clipboard(forms != Forms::Text, forms == Forms::All, MAX_IMAGE_BYTES as u32);
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
         rune_core::web_promise::spawn_local(async move {
             let content = match rune_core::web_promise::JsFuture::from(promise).await {
@@ -186,7 +162,7 @@ impl Client {
                         true
                     }) as Box<dyn FnMut(String) -> bool>);
                     use wasm_bindgen::JsCast;
-                    let promise = crate::platform::web::platform::write_clipboard_image(
+                    let promise = rune_host::platform::target_hooks::web_write_clipboard_image(
                         extract.as_ref().unchecked_ref(),
                         check_outcome.as_ref().unchecked_ref(),
                         MAX_IMAGE_BYTES as u32,
@@ -221,7 +197,7 @@ impl Client {
                     } else {
                         content.url().unwrap_or("")
                     };
-                    let promise = crate::platform::web::platform::write_clipboard(text, content.html().unwrap_or(""), png);
+                    let promise = rune_host::platform::target_hooks::web_write_clipboard(text, content.html().unwrap_or(""), png);
                     rune_core::web_promise::spawn_local(async move {
                         match rune_core::web_promise::JsFuture::from(promise).await {
                             Ok(_) => if let Some(r) = copy_reply { r.send(Ok(())); },

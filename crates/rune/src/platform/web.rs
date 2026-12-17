@@ -735,14 +735,16 @@ async fn sleep_turn(delay: Duration) {
     rune_core::web_promise::JsFuture::from(promise).await.ok();
 }
 
-/// Publishes `rune_render`'s companion web host services and the `wasm32` callbacks in
-/// `platform::target_hooks`.
+/// Publishes `rune_render`'s companion web host services, `rune_transfer`'s web file bridges, and
+/// the `wasm32` callbacks in `platform::target_hooks`.
 ///
-/// The companion `WebHostServices` table is published strictly before `TargetHostHooks` so no
-/// reader observes `TargetHostHooks` while `rune_render` lacks its web scope/summary hooks.
+/// Companion hook tables are published strictly before `TargetHostHooks` so no reader observes
+/// `TargetHostHooks` while `rune_render` or `rune_transfer` lacks its web hooks.
 pub(crate) fn ensure_target_host_hooks() {
     crate::ensure_el_hooks();
     health::ensure_web_host_services();
+    platform::register_web_file_ops();
+    platform::register_file_handle_ops();
     crate::platform::target_hooks::register(crate::platform::target_hooks::TargetHostHooks {
         web_sample_primary_memory: sample_primary_memory,
         web_sample_island_memory: sample_island_memory,
@@ -763,6 +765,20 @@ pub(crate) fn ensure_target_host_hooks() {
         web_touch_controls: touch_controls,
         web_run_app: run_erased,
         web_report_island_error: report_island_error,
+        web_read_clipboard: platform::read_clipboard,
+        web_write_clipboard: platform::write_clipboard,
+        web_write_clipboard_image: platform::write_clipboard_image,
+        web_claim_picked_file: platform::claim_picked_file,
+        web_attach_native_view: platform::attach_native_view,
+        web_sync_native_views: platform::sync_native_views,
+        web_focus_native_view: platform::focus_native_view,
+        web_has_native_view_focus: platform::has_native_view_focus,
+        web_detach_native_views: platform::detach_native_views,
+        web_open_url: open_url,
+        web_open_url_same_tab: open_url_same_tab,
+        web_print_pdf: platform::print_pdf,
+        web_print_html: platform::print_html,
+        web_print_rgba_pages: platform::print_rgba_pages,
         #[cfg(debug_assertions)]
         web_take_dev_state: dev_state::take_stored,
     });

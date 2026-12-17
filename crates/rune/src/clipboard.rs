@@ -58,7 +58,9 @@ pub use web::{
 
 /// Registers host-owned platform callbacks in `rune-transfer` once.
 pub(crate) fn ensure_host_hooks() {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
+    #[cfg(any(target_os = "android", target_arch = "wasm32"))]
+    rune_host::platform::target_hooks::ensure_registered();
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         #[cfg(all(
@@ -81,21 +83,6 @@ pub(crate) fn ensure_host_hooks() {
                 shutdown: primary::shutdown,
             },
         );
-        #[cfg(target_os = "android")]
-        rune_transfer::clipboard::android::register_hooks(
-            rune_transfer::clipboard::android::AndroidClipboardHooks {
-                available: crate::platform::android::bridge::clipboard_available,
-                write_text: crate::platform::android::bridge::clipboard_write_text,
-                write_image: crate::platform::android::bridge::clipboard_write_image,
-                write_html: crate::platform::android::bridge::clipboard_write_html,
-                read_text: crate::platform::android::bridge::clipboard_read_text,
-                read_content: crate::platform::android::bridge::clipboard_read_content,
-                revision: crate::platform::android::bridge::clipboard_revision,
-                clear: crate::platform::android::bridge::clipboard_clear,
-            },
-        );
-        #[cfg(target_arch = "wasm32")]
-        web::register_web_file_ops();
     });
 }
 
@@ -147,7 +134,7 @@ pub(crate) fn register_clipboard() {
 #[cold]
 #[inline(never)]
 fn register_clipboard_cold() {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     #[cfg(target_os = "macos")]
     crate::overlay::runtime_hooks::shell_presenters::register_tiff_to_png();
     #[cfg(not(target_arch = "wasm32"))]

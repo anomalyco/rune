@@ -75,7 +75,7 @@ pub(super) fn build_html_document(html: &str, options: &PrintOptions) -> String 
 #[cfg(target_arch = "wasm32")]
 pub(super) mod live {
     use super::{build_html_document, build_page_css, escape_html};
-    use crate::platform::web::platform as js;
+    use rune_host::platform::target_hooks;
     use crate::print::{PreparedSource, PrintError, PrintOptions, PrintOutcome, PrintResult};
 
     pub(in super::super) fn is_supported() -> bool {
@@ -88,10 +88,10 @@ pub(super) mod live {
         }
 
         let res = match source {
-            PreparedSource::Pdf(bytes) => js::print_pdf(bytes, options.job_name_str()),
+            PreparedSource::Pdf(bytes) => target_hooks::web_print_pdf(bytes, options.job_name_str()),
             PreparedSource::Html(html) => {
                 let doc = build_html_document(html, options);
-                js::print_html(&doc)
+                target_hooks::web_print_html(&doc)
             }
             PreparedSource::Pages(pages) => {
                 let dims = js_sys::Uint32Array::new_with_length((pages.len() * 2) as u32);
@@ -103,7 +103,7 @@ pub(super) mod live {
                 }
                 let css = build_page_css(options);
                 let title = escape_html(options.job_name_str());
-                js::print_rgba_pages(&dims, &buffers, &css, &title)
+                target_hooks::web_print_rgba_pages(&dims, &buffers, &css, &title)
             }
         };
 

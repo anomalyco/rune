@@ -25,7 +25,7 @@ impl KeyEquivalent {
     /// and "cmd+shift+=" is "=" with ⇧⌘ (shown ⇧⌘=), as the accelerator names them. AppKit
     /// matches either on any layout, where the shifted symbol ("+") would depend on the layout.
     pub(crate) fn new(shortcut: &Shortcut) -> Self {
-        crate::ensure_el_hooks();
+        rune_host::app::ensure_host_hooks();
         use PhysicalKeyCode::*;
         let scalar = match shortcut.physical_key() {
             Escape => 0x1b, Enter => 0x0d, Tab => 9, Backspace => 8, Space => 32,
@@ -52,7 +52,7 @@ pub(crate) fn set_key_equivalent(
     item: &rune_objc::app_kit::NSMenuItem,
     shortcut: Option<&Shortcut>,
 ) {
-    crate::ensure_el_hooks();
+    rune_host::app::ensure_host_hooks();
     let (key, mask) =
         shortcut.map(KeyEquivalent::new).map_or((String::new(), 0), |e| (e.key, e.mask));
     let ns_key = rune_objc::NSString::from_str(&key);
