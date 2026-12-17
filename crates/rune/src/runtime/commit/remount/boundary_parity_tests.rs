@@ -603,30 +603,39 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                 rt_bounded.stats.bounded_remounts,
                 rt_bounded.stats.remounts,
             );
-            let scrollport_text_ids = |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<u64> {
-                let nodes = &rt.core().tree.nodes;
-                let Some(vp_idx) = nodes.iter().position(|n| n.key.as_deref() == Some("timeline-vp")) else {
-                    return std::collections::HashSet::new();
+            // Track by stable node path rather than `NodeId`: evicted unmemoized virtual rows
+            // drop their `path_ids` entries on commit and receive fresh `NodeId`s on re-entry,
+            // while `VirtualList` retains their measured heights keyed by row index.
+            let scrollport_text_paths =
+                |rt: &Runtime<WorkspaceApp>| -> std::collections::HashSet<String> {
+                    let nodes = &rt.core().tree.nodes;
+                    let Some(vp_idx) = nodes
+                        .iter()
+                        .position(|n| n.key.as_deref() == Some("timeline-vp"))
+                    else {
+                        return std::collections::HashSet::new();
+                    };
+                    let mut vp_end = vp_idx + 1;
+                    while vp_end < nodes.len()
+                        && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx)
+                    {
+                        vp_end += 1;
+                    }
+                    nodes[(vp_idx + 1)..vp_end]
+                        .iter()
+                        .filter(|n| n.text().is_some())
+                        .map(|n| n.path.to_string())
+                        .collect()
                 };
-                let mut vp_end = vp_idx + 1;
-                while vp_end < nodes.len() && nodes[vp_end].parent().is_some_and(|p| p >= vp_idx) {
-                    vp_end += 1;
-                }
-                nodes[(vp_idx + 1)..vp_end]
-                    .iter()
-                    .filter(|n| n.text().is_some())
-                    .map(|n| n.id.0)
-                    .collect()
-            };
             let (mut max_b_visits, mut max_b_placed, mut max_b_text) = (0usize, 0usize, 0usize);
             let (mut max_r_placed, mut max_r_text) = (0usize, 0usize);
-            let mut seen_vp_text = scrollport_text_ids(&rt_bounded);
+            let mut seen_vp_text = scrollport_text_paths(&rt_bounded);
             let mut exact_new_only_remounts = 0usize;
 
             for step in 0..36 {
                 let delta = if step < 24 { -140.0 } else { 140.0 };
                 let c_before = rt_bounded.stats.commits;
-                let prev_vp_text = scrollport_text_ids(&rt_bounded);
+                let prev_vp_text = scrollport_text_paths(&rt_bounded);
 
                 rt_bounded.wheel(450.0, 300.0, delta);
                 rt_bounded.frame(DT);
@@ -641,7 +650,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                         rt_bounded.stats.layout_nodes,
                         rt_bounded.stats.layout_total_nodes
                     );
-                    let cur_vp_text = scrollport_text_ids(&rt_bounded);
+                    let cur_vp_text = scrollport_text_paths(&rt_bounded);
                     let newly_mounted_text = cur_vp_text.difference(&prev_vp_text).count();
                     let reused_vp_text = cur_vp_text.intersection(&prev_vp_text).count();
                     let all_previously_measured = cur_vp_text.is_subset(&seen_vp_text);
@@ -661,7 +670,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
                         );
                         exact_new_only_remounts += 1;
                     }
-                    seen_vp_text.extend(cur_vp_text.iter().copied());
+                    seen_vp_text.extend(cur_vp_text);
                     max_b_visits = max_b_visits.max(rt_bounded.stats.layout_solver_visits);
                     max_b_placed = max_b_placed.max(rt_bounded.stats.layout_placed_nodes);
                     max_b_text = max_b_text.max(rt_bounded.stats.layout_text_visited_nodes);
