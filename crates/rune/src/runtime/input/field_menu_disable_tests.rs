@@ -493,3 +493,60 @@ fn empty_popup_menu_from_el_field_menu_suppresses_popup_and_commits_state() {
     assert_eq!(frt.state.fallback_reqs, 0, "empty PopupMenu must not invoke on_field_menu");
     assert!(frt.popup_menu().is_none());
 }
+
+#[test]
+fn secondary_claim_web_requires_focused_field() {
+    struct S { a: TextEdit, b: TextEdit, custom: TextEdit }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(320.0, 180.0)
+            .gap(8.0)
+            .child(text_input(&s.a, st).key("a").size(280.0, 32.0).single_line().without_field_menu().on_edit(|s: &mut S| &mut s.a))
+            .child(text_input(&s.b, st).key("b").size(280.0, 32.0).single_line().without_field_menu().on_edit(|s: &mut S| &mut s.b))
+            .child(
+                text_input(&s.custom, st).key("custom").size(280.0, 32.0).single_line().without_field_menu()
+                    .on_edit(|s: &mut S| &mut s.custom)
+                    .on_secondary_press(|_: &mut S, _, _| {}),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { a: TextEdit::new("alpha"), b: TextEdit::new("beta"), custom: TextEdit::new("gamma") },
+        view,
+        (320.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (pa, pb, pc) = (drawn_byte_pt(&rt, "a", 1), drawn_byte_pt(&rt, "b", 1), drawn_byte_pt(&rt, "custom", 1));
+
+    // No focused field: secondary_claim_web stays "app".
+    rt.secondary_down(pa.0, pa.1);
+    assert_eq!(rt.core().secondary_claim_web(), "app");
+    assert_eq!(rt.core().secondary_claim(), "app");
+    rt.core_mut().secondary_abandon();
+    rt.secondary_up(pa.0, pa.1);
+
+    // Focus field A: right-clicking B stays "app" (never arm A); right-clicking A returns "app_field".
+    rt.update(|s, _| s.a.focused = true);
+    rt.frame(0.0);
+    rt.secondary_down(pb.0, pb.1);
+    assert_eq!(rt.core().secondary_claim_web(), "app");
+    rt.core_mut().secondary_abandon();
+    rt.secondary_up(pb.0, pb.1);
+
+    rt.secondary_down(pa.0, pa.1);
+    assert_eq!(rt.core().secondary_claim_web(), "app_field");
+    assert_eq!(rt.core().secondary_claim(), "app");
+    rt.core_mut().secondary_abandon();
+    rt.secondary_up(pa.0, pa.1);
+
+    // Focused field with explicit on_secondary_press also yields "app_field" (still "app" for secondary_claim).
+    rt.update(|s, _| { s.a.focused = false; s.custom.focused = true; });
+    rt.frame(0.0);
+    rt.secondary_down(pc.0, pc.1);
+    assert_eq!(rt.core().secondary_claim_web(), "app_field");
+    assert_eq!(rt.core().secondary_claim(), "app");
+    rt.core_mut().secondary_abandon();
+    rt.secondary_up(pc.0, pc.1);
+}

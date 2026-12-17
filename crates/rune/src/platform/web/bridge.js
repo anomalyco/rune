@@ -131,6 +131,27 @@ function isPlainCopyChord(event) {
     return isPrimaryShortcut(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'c';
 }
 
+function isPasteKeyV(event) {
+    const key = typeof event.key === 'string' ? event.key : '';
+    return key.toLowerCase() === 'v' || (!/^[a-z]$/i.test(key) && event.code === 'KeyV');
+}
+
+// Matches `rune_core::keys::KeyEvent::edit_command_on` so canvas/a11y capture never swallows
+// app shortcuts (macOS Ctrl+V / Shift+Insert, non-macOS Meta+V, or Ctrl/Cmd+Shift+V).
+function isPrimaryPasteChord(event, mac = isMac()) {
+    if (event.getModifierState?.('AltGraph')) return false;
+    if (isPrimaryShortcut(event, mac) && !event.altKey && !event.shiftKey) return isPasteKeyV(event);
+    return !mac && !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
+}
+
+// Broader match for hidden fields, mirror textboxes, and middle-paste clearing so native
+// Ctrl/Cmd+Shift+V (paste plain text) and existing app-IME tests keep working inside fields.
+function isPasteKeyChord(event) {
+    if (event.getModifierState?.('AltGraph')) return false;
+    if (Boolean(event.metaKey) !== Boolean(event.ctrlKey) && !event.altKey) return isPasteKeyV(event);
+    return !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
+}
+
 function browserShortcut(event, inField = false) {
     if (event.key === 'F5' || event.key === 'F12' || BROWSER_NAV_KEYS.includes(event.key)) return true;
     if (!inField && FUNCTION_KEY.test(event.key)) return true;
@@ -1516,21 +1537,26 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         handledPastes.add(event);
         event.preventDefault();
         const data = event.clipboardData;
+        const text = data?.getData('text/plain') ?? '';
+        // Files, images, and HTML go only to non-secure fields: skip sending an empty paste when
+        // stripping them leaves no text so a password selection is not wiped.
+        if (isSecure && !text && (data?.getData('text/html')
+            || [...(data?.files ?? [])].some(Boolean)
+            || [...(data?.items ?? [])].some(i => i?.kind === 'file'))) return;
         h.image = !isSecure ? findClipboardImageFile(data?.items, data?.files) : undefined;
-        // Files go only to non-secure text fields: a password field takes text alone.
         const files = !isSecure ? offerFiles(clipboardFiles(data)) : [];
         try {
-            send({ kind: 'paste', text: data?.getData('text/plain') ?? '', html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
+            send({ kind: 'paste', text, html: !isSecure ? data?.getData('text/html') ?? '' : '', image: !!h.image, files }, () => settleFiles(files));
         } finally {
             if (h.syncing) queueMicrotask(() => { h.image = undefined; });
             else h.image = undefined;
         }
     };
-    const ownsAppImePaste = target => {
+    const ownsPaste = target => {
         const active = activeElementIn(h);
-        if (active && active !== textarea && isEditableElement(active)) return false;
+        if (active && active !== h.field && isEditableElement(active)) return false;
         if (isInsideNode(a11y, target)) return true;
-        const activeOwned = active === textarea
+        const activeOwned = active === h.field
             || active === canvas
             || isInsideNode(a11y, active)
             || (!embedded && !h.clickThroughEmpty && !h.preserveHostFocus
@@ -1539,17 +1565,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (target === document.body || target === document.documentElement || target === document) return activeOwned;
         return false;
     };
-    const isPasteKeyChord = event => {
-        const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
-        return (chord && event.key?.toLowerCase?.() === 'v') || (event.shiftKey && event.key === 'Insert');
-    };
-    const handleAppImePaste = event => {
+    const handleBridgePaste = event => {
         if (h.disposed || event.defaultPrevented || handledPastes.has(event)) return;
-        if (!isAppImeField(h.field)) return;
+        if (!h.key && !isAppImeField(h.field)) return;
         const target = rawTarget(event);
         if (isEditableElement(target)) return;
-        if (!ownsAppImePaste(target)) return;
-        deliverPaste(event, false);
+        if (!ownsPaste(target)) return;
+        deliverPaste(event, !!h.key && h.field === password);
     };
     for (const field of [textarea, input, password]) {
         const isSecure = field === password;
@@ -1666,11 +1688,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             // keys (matching canvas focus) rather than text input for the hidden proxy.
             const printableKey = !inField && !chord && typeof event.key === 'string'
                 && Array.from(event.key).length === 1 && !/[\u0000-\u001f\u007f-\u009f]/.test(event.key);
-            if ((inField || appImeField) && ((chord && event.key.toLowerCase() === 'v') || (event.shiftKey && event.key === 'Insert'))) {
+            if ((inField || appImeField) && isPasteKeyChord(event)) {
                 clearMiddlePasteSuppression(h);
             }
             if (!chord && !functionKey && !mediaKey && !browserNavKey && !printableKey && !editing.includes(event.key)) return;
-            if ((inField || appImeField) && chord && event.key.toLowerCase() === 'v') return;
+            if ((inField || appImeField) && isPasteKeyChord(event)) return;
             // Browser-reserved chords stay un-prevented unless a Rune handler consumes them
             // synchronously (signaled via `syncKey`), while text-editing chords always preventDefault.
             const browser = browserShortcut(event, inField);
@@ -1742,18 +1764,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         listen(field, 'blur', event => { if (isTempClipboard(event)) return; h.shift = false; onFieldLostFocus(event); });
         listen(field, 'focusout', onFieldLostFocus);
     }
-    // In app-IME apps (`isAppImeField(h.field)`), `keydown` leaves Cmd/Ctrl+V un-prevented so the
-    // browser fires a native `paste` event. When a DOM selection is active (for example on a
-    // mirrored a11y `<button>` or `<p>`), browsers target that `paste` event at the selection's
-    // container rather than the hidden textarea; catch those non-editable pastes on `a11y` and
+    // When a Rune field or app-IME proxy is active, `keydown` leaves paste chords un-prevented so
+    // the browser fires a native `paste` event without `clipboard-read`. When DOM focus or a
+    // selection sits on the canvas, document, or a mirrored a11y `<button>`/`<p>` rather than the
+    // hidden field (including `Edit › Paste`), catch those non-editable pastes on `a11y` and
     // `document` through the shared delivery path while leaving native inputs and other islands alone.
     listen(a11y, 'keydown', event => {
         if (h.disposed || h.syncing || h.autoscroll || event.isComposing || event.keyCode === 229) return;
-        if (!isAppImeField(h.field) || isEditableElement(rawTarget(event))) return;
+        if ((!h.key && !isAppImeField(h.field)) || isEditableElement(rawTarget(event))) return;
         if (isPasteKeyChord(event)) clearMiddlePasteSuppression(h);
     });
-    listen(a11y, 'paste', handleAppImePaste);
-    listen(document, 'paste', handleAppImePaste);
+    listen(a11y, 'paste', handleBridgePaste);
+    listen(document, 'paste', handleBridgePaste);
     // Synchronous copy support for read-only `El::selectable` selections (`Edit › Copy` / ⌘C).
     listen(document, 'copy', event => {
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
@@ -1955,6 +1977,17 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             send({ kind: 'leave' });
         }
     }, { passive: true });
+    listen(canvas, 'keydown', event => {
+        if (h.disposed || h.syncing || h.autoscroll || event.isComposing || event.keyCode === 229) return;
+        if ((!h.key && !isAppImeField(h.field)) || isEditableElement(rawTarget(event))) return;
+        if (!isPrimaryPasteChord(event)) return;
+        h.shift = event.shiftKey;
+        clearMiddlePasteSuppression(h);
+        // Stop before rune-window's bubble listener so the chord never triggers an async
+        // `navigator.clipboard` read or double-pastes; leave default un-prevented so the browser
+        // dispatches its synchronous `paste` event with `clipboardData`.
+        event.stopImmediatePropagation?.();
+    }, { capture: true });
     listen(canvas, 'keydown', event => {
         const used = h.keyUsed;
         const tabExited = h.tabExiting;
@@ -2236,9 +2269,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 const tag = event.target?.tagName;
                 if ((tag === 'BUTTON' || tag === 'A') && (event.key === 'Enter' || event.key === ' ') && !event.ctrlKey && !event.metaKey && !event.altKey) return;
                 const chord = (event.metaKey || event.ctrlKey) && !event.getModifierState?.('AltGraph');
+                const macShiftInsert = isMac() && !!event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Insert';
                 const nav = ['Escape', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'];
-                if (!chord && !nav.includes(event.key)) return;
-                if (isAppImeField(h.field) && chord && event.key.toLowerCase() === 'v') return;
+                if (!chord && !macShiftInsert && !nav.includes(event.key)) return;
+                if (isAppImeField(h.field) ? isPasteKeyChord(event) : (h.key && isPrimaryPasteChord(event))) return;
                 const browser = browserShortcut(event, false);
                 if (!browser) event.preventDefault();
                 h.keyUsed = false;
@@ -2857,8 +2891,9 @@ export function syncCopy(h, text) {
 }
 
 // What the right-click Rune just heard is on: 'app' (an element's menu, which Rune draws),
+// 'app_field' (an app-owned menu on a text field, which Shift+right-click overrides to 'field'),
 // 'primary' (macOS Ctrl+click kept primary by `El::control_click_presses`), 'field', 'text' or ''
-// (`Runtime::secondary_claim`).
+// (`RuntimeCore::secondary_claim_web`).
 export function syncSecondary(h, claim) {
     h.secondary = claim;
 }
@@ -4282,7 +4317,9 @@ function syncHoverLink(h) {
 function armMenu(h, x, y, browser) {
     disarmMenu(h);
     if (h.secondary === 'primary') { h.secondary = ''; h.menu = 'rune'; return false; }
-    const claim = h.secondary === 'app' && browser ? 'text' : h.secondary;
+    const claim = h.secondary === 'app_field'
+        ? (browser ? (h.key ? 'field' : 'text') : 'app')
+        : (h.secondary === 'app' && browser ? 'text' : h.secondary);
     h.secondary = '';
     if (claim === 'app') { h.menu = 'rune'; return false; }
     h.menu = 'browser';
@@ -4665,7 +4702,7 @@ function ensureA11yNode(h, item, tag, key) {
                     (ev.key === 'Delete' && el.selectionStart === el.value.length && el.selectionEnd === el.value.length)
                 );
                 if (!chord && !sendBackDel && !atBoundaryDel && !nav.includes(ev.key)) return;
-                if (chord && ['a', 'c', 'x', 'v', 'z', 'y'].includes(ev.key.toLowerCase()) && !el._secure) return;
+                if (!el._secure && ((chord && ['a', 'c', 'x', 'z', 'y'].includes(ev.key.toLowerCase())) || isPasteKeyChord(ev))) return;
                 if (h.key !== el._a11yPath) h.send({ kind: 'a11y_press', path: el._a11yPath });
                 const browser = browserShortcut(ev, true);
                 const deferTabPrevent = h.preserveHostFocus && ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey;

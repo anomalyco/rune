@@ -668,16 +668,7 @@ impl Running {
             }
             Some("file_drag_over" | "file_drag_leave" | "file_drop" | "text_drag_over" | "text_drop") => return self.handle_file_drop(event, window),
             Some("paste") => {
-                let text = match event.get_mut("text") {
-                    Some(rune_json::Value::String(s)) => std::mem::take(s),
-                    _ => String::new(),
-                };
-                let mut content = crate::ClipboardContent::new(text);
-                if let Some(rune_json::Value::String(html)) = event.get_mut("html") && !html.is_empty() {
-                    content = content.with_html(std::mem::take(html));
-                }
-                // Claim the page's file handles now, so dropping the paste releases them.
-                let content = content.with_web_files(crate::clipboard::web_file::from_event(&event["files"]));
+                let content = super::take_paste_content(event);
                 let image = (event["image"].as_bool() == Some(true)).then_some(&self.input.handle);
                 self.app.paste_event(&self.clipboard, content, image);
             }

@@ -459,6 +459,13 @@ impl RuntimeCore {
     /// a text field, `"text"` on selectable text alone, `""` on nothing of Rune's.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub fn secondary_claim(&self) -> &'static str {
+        match self.secondary_claim_web() { "app_field" => "app", claim => claim }
+    }
+
+    /// Like [`Self::secondary_claim`], returning `"app_field"` when an app-owned menu claims the
+    /// currently focused text field so `Shift+Right-click` on web arms only that field.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    #[doc(hidden)] pub fn secondary_claim_web(&self) -> &'static str {
         if self.pointer.press.held().is_some_and(|h| h.button == crate::PointerButton::Secondary) {
             return "app";
         }
@@ -471,10 +478,14 @@ impl RuntimeCore {
         let n = &self.tree.nodes[i];
         let disabled = self.node_disabled(i);
         if n.input.is_some() && disabled { return ""; }
-        if !disabled && (matches!(link, Some(capture::SecondaryLink::Explicit(_))) || n.handlers.on_secondary_press.is_some() || self.has_image_menu(i))
+        let focused_field = !disabled && self.kbd.focus.path() == Some(path)
+            && n.input.as_deref().is_some_and(|input| input.access.is_some());
+        let explicit_link = matches!(link, Some(capture::SecondaryLink::Explicit(_)));
+        let image_menu = self.has_image_menu(i);
+        if !disabled && (explicit_link || n.handlers.on_secondary_press.is_some() || image_menu)
             || self.selection_menu_provider(i).is_some()
         {
-            return "app";
+            return if focused_field && n.handlers.on_secondary_press.is_some() && !explicit_link && !image_menu { "app_field" } else { "app" };
         }
         if matches!(link, Some(capture::SecondaryLink::Default(_))) {
             return if self.is_selectable(i) { "text" } else { "" };
@@ -486,7 +497,10 @@ impl RuntimeCore {
         {
             let on_pill = input.on_pill_secondary.is_some()
                 && self.pointer.pos.and_then(|(x, y)| self.input_pill_at(i, x, y)).is_some();
-            return if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) { "app" } else { "field" };
+            if on_pill || input.field_menu.is_some() || input.field_menu_disabled || self.on_misspelled_word(path) {
+                return if focused_field { "app_field" } else { "app" };
+            }
+            return "field";
         }
         "text"
     }

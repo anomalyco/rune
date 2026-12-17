@@ -540,7 +540,7 @@ impl Running {
                     if matches!(out.action, Some(crate::input::host_events::ButtonAction::SecondaryDown))
                         && let Some((rt, _)) = self.in_canvas.manager.focused_rt()
                     {
-                        input::sync_secondary(&self.input.handle, rt.secondary_claim());
+                        input::sync_secondary(&self.input.handle, rt.secondary_claim_web());
                     }
                     if out.focus_text_field {
                         self.sync_input(true);
@@ -618,8 +618,8 @@ impl Running {
         }
     }
 
-    /// Routes DOM bridge focus, leave, key, IME, and edit events when an in-canvas window owns
-    /// keyboard focus. Returns `Some(redraw)` when handled here.
+    /// Routes DOM bridge focus, leave, key, IME, edit, paste, and secondary-browser events when an
+    /// in-canvas window owns keyboard focus. Returns `Some(redraw)` when handled here.
     pub(super) fn in_canvas_bridge_event(
         &mut self,
         event: &mut rune_json::Value,
@@ -648,6 +648,11 @@ impl Running {
                     rt.web_edit(app, event, mirror);
                     let _ = rt.frame(app, 0.0);
                 });
+            }
+            "paste" => if !self.in_canvas_paste(event) { return Some(false); },
+            "secondary_browser" => {
+                if let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() { rt.secondary_abandon(); }
+                return Some(false);
             }
             "ime" => {
                 let mirror = &mut self.input.mirror;
