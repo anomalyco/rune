@@ -1,9 +1,10 @@
 //! Deterministic BLAKE3 content hashing, JSON manifest schema, and `--finalize-manifest`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::blake3;
 use rune_json::{Node, Value};
@@ -438,27 +439,99 @@ pub fn resolve_manifest_path(out_dir: &Path, manifest_override: Option<&Path>) -
     }
 }
 
-fn rename_if_changed(dir: &Path, old_file: &str, new_file: &str) -> Result<(), CliError> {
+static RENAME_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn rename_if_changed(
+    dir: &Path,
+    old_file: &str,
+    new_file: &str,
+) -> Result<(), CliError> {
     if old_file == new_file {
         return Ok(());
     }
     let old_path = dir.join(old_file);
     let new_path = dir.join(new_file);
-    if new_path.exists() {
-        fs::remove_file(&new_path).map_err(|err| {
-            error_fmt(format_args!(
-                "failed to replace existing chunk {}: {err}",
-                new_path.display()
-            ))
-        })?;
+    if needs_two_step_rename(&old_path, &new_path) {
+        let parent = old_path.parent().unwrap_or(dir);
+        let temp_path = unique_rename_temp_path(parent)?;
+        fs::rename(&old_path, &temp_path).map_err(|err| rename_err(&old_path, &new_path, err))?;
+        if let Err(err) = fs::rename(&temp_path, &new_path) {
+            fs::rename(&temp_path, &old_path).ok();
+            return Err(rename_err(&old_path, &new_path, err));
+        }
+        return Ok(());
     }
-    fs::rename(&old_path, &new_path).map_err(|err| {
-        error_fmt(format_args!(
-            "failed to rename chunk {} -> {}: {err}",
-            old_path.display(),
-            new_path.display()
-        ))
-    })
+    fs::rename(&old_path, &new_path).map_err(|err| rename_err(&old_path, &new_path, err))
+}
+
+#[cfg(unix)]
+fn needs_two_step_rename(old_path: &Path, new_path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if old_path == new_path || old_path.parent() != new_path.parent() {
+        return false;
+    }
+    match (fs::symlink_metadata(old_path), fs::symlink_metadata(new_path)) {
+        (Ok(old_meta), Ok(new_meta)) => {
+            old_meta.nlink() == 1
+                && old_meta.dev() == new_meta.dev()
+                && old_meta.ino() == new_meta.ino()
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn needs_two_step_rename(old_path: &Path, new_path: &Path) -> bool {
+    use std::ffi::OsStr;
+    if old_path.parent() != new_path.parent() {
+        return false;
+    }
+    let (Some(old_name), Some(new_name)) = (
+        old_path.file_name().and_then(OsStr::to_str),
+        new_path.file_name().and_then(OsStr::to_str),
+    ) else {
+        return false;
+    };
+    if old_name == new_name || fs::symlink_metadata(new_path).is_err() {
+        return false;
+    }
+    if old_name.is_ascii() && new_name.is_ascii() {
+        return old_name.eq_ignore_ascii_case(new_name);
+    }
+    old_name
+        .chars()
+        .flat_map(char::to_uppercase)
+        .eq(new_name.chars().flat_map(char::to_uppercase))
+}
+
+fn unique_rename_temp_path(dir: &Path) -> Result<PathBuf, CliError> {
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = RENAME_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!(".rune-rename-{pid}-{seq}.tmp"));
+        match fs::symlink_metadata(&candidate) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) => {
+                return Err(error_fmt(format_args!(
+                    "failed to stage rename temp file {}: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(error_fmt(format_args!(
+        "failed to allocate unique rename temp file in {}",
+        dir.display()
+    )))
+}
+
+fn rename_err(old_path: &Path, new_path: &Path, err: io::Error) -> CliError {
+    error_fmt(format_args!(
+        "failed to rename chunk {} -> {}: {err}",
+        old_path.display(),
+        new_path.display()
+    ))
 }
 
 fn read_wasm_file(path: &Path) -> Result<Vec<u8>, CliError> {
@@ -539,6 +612,8 @@ fn validate_relative_filename(name: &str) -> Result<String, CliError> {
     if name.is_empty()
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
         || name == "."
         || name == ".."
         || name.contains("..")
