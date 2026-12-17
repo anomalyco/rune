@@ -761,3 +761,111 @@ fn cmap_primary_subtable_index() {
     chk(&[], 0, None);
     chk(&[(3, 1, &f4)], u32::MAX - 4, None);
 }
+
+#[test]
+fn ppem_guards_and_large_scale_metrics() {
+    let mut hmtx = Vec::new();
+    pu16(&mut hmtx, 500);
+    put_i16s(&mut hmtx, &[-50, 15]);
+    let os2 = build_os2(4, 0x0080, [800, -200, 40], [900, 300], [0; 4], Some([500, 700]));
+    let post = build_post(0x0003_0000, -12 << 16, -120, 60, true);
+    let mvar = build_mvar(&[(tags::HASC, 0, 0)], &build_ivs(&[100], &[]));
+    let sfnt = build_sfnt(
+        SFNT_TRUETYPE,
+        vec![
+            (tags::HEAD, build_head(1000, [-50, -250, 950, 900], true)),
+            (tags::MAXP, build_maxp(2)),
+            (tags::POST, post),
+            (tags::HHEA, build_hhea(800, -200, 40, 600, 1)),
+            (tags::OS2, os2),
+            (tags::HMTX, hmtx.clone()),
+            (tags::MVAR, mvar),
+        ],
+    );
+    let font = FontRef::from_data(&sfnt).unwrap();
+    let g0 = GlyphId(0);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -f32::MIN_POSITIVE] {
+        let m = font.scaled_metrics(Some(bad), &[F2Dot14::ONE]);
+        assert_eq!((m.units_per_em, m.glyph_count, m.is_monospace), (1000, 2, true));
+        eq_all(&[(m.italic_angle, -12.0)]);
+        assert_eq!((m.ascent.to_bits(), m.descent.to_bits(), m.leading.to_bits()), (0, 0, 0));
+        assert!(
+            m.cap_height.is_none()
+                && m.x_height.is_none()
+                && m.average_width.is_none()
+                && m.max_width.is_none()
+                && m.underline.is_none()
+                && m.strikeout.is_none()
+                && m.bounds.is_none()
+        );
+        assert!(font.advance_width(g0, Some(bad), &[]).is_none());
+        assert!(font.lsb(g0, Some(bad), &[]).is_none());
+    }
+
+    // Missing `head` (upem == 0) still rejects negative/non-finite ppem.
+    let no_head = build_sfnt(
+        SFNT_TRUETYPE,
+        vec![
+            (tags::HHEA, build_hhea(800, -200, 0, 600, 1)),
+            (tags::MAXP, build_maxp(2)),
+            (tags::HMTX, hmtx),
+        ],
+    );
+    let nf = FontRef::from_data(&no_head).unwrap();
+    let nm = nf.scaled_metrics(Some(-16.0), &[]);
+    assert_eq!((nm.units_per_em, nm.ascent, nm.descent), (0, 0.0, 0.0));
+    assert!(nm.max_width.is_none() && nf.advance_width(g0, Some(-16.0), &[]).is_none());
+    for zero in [0.0f32, -0.0] {
+        eq_bits(nf.advance_width(g0, Some(zero), &[]), 0.0);
+        eq_bits(nf.lsb(g0, Some(zero), &[]), 0.0);
+    }
+    assert!(nf.advance_width(GlyphId(9), Some(0.0), &[]).is_none());
+
+    // Zero (including -0.0) stays accepted and yields finite zeroed metrics.
+    for zero in [0.0f32, -0.0] {
+        eq_bits(font.advance_width(g0, Some(zero), &[]), 0.0);
+        eq_bits(font.lsb(g0, Some(zero), &[]), 0.0);
+    }
+    let z = font.scaled_metrics(Some(0.0), &[]);
+    assert_eq!((z.ascent, z.descent, z.leading, z.cap_height), (0.0, 0.0, 0.0, Some(0.0)));
+    let zb = z.bounds.unwrap();
+    assert!(zb.x_min <= zb.x_max && zb.y_min <= zb.y_max && zb.x_max == 0.0 && zb.y_max == 0.0);
+    assert_eq!(font.scaled_metrics(Some(-0.0), &[]).ascent.to_bits(), 0);
+
+    // Large finite ppem falls back to f64 instead of truncating or wrapping fixed-point math.
+    eq_bits(font.advance_width(g0, Some(100_000.0), &[]), 50_000.0);
+    eq_bits(font.advance_width(g0, Some(1_000_000.0), &[]), 500_000.0);
+    eq_bits(font.advance_width(g0, Some(33_554_432.0), &[]), 16_777_216.0);
+    eq_bits(
+        font.lsb(g0, Some(33_554_432.0), &[]),
+        (-50.0_f64 * 33_554_432.0_f64 / 1000.0_f64) as f32,
+    );
+    eq_bits(
+        font.advance_width(g0, Some(f32::MAX), &[]),
+        (500.0_f64 * f64::from(f32::MAX) / 1000.0_f64) as f32,
+    );
+
+    // Overflow past f32::MAX / f32::MIN returns None.
+    let mut hmtx_ov = Vec::new();
+    pu16(&mut hmtx_ov, 500);
+    pi16(&mut hmtx_ov, -500);
+    // In scaled_metrics, base + MVAR delta are summed in f64 before scaling and clamped to finite f32.
+    let ov_mvar = build_mvar(&[(tags::HASC, 0, 0), (tags::HDSC, 0, 1)], &build_ivs(&[-500, -500], &[]));
+    let ov_sfnt = build_sfnt(
+        SFNT_TRUETYPE,
+        vec![
+            (tags::HEAD, build_head(250, [0; 4], true)),
+            (tags::HHEA, build_hhea(500, -500, 0, 500, 1)),
+            (tags::MAXP, build_maxp(1)),
+            (tags::HMTX, hmtx_ov),
+            (tags::MVAR, ov_mvar),
+        ],
+    );
+    let ov = FontRef::from_data(&ov_sfnt).unwrap();
+    assert!(ov.advance_width(g0, Some(f32::MAX), &[]).is_none());
+    assert!(ov.lsb(g0, Some(f32::MAX), &[]).is_none());
+    let sm = ov.scaled_metrics(Some(f32::MAX), &[F2Dot14::ONE]);
+    assert_eq!(sm.max_width, Some(f32::MAX));
+    assert_eq!(sm.ascent.to_bits(), 0); // 500 + (-500) = 0, not Inf - Inf = NaN
+    assert_eq!(sm.descent, -f32::MAX);
+}

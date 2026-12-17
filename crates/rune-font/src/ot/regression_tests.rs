@@ -6,14 +6,18 @@ use super::parity_tests::{
     base_tables, build_layout_langs, build_lookup, build_sfnt, cov1, gsub_single2, pi16, pi32,
     pu16, pu32, shape_buf,
 };
-use crate::be::{F2Dot14, tags};
+use super::context::OuterContext;
+use crate::be::{F2Dot14, GlyphId, tags};
 use crate::ot::aat::state::{lookup_u16, lookup_u32};
 use crate::ot::aat::{TAG_KERX, TAG_MORX, TAG_TRAK};
 use crate::ot::buffer::{BufferClusterLevel, UnicodeBuffer};
 use crate::ot::features::{Feature, TAG_DNOM, TAG_FRAC, TAG_NUMR, globals_match};
+use crate::ot::gpos::Gpos;
+use crate::ot::layout::GlyphInfo;
 use crate::ot::shape::FeatureSetting;
 use crate::ot::shape::{Direction, ShapePlan};
 use crate::ot::shaper::{ShapeOptions, ShaperData, ShaperInstance};
+use crate::ot::value::read_anchor;
 use crate::sfnt::FontRef;
 
 #[test]
@@ -612,4 +616,102 @@ fn rtl_cross_stream_aat_order_ranged_eot_and_decreasing_clusters() {
         |b| b.push_str("a"),
     );
     assert_eq!(m_end.glyph_infos()[0].glyph_id, 9);
+}
+
+#[test]
+fn gpos_context_and_chain_context_charge_shared_budget() {
+    let mut single = Vec::new();
+    for v in [1u16, 8, 1, 42] {
+        pu16(&mut single, v);
+    }
+    single.extend_from_slice(&cov1(&[1]));
+
+    let build_ctx = |rule_words: &[u16], miss_len: u16| {
+        let mut sub = Vec::new();
+        for v in [1u16, 8, 1, 14] {
+            pu16(&mut sub, v);
+        }
+        sub.extend_from_slice(&cov1(&[1]));
+        pu16(&mut sub, 9); // 8 non-matching rules + 1 matching rule
+        for _ in 0..8 {
+            pu16(&mut sub, 20);
+        }
+        pu16(&mut sub, 20 + miss_len);
+        for &v in rule_words {
+            pu16(&mut sub, v);
+        }
+        sub
+    };
+    let ctx_sub = build_ctx(&[2, 1, 99, 0, 0, 2, 1, 2, 0, 0], 10);
+    let chain_sub = build_ctx(&[0, 2, 99, 0, 1, 0, 0, 0, 2, 2, 0, 1, 0, 0], 14);
+    let raw = build_layout_langs(
+        tags::DFLT,
+        &[0],
+        &[],
+        &[(tags::KERN, &[1, 2])],
+        &[
+            build_lookup(1, &[&single]),
+            build_lookup(7, &[&ctx_sub]),
+            build_lookup(8, &[&chain_sub]),
+        ],
+    );
+    let gpos = Gpos::parse(&raw).unwrap();
+    let run = |lookup_idx: u16, initial: usize| {
+        let mut glyphs = [
+            GlyphInfo { gid: GlyphId(1), ..GlyphInfo::default() },
+            GlyphInfo { gid: GlyphId(2), ..GlyphInfo::default() },
+        ];
+        let mut stack = Vec::new();
+        let mut budget = initial;
+        gpos.apply_lookup(
+            lookup_idx,
+            0,
+            0,
+            Direction::LeftToRight,
+            None,
+            OuterContext::EMPTY,
+            None,
+            &[],
+            &[u32::MAX, 0],
+            &mut glyphs,
+            &mut stack,
+            &mut budget,
+        );
+        (budget, glyphs[0].x_offset)
+    };
+    for lookup_idx in [1u16, 2] {
+        // 1 subtable charge + 4 rule probes exhaust budget=5 before the 9th rule matches.
+        assert_eq!(run(lookup_idx, 5), (0, 0.0));
+        // 1 subtable + 9 rule probes + 1 sequence record + 1 inner single lookup = 12.
+        assert_eq!(run(lookup_idx, 20), (8, 42.0));
+    }
+}
+
+#[test]
+fn read_anchor_rejects_truncated_format2_and_format3() {
+    let at_two = |words: &[u16], trim: usize| {
+        let mut buf = vec![0u8, 0];
+        for &w in words {
+            pu16(&mut buf, w);
+        }
+        buf.truncate(buf.len() - trim);
+        buf
+    };
+    assert_eq!(read_anchor(&at_two(&[1, 10, (-20i16) as u16], 0), 0, None, &[]), None);
+    assert_eq!(read_anchor(&at_two(&[1, 10, (-20i16) as u16], 1), 2, None, &[]), None);
+    assert_eq!(
+        read_anchor(&at_two(&[1, 10, (-20i16) as u16], 0), 2, None, &[]),
+        Some((10.0, -20.0))
+    );
+    let f2 = [2u16, 10, (-20i16) as u16, 3];
+    for trim in [2usize, 1] {
+        assert_eq!(read_anchor(&at_two(&f2, trim), 2, None, &[]), None);
+    }
+    assert_eq!(read_anchor(&at_two(&f2, 0), 2, None, &[]), Some((10.0, -20.0)));
+    let f3 = [3u16, 10, (-20i16) as u16, 0, 0];
+    for trim in [4usize, 3, 2, 1] {
+        assert_eq!(read_anchor(&at_two(&f3, trim), 2, None, &[]), None);
+    }
+    assert_eq!(read_anchor(&at_two(&f3, 0), 2, None, &[]), Some((10.0, -20.0)));
+    assert_eq!(read_anchor(&at_two(&[4, 10, 20, 0, 0], 0), 2, None, &[]), None);
 }

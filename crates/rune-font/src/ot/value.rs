@@ -132,15 +132,18 @@ pub(crate) fn read_anchor(
     let format = u16_at(anchor, 0)?;
     let mut x = i16_at(anchor, 2)? as f32;
     let mut y = i16_at(anchor, 4)? as f32;
-    if format == 3 {
-        if let Some(xd) = u16_at(anchor, 6) {
-            x += device_delta(anchor, xd, ivs, coords);
+    match format {
+        1 => {}
+        2 => {
+            u16_at(anchor, 6)?;
         }
-        if let Some(yd) = u16_at(anchor, 8) {
+        3 => {
+            let xd = u16_at(anchor, 6)?;
+            let yd = u16_at(anchor, 8)?;
+            x += device_delta(anchor, xd, ivs, coords);
             y += device_delta(anchor, yd, ivs, coords);
         }
-    } else if format != 1 && format != 2 {
-        return None;
+        _ => return None,
     }
     Some((x, y))
 }

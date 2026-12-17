@@ -176,21 +176,8 @@ fn non_null_tail(data: &[u8], off_pos: usize) -> Option<&[u8]> {
     if off == 0 { None } else { tail_at(data, off) }
 }
 
-/// Matches a `SequenceContext` subtable (GSUB Type 5 / GPOS Type 7, formats 1–3) at `pos`.
-pub(crate) fn match_context<'a>(
-    sub: &'a [u8],
-    glyphs: &[GlyphInfo],
-    pos: usize,
-    limit: usize,
-    filter: ContextFilter,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
-) -> Option<ContextMatch<'a>> {
-    let mut local = 4096usize;
-    match_context_budgeted(sub, glyphs, pos, limit, filter, gdef, header, &mut local)
-}
-
-/// Matches a `SequenceContext` subtable at `pos`, charging rule evaluations against `budget`.
+/// Matches a `SequenceContext` subtable (GSUB Type 5 / GPOS Type 7, formats 1–3) at `pos`,
+/// charging rule evaluations against `budget`.
 pub(crate) fn match_context_budgeted<'a>(
     sub: &'a [u8],
     glyphs: &[GlyphInfo],
@@ -262,23 +249,8 @@ pub(crate) fn match_context_budgeted<'a>(
     }
 }
 
-/// Matches a `ChainedSequenceContext` subtable (GSUB Type 6 / GPOS Type 8, formats 1–3) at `pos`.
-pub(crate) fn match_chain_context<'a>(
-    sub: &'a [u8],
-    glyphs: &[GlyphInfo],
-    outer: OuterContext<'_>,
-    pos: usize,
-    limit: usize,
-    filter: ContextFilter,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
-) -> Option<ContextMatch<'a>> {
-    let mut local = 4096usize;
-    match_chain_context_budgeted(sub, glyphs, outer, pos, limit, filter, gdef, header, &mut local)
-}
-
-/// Matches a `ChainedSequenceContext` subtable at `pos`, charging rule evaluations against
-/// `budget`.
+/// Matches a `ChainedSequenceContext` subtable (GSUB Type 6 / GPOS Type 8, formats 1–3) at `pos`,
+/// charging rule evaluations against `budget`.
 pub(crate) fn match_chain_context_budgeted<'a>(
     sub: &'a [u8],
     glyphs: &[GlyphInfo],

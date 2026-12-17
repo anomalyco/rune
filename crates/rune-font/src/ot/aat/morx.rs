@@ -648,6 +648,7 @@ fn apply_insertion(
         let (Some(curr_idx), Some(mark_idx)) = (u16_at(extra, 0), u16_at(extra, 2)) else {
             break;
         };
+        let mut post_mark_inserted = 0usize;
         let mark_count = (flags & 0x001F) as usize;
         if mark_idx != 0xFFFF
             && mark_count > 0
@@ -656,7 +657,7 @@ fn apply_insertion(
         {
             let before = (flags & INS_MARKED_BEFORE) != 0;
             let at = if before { m } else { m + 1 };
-            insert_glyphs(
+            if insert_glyphs(
                 glyphs,
                 at,
                 m,
@@ -665,10 +666,15 @@ fn apply_insertion(
                 mark_count,
                 max_len,
                 has_deleted,
-            )?;
-            idx += mark_count;
-            if before {
-                mark = Some(m + mark_count);
+            )? {
+                if at <= idx {
+                    idx += mark_count;
+                } else if at == idx + 1 {
+                    post_mark_inserted = mark_count;
+                }
+                if before {
+                    mark = Some(m + mark_count);
+                }
             }
         }
         if (flags & INS_SET_MARK) != 0 && !is_eot && idx < glyphs.len() {
@@ -678,7 +684,7 @@ fn apply_insertion(
         if curr_idx != 0xFFFF && curr_count > 0 && !is_eot && idx < glyphs.len() {
             let before = (flags & INS_CURRENT_BEFORE) != 0;
             let at = if before { idx } else { idx + 1 };
-            insert_glyphs(
+            if insert_glyphs(
                 glyphs,
                 at,
                 idx,
@@ -687,12 +693,21 @@ fn apply_insertion(
                 curr_count,
                 max_len,
                 has_deleted,
-            )?;
-            if (flags & FLAG_DONT_ADVANCE) == 0 {
-                idx += curr_count;
-            } else if !before {
-                idx += 1;
+            )? {
+                if let Some(m) = mark
+                    && at <= m
+                {
+                    mark = Some(m + curr_count);
+                }
+                if (flags & FLAG_DONT_ADVANCE) == 0 {
+                    idx += curr_count;
+                } else if !before {
+                    idx += 1;
+                }
             }
+        }
+        if !is_eot && (flags & FLAG_DONT_ADVANCE) == 0 {
+            idx += post_mark_inserted;
         }
         if !advance_state(
             &mut state,
@@ -717,15 +732,15 @@ fn insert_glyphs(
     count: usize,
     max_len: usize,
     has_deleted: &mut bool,
-) -> Result<(), FontError> {
-    let Some(byte_off) = action_idx.checked_mul(2) else {
-        return Ok(());
+) -> Result<bool, FontError> {
+    let (Some(byte_off), Some(byte_len)) = (action_idx.checked_mul(2), count.checked_mul(2)) else {
+        return Ok(false);
     };
-    let Some(byte_len) = count.checked_mul(2) else {
-        return Ok(());
+    let Some(end) = byte_off.checked_add(byte_len) else {
+        return Ok(false);
     };
-    let Some(raw) = slice_at(actions, byte_off, byte_len) else {
-        return Ok(());
+    let Some(raw) = actions.get(byte_off..end) else {
+        return Ok(false);
     };
     let new_len = glyphs
         .len()
@@ -751,7 +766,7 @@ fn insert_glyphs(
             *has_deleted |= gid == DELETED_GLYPH;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[inline]

@@ -599,3 +599,194 @@ fn kerx_skipped_when_gpos_present() {
     );
     assert_eq!(gb.glyph_positions()[0].x_advance, 500);
 }
+
+#[test]
+fn morx_insertion_marked_cursor_and_oob_action_guards() {
+    const SET_MARK: u16 = 0x8000;
+    const DONT_ADV: u16 = 0x4000;
+    const CURR_BEFORE: u16 = 0x0800;
+    const MARK_BEFORE: u16 = 0x0400;
+    const NONE: u16 = 0xFFFF;
+    const NOP: (u16, u16, u16, u16) = (0, 0, NONE, NONE);
+
+    let run = |n_cls: usize,
+               n_states: usize,
+               cls_vals: &[u16],
+               edges: &[(usize, usize, u16)],
+               entries: &[(u16, u16, u16, u16)],
+               actions: &[u16],
+               text: &str| {
+        let ic = aat_lookup8(1, cls_vals);
+        let mut states = vec![0u16; n_states * n_cls];
+        for &(st, cl, en) in edges {
+            states[st * n_cls + cl] = en;
+        }
+        let mut ie = Vec::new();
+        for &(ns, fl, ci, mi) in entries {
+            for v in [ns, fl, ci, mi] {
+                pu16(&mut ie, v);
+            }
+        }
+        let is_off = 20 + ic.len() as u32;
+        let ie_off = is_off + (states.len() * 2) as u32;
+        let ia_off = ie_off + ie.len() as u32;
+        let mut ins = Vec::new();
+        for v in [n_cls as u32, 20, is_off, ie_off, ia_off] {
+            pu32(&mut ins, v);
+        }
+        ins.extend_from_slice(&ic);
+        for s in states {
+            pu16(&mut ins, s);
+        }
+        ins.extend_from_slice(&ie);
+        for &a in actions {
+            pu16(&mut ins, a);
+        }
+        let mut t = base_tables(12, &[('a', 1), ('b', 2), ('c', 3)], &[500; 12]);
+        t.push((TAG_MORX, wrap_morx(2, 1, &[], &[(5, 1, &ins)])));
+        let sfnt = build_sfnt(t);
+        shape_buf(&sfnt, tags::LATN, Direction::LeftToRight, None, &[], None, |b| b.push_str(text))
+            .glyph_infos()
+            .iter()
+            .map(|g| g.glyph_id)
+            .collect::<Vec<_>>()
+    };
+
+    // OOB mark insertion (idx=1, count=2 on 2-glyph table) leaves idx and mark untouched.
+    assert_eq!(
+        run(
+            7, 3, &[4, 5, 6],
+            &[(0, 4, 1), (1, 5, 2), (2, 6, 3)],
+            &[NOP, (1, SET_MARK, NONE, NONE), (2, MARK_BEFORE | 2, NONE, 1), (0, MARK_BEFORE | 1, NONE, 0)],
+            &[9, 8],
+            "abc",
+        ),
+        [9, 1, 2, 3],
+    );
+    // OOB current insertion (advancing and DONT_ADV) leaves idx untouched.
+    assert_eq!(
+        run(
+            6, 2, &[4, 5],
+            &[(0, 4, 1), (1, 5, 2)],
+            &[NOP, (1, 1 << 5, 5, NONE), (0, CURR_BEFORE | (1 << 5), 0, NONE)],
+            &[9],
+            "ab",
+        ),
+        [1, 9, 2],
+    );
+    assert_eq!(
+        run(
+            5, 2, &[4],
+            &[(0, 4, 1), (1, 4, 2)],
+            &[NOP, (1, (1 << 5) | DONT_ADV, 1, NONE), (0, 1 << 5, 0, NONE)],
+            &[9],
+            "a",
+        ),
+        [1, 9],
+    );
+    // m == idx, !before: keep idx on original glyph for SET_MARK, then skip post-inserted glyphs.
+    assert_eq!(
+        run(
+            6, 3, &[4, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, SET_MARK | 2, NONE, 0), (0, MARK_BEFORE | 1, NONE, 2)],
+            &[5, 6, 9],
+            "ab",
+        ),
+        [9, 1, 5, 6, 2],
+    );
+    // m == idx, !before with current insertion before and after original current glyph.
+    assert_eq!(
+        run(
+            6, 3, &[4, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, 2 | CURR_BEFORE | (1 << 5), 2, 0), (0, 1 << 5, 3, NONE)],
+            &[5, 6, 7, 9],
+            "ab",
+        ),
+        [7, 1, 5, 6, 2, 9],
+    );
+    assert_eq!(
+        run(
+            6, 3, &[4, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, 2 | (1 << 5), 2, 0), (0, 1 << 5, 3, NONE)],
+            &[5, 6, 7, 9],
+            "ab",
+        ),
+        [1, 7, 5, 6, 2, 9],
+    );
+    // m == idx, !before with DONT_ADV does not skip idx + 1 (no curr, curr after, curr before).
+    assert_eq!(
+        run(
+            6, 4, &[4, 1, 1, 1, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 4, 3), (3, 5, 4)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, 2 | DONT_ADV, NONE, 0), (3, 0, NONE, NONE), (0, 1 << 5, 2, NONE)],
+            &[5, 6, 9],
+            "ab",
+        ),
+        [1, 5, 9, 6, 2],
+    );
+    assert_eq!(
+        run(
+            6, 3, &[4, 1, 1, 1, 1, 1, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, 2 | (1 << 5) | DONT_ADV, 2, 0), (0, 1 << 5, 3, NONE)],
+            &[5, 6, 7, 9],
+            "ab",
+        ),
+        [1, 7, 9, 5, 6, 2],
+    );
+    assert_eq!(
+        run(
+            6, 4, &[4, 1, 1, 1, 1, 1, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3), (3, 0, 4), (3, 1, 4), (3, 2, 4), (3, 3, 4), (3, 4, 4), (3, 5, 4)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, 2 | CURR_BEFORE | (1 << 5) | DONT_ADV, 2, 0), (3, 1 << 5, 3, NONE), (3, 0, NONE, NONE)],
+            &[5, 6, 7, 9],
+            "a",
+        ),
+        [7, 9, 1, 5, 6],
+    );
+    // m == idx, before shifts idx and mark immediately so curr_before lands right before 'a'.
+    assert_eq!(
+        run(
+            6, 3, &[4, 5],
+            &[(0, 4, 1), (1, 4, 2), (2, 5, 3)],
+            &[NOP, (1, SET_MARK | DONT_ADV, NONE, NONE), (2, MARK_BEFORE | 2 | CURR_BEFORE | (1 << 5), 2, 0), (0, 1 << 5, 3, NONE)],
+            &[5, 6, 7, 9],
+            "ab",
+        ),
+        [5, 6, 7, 1, 2, 9],
+    );
+    // Current insertion at <= mark shifts mark so it stays on the original glyph 'a'.
+    assert_eq!(
+        run(
+            6, 2, &[4, 5],
+            &[(0, 4, 1), (1, 5, 2)],
+            &[NOP, (1, SET_MARK | CURR_BEFORE | (1 << 5), 0, NONE), (0, MARK_BEFORE | 1, NONE, 1)],
+            &[7, 9],
+            "ab",
+        ),
+        [7, 9, 1, 2],
+    );
+    // Current insertion before mark with DONT_ADV keeps mark on 'a' without skipping 'a' later.
+    assert_eq!(
+        run(
+            6, 4, &[4, 1, 1, 1, 1, 1, 5],
+            &[
+                (0, 4, 1), (1, 5, 2), (2, 4, 3),
+                (3, 0, 4), (3, 1, 4), (3, 2, 4), (3, 3, 4), (3, 4, 4), (3, 5, 4),
+            ],
+            &[
+                NOP,
+                (1, SET_MARK | CURR_BEFORE | (1 << 5) | DONT_ADV, 0, NONE),
+                (2, 1, NONE, 1),
+                (3, 1 << 5, 2, NONE),
+                (3, 0, NONE, NONE),
+            ],
+            &[7, 8, 9],
+            "a",
+        ),
+        [7, 1, 9, 8],
+    );
+}
