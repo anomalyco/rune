@@ -186,6 +186,7 @@ fn consts0() {
     check_val!(Win32::Security::Cryptography::CERT_TRUST_IS_OFFLINE_REVOCATION);
     check_val!(Win32::Security::Cryptography::CERT_TRUST_REVOCATION_STATUS_UNKNOWN);
     check_val!(Win32::Security::Cryptography::CMSG_SIGNER_CERT_INFO_PARAM);
+    check_val!(Win32::Security::Cryptography::CRYPTPROTECT_UI_FORBIDDEN);
     check_guid!(Win32::Security::WinTrust::WINTRUST_ACTION_GENERIC_VERIFY_V2);
     check_val!(Win32::Security::WinTrust::WTD_CACHE_ONLY_URL_RETRIEVAL);
     check_val!(Win32::Security::WinTrust::WTD_CHOICE_FILE);

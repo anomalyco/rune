@@ -14,7 +14,29 @@ crate::link::link!("crypt32.dll" "system" {
     pub fn CertGetSubjectCertificateFromStore(hcertstore: HCERTSTORE, dwcertencodingtype: CERT_QUERY_ENCODING_TYPE, pcertid: *const CERT_INFO) -> *mut CERT_CONTEXT;
     pub fn CryptMsgClose(hcryptmsg: *const ::core::ffi::c_void) -> crate::core::BOOL;
     pub fn CryptMsgGetParam(hcryptmsg: *const ::core::ffi::c_void, dwparamtype: u32, dwindex: u32, pvdata: *mut ::core::ffi::c_void, pcbdata: *mut u32) -> crate::core::BOOL;
+    /// Encrypts `pdatain` using Windows DPAPI.
+    ///
+    /// `szdatadescr`, `poptionalentropy`, and `ppromptstruct` are optional and
+    /// may be null; `pvreserved` must be null. Pass [`CRYPTPROTECT_UI_FORBIDDEN`]
+    /// in `dwflags` to prevent UI prompts.
+    ///
+    /// On success (`TRUE`), DPAPI allocates `(*pdataout).pbData`. The caller
+    /// owns that buffer and must release it with
+    /// [`crate::Win32::Foundation::LocalFree`].
+    pub fn CryptProtectData(pdatain: *const CRYPT_INTEGER_BLOB, szdatadescr: crate::core::PCWSTR, poptionalentropy: *const CRYPT_INTEGER_BLOB, pvreserved: *const ::core::ffi::c_void, ppromptstruct: *const CRYPTPROTECT_PROMPTSTRUCT, dwflags: u32, pdataout: *mut CRYPT_INTEGER_BLOB) -> crate::core::BOOL;
     pub fn CryptQueryObject(dwobjecttype: CERT_QUERY_OBJECT_TYPE, pvobject: *const ::core::ffi::c_void, dwexpectedcontenttypeflags: CERT_QUERY_CONTENT_TYPE_FLAGS, dwexpectedformattypeflags: CERT_QUERY_FORMAT_TYPE_FLAGS, dwflags: u32, pdwmsgandcertencodingtype: *mut CERT_QUERY_ENCODING_TYPE, pdwcontenttype: *mut CERT_QUERY_CONTENT_TYPE, pdwformattype: *mut CERT_QUERY_FORMAT_TYPE, phcertstore: *mut HCERTSTORE, phmsg: *mut *mut ::core::ffi::c_void, ppvcontext: *mut *mut ::core::ffi::c_void) -> crate::core::BOOL;
+    /// Decrypts and verifies `pdatain` using Windows DPAPI.
+    ///
+    /// `ppszdatadescr`, `poptionalentropy`, and `ppromptstruct` are optional
+    /// and may be null; `pvreserved` must be null. Pass
+    /// [`CRYPTPROTECT_UI_FORBIDDEN`] in `dwflags` to prevent UI prompts.
+    ///
+    /// On success (`TRUE`), DPAPI allocates `(*pdataout).pbData`, and when
+    /// `ppszdatadescr` is non-null it may also allocate a NUL-terminated UTF-16
+    /// description in `*ppszdatadescr`. The caller owns both allocations and
+    /// must release each non-null pointer with
+    /// [`crate::Win32::Foundation::LocalFree`].
+    pub fn CryptUnprotectData(pdatain: *const CRYPT_INTEGER_BLOB, ppszdatadescr: *mut crate::core::PWSTR, poptionalentropy: *const CRYPT_INTEGER_BLOB, pvreserved: *const ::core::ffi::c_void, ppromptstruct: *const CRYPTPROTECT_PROMPTSTRUCT, dwflags: u32, pdataout: *mut CRYPT_INTEGER_BLOB) -> crate::core::BOOL;
 });
 
 pub type CERT_QUERY_CONTENT_TYPE = u32;
@@ -38,6 +60,7 @@ pub const CERT_TRUST_IS_NOT_TIME_VALID: u32 = 1u32;
 pub const CERT_TRUST_IS_OFFLINE_REVOCATION: u32 = 16777216u32;
 pub const CERT_TRUST_REVOCATION_STATUS_UNKNOWN: u32 = 64u32;
 pub const CMSG_SIGNER_CERT_INFO_PARAM: u32 = 7u32;
+pub const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1u32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -339,6 +362,21 @@ pub struct CRL_INFO {
 }
 
 impl Default for CRL_INFO {
+    fn default() -> Self {
+        unsafe { ::core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CRYPTPROTECT_PROMPTSTRUCT {
+    pub cbSize: u32,
+    pub dwPromptFlags: u32,
+    pub hwndApp: crate::Win32::Foundation::HWND,
+    pub szPrompt: crate::core::PCWSTR,
+}
+
+impl Default for CRYPTPROTECT_PROMPTSTRUCT {
     fn default() -> Self {
         unsafe { ::core::mem::zeroed() }
     }

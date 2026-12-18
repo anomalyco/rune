@@ -353,6 +353,9 @@ fn layout0() {
     check_layout!(Win32::Security::Cryptography::CRL_INFO);
     check_offsets!(Win32::Security::Cryptography::CRL_INFO => dwVersion, SignatureAlgorithm, Issuer, ThisUpdate, NextUpdate, cCRLEntry, rgCRLEntry, cExtension, rgExtension);
     check_default::<rune_win32::Win32::Security::Cryptography::CRL_INFO>();
+    check_layout!(Win32::Security::Cryptography::CRYPTPROTECT_PROMPTSTRUCT);
+    check_offsets!(Win32::Security::Cryptography::CRYPTPROTECT_PROMPTSTRUCT => cbSize, dwPromptFlags, hwndApp, szPrompt);
+    check_default::<rune_win32::Win32::Security::Cryptography::CRYPTPROTECT_PROMPTSTRUCT>();
     check_layout!(Win32::Security::Cryptography::CRYPT_ALGORITHM_IDENTIFIER);
     check_offsets!(Win32::Security::Cryptography::CRYPT_ALGORITHM_IDENTIFIER => pszObjId, Parameters);
     check_default::<rune_win32::Win32::Security::Cryptography::CRYPT_ALGORITHM_IDENTIFIER>();
