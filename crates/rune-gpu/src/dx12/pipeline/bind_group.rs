@@ -989,8 +989,20 @@ mod tests {
         });
         assert!(matches!(dup_res, Err(Dx12Error::InvalidArgument(_))));
 
-        // Early error after allocating > 12 temporary CPU descriptors frees them via RAII.
+        // Early error after allocating > 12 temporary CPU descriptors returns all 15 slots to
+        // `cbv_cpu` via RAII so the next 15 allocations reuse the exact same slot set.
         let before_general = device.heaps.stats().general_allocated;
+        let mut probe_before = TempCpuHandles::with_capacity(&device.heaps, 15);
+        for _ in 0..15 {
+            probe_before.alloc(&device.raw).expect("alloc cbv_cpu probe before");
+        }
+        assert!(probe_before.handles.spilled());
+        let mut expected_slots: Vec<(usize, u32)> =
+            probe_before.handles.iter().map(|h| (h.heap_index, h.slot_index)).collect();
+        expected_slots.sort_unstable();
+        drop(probe_before);
+        let before_cbv_heaps = device.heaps.cbv_cpu.heap_count();
+
         let mut fail16_entries: Vec<_> = (0..16u32)
             .map(|i| Dx12BindGroupEntry {
                 binding: i,
@@ -1008,6 +1020,18 @@ mod tests {
             entries: &fail16_entries,
         });
         assert!(matches!(fail_res, Err(Dx12Error::InvalidArgument(_))));
+
+        let mut probe_after = TempCpuHandles::with_capacity(&device.heaps, 15);
+        for _ in 0..15 {
+            probe_after.alloc(&device.raw).expect("alloc cbv_cpu probe after");
+        }
+        assert!(probe_after.handles.spilled());
+        let mut actual_slots: Vec<(usize, u32)> =
+            probe_after.handles.iter().map(|h| (h.heap_index, h.slot_index)).collect();
+        actual_slots.sort_unstable();
+        drop(probe_after);
+        assert_eq!(actual_slots, expected_slots);
+        assert_eq!(device.heaps.cbv_cpu.heap_count(), before_cbv_heaps);
         assert_eq!(device.heaps.stats().general_allocated, before_general);
     }
 }

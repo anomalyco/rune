@@ -12,7 +12,6 @@ use super::vk_ffi as vk;
 
 mod bind_group;
 
-pub(crate) use bind_group::VulkanBindGroupInner;
 pub use bind_group::{VulkanBindGroup, VulkanBindGroupEntry, VulkanBindResource};
 
 use super::{VulkanError, check_same_device, lock_unpoison};
