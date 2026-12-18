@@ -11,6 +11,7 @@ use super::{
     x11_repeat,
 };
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{Arc, Mutex},
@@ -30,7 +31,7 @@ const REPEAT_FLUSH_MS: libc::c_int = 5;
 
 #[derive(Clone, Copy)]
 struct Grab { root: u32, code: u8, mods: u16 }
-type Registrations = Arc<Mutex<FxHashMap<ShortcutId, Vec<Grab>>>>;
+type Registrations = Arc<Mutex<HashMap<ShortcutId, Vec<Grab>>>>;
 
 struct DoubleTapShared {
     bank: DoubleTapBank,
