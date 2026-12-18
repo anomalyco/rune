@@ -8,26 +8,29 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rune_win32::Win32::Foundation::HWND;
+use rune_win32::Win32::Foundation::{HWND, POINTS};
 use rune_win32::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use rune_win32::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, SC_SCREENSAVE};
+use rune_win32::Win32::System::SystemServices::MK_LBUTTON;
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
 use rune_win32::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP,
     POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    DestroyWindow, DispatchMessageW, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SC_MAXIMIZE,
-    SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW, SIZE_MINIMIZED,
-    SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow, TranslateMessage,
-    WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE, WM_SYSCOMMAND,
+    DestroyWindow, DispatchMessageW, HTCAPTION, HTRIGHT, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW,
+    SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
+    TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE,
+    WM_SYSCOMMAND,
 };
 use rune_win32::core::BOOL;
 
 use crate::backend::WindowBackend;
 use crate::dpi::{LogicalSize, PhysicalPosition};
 use crate::event::{Touch, TouchPhase, WindowEvent};
-use crate::window::{Fullscreen, WindowAttributes};
+use crate::window::{Fullscreen, ResizeDirection, Theme, WindowAttributes};
 
 use super::event_loop::{
     EventLoopRunner, InternalEvent, Win32ActiveLoop, close_exec_queue, create_event_target_window,
@@ -36,8 +39,8 @@ use super::event_loop::{
 use super::pointer::{
     classify_pointer_phase, pointer_frame_handles_originating, split_screen_subpixel,
 };
-use super::state::WindowFlags;
-use super::window::Win32Window;
+use super::state::{PendingOsDrag, WindowFlags, WindowState};
+use super::window::{Win32Window, normalize_drag_threshold, pack_points, system_drag_threshold};
 
 struct WndProcTestLoop {
     active: Win32ActiveLoop,
@@ -410,4 +413,208 @@ fn mixed_pointer_frame_promotes_hovering_originating_pointer_to_def_window_proc(
     // Missing originating pointer or zero-pointer frame is unhandled.
     assert!(!pointer_frame_handles_originating(&mixed, 2, 99));
     assert!(!pointer_frame_handles_originating(&mixed, 0, 1));
+}
+
+#[test]
+fn pending_caption_drag_state_honors_threshold_and_edge_cases() {
+    assert_eq!(normalize_drag_threshold(4, 6), (4, 6));
+    assert_eq!(normalize_drag_threshold(-4, -6), (4, 6));
+    assert_eq!(normalize_drag_threshold(0, 0), (0, 0));
+    assert_eq!(
+        normalize_drag_threshold(i32::MIN, i32::MAX),
+        (i32::MIN.unsigned_abs(), i32::MAX as u32)
+    );
+
+    let pending = PendingOsDrag {
+        origin: (100, 20),
+        threshold: (4, 2),
+    };
+    for pos in [(100, 20), (103, 21), (97, 19)] {
+        assert!(!pending.exceeded_by(pos), "inside threshold: {pos:?}");
+    }
+    for pos in [(104, 20), (96, 20), (100, 22), (100, 18)] {
+        assert!(pending.exceeded_by(pos), "at threshold: {pos:?}");
+    }
+
+    let mut state = WindowState::new(&WindowAttributes::default(), 1.0, Theme::Light, None);
+    state.mouse.left_down_position = Some((50, 20));
+    assert!(!state.begin_or_defer_caption_drag(true, (4, 4)));
+    assert_eq!(
+        state.pending_drag,
+        Some(PendingOsDrag {
+            origin: (50, 20),
+            threshold: (4, 4)
+        })
+    );
+    assert!(!state.dragging);
+
+    // Partial move stays deferred, and duplicate drag requests keep the original press origin.
+    state.mouse.left_move_position = Some((53, 20));
+    assert!(!state.advance_pending_drag((53, 23), true));
+    assert!(!state.begin_or_defer_caption_drag(true, (4, 4)));
+    assert_eq!(state.pending_drag.map(|p| p.origin), Some((50, 20)));
+
+    // Crossing the threshold promotes into active drag tracking and blocks re-entrant calls.
+    assert!(state.advance_pending_drag((54, 20), true));
+    assert_eq!(state.pending_drag, None);
+    assert!(state.dragging);
+    assert!(!state.begin_or_defer_caption_drag(true, (4, 4)));
+
+    // Missing `MK_LBUTTON` cancels pending drag without starting.
+    state.dragging = false;
+    state.mouse.left_down_position = Some((50, 20));
+    state.mouse.left_move_position = None;
+    assert!(!state.begin_or_defer_caption_drag(true, (4, 4)));
+    assert!(!state.advance_pending_drag((80, 20), false));
+    assert_eq!(state.pending_drag, None);
+    assert!(!state.dragging);
+
+    // Zero threshold, already-crossed move, and non-mouse calls start immediately.
+    assert!(state.begin_or_defer_caption_drag(true, (0, 4)));
+    state.dragging = false;
+    state.mouse.left_down_position = Some((50, 20));
+    state.mouse.left_move_position = Some((54, 20));
+    assert!(state.begin_or_defer_caption_drag(true, (4, 4)));
+    state.dragging = false;
+    assert!(state.begin_or_defer_caption_drag(false, (4, 4)));
+}
+
+#[test]
+fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
+    let mut lp = WndProcTestLoop::new();
+    let win = lp
+        .create_window(WindowAttributes::default().with_inner_size(LogicalSize::new(200.0, 80.0)));
+    let hwnd = win.hwnd();
+    let pt = |x: i16, y: i16| pack_points(POINTS { x, y });
+    let take_nc_down = || {
+        let mut msg = MSG::default();
+        // SAFETY: removes any queued `WM_NCLBUTTONDOWN` so the test never enters a modal drag loop.
+        (unsafe {
+            PeekMessageW(
+                &mut msg,
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                WM_NCLBUTTONDOWN,
+                PM_REMOVE,
+            )
+        } != 0)
+            .then_some(msg.wParam)
+    };
+    let (cx, cy) = system_drag_threshold();
+
+    if cx > 0 && cx <= 1000 && cy > 0 && cy <= 1000 {
+        let (dx, dy) = (cx as i16, cy as i16);
+        // Sub-threshold jitter followed by release never posts `WM_NCLBUTTONDOWN`.
+        // SAFETY: dispatches synthetic mouse messages to a live window owned by this thread.
+        unsafe {
+            super::ignore(SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON as usize,
+                pt(50, 20),
+            ));
+        }
+        win.drag_window().unwrap();
+        assert!(win.window_state_lock().pending_drag.is_some());
+        assert!(!win.window_state_lock().dragging);
+        assert_eq!(take_nc_down(), None);
+        // SAFETY: synthetic client-area move while left button is held.
+        unsafe {
+            super::ignore(SendMessageW(
+                hwnd,
+                WM_MOUSEMOVE,
+                MK_LBUTTON as usize,
+                pt(50 + dx - 1, 20 + dy - 1),
+            ));
+            super::ignore(SendMessageW(
+                hwnd,
+                WM_LBUTTONUP,
+                0,
+                pt(50 + dx - 1, 20 + dy - 1),
+            ));
+        }
+        assert_eq!(win.window_state_lock().pending_drag, None);
+        assert!(!win.window_state_lock().dragging);
+        assert_eq!(take_nc_down(), None);
+
+        // Moving to `SM_CXDRAG` promotes to `WM_NCLBUTTONDOWN(HTCAPTION)`.
+        // SAFETY: synthetic press and threshold-crossing move on a live test window.
+        unsafe {
+            super::ignore(SendMessageW(
+                hwnd,
+                WM_LBUTTONDOWN,
+                MK_LBUTTON as usize,
+                pt(50, 20),
+            ));
+        }
+        win.drag_window().unwrap();
+        // SAFETY: synthetic move reaching `SM_CXDRAG`.
+        unsafe {
+            super::ignore(SendMessageW(
+                hwnd,
+                WM_MOUSEMOVE,
+                MK_LBUTTON as usize,
+                pt(50 + dx, 20),
+            ));
+        }
+        assert!(win.window_state_lock().dragging);
+        assert_eq!(win.window_state_lock().pending_drag, None);
+        assert_eq!(take_nc_down(), Some(HTCAPTION as usize));
+        win.window_state_lock().dragging = false;
+
+        // Cancel, deactivation, and non-modal resize discard pending drag before button release.
+        for (cancel_msg, wp, lparam) in [
+            (WM_CANCELMODE, 0usize, 0isize),
+            (WM_KILLFOCUS, 0, 0),
+            (WM_NCACTIVATE, 0, 0),
+            (WM_SIZE, SIZE_RESTORED as usize, pt(240, 100)),
+        ] {
+            // SAFETY: synthetic press on a live test window owned by this thread.
+            unsafe {
+                super::ignore(SendMessageW(
+                    hwnd,
+                    WM_LBUTTONDOWN,
+                    MK_LBUTTON as usize,
+                    pt(50, 20),
+                ));
+            }
+            win.drag_window().unwrap();
+            assert!(win.window_state_lock().pending_drag.is_some());
+            // SAFETY: synthetic cancellation/blur/resize message on a live test window.
+            unsafe {
+                super::ignore(SendMessageW(hwnd, cancel_msg, wp, lparam));
+            }
+            assert_eq!(
+                win.window_state_lock().pending_drag,
+                None,
+                "msg={cancel_msg}"
+            );
+            assert!(!win.window_state_lock().dragging, "msg={cancel_msg}");
+            assert_eq!(take_nc_down(), None, "msg={cancel_msg}");
+            // SAFETY: clean up held-button tracking after verifying cancellation directly.
+            unsafe {
+                super::ignore(SendMessageW(hwnd, WM_LBUTTONUP, 0, pt(50, 20)));
+            }
+        }
+    }
+
+    // Resize drags bypass the caption deadband and dispatch immediately.
+    // SAFETY: synthetic press on a live test window.
+    unsafe {
+        super::ignore(SendMessageW(
+            hwnd,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON as usize,
+            pt(50, 20),
+        ));
+    }
+    win.drag_resize_window(ResizeDirection::East).unwrap();
+    assert!(win.window_state_lock().dragging);
+    assert_eq!(win.window_state_lock().pending_drag, None);
+    assert_eq!(take_nc_down(), Some(HTRIGHT as usize));
+    win.window_state_lock().dragging = false;
+    // SAFETY: synthetic release on a live test window.
+    unsafe {
+        super::ignore(SendMessageW(hwnd, WM_LBUTTONUP, 0, pt(50, 20)));
+    }
 }
