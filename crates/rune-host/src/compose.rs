@@ -21,7 +21,7 @@ pub use cpu::{CpuFrame, CpuPaintFrame};
 pub use effect::{
     EffectCompositor, EffectPainter, EffectRegistry, PaintFrame, StatelessCompositor,
 };
-#[doc(hidden)] pub use paint::{draw_default_ui, precheck_pose_arm_stream};
+#[doc(hidden)] pub use paint::{draw_default_ui, precheck_pose_arm_stream, precheck_pose_arm_stream_for_scissor};
 
 /// Scope of a cache-trim notification delivered to [`Compositor::trim_caches`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -155,4 +155,14 @@ fn has_ready_pose_targets_fails_closed_when_stationary_target_or_pipeline_missin
     sfb_open.params[3] = crate::LAYER_SCROLL_FADE_BLUR_PARAM;
     assert!(crate::pose::slices_have_pose_incompatible_markers(&[sfb_open], &[], &[]));
     assert!(!crate::pose::slices_have_pose_incompatible_markers(&[], &[], &[]));
-}
+    // Root-pass Kind::BackdropBlur in prefix/suffix is allowed; retained or nested inside a layer is rejected.
+    let mut bb: crate::Instance = bytemuck::Zeroable::zeroed();
+    bb.params[1] = crate::KIND_BACKDROP_BLUR;
+    let mut layer_open: crate::Instance = bytemuck::Zeroable::zeroed();
+    layer_open.params[1] = crate::KIND_LAYER;
+    let mut layer_close: crate::Instance = bytemuck::Zeroable::zeroed();
+    layer_close.params[1] = crate::KIND_LAYER_END;
+    assert!(!crate::pose::slices_have_pose_incompatible_markers(&[bb], &[], &[]));
+    assert!(!crate::pose::slices_have_pose_incompatible_markers(&[], &[], &[bb]));
+    assert!(crate::pose::slices_have_pose_incompatible_markers(&[], &[bb], &[]));
+    assert!(crate::pose::slices_have_pose_incompatible_markers(&[layer_open, bb, layer_close], &[], &[]));}

@@ -18,27 +18,9 @@ use crate::runtime::{AnimSource, RuntimeCore};
 const TRANSIENT_POSE_ANIM_SOURCES: u16 =
     AnimSource::TRACKS | AnimSource::VIRTUAL_FILL | AnimSource::LIVE;
 
-#[inline]
-fn rect_finite(r: [f32; 4]) -> bool {
-    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite()
-}
-
-#[inline]
-fn rects_disjoint(a: [f32; 4], b: [f32; 4]) -> bool {
-    rect_finite(a)
-        && rect_finite(b)
-        && (a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3])
-}
-
-#[inline]
-fn rect_contains(outer: [f32; 4], inner: [f32; 4]) -> bool {
-    rect_finite(outer)
-        && rect_finite(inner)
-        && outer[0] <= inner[0]
-        && outer[1] <= inner[1]
-        && outer[2] >= inner[2]
-        && outer[3] >= inner[3]
-}
+#[path = "chrome_effects.rs"]
+mod chrome_effects;
+use chrome_effects::{rect_contains, rect_finite, rects_disjoint};
 
 #[inline]
 fn present_rect_to_px(rect: PresentRect, scale: f32) -> [f32; 4] {
@@ -141,6 +123,8 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         if self.paint.layer_masks.is_empty()
             && self.paint.layer_drop_shadows.is_empty()
             && self.paint.layer_motion_blurs.is_empty()
+            && self.paint.backdrop_filters.is_empty()
+            && self.paint.materials.is_empty()
         {
             return true;
         }
@@ -204,7 +188,12 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
                 return false;
             }
         }
-        true
+        chrome_effects::materials_and_backdrop_filters_clear(
+            self,
+            outer_clip_px,
+            retained_span,
+            target_viewport,
+        )
     }
 
     fn pose_target_clip_and_span(
@@ -350,9 +339,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(target_viewport)
-            || !self.paint.backdrop_filters.is_empty()
             || !self.paint.effect_backdrops.is_empty()
-            || !self.paint.materials.is_empty()
             || self.has_post_composite_overlays()
     }
 

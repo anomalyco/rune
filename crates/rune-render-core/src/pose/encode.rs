@@ -64,15 +64,64 @@ impl Renderer {
         clear: [f32; 4],
         plan: PosePlan,
     ) -> Option<PoseSubmit> {
+        self.draw_pose_only_with_stats_inner(device, queue, encoder, view, clear, plan, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pose_only_with_stats_inner(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        clear: [f32; 4],
+        plan: PosePlan,
+        allow_encode_blur: bool,
+    ) -> Option<PoseSubmit> {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.last_submit = None;
         }
-        if !self.can_execute_pose_plan(&plan)
-            || !self.pose.as_deref().is_some_and(|p| p.targets_encoded)
-            || view.texture().mip_level_count() != 1
+        let tex = view.texture();
+        if !self.can_execute_pose_plan_inner(&plan, allow_encode_blur)
+            || tex.mip_level_count() != 1
         {
             return None;
         }
+        let clear_color = rune_gpu::Color {
+            r: clear[0] as f64,
+            g: clear[1] as f64,
+            b: clear[2] as f64,
+            a: clear[3] as f64,
+        };
+        let target_size = self.target_frame(None).1;
+        let load = rune_gpu::LoadOp::Clear(clear_color);
+        let raw_range = 0..plan.total_instances;
+        let has_blurs = self.has_backdrop_blur();
+        let (root_clear_bits, cached_blur_epoch, encode_blur_now) = if has_blurs {
+            let unscaled_pre = target_size[0] > 0
+                && target_size[1] > 0
+                && tex.width() == target_size[0]
+                && tex.height() == target_size[1];
+            let clear_bits = self.root_pass_clear_bits(view, &load, &raw_range, unscaled_pre);
+            let cached = self.whole_pass_cached_blur_epoch(
+                view,
+                self.format,
+                &load,
+                &raw_range,
+                unscaled_pre,
+            );
+            if cached.is_none()
+                && (!allow_encode_blur
+                    || clear_bits.is_none()
+                    || !tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC))
+            {
+                return None;
+            }
+            (clear_bits, cached, cached.is_none())
+        } else {
+            (None, None, false)
+        };
+        let blur_epoch_before = encode_blur_now.then(|| self.backdrop_blur_pyramid_epoch());
         rune_staging::track_encoder(encoder);
         let proj_buf = self.pose.as_deref()?.projection_buf.clone_handle();
         let proj_bytes: [u8; 16] = bytemuck::cast(plan.projection);
@@ -82,21 +131,16 @@ impl Renderer {
         let chrome_quads_written = self.apply_pose_chrome_writes(device, queue, encoder, &plan);
         self.flush_uploads(encoder);
 
-        let clear_color = rune_gpu::Color {
-            r: clear[0] as f64,
-            g: clear[1] as f64,
-            b: clear[2] as f64,
-            a: clear[3] as f64,
-        };
-        let target_size = self.target_frame(None).1;
-        let load = rune_gpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
+        let opaque = clear[3] >= 1.0;
         let mut read_tiled = false;
+        let mut reused_blur = false;
         {
             let ts = self.claim_active_gpu_timestamp_writes();
             if ts.is_some() {
                 self.frame_draw_counters.mark_timestamps_written();
             }
+            let owned_ts = if encode_blur_now { ts.clone() } else { None };
             self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
@@ -117,39 +161,7 @@ impl Renderer {
             let unscaled_viewport = pass::apply_subrect_viewport(&mut pass, view, target_size);
             let [vw, vh] = target_size;
             if vw > 0 && vh > 0 {
-                let has_layers = !self.layers.plan_is_empty();
-                let tex = view.texture();
                 let (cw, ch) = (vw.min(tex.width()), vh.min(tex.height()));
-                // 1. Stable prefix [0..prefix_end) with identity globals and full viewport scissor.
-                //    When stationary chrome layers live in prefix/suffix, composite their already-
-                //    resident textures via `draw_layer_range` with 0 offscreen passes.
-                if !prefix.is_empty() {
-                    if has_layers {
-                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport)
-                            .with_tracked_encoder(true);
-                        self.draw_layer_range(
-                            &mut active,
-                            self.format,
-                            prefix,
-                            None,
-                            &mut |_, _| {},
-                        );
-                        read_tiled |= active.read_tiled();
-                    } else {
-                        self.draw_pose_span(
-                            &mut pass,
-                            self.format,
-                            prefix,
-                            PoseBindMode::Normal,
-                            unscaled_viewport,
-                        );
-                    }
-                }
-                // 2. Retained range [retained_start..retained_end) with 16 B pose projection and
-                //    fixed device-space hardware scissor. Fractional scroll offsets, non-zero
-                //    `projection.z`, or a shrunk hardware viewport disable write-only
-                //    `PinnedRectOpaque` so edges stay antialiased through blended `PinnedRectFast`.
                 let opaque_safe_pose = unscaled_viewport
                     && plan.projection[0].is_finite()
                     && plan.projection[1].is_finite()
@@ -161,49 +173,140 @@ impl Renderer {
                 let y0 = sy.min(ch);
                 let x1 = sx.saturating_add(sw).min(cw);
                 let y1 = sy.saturating_add(sh).min(ch);
-                if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
-                    pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-                    self.draw_pose_span(
-                        &mut pass,
-                        self.format,
-                        plan.retained_start..plan.retained_end,
-                        PoseBindMode::RetainedPose,
-                        opaque_safe_pose,
-                    );
-                    // Restore scissor strictly within the attachment bounds before suffix.
-                    pass.set_scissor_rect(0, 0, cw, ch);
-                } else if has_layers && cw > 0 && ch > 0 {
-                    pass.set_scissor_rect(0, 0, cw, ch);
-                }
-                // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
-                if plan.retained_end < plan.total_instances {
-                    let suffix = plan.retained_end..plan.total_instances;
-                    if has_layers {
-                        let mut active = pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
-                            .with_unscaled_viewport(unscaled_viewport)
-                            .with_tracked_encoder(true);
+                if encode_blur_now {
+                    // Arming frame only: populate the cached backdrop-blur pyramid once via an
+                    // owned pass so subsequent `PoseOnly` frames composite it with 0 blur passes.
+                    let mut active = pass::ActivePass::owned_timed(
+                        pass.forget_lifetime(),
+                        encoder,
+                        view,
+                        owned_ts,
+                    )
+                    .with_opaque(opaque)
+                    .with_unscaled_viewport(unscaled_viewport)
+                    .with_root_clear_bits(root_clear_bits);
+                    if !prefix.is_empty() {
                         self.draw_layer_range(
                             &mut active,
                             self.format,
-                            suffix,
+                            prefix,
                             None,
                             &mut |_, _| {},
                         );
-                        read_tiled |= active.read_tiled();
-                    } else {
+                    }
+                    if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
+                        let raw = &mut *active;
+                        raw.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                        self.draw_pose_span(
+                            raw,
+                            self.format,
+                            plan.retained_start..plan.retained_end,
+                            PoseBindMode::RetainedPose,
+                            opaque_safe_pose,
+                        );
+                    }
+                    active.set_scissor(None, [cw, ch]);
+                    if plan.retained_end < plan.total_instances {
+                        self.draw_layer_range(
+                            &mut active,
+                            self.format,
+                            plan.retained_end..plan.total_instances,
+                            None,
+                            &mut |_, _| {},
+                        );
+                    }
+                    reused_blur |= active.reused_blur();
+                    read_tiled |= active.read_tiled();
+                } else {
+                    let use_layer_range =
+                        !self.layers.plan_is_empty() || cached_blur_epoch.is_some();
+                    // 1. Stable prefix [0..prefix_end) with identity globals and full scissor.
+                    //    When stationary chrome layers or cached backdrop blurs live in prefix or
+                    //    suffix, composite their resident textures with 0 offscreen blur passes.
+                    if !prefix.is_empty() {
+                        if use_layer_range {
+                            let mut active =
+                                pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                                    .with_opaque(opaque)
+                                    .with_unscaled_viewport(unscaled_viewport)
+                                    .with_cached_blur_epoch(cached_blur_epoch)
+                                    .with_tracked_encoder(true);
+                            self.draw_layer_range(
+                                &mut active,
+                                self.format,
+                                prefix,
+                                None,
+                                &mut |_, _| {},
+                            );
+                            reused_blur |= active.reused_blur();
+                            read_tiled |= active.read_tiled();
+                        } else {
+                            self.draw_pose_span(
+                                &mut pass,
+                                self.format,
+                                prefix,
+                                PoseBindMode::Normal,
+                                unscaled_viewport,
+                            );
+                        }
+                    }
+                    // 2. Retained range [retained_start..retained_end) with 16 B pose projection.
+                    if plan.retained_start < plan.retained_end && x1 > x0 && y1 > y0 {
+                        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                         self.draw_pose_span(
                             &mut pass,
                             self.format,
-                            suffix,
-                            PoseBindMode::Normal,
-                            unscaled_viewport,
+                            plan.retained_start..plan.retained_end,
+                            PoseBindMode::RetainedPose,
+                            opaque_safe_pose,
                         );
+                        pass.set_scissor_rect(0, 0, cw, ch);
+                    } else if use_layer_range && cw > 0 && ch > 0 {
+                        pass.set_scissor_rect(0, 0, cw, ch);
+                    }
+                    // 3. Stable suffix [retained_end..total_instances) with restored identity globals.
+                    if plan.retained_end < plan.total_instances {
+                        let suffix = plan.retained_end..plan.total_instances;
+                        if use_layer_range {
+                            let mut active =
+                                pass::ActivePass::borrowed_within(&mut pass, [0, 0, cw, ch])
+                                    .with_opaque(opaque)
+                                    .with_unscaled_viewport(unscaled_viewport)
+                                    .with_cached_blur_epoch(cached_blur_epoch)
+                                    .with_tracked_encoder(true);
+                            self.draw_layer_range(
+                                &mut active,
+                                self.format,
+                                suffix,
+                                None,
+                                &mut |_, _| {},
+                            );
+                            reused_blur |= active.reused_blur();
+                            read_tiled |= active.read_tiled();
+                        } else {
+                            self.draw_pose_span(
+                                &mut pass,
+                                self.format,
+                                suffix,
+                                PoseBindMode::Normal,
+                                unscaled_viewport,
+                            );
+                        }
                     }
                 }
             }
         }
+        if reused_blur {
+            self.record_backdrop_blur_read(encoder);
+        }
         if read_tiled {
             self.record_tiled_layer_reads(encoder);
+        }
+        if let Some(before) = blur_epoch_before {
+            let after = self.backdrop_blur_pyramid_epoch();
+            if after.is_none() || after == before {
+                return None;
+            }
         }
         let submit = PoseSubmit::with_chrome_quads(true, chrome_quads_written);
         if let Some(pose) = self.pose.as_deref_mut() {
@@ -285,7 +388,10 @@ impl Renderer {
             return None;
         }
         rune_core::render_used::mark_retained_layer();
-        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input)
+        self.register_direct_prepare_hooks(input.prefix);
+        self.register_direct_prepare_hooks(input.retained);
+        self.register_direct_prepare_hooks(input.suffix);
+        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input, &[])
     }
 
     /// Non-latching counterpart to [`Self::arm_and_draw_pose`] for internal `rune` frame-loop
@@ -301,6 +407,26 @@ impl Renderer {
         clear: [f32; 4],
         input: PoseArmInput<'_>,
     ) -> Option<ArmedPoseDraw> {
+        self.arm_and_draw_pose_with_backdrop_filters_if_latched(
+            device, queue, encoder, view, clear, input, &[],
+        )
+    }
+
+    /// Like [`Self::arm_and_draw_pose_if_latched`], preserving `backdrop_filters` for disjoint
+    /// stationary root-pass `Kind::BackdropBlur` records in `prefix` / `suffix`.
+    #[doc(hidden)]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm_and_draw_pose_with_backdrop_filters_if_latched(
+        &mut self,
+        device: &rune_gpu::Device,
+        queue: &rune_gpu::Queue,
+        encoder: &mut rune_gpu::CommandEncoder,
+        view: &rune_gpu::TextureView,
+        clear: [f32; 4],
+        input: PoseArmInput<'_>,
+        backdrop_filters: &[crate::BackdropFilterDraw],
+    ) -> Option<ArmedPoseDraw> {
         if !rune_core::render_used::retained_layer_used() {
             debug_assert!(
                 false,
@@ -308,11 +434,12 @@ impl Renderer {
             );
             return None;
         }
-        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input)
+        self.arm_and_draw_pose_cold(device, queue, encoder, view, clear, input, backdrop_filters)
     }
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn arm_and_draw_pose_cold(
         &mut self,
         device: &rune_gpu::Device,
@@ -321,11 +448,17 @@ impl Renderer {
         view: &rune_gpu::TextureView,
         clear: [f32; 4],
         input: PoseArmInput<'_>,
+        backdrop_filters: &[crate::BackdropFilterDraw],
     ) -> Option<ArmedPoseDraw> {
         // Reject pose-incompatible scroll-fade/effect/backdrop markers BEFORE clearing side tables
         // so scroll-fade-blur layers can never lose their side-table entry and silently degrade.
         if matches!(self.uber, crate::variant::Uber::FlatCore)
             || super::slices_have_pose_incompatible_markers(input.prefix, input.retained, input.suffix)
+            || super::slices_have_overlapping_backdrop_blur(
+                input.prefix,
+                input.suffix,
+                input.plan.scissor_px,
+            )
         {
             self.disarm_pose();
             return None;
@@ -336,7 +469,7 @@ impl Renderer {
         self.set_layer_motion_blurs(input.layer_motion_blurs);
         self.set_layer_drop_shadows(input.layer_drop_shadows);
         self.set_layer_scroll_fade_blurs(&[]);
-        self.set_backdrop_filters(&[]);
+        self.set_backdrop_filters(backdrop_filters);
         self.set_effect_backdrops(&[]);
         if self.arm_pose_ui_inner(
             device,
@@ -353,11 +486,21 @@ impl Renderer {
             }
             if !self.layers.plan_is_empty() {
                 let _ = self.encode_layers_timed_inner(encoder, None, &mut |_, _| {});
-                if let Some(pose) = self.pose.as_deref_mut() {
+                if let Some(pose) = self.pose.as_deref_mut()
+                    && !self.has_backdrop_blur()
+                {
                     pose.targets_encoded = true;
                 }
             }
-            if self.draw_pose_only(device, queue, encoder, view, clear, input.plan) {
+            if self
+                .draw_pose_only_with_stats_inner(
+                    device, queue, encoder, view, clear, input.plan, true,
+                )
+                .is_some()
+            {
+                if let Some(pose) = self.pose.as_deref_mut() {
+                    pose.targets_encoded = true;
+                }
                 let (atlas_epoch, binding_epoch) = self.pose_epochs();
                 return Some(ArmedPoseDraw {
                     atlas_epoch,

@@ -447,9 +447,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_scroll_fade_blurs.is_empty()
             || !self.pose_chrome_effect_rects_clear(None)
-            || !self.paint.backdrop_filters.is_empty()
             || !self.paint.effect_backdrops.is_empty()
-            || !self.paint.materials.is_empty()
             || !self.dirty_images_safe_for_pose_only()
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);

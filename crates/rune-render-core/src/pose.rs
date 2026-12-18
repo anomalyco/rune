@@ -37,17 +37,74 @@ use super::residency::OwnerResidency;
 use super::upload::image_fast;
 use super::{Instance, Kind, LAYER_SCROLL_FADE_BLUR_PARAM, Renderer};
 
-/// Returns `true` if any slice contains a pose-incompatible `Kind::Effect`, `Kind::BackdropBlur`,
-/// or scroll-fade-blur `Kind::Layer` marker (checked before clearing side tables or uploading).
+/// Returns `true` if any slice contains a pose-incompatible `Kind::Effect`, a `Kind::BackdropBlur`
+/// inside `retained` or nested inside an isolated `Kind::Layer`, unbalanced layer markers, or a
+/// scroll-fade-blur `Kind::Layer` marker (checked before clearing side tables or uploading).
+///
+/// Root-pass `Kind::BackdropBlur` markers in `prefix` / `suffix` are permitted here and checked
+/// for expanded-reach disjointness against `plan.scissor_px` and cached-pyramid readiness below.
 #[doc(hidden)]
 pub fn slices_have_pose_incompatible_markers(
     prefix: &[Instance],
     retained: &[Instance],
     suffix: &[Instance],
 ) -> bool {
-    prefix.iter().chain(retained).chain(suffix).any(|inst| {
-        matches!(inst.kind(), Some(Kind::Effect | Kind::BackdropBlur))
-            || (inst.kind() == Some(Kind::Layer) && inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
+    let chrome_bad = |slice: &[Instance]| {
+        let mut depth = 0usize;
+        for inst in slice {
+            match inst.kind() {
+                Some(Kind::Effect) => return true,
+                Some(Kind::BackdropBlur) if depth > 0 => return true,
+                Some(Kind::Layer) if inst.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM => return true,
+                Some(Kind::Layer) => depth += 1,
+                Some(Kind::LayerEnd) => match depth.checked_sub(1) {
+                    Some(d) => depth = d,
+                    None => return true,
+                },
+                _ => {}
+            }
+        }
+        depth != 0
+    };
+    chrome_bad(prefix)
+        || retained.iter().any(|inst| {
+            matches!(
+                inst.kind(),
+                Some(Kind::Effect | Kind::BackdropBlur | Kind::Layer | Kind::LayerEnd)
+            )
+        })
+        || chrome_bad(suffix)
+}
+
+#[inline]
+pub(super) fn rects_disjoint_f32(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().all(|v| v.is_finite())
+        && b.iter().all(|v| v.is_finite())
+        && (a[2] <= b[0] || a[0] >= b[2] || a[3] <= b[1] || a[1] >= b[3])
+}
+
+#[inline]
+pub(super) fn scissor_to_edges(scissor_px: [u32; 4]) -> [f32; 4] {
+    [
+        scissor_px[0] as f32,
+        scissor_px[1] as f32,
+        scissor_px[0].saturating_add(scissor_px[2]) as f32,
+        scissor_px[1].saturating_add(scissor_px[3]) as f32,
+    ]
+}
+
+/// Returns `true` if any `Kind::BackdropBlur` in `prefix` or `suffix` has non-finite geometry or
+/// an expanded blur reach intersecting `scissor_px`.
+pub(super) fn slices_have_overlapping_backdrop_blur(
+    prefix: &[Instance],
+    suffix: &[Instance],
+    scissor_px: [u32; 4],
+) -> bool {
+    let scissor = scissor_to_edges(scissor_px);
+    prefix.iter().chain(suffix).any(|inst| {
+        inst.kind() == Some(Kind::BackdropBlur)
+            && rune_paint::backdrop_math::blur_source_reach(inst)
+                .is_none_or(|reach| !rects_disjoint_f32(reach, scissor))
     })
 }
 
@@ -236,9 +293,79 @@ impl Renderer {
         self.can_execute_pose_plan_cold(plan)
     }
 
+    pub(super) fn pose_effects_ready(
+        &self,
+        retained_start: u32,
+        retained_end: u32,
+        scissor_px: Option<[u32; 4]>,
+        chrome_quads: Option<&[rune_present::PoseChromeQuad]>,
+        require_cached: bool,
+    ) -> bool {
+        let scissor = scissor_px.map(scissor_to_edges);
+        let mut any_blur = false;
+        for &(at, ref inst) in &self.effects {
+            if inst.kind() != Some(Kind::BackdropBlur)
+                || (at >= retained_start && at < retained_end)
+                || !self.effect_target(at).is_some_and(|(target, _)| target.is_none())
+            {
+                return false;
+            }
+            if scissor.is_some() || chrome_quads.is_some() {
+                let Some(reach) = rune_paint::backdrop_math::blur_source_reach(inst) else {
+                    return false;
+                };
+                if let Some(sc) = scissor
+                    && !rects_disjoint_f32(reach, sc)
+                {
+                    return false;
+                }
+                if let Some(quads) = chrome_quads {
+                    for cq in quads {
+                        if cq.slot >= at {
+                            continue;
+                        }
+                        let r = cq.instance.rect;
+                        if !rects_disjoint_f32(reach, [r[0], r[1], r[0] + r[2], r[1] + r[3]]) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if rune_paint::backdrop_math::plan_region(inst, self.layers.viewport).is_some() {
+                if !self.has_backdrop_blur_at(at) {
+                    return false;
+                }
+                any_blur = true;
+            }
+        }
+        if !any_blur {
+            return !self.has_backdrop_blur();
+        }
+        if !self.has_backdrop_blur() || !self.is_backdrop_blur_single_batch() {
+            return false;
+        }
+        if require_cached {
+            let Some(epoch) = self.backdrop_blur_pyramid_epoch() else {
+                return false;
+            };
+            for &(at, _) in &self.effects {
+                if self.has_backdrop_blur_at(at)
+                    && !self.has_cached_backdrop_blur(at, self.format, epoch)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     #[cold]
     #[inline(never)]
     fn can_execute_pose_plan_cold(&self, plan: &PosePlan) -> bool {
+        self.can_execute_pose_plan_inner(plan, false)
+    }
+
+    pub(super) fn can_execute_pose_plan_inner(&self, plan: &PosePlan, allow_encode_blur: bool) -> bool {
         let Some(pose) = self.pose.as_deref() else {
             return false;
         };
@@ -247,7 +374,8 @@ impl Renderer {
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let [tw, th] = self.target_frame(None).1;
-        pose.targets_encoded
+        let targets_ready = pose.targets_encoded || (allow_encode_blur && self.has_backdrop_blur());
+        targets_ready
             && armed.layer_id == plan.layer_id
             && armed.content_key == plan.content_key
             && armed.prefix_end == plan.prefix_end
@@ -268,8 +396,13 @@ impl Renderer {
                 .has_ready_pose_targets(self.format, self.count, true)
             && !self.layers.has_pending_cache_renders()
             && self.layers.chrome_quads_outside_isolated_layers(plan)
-            && self.effects.is_empty()
-            && !self.has_backdrop_blur()
+            && self.pose_effects_ready(
+                plan.retained_start,
+                plan.retained_end,
+                Some(plan.scissor_px),
+                Some(plan.chrome_quads()),
+                !allow_encode_blur,
+            )
             && !self.has_active_surfaces()
             && chrome::validate_live_chrome_quads(plan, &self.kinds)
     }
@@ -326,8 +459,7 @@ impl Renderer {
                 .layers
                 .has_ready_pose_targets(self.format, self.count, true)
             && !self.layers.has_pending_cache_renders()
-            && self.effects.is_empty()
-            && !self.has_backdrop_blur()
+            && self.pose_effects_ready(armed.retained_start, armed.retained_end, None, None, true)
             && !self.has_active_surfaces()
     }
 
@@ -354,6 +486,9 @@ impl Renderer {
         // Direct caller entrypoint (unreachable in standard `rune` builds unless invoked
         // explicitly); internal `arm_and_draw_pose_cold` calls `arm_pose_ui_inner` behind the latch.
         rune_core::render_used::mark_retained_layer();
+        self.register_direct_prepare_hooks(prefix);
+        self.register_direct_prepare_hooks(retained);
+        self.register_direct_prepare_hooks(suffix);
         self.arm_pose_ui_inner(device, queue, atlas, prefix, retained, suffix, viewport, plan)
     }
 
@@ -382,6 +517,7 @@ impl Renderer {
             || matches!(self.uber, crate::variant::Uber::FlatCore)
             || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
+            || slices_have_overlapping_backdrop_blur(prefix, suffix, plan.scissor_px)
         {
             self.disarm_pose();
             return false;
@@ -421,8 +557,13 @@ impl Renderer {
             .layers
             .has_ready_pose_targets(self.format, self.count, false)
             || !self.layers.chrome_quads_outside_isolated_layers(&plan)
-            || !self.effects.is_empty()
-            || self.has_backdrop_blur()
+            || !self.pose_effects_ready(
+                plan.retained_start,
+                plan.retained_end,
+                Some(plan.scissor_px),
+                Some(plan.chrome_quads()),
+                false,
+            )
             || self.has_active_surfaces()
         {
             self.disarm_pose();
@@ -450,7 +591,15 @@ impl Renderer {
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let format = self.format;
         let srgb_blend = self.srgb_blend;
-        let targets_encoded = self.layers.plan_is_empty();
+        let blurs_ready = !self.has_backdrop_blur()
+            || self.pose_effects_ready(
+                plan.retained_start,
+                plan.retained_end,
+                Some(plan.scissor_px),
+                Some(plan.chrome_quads()),
+                true,
+            );
+        let targets_encoded = self.layers.plan_is_empty() && blurs_ready;
         self.rebuild_pose_binds_for_range(device, plan.retained_start..plan.retained_end);
         let pose = self.ensure_pose_state(device);
         pose.chrome_resident = chrome_resident;
