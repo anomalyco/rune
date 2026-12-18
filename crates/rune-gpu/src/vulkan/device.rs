@@ -693,7 +693,7 @@ impl VulkanDevice {
     ) -> Result<VulkanRenderPipeline, VulkanError> {
         check_same_device(&self.shared, &vertex.shared)?;
         if let Some(f) = fragment { check_same_device(&self.shared, &f.shared)?; }
-        VulkanRenderPipeline::from_modules(&self.shared, desc, vertex.raw(), fragment.map(VulkanShaderModule::raw))
+        VulkanRenderPipeline::from_modules(&self.shared, desc, (vertex.raw(), vertex.renames()), fragment.map(|f| (f.raw(), f.renames())))
     }
 
     pub fn create_render_pipeline_from_spv(
@@ -711,7 +711,7 @@ impl VulkanDevice {
         module: &VulkanShaderModule,
     ) -> Result<VulkanComputePipeline, VulkanError> {
         check_same_device(&self.shared, &module.shared)?;
-        VulkanComputePipeline::from_module(&self.shared, desc, module.raw())
+        VulkanComputePipeline::from_module(&self.shared, desc, (module.raw(), module.renames()))
     }
 
     pub fn create_compute_pipeline_from_spv(
