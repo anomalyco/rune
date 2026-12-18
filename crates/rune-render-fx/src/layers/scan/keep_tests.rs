@@ -548,28 +548,62 @@ fn translated_cached_layer_reuses_layer_plan_and_fails_closed_on_changes() {
     );
     assert_inline_plan_parity(&renderer, &reference, "integral cached translation");
 
-    // Frame 5: opacity change fails closed to full prepare.
-    elided[2].fill[3] = 0.5;
+    // Frame 5: same-bucket resize (100 -> 120 px, both inside bucket 128) fails closed.
+    elided[2].rect[2] = 120.0;
     renderer.next_instances(5, None, &elided);
     renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
     reference.prepare_layers(&device, &queue, &elided, viewport);
     assert_eq!(renderer.layers_fx().prepares, prepares0 + 1);
-    assert_inline_plan_parity(&renderer, &reference, "opacity change fails closed");
+    assert_inline_plan_parity(
+        &renderer,
+        &reference,
+        "120px same-bucket resize fails closed",
+    );
 
-    // Frame 6: width change crossing the 64 px bucket boundary fails closed.
-    elided[2].rect[2] = 140.0;
+    // Frame 6: restore 100 px width (fails closed against 120 px prior rect) before +2 px check.
+    elided[2].rect[2] = 100.0;
     renderer.next_instances(6, None, &elided);
     renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
     reference.prepare_layers(&device, &queue, &elided, viewport);
     assert_eq!(renderer.layers_fx().prepares, prepares0 + 2);
-    assert_inline_plan_parity(&renderer, &reference, "bucket crossing fails closed");
+    assert_eq!(
+        renderer.layers_fx().planner.dispositions[1],
+        Disposition::Cached {
+            rect: [95.0, 100.0, 100.0, 40.0],
+            cache: Some(key),
+        }
+    );
 
-    // Frame 7: translation completely outside stage clip fails closed to `Disposition::Skip`.
-    elided[2].rect[0] = 600.0;
+    // Frame 7: +2 px same-bucket resize (exceeding 1 px rounding tolerance) fails closed.
+    elided[2].rect[2] = 102.0;
     renderer.next_instances(7, None, &elided);
     renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
     reference.prepare_layers(&device, &queue, &elided, viewport);
     assert_eq!(renderer.layers_fx().prepares, prepares0 + 3);
+    assert_inline_plan_parity(&renderer, &reference, "2px same-bucket resize fails closed");
+
+    // Frame 8: opacity change fails closed to full prepare.
+    elided[2].fill[3] = 0.5;
+    renderer.next_instances(8, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 4);
+    assert_inline_plan_parity(&renderer, &reference, "opacity change fails closed");
+
+    // Frame 9: width change crossing the 64 px bucket boundary fails closed.
+    elided[2].rect[2] = 140.0;
+    renderer.next_instances(9, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 5);
+    assert_inline_plan_parity(&renderer, &reference, "bucket crossing fails closed");
+
+    // Frame 10: translation completely outside stage clip fails closed to `Disposition::Skip`.
+    elided[2].rect[0] = 600.0;
+    renderer.next_instances(10, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 6);
     assert_eq!(
         renderer.layers_fx().planner.dispositions[1],
         Disposition::Skip

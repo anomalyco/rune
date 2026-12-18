@@ -267,6 +267,7 @@ fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
     let mut st = RetainedState::Current {
         last_partial_at: at(100),
         unfocused_since: None,
+        cadence_keep_until: None,
         retained: Retained {
             texture: texture.into(),
             view,
@@ -305,37 +306,61 @@ fn unfocused_partial_refresh_helper_enforces_cadence_streak_and_ttl() {
 
     // Focused state stays `None`.
     assert_eq!(
-        policy::refresh_unfocused_on_partial(None, 0, at(0), at(16), ttl),
+        policy::refresh_unfocused_cadence_until(None, None, 0, at(0), at(16), ttl),
         None
     );
-    // Consecutive partial draws at 60 Hz and exact 250 ms boundary refresh `unfocused_since`.
+    // Consecutive partial draws at 60 Hz and exact 250 ms boundary extend `cadence_keep_until`.
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(116), ttl),
-        Some(at(116))
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 0, at(100), at(116), ttl),
+        Some(at(2_116))
     );
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(350), ttl),
-        Some(at(350))
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 0, at(100), at(350), ttl),
+        Some(at(2_350))
     );
-    // Slow draws (> 250 ms, e.g. 251 ms / 500 ms / 1000 ms carets) do not refresh.
+    // Past 2 s since `unfocused_since`, an active `cadence_keep_until` still extends cleanly.
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(351), ttl),
-        Some(at(0))
+        policy::refresh_unfocused_cadence_until(
+            Some(at(0)),
+            Some(at(3_000)),
+            0,
+            at(2_500),
+            at(2_516),
+            ttl,
+        ),
+        Some(at(4_516))
+    );
+    // Slow draws (> 250 ms, e.g. 251 ms / 500 ms carets) do not extend.
+    assert_eq!(
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 0, at(100), at(351), ttl),
+        None
     );
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(600), ttl),
-        Some(at(0))
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 0, at(100), at(600), ttl),
+        None
     );
-    // First partial draw after a whole frame (`frames_since_partial > 0`) does not refresh.
+    // First partial draw after a whole frame (`frames_since_partial > 0`) does not extend.
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 1, at(100), at(116), ttl),
-        Some(at(0))
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 1, at(100), at(116), ttl),
+        None
     );
-    // Already expired (`>= 2 s` since `unfocused_since`) never revives.
+    // Already expired (`>= 2 s` since `unfocused_since` and past `cadence_keep_until`) never revives.
     assert_eq!(
-        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(1_990), at(2_000), ttl),
-        Some(at(0))
+        policy::refresh_unfocused_cadence_until(Some(at(0)), None, 0, at(1_990), at(2_000), ttl),
+        None
     );
+    assert!(!policy::is_unfocused_retained_expired(
+        Some(at(0)),
+        Some(at(3_000)),
+        at(2_999),
+        ttl,
+    ));
+    assert!(policy::is_unfocused_retained_expired(
+        Some(at(0)),
+        Some(at(3_000)),
+        at(3_000),
+        ttl,
+    ));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -390,6 +415,7 @@ fn unfocused_high_cadence_partial_stays_warm_and_reclaims_after_idle_or_slow_cad
     let mut st = RetainedState::Current {
         last_partial_at: at(0),
         unfocused_since: None,
+        cadence_keep_until: None,
         retained: make_retained("unfocused-60hz"),
         frames_since_partial: 0,
     };
@@ -420,6 +446,9 @@ fn unfocused_high_cadence_partial_stays_warm_and_reclaims_after_idle_or_slow_cad
                 .1
                 .is_none()
         );
+        // `unfocused_since` preserves the true unfocus timestamp and is never overwritten.
+        assert_eq!(st.unfocused_since(), Some(at(0)));
+        assert_eq!(st.is_sustained_unfocused(at(now_ms)), now_ms >= 2_000);
         now_ms += 16;
     }
     let last_ms = now_ms - 16;
@@ -439,6 +468,7 @@ fn unfocused_high_cadence_partial_stays_warm_and_reclaims_after_idle_or_slow_cad
     let mut slow = RetainedState::Current {
         last_partial_at: at(0),
         unfocused_since: None,
+        cadence_keep_until: None,
         retained: make_retained("unfocused-1hz"),
         frames_since_partial: 0,
     };

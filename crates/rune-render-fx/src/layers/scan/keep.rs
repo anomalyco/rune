@@ -243,11 +243,33 @@ impl LayersScanKeepFxExt for crate::Renderer {
         true
     }
 
+    /// Reuses the cached layer plan when `layers_touched` matches either pure inline scissor
+    /// scopes or plain translated elided `Disposition::Cached` layers.
+    fn try_keep_touched_layers(
+        &mut self,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        first_changed: usize,
+    ) -> bool {
+        self.try_keep_inline_only_layers(instances, viewport, staging, first_changed)
+            || self.try_keep_translated_cached_layers(instances, viewport, staging, first_changed)
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersScanKeepFxExt {
+    fn can_keep_unchanged_layers(&self, p0: usize, p1: (u32, u32), p2: &rune_staging::Staging) -> bool;
+    fn try_keep_inline_only_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
+    fn try_keep_touched_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
+}
+
+impl LayersScanKeepPrivFxExt for crate::Renderer {
     /// Reuses the cached layer plan in `O(#layers)` when `same_layer_structure` holds, the
     /// viewport is unchanged, and every layer overlapping `first_changed..` is either an unchanged
     /// pure `Disposition::Inline` scissor scope covering its effective clip or a plain elided
-    /// `Disposition::Cached` layer translating within the same allocation bucket (tolerating
-    /// `±1 px` `floor`/`ceil` width jitter from fractional offsets).
+    /// `Disposition::Cached` layer translating within `<= 1 px` of both `Target::content_size`
+    /// and the prior disposition rect in the same allocation bucket.
     fn try_keep_translated_cached_layers(
         &mut self,
         instances: &[Instance],
@@ -342,7 +364,7 @@ impl LayersScanKeepFxExt for crate::Renderer {
                         || inst.params[3] != 1.0
                         || (unpack_u64_f32(inst.radii), unpack_u64_f32(inst.uv)) != key
                         || inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits)
-                        || inst.fade != l.fade
+                        || inst.fade.map(f32::to_bits) != l.fade.map(f32::to_bits)
                         || policy::sanitize_layer_opacity(inst.fill[3]).to_bits()
                             != l.opacity.to_bits()
                         || inst.layer_blend() != l.blend
@@ -362,9 +384,24 @@ impl LayersScanKeepFxExt for crate::Renderer {
                     if !e[2].is_finite() || !e[3].is_finite() || !(e[2] > e[0] && e[3] > e[1]) {
                         return false;
                     }
+                    let Some(content_size) = layers
+                        .targets
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .filter(|t| t.cache == Some(key))
+                        .map(|t| t.content_size)
+                    else {
+                        return false;
+                    };
                     let new_edges = floor_ceil_rect(e);
                     let new_rect = rect_of(new_edges);
                     if !(new_rect[2] > 0.0 && new_rect[3] > 0.0)
+                        || !(content_size[0] > 0.0 && content_size[1] > 0.0)
+                        || !content_size.iter().all(|v| v.is_finite())
+                        || (new_rect[2] - content_size[0]).abs() > 1.0
+                        || (new_rect[3] - content_size[1]).abs() > 1.0
+                        || (new_rect[2] - old_rect[2]).abs() > 1.0
+                        || (new_rect[3] - old_rect[3]).abs() > 1.0
                         || bucket_of(new_rect).0 != bucket_of(old_rect).0
                     {
                         return false;
@@ -422,16 +459,7 @@ impl LayersScanKeepFxExt for crate::Renderer {
         }
         true
     }
-}
 
-#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) trait LayersScanKeepFxExt {
-    fn can_keep_unchanged_layers(&self, p0: usize, p1: (u32, u32), p2: &rune_staging::Staging) -> bool;
-    fn try_keep_inline_only_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
-    fn try_keep_translated_cached_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
-}
-
-impl LayersScanKeepPrivFxExt for crate::Renderer {
     fn all_active_formats_satisfy(
         &self,
         mut check: impl FnMut(rune_gpu::TextureFormat) -> bool,
@@ -703,6 +731,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
 trait LayersScanKeepPrivFxExt {
     fn all_active_formats_satisfy(&self, p0: impl FnMut(rune_gpu::TextureFormat) -> bool) -> bool;
     fn can_keep_unchanged_layers_inner(&self, p0: usize, p1: (u32, u32), p2: &rune_staging::Staging, p3: bool) -> bool;
+    fn try_keep_translated_cached_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
 }
 
 #[cfg(test)]
