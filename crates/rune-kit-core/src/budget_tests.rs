@@ -369,3 +369,79 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
     .join()
     .unwrap();
 }
+
+#[test]
+fn get_defers_wall_clock_on_miss_and_same_commit_hit() {
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    commit();
+
+    let mut b = Budget::new(1024);
+    b.insert("a", 1u32, 64);
+    b.insert("b", 2u32, 64);
+
+    let mut wall_calls = 0usize;
+    assert_eq!(
+        b.get_inner("missing", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        None
+    );
+    assert_eq!(wall_calls, 0, "miss must not invoke wall clock");
+
+    let used_before = b.map.get("a").unwrap().used;
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 0, "same-commit hit must not invoke wall clock");
+    assert!(b.map.get("a").unwrap().used > used_before, "same-commit hit must still advance LRU clock");
+
+    commit();
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 1, "first hit in a new commit must refresh wall clock");
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 1, "subsequent hit in the same commit must skip wall clock");
+    assert_eq!(b.get("missing"), None);
+    assert_eq!(b.get("b"), Some(&2));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn get_at_wall_keeps_timestamp_on_same_commit_and_refreshes_on_new_commit() {
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    rt.invalidate();
+    rt.frame(0.01);
+
+    let t0 = rune::time::now();
+    let t1 = t0 + Duration::from_secs(30);
+    let mut b = Budget::new(1024);
+    b.insert_at_wall("k", 1u32, 64, t0);
+    assert_eq!(b.get_at_wall("missing", t1), None);
+    assert_eq!(b.get_at_wall("k", t1), Some(&1));
+    assert_eq!(b.map.get("k").unwrap().touched_at.0, t0);
+
+    rt.invalidate();
+    rt.frame(0.01);
+    assert_eq!(b.get_at_wall("k", t1), Some(&1));
+    assert_eq!(b.map.get("k").unwrap().touched_at.0, t1);
+}
