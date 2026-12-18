@@ -10,6 +10,7 @@ mod args;
 mod inner;
 
 use self::args::{BuildArgs, JsArgs};
+pub(crate) use self::args::{DataArgs, with_data_vals};
 use crate::bridge::{HostCtx, Val};
 use crate::handle::{JsFn, JsObj};
 use crate::options::EventRouter;
@@ -159,10 +160,10 @@ impl Script {
     }
 
     /// Runs `f(...args)` as a task with custom zero-copy JS argument construction.
-    pub fn spawn_fn_with(
+    pub fn spawn_fn_with<A: AsRef<[Val]>>(
         &self,
         f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
+        build_args: impl FnOnce(&mut HostCtx<'_>) -> A,
         tx: Option<&mut Tx>,
     ) -> Result<(), ScriptError> {
         self.spawn_fn_with_slice(f, BuildArgs(build_args), tx)
@@ -199,10 +200,10 @@ impl Script {
     }
 
     /// Evaluates `f(...args)` synchronously with custom zero-copy argument builder and result reader.
-    pub fn eval_fn_with<R>(
+    pub fn eval_fn_with<R, A: AsRef<[Val]>>(
         &self,
         f: &JsFn,
-        build_args: impl FnOnce(&mut HostCtx<'_>) -> Vec<Val>,
+        build_args: impl FnOnce(&mut HostCtx<'_>) -> A,
         read_out: impl FnOnce(&mut HostCtx<'_>, Val) -> R,
     ) -> Result<R, ScriptError> {
         self.eval_fn_with_slice(f, BuildArgs(build_args), read_out)

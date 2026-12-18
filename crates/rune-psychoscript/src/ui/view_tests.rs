@@ -7,9 +7,9 @@ use std::rc::Rc;
 use rune::{Color, Cx, Env as RuneEnv, Runtime};
 
 use super::{
-    MAX_LIST_VERSION_ITEMS, MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, VersionHasher,
-    canonical_f64_bits, prefixed_id, prefixed_val_id, version_hash, version_hash_budget,
-    write_prefixed_val_id,
+    INLINE_KEY_BYTES, MAX_LIST_VERSION_ITEMS, MAX_VERSION_DEPTH, MAX_VERSION_ITEMS, MemoKeyBuf,
+    VersionHasher, canonical_f64_bits, prefixed_id, prefixed_key, prefixed_val_key, version_hash,
+    version_hash_budget, write_prefixed_val_id,
 };
 use crate::bridge::Val;
 use crate::ui::{COLOR_CACHE_CAP, ColorCache, MAX_COLOR_KEY_BYTES};
@@ -296,12 +296,20 @@ fn zero_copy_prefixed_val_id_matches_prefixed_id() {
     ];
     let mut scratch = String::new();
     for &(expr, expected_key) in cases {
-        for tag in [None, Some(0), Some(987_654_321)] {
+        for tag in [None, Some(0), Some(987_654_321), Some(u64::MAX)] {
             let expected = prefixed_id("mod:each:7:", expected_key, tag);
+            assert_eq!(
+                prefixed_key("mod:each:7:", expected_key, tag).as_str(),
+                expected,
+                "prefixed_key mismatch for {expr} tag={tag:?}"
+            );
             let (direct, buffered) = script
                 .with_ctx(|ctx| {
                     let val = eval_js(ctx, expr);
-                    let a = prefixed_val_id(ctx, val, "mod:each:7:", tag).expect("direct");
+                    let a = prefixed_val_key(ctx, val, "mod:each:7:", tag)
+                        .expect("direct")
+                        .as_str()
+                        .to_owned();
                     write_prefixed_val_id(&mut scratch, ctx, val, "mod:each:7:", tag)
                         .expect("buffered");
                     (a, scratch.clone())
@@ -311,6 +319,78 @@ fn zero_copy_prefixed_val_id_matches_prefixed_id() {
             assert_eq!(buffered, expected, "buffer mismatch for {expr} tag={tag:?}");
         }
     }
+
+    for total in [INLINE_KEY_BYTES - 1, INLINE_KEY_BYTES, INLINE_KEY_BYTES + 1] {
+        let name = "x".repeat(total - 2);
+        let key = prefixed_key("p:", &name, None);
+        assert_eq!(key.as_str(), prefixed_id("p:", &name, None));
+        assert_eq!(
+            matches!(key, MemoKeyBuf::Inline { .. }),
+            total <= INLINE_KEY_BYTES,
+            "total={total}"
+        );
+    }
+    let tagged_base = "x".repeat(INLINE_KEY_BYTES - 4);
+    assert!(matches!(
+        prefixed_key("p:", &tagged_base, Some(9)),
+        MemoKeyBuf::Inline { .. }
+    ));
+    assert!(matches!(
+        prefixed_key("p:", &tagged_base, Some(10)),
+        MemoKeyBuf::Heap(_)
+    ));
+
+    let max_expected = prefixed_id("p:", &f64::MAX.to_string(), Some(7));
+    let (max_key, max_heap) = script
+        .with_ctx(|ctx| {
+            let k = prefixed_val_key(ctx, Val::num(f64::MAX), "p:", Some(7)).expect("f64::MAX");
+            (k.as_str().to_owned(), matches!(k, MemoKeyBuf::Heap(_)))
+        })
+        .expect("with_ctx");
+    assert_eq!(max_key, max_expected);
+    assert!(max_heap, "f64::MAX must spill to Heap");
+}
+
+#[test]
+fn nested_view_memo_and_overflow_key_reuse() {
+    let src = r#"
+const ui = require("@rune/ui");
+let outerBuilds = 0;
+let innerBuilds = 0;
+module.exports = {
+    render(view) {
+        return view.Memo("outer", 1, () => {
+            outerBuilds += 1;
+            return view.Memo("LONG_KEY", 1, () => {
+                innerBuilds += 1;
+                return ui.text("ok");
+            });
+        });
+    },
+    counts() { return [outerBuilds, innerBuilds]; },
+};
+"#
+    .replace("LONG_KEY", &"k".repeat(INLINE_KEY_BYTES + 64));
+    let script = Script::new("nested_memo", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (160.0, 80.0),
+        RuneEnv::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert_eq!(
+        eval_state(&rt.state, "counts"),
+        Data::List(vec![1.into(), 1.into()])
+    );
+    rt.invalidate();
+    rt.frame(0.016);
+    assert_eq!(
+        eval_state(&rt.state, "counts"),
+        Data::List(vec![1.into(), 1.into()])
+    );
 }
 
 #[test]

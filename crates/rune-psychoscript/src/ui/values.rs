@@ -278,13 +278,16 @@ pub(crate) fn format_num(n: f64) -> String {
     s
 }
 
-pub(crate) fn push_num(out: &mut String, n: f64) {
-    use std::fmt::Write;
+pub(crate) fn write_num(out: &mut impl std::fmt::Write, n: f64) {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         write!(out, "{}", n as i64).ok();
     } else {
         write!(out, "{n}").ok();
     }
+}
+
+pub(crate) fn push_num(out: &mut String, n: f64) {
+    write_num(out, n);
 }
 
 #[cfg(test)]

@@ -10,12 +10,13 @@ use rune::{Cx, El, Tx};
 use rune_core::fx::FxHashSet;
 
 use crate::bridge::{HostCtx, Session, Val};
+use crate::functions::{DataArgs, with_data_vals};
 use crate::options::{EventRouter, ScriptOptions, Shadows};
 use crate::scroll::{PendingScroll, ScrollState};
 use crate::sources::{Compiled, Sources};
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
-use crate::ui::view::{mix, mix_salt, prefixed_id};
+use crate::ui::view::{mix, mix_salt, prefixed_key};
 use crate::ui::{Callback, Event, Palette};
 use crate::vm::{Base, Vm, export_fn_in_ctx};
 use crate::workers::Shared;
@@ -157,11 +158,10 @@ impl Script {
         i.reduced_motion.set(cx.is_reduced_motion());
         let reduced = i.effective_reduced_motion();
         let tag = i.current_event_tag();
-        let id = prefixed_id(&i.prefix, name, tag);
+        let id = prefixed_key(&i.prefix, name, tag);
         let salt = mix_salt(i.salt.get(), dark, reduced, tag);
-        rune::memo::memo_with_hash(id, mix(i.version.get(), salt), || {
-            let key = prefixed_id(&i.prefix, name, tag);
-            i.render::<S>(name, dark, reduced).key(key)
+        rune::memo::memo_with_hash(id.as_str(), mix(i.version.get(), salt), || {
+            i.render::<S>(name, dark, reduced).key(id.as_str())
         })
     }
 
@@ -201,10 +201,10 @@ impl Script {
         {
             return false;
         }
-        let args: Vec<Data> = args.into_iter().collect();
+        let args: DataArgs = args.into_iter().collect();
         let fired = self
             .inner
-            .enter(None, |vm, session| vm.fire(session, name, &args));
+            .enter(None, |vm, session| vm.fire(session, name, args.as_slice()));
         fired.is_some_and(|f| f.unwrap_or(false))
     }
 
@@ -214,7 +214,7 @@ impl Script {
         name: &str,
         args: impl IntoIterator<Item = Data>,
     ) -> Result<(), ScriptError> {
-        let args: Vec<Data> = args.into_iter().collect();
+        let args: DataArgs = args.into_iter().collect();
         let ran = self.inner.enter(None, |vm, session| {
             let module = vm.module_handle();
             let run_task = vm.run_task;
@@ -223,16 +223,9 @@ impl Script {
                     let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
                         ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
-                    if args.len() <= 8 {
-                        let mut js_args = [Val::UNDEFINED; 8];
-                        for (dst, a) in js_args[..args.len()].iter_mut().zip(&args) {
-                            *dst = a.to_val(ctx);
-                        }
-                        Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args[..args.len()])
-                    } else {
-                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                        Vm::spawn_task_in_ctx(ctx, run_task, f, &js_args)
-                    }
+                    with_data_vals(ctx, args.as_slice(), |ctx, js_args| {
+                        Vm::spawn_task_in_ctx(ctx, run_task, f, js_args)
+                    })
                 })
                 .map_err(ScriptError::from)?
         });
@@ -245,7 +238,7 @@ impl Script {
         name: &str,
         args: impl IntoIterator<Item = Data>,
     ) -> Result<Data, ScriptError> {
-        let args: Vec<Data> = args.into_iter().collect();
+        let args: DataArgs = args.into_iter().collect();
         let ran = self.inner.enter(None, |vm, session| {
             let module = vm.module_handle();
             session
@@ -253,16 +246,9 @@ impl Script {
                     let f = export_fn_in_ctx(ctx, module, name).ok_or_else(|| {
                         ScriptError::new(ErrorKind::Missing, format!("no function {name}"))
                     })?;
-                    let out = if args.len() <= 8 {
-                        let mut js_args = [Val::UNDEFINED; 8];
-                        for (dst, a) in js_args[..args.len()].iter_mut().zip(&args) {
-                            *dst = a.to_val(ctx);
-                        }
-                        ctx.call_fn_val(f, Val::UNDEFINED, &js_args[..args.len()])
-                    } else {
-                        let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                        ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
-                    }
+                    let out = with_data_vals(ctx, args.as_slice(), |ctx, js_args| {
+                        ctx.call_fn_val(f, Val::UNDEFINED, js_args)
+                    })
                     .map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
                     Ok(Data::from_val(ctx, out))
                 })
