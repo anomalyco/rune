@@ -146,9 +146,10 @@ impl Importer {
     }
 
     /// The two planes of a decoded picture as R8 and RG8 textures over its own resource, once the
-    /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the shader
-    /// resource state as far as wgpu knows: a shared resource leaves every submission in COMMON
-    /// and is promoted to a read state implicitly, so wgpu never transitions it.
+    /// decoder's write of `value` is done on the GPU. The wrappers start and stay in the combined
+    /// shader resource state (`NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE`, matching DX12
+    /// bind-group tracking): a shared resource leaves every submission in COMMON and is promoted to
+    /// a read state implicitly, so Rune never emits an explicit transition barrier on it.
     pub fn import_decoded(
         &mut self,
         queue: &rune_gpu::Queue,
@@ -171,12 +172,15 @@ impl Importer {
             Some((_, _, textures)) => textures.clone(),
             None => {
                 let [w, h] = planes.size;
+                let initial_state =
+                    rune_gpu::win_com::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                        | rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                 let wrap = |format, width, height, plane| {
                     let desc = pipeline::descriptor(width, height, format);
                     self.device.texture_from_d3d12_plane(
                         planes.resource.clone(),
                         &desc,
-                        rune_gpu::win_com::D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        initial_state,
                         plane,
                     )
                 };

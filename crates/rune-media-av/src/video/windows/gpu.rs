@@ -128,6 +128,21 @@ pub(super) fn writable(holders: usize, value: u64, released: u64) -> bool {
     holders == 1 && (value == UNREAD || released >= value)
 }
 
+/// Advances the ready-fence sequence and records `next` on `slot_value` only when D3D11 accepted
+/// `Signal`; on failure both stay unchanged so callers never queue a D3D12 wait on an unsignaled
+/// fence value.
+fn publish_slot(
+    seq: &mut u64,
+    slot_value: &mut u64,
+    next: u64,
+    signaled: Result<(), HResult>,
+) -> Result<u64, String> {
+    signaled.map_err(|e| hr_err_cold("signal video fence", &e))?;
+    *seq = next;
+    *slot_value = next;
+    Ok(next)
+}
+
 /// One texture of the ring.
 struct Slot {
     texture: ID3D11Texture2D,
@@ -212,44 +227,42 @@ impl Ring {
     }
 
     /// Copies a decoder texture (array slice `index`) into slot `i` on the GPU.
-    pub(super) fn copy(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> (Arc<DecodedPlanes>, u64) {
+    pub(super) fn copy(&mut self, i: usize, source: &ID3D11Texture2D, index: u32) -> Result<(Arc<DecodedPlanes>, u64), String> {
         let (x, y, w, h) = self.crop;
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
-        self.value += 1;
-        let value = self.value;
+        let next = self.value + 1;
         let slot = &mut self.slots[i];
-        slot.value = value;
         let ctx = lock(&self.device.context);
         // SAFETY: both textures are NV12 on this device; the box lies inside the source.
         unsafe { ctx.CopySubresourceRegion(&slot.texture, 0, 0, 0, 0, source, index, Some(&area)) };
-        // SAFETY: a signal after the copy on the immediate context; the flush sends both to the GPU.
-        unsafe {
-            ctx.Signal(&self.ready, value).ok();
-            ctx.Flush();
-        }
-        (slot.planes.clone(), value)
+        // SAFETY: a signal after the copy on the immediate context; only advance and flush once
+        // queued so D3D12 never waits on an unsignaled fence value.
+        let signaled = unsafe { ctx.Signal(&self.ready, next) };
+        let value = publish_slot(&mut self.value, &mut slot.value, next, signaled)?;
+        // SAFETY: flushes the copy and matching `Signal` to the GPU.
+        unsafe { ctx.Flush() };
+        Ok((slot.planes.clone(), value))
     }
 
     /// Uploads packed NV12 planes (a software decoder's picture) into slot `i`.
-    pub(super) fn upload(&mut self, i: usize, frame: &crate::native_surface::ByteFrame) -> (Arc<DecodedPlanes>, u64) {
+    pub(super) fn upload(&mut self, i: usize, frame: &crate::native_surface::ByteFrame) -> Result<(Arc<DecodedPlanes>, u64), String> {
         let w = frame.width as usize;
         // D3D11 takes an NV12 subresource as one block: the chroma rows follow the luma rows.
         let mut packed = Vec::with_capacity(frame.planes[0].len() + frame.planes[1].len());
         packed.extend_from_slice(&frame.planes[0]);
         packed.extend_from_slice(&frame.planes[1]);
-        self.value += 1;
-        let value = self.value;
+        let next = self.value + 1;
         let slot = &mut self.slots[i];
-        slot.value = value;
         let ctx = lock(&self.device.context);
         // SAFETY: `packed` holds `height * 1.5` rows of `w` bytes, the texture's layout.
         unsafe { ctx.UpdateSubresource(&slot.texture, 0, None, packed.as_ptr().cast(), w as u32, 0) };
-        // SAFETY: a signal after the upload on the immediate context; the flush sends both to the GPU.
-        unsafe {
-            ctx.Signal(&self.ready, value).ok();
-            ctx.Flush();
-        }
-        (slot.planes.clone(), value)
+        // SAFETY: a signal after the upload on the immediate context; only advance and flush once
+        // queued so D3D12 never waits on an unsignaled fence value.
+        let signaled = unsafe { ctx.Signal(&self.ready, next) };
+        let value = publish_slot(&mut self.value, &mut slot.value, next, signaled)?;
+        // SAFETY: flushes the upload and matching `Signal` to the GPU.
+        unsafe { ctx.Flush() };
+        Ok((slot.planes.clone(), value))
     }
 }
 
