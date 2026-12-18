@@ -34,6 +34,7 @@ const FULL_SWIPE_TRAY_CLEARANCE: f32 = 24.0;
 const MAX_FULL_SWIPE_FRACTION: f32 = 0.90;
 
 fn finite_nonneg(v: f32, fallback: f32) -> f32 { if v.is_finite() { v.max(0.0) } else { fallback } }
+fn finite_pos(v: f32) -> Option<f32> { (v.is_finite() && v > 0.0).then_some(v) }
 fn finite_clamp(v: f32, lo: f32, hi: f32, fb: f32) -> f32 { if v.is_finite() { v.clamp(lo, hi) } else { fb } }
 fn finite_time(now: f64) -> f64 { if now.is_finite() { now } else { 0.0 } }
 fn finite_delta(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
@@ -228,6 +229,9 @@ pub struct SwipeState<Id> {
     last_time: f64,
     last_move_time: f64,
     has_velocity: bool,
+    full_swipe_distance: Option<f32>,
+    full_swipe_flick_velocity: Option<f32>,
+    full_swipe_flick_min_distance: f32,
 }
 
 impl<Id> Default for SwipeState<Id> {
@@ -246,6 +250,9 @@ impl<Id> SwipeState<Id> {
             last_time: 0.0,
             last_move_time: 0.0,
             has_velocity: false,
+            full_swipe_distance: None,
+            full_swipe_flick_velocity: None,
+            full_swipe_flick_min_distance: 0.0,
         }
     }
     pub fn config(&self) -> &SwipeConfig { &self.config }
@@ -261,6 +268,83 @@ impl<Id> SwipeState<Id> {
     pub fn context_menu(&self) -> Option<&SwipeContextMenu<Id>> { self.menu.as_ref() }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
     pub fn set_reduced_motion(&mut self, reduced: bool) { self.reduced_motion = reduced; }
+    /// Explicit full-swipe commit distance in logical points, or `None` when using
+    /// [`SwipeConfig::full_swipe_fraction`] and the tray clearance floor.
+    pub fn full_swipe_distance(&self) -> Option<f32> {
+        self.full_swipe_distance
+    }
+    /// Sets an explicit full-swipe commit distance in logical points, replacing
+    /// [`SwipeConfig::full_swipe_fraction`] and the tray clearance floor (clamped to the row
+    /// width). `None`, non-finite, or `<= 0.0` restores the default fraction and tray floor.
+    ///
+    /// Stored on [`SwipeState`] rather than [`SwipeConfig`] so `SwipeConfig` keeps its existing
+    /// public struct-literal shape without breaking callers.
+    pub fn set_full_swipe_distance(&mut self, points: Option<f32>) {
+        self.full_swipe_distance = points.and_then(finite_pos);
+    }
+    /// Builder form of [`Self::set_full_swipe_distance`].
+    #[must_use]
+    pub fn with_full_swipe_distance(mut self, points: f32) -> Self {
+        self.set_full_swipe_distance(Some(points));
+        self
+    }
+    /// Effective positive swipe magnitude where full-swipe arms on `side` for `bounds`.
+    pub fn full_swipe_distance_for(&self, bounds: SwipeRowBounds, side: SwipeSide) -> f32 {
+        let Some(dist) = self.full_swipe_distance else {
+            return bounds.full_swipe_distance(&self.config, side);
+        };
+        let w = finite_nonneg(bounds.row_width, 0.0);
+        if w <= 0.0 { f32::INFINITY } else { dist.min(w) }
+    }
+    /// Effective positive swipe magnitude below which an armed full-swipe disarms on `side`.
+    pub fn full_swipe_disarm_distance_for(&self, bounds: SwipeRowBounds, side: SwipeSide) -> f32 {
+        if self.full_swipe_distance.is_none() {
+            return bounds.full_swipe_disarm_distance(&self.config, side);
+        }
+        let arm = self.full_swipe_distance_for(bounds, side);
+        if !arm.is_finite() {
+            return f32::INFINITY;
+        }
+        let hyst = finite_clamp(
+            self.config.full_swipe_hysteresis,
+            0.0,
+            0.25,
+            DEFAULT_FULL_SWIPE_HYSTERESIS,
+        );
+        (arm * (1.0 - hyst)).max(0.0)
+    }
+    /// Release velocity threshold (points/second) for flick-to-commit, or `None` when disabled.
+    pub fn full_swipe_flick_velocity(&self) -> Option<f32> {
+        self.full_swipe_flick_velocity
+    }
+    /// Minimum travel (logical points) toward the committed side required for flick-to-commit.
+    pub fn full_swipe_flick_min_distance(&self) -> f32 {
+        self.full_swipe_flick_min_distance
+    }
+    /// Enables flick-to-commit on release when signed velocity is at least `velocity` (pt/s) and
+    /// travel toward the side is at least `min_distance` (logical points), emitting
+    /// [`SwipeEffect::FullSwipeArmed`] (haptic) followed by [`SwipeEffect::Committed`] when the
+    /// side allows full swipe. Passing `None`, a non-finite or `<= 0.0` velocity, or a non-finite
+    /// `min_distance` disables flick-to-commit; negative `min_distance` clamps to `0.0`. Checked
+    /// before [`SwipeConfig::flick_velocity`] tray snapping.
+    pub fn set_full_swipe_flick(&mut self, velocity: Option<f32>, min_distance: f32) {
+        match velocity.and_then(finite_pos) {
+            Some(v) if min_distance.is_finite() => {
+                self.full_swipe_flick_velocity = Some(v);
+                self.full_swipe_flick_min_distance = min_distance.max(0.0);
+            }
+            _ => {
+                self.full_swipe_flick_velocity = None;
+                self.full_swipe_flick_min_distance = 0.0;
+            }
+        }
+    }
+    /// Builder form of [`Self::set_full_swipe_flick`].
+    #[must_use]
+    pub fn with_full_swipe_flick(mut self, velocity: f32, min_distance: f32) -> Self {
+        self.set_full_swipe_flick(Some(velocity), min_distance);
+        self
+    }
 
     fn reset_velocity(&mut self) {
         self.last_dx = 0.0;
@@ -418,6 +502,12 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                     fx.push(SwipeEffect::Committed { id, side });
                     return fx;
                 }
+                if let Some(side) = self.flick_commit_side(offset, start_offset, fresh_v, bounds) {
+                    self.phase = SwipePhase::Closed;
+                    fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
+                    fx.push(SwipeEffect::Committed { id, side });
+                    return fx;
+                }
                 let settle_side = |side: SwipeSide, mag: f32, signed_v: f32| -> Option<f32> {
                     let tray = bounds.tray_width(side);
                     if tray <= 0.0 { return None; }
@@ -507,6 +597,30 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
         }
     }
 
+    fn flick_commit_side(
+        &self,
+        offset: f32,
+        start_offset: f32,
+        fresh_v: f32,
+        bounds: SwipeRowBounds,
+    ) -> Option<SwipeSide> {
+        let commit_v = self.full_swipe_flick_velocity?;
+        if !fresh_v.is_finite() {
+            return None;
+        }
+        let (side, mag, signed_delta, signed_v) = if offset > 0.0 {
+            (SwipeSide::Leading, offset, offset - start_offset, fresh_v)
+        } else if offset < 0.0 {
+            (SwipeSide::Trailing, -offset, start_offset - offset, -fresh_v)
+        } else {
+            return None;
+        };
+        (bounds.allows_full_swipe(side)
+            && signed_v >= commit_v
+            && mag.min(signed_delta) >= self.full_swipe_flick_min_distance)
+            .then_some(side)
+    }
+
     fn update_latch(
         &self,
         id: &Id,
@@ -517,7 +631,7 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
     ) -> Option<SwipeSide> {
         let mut armed = current;
         if let Some(side) = armed {
-            let disarm = bounds.full_swipe_disarm_distance(&self.config, side);
+            let disarm = self.full_swipe_disarm_distance_for(bounds, side);
             let mag = match side { SwipeSide::Leading => offset, SwipeSide::Trailing => -offset };
             if !bounds.allows_full_swipe(side) || mag < disarm {
                 fx.push(SwipeEffect::FullSwipeDisarmed { id: id.clone(), side });
@@ -530,7 +644,7 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 else { None };
             if let Some((side, mag)) = cand
                 && bounds.allows_full_swipe(side)
-                && mag >= bounds.full_swipe_distance(&self.config, side)
+                && mag >= self.full_swipe_distance_for(bounds, side)
             {
                 fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
                 armed = Some(side);
