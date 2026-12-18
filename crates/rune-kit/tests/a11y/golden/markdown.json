@@ -38,6 +38,9 @@
         {
           "children": [
             {
+              "actions": [
+                "click"
+              ],
               "children": [
                 {
                   "actions": [
@@ -62,6 +65,9 @@
               "role": "list-item"
             },
             {
+              "actions": [
+                "click"
+              ],
               "children": [
                 {
                   "actions": [

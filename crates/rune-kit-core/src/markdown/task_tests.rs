@@ -289,3 +289,97 @@ fn readonly_task_items_memoise_across_streaming_updates() {
         );
     }
 }
+
+#[test]
+fn task_row_text_toggles_once_links_and_subtasks_stay_isolated_and_bare_tasks_get_fallback_label() {
+    use rune::rune_json::Value;
+
+    const SRC: &str = "- [ ] Plain task\n- [ ] Read [the guide](https://example.com/guide)\n  - [x] Subtask\n- [ ]\n- [x]   \n";
+
+    #[derive(Default)]
+    struct App {
+        toggled: Vec<(usize, bool)>,
+        links: Vec<String>,
+    }
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().w(640.0).child(
+            Markdown::new(SRC)
+                .on_task(|s: &mut App, _, at, checked| s.toggled.push((at, checked)))
+                .on_link(|s: &mut App, url| s.links.push(url.to_owned()))
+                .render(&MarkdownStyle::neutral(true))
+                .key("md"),
+        )
+    }
+    fn click(rt: &mut Runtime<App>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    fn find_a11y<'a>(v: &'a Value, pred: &dyn Fn(&Value) -> bool) -> Option<&'a Value> {
+        if pred(v) {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, pred))
+    }
+    fn collect_role<'a>(v: &'a Value, role: &str, out: &mut Vec<&'a Value>) {
+        if v["role"] == role {
+            out.push(v);
+        }
+        for c in v["children"].as_array().into_iter().flatten() {
+            collect_role(c, role, out);
+        }
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (640.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let plain_at = SRC.find("[ ] Plain").unwrap();
+    let linked_at = SRC.find("[ ] Read").unwrap();
+    let sub_at = SRC.find("[x] Subtask").unwrap();
+    let els = rt.elements();
+    let by_text = |prefix: &str| {
+        els.iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with(prefix)))
+            .unwrap_or_else(|| panic!("missing text starting with {prefix:?}"))
+            .rect
+    };
+
+    // Clicking ordinary task text toggles once.
+    let plain_r = by_text("Plain task");
+    click(&mut rt, plain_r[0] + 10.0, plain_r[1] + plain_r[3] * 0.5);
+    assert_eq!(rt.state.toggled, [(plain_at, true)]);
+
+    // Clicking the 16x16 checkbox indicator directly toggles once (no double-toggle).
+    let ctrl_r = els.iter().find(|e| e.path.ends_with("md/b0/i0/control")).unwrap().rect;
+    click(&mut rt, ctrl_r[0] + ctrl_r[2] * 0.5, ctrl_r[1] + ctrl_r[3] * 0.5);
+    assert_eq!(rt.state.toggled.len(), 2, "direct checkbox click must not double-toggle");
+    assert_eq!(rt.state.toggled[1], (plain_at, true));
+
+    // Clicking non-link text on a linked task row toggles it; clicking the link opens only the link.
+    let tree = rt.accessibility_json();
+    let link_node = find_a11y(&tree, &|v| v["key"] == "https://example.com/guide").expect("link node");
+    let lb: Vec<f32> = link_node["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    let read_r = by_text("Read ");
+    assert!(read_r[0] + 4.0 < lb[0], "probe point must lie strictly left of link: read={read_r:?} link={lb:?}");
+    click(&mut rt, read_r[0] + 4.0, read_r[1] + read_r[3] * 0.5);
+    assert_eq!(rt.state.toggled.last(), Some(&(linked_at, true)));
+    assert!(rt.state.links.is_empty());
+
+    let before_link = rt.state.toggled.len();
+    click(&mut rt, lb[0] + lb[2] * 0.5, lb[1] + lb[3] * 0.5);
+    assert_eq!(rt.state.links, ["https://example.com/guide"]);
+    assert_eq!(rt.state.toggled.len(), before_link, "clicking a link must not toggle the task");
+
+    // Clicking nested subtask text toggles only the subtask, not the enclosing task.
+    let sub_r = by_text("Subtask");
+    click(&mut rt, sub_r[0] + 10.0, sub_r[1] + sub_r[3] * 0.5);
+    assert_eq!(rt.state.toggled.len(), before_link + 1);
+    assert_eq!(rt.state.toggled.last(), Some(&(sub_at, false)));
+
+    // Bare and whitespace-only task items get a non-empty "Task" fallback label.
+    let mut cbs = Vec::new();
+    collect_role(&tree, "check-box", &mut cbs);
+    let names: Vec<_> = cbs.iter().map(|c| c["name"].as_str().unwrap_or("")).collect();
+    assert_eq!(names, ["Plain task", "Read the guide", "Subtask", "Task", "Task"]);
+}

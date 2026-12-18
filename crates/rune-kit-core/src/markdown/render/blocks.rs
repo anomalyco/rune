@@ -151,12 +151,16 @@ impl Renderer<'_> {
                 control = control.token_hover_motion(enter, exit);
             }
         }
-        if let Some(on_task) = self.on_task.as_ref().filter(|_| !self.tasks_read_only) {
-            let block_key = self.current_block_key.borrow().clone();
+        let task_handler = self
+            .on_task
+            .as_ref()
+            .filter(|_| !self.tasks_read_only)
+            .map(|on_task| (on_task, self.current_block_key.borrow().clone()));
+        if let Some((on_task, block_key)) = &task_handler {
             // An open or in-progress box checks; a checked one unchecks.
             control = on_task(
                 control.cursor(Cursor::Pointer),
-                block_key,
+                block_key.clone(),
                 item_idx,
                 !checked,
             );
@@ -169,6 +173,13 @@ impl Renderer<'_> {
             .child(item_body.shrink());
         if let Some(sz) = set_size {
             r = r.position_in_set(k + 1, sz);
+        }
+        if let Some((on_task, block_key)) = task_handler {
+            // Keep the full-row pointer hit target on the listitem while keeping `role("checkbox")`
+            // and keyboard focus solely on `control`. `Action::Press` runs only on the single
+            // topmost primary target, so clicking `control`, an inline link, or a nested task item
+            // never double-toggles or bubbles into the enclosing row.
+            r = on_task(r.cursor(Cursor::Pointer), block_key, item_idx, !checked);
         }
         r
     }
@@ -396,12 +407,15 @@ fn item_label(blocks: &[Block]) -> String {
             Block::Image { alt, .. } => std::borrow::Cow::Borrowed(alt.as_str()),
             _ => continue,
         };
-        if !text.is_empty() {
+        if !text.trim().is_empty() {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&text);
         }
+    }
+    if out.is_empty() {
+        return String::from("Task");
     }
     out
 }
