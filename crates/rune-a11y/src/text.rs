@@ -690,15 +690,11 @@ impl<'a> TextPosition<'a> {
     }
 
     fn page_lines(&self) -> usize {
-        let lh = (self.inner.node.role() == Role::TextRun)
-            .then(|| self.inner.node.bounding_box().map(|r| r.height()))
-            .flatten()
-            .filter(|h| h.is_finite() && *h > 0.0)
-            .or_else(|| {
-                self.root_node.text_runs().find_map(|r| {
-                    r.bounding_box().map(|b| b.height()).filter(|h| h.is_finite() && *h > 0.0)
-                })
-            });
+        let lh = self
+            .root_node
+            .text_runs()
+            .find_map(|r| (run_character_len(&r) > 0).then(|| node::positive_finite_height(&r)).flatten())
+            .or_else(|| self.root_node.text_runs().find_map(|r| node::positive_finite_height(&r)));
         node::page_lines_from_bounds(&self.root_node, lh)
     }
 
@@ -776,7 +772,7 @@ mod node;
 mod range;
 
 #[cfg_attr(not(any(windows, test)), allow(unused_imports))]
-pub(crate) use node::page_lines_from_bounds;
+pub(crate) use node::{page_lines_from_bounds, positive_finite_height};
 #[cfg(test)] pub(crate) use node::DEFAULT_PAGE_LINES;
 pub use range::{TextRange, TextRangePropertyValue, WeakRange};
 

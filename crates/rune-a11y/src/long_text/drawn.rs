@@ -221,6 +221,55 @@ pub(crate) fn format_run_at(
     (start, end)
 }
 
+/// Start byte of the `page`-line page containing `at` using `line_of_in` / `line_in`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_start_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let page = page.max(1);
+    let idx = text.line_of_in(text.clamp(at), state);
+    text.line_in(idx - (idx % page), state).map_or(0, |(s, _)| s)
+}
+
+/// Start byte of the next `page`-line page strictly after `at` (or `text.len()` at EOF), crossing
+/// any undrawn gaps consistently via `line_of_in` / `line_in`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_next_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let at = text.clamp(at);
+    if at >= text.len() {
+        return text.len();
+    }
+    let page = page.max(1);
+    let idx = text.line_of_in(at, state);
+    let next_idx = idx.saturating_sub(idx % page).saturating_add(page);
+    let target = text.line_in(next_idx, state).map_or(text.len(), |(s, _)| s);
+    if target > at {
+        return target.min(text.len());
+    }
+    // Upstream caret pinned to a soft-wrapped line end can map `at` to line `idx` while `idx + 1`
+    // starts at `at`; advance one additional line index before falling back to one char.
+    let after = text.line_in(next_idx.saturating_add(1), state).map_or(text.len(), |(s, _)| s);
+    if after > at { after.min(text.len()) } else { text.next(at, Unit::Character) }
+}
+
+/// Start byte of the previous `page`-line page strictly before `at` (or `0` at BOF).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_prev_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let at = text.clamp(at);
+    if at == 0 {
+        return 0;
+    }
+    let page = page.max(1);
+    let idx = text.line_of_in(at, state);
+    let ls = text.line_in(idx, state).map_or(0, |(s, _)| s);
+    let rem = idx % page;
+    let target_idx = if at == ls && rem == 0 { idx.saturating_sub(page) } else { idx - rem };
+    let target = text.line_in(target_idx, state).map_or(0, |(s, _)| s);
+    if target < at {
+        return target;
+    }
+    let prev = if idx > 0 { text.line_in(idx - 1, state).map_or(0, |(s, _)| s) } else { 0 };
+    if prev < at { prev } else { text.prev(at, Unit::Character) }
+}
+
 /// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
 /// clean, `None` = mixed.
 pub fn spelling_in_range(

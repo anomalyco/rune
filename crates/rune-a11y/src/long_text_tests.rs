@@ -383,3 +383,63 @@ fn format_run_at_splits_language_spelling_and_direction_and_merges_matching_draw
     assert_eq!(format_run_at(&state.lines, text.len(), 11, &fnode), (10, 12));
     assert_eq!(format_run_at(&state.lines, text.len(), 12, &fnode), (10, 12));
 }
+
+#[test]
+fn virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling() {
+    use super::{page_next_at, page_prev_at, page_start_at};
+
+    let content = "abcdefghi";
+    for upstream in ["0", "1"] {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut field = Node::new(Role::MultilineTextInput);
+        field.set_value(content);
+        field.set_text_selection(TextSelection {
+            anchor: TextPosition { node: NodeId(1), character_index: 2 },
+            focus: TextPosition { node: NodeId(1), character_index: 2 },
+        });
+        field.set_children(vec![NodeId(10)]);
+        let mut lbox = Node::new(Role::GenericContainer);
+        lbox.set_class_name(LINES_BOX_CLASS);
+        lbox.set_author_id(format!("9:{upstream}"));
+        lbox.set_children(vec![NodeId(11), NodeId(12)]);
+        let mk = |span: &str| {
+            let mut n = Node::new(Role::GenericContainer);
+            n.set_class_name(LINE_CLASS);
+            n.set_author_id(span);
+            n
+        };
+        let tree = A11yTree::new(
+            TreeUpdate {
+                nodes: vec![
+                    (NodeId(0), root),
+                    (NodeId(1), field),
+                    (NodeId(10), lbox),
+                    (NodeId(11), mk("0:2")),
+                    (NodeId(12), mk("6:9")),
+                ],
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(1),
+                kind: UpdateKind::Full,
+            },
+            true,
+        );
+        let fnode = tree.node_by_id(NodeId(1)).unwrap();
+        let (text, _) = long_text(&fnode).unwrap();
+        let state = drawn_state(&fnode, text);
+
+        assert_eq!(page_next_at(text, &state, 0, 1), 2, "upstream={upstream}");
+        assert_eq!(page_next_at(text, &state, 2, 1), 6, "upstream={upstream}: must not stall at 2");
+        assert_eq!(page_next_at(text, &state, 6, 1), 9, "upstream={upstream}");
+        assert_eq!(page_next_at(text, &state, 9, 1), 9, "upstream={upstream}");
+        assert_eq!(page_prev_at(text, &state, 9, 1), 6, "upstream={upstream}");
+        assert_eq!(page_prev_at(text, &state, 6, 1), 2, "upstream={upstream}");
+        assert_eq!(page_prev_at(text, &state, 2, 1), 0, "upstream={upstream}");
+        assert_eq!(page_prev_at(text, &state, 0, 1), 0, "upstream={upstream}");
+        if upstream == "0" {
+            assert_eq!(page_start_at(text, &state, 2, 1), 2);
+            assert_eq!(page_start_at(text, &state, 6, 1), 6);
+        }
+    }
+}

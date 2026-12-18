@@ -379,7 +379,20 @@ impl<'a> NodeRef<'a> {
 /// Fallback lines per logical page when container or line bounds are unavailable or non-positive.
 pub(crate) const DEFAULT_PAGE_LINES: usize = 20;
 
-fn positive_finite_height(node: &NodeRef<'_>) -> Option<f64> {
+/// Returns `node`'s positive finite transformed height only when its raw untransformed bounds
+/// are finite and non-inverted (`x1 > x0 && y1 > y0`), rejecting inverted boxes that
+/// `bounding_box()` normalization would otherwise flip positive.
+pub(crate) fn positive_finite_height(node: &NodeRef<'_>) -> Option<f64> {
+    let raw = node.data().bounds()?;
+    if !(raw.x0.is_finite()
+        && raw.y0.is_finite()
+        && raw.x1.is_finite()
+        && raw.y1.is_finite()
+        && raw.x1 > raw.x0
+        && raw.y1 > raw.y0)
+    {
+        return None;
+    }
     node.bounding_box()
         .map(|r| r.height())
         .filter(|h| h.is_finite() && *h > 0.0)
@@ -421,28 +434,24 @@ pub(crate) fn page_lines_from_bounds(container: &NodeRef<'_>, line_height: Optio
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SemanticTextStyle {
-    Normal,
-    Heading(Option<usize>),
-    Blockquote,
-    Code,
-    ListItem(Option<ListStyle>),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct TextFormatKey<'a> {
     language: Option<&'a str>,
     direction: Option<TextDirection>,
     spelling_error: bool,
-    style: SemanticTextStyle,
+    heading: Option<Option<usize>>,
     in_code: bool,
-    link: Option<&'a str>,
+    in_blockquote: bool,
+    list_item: Option<Option<ListStyle>>,
+    /// `None` outside a link; `Some(url)` inside a link (preserving `None` vs `Some("")`).
+    link_url: Option<Option<&'a str>>,
 }
 
 fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
-    let mut style = SemanticTextStyle::Normal;
+    let mut heading = None;
     let mut in_code = false;
-    let mut link = None;
+    let mut in_blockquote = false;
+    let mut list_item = None;
+    let mut link_url = None;
     let mut cur = Some(*node);
     for _ in 0..tree_node_cap(node.tree) {
         let Some(n) = cur else { break };
@@ -452,26 +461,17 @@ fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
             break;
         }
         match n.role() {
-            Role::Link if link.is_none() => link = Some(n.url().unwrap_or("")),
-            Role::Code => {
-                in_code = true;
-                if style == SemanticTextStyle::Normal {
-                    style = SemanticTextStyle::Code;
-                }
-            }
-            Role::Heading if style == SemanticTextStyle::Normal => {
-                style = SemanticTextStyle::Heading(n.level());
-            }
-            Role::Blockquote if style == SemanticTextStyle::Normal => {
-                style = SemanticTextStyle::Blockquote;
-            }
-            Role::ListItem if style == SemanticTextStyle::Normal => {
+            Role::Link if link_url.is_none() => link_url = Some(n.url()),
+            Role::Code => in_code = true,
+            Role::Heading if heading.is_none() => heading = Some(n.level()),
+            Role::Blockquote => in_blockquote = true,
+            Role::ListItem if list_item.is_none() => {
                 let list_style = n
                     .parent()
                     .filter(|p| p.role() == Role::List)
                     .and_then(|p| p.data().list_style())
                     .or_else(|| n.data().list_style());
-                style = SemanticTextStyle::ListItem(list_style);
+                list_item = Some(list_style);
             }
             _ => {}
         }
@@ -481,8 +481,10 @@ fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
         language: node.language(),
         direction: node.text_direction(),
         spelling_error: node.data().is_spelling_error(),
-        style,
+        heading,
         in_code,
-        link,
+        in_blockquote,
+        list_item,
+        link_url,
     }
 }

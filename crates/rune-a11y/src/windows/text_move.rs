@@ -79,14 +79,12 @@ fn long_nav(unit: TextUnit) -> ComResult<LongNav> {
     }
 }
 
-fn long_page_size(node: &NodeRef<'_>, state: &crate::long_text::DrawnState<'_>, at: usize) -> usize {
+fn long_page_size(node: &NodeRef<'_>, state: &crate::long_text::DrawnState<'_>) -> usize {
     let lh = state
         .lines
         .iter()
-        .find(|d| d.start <= at && at < d.end)
-        .or_else(|| state.lines.first())
-        .and_then(|d| d.node.bounding_box())
-        .map(|r| r.height());
+        .find_map(|d| (d.start < d.end).then(|| crate::text::positive_finite_height(&d.node)).flatten())
+        .or_else(|| state.lines.iter().find_map(|d| crate::text::positive_finite_height(&d.node)));
     crate::text::page_lines_from_bounds(node, lh)
 }
 
@@ -98,20 +96,13 @@ fn long_special_start(
     at: usize,
 ) -> usize {
     let at = text.clamp(at);
-    if !is_page {
-        return if text.is_empty() {
-            0
-        } else {
-            crate::long_text::format_run_at(&state.lines, text.len(), at.min(text.len() - 1), node).0
-        };
+    if is_page {
+        return crate::long_text::page_start_at(text, state, at, long_page_size(node, state));
     }
-    let page = long_page_size(node, state, at);
-    let ls = text.start_of_in(at, Unit::Line, state);
-    let rem = text.line_of_in(ls, state) % page;
-    if rem == 0 {
-        ls
+    if text.is_empty() {
+        0
     } else {
-        text.step_in(ls, Unit::Line, -(rem.min(i32::MAX as usize) as i32), &state.lines).0
+        crate::long_text::format_run_at(&state.lines, text.len(), at.min(text.len() - 1), node).0
     }
 }
 
@@ -123,16 +114,14 @@ fn long_special_next(
     at: usize,
 ) -> usize {
     let at = text.clamp(at);
+    if is_page {
+        return crate::long_text::page_next_at(text, state, at, long_page_size(node, state));
+    }
     if at >= text.len() {
-        return text.len();
+        text.len()
+    } else {
+        crate::long_text::format_run_at(&state.lines, text.len(), at, node).1
     }
-    if !is_page {
-        return crate::long_text::format_run_at(&state.lines, text.len(), at, node).1;
-    }
-    let page = long_page_size(node, state, at);
-    let ls = text.start_of_in(at, Unit::Line, state);
-    let steps = (page - (text.line_of_in(ls, state) % page)).min(i32::MAX as usize) as i32;
-    text.step_in(ls, Unit::Line, steps, &state.lines).0
 }
 
 fn long_special_step(
@@ -147,22 +136,23 @@ fn long_special_step(
     if count == 0 {
         return (cur, 0);
     }
+    let page = if is_page { long_page_size(node, state) } else { 1 };
     let forward = count > 0;
     let mut moved = 0i32;
     for _ in 0..count.unsigned_abs() {
-        let next = if forward {
-            long_special_next(text, node, state, is_page, cur)
+        let next = if is_page {
+            if forward {
+                crate::long_text::page_next_at(text, state, cur, page)
+            } else {
+                crate::long_text::page_prev_at(text, state, cur, page)
+            }
+        } else if forward {
+            if cur >= text.len() { text.len() } else { crate::long_text::format_run_at(&state.lines, text.len(), cur, node).1 }
         } else if cur == 0 {
             0
-        } else if !is_page {
+        } else {
             let (s, _) = crate::long_text::format_run_at(&state.lines, text.len(), cur, node);
             if s < cur { s } else { crate::long_text::format_run_at(&state.lines, text.len(), cur - 1, node).0 }
-        } else {
-            let page = long_page_size(node, state, cur);
-            let ls = text.start_of_in(cur, Unit::Line, state);
-            let idx = text.line_of_in(ls, state);
-            let back = if ls == cur && idx.is_multiple_of(page) { page } else { idx % page };
-            if back == 0 { ls } else { text.step_in(ls, Unit::Line, -(back.min(i32::MAX as usize) as i32), &state.lines).0 }
         };
         if next == cur {
             break;

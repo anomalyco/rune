@@ -299,3 +299,128 @@ fn format_navigation_splits_semantic_language_direction_and_spelling_and_keeps_p
     back.reverse();
     assert_eq!(back, spans);
 }
+
+#[test]
+fn mixed_line_heights_keep_stable_round_trip_page_boundaries() {
+    // 100 px viewport; L00..L04 and L06..L11 are 20 px, L05 is 30 px.
+    let mut nodes = Vec::new();
+    let mut ids = Vec::new();
+    let mut y = 0.0;
+    for i in 0..12usize {
+        let id = NodeId(10 + i as u64);
+        let h = if i == 5 { 30.0 } else { 20.0 };
+        let mut r = run(&if i + 1 < 12 {
+            format!("L{i:02}\n")
+        } else {
+            format!("L{i:02}")
+        });
+        r.set_bounds(Rect::new(0.0, y, 100.0, y + h));
+        y += h;
+        nodes.push((id, r));
+        ids.push(id);
+    }
+    let mut doc = wrap(Role::Document, ids);
+    doc.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    nodes.push((NodeId(0), wrap(Role::Window, vec![NodeId(1)])));
+    nodes.push((NodeId(1), doc));
+    let tree = mk_tree(nodes);
+    let d = tree.node_by_id(NodeId(1)).unwrap();
+
+    let p0 = d.document_start();
+    let p1 = p0.forward_to_page_start();
+    assert_eq!(p1.inner.node.data().value(), Some("L05\n"));
+    assert!(p1.is_page_start());
+    assert_eq!(
+        p1.backward_to_page_start(),
+        p0,
+        "backward from 30px L05 must return to L00"
+    );
+    let p2 = p1.forward_to_page_start();
+    assert_eq!(p2.inner.node.data().value(), Some("L10\n"));
+    assert!(p2.is_page_start());
+    assert_eq!(p2.backward_to_page_start(), p1);
+    assert_eq!(p2.forward_to_page_start(), d.document_end());
+    assert_eq!(d.document_end().backward_to_page_start(), p2);
+}
+
+#[test]
+fn inverted_raw_bounds_fall_back_to_default_page_lines() {
+    use crate::geometry::Affine;
+
+    // Raw inverted container height (y0=100, y1=0) even under identity or negative-Y transform.
+    let mut r0 = run("a\n");
+    r0.set_bounds(Rect::new(0.0, 0.0, 100.0, 20.0));
+    let mut doc_inv_h = wrap(Role::Document, vec![NodeId(10)]);
+    doc_inv_h.set_bounds(Rect::new(0.0, 100.0, 100.0, 0.0));
+    doc_inv_h.set_transform(Affine::IDENTITY);
+    let t_h = mk_tree(vec![
+        (NodeId(0), wrap(Role::Window, vec![NodeId(1)])),
+        (NodeId(1), doc_inv_h),
+        (NodeId(10), r0),
+    ]);
+    assert_eq!(
+        page_lines_from_bounds(&t_h.node_by_id(NodeId(1)).unwrap(), Some(20.0)),
+        DEFAULT_PAGE_LINES,
+    );
+
+    // Raw inverted width (x0=100, x1=0) on line run falls back to DEFAULT_PAGE_LINES.
+    let mut r_inv = run("a\n");
+    r_inv.set_bounds(Rect::new(100.0, 0.0, 0.0, 20.0));
+    let mut doc_ok = wrap(Role::Document, vec![NodeId(10)]);
+    doc_ok.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let t_w = mk_tree(vec![
+        (NodeId(0), wrap(Role::Window, vec![NodeId(1)])),
+        (NodeId(1), doc_ok),
+        (NodeId(10), r_inv),
+    ]);
+    assert_eq!(
+        super::positive_finite_height(&t_w.node_by_id(NodeId(10)).unwrap()),
+        None,
+    );
+}
+
+#[test]
+fn format_identity_distinguishes_link_none_vs_empty_and_heading_level_around_code() {
+    let link_none = wrap(Role::Link, vec![NodeId(10)]);
+    let mut link_empty = wrap(Role::Link, vec![NodeId(11)]);
+    link_empty.set_url("");
+    let mut link_url = wrap(Role::Link, vec![NodeId(12)]);
+    link_url.set_url("https://example.com");
+
+    let mut h1 = wrap(Role::Heading, vec![NodeId(20)]);
+    h1.set_level(0);
+    let mut h2 = wrap(Role::Heading, vec![NodeId(21)]);
+    h2.set_level(1);
+
+    let tree = mk_tree(vec![
+        (NodeId(0), wrap(Role::Window, vec![NodeId(1)])),
+        (
+            NodeId(1),
+            wrap(
+                Role::Document,
+                vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)],
+            ),
+        ),
+        (NodeId(2), link_none),
+        (NodeId(3), link_empty),
+        (NodeId(4), link_url),
+        (NodeId(5), h1),
+        (NodeId(6), h2),
+        (NodeId(20), wrap(Role::Code, vec![NodeId(13)])),
+        (NodeId(21), wrap(Role::Code, vec![NodeId(14)])),
+        (NodeId(10), run("none")),
+        (NodeId(11), run("empty")),
+        (NodeId(12), run("url")),
+        (NodeId(13), run("c1")),
+        (NodeId(14), run("c2")),
+    ]);
+
+    let d = tree.node_by_id(NodeId(1)).unwrap();
+    let mut cur = d.document_start();
+    let mut spans = Vec::new();
+    while !cur.is_document_end() {
+        spans.push(TextRange::new(d, cur.inner, cur.forward_to_format_end().inner).text());
+        cur = cur.forward_to_format_start();
+    }
+    assert_eq!(spans, ["none", "empty", "url", "c1", "c2"]);
+}
