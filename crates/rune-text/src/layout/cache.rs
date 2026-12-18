@@ -580,7 +580,7 @@ const PREPARED_MASK: u32 = !ENTRY_FLAGS_MASK;
 
 /// Safety margin (device px) above a single line's full advance before reusing across widths,
 /// so boundary widths within 1/64 px still run Parley's exact line breaker.
-const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
+pub(crate) const SINGLE_LINE_MARGIN: f32 = 1.0 / 64.0;
 
 impl<T> Entry<T> {
     #[inline]

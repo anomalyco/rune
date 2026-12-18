@@ -67,6 +67,7 @@ fn cases() -> Vec<Case> {
         case("right to left", "مرحبا بالعالم هذا نص طويل يلتف عبر عدة أسطر في التخطيط، ثم שלום עולם וטקסט נוסף", body),
         Case { align: Alignment::Justify, ..case("right to left justified", "مرحبا بالعالم هذا نص طويل يلتف عبر عدة أسطر في التخطيط والمزيد من الكلمات هنا", body) },
         case("mixed fonts", "Mixed 中文字符和日本語のテキスト with emoji 🎉🚀 and math 𝑥² ∑ beside Latin words that wrap", body),
+        case("single line then wrap", "A plain sentence that fits at wide widths and wraps cleanly when narrowed", body),
         case("mono tabs", "fn main() {\n\tlet x = 1;\t// a comment that runs long enough to wrap\n}", TextStyle::new(13.0, 400.0).family(Family::Mono)),
         Case { blocks: vec![Block::Paragraph, Block::Bullet(0), Block::Quote, Block::Code], ..case("blocks", paragraphs, body) },
         Case { pills, ..case("pills", pill_text, TextStyle::new(14.0, 400.0)) },
@@ -77,20 +78,52 @@ fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<BrokenParagraph>
     ts.layout_blocks_inner(&c.text, &c.spans, &c.blocks, &c.pills, c.style, 2.0, width, c.align, c.wrap_anywhere, true)
 }
 
-/// A text shaped once is re-broken, not reshaped, at every other width, and lands every
-/// line, glyph and box where laying it out from scratch at that width does.
+/// A text shaped once is never reshaped at another width: plain start-aligned LTR single lines
+/// that still fit reuse the existing `Rc` without re-breaking, every other width change re-breaks
+/// once without shaping, and both land every line, glyph and box where laying it out from scratch
+/// at that width does.
 #[test]
 fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
     let (mut ts, mut fresh) = (TextSystem::default(), TextSystem::default());
     let widths = [Some(1200.0), Some(601.0), Some(433.5), Some(210.0), Some(80.0), Some(0.0), None, Some(900.0)];
+    let mut reused_single_line = 0usize;
     for c in cases() {
         let wide = lay(&mut ts, &c, Some(1800.0));
         let wide_geom = geometry(&wide);
+        let plain_single = c.align == Alignment::Start
+            && c.blocks.iter().all(|&b| b == Block::Paragraph)
+            && c.pills.is_empty();
+        let mut prev = Rc::clone(&wide);
+        let mut prev_geom = wide_geom.clone();
         for width in widths {
             let (shaped, rebroken) = (ts.shaped, ts.rebroken);
+            let prev_adv = crate::layout::cache::single_line_advance(&prev, &c.text, plain_single);
+            let prev_fits_single_line = prev_adv.is_finite()
+                && width.is_none_or(|mw| mw >= prev_adv + crate::layout::cache::SINGLE_LINE_MARGIN);
             let l = lay(&mut ts, &c, width);
-            assert_eq!((ts.shaped, ts.rebroken), (shaped, rebroken + 1), "{} at {width:?}: re-broken, not shaped", c.name);
+            if Rc::ptr_eq(&l, &prev) {
+                assert!(
+                    prev_fits_single_line,
+                    "{} at {width:?}: reused previous Rc without fitting single-line reuse (adv={prev_adv})",
+                    c.name,
+                );
+                assert_eq!(
+                    (ts.shaped, ts.rebroken),
+                    (shaped, rebroken),
+                    "{} at {width:?}: single-line reuse must neither shape nor re-break",
+                    c.name,
+                );
+                reused_single_line += 1;
+            } else {
+                assert_eq!(
+                    (ts.shaped, ts.rebroken),
+                    (shaped, rebroken + 1),
+                    "{} at {width:?}: re-broken, not shaped",
+                    c.name,
+                );
+            }
             assert_eq!(geometry(&wide), wide_geom, "{}: re-breaking a new width must not mutate an earlier layout in place", c.name);
+            assert_eq!(geometry(&prev), prev_geom, "{}: re-breaking a new width must not mutate the preceding layout in place", c.name);
             // The same text shaped from scratch at this width, both in `ts` and in a separate TextSystem.
             let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shape_index));
             let f = lay(&mut ts, &c, width);
@@ -104,12 +137,15 @@ fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
             assert!(a == b, "{} at {width:?}: row {first:?} of {}: {:?} vs {:?}", c.name, a.len(),
                 first.map(|i| &a[i]), first.map(|i| &b[i]));
             assert!(a == b_other, "{} at {width:?}: fresh TextSystem chose different fallback fonts", c.name);
+            prev = l;
+            prev_geom = a;
         }
         // An earlier width from the same commit is still in `layouts` and hits without re-breaking.
         let (shaped, rebroken) = (ts.shaped, ts.rebroken);
         assert!(lay(&mut ts, &c, Some(210.0)).len() > 1, "{} wraps", c.name);
         assert_eq!((ts.shaped, ts.rebroken), (shaped, rebroken), "{}: cached width hits without re-breaking", c.name);
     }
+    assert!(reused_single_line > 0, "expected at least one single-line width-change reuse");
 }
 
 #[test]
