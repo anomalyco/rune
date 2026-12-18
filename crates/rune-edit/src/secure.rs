@@ -11,6 +11,35 @@ pub(crate) use burst::note_splice_fingerprint_pair;
 #[doc(hidden)]
 pub const MULTILINE_SECURE_MASK: &str = "••••••••••••";
 
+/// Minimum existing capacity of a cleared non-secure snapshot buffer eligible to grow via
+/// `String::reserve_exact` after a full-capacity volatile wipe instead of allocating a fresh buffer.
+pub(crate) const SNAPSHOT_GROW_MIN_CAP: usize = 1024 * 1024;
+/// Maximum byte shortfall (`new_len - old_cap`) allowed for growing a wiped snapshot buffer via
+/// `String::reserve_exact` (larger jumps keep the fresh-allocation replace path).
+pub(crate) const SNAPSHOT_GROW_MAX_SHORTFALL: usize = 256 * 1024;
+
+/// Whether a growing non-secure snapshot refresh may call `String::reserve_exact` on its wiped,
+/// empty destination buffer (letting the allocator grow it in place when possible) rather than
+/// allocating a brand-new `String` and dropping the old one.
+///
+/// Checks the raw shortfall `new_len - old_cap` before `non_secure_snapshot_capacity` adds bounded
+/// slack (which already exceeds `256 KiB` once 4 KiB page rounding applies at `>= 4 MiB`).
+#[inline]
+pub(crate) const fn can_grow_wiped_snapshot(
+    should_grow: bool,
+    was_empty: bool,
+    old_cap: usize,
+    new_len: usize,
+) -> bool {
+    if !should_grow || !was_empty || old_cap < SNAPSHOT_GROW_MIN_CAP {
+        return false;
+    }
+    match new_len.checked_sub(old_cap) {
+        Some(shortfall) => shortfall > 0 && shortfall <= SNAPSHOT_GROW_MAX_SHORTFALL,
+        None => false,
+    }
+}
+
 pub(crate) use rune_text_types::edit::hints::{TextHasher, fx_hash_bytes};
 
 /// Hashes an 8-byte-aligned prefix slice into a streaming [`TextHasher`] state so splice and

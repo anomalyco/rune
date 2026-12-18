@@ -574,6 +574,17 @@ fn full_volatile_wipe_and_zero_lease_on_grow_shrink_secure_unmount_trim_rest_and
     });
     assert_eq!(grow_check, ReleaseCheck::Zeroed, "grow realloc must volatile-zero old capacity first");
 
+    // 1b. Cleared pooled 1 MiB buffer growing by 1 B wipes spare capacity before `realloc` and
+    //     avoids a second full 1 MiB simultaneous allocation peak.
+    let mut big = TextEdit::new(make_ascii_doc(1024 * 1024));
+    let mut pooled = big.view_snapshot();
+    assert!(pooled.reset_for_non_secure_pool() && pooled.text.is_empty());
+    let (bp, bc) = (pooled.text.as_ptr(), pooled.text.capacity());
+    big.insert("Q");
+    let (big_peak, big_chk) = watch_release(bp, bc, || peak_delta(|| big.refresh_view_snapshot_into(&mut pooled)).1);
+    assert_eq!(big_chk, ReleaseCheck::Zeroed, "cleared 1 MiB grow must wipe full spare capacity before realloc");
+    assert!(big_peak < 256 * 1024, "small-shortfall grow must use realloc, got peak={big_peak}");
+
     // 2. End-to-end Select-All + Delete shrinks pooled 1 MiB buffer to 0 with full volatile wipe.
     let mut doc = TextEdit::new(make_ascii_doc(1024 * 1024));
     doc.focused = true;
