@@ -31,8 +31,21 @@ fn semantic_container_roles_emit_web_mirror_wrappers_and_preserve_leaf_text() {
                     col()
                         .key("quote")
                         .role("blockquote")
-                        .size(280.0, 30.0)
-                        .child(text("Quoted line").key("quote-text")),
+                        .size(280.0, 50.0)
+                        .child(text("Quoted line").key("quote-text"))
+                        .child(text("Second line").key("quote-text-2")),
+                )
+                .child(
+                    text("Quoted leaf")
+                        .key("quote-leaf")
+                        .role("blockquote")
+                        .size(140.0, 20.0),
+                )
+                .child(
+                    text("Doc leaf")
+                        .key("doc-leaf")
+                        .role("document")
+                        .size(120.0, 20.0),
                 )
                 .child(
                     el().key("sep")
@@ -121,6 +134,27 @@ fn semantic_container_roles_emit_web_mirror_wrappers_and_preserve_leaf_text() {
 
     let quote_i = check_group("quote", "blockquote", None);
     assert_eq!(items[idx_of("quote-text")]["a"], json!(quote_i));
+    assert_eq!(items[idx_of("quote-text-2")]["a"], json!(quote_i));
+    let quote_leaf = &items[idx_of("quote-leaf")];
+    assert_eq!(
+        (
+            quote_leaf["k"].as_str(),
+            quote_leaf.get("g"),
+            quote_leaf["o"].as_str(),
+            quote_leaf["t"].as_str(),
+        ),
+        (Some("text"), None, Some("blockquote"), Some("Quoted leaf")),
+    );
+    let doc_leaf = &items[idx_of("doc-leaf")];
+    assert_eq!(
+        (
+            doc_leaf["k"].as_str(),
+            doc_leaf.get("g"),
+            doc_leaf["o"].as_str(),
+            doc_leaf["t"].as_str(),
+        ),
+        (Some("text"), None, Some("document"), Some("Doc leaf")),
+    );
 
     let sep = &items[check_group("sep", "div", Some("separator"))];
     assert_eq!(
@@ -169,6 +203,13 @@ fn semantic_container_roles_emit_web_mirror_wrappers_and_preserve_leaf_text() {
             .unwrap_or_else(|| panic!("missing exported {key}"))
     };
     assert_eq!(exp("quote").tag, "blockquote");
+    let exp_quote_leaf = exp("quote-leaf");
+    assert_eq!(exp_quote_leaf.tag, "blockquote");
+    assert!(
+        exp_quote_leaf.inner.contains("Quoted leaf"),
+        "{}",
+        exp_quote_leaf.inner
+    );
     assert_eq!(exp("nav-list").tag, "ul");
     for (key, role) in [
         ("doc", "document"),
