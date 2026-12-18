@@ -5,7 +5,15 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
-use crate::engine::ascii_table::AsciiShapeTable;
+use crate::engine::ascii_table::{AsciiShapeTable, UNBOUNDED_ADVANCE};
+
+pub(super) use super::fallback::AsciiFallbackFace;
+#[cfg(test)]
+pub(super) use super::fallback::take_fallback_shape_calls;
+
+/// Maximum byte length accepted by the static `!can_shape` upper-bound check so cumulative `f32`
+/// rounding in `line_break` stays orders of magnitude below `fits_one_line`'s 3% headroom.
+const MAX_FALLBACK_BOUND_BYTES: usize = 65_536;
 
 use super::super::*;
 
@@ -212,6 +220,7 @@ pub(crate) struct AsciiKern {
     pub(crate) px_scale: f32,
 }
 
+
 /// Self-verified `AsciiShapeTable` plan reproducing `emit_clean_ascii_slice` advances to 0 ULP
 /// (`((base_x_advance + pair_delta) as f32) * px_scale + extra`).
 pub(crate) struct AsciiShapePlan {
@@ -220,6 +229,7 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
+    pub(super) face: Option<Box<AsciiFallbackFace>>,
 }
 
 impl AsciiShapePlan {
@@ -229,6 +239,7 @@ impl AsciiShapePlan {
         px_scale: f32,
         letter_spacing: f32,
         word_spacing: f32,
+        face: Option<Box<AsciiFallbackFace>>,
     ) -> Option<Self> {
         if !(px_scale.is_finite()
             && px_scale > 0.0
@@ -238,7 +249,7 @@ impl AsciiShapePlan {
             return None;
         }
         let has_kern = table.has_any_kerning();
-        Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern })
+        Some(Self { table, px_scale, letter_spacing, word_spacing, has_kern, face })
     }
 
     #[inline]
@@ -432,6 +443,16 @@ pub(crate) fn scan_printable_or_tab_mask(s: &[u8]) -> Option<(bool, u128)> {
     Some((has_tab, mask))
 }
 
+#[inline]
+fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
+    let mut mask = 0_u128;
+    for &b in bytes {
+        if b.wrapping_sub(0x20) >= 95 { return None; }
+        mask |= 1_u128 << b;
+    }
+    Some(mask)
+}
+
 /// Whether every byte of `s` is printable ASCII (`0x20..0x7f`) or `b'\t'`.
 #[inline]
 pub(in crate::paragraphs) fn printable_or_tab(s: &[u8]) -> bool {
@@ -539,8 +560,49 @@ impl AsciiLine {
         self.one_line_with_pairs(words, max_width, floor, printable_known, None)
     }
 
+    #[inline]
+    fn shape_table(&self) -> Option<&AsciiShapeTable> {
+        if let Some(p) = self.shape_plan.as_ref() { Some(&p.table) }
+        else if let Some(k) = self.kern.as_ref() { Some(&k.table) }
+        else if let AsciiFastBreak::Guarded(t) = &self.fast_break { Some(t) }
+        else { None }
+    }
+
+    fn fallback_one_line_width(&self, bytes: &[u8]) -> Option<f32> {
+        if bytes.len() > MAX_FALLBACK_BOUND_BYTES { return None; }
+        let p = self.shape_plan.as_ref()?;
+        let max_adv = p.table.max_x_advance()?;
+        let (ls, ws) = (f64::from(p.letter_spacing.max(0.0)), f64::from(p.word_spacing.max(0.0)));
+        let (mut units, mut extra) = (0_i64, 0.0_f64);
+        for &b in bytes {
+            let s = b.wrapping_sub(0x20) as usize;
+            if s >= 95 { return None; }
+            let a = max_adv[s];
+            if a < 0 || a == UNBOUNDED_ADVANCE { return None; }
+            units += i64::from(a);
+            extra += ls;
+            if b == b' ' { extra += ws; }
+        }
+        let px = (units as f64) * f64::from(p.px_scale) + extra;
+        if !(px.is_finite() && px >= 0.0) { return None; }
+        let raw = px as f32;
+        let w = if f64::from(raw) < px { raw.next_up() } else { raw };
+        w.is_finite().then_some(w)
+    }
+
+    /// Exact shaped per-byte advances and line advance for a printable ASCII LTR line rejected by
+    /// `shape_plan.table.can_shape`; returns `None` when the fast table already matches `rune-font`
+    /// or when `budget` is zero (without consulting the cache, keeping budgeted queries deterministic).
+    pub(in crate::paragraphs) fn shaped_ltr_advances(&self, bytes: &[u8], budget: Option<&mut usize>) -> Option<(Rc<[f32]>, f32)> {
+        let plan = self.shape_plan.as_ref().filter(|_| !bytes.is_empty())?;
+        let face = plan.face.as_deref()?;
+        let mask = printable_ascii_mask(bytes)?;
+        (!plan.table.can_shape(bytes, mask, true, true)).then(|| face.shape_ltr_advances(bytes, plan, budget))?
+    }
+
     /// Like [`Self::one_line`], reusing a pass-scoped `95 x 95` ASCII pair-advance table from
-    /// `pairs` once cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`].
+    /// `pairs` once cumulative scanned bytes reach [`PAIR_TABLE_MIN_BYTES`]. Rows rejected by an
+    /// audited `AsciiShapeTable` (`!can_shape`) use its static upper bound (or fail closed `None`).
     pub(in crate::paragraphs) fn one_line_with_pairs(
         &self,
         words: &str,
@@ -550,21 +612,26 @@ impl AsciiLine {
         pairs: Option<&AsciiPairCache>,
     ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
+        let table = self.shape_table();
+        if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) {
+            return None;
+        }
         let bound = words.len() as f32 * self.widest;
-        if bound <= floor
-            && Self::fits_one_line(bound, max_width)
-            && (printable_known || printable(bytes))
-        {
-            return Some((self.height, floor));
+        if bound <= floor && Self::fits_one_line(bound, max_width) {
+            if let Some(table) = table {
+                let mask = printable_ascii_mask(bytes)?;
+                if table.can_shape(bytes, mask, true, true) { return Some((self.height, floor)); }
+                let w = self.fallback_one_line_width(bytes)?;
+                return Self::fits_one_line(w, max_width).then_some((self.height, w));
+            }
+            if printable_known || printable(bytes) { return Some((self.height, floor)); }
         }
         let Some((&first, rest)) = bytes.split_first() else {
             return Self::fits_one_line(0.0, max_width).then_some((self.height, 0.0));
         };
         let mut left = first.wrapping_sub(0x20) as usize;
-        if left >= 95 {
-            return None;
-        }
-        let mut w = 0.0f32;
+        if left >= 95 { return None; }
+        let (mut mask, mut w) = (1_u128 << first, 0.0f32);
         if let Some(p) = self.shape_plan.as_ref()
             && p.has_kern
         {
@@ -573,9 +640,8 @@ impl AsciiLine {
             } else if let Some(t) = self.resolve_pair_table(pairs, bytes, printable_known)? {
                 for &b in rest {
                     let right = b.wrapping_sub(0x20) as usize;
-                    if right >= 95 {
-                        return None;
-                    }
+                    if right >= 95 { return None; }
+                    mask |= 1_u128 << b;
                     w += t.entries[left][right];
                     left = right;
                 }
@@ -583,9 +649,8 @@ impl AsciiLine {
             } else {
                 let mut prev = first;
                 for &b in rest {
-                    if b.wrapping_sub(0x20) >= 95 {
-                        return None;
-                    }
+                    if b.wrapping_sub(0x20) >= 95 { return None; }
+                    mask |= 1_u128 << b;
                     w += p.char_advance(prev, Some(b));
                     prev = b;
                 }
@@ -597,9 +662,8 @@ impl AsciiLine {
             if let Some(t) = self.resolve_pair_table(pairs, bytes, printable_known)? {
                 for &b in rest {
                     let right = b.wrapping_sub(0x20) as usize;
-                    if right >= 95 {
-                        return None;
-                    }
+                    if right >= 95 { return None; }
+                    mask |= 1_u128 << b;
                     w += t.entries[left][right];
                     left = right;
                 }
@@ -608,9 +672,8 @@ impl AsciiLine {
                 let mut prev = first;
                 for &b in rest {
                     let right = b.wrapping_sub(0x20) as usize;
-                    if right >= 95 {
-                        return None;
-                    }
+                    if right >= 95 { return None; }
+                    mask |= 1_u128 << b;
                     w += self.advance[left] + (k.table.pair_delta(prev, b) as f32) * k.px_scale;
                     left = right;
                     prev = b;
@@ -621,11 +684,13 @@ impl AsciiLine {
             w += self.advance[left];
             for &b in rest {
                 let s = b.wrapping_sub(0x20) as usize;
-                if s >= 95 {
-                    return None;
-                }
+                if s >= 95 { return None; }
+                mask |= 1_u128 << b;
                 w += self.advance[s];
             }
+        }
+        if let Some(table) = table && !table.can_shape(bytes, mask, true, true) {
+            w = self.fallback_one_line_width(bytes)?;
         }
         Self::fits_one_line(w, max_width).then_some((self.height, w))
     }

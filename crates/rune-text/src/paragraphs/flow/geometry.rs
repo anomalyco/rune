@@ -128,9 +128,10 @@ impl TextFlow<'_> {
         let mut out = Vec::new();
         let mut line_tops: Vec<f64> = Vec::new();
         if a >= b { return out; }
+        let mut shape_budget = super::waiting::MAX_RANGE_SHAPED_LINES;
         for p in pl.paragraph_window(a, b) {
             if !p.shaped && !p.is_blank() {
-                super::waiting::push_range_boxes(pl, &p, a, b, &mut out, &mut line_tops);
+                super::waiting::push_range_boxes(pl, &p, a, b, &mut out, &mut line_tops, &mut shape_budget);
                 continue;
             }
             let (y, base_line) = (p.y as f64, pl.paragraph_line_offset(p.index));
@@ -224,9 +225,10 @@ impl TextFlow<'_> {
                 }
             }
             TextFlow::Paragraphs(pl) => {
+                let mut shape_budget = super::waiting::MAX_RANGE_SHAPED_LINES;
                 for p in pl.paragraph_window(a, b) {
                     if !p.shaped && !p.is_blank() {
-                        super::waiting::push_inline_boxes(pl, &p, a, b, &mut out);
+                        super::waiting::push_inline_boxes(pl, &p, a, b, &mut out, &mut shape_budget);
                     } else if let Some((sa, sb)) = p.clip(a, b) {
                         piece_boxes(p.layout, sa, sb, p.x as f64, p.y as f64, &mut out);
                     }

@@ -244,6 +244,11 @@ fn inter_context_rules_admit_false_positive_space_punct_and_reject_real_triggers
     let ctx = table.context_rules.as_deref().expect("Inter must populate context_rules");
     assert!(ctx.rule_count() > 0 && ctx.rule_count() <= MAX_CONTEXT_RULES);
     assert!(table.heap_bytes() >= std::mem::size_of::<AsciiShapeTable>() + ctx.heap_bytes());
+    let max_adv = table.max_x_advance().expect("Inter must expose static max_x_advance bounds");
+    assert!(max_adv[usize::from(b'*' - ASCII_START)] >= 1321, "asterisk bound must cover asterisk.case");
+    let long_arrow: i64 = b"--->".iter().map(|&b| i64::from(max_adv[usize::from(b - ASCII_START)])).sum();
+    assert!(long_arrow >= 5492, "long-arrow bound must cover rightLongArrow2, got {long_arrow}");
+    assert!(table.clone_with_overrides(&[], &[]).max_x_advance().is_none(), "synthetic clone fails closed");
     assert!(has_byte(table.fallback_second_mask, b' '), "fallback_second_mask keeps space for callers");
     assert!(!has_byte(table.pair_first_mask, b' '), "space must leave pair_first_mask");
     assert!(!has_byte(table.pair_second_mask, b' '), "space must leave pair_second_mask");
@@ -717,6 +722,7 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
         kern_second_mask: 0,
         glyph_id: [1; ASCII_COUNT],
         base_x_advance: [1; ASCII_COUNT],
+        max_x_advance: None,
         kern_offsets: [0; ASCII_COUNT + 1],
         kern_right: Box::default(),
         kern_delta: Box::default(),
@@ -806,6 +812,7 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
             kern_second_mask: 0,
             glyph_id: [1; ASCII_COUNT],
             base_x_advance: [1; ASCII_COUNT],
+            max_x_advance: None,
             kern_offsets: [0; ASCII_COUNT + 1],
             kern_right: Box::default(),
             kern_delta: Box::default(),

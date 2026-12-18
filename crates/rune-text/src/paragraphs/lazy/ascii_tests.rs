@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use crate::engine::ascii_table::take_pair_delta_lookups;
 
-use super::ascii::PAIR_TABLE_MIN_BYTES;
+use super::ascii::{PAIR_TABLE_MIN_BYTES, take_fallback_shape_calls};
 use super::super::*;
-use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, take_pair_table_builds};
+use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, AsciiShapePlan, take_pair_table_builds};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
@@ -649,4 +649,272 @@ fn advance_paragraph_y_keeps_f64_height_when_f32_rounds_to_integer() {
     assert_eq!(super::advance_paragraph_y(0.0, &para, Some(lh)).to_bits(), exact.to_bits());
     assert_eq!(super::advance_paragraph_y(0.0, &para, Some(20.0)).to_bits(), exact.to_bits());
     assert_eq!(super::advance_paragraph_y(0.0, &para, None).to_bits(), exact.to_bits());
+}
+
+#[test]
+fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let narrow = Some(108.0 * scale);
+    let wide = Some(136.0 * scale);
+
+    // 1. Contextual asterisk widening (`*` -> `asterisk.case`) must not slip past 216 px.
+    let expr = "1*2 + 3*4 + 5*6";
+    let mut ts = local_text_system();
+    let ascii = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    assert!(ascii.one_line(expr, narrow, 0.0, false).is_none(), "expr must reject 216 px");
+    let (_, expr_bound) = ascii.one_line(expr, wide, 0.0, false).expect("expr fits 272 px");
+    let expr_shaped_w = ts.layout_rich(expr, &[], style, scale, None).full_width();
+    assert!(expr_bound >= expr_shaped_w, "bound {expr_bound} < shaped {expr_shaped_w}");
+
+    // Expanding ligature (`--->` -> `rightLongArrow2`) also stays bounded above shaped width.
+    let arrow = "a--->b";
+    let (_, arrow_bound) = ascii.one_line(arrow, None, 0.0, false).expect("arrow unbounded");
+    let arrow_shaped_w = ts.layout_rich(arrow, &[], style, scale, None).full_width();
+    assert!(arrow_bound >= arrow_shaped_w, "arrow bound {arrow_bound} < shaped {arrow_shaped_w}");
+
+    // Floor shortcut must not bypass `can_shape` when a synthetic table has no static bound.
+    {
+        let base_rc = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+        let base_sp = base_rc.shape_plan.as_ref().expect("shape_plan");
+        let synth = AsciiLine {
+            advance: base_rc.advance,
+            widest: base_rc.widest,
+            height: base_rc.height,
+            line_height: base_rc.line_height,
+            over: base_rc.over,
+            empty_line_height: base_rc.empty_line_height,
+            box_bounds: base_rc.box_bounds,
+            caret_bounds: base_rc.caret_bounds,
+            kern: None,
+            shape_plan: Some(AsciiShapePlan::new(
+                Arc::new(base_sp.table.clone_with_overrides(&[], &[])),
+                base_sp.px_scale,
+                0.0,
+                0.0,
+                None,
+            ).expect("plan")),
+            fast_break: AsciiFastBreak::Ineligible,
+            fixed_pitch: false,
+            all_positive: true,
+            has_letter_spacing: false,
+            empty: Rc::clone(&base_rc.empty),
+        };
+        assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
+    }
+
+    // 2. 84-row arithmetic doc at 108 pt (216 px @ 2x): 168 visual lines & 6,720 px up front.
+    let (expr_doc, expr_ranges) = build_doc(84, "\n", |_| expr.to_owned());
+    let expr_spec = editor_input(&expr_doc, style);
+    let mut ts_expr = local_text_system();
+    let mut pl_narrow = unwrap_pl(ts_expr.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, None));
+    assert_eq!(pl_narrow.total_visual_lines(), 168);
+    assert_eq!(pl_narrow.height.to_bits(), 6_720.0_f32.to_bits());
+    if pl_narrow.waiting() {
+        let moved = ts_expr.fill_paragraphs_in_place(&mut pl_narrow, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert_ne!(moved, Some(true), "fill must not move vertical metrics");
+    }
+
+    // 3. Reuse after resize (136 pt -> 108 pt, unbounded -> 108 pt, and post-eviction -> 108 pt).
+    let mut ts_rz = local_text_system();
+    let mut pl_wide = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, wide, Alignment::Start, None));
+    assert!(pl_wide.waiting() && pl_wide.total_visual_lines() == 84);
+    let pl_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(Rc::clone(&pl_wide)))));
+    assert_eq!(pl_rz.total_visual_lines(), 168);
+    assert_eq!(pl_rz.height.to_bits(), 6_720.0_f32.to_bits());
+
+    drop(pl_rz);
+    ts_rz.last_paragraphs = None;
+    ts_rz.paragraphs.clear();
+    let _ = ts_rz.fill_paragraphs_in_place(&mut pl_wide, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    let evicted = ts_rz.evict_offscreen_paragraphs_in_place(&mut pl_wide, &expr_doc, (0.0, 40.0), &[], Duration::MAX);
+    assert!(evicted && pl_wide.waiting());
+    let pl_ev_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(pl_wide))));
+    assert_eq!(pl_ev_rz.total_visual_lines(), 168);
+    assert_eq!(pl_ev_rz.height.to_bits(), 6_720.0_f32.to_bits());
+
+    drop(pl_ev_rz);
+    ts_rz.last_paragraphs = None;
+    ts_rz.paragraphs.clear();
+    let pl_unb = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, None, Alignment::Start, None));
+    assert!(pl_unb.waiting());
+    let pl_unb_rz = unwrap_pl(ts_rz.layout_text_owned(&expr_spec, true, scale, narrow, Alignment::Start, Some(TextLayout::Paragraphs(pl_unb))));
+    assert_eq!(pl_unb_rz.total_visual_lines(), 168);
+    assert_eq!(pl_unb_rz.height.to_bits(), 6_720.0_f32.to_bits());
+    assert_eq!(TextFlow::Paragraphs(&pl_unb_rz).line_bounds(expr_ranges[42].0, crate::Affinity::Downstream).0, 42.0 * 80.0);
+
+    // 4. Single exceptional row among 1,200 rows: exact line count & bounded prepare_byte/highlights.
+    let n = 1_200usize;
+    let (mix_doc, mix_ranges) = build_doc(n, "\n", |i| if i == n / 2 { expr.to_owned() } else { format!("row {i:05}") });
+    let mix_spec = editor_input(&mix_doc, style);
+    let mid_byte = mix_ranges[n / 2].0;
+    let mut ts_mix = local_text_system();
+    let mut pl_mix = unwrap_pl(ts_mix.layout_text_owned(&mix_spec, true, scale, narrow, Alignment::Start, None));
+    assert_eq!(pl_mix.total_visual_lines(), n + 1);
+    assert!(pl_mix.piece_at(mid_byte).shaped, "exceptional row must shape up front");
+    ts_mix.prepare_byte(&mut pl_mix, mid_byte);
+    assert!(pl_mix.waiting() && !pl_mix.piece_at(mix_ranges[100].0).shaped && !pl_mix.piece_at(mix_ranges[n - 100].0).shaped);
+    let mut ts_hl = local_text_system();
+    let mut pl_hl = unwrap_pl(ts_hl.layout_text_owned(&mix_spec, true, scale, narrow, Alignment::Start, None));
+    ts_hl.prepare_highlights(&mut pl_hl, &[crate::TextHighlight::new(mid_byte..mid_byte + 4, rune_core::color::Color::WHITE)]);
+    assert!(pl_hl.waiting() && !pl_hl.piece_at(mix_ranges[100].0).shaped);
+
+    // 5. Horizontal offscreen hit-test & caret parity on deferred `fn 42 => bar` at 360 pt (720 px).
+    let wide360 = Some(360.0 * scale);
+    let (fn_doc, fn_ranges) = build_doc(84, "\n", |_| "fn 42 => bar".to_owned());
+    let fn_spec = editor_input(&fn_doc, style);
+    let mut ts_fn = local_text_system();
+    let pl_fn = unwrap_pl(ts_fn.layout_text_owned(&fn_spec, true, scale, wide360, Alignment::Start, None));
+    let (ms, me) = fn_ranges[42];
+    assert!(!pl_fn.piece_at(ms).shaped, "wide arrow row must remain deferred");
+    let mut pl_fn_dr = Rc::clone(&pl_fn);
+    let mut ts_fn_dr = local_text_system();
+    let _ = ts_fn_dr.fill_paragraphs_in_place(&mut pl_fn_dr, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+    let (wf, df) = (TextFlow::Paragraphs(&pl_fn), TextFlow::Paragraphs(&pl_fn_dr));
+    let (y0, y1) = wf.line_bounds(ms, crate::Affinity::Downstream);
+    let ym = 0.5 * (y0 + y1);
+    for step in 0..=80 {
+        let x = (36.0 + step as f32 * 0.25) * scale;
+        let (wh, dh) = (wf.hit(x, ym), df.hit(x, ym));
+        assert_eq!((wh.index, wh.side), (dh.index, dh.side), "hit mismatch at x={x}");
+    }
+    for col in 0..=(me - ms) {
+        let (wc, dc) = (wf.caret(ms + col, crate::Affinity::Downstream, 2.0), df.caret(ms + col, crate::Affinity::Downstream, 2.0));
+        assert_eq!(wc.x0.to_bits(), dc.x0.to_bits(), "caret x0 mismatch at col={col}");
+    }
+    assert_eq!(wf.range_boxes(ms + 5, ms + 9, false).len(), df.range_boxes(ms + 5, ms + 9, false).len());
+
+    // 6. Distinct-line perf control: 1,200 distinct `fn 0000 => bar` lines stay deferred on open.
+    let (dist_doc, dist_ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts_dist = local_text_system();
+    let _ = ts_dist.ascii_line_with(style, scale, false, &[]);
+    let shaped_before = ts_dist.shaped;
+    let pl_dist = unwrap_pl(ts_dist.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl_dist.waiting() && !pl_dist.piece_at(dist_ranges[600].0).shaped);
+    assert!(ts_dist.shaped - shaped_before <= (EAGER_START + EAGER_END + 2) as u32, "distinct wide arrow rows must stay deferred, shaped {}", ts_dist.shaped - shaped_before);
+}
+#[test]
+fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (dist_doc, dist_ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(dist_ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+
+    // Full-document select-all must stay bounded instead of shaping all 1,200 deferred rows.
+    let _ = take_fallback_shape_calls();
+    let boxes = flow.range_boxes(0, dist_doc.len(), false);
+    let shaped_first = take_fallback_shape_calls();
+    assert_eq!(boxes.len(), 1_200);
+    assert!(shaped_first > 0 && shaped_first <= 64, "full-doc range_boxes shaped {shaped_first} deferred rows");
+    assert!(!pl.piece_at(dist_ranges[600].0).shaped);
+
+    // Repeat select-all hits the bounded advance cache with zero extra shapes and identical boxes.
+    let boxes_again = flow.range_boxes(0, dist_doc.len(), false);
+    assert_eq!(take_fallback_shape_calls(), 0, "repeat select-all must reuse cached advances");
+    assert_eq!(boxes_again.len(), boxes.len());
+    for (a, b) in boxes.iter().zip(&boxes_again) {
+        assert_eq!(
+            (a.0.x0.to_bits(), a.0.x1.to_bits(), a.0.y0.to_bits(), a.0.y1.to_bits()),
+            (b.0.x0.to_bits(), b.0.x1.to_bits(), b.0.y0.to_bits(), b.0.y1.to_bits()),
+        );
+    }
+
+    // Full-document inline_range_boxes is likewise bounded and reuses the cache.
+    let inline = flow.inline_range_boxes(0, dist_doc.len());
+    assert_eq!(inline.len(), 1_200);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Repeated single-line caret queries on a deferred middle line shape once and hit cache.
+    let (ms, _) = dist_ranges[600];
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let _ = flow.caret(ms + 8, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Missing shape table (neither shape_plan/kern/Guarded nor Unconditional) rejects deferral.
+    let base = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    let no_table = AsciiLine {
+        advance: base.advance,
+        widest: base.widest,
+        height: base.height,
+        line_height: base.line_height,
+        over: base.over,
+        empty_line_height: base.empty_line_height,
+        box_bounds: base.box_bounds,
+        caret_bounds: base.caret_bounds,
+        kern: None,
+        shape_plan: None,
+        fast_break: AsciiFastBreak::Ineligible,
+        fixed_pitch: false,
+        all_positive: true,
+        has_letter_spacing: false,
+        empty: Rc::clone(&base.empty),
+    };
+    assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());
+    assert!(no_table.one_line("hello", Some(1_000.0), 500.0, true).is_none());
+    assert!(no_table.one_line("hello", None, 0.0, false).is_none());
+    let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
+    assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
+}
+
+#[test]
+fn deferred_selection_geometry_is_invariant_across_cache_warming() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (doc, ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let (ms, _) = ranges[600];
+    let _ = take_fallback_shape_calls();
+    let boxes_before = flow.range_boxes(0, doc.len(), false);
+    let inline_before = flow.inline_range_boxes(0, doc.len());
+    let _ = take_fallback_shape_calls();
+
+    // Warm an out-of-budget middle row via `caret`; zero-budget lookup must not leak the warm entry.
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let ascii = &pl.lazy.as_deref().expect("lazy").ascii;
+    let mut zero = 0usize;
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", Some(&mut zero)).is_none());
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", None).is_some());
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    let boxes_after_warm = flow.range_boxes(0, doc.len(), false);
+    let inline_after_warm = flow.inline_range_boxes(0, doc.len());
+    assert_eq!(take_fallback_shape_calls(), 0);
+    assert_eq!(boxes_before.len(), boxes_after_warm.len());
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_warm).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache warm");
+    }
+    for (i, (a, b)) in inline_before.iter().zip(&inline_after_warm).enumerate() {
+        assert_eq!(bits(*a), bits(*b), "inline_range_boxes[{i}] changed after cache warm");
+    }
+
+    // Evict all 64 cache entries with distinct middle-row caret queries; select-all and trailing
+    // partial-line selection stay bounded and bit-for-bit identical.
+    let partial_end = ranges[700].0 + 8;
+    let partial_before = flow.range_boxes(0, partial_end, false);
+    for &(rs, _) in &ranges[601..670] {
+        let _ = flow.caret(rs + 6, crate::Affinity::Downstream, 2.0);
+    }
+    let _ = take_fallback_shape_calls();
+    let boxes_after_evict = flow.range_boxes(0, doc.len(), false);
+    let reshapes = take_fallback_shape_calls();
+    assert!(reshapes > 0 && reshapes <= 64, "post-eviction select-all shaped {reshapes} rows");
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache eviction");
+    }
+    let partial_after_evict = flow.range_boxes(0, partial_end, false);
+    for (i, (a, b)) in partial_before.iter().zip(&partial_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "partial range_boxes[{i}] changed after cache eviction");
+    }
 }
