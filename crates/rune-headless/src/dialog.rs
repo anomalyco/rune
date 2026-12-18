@@ -71,6 +71,20 @@ macro_rules! alert_dialog_forwarders {
     };
 }
 
+enum DialogContent {
+    El(El),
+    Lazy(Box<dyn FnOnce() -> El>),
+}
+
+impl DialogContent {
+    fn into_el(self) -> El {
+        match self {
+            Self::El(content) => content,
+            Self::Lazy(render) => render(),
+        }
+    }
+}
+
 /// Headless dialog builder: mounts an unstyled dialog surface into `layer` while `open` is true,
 /// pairing WAI-ARIA `dialog` / `alertdialog` semantics with Rune's modal focus trap, backdrop
 /// scrim, `Escape` / outside-click dismissal, and optional focus return.
@@ -88,7 +102,7 @@ pub struct Dialog {
     described_by: Option<String>,
     focus_return: Option<String>,
     modal_scope: Option<String>,
-    content: Option<El>,
+    content: Option<DialogContent>,
     scrim: Option<El>,
     layer_box: Option<El>,
     close: Option<TxHandler>,
@@ -174,8 +188,6 @@ impl Dialog {
         /// Scopes a modal dialog's isolation to the container keyed `host` ([`El::modal_scope`]);
         /// blank restores whole-window isolation. Ignored when [`Self::modal`] is `false`.
         [nonblank] modal_scope(host: impl Into<String>);
-        /// Supplies the custom dialog panel element mounted into `layer` while open.
-        [some] content(content: El) => content;
         /// Supplies a custom backdrop element for modal dialogs (for example tinted with a theme
         /// scrim colour and overlay motion). Positioned full-window, keyed `{key}-scrim`, and hidden
         /// from assistive technology at build time.
@@ -205,11 +217,18 @@ impl Dialog {
         self
     }
 
-    /// Supplies the custom dialog panel lazily, invoking `render` only when `open` is true.
-    pub fn content_with(mut self, render: impl FnOnce() -> El) -> Self {
-        if self.open {
-            self.content = Some(render());
-        }
+    /// Supplies the custom dialog panel element mounted into `layer` while open, replacing any
+    /// prior content or [`Self::content_with`] closure.
+    pub fn content(mut self, content: El) -> Self {
+        self.content = Some(DialogContent::El(content));
+        self
+    }
+
+    /// Supplies the custom dialog panel lazily, deferring `render` until [`Self::build`] and
+    /// invoking it only when `open` is true (regardless of whether [`Self::open`] is called before
+    /// or after this method).
+    pub fn content_with(mut self, render: impl FnOnce() -> El + 'static) -> Self {
+        self.content = Some(DialogContent::Lazy(Box::new(render)));
         self
     }
 
@@ -245,7 +264,7 @@ impl Dialog {
         let panel_key = self.content_key.unwrap_or_else(|| dialog_key(&self.key));
         let mut panel = self
             .content
-            .unwrap_or_else(col)
+            .map_or_else(col, DialogContent::into_el)
             .key(panel_key)
             .role(self.role);
         if let Some(label) = self.label {
@@ -335,8 +354,9 @@ impl AlertDialog {
         [fwd] modal_scope(host: impl Into<String>);
         /// Supplies the custom alert dialog panel element.
         [fwd] content(content: El);
-        /// Supplies the custom alert dialog panel lazily when `open` is true.
-        [fwd] content_with(render: impl FnOnce() -> El);
+        /// Supplies the custom alert dialog panel lazily, invoking `render` in [`Self::build`]
+        /// only when `open` is true.
+        [fwd] content_with(render: impl FnOnce() -> El + 'static);
         /// Supplies a custom backdrop element.
         [fwd] scrim(scrim: El);
         /// Supplies a custom outer layer container wrapping the panel.

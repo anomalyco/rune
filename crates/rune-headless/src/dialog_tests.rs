@@ -49,17 +49,72 @@ fn find_el<S: 'static>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
 
 #[test]
 fn closed_dialog_mounts_nothing_and_skips_lazy_content() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     let mut layer = Vec::new();
-    let mut called = false;
+    let called = Rc::new(Cell::new(0usize));
+    let bump = |flag: &Rc<Cell<usize>>, key: &'static str| {
+        let flag = Rc::clone(flag);
+        move || {
+            flag.set(flag.get() + 1);
+            col().child(col().key(key))
+        }
+    };
+
     Dialog::new("confirm")
         .open(false)
-        .content_with(|| {
-            called = true;
-            col()
-        })
+        .content_with(bump(&called, "never-1"))
+        .build(&mut layer);
+    Dialog::new("confirm")
+        .content_with(bump(&called, "never-2"))
+        .open(false)
+        .build(&mut layer);
+    Dialog::new("confirm")
+        .open(true)
+        .content_with(bump(&called, "never-3"))
+        .open(false)
         .build(&mut layer);
     assert!(layer.is_empty());
-    assert!(!called);
+    assert_eq!(called.get(), 0);
+
+    // Calling `content_with` before `open(true)` evaluates lazily during `build()`.
+    Dialog::new("confirm")
+        .content_with(bump(&called, "body"))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 1);
+
+    layer.clear();
+    AlertDialog::new("alert-confirm")
+        .content_with(bump(&called, "alert-body"))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 2);
+
+    // Subsequent `content` replaces a pending lazy closure without invoking it.
+    layer.clear();
+    Dialog::new("override")
+        .content_with(bump(&called, "skipped"))
+        .content(col().child(col().key("eager-body")))
+        .open(true)
+        .build(&mut layer);
+    assert_eq!(layer.len(), 2);
+    assert_eq!(called.get(), 2);
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("lazy")
+            .content_with(|| col().size(120.0, 60.0).child(col().size(80.0, 24.0).key("lazy-body")))
+            .open(true)
+            .build(&mut layer);
+        crate::root(col().size(300.0, 200.0), layer)
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "lazy-body").key.as_deref(), Some("lazy-body"));
 }
 
 #[test]

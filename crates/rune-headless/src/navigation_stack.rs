@@ -418,27 +418,29 @@ impl<Id> NavigationStackState<Id> {
         let w = if width.is_finite() && width > 0.0 { width } else { *cur_width };
         let clamped = if offset.is_finite() { offset.clamp(0.0, w) } else { *prev_offset };
         let now = finite_time(now);
-        let delta = clamped - *prev_offset;
-        if delta.abs() >= 1e-4 {
-            let dt = now - *last_time;
-            if dt >= MIN_VELOCITY_DT {
-                let instant = delta / (dt as f32);
-                *cur_velocity = if *has_velocity {
-                    *cur_velocity * (1.0 - VELOCITY_EMA_ALPHA) + instant * VELOCITY_EMA_ALPHA
-                } else {
-                    instant
-                };
-                *has_velocity = true;
+        let dt = now - *last_time;
+        if dt >= 0.0 {
+            let delta = clamped - *prev_offset;
+            if delta.abs() >= 1e-4 {
+                if dt >= MIN_VELOCITY_DT {
+                    let instant = delta / (dt as f32);
+                    *cur_velocity = if *has_velocity {
+                        *cur_velocity * (1.0 - VELOCITY_EMA_ALPHA) + instant * VELOCITY_EMA_ALPHA
+                    } else {
+                        instant
+                    };
+                    *has_velocity = true;
+                }
+                *last_move_time = now;
+            } else if now - *last_move_time > STALE_VELOCITY_DT {
+                *cur_velocity = 0.0;
+                *has_velocity = false;
             }
-            *last_move_time = now;
-        } else if now - *last_move_time > STALE_VELOCITY_DT {
-            *cur_velocity = 0.0;
-            *has_velocity = false;
+            *last_time = now;
         }
         *prev_offset = clamped;
         *cur_width = w;
         *cur_progress = (clamped / w).clamp(0.0, 1.0);
-        *last_time = now;
         Effects::one(NavigationEffect::SwipeLiveChanged { offset: clamped, progress: *cur_progress })
     }
 

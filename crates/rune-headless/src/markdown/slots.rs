@@ -562,7 +562,13 @@ impl MarkdownSlots {
                     .chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                         let activate = matches!(&ev.key, Key::Enter)
                             || matches!(&ev.key, Key::Text(t) if t == " ");
-                        if activate && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt {
+                        if activate
+                            && !ev.mods.cmd
+                            && !ev.mods.ctrl
+                            && !ev.mods.alt
+                            && !ev.mods.logo
+                            && !ev.mods.shift
+                        {
                             cb_key(s, offset, next, tx);
                             true
                         } else {

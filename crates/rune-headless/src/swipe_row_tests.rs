@@ -185,3 +185,30 @@ fn jump_past_full_swipe_on_drag_end_arms_and_commits() {
     );
     assert_eq!(s.open_row(), None);
 }
+
+#[test]
+fn record_velocity_ignores_non_monotonic_timestamps() {
+    let mut s = SwipeState::<u32>::new();
+    let b = bounds(1, 0, s.config());
+    drop(s.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 1.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 20.0, bounds: b, now: 1.02 }));
+    let v_before = match s.phase() {
+        &SwipePhase::Dragging { velocity, .. } => velocity,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert!((v_before - 1000.0).abs() < 1e-2);
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dx, 20.0);
+
+    drop(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 35.0, bounds: b, now: 0.5 }));
+    drop(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 40.0, bounds: b, now: f64::NAN }));
+    assert_eq!(s.last_time, 1.02);
+    assert_eq!(s.last_dx, 20.0);
+    let v_after = match s.phase() {
+        &SwipePhase::Dragging { velocity, .. } => velocity,
+        other => panic!("expected dragging, got {other:?}"),
+    };
+    assert_eq!(v_after, v_before);
+    assert_eq!(s.record_velocity(50.0, f64::NAN, v_before), v_before);
+    assert_eq!(s.last_time, 1.02);
+}

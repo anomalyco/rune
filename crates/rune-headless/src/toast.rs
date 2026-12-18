@@ -106,6 +106,7 @@ impl ToastStackState {
 }
 
 /// Events accepted by [`ToastStack::step`].
+#[derive(Clone, Debug, PartialEq)]
 pub enum ToastEvent<O> {
     /// A toast shows (`toast.shown`): `secs` until it closes on its own, or `None` to stay.
     Shown { key: String, options: O, secs: Option<f64>, now: f64 },
@@ -347,7 +348,7 @@ impl<O> ToastStack<O> {
         let timer = match secs {
             Some(s) if s.is_finite() => {
                 let left = s.max(0.0);
-                if self.paused() {
+                if self.paused() || !now.is_finite() {
                     ToastTimer::Paused { left }
                 } else {
                     let due = now + left;

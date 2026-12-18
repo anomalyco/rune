@@ -324,3 +324,33 @@ fn navigation_stack_overflowing_deadline_settles_without_wedging() {
     assert!(nav.poll(0.0));
     assert!(nav.phase().is_idle());
 }
+
+#[test]
+fn update_swipe_ignores_non_monotonic_timestamps() {
+    let mut nav = NavigationStackState::new(Route::Home);
+    drop(nav.push_at(Route::List, 0.0));
+    assert!(nav.settle());
+    drop(nav.begin_swipe(400.0, 1.0));
+    drop(nav.update_swipe(20.0, 400.0, 1.02));
+    let v_before = match nav.phase() {
+        &NavigationPhase::Swiping { velocity, last_time, last_move_time, .. } => {
+            assert_eq!(last_time, 1.02);
+            assert_eq!(last_move_time, 1.02);
+            velocity
+        }
+        other => panic!("expected swiping, got {other:?}"),
+    };
+    assert!((v_before - 1000.0).abs() < 1e-2);
+
+    drop(nav.update_swipe(35.0, 400.0, 0.5));
+    drop(nav.update_swipe(40.0, 400.0, f64::NAN));
+    match nav.phase() {
+        &NavigationPhase::Swiping { velocity, last_time, last_move_time, offset, .. } => {
+            assert_eq!(last_time, 1.02);
+            assert_eq!(last_move_time, 1.02);
+            assert_eq!(velocity, v_before);
+            assert_eq!(offset, 40.0);
+        }
+        other => panic!("expected swiping, got {other:?}"),
+    }
+}
