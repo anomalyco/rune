@@ -415,3 +415,52 @@ module.exports = {
         );
     }
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn menu_trigger_sets_has_popup_menu_on_builtin_and_host_nodes() {
+    let src = r#"
+const ui = require("@rune/ui");
+module.exports = {
+    render() {
+        return ui.col({ w: 200, h: 160 }, [
+            ui.row({ key: "row-menu", role: "button", label: "Scope", menuTrigger: true, onPress() {} }),
+            ui.row({ key: "row-plain", role: "button", label: "Plain", onPress() {} }),
+            ui.row({ key: "row-no-press", role: "button", label: "Static", menuTrigger: true }),
+            ui.hostBtn({ key: "host-menu", label: "More", menuTrigger: true, onPress() {} }),
+            ui.hostBtn({ key: "host-plain", label: "Action", onPress() {} }),
+        ]);
+    },
+};
+"#;
+    let host_btn = crate::HostNode::new("hostBtn", |args| {
+        Ok(args.on_press(rune::row().role("button"), "onPress"))
+    });
+    let script = Script::with_options(
+        "menu_trigger_test",
+        Sources::single(src),
+        ScriptOptions::new().node(host_btn),
+    );
+    assert!(script.error().is_none(), "start error: {:?}", script.error());
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    let popup = |k: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(k))
+            .unwrap_or_else(|| panic!("missing {k}"))
+            .1
+            .has_popup()
+    };
+    assert_eq!(popup("row-menu"), Some(rune::a11y::HasPopup::Menu));
+    assert_eq!(popup("row-plain"), None);
+    assert_eq!(popup("row-no-press"), None);
+    assert_eq!(popup("host-menu"), Some(rune::a11y::HasPopup::Menu));
+    assert_eq!(popup("host-plain"), None);
+}

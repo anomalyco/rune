@@ -1,0 +1,1 @@
+- **Expose `HasPopup::Menu` for `menuTrigger: true` nodes (`rune-psychoscript`):** Attach `.has_popup(HasPopup::Menu)` alongside `.press_on_down()` on both built-in `ui.*` props and `NodeArgs::on_press` host nodes when `menuTrigger` is set with an `onPress` handler, so plugin menu triggers advertise popup semantics to assistive technology.

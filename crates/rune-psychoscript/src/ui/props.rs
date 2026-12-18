@@ -4,7 +4,7 @@ mod decode;
 
 use std::rc::Rc;
 
-use rune::{Align, Color, El, ScrollSpec, TextStyle};
+use rune::{Align, Color, El, HasPopup, ScrollSpec, TextStyle};
 
 pub(crate) use super::atoms::Atom;
 pub use super::atoms::prop_names;
@@ -126,7 +126,7 @@ impl Props {
             .flatten();
         if let Some(cb) = press {
             (attach.press)(e, cb, key.clone(), Rc::new([]));
-            with_if(e, self.menu_trigger, El::press_on_down);
+            with_if(e, self.menu_trigger, |el| el.press_on_down().has_popup(HasPopup::Menu));
         }
         for (cb, hook) in [
             (middle, attach.middle),
