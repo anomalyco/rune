@@ -510,7 +510,7 @@ pub(crate) fn table_selected_rows(table: NodeRef<'_>, tree: &A11yTree) -> Vec<i3
                 .then_some(row)
         })
         .collect();
-    out.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a < b);
     out.dedup();
     out
 }

@@ -354,7 +354,7 @@ impl<'t> Tree<'t> {
             }
         }
         if !frame.children.is_empty() { entries.push(("children".into(), Value::Array(frame.children))); }
-        entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        rune_core::sort::small_sort_unstable_by(&mut entries, |(a, _), (b, _)| a < b);
         Value::Object(entries)
     }
 

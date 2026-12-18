@@ -38,7 +38,7 @@ use crate::text::{Language, SpanStyle};
                 .then_some((s, e, k))
         })
         .collect();
-    raw.sort_unstable_by_key(|&(s, e, k)| (s, e, k));
+    rune_core::sort::small_sort_unstable_by(&mut raw, |a, b| a < b);
     let mut out = Vec::with_capacity(raw.len());
     for (s, e, k) in raw {
         if out.last().is_none_or(|&(_, prev_e, _)| s >= prev_e) {

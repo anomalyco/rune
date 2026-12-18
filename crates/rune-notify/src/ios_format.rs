@@ -171,7 +171,7 @@ pub(crate) fn build_click(
     if action_identifier == Some(DISMISS_ACTION) {
         return None;
     }
-    user_info.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut user_info, |a, b| a < b);
     if let Some(action) = action_identifier.filter(|a| is_custom_action(a)) {
         if let Some(text) = user_text {
             user_info.push(([INPUT, action].concat(), text));
