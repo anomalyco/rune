@@ -676,12 +676,14 @@ fn layout0() {
     check_layout!(Win32::System::Registry::HKEY);
     check_layout!(Win32::System::Registry::REG_CREATE_KEY_DISPOSITION);
     check_layout!(Win32::System::Registry::REG_OPEN_CREATE_OPTIONS);
+    check_layout!(Win32::System::Registry::REG_ROUTINE_FLAGS);
     check_layout!(Win32::System::Registry::REG_SAM_FLAGS);
     check_layout!(Win32::System::Registry::REG_VALUE_TYPE);
     check_layout!(Win32::System::StationsAndDesktops::DESKTOP_ACCESS_FLAGS);
     check_layout!(Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS);
     check_layout!(Win32::System::StationsAndDesktops::HDESK);
     check_layout!(Win32::System::StationsAndDesktops::USER_OBJECT_INFORMATION_INDEX);
+    check_layout!(Win32::System::SystemInformation::COMPUTER_NAME_FORMAT);
     check_layout!(Win32::System::SystemInformation::OSVERSIONINFOW);
     check_offsets!(Win32::System::SystemInformation::OSVERSIONINFOW => dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId, szCSDVersion);
     check_default::<rune_win32::Win32::System::SystemInformation::OSVERSIONINFOW>();
