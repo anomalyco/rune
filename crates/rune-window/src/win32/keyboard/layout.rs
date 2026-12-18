@@ -1,11 +1,13 @@
 //! Win32 keyboard layout translation cache (`ToUnicodeEx` 256-VK table) and modifier queries.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_alloc::bitflags;
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
@@ -33,6 +35,28 @@ use crate::keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKey, Physica
 
 use crate::win32::{loword, primarylangid};
 
+thread_local! {
+    /// 1-slot thread-local front-cache of `(hkl, has_alt_graph)` so `LayoutCache::current_mods`
+    /// avoids locking the global `layout_cache`, hashing `hkl`, and cloning/dropping `Arc<Layout>`
+    /// on every `WM_MOUSEMOVE`. `LayoutCache::layouts` is keyed strictly by `hkl` and populated
+    /// with `entry(...).or_insert(...)` (never overwritten or cleared), so matching `hkl` against
+    /// `GetKeyboardLayout(0)` stays valid across layout switches; `prepare_layout` also clears
+    /// this slot defensively.
+    static LAST_ALT_GRAPH: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn thread_locale_id(thread_id: u32) -> u64 {
+    // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for the calling thread).
+    let hkl = unsafe { GetKeyboardLayout(thread_id) };
+    hkl as usize as u64
+}
+
+#[cfg(test)]
+pub(super) fn cached_alt_graph() -> Option<(u64, bool)> {
+    LAST_ALT_GRAPH.try_with(Cell::get).ok().flatten()
+}
+
 /// Returns the process-global Win32 keyboard layout cache.
 pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
     static CACHE: OnceLock<Mutex<LayoutCache>> = OnceLock::new();
@@ -42,8 +66,7 @@ pub(crate) fn layout_cache() -> &'static Mutex<LayoutCache> {
 /// Pre-warms the `ToUnicodeEx` 256-VK table for UI thread `thread_id` off the UI thread,
 /// avoiding an 8–10 ms stall on the first key or mouse event.
 pub(crate) fn warm_layout(thread_id: u32) {
-    // SAFETY: `GetKeyboardLayout` accepts any thread id (or 0 for current thread).
-    let hkl = unsafe { GetKeyboardLayout(thread_id) } as usize as u64;
+    let hkl = thread_locale_id(thread_id);
     let cached = layout_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -104,6 +127,17 @@ bitflags! {
     }
 }
 
+const _: () = {
+    assert!(WindowsModifiers::FLAGS_END.bits() as usize == 16);
+    assert!(
+        (WindowsModifiers::SHIFT.bits()
+            | WindowsModifiers::CONTROL.bits()
+            | WindowsModifiers::ALT.bits()
+            | WindowsModifiers::CAPS_LOCK.bits())
+            == 0x0F
+    );
+};
+
 impl WindowsModifiers {
     pub(crate) fn active_modifiers(key_state: &[u8; 256]) -> Self {
         let down = |vk: VIRTUAL_KEY| (key_state[usize::from(vk)] & 0x80) != 0;
@@ -163,9 +197,9 @@ impl WindowsModifiers {
 
 pub(crate) struct Layout {
     pub(crate) hkl: u64,
-    pub(crate) numlock_on_keys: HashMap<u16, Key>,
-    pub(crate) numlock_off_keys: HashMap<u16, Key>,
-    pub(crate) keys: HashMap<WindowsModifiers, HashMap<KeyCode, Key>>,
+    pub(crate) numlock_on_keys: FxHashMap<u16, Key>,
+    pub(crate) numlock_off_keys: FxHashMap<u16, Key>,
+    pub(crate) keys: [FxHashMap<KeyCode, Key>; 16],
     pub(crate) has_alt_graph: bool,
 }
 
@@ -193,7 +227,7 @@ impl Layout {
             return key.clone();
         }
         if let PhysicalKey::Code(code) = physical_key {
-            if let Some(keys) = self.keys.get(&mods) {
+            if let Some(keys) = self.keys.get(usize::from(mods.bits())) {
                 if let Some(key) = keys.get(code) {
                     return key.clone();
                 }
@@ -205,16 +239,11 @@ impl Layout {
 
 #[derive(Default)]
 pub(crate) struct LayoutCache {
-    pub(crate) layouts: HashMap<u64, Arc<Layout>>,
+    pub(crate) layouts: FxHashMap<u64, Arc<Layout>>,
 }
 
 impl LayoutCache {
-    /// Returns the cached keyboard [`Layout`] for the calling thread without holding
-    /// [`layout_cache`] across any Win32 call (`GetKeyboardLayout`, `MapVirtualKeyExW`,
-    /// `ToUnicodeEx`).
-    pub(crate) fn current_layout() -> Arc<Layout> {
-        // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active HKL.
-        let locale_id = unsafe { GetKeyboardLayout(0) } as usize as u64;
+    fn layout_for(locale_id: u64) -> Arc<Layout> {
         let cached = layout_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -229,10 +258,28 @@ impl LayoutCache {
         Arc::clone(cache.layouts.entry(locale_id).or_insert(prepared))
     }
 
+    /// Returns the cached keyboard [`Layout`] for the calling thread without holding
+    /// [`layout_cache`] across any Win32 call (`GetKeyboardLayout`, `MapVirtualKeyExW`,
+    /// `ToUnicodeEx`).
+    pub(crate) fn current_layout() -> Arc<Layout> {
+        let locale_id = thread_locale_id(0);
+        let layout = Self::layout_for(locale_id);
+        LAST_ALT_GRAPH.try_with(|cell| cell.set(Some((locale_id, layout.has_alt_graph)))).ok();
+        layout
+    }
+
     /// Reads current modifier and lock states (`SHIFT`, `CONTROL`, `ALT`, `SUPER`, `CAPS_LOCK`,
     /// `NUM_LOCK`, `SCROLL_LOCK`, `ALT_GRAPH`) without holding `LAYOUT_CACHE` across Win32 calls.
     pub(crate) fn current_mods() -> ModifiersState {
-        let has_alt_graph = Self::current_layout().has_alt_graph;
+        let locale_id = thread_locale_id(0);
+        let has_alt_graph = match LAST_ALT_GRAPH.try_with(Cell::get).ok().flatten() {
+            Some((cached_hkl, cached)) if cached_hkl == locale_id => cached,
+            _ => {
+                let has_alt_graph = Self::layout_for(locale_id).has_alt_graph;
+                LAST_ALT_GRAPH.try_with(|cell| cell.set(Some((locale_id, has_alt_graph)))).ok();
+                has_alt_graph
+            }
+        };
         let filter_out_altgr = has_alt_graph && key_pressed(VK_RMENU);
         let mut mods = ModifiersState::empty();
         mods.set(ModifiersState::SHIFT, key_pressed(VK_SHIFT));
@@ -247,13 +294,17 @@ impl LayoutCache {
     }
 
     pub(crate) fn prepare_layout(locale_id: u64) -> Layout {
+        LAST_ALT_GRAPH.try_with(|cell| cell.set(None)).ok();
         let hkl = hkl_from_u64(locale_id);
         let mods_end = WindowsModifiers::FLAGS_END.bits();
         let mut layout = Layout {
             hkl: locale_id,
-            numlock_on_keys: HashMap::with_capacity(NUMPAD_VKEYS.len()),
-            numlock_off_keys: HashMap::with_capacity(numpad_keycodes().len()),
-            keys: HashMap::with_capacity(usize::from(mods_end)),
+            numlock_on_keys: FxHashMap::with_capacity_and_hasher(NUMPAD_VKEYS.len(), FxBuildHasher),
+            numlock_off_keys: FxHashMap::with_capacity_and_hasher(
+                numpad_keycodes().len(),
+                FxBuildHasher,
+            ),
+            keys: [const { FxHashMap::with_hasher(FxBuildHasher) }; 16],
             has_alt_graph: false,
         };
         let mut key_state = [0u8; 256];
@@ -297,7 +348,8 @@ impl LayoutCache {
         }
 
         for mod_bits in 0..mods_end {
-            let mut keys_for_mod = HashMap::with_capacity(distinct_keycodes);
+            let mut keys_for_mod =
+                FxHashMap::with_capacity_and_hasher(distinct_keycodes, FxBuildHasher);
             let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
             mod_state.apply_to_kbd_state(&mut key_state);
 
@@ -325,26 +377,22 @@ impl LayoutCache {
                 if !layout.has_alt_graph
                     && mod_state == (WindowsModifiers::CONTROL | WindowsModifiers::ALT)
                 {
-                    if let Some(simple) = layout.keys.get(&WindowsModifiers::empty()) {
-                        if let (Some(Key::Character(plain)), Key::Character(altgr)) =
-                            (simple.get(&key_code), &key)
-                        {
-                            layout.has_alt_graph = altgr != plain;
-                        }
+                    let simple = &layout.keys[usize::from(WindowsModifiers::empty().bits())];
+                    if let (Some(Key::Character(plain)), Key::Character(altgr)) =
+                        (simple.get(&key_code), &key)
+                    {
+                        layout.has_alt_graph = altgr != plain;
                     }
                 }
                 keys_for_mod.insert(key_code, key);
             }
-            layout.keys.insert(mod_state, keys_for_mod);
+            layout.keys[usize::from(mod_bits)] = keys_for_mod;
         }
 
         if layout.has_alt_graph {
-            for mod_bits in 0..mods_end {
-                let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
-                if let Some(keys) = layout.keys.get_mut(&mod_state) {
-                    if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
-                        *key = Key::Named(NamedKey::AltGraph);
-                    }
+            for keys in &mut layout.keys {
+                if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
+                    *key = Key::Named(NamedKey::AltGraph);
                 }
             }
         }

@@ -2,7 +2,7 @@
 //! native `MouseActivateTracker`, pointer-sample scoping, and standalone test HWND creation.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 
 use rune_alloc::bitflags;
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DM_POINTERHITTEST, HTCLIENT, MA_ACTIVATE, PostMessageW, WM_ACTIVATE, WM_ACTIVATEAPP,
@@ -91,7 +92,8 @@ static SYSTEM_SETTINGS_HOOK: Mutex<Option<SystemSettingsHook>> = Mutex::new(None
 thread_local! {
     /// Live `RuneWndProc` windows on the calling UI thread, registered in `WM_NCCREATE` and
     /// removed in `WM_NCDESTROY`.
-    static LIVE_WINDOWS: RefCell<HashMap<isize, NonNull<WindowData>>> = RefCell::new(HashMap::new());
+    static LIVE_WINDOWS: RefCell<FxHashMap<isize, NonNull<WindowData>>> =
+        const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
     /// Active `(hwnd, x, y)` physical client point while a mouse button message is dispatching.
     static ACTIVE_PRESS_POINT: Cell<Option<(isize, i32, i32)>> = const { Cell::new(None) };
     /// Active `(hwnd, activated)` flag while a mouse button-down message is dispatching.

@@ -2,11 +2,11 @@
 //! synthetic focus modifier ordering, AltGr effective-Control handling, and `ToUnicodeEx` dead-key
 //! decoding with `wFlags = 0x4`.
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayoutList, HKL, KLF_NOTELLSHELL, LoadKeyboardLayoutW, MAPVK_VK_TO_VSC_EX,
@@ -26,8 +26,8 @@ use crate::keyboard::{
 };
 
 use super::layout::{
-    Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, decode_dead_key, hkl_from_u64,
-    preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
+    Layout, LayoutCache, ToUnicodeResult, WindowsModifiers, cached_alt_graph, decode_dead_key,
+    hkl_from_u64, preserves_dead_key_state, preserves_dead_key_state_for, vkey_to_non_char_key,
 };
 use super::super::encode_wide;
 use super::super::hooks::{create_standalone_hwnd, destroy_standalone_hwnd};
@@ -49,17 +49,17 @@ fn synthetic_layout(hkl: u64, has_alt_graph: bool) -> Arc<Layout> {
         PhysicalKey::Code(code) => code,
         PhysicalKey::Unidentified(_) => KeyCode::KeyA,
     };
-    let mut plain = HashMap::new();
+    let mut plain = FxHashMap::default();
     plain.insert(key_a, Key::Character(SmolStr::new("a")));
-    let mut ctrl_alt = HashMap::new();
+    let mut ctrl_alt = FxHashMap::default();
     ctrl_alt.insert(key_a, Key::Character(SmolStr::new("x")));
-    let mut keys = HashMap::new();
-    keys.insert(WindowsModifiers::empty(), plain);
-    keys.insert(WindowsModifiers::CONTROL | WindowsModifiers::ALT, ctrl_alt);
+    let mut keys = [const { FxHashMap::with_hasher(FxBuildHasher) }; 16];
+    keys[usize::from(WindowsModifiers::empty().bits())] = plain;
+    keys[usize::from((WindowsModifiers::CONTROL | WindowsModifiers::ALT).bits())] = ctrl_alt;
     Arc::new(Layout {
         hkl,
-        numlock_on_keys: HashMap::new(),
-        numlock_off_keys: HashMap::new(),
+        numlock_on_keys: FxHashMap::default(),
+        numlock_off_keys: FxHashMap::default(),
         keys,
         has_alt_graph,
     })
@@ -483,12 +483,12 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
     let layout = LayoutCache::prepare_layout(locale_id);
 
     let mut key_state = [0u8; 256];
-    let mut expected_keys: HashMap<WindowsModifiers, HashMap<KeyCode, Key>> =
-        HashMap::with_capacity(usize::from(mods_end));
+    let mut expected_keys: [FxHashMap<KeyCode, Key>; 16] =
+        [const { FxHashMap::with_hasher(FxBuildHasher) }; 16];
     let mut expected_has_alt_graph = false;
 
     for mod_bits in 0..mods_end {
-        let mut keys_for_mod = HashMap::new();
+        let mut keys_for_mod = FxHashMap::default();
         let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
         mod_state.apply_to_kbd_state(&mut key_state);
 
@@ -522,47 +522,40 @@ fn prepare_layout_matches_full_vk_scan_and_avoids_overallocating() {
             if !expected_has_alt_graph
                 && mod_state == (WindowsModifiers::CONTROL | WindowsModifiers::ALT)
             {
-                if let Some(simple) = expected_keys.get(&WindowsModifiers::empty()) {
-                    if let (Some(Key::Character(plain)), Key::Character(altgr)) =
-                        (simple.get(&key_code), &key)
-                    {
-                        expected_has_alt_graph = altgr != plain;
-                    }
+                let simple = &expected_keys[usize::from(WindowsModifiers::empty().bits())];
+                if let (Some(Key::Character(plain)), Key::Character(altgr)) =
+                    (simple.get(&key_code), &key)
+                {
+                    expected_has_alt_graph = altgr != plain;
                 }
             }
             keys_for_mod.insert(key_code, key);
         }
-        expected_keys.insert(mod_state, keys_for_mod);
+        expected_keys[usize::from(mod_bits)] = keys_for_mod;
     }
 
     if expected_has_alt_graph {
-        for mod_bits in 0..mods_end {
-            let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
-            if let Some(keys) = expected_keys.get_mut(&mod_state) {
-                if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
-                    *key = Key::Named(NamedKey::AltGraph);
-                }
+        for keys in &mut expected_keys {
+            if let Some(key) = keys.get_mut(&KeyCode::AltRight) {
+                *key = Key::Named(NamedKey::AltGraph);
             }
         }
     }
 
     assert_eq!(layout.has_alt_graph, expected_has_alt_graph);
     assert_eq!(layout.keys.len(), usize::from(mods_end));
-    assert!(layout.keys.len() <= layout.keys.capacity());
 
     let mut total_capacity = 0usize;
     for mod_bits in 0..mods_end {
-        let mod_state = WindowsModifiers::from_bits_retain(mod_bits);
-        let actual = layout.keys.get(&mod_state).unwrap_or_else(|| {
-            panic!("missing modifier map for bits 0x{mod_bits:02x}");
-        });
-        let expected = &expected_keys[&mod_state];
+        let idx = usize::from(mod_bits);
+        let actual = &layout.keys[idx];
+        let expected = &expected_keys[idx];
         assert!(actual.len() <= actual.capacity());
         assert_eq!(actual, expected, "modifier map mismatch for bits 0x{mod_bits:02x}");
         total_capacity += actual.capacity();
     }
 
-    let distinct = expected_keys[&WindowsModifiers::empty()].len();
+    let distinct = expected_keys[usize::from(WindowsModifiers::empty().bits())].len();
     if distinct <= 224 {
         assert!(
             total_capacity < usize::from(mods_end) * 448,
@@ -688,4 +681,30 @@ fn mismatched_alnum_scancode_falls_back_to_vk_and_preserves_valid_and_modifiers(
 
     check_layout("00000409", 0x0409, "c", "v");
     check_layout("00000419", 0x0419, "\u{0441}", "\u{043C}");
+}
+
+#[test]
+fn current_mods_uses_and_invalidates_thread_local_alt_graph_cache() {
+    let layout = LayoutCache::current_layout();
+    assert_eq!(cached_alt_graph(), Some((layout.hkl, layout.has_alt_graph)));
+
+    ignore(LayoutCache::prepare_layout(layout.hkl));
+    assert_eq!(cached_alt_graph(), None);
+
+    ignore(LayoutCache::current_mods());
+    assert_eq!(cached_alt_graph(), Some((layout.hkl, layout.has_alt_graph)));
+
+    let key_a = match layout_key_down(layout.hkl, VK_A, 0x1E).1 {
+        PhysicalKey::Code(code) => code,
+        PhysicalKey::Unidentified(_) => KeyCode::KeyA,
+    };
+    let synth = synthetic_layout(layout.hkl, false);
+    assert_eq!(
+        synth.get_key(WindowsModifiers::empty(), false, VK_A, &PhysicalKey::Code(key_a)),
+        Key::Character(SmolStr::new("a")),
+    );
+    assert_eq!(
+        synth.get_key(WindowsModifiers::FLAGS_END, false, VK_A, &PhysicalKey::Code(key_a)),
+        Key::Unidentified(NativeKey::Windows(VK_A)),
+    );
 }
