@@ -212,6 +212,11 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             // scroll offsets, and input_scroll fold strictly into the cached subtrees that read
             // them so unrelated interactions preserve `RasterPass::Elide`.
             self.commit.defaults.force_focus_rings.hash(&mut h);
+            self.commit
+                .defaults
+                .foreground
+                .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits))
+                .hash(&mut h);
             let ring = self.default_focus_ring();
             let c = ring.color;
             [ring.width, ring.offset, c.r, c.g, c.b, c.a].map(f32::to_bits).hash(&mut h);

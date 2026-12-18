@@ -79,7 +79,7 @@ fn line_band(layout: &crate::text::BrokenParagraph, band: &std::ops::Range<f32>)
     (lo, hi)
 }
 
-fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+pub(super) fn clamp_utf8_range(s: &str, start: usize, end: usize) -> std::ops::Range<usize> {
     let len = s.len();
     let a = s.floor_char_boundary(start.min(len));
     let b = s.ceil_char_boundary(end.min(len)).max(a);

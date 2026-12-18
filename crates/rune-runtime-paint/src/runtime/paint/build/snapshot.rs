@@ -6,6 +6,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+#[doc(hidden)] pub mod grid;
 #[doc(hidden)] pub mod headless_step;
 #[doc(hidden)] pub mod layers;
 #[doc(hidden)] pub mod masked_layout;

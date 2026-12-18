@@ -18,7 +18,7 @@ use crate::runtime::paint::paint_ext::*;
 use std::rc::Rc;
 
 use super::*;
-use crate::el::grid::{DrawnRow, ErasedLaidRow, Grid, GridCell, GridRow};
+use crate::el::grid::{DrawnRow, ErasedLaidRow, Grid, GridCell, GridCellExtra, GridRow};
 
 impl PaintStateGridExt for state::PaintState {
     /// Paints node `node`'s grid inside its snapped box `r` (exact `r_exact`, device px edges).
@@ -29,6 +29,8 @@ impl PaintStateGridExt for state::PaintState {
         flow: crate::el::Flow,
         s: f32,
         g: &Grid,
+        default_color: Color,
+        caret_color: Option<Color>,
         r: [f32; 4],
         r_exact: [f32; 4],
         clip: [f32; 4],
@@ -39,6 +41,9 @@ impl PaintStateGridExt for state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
     ) {
+        if g.cols == 0 {
+            return;
+        }
         let srgb = self.srgb_blend;
         // The device grid an element's edges land on, and how far the box's own snap moved it
         // past plain rounding (a translation that snaps as a whole).
@@ -67,6 +72,7 @@ impl PaintStateGridExt for state::PaintState {
             let row_r = [rx0, ry0, rx1, ry1];
             let row_h = ry1 - ry0;
             let y_has_span = y1 > y0;
+            let row_color = if row.line.inked() { row.line.color } else { default_color };
             let key = |emit: u64| {
                 use std::hash::{Hash, Hasher};
                 let mut h = rune_motion::Fx::default();
@@ -90,6 +96,7 @@ impl PaintStateGridExt for state::PaintState {
                     s.to_bits(),
                     srgb,
                     flow,
+                    [row_color.r, row_color.g, row_color.b, row_color.a].map(f32::to_bits),
                     emit,
                 )
                     .hash(&mut h);
@@ -106,7 +113,7 @@ impl PaintStateGridExt for state::PaintState {
             }
             let (start, glyphs) = (instances.len(), *glyph_count);
             let mut pages = Some(Vec::new());
-            let laid = <Self as PaintStateGridPrivExt>::laid_row(text, s, row, cols * cw, flow);
+            let laid = laid_row(text, s, row, cols * cw, flow);
             let laid_epoch = text.text_epoch();
             if !laid.cached {
                 pages = None;
@@ -115,8 +122,13 @@ impl PaintStateGridExt for state::PaintState {
 
             // Background and selection runs: a filled box each, under the text.
             for f in &row.fills {
-                let fx0 = px(origin_pt[0] + f32::from(f.start) * cw);
-                let fx1 = px(origin_pt[0] + f32::from(f.end) * cw);
+                let f_start = f.start.min(g.cols);
+                let f_end = f.end.min(g.cols);
+                if f_end <= f_start {
+                    continue;
+                }
+                let fx0 = px(origin_pt[0] + f32::from(f_start) * cw);
+                let fx1 = px(origin_pt[0] + f32::from(f_end) * cw);
                 if !(fx1 > fx0 && y_has_span) {
                     continue;
                 }
@@ -147,15 +159,30 @@ impl PaintStateGridExt for state::PaintState {
             let origin = [text_x(&row.line, row_r[0], row_r[2], text_width(line.full_width()), line_flow), row_r[1]];
             let overflows = line.full_width() > cols * cw * s + 0.5 && line.full_width() > (row_r[2] - row_r[0]).max(exact_w) + 0.5;
             let text_clip = overflows.then(|| [clip[0].max(row_r[0]), clip[1], clip[2].min(row_r[2]), clip[3]]);
-            self.paint_grid_text(s, text, images, instances, &row.line, line, origin, clip, text_clip, fade, o, glyph_count, &mut pages, &mut bounds);
+            self.paint_grid_text(s, text, images, instances, &row.line, row_color, line, origin, clip, text_clip, fade, o, glyph_count, &mut pages, &mut bounds);
 
             // Pinned cells: a `text` each, at its column's left edge and the row's top.
-            for (cell, layout) in row.cells.iter().zip(laid.cells.iter()) {
+            let span_radius = row.line.cold.span_radius;
+            for (cell_idx, (cell, layout)) in row.cells.iter().zip(laid.cells.iter()).enumerate() {
+                if cell.col >= g.cols {
+                    continue;
+                }
                 let cx = round(px(origin_pt[0] + f32::from(cell.col) * cw)) + shift[0];
                 let cell_flow = crate::el::Flow::of_layout(layout);
                 let w = layout.full_width().ceil();
                 let x = if cell_flow == crate::el::Flow::Rtl { (cx + w) - w } else { cx };
-                self.paint_grid_cell(s, text, images, instances, cell, layout, [x, row_r[1]], clip, fade, o, glyph_count, &mut pages, &mut bounds);
+                let cell_overflows = usize::from(cell.col).saturating_add(usize::from(cell.width.max(1))) > usize::from(g.cols)
+                    || x + w > row_r[2] + 0.5;
+                let cell_clip = if cell_overflows {
+                    let c = [clip[0].max(row_r[0]), clip[1], clip[2].min(row_r[2]), clip[3]];
+                    if c[2] <= c[0] {
+                        continue;
+                    }
+                    c
+                } else {
+                    clip
+                };
+                self.paint_grid_cell(s, text, images, instances, cell, row.cell_extra(cell_idx), span_radius, layout, [x, row_r[1]], cell_clip, fade, o, glyph_count, &mut pages, &mut bounds);
             }
 
             // The vector layer over the text, from its box's origin rounded to the device grid.
@@ -188,19 +215,39 @@ impl PaintStateGridExt for state::PaintState {
             }
             *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow::new(key(text.emit_key()), ry0, [clip[1], clip[3]], bounds.min_glyph_y1, bounds.max_glyph_y0, bounds.min_rel_y, bounds.max_rel_y, has_shape, has_radial, instances[start..].to_vec(), pages, *glyph_count - glyphs));
         }
+        if let (Some((col, row)), Some(caret_color)) = (g.caret, caret_color)
+            && col < g.cols
+            && usize::from(row) < g.rows.len()
+        {
+            let cx0 = px(origin_pt[0] + f32::from(col) * cw);
+            let cx1 = px(origin_pt[0] + f32::from(col.saturating_add(1)) * cw);
+            let cy0 = px(origin_pt[1] + f32::from(row) * ch);
+            let cy1 = px(origin_pt[1] + f32::from(row.saturating_add(1)) * ch);
+            if cx1 > cx0 && cy1 > cy0 {
+                let bx0 = round(cx0) + shift[0];
+                let by0 = round(cy0) + shift[1];
+                let bx1 = round(cx1).max(round(cx0) + 1.0) + shift[0];
+                let by1 = round(cy1).max(round(cy0) + 1.0) + shift[1];
+                if !(bx0 > clip[2] || bx1 < clip[0] || by0 > clip[3] || by1 < clip[1]) {
+                    let fill = premul(caret_color, o, srgb);
+                    if fill[3] > 0.0005 {
+                        instances.push(rect_inst([bx0, by0, bx1 - bx0, by1 - by0], fill, 0.0, clip, fade));
+                    }
+                }
+            }
+        }
         text.set_emit(crate::text::outline::Emit::Atlas);
     }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateGridExt {
-    fn paint_grid(&mut self, node: NodeId, flow: crate::el::Flow, s: f32, g: &Grid, r: [f32; 4], r_exact: [f32; 4], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>);
+    fn paint_grid(&mut self, node: NodeId, flow: crate::el::Flow, s: f32, g: &Grid, default_color: Color, caret_color: Option<Color>, r: [f32; 4], r_exact: [f32; 4], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>);
 }
 
-impl PaintStateGridPrivExt for state::PaintState {
-    /// Row `row`'s shaped line and cells at this scale, width, flow, and text epoch, shaped on
-    /// its first paint or after [`TextSystem::text_epoch`] advances.
-    fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
+/// Row `row`'s shaped line and cells at this scale, width, flow, and text epoch, shaped on
+/// its first paint or after [`TextSystem::text_epoch`] advances.
+pub(crate) fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef {
         let epoch = text.text_epoch();
         let fits = |l: &LaidRow| l.scale == s.to_bits() && l.width == width_pt.to_bits() && l.epoch == epoch && l.flow == flow;
         if let Some(l) = row
@@ -226,8 +273,10 @@ impl PaintStateGridPrivExt for state::PaintState {
         let cells: Vec<_> = row
             .cells
             .iter()
-            .map(|c| {
-                let mut input = crate::text::TextInput::plain(c.content.as_str(), &[], c.style());
+            .enumerate()
+            .map(|(idx, c)| {
+                let spans = row.cell_extra(idx).map_or(&[][..], |ex| ex.spans.as_slice());
+                let mut input = crate::text::TextInput::plain(c.content.as_str(), spans, c.style());
                 input.dir = cell_dir;
                 input.pretty = pretty;
                 text.layout_grid_spec(&input, s, None, crate::text::Alignment::Start)
@@ -245,8 +294,45 @@ impl PaintStateGridPrivExt for state::PaintState {
             }));
         }
         LaidRowRef { line, cells, cached }
-    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn emit_grid_decorations(
+    decos: &[crate::text::PaintedDeco],
+    origin: [f32; 2],
+    clip: [f32; 4],
+    fade: [f32; 4],
+    o: f32,
+    srgb: bool,
+    instances: &mut Vec<Instance>,
+    bounds: &mut RowYBounds,
+) {
+    for d in decos {
+        bounds.include_rel(d.rect[1] - origin[1] - 1.0);
+        bounds.include_rel(d.rect[1] + d.rect[3] - origin[1] + 1.0);
+        let c = premul(d.color, o, srgb);
+        if let Some(pat) = d.pattern {
+            instances.push(deco_line_inst(d.rect, c, pat, clip, fade));
+            continue;
+        }
+        let mut inst = rect_inst(d.rect, c, d.radius, clip, fade);
+        if let Some(corners) = d.corners {
+            let half = d.rect[2].min(d.rect[3]) * 0.5;
+            inst.radii = corners.map(|r| r.min(half));
+        }
+        if let Some((rc, rw)) = d.ring {
+            inst.border = premul(rc, o, srgb);
+            inst.params[0] = rw;
+            inst.params[3] = o;
+            if let Some(sides) = d.ring_sides {
+                inst.uv = sides;
+            }
+        }
+        instances.push(inst);
+    }
+}
+
+impl PaintStateGridPrivExt for state::PaintState {
     /// One text's decorations and glyphs from `origin`, as a still, unscaled text node paints
     /// them; `text_clip` is the clip its glyphs take when it has one of its own. Adds the atlas
     /// pages its glyphs sample to `pages`, or empties it for a glyph a copy can't draw again.
@@ -258,6 +344,7 @@ impl PaintStateGridPrivExt for state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         spec: &crate::el::TextSpec,
+        default_color: Color,
         layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
@@ -270,18 +357,17 @@ impl PaintStateGridPrivExt for state::PaintState {
     ) {
         let srgb = self.srgb_blend;
         self.deco_scratch.clear();
-        text.decorations_with_rings(layout, &spec.spans, &[], spec.cold.span_radius, s, origin, &mut self.deco_scratch);
-        for d in &self.deco_scratch {
-            bounds.include_rel(d.rect[1] - origin[1] - 1.0);
-            bounds.include_rel(d.rect[1] + d.rect[3] - origin[1] + 1.0);
-            instances.push(rect_inst(d.rect, premul(d.color, o, srgb), d.radius, clip, fade));
+        text.decorations_with_rings(layout, &spec.spans, &spec.cold.rings, spec.cold.span_radius, s, origin, &mut self.deco_scratch);
+        if !spec.cold.text_decorations.is_empty() {
+            text.styled_decorations(layout, &spec.spans, &spec.cold.text_decorations, default_color, s, origin, &mut self.deco_scratch);
         }
+        emit_grid_decorations(&self.deco_scratch, origin, clip, fade, o, srgb, instances, bounds);
         self.glyph_scratch.clear();
         let color_spans = spec.spans.as_color_spans();
         if let Some(cspans) = color_spans {
-            text.set_glyph_color_inks(spec.color, cspans);
+            text.set_glyph_color_inks(default_color, cspans);
         } else {
-            text.set_glyph_inks(spec.color, &spec.spans);
+            text.set_glyph_inks(default_color, &spec.spans);
         }
         text.set_glide([0.0; 2]);
         let em = if spec.spans.proof().is_paint_only() {
@@ -292,7 +378,7 @@ impl PaintStateGridPrivExt for state::PaintState {
         let pad = 2.0 * em * s + 2.0;
         let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
         text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
-        let base = premul(spec.color, o, srgb);
+        let base = premul(default_color, o, srgb);
         let glyph_clip = text_clip.unwrap_or(clip);
         self.emit_grid_glyphs(text, images, instances, layout, origin, clip, glyph_clip, fade, glyph_count, pages, bounds, |q| {
             let span_color = (q.ink as usize).checked_sub(1).and_then(|idx| {
@@ -306,7 +392,8 @@ impl PaintStateGridPrivExt for state::PaintState {
         });
     }
 
-    /// One pinned cell's glyphs from `origin`: plain styled text with no spans or decorations.
+    /// One pinned cell's decorations and glyphs from `origin`, keeping plain cells span-free and
+    /// applying optional out-of-line [`GridCellExtra`] spans and styled decorations when present.
     #[allow(clippy::too_many_arguments)]
     fn paint_grid_cell(
         &mut self,
@@ -315,6 +402,8 @@ impl PaintStateGridPrivExt for state::PaintState {
         images: &mut crate::pixels::ImageAtlas,
         instances: &mut Vec<Instance>,
         cell: &GridCell,
+        extra: Option<&GridCellExtra>,
+        span_radius: f32,
         layout: &Rc<crate::text::BrokenParagraph>,
         origin: [f32; 2],
         clip: [f32; 4],
@@ -325,8 +414,21 @@ impl PaintStateGridPrivExt for state::PaintState {
         bounds: &mut RowYBounds,
     ) {
         let srgb = self.srgb_blend;
+        let spans = extra.map_or(&[][..], |ex| ex.spans.as_slice());
+        if let Some(ex) = extra
+            && (!ex.spans.is_empty() || !ex.decorations.is_empty())
+        {
+            self.deco_scratch.clear();
+            if !ex.spans.is_empty() {
+                text.decorations_with_rings(layout, &ex.spans, &[], span_radius, s, origin, &mut self.deco_scratch);
+            }
+            if !ex.decorations.is_empty() {
+                text.styled_decorations(layout, &ex.spans, &ex.decorations, cell.color, s, origin, &mut self.deco_scratch);
+            }
+            emit_grid_decorations(&self.deco_scratch, origin, clip, fade, o, srgb, instances, bounds);
+        }
         self.glyph_scratch.clear();
-        text.set_glyph_inks(cell.color, &[]);
+        text.set_glyph_inks(cell.color, spans);
         text.set_glide([0.0; 2]);
         let style = cell.style();
         let em = style.size.max(style.line_px());
@@ -334,7 +436,16 @@ impl PaintStateGridPrivExt for state::PaintState {
         let band = (clip[1] - origin[1]) - pad..(clip[3] - origin[1]) + pad;
         text.glyphs_in_band_cached(layout, origin, 1.0, false, band, &mut self.glyph_scratch);
         let base = premul(cell.color, o, srgb);
-        self.emit_grid_glyphs(text, images, instances, layout, origin, clip, clip, fade, glyph_count, pages, bounds, |_| base);
+        self.emit_grid_glyphs(text, images, instances, layout, origin, clip, clip, fade, glyph_count, pages, bounds, |q| {
+            if spans.is_empty() {
+                base
+            } else {
+                (q.ink as usize)
+                    .checked_sub(1)
+                    .and_then(|idx| spans.get(idx).and_then(|sp| sp.color))
+                    .map_or(base, |c| premul(c, o, srgb))
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -391,9 +502,8 @@ impl PaintStateGridPrivExt for state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait PaintStateGridPrivExt {
-    fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f32, flow: crate::el::Flow) -> LaidRowRef;
-    fn paint_grid_text(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, spec: &crate::el::TextSpec, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], text_clip: Option<[f32; 4]>, fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
-    fn paint_grid_cell(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, cell: &GridCell, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
+    fn paint_grid_text(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, spec: &crate::el::TextSpec, default_color: Color, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], text_clip: Option<[f32; 4]>, fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
+    fn paint_grid_cell(&mut self, s: f32, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, cell: &GridCell, extra: Option<&GridCellExtra>, span_radius: f32, layout: &Rc<crate::text::BrokenParagraph>, origin: [f32; 2], clip: [f32; 4], fade: [f32; 4], o: f32, glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds);
     fn emit_grid_glyphs(&self, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, layout: &crate::text::BrokenParagraph, origin: [f32; 2], clip: [f32; 4], glyph_clip: [f32; 4], fade: [f32; 4], glyph_count: &mut usize, pages: &mut Option<Vec<(u16, u32)>>, bounds: &mut RowYBounds, fill_for: impl FnMut(&crate::text::GlyphQuad) -> [f32; 4]);
 }
 
@@ -555,8 +665,8 @@ impl ErasedLaidRow for LaidRow {
 }
 
 /// A row's laid-out line and cells, for one paint.
-struct LaidRowRef {
-    line: Rc<crate::text::BrokenParagraph>,
-    cells: Vec<Rc<crate::text::BrokenParagraph>>,
-    cached: bool,
+pub(crate) struct LaidRowRef {
+    pub(crate) line: Rc<crate::text::BrokenParagraph>,
+    pub(crate) cells: Vec<Rc<crate::text::BrokenParagraph>>,
+    pub(crate) cached: bool,
 }

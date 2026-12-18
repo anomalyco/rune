@@ -165,6 +165,11 @@ impl RuntimeCore {
                 .map(f32::to_bits)
                 .hash(&mut h);
         }
+        self.commit
+            .defaults
+            .foreground
+            .map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits))
+            .hash(&mut h);
         self.commit.defaults.marks.hash(&mut h);
         self.pointer.left().hash(&mut h);
         self.pointer.hovers().hash(&mut h);

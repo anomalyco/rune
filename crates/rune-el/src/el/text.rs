@@ -135,11 +135,16 @@ impl El {
                 t.color = c;
                 t.set_inked(true);
             }
-            if let Some(cold) = e.vis.cold.get_mut_if_some()
-                && let Some((_, ic)) = &mut cold.icon
-            {
-                *ic = c;
-                cold.icon_inked = true;
+            if let Some(cold) = e.vis.cold.get_mut_if_some() {
+                if let Some((_, ic)) = &mut cold.icon {
+                    *ic = c;
+                    cold.icon_inked = true;
+                }
+                if cold.rare.get().is_some_and(|r| r.grid.is_some())
+                    && let Some(rare) = cold.rare.get_mut_if_some()
+                {
+                    rare.grid_color = Some(c);
+                }
             }
             let has_input = if let Some(i) = e.cold.get_mut_if_some().and_then(|cold| cold.input.as_deref_mut()) {
                 if !i.placeholder_inked { i.placeholder_color = c.alpha(0.4); }

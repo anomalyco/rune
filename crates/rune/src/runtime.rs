@@ -255,6 +255,8 @@ mod drop_text_tests;
 #[cfg(test)]
 mod elements_tests;
 #[cfg(test)]
+mod grid_gaps_tests;
+#[cfg(test)]
 mod grid_tests;
 #[cfg(test)]
 mod grid_tracks_tests;

@@ -81,6 +81,8 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
         shape,
         shape_builder,
         grid,
+        grid_caret_color,
+        grid_color,
         dot_cycle,
         pixels,
         pixels_fit,
@@ -192,6 +194,7 @@ fn same_visual_rare(a: &crate::el::VisualRare, b: &crate::el::VisualRare) -> boo
             (Some(x), Some(y)) => Rc::ptr_eq(x, y) || (x.cols == y.cols && x.cell == y.cell && x.caret == y.caret && x.rows.len() == y.rows.len() && x.rows.iter().zip(&y.rows).all(|(p, q)| Rc::ptr_eq(p, q))),
             _ => false,
         }
+        && a.grid_caret_color == *grid_caret_color && a.grid_color == *grid_color
         && match (&a.pixels, pixels) {
             (None, None) => true,
             (Some(pa), Some(pb)) => Arc::ptr_eq(&pa.source, &pb.source),

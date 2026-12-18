@@ -443,9 +443,36 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             && self.allowed(i)
             && !self.subtree_exiting(i)
         {
-            self.ime_area = Some(transform_ime_px(r, node_turn, s));
-            self.edit.ime_option_as_alt = n.ime_option_as_alt();
-            self.edit.ime_purpose = n.ime_purpose();
+            let ime_rect = if let Some(g) = n.vis.grid.as_deref() {
+                if g.cols == 0 || g.rows.is_empty() {
+                    None
+                } else if let Some((col, row)) = g.caret {
+                    if col < g.cols
+                        && usize::from(row) < g.rows.len()
+                        && g.cell[0].is_finite()
+                        && g.cell[1].is_finite()
+                        && g.cell[0] > 0.0
+                        && g.cell[1] > 0.0
+                    {
+                        let cw_px = g.cell[0] * sc * s;
+                        let ch_px = g.cell[1] * sc * s;
+                        let x0 = r[0] + f32::from(col) * cw_px;
+                        let y0 = r[1] + f32::from(row) * ch_px;
+                        Some([x0, y0, x0 + cw_px, y0 + ch_px])
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(r)
+                }
+            } else {
+                Some(r)
+            };
+            if let Some(ime_rect) = ime_rect {
+                self.ime_area = Some(transform_ime_px(ime_rect, node_turn, s));
+                self.edit.ime_option_as_alt = n.ime_option_as_alt();
+                self.edit.ime_purpose = n.ime_purpose();
+            }
         }
         caret
     }
