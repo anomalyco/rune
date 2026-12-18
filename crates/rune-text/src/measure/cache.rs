@@ -15,6 +15,7 @@ use rune_core::fx::{FxHashMap, FxHasher};
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
 use crate::layout::cache::{CacheLease, hashbrown_map_bytes};
+use crate::layout::hash::KeyHasher;
 use crate::{RichLayoutOptions, TextSystem};
 
 const MAX_ENTRIES: usize = 1024;
@@ -59,7 +60,7 @@ enum OpticalSizeKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct StyleKey {
+pub(super) struct StyleKey {
     size_bits: u32,
     weight_bits: u32,
     family: Family,
@@ -113,10 +114,14 @@ struct MeasureKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MeasureScope {
+pub(super) enum MeasureScope {
     Shared {
         shared_ptr: usize,
         mutation_epoch: u64,
+        collection_epoch: u64,
+        aliases_len: usize,
+        files_len: usize,
+        lazy_pua_materialized: u64,
         config_hash: u64,
         pretty_wrap: bool,
     },
@@ -127,6 +132,93 @@ enum MeasureScope {
     },
 }
 
+impl MeasureScope {
+    /// Packs this scope into two 64-bit lanes using full 64-bit `KeyHasher` mixing on every
+    /// target (including 32-bit `wasm32`), with bit 63 of the first lane separating `Shared` (`0`)
+    /// from `Local` (`1`).
+    #[inline]
+    pub(super) fn stamp(self) -> (u64, u64) {
+        const SHARED_LO: u64 = 0x243f_6a88_85a3_08d3;
+        const SHARED_HI: u64 = 0x1319_8a2e_0370_7344;
+        const LOCAL_LO: u64 = 0xa409_3822_299f_31d0;
+        const LOCAL_HI: u64 = 0x082e_fa98_ec4e_6c89;
+        #[inline]
+        fn mix(seed: u64, words: &[u64]) -> u64 {
+            let mut h = KeyHasher::from_state(seed);
+            for &word in words {
+                h.write_u64(word);
+            }
+            h.finish()
+        }
+        match self {
+            Self::Shared {
+                shared_ptr,
+                mutation_epoch,
+                collection_epoch,
+                aliases_len,
+                files_len,
+                lazy_pua_materialized,
+                config_hash,
+                pretty_wrap,
+            } => {
+                let ptr = shared_ptr as u64;
+                let aliases = aliases_len as u64;
+                let files = files_len as u64;
+                let flags = u64::from(pretty_wrap);
+                let lo = mix(
+                    SHARED_LO,
+                    &[
+                        ptr,
+                        mutation_epoch,
+                        collection_epoch,
+                        aliases,
+                        files,
+                        lazy_pua_materialized,
+                        config_hash,
+                        flags,
+                    ],
+                ) & !(1u64 << 63);
+                let hi = mix(
+                    SHARED_HI,
+                    &[
+                        flags,
+                        config_hash,
+                        lazy_pua_materialized,
+                        files,
+                        aliases,
+                        collection_epoch,
+                        mutation_epoch,
+                        ptr,
+                    ],
+                );
+                (lo, hi)
+            }
+            Self::Local {
+                instance_id,
+                text_epoch,
+                pretty_wrap,
+            } => {
+                let flags = u64::from(pretty_wrap);
+                let lo = mix(LOCAL_LO, &[instance_id, text_epoch, flags]) | (1u64 << 63);
+                let hi = mix(LOCAL_HI, &[flags, text_epoch, instance_id]);
+                (lo, hi)
+            }
+        }
+    }
+}
+
+/// Cached `TextSystem::measure_config_hash` tagged with `invalidation_epoch` plus the three
+/// hashed inputs that can change without bumping it (`lazy_pua_reg_epoch` when no fallback is
+/// unresolved, process-wide `allows_system_fonts`, and `has_embedded_inter` in `swap_faces`).
+#[derive(Clone, Copy)]
+pub(crate) struct CachedMeasureConfig {
+    invalidation_epoch: u64,
+    lazy_pua_reg_epoch: u64,
+    allows_system_fonts: bool,
+    has_embedded_inter: bool,
+    hash: u64,
+}
+
 impl TextSystem {
     /// Fingerprint of per-instance shaping configuration fields that can differ between sibling
     /// `TextSystem`s sharing the same `SharedCollectionState` (families, emoji family, script
@@ -134,7 +226,36 @@ impl TextSystem {
     /// policy, and deferred PUA / on-demand epochs).
     #[inline]
     pub(crate) fn measure_config_hash(&self) -> u64 {
-        let mut h = FxHasher::default();
+        let invalidation_epoch = self.font_state.invalidation_epoch;
+        let lazy_pua_reg_epoch = self.font_state.lazy_pua_reg_epoch;
+        let allows_system_fonts = self.allows_system_fonts();
+        let has_embedded_inter = self.font_state.has_embedded_inter;
+        if let Some(cached) = self.measure_config.get()
+            && cached.invalidation_epoch == invalidation_epoch
+            && cached.lazy_pua_reg_epoch == lazy_pua_reg_epoch
+            && cached.allows_system_fonts == allows_system_fonts
+            && cached.has_embedded_inter == has_embedded_inter
+        {
+            return cached.hash;
+        }
+        self.compute_measure_config_hash(
+            invalidation_epoch,
+            lazy_pua_reg_epoch,
+            allows_system_fonts,
+            has_embedded_inter,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_measure_config_hash(
+        &self,
+        invalidation_epoch: u64,
+        lazy_pua_reg_epoch: u64,
+        allows_system_fonts: bool,
+        has_embedded_inter: bool,
+    ) -> u64 {
+        let mut h = KeyHasher::default();
         self.font_state.families.0.hash(&mut h);
         self.font_state.families.1.hash(&mut h);
         self.font_state.preferred_emoji.hash(&mut h);
@@ -142,19 +263,27 @@ impl TextSystem {
         self.font_state.family_features_hash.hash(&mut h);
         self.font_state.language.hash(&mut h);
         self.font_state.faces_taken.hash(&mut h);
-        self.font_state.has_embedded_inter.hash(&mut h);
-        self.allows_system_fonts().hash(&mut h);
-        self.font_state.lazy_pua_reg_epoch.hash(&mut h);
+        has_embedded_inter.hash(&mut h);
+        allows_system_fonts.hash(&mut h);
+        lazy_pua_reg_epoch.hash(&mut h);
         self.font_state.on_demand_reg_epoch.hash(&mut h);
         self.font_state.on_demand_fallback_epoch.hash(&mut h);
-        #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         self.font_state.platform_font_gen.hash(&mut h);
-        h.finish()
+        let hash = h.finish();
+        self.measure_config.set(Some(CachedMeasureConfig {
+            invalidation_epoch,
+            lazy_pua_reg_epoch,
+            allows_system_fonts,
+            has_embedded_inter,
+            hash,
+        }));
+        hash
     }
 }
 
 #[inline]
-fn scope_of(t: &TextSystem) -> MeasureScope {
+pub(super) fn scope_of(t: &TextSystem) -> MeasureScope {
     let pretty_wrap = crate::pretty_wrap();
     if !t.is_isolated()
         && !t.has_measurer()
@@ -164,6 +293,10 @@ fn scope_of(t: &TextSystem) -> MeasureScope {
         return MeasureScope::Shared {
             shared_ptr: Arc::as_ptr(shared).addr(),
             mutation_epoch: shared.mutation_epoch(),
+            collection_epoch: t.font_state.fonts.mutation_epoch(),
+            aliases_len: t.font_state.family_aliases.len(),
+            files_len: t.font_state.font_files.len(),
+            lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
             config_hash: t.measure_config_hash(),
             pretty_wrap,
         };
@@ -395,9 +528,15 @@ impl MeasureCache {
             return Some(last.out);
         }
         let out = self.entries.get(&hash).filter(|e| e.meta == meta && &*e.text == text)?.out;
+        let prev_cap = self.last.as_ref().map_or(0, |l| l.text.capacity());
         self.set_last(hash, text, meta, out);
-        self.enforce_budget(hash);
-        self.sync_gauge();
+        let next_cap = self.last.as_ref().map_or(0, |l| l.text.capacity());
+        if next_cap > prev_cap {
+            self.enforce_budget(hash);
+        }
+        if next_cap != prev_cap {
+            self.sync_gauge();
+        }
         Some(out)
     }
 

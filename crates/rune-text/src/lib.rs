@@ -199,6 +199,8 @@ pub struct TextSystem {
     pub(crate) instance_id: u64,
     /// Optional pluggable host text measurer (`None` on the default Parley path).
     measurer: Option<Rc<dyn TextMeasurer>>,
+    /// Memoized 64-bit fingerprint of per-instance shaping config (`measure::cache::measure_config_hash`).
+    pub(crate) measure_config: std::cell::Cell<Option<measure::cache::CachedMeasureConfig>>,
 }
 
 #[cfg(feature = "text-full")]
