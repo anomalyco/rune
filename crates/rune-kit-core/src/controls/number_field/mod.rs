@@ -15,7 +15,7 @@ use crate::controls::text_input::{field_shell, kit_rich_style};
 use crate::controls::time_field::field_look_setters;
 use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler, NumberFieldWiring};
 pub use crate::headless::{
-    CodecDraft, DecimalSymbols, FixedDecimalCodec, Int64Codec, NumberFieldCodec,
+    CodecDraft, DecimalSymbols, FixedDecimalCodec, FixedDecimalError, Int64Codec, NumberFieldCodec,
     NumberFieldScrubTextHandler, NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
 };
 use crate::{Kit, State, glyphs, headless};

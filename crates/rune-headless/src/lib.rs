@@ -263,6 +263,7 @@ pub use number_field::DraftEffect;
 pub use number_field::DraftEvent;
 pub use number_field::DraftState;
 pub use number_field::FixedDecimalCodec;
+pub use number_field::FixedDecimalError;
 pub use number_field::Int64Codec;
 pub use number_field::NumberField;
 pub use number_field::NumberFieldCodec;

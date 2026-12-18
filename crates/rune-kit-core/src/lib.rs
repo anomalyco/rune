@@ -156,6 +156,7 @@ pub use controls::link::LinkVariant;
 pub use controls::number_field::CodecDraft;
 pub use controls::number_field::DecimalSymbols;
 pub use controls::number_field::FixedDecimalCodec;
+pub use controls::number_field::FixedDecimalError;
 pub use controls::number_field::Int64Codec;
 pub use controls::number_field::NumberField;
 pub use controls::number_field::NumberFieldCodec;
