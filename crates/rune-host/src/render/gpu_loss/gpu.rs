@@ -23,7 +23,13 @@ impl Gpu {
         #[cfg(not(target_arch = "wasm32"))]
         let vendor = info.vendor;
         #[cfg(not(target_arch = "wasm32"))]
-        let whole_frames_reason = rune_gpu::present_policy::whole_frames_reason(&info);
+        let whole_frames_reason = {
+            #[cfg(target_os = "windows")]
+            let windows_build = crate::platform::win32::dark_mode::windows_build();
+            #[cfg(not(target_os = "windows"))]
+            let windows_build = None;
+            rune_gpu::present_policy::whole_frames_reason_for_build(&info, windows_build)
+        };
         let outline_gliding = rune_gpu::present_policy::outline_gliding_for_adapter(&info);
         crate::render::gpu_events::record_ready(draws_surfaces, backend);
         crate::render::ensure_host_services();
