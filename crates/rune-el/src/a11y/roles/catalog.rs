@@ -129,7 +129,7 @@ impl RoleSpec {
     RoleSpec::role("alert", Role::Alert).live(LiveRegion::Assertive),
     RoleSpec::role("mark", Role::Label),
     RoleSpec::role("switch", Role::Switch).control(),
-    RoleSpec::role("link", Role::Link).warn_nameless().pointer(),
+    RoleSpec::role("link", Role::Link).control(),
     RoleSpec::role("menuitem", Role::MenuItem).control(),
     RoleSpec::role("radio", Role::RadioButton).control(),
     RoleSpec::role("menu", Role::Menu).aria_container(),

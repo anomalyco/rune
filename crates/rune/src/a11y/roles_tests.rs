@@ -381,6 +381,7 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(web_control_role("slider"), Some("slider"));
     assert_eq!(web_control_role("spinbutton"), Some("spinbutton"));
     assert_eq!(web_control_role("scrollbar"), Some("scrollbar"));
+    assert_eq!(web_control_role("link"), Some("link"));
     assert_eq!(web_control_role("button"), None);
     assert_eq!(focus_role(Role::ScrollBar), "scrollbar");
     assert_eq!(default_live("status"), Some(LiveRegion::Polite));

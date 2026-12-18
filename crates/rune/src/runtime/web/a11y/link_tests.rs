@@ -622,3 +622,36 @@ fn keyed_descendants_of_pruned_containers_do_not_disambiguate_visible_anchors() 
     assert_eq!(focus_ct(&rt, &mut mirror), "solo");
     assert_eq!(focus_ct(&rt, &mut A11yMirror::default()), "solo");
 }
+
+#[test]
+fn hrefless_link_preserves_link_role_in_web_mirror() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        crate::col()
+            .size(320.0, 120.0)
+            .child(
+                crate::el()
+                    .key("action-link")
+                    .role("link")
+                    .label("Help & feedback")
+                    .size(120.0, 24.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                crate::el()
+                    .key("url-link")
+                    .role("link")
+                    .label("Docs")
+                    .href("https://example.com")
+                    .size(80.0, 24.0),
+            )
+    }
+    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::default());
+    rt.frame(0.0);
+    let items = rt.web_a11y_items();
+    let action = items.iter().find(|i| i.path.ends_with("action-link")).expect("action-link");
+    assert_eq!(action.kind, "button");
+    assert_eq!(action.role, Some("link"));
+    let url = items.iter().find(|i| i.path.ends_with("url-link")).expect("url-link");
+    assert_eq!(url.kind, "link");
+    assert_eq!(url.href.as_deref(), Some("https://example.com"));
+}
