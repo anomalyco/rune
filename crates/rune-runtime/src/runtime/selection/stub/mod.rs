@@ -481,10 +481,14 @@ macro_rules! stub_voids {
 }
 
 #[doc(hidden)] pub mod field_lines_lazy {
-    use std::rc::Rc;
+    use std::rc::{Rc, Weak};
     use super::field_lines::{FieldLine, FieldLinesStamp};
+    #[derive(Clone, Default)] #[doc(hidden)] pub struct WeakParagraphLayout(pub(crate) Weak<crate::text::ParagraphLayout>);
+    impl WeakParagraphLayout { #[doc(hidden)] pub fn into_inner(self) -> Weak<crate::text::ParagraphLayout> { self.0 } }
+    impl std::fmt::Debug for WeakParagraphLayout { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Weak") } }
+    impl PartialEq for WeakParagraphLayout { fn eq(&self, _: &Self) -> bool { true } }
     #[derive(Clone)] #[doc(hidden)] pub struct FocusedFieldLinesSource {
-        #[doc(hidden)] pub stamp: FieldLinesStamp, #[doc(hidden)] pub layout: Rc<crate::text::ParagraphLayout>,
+        #[doc(hidden)] pub stamp: FieldLinesStamp, #[doc(hidden)] pub layout: Weak<crate::text::ParagraphLayout>,
         #[doc(hidden)] pub content: Rc<str>, #[doc(hidden)] pub origin: [f32; 2],
         #[doc(hidden)] pub scale: f32, #[doc(hidden)] pub drawn_scale: f32,
         #[doc(hidden)] pub zoom: f32, #[doc(hidden)] pub line_px: f32,
@@ -492,7 +496,7 @@ macro_rules! stub_voids {
     impl std::fmt::Debug for FocusedFieldLinesSource { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("FocusedFieldLinesSource") } }
     impl PartialEq for FocusedFieldLinesSource { fn eq(&self, _: &Self) -> bool { true } }
     #[derive(Clone, Debug, PartialEq)] #[doc(hidden)] pub enum FocusedFieldLinesOrLazy {
-        None, Reused(FieldLinesStamp), Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> }, Lazy(FocusedFieldLinesSource),
+        None, Reused { stamp: FieldLinesStamp, layout: Option<WeakParagraphLayout> }, Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> }, Lazy(FocusedFieldLinesSource),
     }
 }
 #[doc(hidden)] pub mod field_lines {
@@ -511,6 +515,7 @@ macro_rules! stub_voids {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[doc(hidden)] pub struct FieldLinesStamp(());
+    impl FieldLinesStamp { #[doc(hidden)] #[inline] pub fn matches_layout(self, _: &crate::text::ParagraphLayout) -> bool { false } }
 
     #[derive(Clone, Debug, PartialEq)]
     #[doc(hidden)] pub enum FocusedFieldLines {

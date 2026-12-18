@@ -36,7 +36,8 @@ pub use crate::runtime::semantic::hooks::Line;
             let (TextFlow::Paragraphs(pl), Some(ascii)) = (layout, waiting) else { break };
             let mut ok = true;
             let handled = pl.for_each_waiting_a11y_line_with_advances(&p, |ls, le, pos, sw, col, tc, ms, ts, advs| {
-                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, advs, content, s, origin, &mut out);
+                let has_prior = !out.is_empty();
+                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, advs, has_prior, content, s, origin, &mut out);
                 ok
             });
             if !handled {
@@ -51,7 +52,8 @@ pub use crate::runtime::semantic::hooks::Line;
                     let (ls, le, pos) = (at, at + words.len(), [x, y_acc.round() as f32]);
                     at += raw.len() + 1;
                     y_acc += f64::from(ascii.height);
-                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, shaped.as_ref().map(|v| &*v.0), content, s, origin, &mut out) { ok = false; break; }
+                    let has_prior = !out.is_empty();
+                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, shaped.as_ref().map(|v| &*v.0), has_prior, content, s, origin, &mut out) { ok = false; break; }
                 }
             }
             if !ok { break; }
@@ -91,7 +93,7 @@ pub use crate::runtime::semantic::hooks::Line;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_waiting_ascii_line(
     words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
-    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, shaped_advs: Option<&[f32]>,
+    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, shaped_advs: Option<&[f32]>, has_prior_output: bool,
     content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
 ) -> bool {
     let n = words.len();
@@ -131,7 +133,7 @@ pub(super) fn push_waiting_ascii_line(
         true
     }) { return false; }
     let mut word_starts = if is_ascii_line { rune_text::segmenter::non_complex_word_starts(words, n) } else { rune_text::segmenter::word_starts_for_lengths(words, &lengths) };
-    if !out.is_empty() && words.chars().next().is_some_and(|c| !c.is_whitespace()) && word_starts.first() != Some(&0) {
+    if has_prior_output && words.chars().next().is_some_and(|c| !c.is_whitespace()) && word_starts.first() != Some(&0) {
         word_starts.insert(0, 0);
     }
     let br = if soft_wrap { 0 } else if content.as_bytes().get(line_end..line_end + 2) == Some(b"\r\n") { 2 } else { usize::from(content.as_bytes().get(line_end) == Some(&b'\n')) };

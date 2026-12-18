@@ -584,7 +584,8 @@ pub struct PacedTurn {
     #[doc(hidden)] pub with_accessible_name_lookup: fn(SemanticView<'_>, &mut dyn FnMut(&dyn Fn(usize) -> Option<String>)),
     #[doc(hidden)] pub inline_link_accessible_name: fn(&crate::el::TextSpec, Option<&crate::el::InputSpec>, &crate::text::Link) -> Option<String>,
     #[doc(hidden)] pub text_lines: fn(crate::text::TextFlow<'_>, &str, &[crate::text::PillChip], f32, [f32; 2]) -> Vec<Line>,
-    #[doc(hidden)] pub text_piece_lines: fn(&crate::text::ParagraphLayout, crate::text::Piece<'_>, &str, f32, [f32; 2], Option<std::ops::Range<usize>>) -> (Vec<Line>, bool),
+    #[doc(hidden)] pub text_piece_lines: fn(&crate::text::ParagraphLayout, crate::text::Piece<'_>, &str, f32, [f32; 2], Option<std::ops::Range<usize>>, bool) -> (Vec<Line>, bool),
+    #[doc(hidden)] pub has_text_piece_lines: bool,
     #[doc(hidden)] pub text_geometry_lines: fn(&[crate::el::TextGeometryLine], &str, [f32; 2], f32) -> Vec<Line>,
     #[doc(hidden)] pub resolve_target_node_id: fn(A11yNodeId) -> Option<NodeId>,
     #[doc(hidden)] pub covered_step: fn(&mut covered::State, covered::Event) -> Effects<covered::Effect>,
@@ -669,7 +670,8 @@ pub const DEFAULT_A11Y: A11yHooks = A11yHooks {
     with_accessible_name_lookup: noop_with_accessible_name_lookup,
     inline_link_accessible_name: |_, _, _| None,
     text_lines: |_, _, _, _, _| Vec::new(),
-    text_piece_lines: |_, _, _, _, _, _| (Vec::new(), false),
+    text_piece_lines: |_, _, _, _, _, _, _| (Vec::new(), false),
+    has_text_piece_lines: false,
     text_geometry_lines: |_, _, _, _| Vec::new(),
     resolve_target_node_id: |_| None,
     covered_step: noop_covered_step,
@@ -740,7 +742,8 @@ fn init_a11y_hooks_cold() -> &'static A11yHooks {
 #[inline] #[doc(hidden)] pub fn action(host: &mut SemanticHost<'_>, request: &ActionRequest) -> bool { (a11y().action)(host, request) }
 #[inline] #[doc(hidden)] pub fn inline_link_accessible_name(spec: &crate::el::TextSpec, input: Option<&crate::el::InputSpec>, link: &crate::text::Link) -> Option<String> { (a11y().inline_link_accessible_name)(spec, input, link) }
 #[inline] #[doc(hidden)] pub fn text_lines(layout: crate::text::TextFlow<'_>, content: &str, pills: &[crate::text::PillChip], s: f32, origin: [f32; 2]) -> Vec<Line> { (a11y().text_lines)(layout, content, pills, s, origin) }
-#[inline] #[doc(hidden)] pub fn text_piece_lines(pl: &crate::text::ParagraphLayout, p: crate::text::Piece<'_>, content: &str, s: f32, origin: [f32; 2], row_range: Option<std::ops::Range<usize>>) -> (Vec<Line>, bool) { (a11y().text_piece_lines)(pl, p, content, s, origin, row_range) }
+#[inline] #[doc(hidden)] pub fn text_piece_lines(pl: &crate::text::ParagraphLayout, p: crate::text::Piece<'_>, content: &str, s: f32, origin: [f32; 2], row_range: Option<std::ops::Range<usize>>, has_prior_output: bool) -> (Vec<Line>, bool) { (a11y().text_piece_lines)(pl, p, content, s, origin, row_range, has_prior_output) }
+#[inline] #[doc(hidden)] pub fn supports_text_piece_lines() -> bool { a11y().has_text_piece_lines }
 #[inline] #[doc(hidden)] pub fn text_geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, origin: [f32; 2], z: f32) -> Vec<Line> { (a11y().text_geometry_lines)(g, content, origin, z) }
 #[inline] #[doc(hidden)] pub fn resolve_target_node_id(ak_id: A11yNodeId) -> Option<NodeId> { (a11y().resolve_target_node_id)(ak_id) }
 #[inline] #[doc(hidden)] pub fn covered_step(state: &mut covered::State, event: covered::Event) -> Effects<covered::Effect> { (a11y().covered_step)(state, event) }

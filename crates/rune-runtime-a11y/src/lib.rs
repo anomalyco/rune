@@ -279,6 +279,7 @@ mod a11y_bootstrap {
             inline_link_accessible_name: crate::a11y::node::inline_link_accessible_name,
             text_lines: crate::a11y::text::runs::lines,
             text_piece_lines: crate::a11y::text::runs::slice::plain_piece_lines,
+            has_text_piece_lines: crate::a11y::text::runs::slice::HAS_TEXT_PIECE_LINES,
             text_geometry_lines: crate::a11y::text::runs::geometry_lines,
             resolve_target_node_id: resolve_target_node_id_impl,
             covered_step: covered::step,

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::edit::ImeText;
 use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
-use crate::runtime::selection::field_lines_lazy::FocusedFieldLinesOrLazy;
+use crate::runtime::selection::field_lines_lazy::{FocusedFieldLinesOrLazy, WeakParagraphLayout};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
 
 use super::doc::{DocKind, TextDoc};
@@ -50,7 +50,7 @@ pub(crate) struct SessionSnapshot {
     lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
     /// Set to `Some((prev.id, stamp))` when `sample_runtime_for` verified `prev`'s lines and exact
     /// display bytes are still equal so `SessionManager::sync` retains `cur.lines` in place.
-    lines_reused_from: Option<(SessionId, FieldLinesStamp)>,
+    lines_reused_from: Option<(SessionId, FieldLinesStamp, Option<WeakParagraphLayout>)>,
     pub(crate) field_tap: bool,
 }
 
@@ -187,9 +187,20 @@ impl ActiveSession {
         self.lines_lazy.as_ref().map_or(self.lines.as_ptr() as usize, LazyFieldLines::identity_ptr)
     }
 
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn needs_layout_rebind(&self) -> bool {
+        self.lines_lazy.as_ref().is_some_and(LazyFieldLines::needs_layout_rebind)
+    }
+
     #[cfg(test)]
     pub(crate) fn materialized_line_count(&self) -> usize {
         self.lines_lazy.as_ref().map_or(self.lines.len(), LazyFieldLines::materialized_line_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slice_count(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(0, LazyFieldLines::cached_slice_count)
     }
 
     #[cfg(test)]
@@ -283,7 +294,8 @@ pub(crate) fn sample_runtime_for(
             let plain_active = !secure && traits.is_some_and(|t| !t.secure_text_entry);
             let prev_reuse = previous.filter(|_| plain_active).and_then(|prev| {
                 if prev.target == target && !prev.traits.secure_text_entry {
-                    prev.reuse_ref().map(|(stamp, bytes)| (prev.id, stamp, bytes))
+                    let is_lazy = prev.lines_lazy.is_some();
+                    prev.reuse_ref().map(|(stamp, bytes)| (prev.id, stamp, bytes, is_lazy))
                 } else {
                     None
                 }
@@ -291,10 +303,10 @@ pub(crate) fn sample_runtime_for(
             let (lines, lines_lazy, lines_reuse, lines_reused_from) = if !plain_active {
                 (Vec::new(), None, None, None)
             } else {
-                match rt.focused_field_lines_with_reuse_or_lazy(prev_reuse.map(|(_, s, b)| (s, b))) {
+                match rt.focused_field_lines_with_reuse_or_lazy(prev_reuse.map(|(_, s, b, l)| (s, b, l))) {
                     FocusedFieldLinesOrLazy::None => (Vec::new(), None, None, None),
-                    FocusedFieldLinesOrLazy::Reused(stamp) => {
-                        (Vec::new(), None, None, prev_reuse.map(|(id, _, _)| (id, stamp)))
+                    FocusedFieldLinesOrLazy::Reused { stamp, layout } => {
+                        (Vec::new(), None, None, prev_reuse.map(|(id, _, _, _)| (id, stamp, layout)))
                     }
                     FocusedFieldLinesOrLazy::Fresh { lines, reuse } => (lines, None, reuse, None),
                     FocusedFieldLinesOrLazy::Lazy(src) => (Vec::new(), Some(LazyFieldLines::new(src)), None, None),
@@ -356,9 +368,31 @@ impl SessionManager {
 
     /// Returns the active session only if its id matches `id` (rejecting retired responders).
     #[inline]
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) fn active_for(&self, id: SessionId) -> Option<&ActiveSession> {
         self.active.as_ref().filter(|s| s.id == id)
+    }
+
+    /// Detaches any weak layout handle held by the active lazy session so `Rc::weak_count` stays
+    /// zero across a runtime frame step (allowing in-place fill and eviction).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn detach_layout_refs(&self) {
+        if let Some(lazy) = self.active.as_ref().and_then(|s| s.lines_lazy.as_ref()) {
+            lazy.detach_layout();
+        }
+    }
+
+    /// Re-attaches the active lazy session's weak layout handle from `rt` when stamp and exact
+    /// display bytes still match (used when a query runs after a skipped frame).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn rebind_active_from(&self, id: SessionId, rt: &RuntimeCore) {
+        if let Some(lazy) = self.active_for(id).and_then(|s| s.lines_lazy.as_ref())
+            && lazy.needs_layout_rebind()
+            && let Some(weak) = rt.focused_field_lines_weak_for(lazy.stamp(), lazy.content_bytes())
+        {
+            lazy.rebind_layout(weak);
+        }
     }
 
     /// Reconciles the session state machine against a post-frame [`SessionSnapshot`].
@@ -438,12 +472,14 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
-        if let Some((from_id, stamp)) = snapshot.lines_reused_from
+        if let Some((from_id, stamp, weak_pl)) = snapshot.lines_reused_from
             && from_id == cur.id
             && !next_traits.secure_text_entry
             && cur.reuse_ref().is_some_and(|(cur_stamp, _)| cur_stamp == stamp)
         {
-            // Verified geometry and exact display bytes matched: retain `cur.lines` / `cur.lines_lazy`.
+            if let (Some(lazy), Some(w)) = (&cur.lines_lazy, weak_pl) {
+                lazy.rebind_layout(w.into_inner());
+            }
         } else {
             cur.lines = snapshot.lines;
             if next_traits.secure_text_entry || snapshot.lines_reused_from.is_some() {

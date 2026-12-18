@@ -660,7 +660,7 @@ unsafe fn run_event(
                     if !nv_events.is_empty() {
                         let _ = inner.app.apply_native_view_focus_events(nv_events);
                     }
-                    if let Some(frame) = inner.app.frame_at(paced.target) {
+                    inner.text_sessions.detach_layout_refs(); if let Some(frame) = inner.app.frame_at(paced.target) {
                         inner.state.option_as_alt = frame.ime_option_as_alt;
                         let frame_done_at = crate::time::now();
                         wake_deadline = frame

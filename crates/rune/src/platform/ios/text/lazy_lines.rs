@@ -1,10 +1,11 @@
 //! On-demand line-geometry resolver for large plain multiline iOS text sessions
 //! (`anomalyco/rune#9949`).
 //!
-//! Avoids materializing all `FieldLine`s on `sample_runtime_for` + `SessionManager::sync` after an
-//! edit, instead indexing layout pieces lazily on the first geometry query and building only the
-//! piece (or unwrapped waiting-run row slice) needed to answer that query via the same
-//! `runs::slice::plain_piece_lines` and `field_line_from_run` helpers as `focused_field_lines`.
+//! Stores a non-owning [`Weak<ParagraphLayout>`] so `Rc::strong_count` is never elevated (keeping
+//! in-place splice enabled in `rune-text`). Callers stepping the runtime detach the weak handle
+//! via [`LazyFieldLines::detach_layout`] before `frame_at` (so `Rc::weak_count == 0` for in-place
+//! fill and eviction) and rebind it on `Reused` or on the next query. Every query upgrades and
+//! verifies `FieldLinesStamp::matches_layout`, dropping the temporary `Rc` before returning.
 
 #![forbid(unsafe_code)]
 
@@ -12,12 +13,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
-#[cfg(test)]
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp, field_line_from_run};
 use crate::runtime::selection::field_lines_lazy::FocusedFieldLinesSource;
-use crate::text::{AsciiLine, TextFlow};
+use crate::text::{AsciiLine, ParagraphLayout, TextFlow};
 
 use super::doc::TextDoc;
 use super::geometry::{self, SelectionRect};
@@ -45,20 +45,47 @@ struct LazyCache {
     slices: VecDeque<(SliceKey, Vec<FieldLine>)>,
 }
 
-/// Lazily resolved line geometry backed by an immutable [`FocusedFieldLinesSource`].
-///
-/// Dropped immediately when the owning `ActiveSession` blurs, switches focus, becomes secure, is
-/// closed, or receives a newer layout snapshot.
+/// Lazily resolved line geometry backed by a non-owning [`Weak<ParagraphLayout>`] and an exact
+/// shared `Rc<str>` copy of the display bytes (also used for unchanged-frame reuse verification).
 pub(crate) struct LazyFieldLines {
-    src: FocusedFieldLinesSource,
+    stamp: FieldLinesStamp,
+    layout: RefCell<Weak<ParagraphLayout>>,
+    #[cfg(test)]
+    layout_ptr: usize,
+    content: Rc<str>,
+    origin: [f32; 2],
+    scale: f32,
+    drawn_scale: f32,
+    zoom: f32,
+    line_px: f32,
     cache: RefCell<LazyCache>,
     built_lines: Cell<usize>,
+}
+
+impl Clone for LazyFieldLines {
+    fn clone(&self) -> Self {
+        Self {
+            stamp: self.stamp,
+            layout: RefCell::new(self.layout.borrow().clone()),
+            #[cfg(test)]
+            layout_ptr: self.layout_ptr,
+            content: Rc::clone(&self.content),
+            origin: self.origin,
+            scale: self.scale,
+            drawn_scale: self.drawn_scale,
+            zoom: self.zoom,
+            line_px: self.line_px,
+            cache: RefCell::new(LazyCache::default()),
+            built_lines: Cell::new(0),
+        }
+    }
 }
 
 impl fmt::Debug for LazyFieldLines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LazyFieldLines")
-            .field("src", &self.src)
+            .field("stamp", &self.stamp)
+            .field("content_len", &self.content.len())
             .field("built_lines", &self.built_lines.get())
             .finish()
     }
@@ -66,17 +93,14 @@ impl fmt::Debug for LazyFieldLines {
 
 impl PartialEq for LazyFieldLines {
     fn eq(&self, other: &Self) -> bool {
-        self.src == other.src
-    }
-}
-
-impl Clone for LazyFieldLines {
-    fn clone(&self) -> Self {
-        Self {
-            src: self.src.clone(),
-            cache: RefCell::new(LazyCache::default()),
-            built_lines: Cell::new(0),
-        }
+        self.stamp == other.stamp
+            && self.layout.borrow().ptr_eq(&other.layout.borrow())
+            && Rc::ptr_eq(&self.content, &other.content)
+            && self.origin.map(f32::to_bits) == other.origin.map(f32::to_bits)
+            && self.scale.to_bits() == other.scale.to_bits()
+            && self.drawn_scale.to_bits() == other.drawn_scale.to_bits()
+            && self.zoom.to_bits() == other.zoom.to_bits()
+            && self.line_px.to_bits() == other.line_px.to_bits()
     }
 }
 
@@ -135,22 +159,58 @@ fn row_range_for_y(
 
 impl LazyFieldLines {
     pub(crate) fn new(src: FocusedFieldLinesSource) -> Self {
-        Self { src, cache: RefCell::new(LazyCache::default()), built_lines: Cell::new(0) }
+        #[cfg(test)]
+        let layout_ptr = src.layout.as_ptr() as usize;
+        Self {
+            stamp: src.stamp,
+            layout: RefCell::new(src.layout),
+            #[cfg(test)]
+            layout_ptr,
+            content: src.content,
+            origin: src.origin,
+            scale: src.scale,
+            drawn_scale: src.drawn_scale,
+            zoom: src.zoom,
+            line_px: src.line_px,
+            cache: RefCell::new(LazyCache::default()),
+            built_lines: Cell::new(0),
+        }
     }
 
     #[inline]
     pub(crate) fn stamp(&self) -> FieldLinesStamp {
-        self.src.stamp
+        self.stamp
     }
 
     #[inline]
     pub(crate) fn content_bytes(&self) -> &[u8] {
-        self.src.content.as_bytes()
+        self.content.as_bytes()
+    }
+
+    /// Drops the weak layout handle (leaving the cached index/slices intact) so `Rc::weak_count`
+    /// returns to zero across a runtime frame step.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn detach_layout(&self) {
+        *self.layout.borrow_mut() = Weak::new();
+    }
+
+    /// Re-attaches a verified weak layout handle after an unchanged frame step.
+    #[inline]
+    pub(crate) fn rebind_layout(&self, weak: Weak<ParagraphLayout>) {
+        *self.layout.borrow_mut() = weak;
+    }
+
+    /// Returns `true` when the weak layout handle is detached or its layout has been dropped.
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn needs_layout_rebind(&self) -> bool {
+        self.layout.borrow().strong_count() == 0
     }
 
     #[cfg(test)]
     pub(crate) fn identity_ptr(&self) -> usize {
-        Rc::as_ptr(&self.src.layout) as usize
+        self.layout_ptr
     }
 
     #[cfg(test)]
@@ -158,53 +218,78 @@ impl LazyFieldLines {
         self.built_lines.get()
     }
 
-    #[inline]
-    fn eff_scale(&self) -> f32 {
-        self.src.scale / self.src.drawn_scale
+    #[cfg(test)]
+    pub(crate) fn cached_slice_count(&self) -> usize {
+        self.cache.borrow().slices.len()
     }
 
-    fn build_piece_uncached(&self, piece_idx: usize, rr: Option<Range<usize>>) -> (Vec<FieldLine>, bool) {
-        let pl = &self.src.layout;
+    #[inline]
+    fn eff_scale(&self) -> f32 {
+        self.scale / self.drawn_scale
+    }
+
+    #[inline]
+    fn upgrade_verified(&self) -> Option<Rc<ParagraphLayout>> {
+        let pl = self.layout.borrow().upgrade()?;
+        self.stamp.matches_layout(&pl).then_some(pl)
+    }
+
+    fn build_piece_uncached(
+        &self,
+        pl: &ParagraphLayout,
+        piece_idx: usize,
+        rr: Option<Range<usize>>,
+    ) -> (Vec<FieldLine>, bool) {
         let p = pl.piece_of(piece_idx);
         let (runs, ok) = crate::runtime::semantic::hooks::text_piece_lines(
             pl,
             p,
-            &self.src.content,
+            &self.content,
             self.eff_scale(),
-            self.src.origin,
+            self.origin,
             rr,
+            piece_idx > 0,
         );
-        let zoom = self.src.zoom;
+        let zoom = self.zoom;
         let out: Vec<FieldLine> = runs.into_iter().map(|r| field_line_from_run(r, zoom)).collect();
         self.built_lines.set(self.built_lines.get().saturating_add(out.len()));
         (out, ok)
     }
 
-    fn append_piece(&self, piece_idx: usize, rr: Option<Range<usize>>, dst: &mut Vec<FieldLine>) {
+    fn append_piece(
+        &self,
+        pl: &ParagraphLayout,
+        piece_idx: usize,
+        rr: Option<Range<usize>>,
+        dst: &mut Vec<FieldLine>,
+    ) {
         let key: SliceKey = (piece_idx, rr.as_ref().map(|r| (r.start, r.end)));
-        if let Some(cached) = self.cache.borrow().slices.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()) {
+        if let Some(cached) =
+            self.cache.borrow().slices.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+        {
             dst.extend(cached);
             return;
         }
-        let (built, _ok) = self.build_piece_uncached(piece_idx, rr);
+        let (built, ok) = self.build_piece_uncached(pl, piece_idx, rr);
         dst.extend(built.iter().cloned());
-        let mut cache = self.cache.borrow_mut();
-        if cache.slices.len() >= MAX_CACHED_SLICES {
-            cache.slices.pop_front();
+        if ok {
+            let mut cache = self.cache.borrow_mut();
+            if cache.slices.len() >= MAX_CACHED_SLICES {
+                cache.slices.pop_front();
+            }
+            cache.slices.push_back((key, built));
         }
-        cache.slices.push_back((key, built));
     }
 
-    fn ensure_index(&self) {
+    fn ensure_index(&self, pl: &ParagraphLayout) {
         if self.cache.borrow().index.is_some() {
             return;
         }
-        let pl = &self.src.layout;
-        let content: &str = &self.src.content;
+        let content: &str = &self.content;
         let cb = content.as_bytes();
         let s_eff = self.eff_scale();
-        let oy = self.src.origin[1];
-        let zoom = self.src.zoom;
+        let oy = self.origin[1];
+        let zoom = self.zoom;
         let to_win_y = |py_px: f32| (oy + py_px / s_eff) * zoom;
         let waiting_ascii = pl.waiting_ascii();
         let mut spans = Vec::with_capacity(pl.paragraphs.len());
@@ -269,7 +354,7 @@ impl LazyFieldLines {
             let last_nonempty = if let Some(&last) = spans.last() {
                 let rr = (!last.shaped && !last.fixed_wrap)
                     .then(|| last.lines.saturating_sub(1) as usize..last.lines as usize);
-                let (fls, _) = self.build_piece_uncached(last.index, rr);
+                let (fls, _) = self.build_piece_uncached(pl, last.index, rr);
                 fls.last().is_none_or(|l| !l.range.is_empty())
             } else {
                 true
@@ -277,12 +362,12 @@ impl LazyFieldLines {
             if last_nonempty {
                 let end = content.len();
                 let bb = TextFlow::Paragraphs(pl).caret(end, crate::text::Affinity::Downstream, 0.0);
-                let x = (self.src.origin[0] + (bb.x0 / self.src.scale) * self.src.drawn_scale) * zoom;
-                let y = (oy + (bb.y0 / self.src.scale) * self.src.drawn_scale) * zoom;
+                let x = (self.origin[0] + (bb.x0 / self.scale) * self.drawn_scale) * zoom;
+                let y = (oy + (bb.y0 / self.scale) * self.drawn_scale) * zoom;
                 let h = if bb.y1 > bb.y0 {
-                    ((bb.y1 - bb.y0) / self.src.scale) * self.src.drawn_scale * zoom
+                    ((bb.y1 - bb.y0) / self.scale) * self.drawn_scale * zoom
                 } else {
-                    self.src.line_px * self.src.drawn_scale * zoom
+                    self.line_px * self.drawn_scale * zoom
                 };
                 Some(FieldLine {
                     range: end..end,
@@ -304,11 +389,11 @@ impl LazyFieldLines {
     }
 
     fn row_slice_for_span(&self, sp: PieceSpan, a: usize, b: usize) -> Option<Range<usize>> {
-        (!sp.shaped && !sp.fixed_wrap).then(|| row_range_for_bytes(self.src.content.as_bytes(), sp, a, b))
+        (!sp.shaped && !sp.fixed_wrap).then(|| row_range_for_bytes(self.content.as_bytes(), sp, a, b))
     }
 
-    fn candidates_for_y(&self, py: f32) -> Vec<FieldLine> {
-        self.ensure_index();
+    fn candidates_for_y(&self, pl: &ParagraphLayout, py: f32) -> Vec<FieldLine> {
+        self.ensure_index(pl);
         let (span_slice, trailing) = {
             let guard = self.cache.borrow();
             let Some((spans, trailing)) = guard.index.as_ref() else {
@@ -337,7 +422,7 @@ impl LazyFieldLines {
                 let tdy = if py < ty0 { ty0 - py } else if py > ty1 { py - ty1 } else { 0.0 };
                 best_dy = best_dy.min(tdy);
             }
-            let pad = 2.0 * self.src.zoom.abs().max(1.0);
+            let pad = 2.0 * self.zoom.abs().max(1.0);
             while lo > 0 && span_dy(&spans[lo - 1]) <= best_dy + pad {
                 lo -= 1;
                 best_dy = best_dy.min(span_dy(&spans[lo]));
@@ -350,16 +435,16 @@ impl LazyFieldLines {
             (spans[lo..hi].to_vec(), if include_trailing { trailing.clone() } else { None })
         };
 
-        let ascii = self.src.layout.waiting_ascii();
+        let ascii = pl.waiting_ascii();
         let s_eff = self.eff_scale();
         let mut out = Vec::with_capacity(8);
         for sp in span_slice {
             let rr = if !sp.shaped && !sp.fixed_wrap {
-                ascii.map(|a| row_range_for_y(a, sp, py, self.src.origin[1], s_eff, self.src.zoom))
+                ascii.map(|a| row_range_for_y(a, sp, py, self.origin[1], s_eff, self.zoom))
             } else {
                 None
             };
-            self.append_piece(sp.index, rr, &mut out);
+            self.append_piece(pl, sp.index, rr, &mut out);
         }
         if let Some(tr) = trailing {
             out.push(tr);
@@ -371,7 +456,10 @@ impl LazyFieldLines {
         let Some(target) = doc.field_byte(pos_u16) else {
             return geometry::sanitize_caret_rect(fallback);
         };
-        self.ensure_index();
+        let Some(pl) = self.upgrade_verified() else {
+            return geometry::sanitize_caret_rect(fallback);
+        };
+        self.ensure_index(&pl);
         let (prev_sp, cur_sp, trailing) = {
             let guard = self.cache.borrow();
             let Some((spans, trailing)) = guard.index.as_ref() else {
@@ -380,18 +468,18 @@ impl LazyFieldLines {
             let idx = spans.partition_point(|sp| sp.end <= target);
             let prev = (idx > 0 && (idx == spans.len() || spans[idx - 1].end == target)).then(|| spans[idx - 1]);
             let cur = spans.get(idx).copied();
-            let tr = (idx >= spans.len() || target >= self.src.content.len()).then(|| trailing.clone()).flatten();
+            let tr = (idx >= spans.len() || target >= self.content.len()).then(|| trailing.clone()).flatten();
             (prev, cur, tr)
         };
         let mut out = Vec::with_capacity(3);
         if let Some(sp) = prev_sp {
             let rr = (!sp.shaped && !sp.fixed_wrap)
                 .then(|| sp.lines.saturating_sub(1) as usize..sp.lines as usize);
-            self.append_piece(sp.index, rr, &mut out);
+            self.append_piece(&pl, sp.index, rr, &mut out);
         }
         if let Some(sp) = cur_sp {
             let rr = self.row_slice_for_span(sp, target, target);
-            self.append_piece(sp.index, rr, &mut out);
+            self.append_piece(&pl, sp.index, rr, &mut out);
         }
         if let Some(tr) = trailing {
             out.push(tr);
@@ -410,7 +498,10 @@ impl LazyFieldLines {
         if a >= b {
             return Vec::new();
         }
-        self.ensure_index();
+        let Some(pl) = self.upgrade_verified() else {
+            return Vec::new();
+        };
+        self.ensure_index(&pl);
         let chosen: Vec<PieceSpan> = {
             let guard = self.cache.borrow();
             let Some((spans, _)) = guard.index.as_ref() else {
@@ -424,7 +515,7 @@ impl LazyFieldLines {
         let last_byte = b.saturating_sub(1);
         for sp in chosen {
             let rr = self.row_slice_for_span(sp, a.max(sp.start), last_byte.min(sp.raw_end));
-            self.append_piece(sp.index, rr, &mut out);
+            self.append_piece(&pl, sp.index, rr, &mut out);
         }
         geometry::selection_rects_for_range(doc, &out, start_u16, end_u16)
     }
@@ -442,8 +533,9 @@ impl LazyFieldLines {
         }
         if let (Some(a), Some(b)) = (doc.field_byte(s), doc.field_byte_ceil(e))
             && a < b
+            && let Some(pl) = self.upgrade_verified()
         {
-            self.ensure_index();
+            self.ensure_index(&pl);
             let first_sp = {
                 let guard = self.cache.borrow();
                 guard.index.as_ref().and_then(|(spans, _)| {
@@ -454,7 +546,7 @@ impl LazyFieldLines {
             if let Some(sp) = first_sp {
                 let mut out = Vec::with_capacity(2);
                 let rr = self.row_slice_for_span(sp, a, a);
-                self.append_piece(sp.index, rr, &mut out);
+                self.append_piece(&pl, sp.index, rr, &mut out);
                 let rects = geometry::selection_rects_for_range(doc, &out, start_u16, end_u16);
                 if let Some(first) = rects.first() {
                     return first.rect;
@@ -473,7 +565,10 @@ impl LazyFieldLines {
         if !point.0.is_finite() || !point.1.is_finite() {
             return geometry::closest_position_to_point(doc, &[], point, clamp_range);
         }
-        let candidates = self.candidates_for_y(point.1);
+        let Some(pl) = self.upgrade_verified() else {
+            return geometry::closest_position_to_point(doc, &[], point, clamp_range);
+        };
+        let candidates = self.candidates_for_y(&pl, point.1);
         geometry::closest_position_to_point(doc, &candidates, point, clamp_range)
     }
 
@@ -481,13 +576,17 @@ impl LazyFieldLines {
         if !point.0.is_finite() || !point.1.is_finite() {
             return None;
         }
-        let candidates = self.candidates_for_y(point.1);
+        let pl = self.upgrade_verified()?;
+        let candidates = self.candidates_for_y(&pl, point.1);
         geometry::character_range_at_point(doc, &candidates, point)
     }
 
     #[cfg(test)]
     pub(crate) fn materialize_all(&self) -> Vec<FieldLine> {
-        self.ensure_index();
+        let Some(pl) = self.upgrade_verified() else {
+            return Vec::new();
+        };
+        self.ensure_index(&pl);
         let (spans, trailing) = {
             let guard = self.cache.borrow();
             match guard.index.as_ref() {
@@ -497,7 +596,7 @@ impl LazyFieldLines {
         };
         let mut out = Vec::new();
         for sp in spans {
-            let (fls, ok) = self.build_piece_uncached(sp.index, None);
+            let (fls, ok) = self.build_piece_uncached(&pl, sp.index, None);
             out.extend(fls);
             if !ok {
                 break;

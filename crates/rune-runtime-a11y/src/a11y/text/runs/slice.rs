@@ -9,8 +9,13 @@ use crate::text::{ParagraphLayout, Piece, TextFlow};
 use super::shaped::{RawCluster, push_piece_runs};
 use super::{Line, push_waiting_ascii_line};
 
+/// Signals that real accessibility line-piece extraction is linked (false in `a11y_stub`).
+#[doc(hidden)]
+pub const HAS_TEXT_PIECE_LINES: bool = true;
+
 /// Extracts `Line`s for a single pill-free `ParagraphLayout` piece `p`, matching
-/// [`super::lines`] bit-for-bit without visiting sibling pieces or draining waiting rows.
+/// [`super::lines`] bit-for-bit (including `word_starts` when `has_prior_output` is `true` for
+/// pieces after the first) without visiting sibling pieces or draining waiting rows.
 ///
 /// When `row_range` is `Some(r0..r1)` and `p` is an unwrapped waiting run, only source rows in
 /// `r0..r1` are materialized (rows outside the range are skipped without shaping or allocating
@@ -23,6 +28,7 @@ pub fn plain_piece_lines(
     s: f32,
     origin: [f32; 2],
     row_range: Option<Range<usize>>,
+    has_prior_output: bool,
 ) -> (Vec<Line>, bool) {
     let mut out = Vec::new();
     if !p.shaped {
@@ -33,6 +39,7 @@ pub fn plain_piece_lines(
         let handled = pl.for_each_waiting_a11y_line_with_advances(
             &p,
             |ls, le, pos, sw, col, tc, ms, ts, advs| {
+                let prior = has_prior_output || !out.is_empty();
                 ok = push_waiting_ascii_line(
                     content.get(ls..le).unwrap_or_default(),
                     (ls, le),
@@ -41,6 +48,7 @@ pub fn plain_piece_lines(
                     Some((col, tc, ms, ts)),
                     sw,
                     advs,
+                    prior,
                     content,
                     s,
                     origin,
@@ -78,6 +86,7 @@ pub fn plain_piece_lines(
                         .then(|| ascii.waiting_ltr_advances(words))
                         .flatten();
                     let x = pl.waiting_line_x_offset_with(&p, words, shaped.as_ref().map(|v| v.1));
+                    let prior = has_prior_output || row_idx > 0 || !out.is_empty();
                     if !push_waiting_ascii_line(
                         words,
                         (ls, le),
@@ -86,6 +95,7 @@ pub fn plain_piece_lines(
                         None,
                         false,
                         shaped.as_ref().map(|v| &*v.0),
+                        prior,
                         content,
                         s,
                         origin,

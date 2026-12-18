@@ -717,6 +717,9 @@ impl RuntimeCore {
     composition_gen: u64,
 }
 
+impl FieldLinesStamp {
+    #[doc(hidden)] #[inline] pub fn matches_layout(self, pl: &crate::text::ParagraphLayout) -> bool { pl.unredacted_geometry_stamp() == Some(self.layout_stamp) }
+}
 /// Result of [`RuntimeCore::focused_field_lines_with_reuse`].
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub enum FocusedFieldLines {

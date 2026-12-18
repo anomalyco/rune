@@ -262,3 +262,197 @@ fn lazy_session_drops_retained_layout_on_blur_focus_switch_security_and_close_al
     drop(rt);
     assert!(w.upgrade().is_none(), "close_all must drop lazy layout");
 }
+
+#[test]
+fn weak_ref_preserves_strong_count_and_supports_detach_rebind_and_stale_fallback() {
+    let _fonts = crate::text::with_fonts(&[INTER], ("Inter", "Inter"));
+    let text = make_doc(1_200, "code and text", false);
+    let mut rt = Runtime::with_text(
+        App { doc: TextEdit::new(&text), other: TextEdit::new("o"), width: 1080.0 },
+        view,
+        (1100.0, 470.0),
+        Env::new(true, 1.333),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    rt.set_system_caret_blink(None);
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
+    settle(&mut rt);
+
+    let counts = |rt: &Runtime<App>| {
+        let idx = rt.core().focused_index().expect("focused");
+        match rt.core().tree.nodes[idx].text_layout() {
+            Some(TextLayout::Paragraphs(pl)) => (Rc::strong_count(pl), Rc::weak_count(pl)),
+            _ => panic!("expected ParagraphLayout"),
+        }
+    };
+    let (sc0, wc0) = counts(&rt);
+    let mut mgr = SessionManager::default();
+    let (reused, lazy, _) = sync(&mut rt, &mut mgr);
+    assert!(!reused && lazy);
+    let (sc1, wc1) = counts(&rt);
+    assert_eq!(sc1, sc0, "lazy session must not elevate Rc::strong_count");
+    assert_eq!(wc1, wc0 + 1, "lazy session holds a single Weak handle");
+
+    // A query upgrades only temporarily and never leaves an extra strong ref behind.
+    let active = mgr.active().expect("active");
+    let sid = active.id;
+    let c7 = active.caret_rect_for_position(7);
+    assert_eq!(counts(&rt).0, sc0);
+
+    // Detaching drops weak_count back to 0 (enabling in-place fill and eviction); queries while
+    // detached fall back safely without panicking, and rebind restores exact geometry.
+    mgr.detach_layout_refs();
+    assert_eq!(counts(&rt), (sc0, wc0));
+    let detached = mgr.active().expect("active");
+    assert!(detached.needs_layout_rebind());
+    assert_eq!(detached.selection_rects_for_range(0, 10), Vec::new());
+    assert_eq!(detached.character_range_at_point((10.0, 10.0)), None);
+    assert!(detached.all_lines().is_empty());
+    let _ = detached.caret_rect_for_position(7);
+    let _ = detached.closest_position_to_point((10.0, 10.0), None);
+
+    mgr.rebind_active_from(sid, rt.core());
+    let rebound = mgr.active().expect("active");
+    assert!(!rebound.needs_layout_rebind());
+    assert_eq!(rebound.caret_rect_for_position(7).map(f32::to_bits), c7.map(f32::to_bits));
+
+    // Detach followed by an unchanged sync rebinds via Reused without copying.
+    let ptr0 = rebound.lines_ptr();
+    mgr.detach_layout_refs();
+    assert_eq!(sync(&mut rt, &mut mgr), (true, false, 0));
+    assert!(!mgr.active().expect("active").needs_layout_rebind());
+    assert_eq!(mgr.active().expect("active").lines_ptr(), ptr0);
+
+    // Stale/mutated layout prevents rebind and keeps needs_layout_rebind true.
+    mgr.detach_layout_refs();
+    rt.ime(Ime::Commit("Z".into()));
+    settle(&mut rt);
+    mgr.rebind_active_from(sid, rt.core());
+    assert!(mgr.active().expect("active").needs_layout_rebind(), "edited layout must not rebind to stale stamp");
+}
+
+#[test]
+fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_starts() {
+    let _fonts = crate::text::with_fonts(&[INTER], ("Inter", "Inter"));
+    assert!(crate::runtime::semantic::hooks::supports_text_piece_lines());
+
+    // 1. Multi-paragraph selection (>= 5 rows inside IME window) + 33rd-slice cache eviction.
+    let text = make_doc(1_200, "alpha beta", false);
+    let mut rt = Runtime::with_text(
+        App { doc: TextEdit::new(&text), other: TextEdit::new("o"), width: 1080.0 },
+        view,
+        (1100.0, 470.0),
+        Env::new(true, 1.333),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    rt.set_system_caret_blink(None);
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
+    settle(&mut rt);
+    let mut mgr = SessionManager::default();
+    assert!(sync(&mut rt, &mut mgr).1);
+    let eager = rt.core().focused_field_lines().expect("eager");
+    let active = mgr.active().expect("active");
+    let doc = &active.doc;
+    let sel_got = active.selection_rects_for_range(10, 340);
+    let sel_want = selection_rects_for_range(doc, &eager, 10, 340);
+    assert!(sel_got.len() >= 5, "expected >= 5 selection rects, got {}", sel_got.len());
+    assert_eq!(sel_got, sel_want);
+
+    // Query 40 distinct rows past the 32-slice cache capacity (rows 100..140 in the waiting run).
+    let row0_pt = (20.0_f32, eager[100].rect[1] + eager[100].rect[3] * 0.5);
+    for r in 100..140usize {
+        let pt = (20.0_f32, eager[r].rect[1] + eager[r].rect[3] * 0.5);
+        assert_eq!(
+            active.closest_position_to_point(pt, None),
+            closest_position_to_point(doc, &eager, pt, None),
+        );
+    }
+    assert!(active.cached_slice_count() <= 32, "cache must stay bounded at 32, got {}", active.cached_slice_count());
+    let built_before = active.materialized_line_count();
+    assert_eq!(
+        active.closest_position_to_point(row0_pt, None),
+        closest_position_to_point(doc, &eager, row0_pt, None),
+    );
+    assert!(active.materialized_line_count() > built_before, "evicted slice must rebuild on re-query");
+
+    // Raw a11y plain_piece_lines matches eager runs::lines including word_starts across pieces.
+    {
+        let idx = rt.core().focused_index().expect("focused");
+        let Some(TextLayout::Paragraphs(pl)) = rt.core().tree.nodes[idx].text_layout() else { panic!() };
+        let full = crate::a11y::text::runs::lines(crate::text::TextFlow::Paragraphs(pl), &text, &[], 1.333, [0.0, 0.0]);
+        let mut cursor = 0usize;
+        for (pi, piece) in crate::text::TextFlow::Paragraphs(pl).pieces().enumerate() {
+            let (got, ok) = crate::runtime::semantic::hooks::text_piece_lines(pl, piece, &text, 1.333, [0.0, 0.0], None, pi > 0);
+            assert!(ok);
+            for g in &got {
+                assert_eq!(g.range, full[cursor].range);
+                assert_eq!(g.word_starts, full[cursor].word_starts, "word_starts mismatch at line {cursor}");
+                cursor += 1;
+            }
+        }
+        assert_eq!(cursor, full.len());
+    }
+
+    // 2. Wrapped narrow rows + blank rows match eager geometry.
+    let mut mixed = String::new();
+    for i in 0..600usize {
+        if i % 15 == 0 {
+            mixed.push_str("\n\n");
+        } else {
+            mixed.push_str(&format!("{i:04} hello world x=>x arrow x->x wrap test line\n"));
+        }
+    }
+    let mut rt_w = Runtime::with_text(
+        App { doc: TextEdit::new(&mixed), other: TextEdit::new("o"), width: 140.0 },
+        view,
+        (200.0, 300.0),
+        Env::new(true, 1.333),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    rt_w.set_system_caret_blink(None);
+    rt_w.frame(0.0);
+    rt_w.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
+    settle(&mut rt_w);
+    let mut mgr_w = SessionManager::default();
+    assert!(sync(&mut rt_w, &mut mgr_w).1, "wrapped + blank doc must be lazy");
+    let eager_w = rt_w.core().focused_field_lines().expect("eager_w");
+    let active_w = mgr_w.active().expect("active_w");
+    assert_eq!(active_w.materialized_line_count(), 0);
+    let doc_w = &active_w.doc;
+    let fb_w = active_w.caret_rect;
+    for pos in [0, 1, 2, 10, 45, 90, doc_w.utf16_len().min(300)] {
+        assert_eq!(
+            active_w.caret_rect_for_position(pos).map(f32::to_bits),
+            caret_rect_for_position(doc_w, &eager_w, fb_w, pos).map(f32::to_bits),
+            "wrapped caret({pos})",
+        );
+    }
+    for &idx in &[0usize, 1, eager_w.len() / 2, eager_w.len() - 1] {
+        let ln = &eager_w[idx];
+        let pt = (24.0_f32, ln.rect[1] + ln.rect[3] * 0.5);
+        assert_eq!(
+            active_w.closest_position_to_point(pt, None),
+            closest_position_to_point(doc_w, &eager_w, pt, None),
+            "wrapped closest[{idx}]",
+        );
+    }
+
+    // 3. Single shaped paragraph wrapping to >= 256 visual lines activates lazy mode via visual_lines.
+    let single_long = "word ".repeat(6_000);
+    let mut rt_s = Runtime::with_text(
+        App { doc: TextEdit::new(&single_long), other: TextEdit::new("o"), width: 140.0 },
+        view,
+        (200.0, 300.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    rt_s.set_system_caret_blink(None);
+    rt_s.frame(0.0);
+    rt_s.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
+    settle(&mut rt_s);
+    let mut mgr_s = SessionManager::default();
+    assert!(sync(&mut rt_s, &mut mgr_s).1, "single long wrapped paragraph (>= 256 visual lines) must be lazy");
+    assert_eq!(mgr_s.active().expect("active_s").materialized_line_count(), 0);
+}

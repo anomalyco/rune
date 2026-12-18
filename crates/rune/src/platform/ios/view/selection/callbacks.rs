@@ -7,7 +7,6 @@ use crate::platform::ios::edit_actions::EditAction;
 use crate::platform::ios::edit_menu::{self, EditMenuContent, EditMenuEvent};
 use crate::platform::ios::field_touch::{self, FieldTouchEvent};
 use crate::platform::ios::machine::Event;
-use crate::platform::ios::text::geometry;
 use crate::platform::ios::text::session::SessionId;
 use crate::platform::ios::text::undo::{self, ShakeChoice, UndoEffect, UndoEvent};
 use crate::platform::ios::view::{cell_ptr, mutate_text_session, retain_live_view, step_view_retained};
@@ -205,13 +204,12 @@ pub(in crate::platform::ios) unsafe fn handle_floating_cursor_update(
         );
         let (_, target) = apply_field_touch_effects(inner, effs, &mut pending);
         target.and_then(|pt| {
-            let session = inner.text_sessions.active_for(sid)?;
-            Some(geometry::closest_position_to_point(
-                &session.doc,
-                &session.lines,
-                pt,
-                None,
-            ))
+            if inner.text_sessions.active_for(sid)?.needs_layout_rebind()
+                && let Some((rt, _)) = inner.app.runtime_core_mut()
+            {
+                inner.text_sessions.rebind_active_from(sid, rt);
+            }
+            Some(inner.text_sessions.active_for(sid)?.closest_position_to_point(pt, None))
         })
     };
     if !pending.is_empty() {
