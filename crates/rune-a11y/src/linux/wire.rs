@@ -87,6 +87,25 @@ impl ObjectId {
             }
         }
     }
+
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        if path == ROOT_PATH {
+            return Some(Self::Root);
+        }
+        let (adapter, node) = path.strip_prefix(ACCESSIBLE_PATH_PREFIX)?.split_once('/')?;
+        let is_canonical = |s: &str| {
+            !s.is_empty()
+                && s.bytes().all(|b| b.is_ascii_digit())
+                && (s.len() == 1 || !s.starts_with('0'))
+        };
+        if !is_canonical(adapter) || !is_canonical(node) {
+            return None;
+        }
+        Some(Self::Node {
+            adapter: adapter.parse().ok()?,
+            node: NodeId(node.parse().ok()?),
+        })
+    }
 }
 
 /// D-Bus `(so)` object reference used across AT-SPI2 replies, signals, and cache items.
@@ -473,6 +492,7 @@ impl StateSet {
     #[inline] pub(crate) const fn from_state(state: State) -> Self { Self(state.bit()) }
     #[inline] pub(crate) fn insert(&mut self, state: State) { self.0 |= state.bit(); }
     #[inline] pub(crate) const fn contains(self, state: State) -> bool { (self.0 & state.bit()) != 0 }
+    #[inline] pub(crate) const fn bits(self) -> u64 { self.0 }
 
     pub(crate) fn iter(self) -> impl Iterator<Item = State> {
         let bits = self.0;
@@ -502,14 +522,14 @@ pub(crate) enum Interface {
     Accessible = 1 << 0, Action = 1 << 1, Application = 1 << 2, Component = 1 << 3,
     Document = 1 << 4, EditableText = 1 << 5, Hyperlink = 1 << 6, Image = 1 << 7,
     Selection = 1 << 8, TableCell = 1 << 9, Text = 1 << 10, Value = 1 << 11, Table = 1 << 12,
-    Hypertext = 1 << 13,
+    Hypertext = 1 << 13, Collection = 1 << 14,
 }
 
 impl Interface {
-    const ALL: [Self; 14] = [
-        Self::Accessible, Self::Action, Self::Application, Self::Component, Self::Document,
-        Self::EditableText, Self::Hyperlink, Self::Hypertext, Self::Image, Self::Selection,
-        Self::Table, Self::TableCell, Self::Text, Self::Value,
+    pub(crate) const ALL: [Self; 15] = [
+        Self::Accessible, Self::Action, Self::Application, Self::Collection, Self::Component,
+        Self::Document, Self::EditableText, Self::Hyperlink, Self::Hypertext, Self::Image,
+        Self::Selection, Self::Table, Self::TableCell, Self::Text, Self::Value,
     ];
 
     pub(crate) const fn as_dbus_name(self) -> &'static str {
@@ -517,6 +537,7 @@ impl Interface {
             Self::Accessible => "org.a11y.atspi.Accessible",
             Self::Action => "org.a11y.atspi.Action",
             Self::Application => "org.a11y.atspi.Application",
+            Self::Collection => "org.a11y.atspi.Collection",
             Self::Component => "org.a11y.atspi.Component",
             Self::Document => "org.a11y.atspi.Document",
             Self::EditableText => "org.a11y.atspi.EditableText",

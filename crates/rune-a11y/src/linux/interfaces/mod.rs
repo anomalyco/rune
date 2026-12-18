@@ -3,6 +3,7 @@
 
 mod accessible;
 mod cache;
+mod collection;
 mod component_action;
 mod hypertext;
 mod table;
@@ -41,6 +42,7 @@ pub(super) fn optional_object_address(
 
 pub(crate) use accessible::{ApplicationInterface, NodeAccessibleInterface, RootAccessibleInterface};
 pub(crate) use cache::{CacheInterface, cache_item_for_node};
+pub(crate) use collection::CollectionInterface;
 pub(crate) use component_action::{
     ActionInterface, ComponentInterface, DocumentInterface, HyperlinkInterface, ImageInterface,
 };

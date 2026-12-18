@@ -10,6 +10,7 @@ use crate::roles::{Action, AriaCurrent, CustomAction, Live, Orientation, Role, T
 use crate::tree::NodeRef;
 
 use super::adapter::TreeAdapter;
+use super::collection::is_collection_role;
 use super::hypertext::has_links as has_hypertext_links;
 use super::table::{is_table_cell, is_table_role};
 use super::wire::{
@@ -336,6 +337,10 @@ impl NodeWrapper<'_> {
         self.0.is_clickable(&filter) || !self.custom_actions().is_empty()
     }
 
+    pub(crate) fn supports_collection(&self) -> bool {
+        is_collection_role(self.0.role())
+    }
+
     pub(crate) fn supports_component(&self) -> bool {
         self.0.raw_bounds().is_some() || self.is_root()
     }
@@ -378,6 +383,9 @@ impl NodeWrapper<'_> {
         let mut interfaces = InterfaceSet::new(Interface::Accessible);
         if self.supports_action() {
             interfaces.insert(Interface::Action);
+        }
+        if self.supports_collection() {
+            interfaces.insert(Interface::Collection);
         }
         if self.supports_component() {
             interfaces.insert(Interface::Component);

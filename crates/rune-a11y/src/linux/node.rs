@@ -10,6 +10,7 @@ use crate::model::{NodeId, TreeId};
 use crate::roles::{Action, ActionData, ActionRequest};
 use crate::tree::{A11yTree, NodeRef};
 
+use super::collection::{self, MatchRule, SortOrder, TreeTraversalType};
 use super::context::{AdapterContext, AppContext};
 use super::hypertext;
 use super::table::{self, TableHeaderAxis, cell_row_index, enclosing_table, is_table_role, table_cell_headers};
@@ -399,6 +400,100 @@ impl PlatformNode {
     }
     pub(crate) fn hypertext_link_index(&self, character_offset: i32) -> Result<i32> {
         self.resolve_for_hypertext(|n| Ok(hypertext::link_index_at(n, character_offset)))
+    }
+
+    fn resolve_for_collection<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, _| {
+            if NodeWrapper(&node).supports_collection() {
+                f(node, tree)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn collection_version(&self) -> Result<u32> {
+        self.resolve_for_collection(|_, _| Ok(collection::COLLECTION_VERSION))
+    }
+
+    pub(crate) fn collection_matches(
+        &self,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Vec<NodeId>> {
+        self.resolve_for_collection(|node, tree| {
+            Ok(collection::get_matches(
+                node,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                count,
+                traverse,
+            ))
+        })
+    }
+
+    pub(crate) fn collection_matches_from(
+        &self,
+        current: NodeId,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        tree_limit: TreeTraversalType,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
+        self.resolve_for_collection(|node, tree| {
+            let Some(cur) = tree.node_by_id(current) else {
+                return Ok(None);
+            };
+            Ok(Some(collection::get_matches_from(
+                node,
+                cur,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                tree_limit,
+                count,
+                traverse,
+            )))
+        })
+    }
+
+    pub(crate) fn collection_matches_to(
+        &self,
+        current: NodeId,
+        rule: &MatchRule,
+        sortby: SortOrder,
+        tree_limit: TreeTraversalType,
+        limit_scope: bool,
+        count: i32,
+        traverse: bool,
+    ) -> Result<Option<Vec<NodeId>>> {
+        self.resolve_for_collection(|node, tree| {
+            let Some(cur) = tree.node_by_id(current) else {
+                return Ok(None);
+            };
+            Ok(Some(collection::get_matches_to(
+                node,
+                cur,
+                tree.focus().is_some(),
+                rule,
+                sortby,
+                tree_limit,
+                limit_scope,
+                count,
+                traverse,
+            )))
+        })
+    }
+
+    pub(crate) fn collection_active_descendant(&self) -> Result<Option<NodeId>> {
+        self.resolve_for_collection(|node, tree| Ok(collection::active_descendant(node, tree)))
     }
 
     fn resolve_for_hyperlink<F, T>(&self, f: F) -> Result<T>
