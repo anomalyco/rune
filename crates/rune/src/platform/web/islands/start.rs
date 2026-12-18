@@ -58,7 +58,7 @@ impl IslandManager {
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
-                .with_title(pending.title)
+                .with_title(pending.title.as_ref())
                 .with_prevent_default(false)
                 .with_active(false)
                 .with_html_canvas(Some(canvas.clone()))
