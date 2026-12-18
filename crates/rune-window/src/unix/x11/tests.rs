@@ -20,6 +20,7 @@ use crate::window::{CursorGrabMode, Fullscreen, WindowButtons, WindowLevel};
 use super::connection::{bounded_property_long_length, take_bounded_property_bytes};
 use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
+use super::event_loop::{restore_scratch, should_drain_ime};
 use super::events::{
     apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
 };
@@ -425,4 +426,44 @@ fn bounded_property_helpers_enforce_exact_cap_and_reject_trailing_bytes() {
     assert_eq!(take_bounded_property_bytes(make_reply(9, 0), 8), None);
     assert_eq!(take_bounded_property_bytes(make_reply(8, 1), 8), None);
     assert_eq!(take_bounded_property_bytes(make_reply(0, 4), 8), None);
+}
+
+#[test]
+fn scratch_restore_reuses_caps_at_64_and_preserves_reentrant_slot() {
+    let mut slot: Vec<u32> = Vec::new();
+    let mut taken = core::mem::take(&mut slot);
+    taken.extend(0..12);
+    let (warm_ptr, warm_cap) = (taken.as_ptr(), taken.capacity());
+    restore_scratch(&mut slot, taken);
+    assert!(slot.is_empty());
+    assert_eq!((slot.as_ptr(), slot.capacity()), (warm_ptr, warm_cap));
+
+    // Oversized bursts shrink back to the 64-element retention ceiling.
+    let mut burst = core::mem::take(&mut slot);
+    burst.extend(0..200);
+    assert!(burst.capacity() >= 200);
+    restore_scratch(&mut slot, burst);
+    assert!(slot.is_empty());
+    assert!(slot.capacity() <= 64);
+    assert!(slot.capacity() > 0);
+
+    // Re-entrant slots with larger empty capacity or live entries are never clobbered.
+    let mut outer = Vec::with_capacity(8);
+    outer.push(1);
+    let mut reentrant: Vec<u32> = Vec::with_capacity(32);
+    let reentrant_cap = reentrant.capacity();
+    restore_scratch(&mut reentrant, outer);
+    assert!(reentrant.is_empty());
+    assert_eq!(reentrant.capacity(), reentrant_cap);
+
+    let mut non_empty = vec![99];
+    restore_scratch(&mut non_empty, Vec::with_capacity(48));
+    assert_eq!(non_empty, [99]);
+
+    // `should_drain_ime` skips snapshotting only when XIM is absent and both queues are empty.
+    assert!(!should_drain_ime(false, 0, 0));
+    assert!(should_drain_ime(true, 0, 0));
+    assert!(should_drain_ime(false, 1, 0));
+    assert!(should_drain_ime(false, 0, 1));
+    assert!(should_drain_ime(true, 2, 3));
 }

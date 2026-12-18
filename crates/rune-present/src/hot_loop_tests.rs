@@ -16,11 +16,13 @@ use crate::content::{
     LayerContentKey, RetainedLayerContent, RetainedLayerSpec, glyph_pages_mask,
     hash_and_scan_retained_content, hash_retained_content,
 };
+use crate::engine::PresenterEngine;
 use crate::pose::PaintedCoverage;
 use crate::{
     DamageReason, DeviceGeneration, HitRegion, InlinePresenter, PresentRect, PresenterConfig,
-    ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration, ScenePatch,
-    SceneSnapshot, StructuralOp, SurfaceGeneration, TargetGeneration, TargetId,
+    PresenterFeedback, ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration,
+    ScenePatch, SceneSnapshot, SnapshotReason, StructuralOp, SurfaceGeneration, TargetGeneration,
+    TargetId,
 };
 
 fn rect_inst(x: f32, y: f32, w: f32, h: f32) -> Instance {
@@ -518,4 +520,131 @@ fn unsorted_composite_shifts_struct_literal_stays_sound() {
     assert_eq!(unsorted.offset_for(10), 17); // 10 + 4 + 3
     assert_eq!(unsorted.surface_offset_for(0, 2), 2);
     assert_eq!(unsorted.surface_offset_for(1, 2), 6);
+}
+
+#[test]
+fn drain_feedback_and_fences_into_splits_fences_reuses_scratch_and_matches_drain_feedback() {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let make_snap = || {
+        let layer_fences: Arc<[ResourceFence]> =
+            Arc::from([ResourceFence(20), ResourceFence(10)]);
+        let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+            .with_resource_fences(Arc::clone(&layer_fences));
+        SceneSnapshot::new(
+            SceneGeneration(1),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+            1,
+            vp,
+            1.0,
+            vec![desc],
+        )
+    };
+
+    let mut engine = PresenterEngine::new(PresenterConfig::default(), vp, 1.0, false);
+    let mut reference = PresenterEngine::new(PresenterConfig::default(), vp, 1.0, false);
+    let mut feedback = Vec::with_capacity(16);
+    let mut fences = Vec::with_capacity(16);
+    feedback.push(PresenterFeedback::SnapshotRequested {
+        reason: SnapshotReason::Explicit,
+    });
+    fences.push(ResourceFence(999));
+    let (fb_ptr, fb_cap) = (feedback.as_ptr(), feedback.capacity());
+    let (fn_ptr, fn_cap) = (fences.as_ptr(), fences.capacity());
+
+    // Idle drain clears stale caller entries without reallocating either buffer.
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert!(feedback.is_empty());
+    assert!(fences.is_empty());
+    assert_eq!((feedback.as_ptr(), feedback.capacity()), (fb_ptr, fb_cap));
+    assert_eq!((fences.as_ptr(), fences.capacity()), (fn_ptr, fn_cap));
+
+    let _ = engine.apply_snapshot(make_snap(), 0.0).unwrap();
+    engine.handle_channel_overflow();
+    engine.shutdown();
+    let _ = reference.apply_snapshot(make_snap(), 0.0).unwrap();
+    reference.handle_channel_overflow();
+    reference.shutdown();
+
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert_eq!(
+        feedback,
+        vec![PresenterFeedback::SnapshotRequested {
+            reason: SnapshotReason::ChannelOverflow { expected_seq: 1 },
+        }]
+    );
+    assert_eq!(fences, vec![ResourceFence(10), ResourceFence(20)]);
+    assert_eq!(feedback.as_ptr(), fb_ptr);
+    assert_eq!(fences.as_ptr(), fn_ptr);
+
+    let mut expected = feedback.clone();
+    expected.push(PresenterFeedback::ResourcesReleased {
+        fences: fences.clone(),
+    });
+    assert_eq!(reference.drain_feedback(), expected);
+
+    // Subsequent idle drain clears both buffers while retaining their warm allocations.
+    engine.drain_feedback_and_fences_into(&mut feedback, &mut fences);
+    assert!(feedback.is_empty());
+    assert!(fences.is_empty());
+    assert_eq!(feedback.as_ptr(), fb_ptr);
+    assert_eq!(fences.as_ptr(), fn_ptr);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn threaded_presenter_publish_scratch_delivers_feedback_and_fences_across_turns() {
+    use crate::{ThreadedPacing, ThreadedPresenter};
+
+    let mut scratch: Vec<u32> = Vec::with_capacity(200);
+    scratch.extend(0..150);
+    crate::worker::reset_publish_scratch(&mut scratch);
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.capacity(), 64);
+
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut threaded = ThreadedPresenter::spawn_with(
+        PresenterConfig::default(),
+        vp,
+        1.0,
+        ThreadedPacing::Manual,
+        None,
+    )
+    .expect("spawn manual threaded presenter");
+
+    let layer_fences: Arc<[ResourceFence]> = Arc::from([ResourceFence(7), ResourceFence(3)]);
+    let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+        .with_resource_fences(Arc::clone(&layer_fences));
+    let snap = SceneSnapshot::new(
+        SceneGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+        1,
+        vp,
+        1.0,
+        vec![desc],
+    );
+    threaded.submit_snapshot(snap, 0.0).unwrap();
+    assert!(threaded.sync());
+    assert!(threaded.drain_feedback().is_empty());
+
+    threaded
+        .notify_surface_changed(SurfaceGeneration(2))
+        .unwrap();
+    assert!(threaded.sync());
+    assert_eq!(
+        threaded.drain_feedback(),
+        vec![PresenterFeedback::SnapshotRequested {
+            reason: SnapshotReason::SurfaceChanged {
+                surface_gen: SurfaceGeneration(2),
+            },
+        }]
+    );
+
+    threaded.shutdown();
+    assert_eq!(
+        threaded.drain_released_fences(),
+        vec![ResourceFence(3), ResourceFence(7)]
+    );
+    assert!(threaded.drain_feedback().is_empty());
 }

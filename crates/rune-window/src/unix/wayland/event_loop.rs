@@ -39,6 +39,19 @@ use super::window::configure::{PendingConfigure, accept_requested_inner_size};
 use super::window::{FrameCallbackState, WaylandWindow, WaylandWindowState};
 use super::{logical_to_physical_rounded, make_window_id};
 
+const SCRATCH_CAP_LIMIT: usize = 64;
+
+#[inline]
+fn restore_scratch<U>(slot: &mut Vec<U>, mut buf: Vec<U>) {
+    buf.clear();
+    if buf.capacity() > SCRATCH_CAP_LIMIT {
+        buf.shrink_to(SCRATCH_CAP_LIMIT);
+    }
+    if slot.is_empty() && buf.capacity() > slot.capacity() {
+        *slot = buf;
+    }
+}
+
 struct ProxyShared<T> {
     queue: Mutex<VecDeque<T>>,
     closed: AtomicBool,
@@ -320,6 +333,9 @@ pub struct WaylandEventLoop<T: Send + 'static = ()> {
     control_flow: Rc<Cell<ControlFlow>>,
     exiting: Rc<Cell<bool>>,
     owned_display: WaylandOwnedDisplay,
+    user_events_scratch: Vec<T>,
+    redraws_scratch: Vec<WindowId>,
+    dirty_wins_scratch: Vec<(WindowId, Arc<Mutex<WaylandWindowState>>)>,
 }
 
 impl<T: Send + 'static> WaylandEventLoop<T> {
@@ -377,6 +393,9 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
             control_flow: Rc::new(Cell::new(ControlFlow::Wait)),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
+            user_events_scratch: Vec::new(),
+            redraws_scratch: Vec::new(),
+            dirty_wins_scratch: Vec::new(),
         })
     }
 
@@ -394,6 +413,12 @@ impl<T: Send + 'static> WaylandEventLoop<T> {
 
     fn has_user_events(&self) -> bool {
         !self.proxy_shared.queue.lock().unwrap().is_empty()
+    }
+
+    fn sync_dirty_window_state(&mut self, qh: &QueueHandle<WaylandState>) {
+        let mut dirty_wins = core::mem::take(&mut self.dirty_wins_scratch);
+        self.state.borrow_mut().sync_dirty_window_state_into(qh, &mut dirty_wins);
+        restore_scratch(&mut self.dirty_wins_scratch, dirty_wins);
     }
 
     pub(super) fn poll_once(&mut self, timeout: Option<Duration>) -> Result<(), EventLoopError> {
@@ -510,7 +535,7 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
             drop(removed);
 
             // Sync cursor/IME changes queued by app methods.
-            self.state.borrow_mut().sync_dirty_window_state(&qh);
+            self.sync_dirty_window_state(&qh);
             self.conn.flush().ok();
 
             let cause = if first_turn {
@@ -624,22 +649,27 @@ impl<T: Send + 'static> EventLoopBackend<T> for WaylandEventLoop<T> {
                 }
             }
 
-            // Drain user events.
-            let user_events: Vec<T> = self.proxy_shared.queue.lock().unwrap().drain(..).collect();
-            for ev in user_events {
+            // Drain user events into scratch outside the proxy mutex and `RefCell` borrows.
+            let mut user_events = core::mem::take(&mut self.user_events_scratch);
+            user_events.clear();
+            user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
+            for ev in user_events.drain(..) {
                 app.user_event(&active, ev);
             }
+            restore_scratch(&mut self.user_events_scratch, user_events);
 
             // Emit RedrawRequested only for configured windows without an in-flight frame callback.
-            let redraws = self.state.borrow().take_ready_redraws();
-            for wid in redraws {
+            let mut redraws = core::mem::take(&mut self.redraws_scratch);
+            self.state.borrow().take_ready_redraws_into(&mut redraws);
+            for wid in redraws.drain(..) {
                 app.window_event(&active, wid, WindowEvent::RedrawRequested);
             }
+            restore_scratch(&mut self.redraws_scratch, redraws);
 
             // Reap windows dropped during callbacks before `about_to_wait`.
             let removed = self.state.borrow_mut().take_closed_windows();
             drop(removed);
-            self.state.borrow_mut().sync_dirty_window_state(&qh);
+            self.sync_dirty_window_state(&qh);
 
             app.about_to_wait(&active);
             self.conn.flush().ok();

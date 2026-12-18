@@ -52,6 +52,32 @@ pub(super) fn pop_next_xcb_event(pending: &mut VecDeque<XrbEvent>) -> Option<Xrb
     Some(ev)
 }
 
+const SCRATCH_CAP_LIMIT: usize = 64;
+
+/// Clears `buf`, caps retained capacity at `SCRATCH_CAP_LIMIT`, and restores it into `slot` when
+/// `slot` is empty and smaller so re-entrant dispatch can never overwrite a live or larger buffer.
+#[inline]
+pub(super) fn restore_scratch<U>(slot: &mut Vec<U>, mut buf: Vec<U>) {
+    buf.clear();
+    if buf.capacity() > SCRATCH_CAP_LIMIT {
+        buf.shrink_to(SCRATCH_CAP_LIMIT);
+    }
+    if slot.is_empty() && buf.capacity() > slot.capacity() {
+        *slot = buf;
+    }
+}
+
+/// Returns whether the X11 loop must snapshot `windows` and call `drain_ime_with` after
+/// `process_ime_requests()` has already run.
+#[inline]
+pub(super) const fn should_drain_ime(
+    has_xim: bool,
+    pending_ime_len: usize,
+    pending_xim_len: usize,
+) -> bool {
+    has_xim || pending_ime_len > 0 || pending_xim_len > 0
+}
+
 struct ProxyShared<T> {
     queue: Mutex<VecDeque<T>>,
     closed: AtomicBool,
@@ -195,6 +221,9 @@ pub struct X11EventLoop<T: Send + 'static = ()> {
     device_events: Rc<Cell<DeviceEvents>>,
     exiting: Rc<Cell<bool>>,
     owned_display: X11OwnedDisplay,
+    user_events_scratch: Vec<T>,
+    redraws_scratch: Vec<u32>,
+    events_scratch: Vec<QueuedEvent>,
 }
 
 impl<T: Send + 'static> X11EventLoop<T> {
@@ -254,6 +283,9 @@ impl<T: Send + 'static> X11EventLoop<T> {
             device_events: Rc::new(Cell::new(DeviceEvents::default())),
             exiting: Rc::new(Cell::new(false)),
             owned_display,
+            user_events_scratch: Vec::new(),
+            redraws_scratch: Vec::new(),
+            events_scratch: Vec::new(),
         })
     }
 
@@ -324,6 +356,15 @@ impl<T: Send + 'static> X11EventLoop<T> {
             .any(|w| w.has_pending_sync_configure())
     }
 
+    #[inline]
+    fn needs_ime_drain(&self) -> bool {
+        should_drain_ime(
+            self.processor.xim.is_some(),
+            self.processor.pending_ime_events.len(),
+            self.processor.pending_xim_drained.len(),
+        )
+    }
+
     fn drain_xcb_and_xim(
         &mut self,
         active: &ActiveEventLoop,
@@ -331,14 +372,21 @@ impl<T: Send + 'static> X11EventLoop<T> {
     ) -> Result<(), EventLoopError> {
         self.sync_window_lifecycle();
         self.processor.device_events = self.device_events.get();
-        let snapshot = self.windows.borrow().clone();
-        self.processor.drain_ime_with(&snapshot, |wid, ev| app.window_event(active, wid, ev));
+        let mut snapshot: Option<HashMap<u32, Weak<X11WindowInner>>> = None;
+        self.processor.process_ime_requests();
+        if self.needs_ime_drain() {
+            let snap = snapshot.get_or_insert_with(|| self.windows.borrow().clone());
+            self.processor.drain_ime_with(snap, |wid, ev| app.window_event(active, wid, ev));
+        }
         self.poll_xcb_nonblocking()?;
         while let Some(ev) = pop_next_xcb_event(&mut self.pending_xcb_events) {
-            self.processor.process_event(ev, &snapshot);
+            let snap = snapshot.get_or_insert_with(|| self.windows.borrow().clone());
+            self.processor.process_event(ev, snap);
             self.flush_event_sink(active, app);
-            self.processor
-                .drain_ime_with(&snapshot, |wid, ev| app.window_event(active, wid, ev));
+            self.processor.process_ime_requests();
+            if self.needs_ime_drain() {
+                self.processor.drain_ime_with(snap, |wid, ev| app.window_event(active, wid, ev));
+            }
         }
         Ok(())
     }
@@ -348,8 +396,10 @@ impl<T: Send + 'static> X11EventLoop<T> {
         active: &ActiveEventLoop,
         app: &mut dyn ApplicationHandler<T>,
     ) {
-        let events: Vec<QueuedEvent> = self.processor.events_sink.drain().collect();
-        for ev in events {
+        let mut events = core::mem::take(&mut self.events_scratch);
+        events.clear();
+        events.extend(self.processor.events_sink.drain());
+        for ev in events.drain(..) {
             match ev {
                 QueuedEvent::Window { window_id, event } => {
                     app.window_event(active, window_id, event);
@@ -390,6 +440,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
             }
             self.processor.process_ime_requests();
         }
+        restore_scratch(&mut self.events_scratch, events);
     }
 
     fn finish_sync_turn(&self) {
@@ -512,32 +563,41 @@ impl<T: Send + 'static> EventLoopBackend<T> for X11EventLoop<T> {
             }
             self.flush_event_sink(&active, app);
 
-            // Deliver user events.
-            let user_events: Vec<T> = self.proxy_shared.queue.lock().unwrap().drain(..).collect();
-            for ev in user_events {
+            // Deliver user events outside the proxy mutex and `RefCell` borrows.
+            let mut user_events = core::mem::take(&mut self.user_events_scratch);
+            user_events.clear();
+            user_events.extend(self.proxy_shared.queue.lock().unwrap().drain(..));
+            for ev in user_events.drain(..) {
                 app.user_event(&active, ev);
             }
+            restore_scratch(&mut self.user_events_scratch, user_events);
 
             // Deliver RedrawRequested for every window that needs a redraw.
-            let redraws: Vec<u32> = self
-                .windows
-                .borrow()
-                .iter()
-                .filter_map(|(&xwin, w)| {
-                    w.upgrade()
-                        .filter(|inner| inner.redraw_requested.swap(false, Ordering::AcqRel))
-                        .map(|_| xwin)
-                })
-                .collect();
-            for xwin in redraws {
+            let mut redraws = core::mem::take(&mut self.redraws_scratch);
+            redraws.clear();
+            {
+                let windows = self.windows.borrow();
+                for (&xwin, w) in windows.iter() {
+                    if w.upgrade()
+                        .is_some_and(|inner| inner.redraw_requested.swap(false, Ordering::AcqRel))
+                    {
+                        redraws.push(xwin);
+                    }
+                }
+            }
+            for xwin in redraws.drain(..) {
                 app.window_event(&active, make_window_id(xwin), WindowEvent::RedrawRequested);
             }
+            restore_scratch(&mut self.redraws_scratch, redraws);
 
             // Safety-net ack for `_NET_WM_SYNC_REQUEST` + flush IME changes before `about_to_wait`.
             self.finish_sync_turn();
-            let snapshot = self.windows.borrow().clone();
-            self.processor
-                .drain_ime_with(&snapshot, |wid, ev| app.window_event(&active, wid, ev));
+            self.processor.process_ime_requests();
+            if self.needs_ime_drain() {
+                let snapshot = self.windows.borrow().clone();
+                self.processor
+                    .drain_ime_with(&snapshot, |wid, ev| app.window_event(&active, wid, ev));
+            }
 
             app.about_to_wait(&active);
             // Apply IME requests queued inside `about_to_wait` without dispatching after it.

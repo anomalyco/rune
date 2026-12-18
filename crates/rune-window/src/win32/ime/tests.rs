@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
+use rune_win32::Win32::UI::Input::Ime::IMN_OPENCANDIDATE;
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
     TranslateMessage, WM_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
@@ -26,6 +27,7 @@ use super::super::hooks::with_live_window;
 use super::super::ignore;
 use super::super::state::ImeState;
 use super::super::window::Win32Window;
+use super::{CANDIDATE_STATES, ImeContext};
 
 struct ImeTestLoop {
     active: Win32ActiveLoop,
@@ -191,4 +193,51 @@ fn set_ime_allowed_false_from_enabled_and_preedit_resets_state_and_allows_bare_c
     );
     assert!(all_unlocked.get(), "WindowState lock must not be held during Ime event emission");
     assert!(lp.active.runner_shared.take_panic_error().is_ok());
+}
+
+#[test]
+fn candidate_states_fxhashmap_isolates_windows_and_cleans_up_on_remove() {
+    let mut lp = ImeTestLoop::new();
+    let w1 = lp.create_window();
+    let w2 = lp.create_window();
+    let h1 = w1.hwnd();
+    let h2 = w2.hwnd();
+    assert_ne!(h1, h2);
+
+    ImeContext::remove_window_state(h1);
+    ImeContext::remove_window_state(h2);
+    CANDIDATE_STATES.with(|states| {
+        let mut map = states.borrow_mut();
+        assert_eq!(
+            map.entry(h1 as isize).or_default().on_ime_notify(IMN_OPENCANDIDATE, 0b0011),
+            None
+        );
+        assert_eq!(
+            map.entry(h2 as isize).or_default().on_ime_notify(IMN_OPENCANDIDATE, 0b1000),
+            None
+        );
+        assert_eq!(map.get(&(h1 as isize)).map(|s| s.open_mask()), Some(0b0011));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::on_end_composition(h1);
+    CANDIDATE_STATES.with(|states| {
+        let map = states.borrow();
+        assert_eq!(map.get(&(h1 as isize)).map(|s| s.open_mask()), Some(0));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::on_end_composition(ptr::null_mut());
+    ImeContext::remove_window_state(ptr::null_mut());
+    ImeContext::remove_window_state(h1);
+    CANDIDATE_STATES.with(|states| {
+        let map = states.borrow();
+        assert!(!map.contains_key(&(h1 as isize)));
+        assert_eq!(map.get(&(h2 as isize)).map(|s| s.open_mask()), Some(0b1000));
+    });
+
+    ImeContext::remove_window_state(h2);
+    CANDIDATE_STATES.with(|states| {
+        assert!(!states.borrow().contains_key(&(h2 as isize)));
+    });
 }

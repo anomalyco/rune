@@ -1,10 +1,10 @@
 //! Wayland `wl_keyboard` handling with XKB translation and main-loop `TimerQueue` key repeat.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_keyboard::{self, KeyState, KeymapFormat, WlKeyboard};
 use rune_wayland::protocol::wl_seat::WlSeat;
@@ -77,7 +77,7 @@ impl KeyboardState {
     pub(crate) fn stop_repeat(
         &mut self,
         timers: &mut TimerQueue,
-        repeat_timer_seats: &mut HashMap<TimerId, ObjectId>,
+        repeat_timer_seats: &mut FxHashMap<TimerId, ObjectId>,
     ) {
         self.current_repeat = None;
         if let Some(id) = self.repeat_timer.take() {
@@ -106,8 +106,8 @@ pub(crate) fn should_clear_keyboard_focus(
 /// Returns `Some(window_id)` only if the focused window is still live and not closed, clearing
 /// stale focus otherwise.
 pub(crate) fn focused_window_id(
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
-    closed_flags: &HashMap<WindowId, Arc<AtomicBool>>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    closed_flags: &FxHashMap<WindowId, Arc<AtomicBool>>,
     focused: &mut Option<WindowId>,
 ) -> Option<WindowId> {
     match *focused {

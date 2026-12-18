@@ -1,8 +1,8 @@
 //! Wayland touchpad pinch/rotation gestures (`zwp_pointer_gestures_v1`).
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::{Connection, Dispatch, QueueHandle};
 use rune_wayland::wp::pointer_gestures::zv1::client::zwp_pointer_gesture_pinch_v1::{
     self, ZwpPointerGesturePinchV1,
@@ -81,7 +81,7 @@ pub(crate) fn pinch_rotation_delta(rotation_cw_deg: f64) -> Option<f32> {
 /// `wl_pointer` or `wl_seat` disappears mid-gesture.
 pub(crate) fn cancel_pinch_gesture(
     events_sink: &mut EventSink,
-    windows: &HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
+    windows: &FxHashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     data: &PinchGestureData,
 ) {
     let Some((window_id, rotated)) = data.take_active() else {
