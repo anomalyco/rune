@@ -335,6 +335,7 @@ impl CommandEncoder {
         };
         let color_len = desc.color_attachments.len();
         if color_len > MAX_INLINE_COLOR_ATTACHMENTS {
+            drop(guard);
             slot.active_pass.store(false, Ordering::Release);
             hub.report_validation("color attachments exceed max_color_attachments");
             return RenderPass::invalid(hub);

@@ -672,8 +672,14 @@ impl VulkanCommandEncoder {
         VulkanComputePass { encoder: self, end_timestamp: None }
     }
 
-    pub fn finish(self) -> Result<VulkanCommandBuffer, VulkanError> {
-        self.finish_with(|raw, cb| {
+    pub fn finish(mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.finish_in_place()
+    }
+
+    /// Finishes recording without taking ownership so callers holding `submit_lock` can retain a
+    /// failed encoder in an outer scope and drop it strictly after `submit_lock` unlocks.
+    pub(crate) fn finish_in_place(&mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.try_finish_with(|raw, cb| {
             // SAFETY: `cb` is in recording state; `end_recording_with` clears `recording` first.
             unsafe { raw.end_command_buffer(cb) }
         })
@@ -685,6 +691,10 @@ impl VulkanCommandEncoder {
     }
 
     pub(crate) fn finish_with(mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.try_finish_with(end)
+    }
+
+    fn try_finish_with(&mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) -> Result<VulkanCommandBuffer, VulkanError> {
         self.active_render_extent = None;
         self.pass_binds.reset();
         if self.recording { self.flush_pending_transfer_barrier(); }

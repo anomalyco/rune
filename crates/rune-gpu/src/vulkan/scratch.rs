@@ -257,6 +257,9 @@ impl VulkanEncoderScratch {
 /// Bounded LIFO pool of cleared `Box<VulkanEncoderScratch>` allocations (strict leaf lock).
 #[derive(Default)]
 pub(crate) struct EncoderScratchPool {
+    // `Box` keeps `VulkanCommandEncoder` / `VulkanCommandBuffer` compact (8-byte pointer shell)
+    // and avoids copying the full scratch struct into and out of the pool mutex.
+    #[allow(clippy::vec_box)]
     items: Mutex<Vec<Box<VulkanEncoderScratch>>>,
 }
 

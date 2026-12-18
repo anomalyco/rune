@@ -212,13 +212,12 @@ impl VulkanBuffer {
             }
         }
         let completed = self.inner.shared.sync.last_completed_serial();
-        let completed_res = {
-            let mut state = lock_unpoison(&self.inner.map_state);
-            let res = state.try_complete(map_gen, completed);
-            self.inner.sync_mapped_or_pending(&state);
-            res
-        }?;
-        match completed_res {
+        // Hold `map_state` across `invalidate_range` (which never locks `map_state`) so concurrent
+        // `get_mapped_range` or `unmap` cannot observe stale non-coherent bytes or submit mid-flush.
+        let mut state = lock_unpoison(&self.inner.map_state);
+        let completed_res = state.try_complete(map_gen, completed);
+        self.inner.sync_mapped_or_pending(&state);
+        match completed_res? {
             Some((MapMode::Read, mapped_range)) => {
                 if let Some(ref alloc) = self.inner.allocation {
                     // SAFETY: `self.inner.shared.raw` owns the mapped allocation `alloc`.

@@ -219,14 +219,21 @@ where
     .expect("plan_batch_layout_fixups received invalid transient attachment load")
 }
 
-/// Materializes one optional preamble `VulkanCommandBuffer` per input command buffer, intended to
-/// be interleaved immediately ahead of `cbs[i]` in the same `vkQueueSubmit` batch.
+/// Appends one optional preamble `VulkanCommandBuffer` per input command buffer into `preambles`
+/// (interleaved immediately ahead of `cbs[i]` in the same `vkQueueSubmit` batch).
+///
+/// Storing constructed encoders in `deferred_encoders` and finished preambles in `preambles` keeps
+/// both alive in the caller's outer scope so partial work drops only after `submit_lock` unlocks.
 pub(crate) fn build_interleaved_layout_fixups(
     shared: &Arc<VulkanDeviceShared>,
     cbs: &[VulkanCommandBuffer],
-) -> Result<Vec<Option<VulkanCommandBuffer>>, VulkanError> {
+    preambles: &mut Vec<Option<VulkanCommandBuffer>>,
+    deferred_encoders: &mut Vec<VulkanCommandEncoder>,
+) -> Result<(), VulkanError> {
+    debug_assert!(preambles.is_empty());
     if cbs.iter().all(|cb| cb.uses.image_transitions.is_empty()) {
-        return Ok((0..cbs.len()).map(|_| None).collect());
+        preambles.resize_with(cbs.len(), || None);
+        return Ok(());
     }
 
     let batches: Vec<Vec<FixupTransition>> = cbs
@@ -259,13 +266,14 @@ pub(crate) fn build_interleaved_layout_fixups(
         )
     })?;
 
-    let mut preambles = Vec::with_capacity(plans.len());
+    preambles.reserve(plans.len());
     for plan in plans {
         if plan.is_empty() {
             preambles.push(None);
             continue;
         }
-        let mut enc = VulkanCommandEncoder::new(shared)?;
+        deferred_encoders.push(VulkanCommandEncoder::new(shared)?);
+        let enc = deferred_encoders.last_mut().expect("pushed encoder above");
         for mb in plan.memory_barriers {
             // SAFETY: global memory barrier synchronizing prior GPU accesses before `cb_i`.
             unsafe {
@@ -278,7 +286,7 @@ pub(crate) fn build_interleaved_layout_fixups(
                 enc.pipeline_barrier_raw(ib.src_stage, ib.dst_stage, &[], &[], &[ib.barrier]);
             }
         }
-        preambles.push(Some(enc.finish()?));
+        preambles.push(Some(enc.finish_in_place()?));
     }
-    Ok(preambles)
+    Ok(())
 }

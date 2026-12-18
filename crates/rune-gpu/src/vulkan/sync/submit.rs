@@ -160,6 +160,13 @@ impl VulkanQueue {
             return (Err(err), fail_and_drop_cbs(command_buffers));
         }
 
+        // Declared before `submit_guard` so Rust's LIFO drop order releases `submit_lock` strictly
+        // before dropping any encoder, preamble, `init_cb`, or `pending_inits` (including on early
+        // `Err` returns and panic unwinds).
+        let mut pending_inits: Vec<Arc<VulkanTextureInner>> = Vec::new();
+        let mut init_cb: Option<VulkanCommandBuffer> = None;
+        let mut preambles: Vec<Option<VulkanCommandBuffer>> = Vec::new();
+        let mut deferred_encoders: Vec<VulkanCommandEncoder> = Vec::new();
         let submit_guard = lock_unpoison(&self.shared.submit_lock);
 
         // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
@@ -174,48 +181,40 @@ impl VulkanQueue {
             return (Err(VulkanError::BufferMapped), fail_and_drop_cbs(command_buffers));
         }
 
-        let pending_inits: Vec<Arc<VulkanTextureInner>> = {
+        {
             let mut guard = lock_unpoison(&self.shared.pending_init_textures);
-            if guard.is_empty() {
-                Vec::new()
-            } else {
-                guard.drain(..).filter_map(|w| w.upgrade()).collect()
+            if !guard.is_empty() {
+                pending_inits.extend(guard.drain(..).filter_map(|w| w.upgrade()));
             }
-        };
-        let mut init_cb = if pending_inits.is_empty() {
-            None
-        } else {
-            match build_pending_texture_init_cb(&self.shared, &pending_inits) {
-                Ok(cb) => Some(cb),
+        }
+        if !pending_inits.is_empty() {
+            match build_pending_texture_init_cb(&self.shared, &pending_inits, &mut deferred_encoders) {
+                Ok(cb) => init_cb = Some(cb),
                 Err(err) => {
                     restore_pending_inits(&self.shared, &pending_inits);
                     drop(submit_guard);
-                    drop(pending_inits);
                     return (Err(err), fail_and_drop_cbs(command_buffers));
                 }
             }
-        };
+        }
 
         // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
         // and intra-batch transitions across command buffers.
-        let mut preambles = match fixup::build_interleaved_layout_fixups(&self.shared, &command_buffers) {
-            Ok(p) => p,
-            Err(err) => {
-                restore_pending_inits(&self.shared, &pending_inits);
-                drop(submit_guard);
-                drop(init_cb);
-                drop(pending_inits);
-                return (Err(err), fail_and_drop_cbs(command_buffers));
-            }
-        };
+        if let Err(err) = fixup::build_interleaved_layout_fixups(
+            &self.shared,
+            &command_buffers,
+            &mut preambles,
+            &mut deferred_encoders,
+        ) {
+            restore_pending_inits(&self.shared, &pending_inits);
+            drop(submit_guard);
+            return (Err(err), fail_and_drop_cbs(command_buffers));
+        }
         let (serial, signal) = match self.shared.sync.prepare_submit(&self.shared.raw) {
             Ok(pair) => pair,
             Err(err) => {
                 restore_pending_inits(&self.shared, &pending_inits);
                 drop(submit_guard);
-                drop(preambles);
-                drop(init_cb);
-                drop(pending_inits);
                 return (Err(err), fail_and_drop_cbs(command_buffers));
             }
         };
@@ -349,9 +348,10 @@ impl VulkanQueue {
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
-                // Drop `preambles`, `init_cb`, and `command_buffers` strictly outside `submit_lock`
-                // so `VulkanCommandBuffer::drop` clears retained `EncoderUses` Arcs and returns
-                // scratch boxes outside both `submit_lock` and the scratch-pool mutex.
+                // Drop `deferred_encoders`, `preambles`, `init_cb`, and `command_buffers` strictly
+                // outside `submit_lock` so their `Drop` impls clear retained `EncoderUses` Arcs and
+                // return scratch boxes outside both `submit_lock` and the scratch-pool mutex.
+                drop(deferred_encoders);
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);
@@ -367,6 +367,7 @@ impl VulkanQueue {
                 // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
                 drop(submit_guard);
                 release_retained(&self.shared, retained);
+                drop(deferred_encoders);
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);
@@ -413,8 +414,10 @@ fn fail_and_drop_cbs(mut command_buffers: Vec<VulkanCommandBuffer>) -> DeferredC
 fn build_pending_texture_init_cb(
     shared: &Arc<VulkanDeviceShared>,
     textures: &[Arc<VulkanTextureInner>],
+    deferred_encoders: &mut Vec<VulkanCommandEncoder>,
 ) -> Result<VulkanCommandBuffer, VulkanError> {
-    let mut enc = VulkanCommandEncoder::new(shared)?;
+    deferred_encoders.push(VulkanCommandEncoder::new(shared)?);
+    let enc = deferred_encoders.last_mut().expect("pushed encoder above");
     let mut zero_buf: Option<UploadRef> = None;
     for tex in textures {
         let range = vk::ImageSubresourceRange {
@@ -459,7 +462,7 @@ fn build_pending_texture_init_cb(
             }
             enc.record_cmd(1);
         } else if tex.format.is_compressed() {
-            record_compressed_zero_init(shared, &mut enc, tex, &mut zero_buf)?;
+            record_compressed_zero_init(shared, enc, tex, &mut zero_buf)?;
         } else if tex.format.is_multi_planar_format() {
             return Err(VulkanError::Unsupported(
                 "multi-planar textures cannot be lazily zero-initialized",
@@ -505,7 +508,7 @@ fn build_pending_texture_init_cb(
         }
         enc.uses.textures.push(VulkanTexture { inner: Arc::clone(tex) });
     }
-    let mut cb = enc.finish()?;
+    let mut cb = enc.finish_in_place()?;
     cb.uses.image_transitions.clear();
     Ok(cb)
 }
