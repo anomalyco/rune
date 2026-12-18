@@ -84,6 +84,8 @@ pub struct WebGpuSurface<'window> {
     canvas: SurfaceCanvas,
     context: GpuCanvasContext,
     configured: Cell<Option<(TextureFormat, TextureUsages)>>,
+    // Single-threaded browser surface (!Send/!Sync via wasm_bindgen handles and Cell).
+    last_configure_error: Cell<Option<String>>,
     _marker: PhantomData<&'window ()>,
 }
 
@@ -155,6 +157,7 @@ impl<'window> WebGpuSurface<'window> {
             canvas,
             context,
             configured: Cell::new(None),
+            last_configure_error: Cell::new(None),
             _marker: PhantomData,
         }
     }
@@ -225,8 +228,9 @@ impl<'window> WebGpuSurface<'window> {
     }
 
     /// Resizes the backing canvas to `config.width x config.height` and configures `GPUCanvasContext`.
-    /// If `ctx.configure(...)` throws, marks the surface unconfigured so acquisition reports `Lost`.
+    /// If `ctx.configure(...)` throws, marks the surface unconfigured and records the exception for `take_configure_error`.
     pub fn configure(&self, device: &WebGpuDevice, config: &SurfaceConfiguration) {
+        self.last_configure_error.set(None);
         self.canvas.set_size(config.width, config.height);
 
         let js_cfg = js_obj();
@@ -256,7 +260,10 @@ impl<'window> WebGpuSurface<'window> {
 
         match self.context.configure(&js_cfg) {
             Ok(()) => self.configured.set(Some((config.format, config.usage))),
-            Err(_) => self.configured.set(None),
+            Err(err) => {
+                self.configured.set(None);
+                self.last_configure_error.set(Some(js_error_message(&err)));
+            }
         }
     }
 
@@ -270,6 +277,15 @@ impl<'window> WebGpuSurface<'window> {
     pub fn unconfigure(&self) {
         let _unconfigured = self.context.unconfigure();
         self.configured.set(None);
+        self.last_configure_error.set(None);
+    }
+
+    /// Takes the JS exception message from a synchronous `GPUCanvasContext.configure` throw,
+    /// returning `None` when the latest configure succeeded or none ran since the last call.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_configure_error(&self) -> Option<String> {
+        self.last_configure_error.take()
     }
 
     #[must_use]

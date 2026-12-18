@@ -179,6 +179,15 @@ impl ResizeScaleObserver {
     pub(crate) fn notify_resize(&self) {
         self.0.notify();
     }
+
+    /// Re-registers the canvas with `ResizeObserver` so the browser reports its current box on
+    /// the next rendering frame even when it matches the previously reported size.
+    pub(crate) fn reobserve(&self) {
+        if let Some(observer) = &self.0.observer {
+            observer.unobserve(&self.0.canvas);
+            observe_canvas(observer, &self.0.canvas);
+        }
+    }
 }
 
 impl ResizeScaleInner {

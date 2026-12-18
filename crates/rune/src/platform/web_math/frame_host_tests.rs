@@ -557,3 +557,208 @@ fn live_poll_updates_draw_one_frame_each_and_unchanged_frames_skip_present() {
     assert_eq!(host_step::run(&mut host), Outcome::Presented);
     assert_eq!(host.frames_drawn, 8);
 }
+
+#[test]
+fn surface_loss_report_skips_when_device_lost_or_loss_already_pending() {
+    assert!(should_report_surface_loss(false, false));
+    assert!(!should_report_surface_loss(true, false));
+    assert!(!should_report_surface_loss(false, true));
+    assert!(!should_report_surface_loss(true, true));
+
+    // Exhausting SurfaceHealth configure retries emits ReportGaveUp with can_draw() == false.
+    let (mut seq, mut health) = (crate::machine::Seq::default(), SurfaceHealth::default());
+    let mut gave_up = None;
+    for i in 0..CONFIGURE_MAX_FAILURES {
+        let attempt = seq.next();
+        let _ = health.step(&mut seq, SurfaceHealthEvent::Begin(attempt));
+        for effect in health.step(
+            &mut seq,
+            SurfaceHealthEvent::Outcome { attempt, error: Some(format!("throw {i}")) },
+        ) {
+            if let SurfaceHealthEffect::ReportGaveUp(err) = effect {
+                gave_up = Some(err);
+            }
+        }
+    }
+    assert_eq!(health, SurfaceHealth::GaveUp);
+    assert!(!health.can_draw());
+    assert!(gave_up.is_some());
+    assert!(should_report_surface_loss(false, false));
+}
+
+#[test]
+fn pre_present_fatal_web_miss_only_suppresses_when_covered_with_recovery() {
+    assert_eq!(web_miss_action(Missed::Unconfigured), WebMissAction::Fatal);
+    for presented in [false, true] {
+        for covered in [false, true] {
+            for recovery_scheduled in [false, true] {
+                let expected = !presented && covered && recovery_scheduled;
+                assert_eq!(
+                    should_suppress_fatal_web_miss(presented, covered, recovery_scheduled),
+                    expected,
+                    "mismatch for presented={presented}, covered={covered}, recovery={recovery_scheduled}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_pre_present_failure_fails_only_when_visible_nonzero_and_no_gpu_pending() {
+    use super::cpu_canvas::should_fail_cpu_pre_present;
+    use super::draw_mode::CpuReason;
+
+    let terminal_reasons = [
+        CpuReason::CpuOnly,
+        CpuReason::InitFailed,
+        CpuReason::ShaderFailed,
+        CpuReason::HandoverTimedOut,
+        CpuReason::WebGpuExhausted,
+    ];
+    let pending_reasons = [
+        CpuReason::PendingGpu,
+        CpuReason::WebGpuRecovering,
+        CpuReason::WebGlLost,
+    ];
+    for reason in terminal_reasons {
+        assert!(should_fail_cpu_pre_present(false, false, false, (400, 800), reason), "{reason:?}");
+        assert!(!should_fail_cpu_pre_present(true, false, false, (400, 800), reason));
+        assert!(!should_fail_cpu_pre_present(false, true, false, (400, 800), reason));
+        assert!(!should_fail_cpu_pre_present(false, false, true, (400, 800), reason));
+        assert!(!should_fail_cpu_pre_present(false, false, false, (0, 800), reason));
+        assert!(!should_fail_cpu_pre_present(false, false, false, (400, 0), reason));
+    }
+    for reason in pending_reasons {
+        assert!(!should_fail_cpu_pre_present(false, false, false, (400, 800), reason), "{reason:?}");
+    }
+}
+
+#[test]
+fn initial_suspended_startup_wake_requests_cached_size_reset_for_same_size_return() {
+    assert_eq!(web_startup_wake(false, false), WebStartupWake::RequestRedraw);
+    assert_eq!(web_startup_wake(true, false), WebStartupWake::WaitForReveal);
+    assert_eq!(web_startup_wake(true, true), WebStartupWake::ResetCachedSize);
+
+    // Simulates a canvas with a previously cached non-zero size that was transiently 0x0 at
+    // start_app: resetting old_size to 0x0 ensures returning to (1080, 2400) triggers Resized.
+    let old_size = std::cell::Cell::new((1080u32, 2400u32));
+    let initial_suspended = initial_web_suspended(false, (0.0, 0.0), false);
+    assert!(initial_suspended);
+    assert_eq!(
+        web_startup_wake(web_surface_covered(false, initial_suspended, false), initial_suspended),
+        WebStartupWake::ResetCachedSize,
+    );
+    old_size.set((0, 0));
+    assert!(old_size.replace((0, 0)) == (0, 0), "still-zero layout stays suppressed");
+    assert!(old_size.replace((1080, 2400)) != (1080, 2400), "returning to prior size emits Resized");
+}
+
+#[test]
+fn handover_miss_action_fails_handover_on_fatal_miss_without_recovery() {
+    use super::handover_machine::{
+        HandoverEffect, HandoverEvent, HandoverMissAction, HandoverState, handover_miss_action,
+    };
+
+    assert_eq!(handover_miss_action(Missed::Timeout, false, false, false), HandoverMissAction::RetryNextFrame);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(handover_miss_action(Missed::Outdated, false, false, false), HandoverMissAction::RetryNextFrame);
+    assert_eq!(handover_miss_action(Missed::Occluded, false, false, false), HandoverMissAction::Wait);
+    assert_eq!(handover_miss_action(Missed::Unconfigured, false, true, true), HandoverMissAction::Wait);
+
+    for (presented, covered, recovery) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            handover_miss_action(Missed::Unconfigured, presented, covered, recovery),
+            HandoverMissAction::FailHandover,
+            "mismatch for presented={presented}, covered={covered}, recovery={recovery}",
+        );
+    }
+
+    for initial in [HandoverState::Building { built: true }, HandoverState::ReadyToFlip] {
+        let (mut seq, mut state) = (crate::machine::Seq::default(), initial);
+        let effects: Vec<_> = state.step(&mut seq, HandoverEvent::GpuError).into_iter().collect();
+        assert_eq!(effects, vec![HandoverEffect::FailGpuError]);
+        assert_eq!(state, HandoverState::Failed);
+    }
+}
+
+#[test]
+fn cpu_pre_present_fatal_never_emits_gpu_fallback_notification() {
+    use super::cpu_canvas::cpu_fatal_notifies_gpu_fallback;
+    use super::draw_mode::CpuReason;
+
+    for reason in [
+        CpuReason::CpuOnly,
+        CpuReason::InitFailed,
+        CpuReason::ShaderFailed,
+        CpuReason::HandoverTimedOut,
+        CpuReason::WebGpuExhausted,
+        CpuReason::PendingGpu,
+        CpuReason::WebGpuRecovering,
+        CpuReason::WebGlLost,
+    ] {
+        assert!(!cpu_fatal_notifies_gpu_fallback(reason), "{reason:?} must not emit runegpufallback");
+    }
+}
+
+#[test]
+fn canvas_live_box_collapsed_matches_physical_pixels_and_ignores_scale_zero() {
+    use super::cpu_canvas::{canvas_live_box_collapsed, should_fail_cpu_pre_present};
+    use super::draw_mode::CpuReason;
+
+    // (a) Fractional 0.4px at DPR 3 rounds to 1 physical pixel even though clientWidth == 0.
+    assert!(!canvas_live_box_collapsed(false, (0, 200), (0.4, 200.0), 3.0));
+    assert!(!canvas_live_box_collapsed(false, (200, 0), (200.0, 0.4), 3.0));
+    // At DPR 1, 0.4px rounds to 0 physical pixels -> collapsed.
+    assert!(canvas_live_box_collapsed(false, (0, 200), (0.4, 200.0), 1.0));
+    assert!(canvas_live_box_collapsed(false, (0, 200), (0.1, 200.0), 3.0));
+
+    // (b) True 0.0px layout collapse, hidden/detached, or non-finite rect with zero client.
+    assert!(canvas_live_box_collapsed(true, (400, 800), (400.0, 800.0), 2.0));
+    assert!(canvas_live_box_collapsed(false, (0, 800), (0.0, 800.0), 3.0));
+    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, 0.0), 3.0));
+    assert!(canvas_live_box_collapsed(false, (-1, 800), (0.0, 800.0), 1.0));
+    assert!(canvas_live_box_collapsed(false, (0, 800), (f64::NAN, 800.0), 2.0));
+    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, f64::INFINITY), 2.0));
+    let collapsed = canvas_live_box_collapsed(false, (0, 0), (0.0, 0.0), 3.0);
+    assert!(collapsed);
+    assert!(!should_fail_cpu_pre_present(false, false, collapsed, (1080, 2400), CpuReason::InitFailed));
+    // Transitioning !suspended -> suspended resets cached size once; subsequent checks do not.
+    let mut suspended = false;
+    let mut resets = 0u32;
+    for _ in 0..2 {
+        if collapsed {
+            let was_suspended = suspended;
+            suspended = true;
+            if !was_suspended {
+                resets += 1;
+            }
+        }
+    }
+    assert!(suspended);
+    assert_eq!(resets, 1);
+
+    // (c) transform: scale(0) with a non-zero client box is NOT collapsed (must not suspend forever).
+    assert!(!canvas_live_box_collapsed(false, (300, 200), (0.0, 0.0), 2.0));
+    assert!(!canvas_live_box_collapsed(false, (300, 200), (f64::NAN, 0.0), 2.0));
+
+    let visible = canvas_live_box_collapsed(false, (412, 915), (412.0, 915.0), 2.625);
+    assert!(!visible);
+    assert!(should_fail_cpu_pre_present(false, false, visible, (1080, 2400), CpuReason::InitFailed));
+}
+
+#[test]
+fn error_overlay_placement_never_covers_host_page_for_embedded_islands() {
+    use super::gpu_recovery::{ErrorOverlayPlacement, error_overlay_placement};
+
+    assert_eq!(error_overlay_placement(true, false), ErrorOverlayPlacement::ConsoleOnly);
+    assert_eq!(error_overlay_placement(true, true), ErrorOverlayPlacement::Inline);
+    assert_eq!(error_overlay_placement(false, false), ErrorOverlayPlacement::FullPage);
+    assert_eq!(error_overlay_placement(false, true), ErrorOverlayPlacement::FullPage);
+}

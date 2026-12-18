@@ -306,12 +306,10 @@ impl Running {
             should_end |= self.take_quit_or_consent();
             (false, should_end)
         } else {
-            let was_gpu_unconfigured = self
-                .draw
-                .gpu()
-                .is_some_and(super::super::gpu::is_unconfigured);
+            let unsuspended = !hidden && self.resume_if_laid_out(window);
+            let was_gpu_unconfigured = self.draw.gpu().is_some_and(super::super::gpu::is_unconfigured);
             let gpu_reveal = web_math::gpu_reveal_needs_redraw(
-                outcome.reveal_redraw,
+                outcome.reveal_redraw || unsuspended,
                 was_gpu_unconfigured,
                 hidden,
                 self.suspended,

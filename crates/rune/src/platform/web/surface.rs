@@ -402,6 +402,25 @@ impl Running {
         self.resize_surface_changed(window, window.inner_size(), scale)
     }
 
+    /// Clears a suspended `0x0` state when the canvas now has a visible, non-zero layout box
+    /// (for example after a transient `0x0` startup or reveal before `ResizeObserver` fires).
+    pub(in crate::platform::web) fn resume_if_laid_out(&mut self, window: &Window) -> bool {
+        if !self.suspended {
+            return false;
+        }
+        let Some(c) = window.html_canvas() else { return false };
+        let css = (c.client_width().max(0) as f32, c.client_height().max(0) as f32);
+        if web_math::initial_web_suspended(
+            super::health::canvas_hidden_or_detached(&c),
+            css,
+            self.input.fit_height,
+        ) {
+            return false;
+        }
+        let _ = self.sync_surface_scale(window);
+        !self.suspended
+    }
+
     /// Unconfigures this canvas's WebGPU `GPUCanvasContext` if configured, invalidating cached
     /// presentation state so the next visible reveal forces a full repaint.
     pub(in crate::platform::web) fn unconfigure_webgpu_surface(&mut self) -> bool {

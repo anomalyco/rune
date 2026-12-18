@@ -189,7 +189,7 @@ impl Browser {
     /// latches terminal mode, ends fatal GPU-first/inline/document pages, or falls back a
     /// full-window `CpuFirst` page to `CpuCanvas` without destroying `shared_webgpu` when the
     /// primary canvas shares its device. Returns true when the app ended.
-    fn handle_swapchain_error(
+    pub(in crate::platform::web) fn handle_swapchain_error(
         &mut self,
         event_loop: &ActiveEventLoop,
         window: &std::sync::Arc<rune_window::window::Window>,
