@@ -768,10 +768,23 @@ fn waiting_row_field_lines_match_shaped_bounds_and_contextual_advances() {
     let wrap_doc = make_padded("hello world x=>x arrow x->x is a test of wrap");
     assert!(draft_doc.len() >= 64 * 1024 && arrow_doc.len() >= 64 * 1024 && wrap_doc.len() >= 64 * 1024);
 
+    // Pick a narrow width (starting at 140 pt = 156 pt viewport minus TextArea's 2 * 8 pt padding)
+    // where bounded proportional wrapping proves break positions and stays deferred across scales.
+    let wrap_w = [140.0_f32, 138.0, 160.0, 180.0, 200.0, 220.0, 250.0, 280.0, 310.0]
+        .into_iter()
+        .find(|&w| {
+            [1.333_f32, 1.25].iter().all(|&sc| {
+                let probe = make_rt(&wrap_doc, w, None, sc);
+                editor_layout(&probe, "editor").waiting()
+                    && editor_layout(&probe, "editor").total_visual_lines() > 2_000
+            })
+        })
+        .expect("expected a narrow width where wrap_doc both wraps and stays deferred");
+
     for (name, doc, width, scales) in [
         ("draft", &draft_doc, 1_100.0_f32, &[1.333_f32, 1.25, 1.0][..]),
         ("arrow", &arrow_doc, 1_100.0_f32, &[1.333_f32, 1.25][..]),
-        ("wrap", &wrap_doc, 156.0_f32, &[1.333_f32, 1.25][..]),
+        ("wrap", &wrap_doc, wrap_w, &[1.333_f32, 1.25][..]),
     ] {
         let mut rt_def = make_rt(doc, width, None, scales[0]);
         let mut rt_full = make_rt(doc, width, Some(false), scales[0]);
