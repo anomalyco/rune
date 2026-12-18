@@ -7,7 +7,7 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::num::NonZeroU32;
 use core::ops::{Range, RangeBounds};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use rune_objc::NSRange;
@@ -24,11 +24,15 @@ use crate::types::{
 use super::super::compute::MetalComputePass;
 use super::super::encode::{MetalCommandBuffer, MetalEncoder};
 use super::super::pass::MetalPass;
+use super::super::pass::begin::{
+    DirectColorAttachment, DirectDepthStencilAttachment, DirectRenderPassDesc,
+};
 use super::resources::{
     BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture,
     PipelineCache, PipelineLayout, QuerySet, RenderPipeline, Sampler, ShaderModule, Texture,
     TextureView, resolve_bounds,
 };
+use super::{ExportsEncoderScratch, ExportsScratchPool};
 
 #[derive(Clone, Debug)]
 pub struct BindGroupLayoutDescriptor<'a> {
@@ -162,10 +166,20 @@ pub(crate) type DeferredMapFn = Box<dyn FnOnce(Result<(), BufferAsyncError>) + S
 pub(crate) type DeferredWorkFn = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct CommandBuffer {
-    pub(crate) raw: MetalCommandBuffer,
+    pub(crate) raw: Option<MetalCommandBuffer>,
     pub(crate) used_buffers: Vec<Buffer>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
     pub(crate) work_done: Vec<DeferredWorkFn>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
+    pool: Option<Arc<ExportsScratchPool>>,
+}
+
+impl Drop for CommandBuffer {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(scratch)) = (self.pool.take(), self.scratch.take()) {
+            pool.release(scratch, core::mem::take(&mut self.used_buffers));
+        }
+    }
 }
 
 impl fmt::Debug for CommandBuffer {
@@ -177,10 +191,18 @@ impl fmt::Debug for CommandBuffer {
 pub struct CommandEncoder {
     pub(crate) shared: Arc<super::super::device::Shared>,
     pub(crate) raw: MetalEncoder,
-    pub(crate) active_pass: Arc<AtomicBool>,
-    pub(crate) used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
+    pool: Option<Arc<ExportsScratchPool>>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
     pub(crate) work_done: Mutex<Vec<DeferredWorkFn>>,
+}
+
+impl Drop for CommandEncoder {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(scratch)) = (self.pool.take(), self.scratch.take()) {
+            pool.release(scratch, Vec::new());
+        }
+    }
 }
 
 impl fmt::Debug for CommandEncoder {
@@ -226,20 +248,41 @@ fn push_used_buffers(used_buffers: &Mutex<Vec<Buffer>>, buffers: &[Buffer]) {
     }
 }
 
+const INLINE_COLOR_ATTACHMENTS: usize = 8;
+
+fn map_color_attachment<'a>(
+    slot: &Option<RenderPassColorAttachment<'a>>,
+) -> Option<DirectColorAttachment<'a>> {
+    let att = slot.as_ref()?;
+    Some(DirectColorAttachment {
+        view: &att.view.raw,
+        depth_slice: att.depth_slice,
+        resolve_target: att.resolve_target.map(|r| &*r.raw),
+        ops: crate::types::Operations { load: att.ops.load, store: att.ops.store },
+    })
+}
+
 impl CommandEncoder {
-    pub(super) fn new(shared: Arc<super::super::device::Shared>, raw: MetalEncoder) -> Self {
+    pub(super) fn new(
+        shared: Arc<super::super::device::Shared>,
+        raw: MetalEncoder,
+        pool: Arc<ExportsScratchPool>,
+    ) -> Self {
         Self {
             shared,
             raw,
-            active_pass: Arc::new(AtomicBool::new(false)),
-            used_buffers: Arc::new(Mutex::new(Vec::new())),
+            scratch: Some(pool.acquire()),
+            pool: Some(pool),
             deferred_maps: Vec::new(),
             work_done: Mutex::new(Vec::new()),
         }
     }
 
+    #[inline]
+    fn scratch(&self) -> &Arc<ExportsEncoderScratch> { self.scratch.as_ref().expect("CommandEncoder not dropped") }
+
     fn ensure_unlocked(&self, op: &str) -> bool {
-        if self.active_pass.load(Ordering::Acquire) {
+        if self.scratch().active_pass.load(Ordering::Acquire) {
             self.shared.report(
                 crate::types::ErrorFilter::Validation,
                 format!("CommandEncoder::{op}: cannot encode while a render or compute pass is still active"),
@@ -251,7 +294,7 @@ impl CommandEncoder {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        push_used_buffer(&self.used_buffers, buffer);
+        push_used_buffer(&self.scratch().used_buffers, buffer);
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
@@ -455,6 +498,7 @@ impl CommandEncoder {
 
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         if self
+            .scratch()
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -463,31 +507,22 @@ impl CommandEncoder {
                 crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_render_pass: another pass is already active on this encoder".into(),
             );
-            return RenderPass {
-                raw: None,
-                active_pass: None,
-                used_buffers: Arc::clone(&self.used_buffers),
-                _marker: core::marker::PhantomData,
-            };
+            return RenderPass { raw: None, scratch: None, _marker: core::marker::PhantomData };
         }
-        use super::super::pass::begin::{
-            DirectColorAttachment, DirectDepthStencilAttachment, DirectRenderPassDesc,
-        };
-        let color_atts: Vec<Option<DirectColorAttachment<'_>>> = desc
-            .color_attachments
-            .iter()
-            .map(|slot| {
-                slot.as_ref().map(|att| DirectColorAttachment {
-                    view: &att.view.raw,
-                    depth_slice: att.depth_slice,
-                    resolve_target: att.resolve_target.map(|r| &*r.raw),
-                    ops: crate::types::Operations {
-                        load: att.ops.load,
-                        store: (att.ops.store),
-                    },
-                })
-            })
-            .collect();
+        // Covers all valid Metal color counts (<= 8); spill above 8 for validation parity.
+        let mut color_inline: [Option<DirectColorAttachment<'_>>; INLINE_COLOR_ATTACHMENTS] =
+            [const { None }; INLINE_COLOR_ATTACHMENTS];
+        let color_overflow: Vec<Option<DirectColorAttachment<'_>>>;
+        let color_attachments: &[Option<DirectColorAttachment<'_>>] =
+            if desc.color_attachments.len() <= INLINE_COLOR_ATTACHMENTS {
+                for (dst, slot) in color_inline.iter_mut().zip(desc.color_attachments) {
+                    *dst = map_color_attachment(slot);
+                }
+                &color_inline[..desc.color_attachments.len()]
+            } else {
+                color_overflow = desc.color_attachments.iter().map(map_color_attachment).collect();
+                &color_overflow
+            };
         let ds_att = desc
             .depth_stencil_attachment
             .as_ref()
@@ -507,7 +542,7 @@ impl CommandEncoder {
         });
         let raw_desc = DirectRenderPassDesc {
             label: desc.label,
-            color_attachments: &color_atts,
+            color_attachments,
             depth_stencil_attachment: ds_att,
             timestamp_writes: ts_writes,
             occlusion_query_set: desc.occlusion_query_set.map(|q| &*q.raw),
@@ -515,8 +550,7 @@ impl CommandEncoder {
         };
         RenderPass {
             raw: Some(MetalPass::begin_direct(self.raw.rec().clone(), &raw_desc)),
-            active_pass: Some(Arc::clone(&self.active_pass)),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: Some(Arc::clone(self.scratch())),
             _marker: core::marker::PhantomData,
         }
     }
@@ -524,6 +558,7 @@ impl CommandEncoder {
     #[must_use]
     pub fn begin_compute_pass<'a>(&'a mut self, desc: &ComputePassDescriptor<'_>) -> ComputePass<'a> {
         if self
+            .scratch()
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -532,24 +567,14 @@ impl CommandEncoder {
                 crate::types::ErrorFilter::Validation,
                 "CommandEncoder::begin_compute_pass: another pass is already active on this encoder".into(),
             );
-            return ComputePass {
-                raw: None,
-                active_pass: None,
-                used_buffers: Arc::clone(&self.used_buffers),
-                _marker: core::marker::PhantomData,
-            };
+            return ComputePass { raw: None, scratch: None, _marker: core::marker::PhantomData };
         }
         let ts_writes = desc.timestamp_writes.as_ref().map(|t| {
             (&*t.query_set.raw, t.beginning_of_pass_write_index, t.end_of_pass_write_index)
         });
         ComputePass {
-            raw: Some(MetalComputePass::begin_direct(
-                self.raw.rec().clone(),
-                desc.label,
-                ts_writes,
-            )),
-            active_pass: Some(Arc::clone(&self.active_pass)),
-            used_buffers: Arc::clone(&self.used_buffers),
+            raw: Some(MetalComputePass::begin_direct(self.raw.rec().clone(), desc.label, ts_writes)),
+            scratch: Some(Arc::clone(self.scratch())),
             _marker: core::marker::PhantomData,
         }
     }
@@ -557,29 +582,38 @@ impl CommandEncoder {
     #[must_use]
     pub fn finish(mut self) -> CommandBuffer {
         if !self.ensure_unlocked("finish") {
-            let empty = MetalEncoder::new(Arc::clone(&self.shared), None).finish_direct();
             return CommandBuffer {
-                raw: empty,
+                raw: Some(MetalEncoder::new(Arc::clone(&self.shared), None).finish_direct()),
                 used_buffers: Vec::new(),
                 deferred_maps: Vec::new(),
                 work_done: Vec::new(),
+                scratch: None,
+                pool: None,
             };
         }
         let raw = self.raw.finish_direct();
-        let used_buffers = core::mem::take(&mut *self.used_buffers.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut scratch = self.scratch.take();
+        let used_buffers = scratch.as_mut().map_or_else(Vec::new, |s| {
+            if let Some(inner) = Arc::get_mut(s) {
+                core::mem::take(inner.used_buffers.get_mut().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                core::mem::take(&mut *s.used_buffers.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        });
         CommandBuffer {
-            raw,
+            raw: Some(raw),
             used_buffers,
-            deferred_maps: self.deferred_maps,
-            work_done: self.work_done.into_inner().unwrap_or_else(|e| e.into_inner()),
+            deferred_maps: core::mem::take(&mut self.deferred_maps),
+            work_done: core::mem::take(self.work_done.get_mut().unwrap_or_else(|e| e.into_inner())),
+            scratch,
+            pool: self.pool.take(),
         }
     }
 }
 
 pub struct RenderPass<'a> {
     raw: Option<MetalPass>,
-    active_pass: Option<Arc<AtomicBool>>,
-    used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
 }
 
@@ -587,8 +621,8 @@ impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
         // End the native Metal render encoder BEFORE releasing `active_pass`.
         drop(self.raw.take());
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
+        if let Some(scratch) = self.scratch.take() {
+            scratch.active_pass.store(false, Ordering::Release);
         }
     }
 }
@@ -599,21 +633,20 @@ impl RenderPass<'_> {
     pub fn forget_lifetime(mut self) -> RenderPass<'static> {
         RenderPass {
             raw: self.raw.take(),
-            active_pass: self.active_pass.take(),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: self.scratch.take(),
             _marker: core::marker::PhantomData,
         }
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if self.raw.is_some() {
-            push_used_buffer(&self.used_buffers, buffer);
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, buffer);
         }
     }
 
     fn track_buffers(&self, buffers: &[Buffer]) {
-        if self.raw.is_some() {
-            push_used_buffers(&self.used_buffers, buffers);
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffers(&scratch.used_buffers, buffers);
         }
     }
 
@@ -695,16 +728,15 @@ impl RenderPass<'_> {
 
 pub struct ComputePass<'a> {
     raw: Option<MetalComputePass>,
-    active_pass: Option<Arc<AtomicBool>>,
-    used_buffers: Arc<Mutex<Vec<Buffer>>>,
+    scratch: Option<Arc<ExportsEncoderScratch>>,
     _marker: core::marker::PhantomData<&'a mut CommandEncoder>,
 }
 
 impl Drop for ComputePass<'_> {
     fn drop(&mut self) {
         drop(self.raw.take());
-        if let Some(flag) = self.active_pass.take() {
-            flag.store(false, Ordering::Release);
+        if let Some(scratch) = self.scratch.take() {
+            scratch.active_pass.store(false, Ordering::Release);
         }
     }
 }
@@ -715,21 +747,20 @@ impl ComputePass<'_> {
     pub fn forget_lifetime(mut self) -> ComputePass<'static> {
         ComputePass {
             raw: self.raw.take(),
-            active_pass: self.active_pass.take(),
-            used_buffers: Arc::clone(&self.used_buffers),
+            scratch: self.scratch.take(),
             _marker: core::marker::PhantomData,
         }
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if self.raw.is_some() {
-            push_used_buffer(&self.used_buffers, buffer);
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, buffer);
         }
     }
 
     fn track_buffers(&self, buffers: &[Buffer]) {
-        if self.raw.is_some() {
-            push_used_buffers(&self.used_buffers, buffers);
+        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
+            push_used_buffers(&scratch.used_buffers, buffers);
         }
     }
 

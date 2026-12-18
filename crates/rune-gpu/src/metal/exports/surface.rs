@@ -79,25 +79,31 @@ impl Queue {
             "Queue::submit: command buffer references a mapped or pending-map buffer";
 
         let mut iter = command_buffers.into_iter();
-        let Some(first) = iter.next() else {
+        let Some(mut first) = iter.next() else {
             return SubmissionIndex::new(0);
         };
         let Some(second) = iter.next() else {
             if first.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
                 // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
                 // `report()`, because an uncaptured validation error panics.
-                drop(first.work_done);
-                for (_, _, _, map_cb) in first.deferred_maps {
+                first.work_done.clear();
+                let deferred_maps = core::mem::take(&mut first.deferred_maps);
+                drop(first);
+                for (_, _, _, map_cb) in deferred_maps {
                     map_cb(Err(BufferAsyncError));
                 }
                 self.0.0.report(ErrorFilter::Validation, MAPPED_ERR.into());
                 return SubmissionIndex::new(0);
             }
-            let last = self.0.submit_direct_no_drain(first.raw);
-            for (buf, mode, range, map_cb) in first.deferred_maps {
+            let raw = first.raw.take().expect("CommandBuffer not dropped");
+            let deferred_maps = core::mem::take(&mut first.deferred_maps);
+            let work_done = core::mem::take(&mut first.work_done);
+            let last = self.0.submit_direct_no_drain(raw);
+            drop(first);
+            for (buf, mode, range, map_cb) in deferred_maps {
                 buf.slice(range).map_async(mode, map_cb);
             }
-            for done in first.work_done {
+            for done in work_done {
                 self.0.0.after(Callback::Done(done));
             }
             self.0.drain_callbacks();
@@ -114,9 +120,11 @@ impl Queue {
         {
             // Drop `work_done` (rejected batch never executed) and fail all deferred maps BEFORE
             // `report()`, because an uncaptured validation error panics.
-            for cb in batch {
-                drop(cb.work_done);
-                for (_, _, _, map_cb) in cb.deferred_maps {
+            for mut cb in batch {
+                cb.work_done.clear();
+                let deferred_maps = core::mem::take(&mut cb.deferred_maps);
+                drop(cb);
+                for (_, _, _, map_cb) in deferred_maps {
                     map_cb(Err(BufferAsyncError));
                 }
             }
@@ -127,10 +135,11 @@ impl Queue {
         let mut last = SubmissionIndex::new(0);
         let mut deferred_maps = Vec::new();
         let mut work_done = Vec::new();
-        for cb in batch {
-            last = self.0.submit_direct_no_drain(cb.raw);
-            deferred_maps.extend(cb.deferred_maps);
-            work_done.extend(cb.work_done);
+        for mut cb in batch {
+            let raw = cb.raw.take().expect("CommandBuffer not dropped");
+            last = self.0.submit_direct_no_drain(raw);
+            deferred_maps.extend(core::mem::take(&mut cb.deferred_maps));
+            work_done.extend(core::mem::take(&mut cb.work_done));
         }
         // Schedule deferred maps strictly before `work_done` after every CB commits, then drain
         // once so no callback can re-enter mid-batch and map callbacks finish ahead of `work_done`.

@@ -23,9 +23,9 @@ pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
 use core::ffi::c_void;
 use core::fmt;
 use core::future::{Ready, ready};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rune_objc::Retained;
 use rune_objc::metal::{MTLDevice, MTLPixelFormat, MTLTexture};
@@ -263,15 +263,82 @@ impl Adapter {
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
         match super::device::new(self.0.device.clone(), self.0.caps, self.0.features, desc) {
-            Ok((dev, queue)) => ready(Ok((Device(Arc::new(dev)), Queue(Arc::new(queue))))),
+            Ok((dev, queue)) => {
+                ready(Ok((Device(Arc::new(dev), Arc::default()), Queue(Arc::new(queue)))))
+            }
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
     }
 }
 
+const EXPORTS_SCRATCH_POOL_CAP: usize = 8;
+const USED_BUFFERS_RETAIN_CAP: usize = 256;
+
+fn clear_and_cap_used_buffers(used: &mut Vec<Buffer>) {
+    used.clear();
+    if used.capacity() > USED_BUFFERS_RETAIN_CAP {
+        used.shrink_to(USED_BUFFERS_RETAIN_CAP);
+    }
+}
+
+/// Shared per-encoder pass lock and tracked-buffer scratch, pooled per [`Device`].
+#[derive(Default)]
+pub(super) struct ExportsEncoderScratch {
+    pub(super) active_pass: AtomicBool,
+    pub(super) used_buffers: Mutex<Vec<Buffer>>,
+}
+
+/// Bounded LIFO pool of exclusively owned [`ExportsEncoderScratch`] allocations (strict leaf lock).
+#[derive(Default)]
+pub(super) struct ExportsScratchPool {
+    items: Mutex<Vec<Arc<ExportsEncoderScratch>>>,
+}
+
+impl ExportsScratchPool {
+    #[inline]
+    pub(super) fn acquire(&self) -> Arc<ExportsEncoderScratch> {
+        let pooled = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        pooled.unwrap_or_default()
+    }
+
+    /// Clears `used` and any retained `scratch.used_buffers` outside every mutex, then returns
+    /// `scratch` to the pool only when exclusively owned (no live `forget_lifetime()` pass).
+    pub(super) fn release(&self, mut scratch: Arc<ExportsEncoderScratch>, mut used: Vec<Buffer>) {
+        clear_and_cap_used_buffers(&mut used);
+        let Some(inner) = Arc::get_mut(&mut scratch) else {
+            return;
+        };
+        inner.active_pass.store(false, Ordering::Release);
+        {
+            let slot = inner.used_buffers.get_mut().unwrap_or_else(|e| e.into_inner());
+            clear_and_cap_used_buffers(slot);
+            if used.capacity() > slot.capacity() {
+                core::mem::swap(slot, &mut used);
+            }
+        }
+        inner.used_buffers.clear_poison();
+        drop(used);
+        let overflow = {
+            let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            if items.len() < EXPORTS_SCRATCH_POOL_CAP {
+                items.push(scratch);
+                None
+            } else {
+                Some(scratch)
+            }
+        };
+        drop(overflow);
+    }
+
+    pub(super) fn clear(&self) {
+        let drained = core::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(drained);
+    }
+}
+
 /// Zero-vtable concrete Apple Metal logical device.
 #[derive(Clone)]
-pub struct Device(pub(super) Arc<MetalDevice>);
+pub struct Device(pub(super) Arc<MetalDevice>, Arc<ExportsScratchPool>);
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -384,6 +451,7 @@ impl Device {
 
     pub fn destroy(&self) {
         self.0.shared.error_hub.destroy();
+        self.1.clear();
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -604,7 +672,11 @@ impl Device {
 
     #[must_use]
     pub fn create_command_encoder(&self, desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
-        CommandEncoder::new(self.0.shared.clone(), MetalEncoder::new(self.0.shared.clone(), desc.label))
+        CommandEncoder::new(
+            self.0.shared.clone(),
+            MetalEncoder::new(self.0.shared.clone(), desc.label),
+            Arc::clone(&self.1),
+        )
     }
 
     /// # Safety
