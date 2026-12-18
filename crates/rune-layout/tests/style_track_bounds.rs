@@ -805,3 +805,143 @@ fn zero_min_auto_repeat_retains_zero_min_and_bounds_repetitions() {
     approx(st_fr.box_layout(root_fr).w, 0.0);
     approx(st_fr.box_layout(child).w, 0.0);
 }
+
+#[test]
+fn grid_auto_track_setters_update_axes_independently_clamp_clear_and_match_from_style_ref() {
+    let mut s = LayoutStyle::default();
+    s.set_grid_auto_columns(&[]);
+    assert!(s.grid_style().is_none());
+    s.set_grid_auto_rows(&[]);
+    assert!(s.grid_style().is_none());
+
+    let cols1 = [GridTrack::fixed(40.0), GridTrack::fr(1.0)];
+    let rows1 = [
+        GridTrack::fixed(24.0),
+        GridTrack::AUTO,
+        GridTrack::fixed(36.0),
+    ];
+    let cols2 = [GridTrack::fixed(80.0)];
+
+    s.set_grid_auto_columns(&cols1);
+    let (cols_ptr, box_ptr) = {
+        let g = s.grid_style().expect("grid style after auto cols");
+        assert_eq!(g.auto_cols(), cols1.as_slice());
+        assert!(g.auto_rows().is_empty());
+        assert!(g.auto_tracks.is_some());
+        (
+            g.auto_cols().as_ptr(),
+            g.auto_tracks.as_deref().map(core::ptr::from_ref),
+        )
+    };
+
+    s.set_grid_auto_rows(&rows1);
+    let rows_ptr = {
+        let g = s.grid_style().expect("grid style after auto rows");
+        assert_eq!(g.auto_cols(), cols1.as_slice());
+        assert_eq!(g.auto_cols().as_ptr(), cols_ptr);
+        assert_eq!(g.auto_tracks.as_deref().map(core::ptr::from_ref), box_ptr);
+        assert_eq!(g.auto_rows(), rows1.as_slice());
+        g.auto_rows().as_ptr()
+    };
+
+    s.set_grid_auto_columns(&cols2);
+    {
+        let g = s.grid_style().expect("grid style after updating auto cols");
+        assert_eq!(g.auto_cols(), cols2.as_slice());
+        assert_eq!(g.auto_rows(), rows1.as_slice());
+        assert_eq!(g.auto_rows().as_ptr(), rows_ptr);
+    }
+
+    s.set_grid_auto_columns(&[]);
+    {
+        let g = s.grid_style().expect("grid style while auto rows remain");
+        assert!(g.auto_cols().is_empty());
+        assert_eq!(g.auto_rows(), rows1.as_slice());
+        assert_eq!(g.auto_rows().as_ptr(), rows_ptr);
+        assert!(g.auto_tracks.is_some());
+    }
+
+    s.set_grid_auto_rows(&[]);
+    assert!(s.grid_style().is_none());
+    assert_eq!(s.heap_bytes(), 0);
+
+    // With explicit tracks present, clearing both auto axes drops `auto_tracks` to `None`.
+    s.set_grid_column_tracks(&cols1);
+    s.set_grid_auto_columns(&cols2);
+    let cols2_ptr = s.grid_style().expect("grid style").auto_cols().as_ptr();
+    s.set_grid_auto_rows(&rows1);
+    s.set_grid_auto_rows(&[]);
+    {
+        let g = s.grid_style().expect("grid style after clearing auto rows");
+        assert_eq!(g.auto_cols(), cols2.as_slice());
+        assert_eq!(g.auto_cols().as_ptr(), cols2_ptr);
+        assert!(g.auto_rows().is_empty());
+        assert!(g.auto_tracks.is_some());
+    }
+    s.set_grid_auto_columns(&[]);
+    {
+        let g = s.grid_style().expect("grid style with explicit cols");
+        assert!(g.auto_tracks.is_none());
+        assert!(g.auto_cols().is_empty());
+        assert!(g.auto_rows().is_empty());
+        assert_eq!(
+            g.cols,
+            Some(TrackDef::Explicit(Box::<[GridTrack]>::from(
+                cols1.as_slice()
+            )))
+        );
+    }
+    s.set_grid_row_tracks(&cols1);
+    assert_eq!(
+        s.grid_style().expect("grid style with explicit rows").rows,
+        Some(TrackDef::Explicit(Box::<[GridTrack]>::from(
+            cols1.as_slice()
+        ))),
+    );
+    s.set_grid_column_tracks(&[]);
+    s.set_grid_row_tracks(&[]);
+    assert!(s.grid_style().is_none());
+
+    // `MAX_GRID_TRACKS` clamping preserves the prefix on both auto axes.
+    let over: Vec<GridTrack> = (0..MAX_GRID_TRACKS + 17)
+        .map(|i| GridTrack::fixed(i as f32 + 1.0))
+        .collect();
+    s.set_grid_auto_columns(&over);
+    assert_eq!(
+        s.grid_style().expect("clamped cols").auto_cols(),
+        &over[..MAX_GRID_TRACKS]
+    );
+    s.set_grid_auto_rows(&over);
+    assert_eq!(
+        s.grid_style().expect("clamped rows").auto_rows(),
+        &over[..MAX_GRID_TRACKS]
+    );
+
+    // `from_style_ref` matches owned `from_style` across empty, single-axis, both, oversized, and
+    // hidden styles.
+    let cases = [
+        (Display::Grid, Vec::new(), Vec::new()),
+        (Display::Grid, cols1.to_vec(), Vec::new()),
+        (Display::Grid, Vec::new(), rows1.to_vec()),
+        (Display::Grid, cols2.to_vec(), rows1.to_vec()),
+        (Display::Grid, over.clone(), over),
+        (Display::None, cols1.to_vec(), Vec::new()),
+    ];
+    for (display, auto_cols, auto_rows) in cases {
+        let mut raw = Style::DEFAULT;
+        raw.display = display;
+        raw.grid_auto_columns = auto_cols;
+        raw.grid_auto_rows = auto_rows;
+        let from_ref = LayoutStyle::from_style_ref(&raw);
+        let from_owned = LayoutStyle::from_style(raw);
+        assert_eq!(from_ref, from_owned);
+        assert_eq!(
+            from_ref
+                .grid_style()
+                .is_some_and(|g| g.auto_tracks.is_some()),
+            from_owned
+                .grid_style()
+                .is_some_and(|g| g.auto_tracks.is_some()),
+        );
+    }
+}
