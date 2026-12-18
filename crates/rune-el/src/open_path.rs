@@ -135,10 +135,38 @@ impl OpenWithRequest {
 pub type OpenWithFn =
     Box<dyn FnOnce(crate::states::States<'_>, Result<(), OpenPathError>, &mut crate::Tx)>;
 
-/// Thread-safe completion channel invoked once from a background launcher worker (or macOS
+/// Thread-safe, one-shot completion guard invoked from a background launcher worker (or macOS
 /// `NSWorkspace` completion block) with the outcome of an [`OpenWithRequest`].
+///
+/// Dropping the guard without calling [`Self::send`] delivers
+/// `Err(OpenPathError::Failed("open request cancelled"))` and wakes the host so callbacks are
+/// never leaked.
 #[doc(hidden)]
-pub type OpenWithReply = Box<dyn FnOnce(Result<(), OpenPathError>) + Send + 'static>;
+pub struct OpenWithReply {
+    send: Option<Box<dyn FnOnce(Result<(), OpenPathError>) + Send + 'static>>,
+}
+
+impl OpenWithReply {
+    /// Wraps a one-shot reply closure in a drop-safe guard.
+    pub fn new(send: impl FnOnce(Result<(), OpenPathError>) + Send + 'static) -> Self {
+        Self { send: Some(Box::new(send)) }
+    }
+
+    /// Delivers `result` once and disarms the [`Drop`] fallback.
+    pub fn send(mut self, result: Result<(), OpenPathError>) {
+        if let Some(f) = self.send.take() {
+            f(result);
+        }
+    }
+}
+
+impl Drop for OpenWithReply {
+    fn drop(&mut self) {
+        if let Some(f) = self.send.take() {
+            f(Err(OpenPathError::Failed("open request cancelled".into())));
+        }
+    }
+}
 
 /// Single-take callback wrapper; `Tx` is `Clone`, so clones share it and the runtime takes it once.
 #[derive(Clone)]
@@ -216,7 +244,7 @@ impl OpenWithPending {
         self.callbacks.push((id, f));
         let completed = Arc::clone(&self.completed);
         let wake = self.wake.clone();
-        let reply: OpenWithReply = Box::new(move |result| {
+        let reply = OpenWithReply::new(move |result| {
             completed
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -231,6 +259,19 @@ impl OpenWithPending {
     pub fn take_callback(&mut self, id: u64) -> Option<OpenWithFn> {
         let pos = self.callbacks.iter().position(|(k, _)| *k == id)?;
         Some(self.callbacks.remove(pos).1)
+    }
+
+    /// Removes a pending callback and discards any already-queued completion for `id`.
+    pub fn cancel(&mut self, id: u64) -> Option<OpenWithFn> {
+        let cb = self.take_callback(id);
+        let mut guard = self
+            .completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.is_empty() {
+            guard.retain(|(k, _)| *k != id);
+        }
+        cb
     }
 
     pub fn has_completed(&self) -> bool {
@@ -458,11 +499,7 @@ impl crate::Tx {
         _paths: impl IntoIterator<Item = impl AsRef<Path>>,
         _on_result: impl FnOnce(&mut S, Result<(), OpenPathError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenPathError> {
-        if crate::hooks::offscreen_dialogs_suppressed() {
-            Ok(())
-        } else {
-            Err(OpenPathError::Unsupported)
-        }
+        Err(OpenPathError::Unsupported)
     }
 
     #[inline(always)]
@@ -471,11 +508,7 @@ impl crate::Tx {
         _request: OpenWithRequest,
         _on_result: impl FnOnce(&mut S, Result<(), OpenPathError>, &mut crate::Tx) + 'static,
     ) -> Result<(), OpenPathError> {
-        if crate::hooks::offscreen_dialogs_suppressed() {
-            Ok(())
-        } else {
-            Err(OpenPathError::Unsupported)
-        }
+        Err(OpenPathError::Unsupported)
     }
 }
 
@@ -585,5 +618,81 @@ fn has_embedded_nul(os: &OsStr) -> bool {
     #[cfg(not(any(unix, windows)))]
     {
         os.to_string_lossy().contains('\0')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    #[test]
+    fn open_with_reply_drop_delivers_cancelled_and_wakes_once() {
+        let mut pending = OpenWithPending::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        pending.set_waker(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let (id, reply) = pending.register(Box::new(|_, _, _| {}));
+        assert!(!pending.has_completed());
+        drop(reply);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(pending.has_completed());
+
+        let mut drained = Vec::new();
+        assert!(pending.drain_completed(|_, res| drained.push(res)));
+        assert_eq!(drained, vec![Err(OpenPathError::Failed("open request cancelled".into()))]);
+        assert!(!pending.has_completed());
+        assert!(!pending.drain_completed(|_, _| unreachable!("must deliver once")));
+        assert!(pending.take_callback(id).is_none());
+
+        // Calling `send()` disarms the `Drop` fallback and delivers once.
+        let (_, reply2) = pending.register(Box::new(|_, _, _| {}));
+        reply2.send(Ok(()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        let mut drained2 = Vec::new();
+        assert!(pending.drain_completed(|_, res| drained2.push(res)));
+        assert_eq!(drained2, vec![Ok(())]);
+        assert!(!pending.drain_completed(|_, _| unreachable!("must not fire on drop after send")));
+
+        // Cancelling removes both the callback and any queued completion entry.
+        let (id3, reply3) = pending.register(Box::new(|_, _, _| {}));
+        reply3.send(Err(OpenPathError::Failed("early".into())));
+        assert!(pending.cancel(id3).is_some());
+        assert!(pending.cancel(id3).is_none());
+        assert!(!pending.has_completed());
+        assert!(!pending.drain_completed(|_, _| unreachable!("cancelled callback must not drain")));
+    }
+
+    #[cfg(not(feature = "desktop-shell"))]
+    #[test]
+    fn non_desktop_shell_callback_stubs_return_unsupported_without_invoking_callback() {
+        let mut tx = crate::Tx::default();
+        let called = Arc::new(AtomicUsize::new(0));
+        #[cfg(not(target_arch = "wasm32"))]
+        let _guard = rune_core::offscreen_latch::suppress_offscreen_dialogs();
+
+        let c1 = Arc::clone(&called);
+        assert_eq!(
+            tx.open_paths_with_then("/usr/bin/code", ["/tmp/a.txt"], move |_: &mut (), _, _| {
+                c1.fetch_add(1, Ordering::SeqCst);
+            }),
+            Err(OpenPathError::Unsupported),
+        );
+        let c2 = Arc::clone(&called);
+        let req = OpenWithRequest::new("/usr/bin/code", ["/tmp/a.txt"]).arg("--reuse-window");
+        assert_eq!(
+            tx.open_with(req, move |_: &mut (), _, _| {
+                c2.fetch_add(1, Ordering::SeqCst);
+            }),
+            Err(OpenPathError::Unsupported),
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 0);
     }
 }

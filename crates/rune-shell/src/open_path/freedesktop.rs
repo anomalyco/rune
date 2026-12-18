@@ -175,7 +175,7 @@ fn open_uri_portal(
                             eprintln!("rune: open_paths_with({app}): {e}");
                         }
                         if let Some(done) = on_done {
-                            done(res);
+                            done.send(res);
                         }
                     }
                 })

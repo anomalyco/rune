@@ -140,7 +140,7 @@ impl RuntimeCore {
                 if let Err(e) = launch(request, reply) {
                     eprintln!("rune: open_paths_with({app}): {e}");
                     if let Some(id) = id
-                        && let Some(f) = self.host.open_with_pending_mut().take_callback(id)
+                        && let Some(f) = self.host.open_with_pending_mut().cancel(id)
                     {
                         self.open_with_done(f, Err(e));
                     }

@@ -800,19 +800,20 @@ fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
     assert_eq!(replies.len(), 2);
     assert!(rt.take_open_with_requests().is_empty());
     assert!(!rt.core().has_open_with_results());
+    let wakes_before_async = wakes.load(Ordering::SeqCst);
 
     let handle = std::thread::spawn(move || {
         for (app, reply) in replies {
             if app == Path::new("async-ok") {
-                reply(Ok(()));
+                reply.send(Ok(()));
             } else {
-                reply(Err(OpenPathError::Failed("spawn enoent".into())));
+                reply.send(Err(OpenPathError::Failed("spawn enoent".into())));
             }
         }
     });
     handle.join().unwrap();
 
-    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before_async + 2);
     assert!(rt.core().has_open_with_results());
     rt.frame(1.0 / 60.0);
     assert!(!rt.core().has_open_with_results());
@@ -820,4 +821,86 @@ fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
     assert!(rt.state.contains(&("sync-err", Err(OpenPathError::Failed("worker stopped".into())))));
     assert!(rt.state.contains(&("async-ok", Ok(()))));
     assert!(rt.state.contains(&("async-err", Err(OpenPathError::Failed("spawn enoent".into())))));
+
+    // Dropping a reply without calling `send()` delivers cancelled and wakes once; a cloned
+    // `OpenWithCallback` and a `launch` that calls `reply.send()` AND returns `Err` each fire once.
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    let mut dropped_reply = None;
+    let shared_cb = open_with_callback(
+        |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| s.push(("cloned", res)),
+    );
+    let extra_calls = vec![
+        OpenWithCall {
+            request: OpenWithRequest::new("drop-me", ["/d.txt"]),
+            on_result: Some(open_with_callback(
+                |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                    s.push(("drop-me", res));
+                },
+            )),
+        },
+        OpenWithCall {
+            request: OpenWithRequest::new("cloned-1", ["/e.txt"]),
+            on_result: Some(shared_cb.clone()),
+        },
+        OpenWithCall {
+            request: OpenWithRequest::new("cloned-2", ["/f.txt"]),
+            on_result: Some(shared_cb),
+        },
+        OpenWithCall {
+            request: OpenWithRequest::new("send-and-err", ["/g.txt"]),
+            on_result: Some(open_with_callback(
+                |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                    s.push(("send-and-err", res));
+                },
+            )),
+        },
+    ];
+    rt.core_mut().dispatch_open_with(extra_calls, |req, on_done| {
+        if req.application == Path::new("drop-me") {
+            dropped_reply = on_done;
+            Ok(())
+        } else if req.application == Path::new("cloned-1") {
+            on_done.expect("first clone keeps callback").send(Ok(()));
+            Ok(())
+        } else if req.application == Path::new("cloned-2") {
+            assert!(on_done.is_none(), "second clone must not receive a callback");
+            Ok(())
+        } else {
+            on_done.expect("send-and-err callback").send(Err(OpenPathError::Failed("early".into())));
+            Err(OpenPathError::Failed("late".into()))
+        }
+    });
+    let wakes_after_dispatch = wakes.load(Ordering::SeqCst);
+    assert!(wakes_after_dispatch > wakes_before);
+    drop(dropped_reply);
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_after_dispatch + 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.iter().filter(|(k, _)| *k == "drop-me").count(),
+        1,
+    );
+    assert!(rt.state.contains(&("drop-me", Err(OpenPathError::Failed("open request cancelled".into())))));
+    assert_eq!(rt.state.iter().filter(|(k, _)| *k == "cloned").count(), 1);
+    assert_eq!(
+        rt.state.iter().filter(|(k, _)| *k == "send-and-err").collect::<Vec<_>>(),
+        vec![&("send-and-err", Err(OpenPathError::Failed("late".into())))],
+    );
+
+    // Offscreen suppression drops callback-bearing requests and delivers Failed on the next frame.
+    let _guard = crate::compose::suppress_offscreen_dialogs();
+    rt.host.open_urls_natively = false;
+    rt.update(|_, tx| {
+        let _ = tx.open_paths_with_then(
+            "suppressed",
+            ["/h.txt"],
+            |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                s.push(("suppressed", res));
+            },
+        );
+    });
+    assert!(rt.take_open_with_requests().is_empty());
+    rt.frame(1.0 / 60.0);
+    if SUPPORTED_PLATFORM {
+        assert!(rt.state.iter().any(|(k, r)| *k == "suppressed" && matches!(r, Err(OpenPathError::Failed(_)))));
+    }
 }

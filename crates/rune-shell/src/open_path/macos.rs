@@ -138,7 +138,7 @@ fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
 
 fn finish_reply(slot: &Arc<Mutex<Option<OpenWithReply>>>, result: Result<(), OpenPathError>) {
     if let Some(reply) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-        reply(result);
+        reply.send(result);
     }
 }
 
@@ -153,7 +153,7 @@ fn run_macos_open_with(request: OpenWithRequest, on_done: Option<OpenWithReply>)
         eprintln!("rune: open_paths_with({app}): {e}");
     }
     if let Some(done) = on_done {
-        done(res);
+        done.send(res);
     }
 }
 
@@ -201,7 +201,7 @@ fn launch_macos_app_bundle(
         Err(err) => {
             eprintln!("rune: open_paths_with({}): {err}", resolved_app.display());
             if let Some(done) = on_done {
-                done(Err(err));
+                done.send(Err(err));
             }
             return;
         }
