@@ -120,17 +120,29 @@ fn cancel_pointer_clears_touch_pan_pinch_and_handle_drag_while_delivering_cancel
     assert_eq!(prt.state.magnifies.last().map(|e| (e.phase, e.cancelled)), Some((GesturePhase::Ended, true)));
     assert_eq!(prt.state.wheels.last().map(|e| (e.phase, e.cancelled)), Some((GesturePhase::Ended, true)));
 
-    // 4. Same-frame queued Began + cancel_pointer() before frame() keeps Began/Ended paired.
+    // 4. Same-frame queued Began (completed paired sample) + cancel_pointer() before frame() keeps
+    //    Began/Ended paired, while an unpaired buffered half-sample is discarded without activating.
     prt.state.magnifies.clear();
     prt.state.wheels.clear();
     prt.touch(4, TouchPhase::Started, 100.0, 150.0, 0.10);
     prt.touch(5, TouchPhase::Started, 160.0, 150.0, 0.11);
+    prt.touch(4, TouchPhase::Moved, 100.0, 150.0, 0.12);
     prt.touch(5, TouchPhase::Moved, 210.0, 150.0, 0.12);
     prt.cancel_pointer();
     assert_eq!(prt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
     prt.frame(1.0 / 60.0);
     assert_eq!(prt.state.magnifies.first().map(|e| (e.phase, e.cancelled)), Some((GesturePhase::Began, false)));
     assert_eq!(prt.state.magnifies.last().map(|e| (e.phase, e.cancelled)), Some((GesturePhase::Ended, true)));
+    assert_eq!(prt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
+
+    prt.state.magnifies.clear();
+    prt.state.wheels.clear();
+    prt.touch(6, TouchPhase::Started, 100.0, 150.0, 0.20);
+    prt.touch(7, TouchPhase::Started, 160.0, 150.0, 0.21);
+    prt.touch(7, TouchPhase::Moved, 210.0, 150.0, 0.22);
+    prt.cancel_pointer();
+    prt.frame(1.0 / 60.0);
+    assert!(prt.state.magnifies.is_empty() && prt.state.wheels.is_empty());
     assert_eq!(prt.pointer.gesture_owners.magnify, capture::GestureOwner::Idle);
 }
 

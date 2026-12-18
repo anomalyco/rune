@@ -793,6 +793,6 @@ impl RuntimeCore {
     }
 
     pub fn has_pending_input(&self) -> bool {
-        !self.frame.queue.is_empty()
+        !self.frame.queue.is_empty() || self.pointer.touch.state.has_pending_two_finger_move()
     }
 }
