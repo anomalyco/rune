@@ -3,7 +3,7 @@
 //! and track alignment).
 
 use crate::geom::{AbstractAxis, AvailableSpace, Size};
-use crate::length::CompactLength;
+use crate::length::{CompactLength, MAX_GRID_TRACKS};
 use crate::scratch::{
     GridItemState, GridTrackState, apply_alignment_fallback, compute_alignment_offset,
 };
@@ -724,22 +724,22 @@ pub(super) fn collapse_empty_auto_fit(
     axis: AbstractAxis,
     range: core::ops::Range<usize>,
 ) {
-    let count = tracks.len() / 2;
+    let count = (tracks.len() / 2).min(MAX_GRID_TRACKS);
     let r_start = range.start.min(count);
     let r_end = range.end.min(count);
     if r_start >= r_end {
         return;
     }
-    let mut occupied = vec![false; count];
+    let mut occupied = [0u64; MAX_GRID_TRACKS.div_ceil(64)];
     for it in items {
         let (s, e) = it.cell_range(axis);
         for c in s..e.min(count) {
-            occupied[c] = true;
+            occupied[c >> 6] |= 1u64 << (c & 63);
         }
     }
     let mut seen_kept = r_start > 0;
     for c in r_start..r_end {
-        if !occupied[c] {
+        if (occupied[c >> 6] >> (c & 63)) & 1 == 0 {
             tracks[2 * c + 1].is_collapsed = true;
             tracks[2 * c + 1].base_size = 0.0;
             tracks[2 * c + 1].growth_limit = 0.0;

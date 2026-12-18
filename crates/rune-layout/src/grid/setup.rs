@@ -1,6 +1,7 @@
 //! CSS Grid entry dispatcher and container setup (`UniformGrid` -> general unnamed Grid).
 
 use crate::geom::{AbstractAxis, AvailableSpace, MaybeMath, MaybeResolve, ResolveOrZero, Size};
+use crate::length::GridTrack;
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio};
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
@@ -170,43 +171,45 @@ pub(crate) fn enter_grid(
     let col_gap_px = gap_style.width.resolve_or_zero(inner_size.width.or(avail_space.width.into_option())).max(0.0);
     let row_gap_px = gap_style.height.resolve_or_zero(inner_size.height.or(avail_space.height.into_option())).max(0.0);
 
-    let (exp_cols, exp_rows, auto_cols, auto_rows) = {
-        let gs = solver.store.styles[idx].grid_style();
-        let ec = auto_place::expand_axis(
-            gs.and_then(|g| g.cols.as_ref()),
-            inner_size.width,
-            min_size.width.maybe_sub(inset_sum.width),
-            max_size.width.maybe_sub(inset_sum.width).or(avail_space.width.into_option()),
-            col_gap_px,
-        );
-        let er = auto_place::expand_axis(
-            gs.and_then(|g| g.rows.as_ref()),
-            inner_size.height,
-            min_size.height.maybe_sub(inset_sum.height),
-            max_size.height.maybe_sub(inset_sum.height).or(avail_space.height.into_option()),
-            row_gap_px,
-        );
-        let ac = gs.map_or_else(Vec::new, |g| g.auto_cols().to_vec());
-        let ar = gs.map_or_else(Vec::new, |g| g.auto_rows().to_vec());
-        (ec, er, ac, ar)
-    };
-    let col_base = solver.store.scratch.grid_cols.len() as u32;
-    let row_base = solver.store.scratch.grid_rows.len() as u32;
-    let item_base = solver.store.scratch.grid_items.len() as u32;
+    let store = &mut *solver.store;
+    let gs = store.styles[idx].grid_style();
+    let exp_cols = auto_place::expand_axis(
+        gs.and_then(|g| g.cols.as_ref()),
+        inner_size.width,
+        min_size.width.maybe_sub(inset_sum.width),
+        max_size.width.maybe_sub(inset_sum.width).or(avail_space.width.into_option()),
+        col_gap_px,
+    );
+    let exp_rows = auto_place::expand_axis(
+        gs.and_then(|g| g.rows.as_ref()),
+        inner_size.height,
+        min_size.height.maybe_sub(inset_sum.height),
+        max_size.height.maybe_sub(inset_sum.height).or(avail_space.height.into_option()),
+        row_gap_px,
+    );
+    let (col_auto_fit, row_auto_fit) = (exp_cols.is_auto_fit, exp_rows.is_auto_fit);
+    let auto_cols: &[GridTrack] = gs.map_or(&[], |g| g.auto_cols());
+    let auto_rows: &[GridTrack] = gs.map_or(&[], |g| g.auto_rows());
+    let col_base = store.scratch.grid_cols.len() as u32;
+    let row_base = store.scratch.grid_rows.len() as u32;
+    let item_base = store.scratch.grid_items.len() as u32;
     let counts = auto_place::collect_and_place(
-        solver,
+        &store.meta,
+        &store.styles,
+        &store.curr_children,
+        &mut store.scratch,
         node,
-        &exp_cols.tracks,
-        &exp_rows.tracks,
-        &auto_cols,
-        &auto_rows,
+        exp_cols.tracks,
+        exp_rows.tracks,
+        auto_cols,
+        auto_rows,
         flow,
         gap_style.width,
         gap_style.height,
     );
-    let col_end = solver.store.scratch.grid_cols.len() as u32;
-    let row_end = solver.store.scratch.grid_rows.len() as u32;
-    let item_end = solver.store.scratch.grid_items.len() as u32;
+    let col_end = store.scratch.grid_cols.len() as u32;
+    let row_end = store.scratch.grid_rows.len() as u32;
+    let item_end = store.scratch.grid_items.len() as u32;
 
     let mut state = GridResumeState {
         node,
@@ -224,8 +227,8 @@ pub(crate) fn enter_grid(
         direction,
         is_scroll,
         keep_detail,
-        col_auto_fit: exp_cols.is_auto_fit,
-        row_auto_fit: exp_rows.is_auto_fit,
+        col_auto_fit,
+        row_auto_fit,
         col_neg_implicit: counts.col_neg_implicit,
         col_explicit: counts.col_explicit,
         col_count: counts.col_count,

@@ -274,6 +274,10 @@ pub(crate) struct SolverScratch {
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_occ: Vec<u64>,
     #[cfg(any(feature = "css-grid", test))]
+    pub(crate) grid_defs: Vec<(Option<(i32, i32)>, Option<(i32, i32)>)>,
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) grid_cursors: Vec<usize>,
+    #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_baselines: Vec<f32>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_frozen: Vec<u8>,
@@ -292,6 +296,10 @@ pub(crate) struct SolverScratch {
     peak_grid_items: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_occ: usize,
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) peak_grid_defs: usize,
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) peak_grid_cursors: usize,
     peak_oof: usize,
 }
 
@@ -357,6 +365,10 @@ impl SolverScratch {
             #[cfg(any(feature = "css-grid", test))]
             grid_occ: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
+            grid_defs: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
+            grid_cursors: Vec::new(),
+            #[cfg(any(feature = "css-grid", test))]
             grid_baselines: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_frozen: Vec::new(),
@@ -375,6 +387,10 @@ impl SolverScratch {
             peak_grid_items: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_occ: 0,
+            #[cfg(any(feature = "css-grid", test))]
+            peak_grid_defs: 0,
+            #[cfg(any(feature = "css-grid", test))]
+            peak_grid_cursors: 0,
             peak_oof: 0,
         }
     }
@@ -392,6 +408,8 @@ impl SolverScratch {
             self.grid_rows.clear();
             self.grid_items.clear();
             self.grid_occ.clear();
+            self.grid_defs.clear();
+            self.grid_cursors.clear();
             self.grid_baselines.clear();
             self.grid_frozen.clear();
             self.uniform_contribs.clear();
@@ -418,6 +436,8 @@ impl SolverScratch {
         self.peak_grid_rows = self.peak_grid_rows.max(self.grid_rows.len());
         self.peak_grid_items = self.peak_grid_items.max(self.grid_items.len());
         self.peak_grid_occ = self.peak_grid_occ.max(self.grid_occ.len());
+        self.peak_grid_defs = self.peak_grid_defs.max(self.grid_defs.len());
+        self.peak_grid_cursors = self.peak_grid_cursors.max(self.grid_cursors.len());
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -432,6 +452,8 @@ impl SolverScratch {
             * size_of::<GridTrackState>()
             + self.grid_items.capacity() * size_of::<GridItemState>()
             + self.grid_occ.capacity() * size_of::<u64>()
+            + self.grid_defs.capacity() * size_of::<(Option<(i32, i32)>, Option<(i32, i32)>)>()
+            + self.grid_cursors.capacity() * size_of::<usize>()
             + self.grid_baselines.capacity() * size_of::<f32>()
             + self.grid_frozen.capacity() * size_of::<u8>()
             + self.uniform_contribs.capacity() * size_of::<(u32, Rect<f32>)>();
@@ -471,6 +493,8 @@ impl SolverScratch {
                 shrink_scratch_vec(&mut self.grid_rows, &mut self.peak_grid_rows, 32);
                 shrink_scratch_vec(&mut self.grid_items, &mut self.peak_grid_items, 64);
                 shrink_scratch_vec(&mut self.grid_occ, &mut self.peak_grid_occ, 16);
+                shrink_scratch_vec(&mut self.grid_defs, &mut self.peak_grid_defs, 64);
+                shrink_scratch_vec(&mut self.grid_cursors, &mut self.peak_grid_cursors, 32);
                 self.grid_baselines.clear();
                 if self.grid_baselines.capacity() > 32 {
                     self.grid_baselines.shrink_to(32);
