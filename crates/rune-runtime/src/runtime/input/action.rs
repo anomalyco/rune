@@ -49,12 +49,12 @@ use queue::{handler_name_for, stall_path};
     /// `El::on_pressing_change`: passive press-ownership observer (path, pressing, press id).
     PressingChange(types::NodePath, bool, u64),
     /// `El::on_selection_change`.
-    SelectionChange(String, crate::SelectionChange),
+    SelectionChange(types::NodePath, crate::SelectionChange),
     AtBottom(types::NodePath, bool),
-    ScrollSnap(String, Option<std::rc::Rc<str>>),
-    GrowthSettled(String),
+    ScrollSnap(types::NodePath, Option<std::rc::Rc<str>>),
+    GrowthSettled(types::NodePath),
     AnimComplete {
-        path: Option<String>,
+        path: Option<types::NodePath>,
         token: u64,
         finished: bool,
     },

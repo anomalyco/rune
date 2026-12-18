@@ -1,0 +1,1 @@
+- Store 8-byte reference-counted `NodePath` instead of heap-allocated `String` in `Action::SelectionChange`, `Action::ScrollSnap`, `Action::GrowthSettled`, `Action::AnimComplete`, `HoverDelays`, and `PressRepeat` (`Repeat::Armed::path` and `Effect::Fire`), cloning live `Node::path` handles instead of allocating per event or delay step.

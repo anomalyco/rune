@@ -91,12 +91,12 @@ impl RuntimeCore {
             | Action::DragEnd(p, _)
             | Action::LongPress(p, _)
             | Action::LongPressDrag(p, _)
-            | Action::EdgeDrag(p, _) => self.path_local_only(p.as_str()),
-            Action::Dismiss(p)
+            | Action::EdgeDrag(p, _)
             | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
-            | Action::SelectionChange(p, _)
+            | Action::SelectionChange(p, _) => self.path_local_only(p.as_str()),
+            Action::Dismiss(p)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, ..)
@@ -593,9 +593,9 @@ impl IntoIterator for ActionQueue {
         | Action::DragEnd(path, _)
         | Action::LongPress(path, _)
         | Action::LongPressDrag(path, _)
-        | Action::EdgeDrag(path, _) => Some(path.as_str()),
-        Action::SelectionChange(path, _)
-        | Action::Press(path, ..)
+        | Action::EdgeDrag(path, _)
+        | Action::SelectionChange(path, _) => Some(path.as_str()),
+        Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
         | Action::ModifiedPress(path, ..)
@@ -720,10 +720,10 @@ impl IntoIterator for ActionQueue {
         | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
         | Action::ScreenLayout(path, _)
-        | Action::ScrimWheelDismiss(path) => Some(path.as_str()),
-        Action::Dismiss(path)
+        | Action::ScrimWheelDismiss(path)
         | Action::ScrollSnap(path, _)
-        | Action::GrowthSettled(path)
+        | Action::GrowthSettled(path) => Some(path.as_str()),
+        Action::Dismiss(path)
         | Action::Focus(path, ..)
         | Action::FocusControl(path) => Some(path),
         _ => action_path(action),

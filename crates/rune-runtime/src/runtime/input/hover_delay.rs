@@ -116,7 +116,7 @@ use super::*;
 /// come due together report in the order they started, and shown hovers in the order they
 /// were shown.
 #[derive(Default)]
-#[doc(hidden)] pub struct HoverDelays(#[doc(hidden)] pub Vec<(String, Delayed)>);
+#[doc(hidden)] pub struct HoverDelays(#[doc(hidden)] pub Vec<(types::NodePath, Delayed)>);
 
 impl HoverDelays {
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
@@ -150,7 +150,7 @@ impl HoverDelays {
     }
 
     /// Steps `path`'s report.
-    #[doc(hidden)] pub fn step(&mut self, path: &str, event: Event) -> Effects<Effect> {
+    #[doc(hidden)] pub fn step(&mut self, path: &types::NodePath, event: Event) -> Effects<Effect> {
         let at = self.0.iter().position(|(p, _)| p == path);
         let mut state = at.map(|i| self.0[i].1);
         let effects = step(&mut state, event);
@@ -162,7 +162,7 @@ impl HoverDelays {
                     self.0.push((path, s));
                 }
             }
-            (None, Some(s)) => self.0.push((path.to_owned(), s)),
+            (None, Some(s)) => self.0.push((path.clone(), s)),
             (None, None) => {}
         }
         effects
@@ -173,14 +173,14 @@ impl capture::PointerState {
     /// Steps `path`'s delayed report, pushing any hover change to `queue` and returning a wake deadline.
     #[doc(hidden)] pub fn step_hover_delay(
         &mut self,
-        path: &str,
+        path: &types::NodePath,
         event: Event,
         queue: &mut ActionQueue,
     ) -> Option<f64> {
         let mut wake = None;
         for effect in self.hover_delays.step(path, event) {
             match effect {
-                Effect::Report(inside) => queue.push(Action::HoverChange(path.into(), inside)),
+                Effect::Report(inside) => queue.push(Action::HoverChange(path.clone(), inside)),
                 Effect::WakeAt(due) => wake = Some(due),
             }
         }
@@ -192,9 +192,9 @@ impl capture::PointerState {
         if !self.hover_delays.waiting() {
             return;
         }
-        let paths: Vec<String> = self.hover_delays.paths().map(str::to_owned).collect();
-        for path in paths {
-            let _ = self.step_hover_delay(&path, Event::Due { now }, queue);
+        let paths: Vec<types::NodePath> = self.hover_delays.0.iter().map(|(p, _)| p.clone()).collect();
+        for path in &paths {
+            let _ = self.step_hover_delay(path, Event::Due { now }, queue);
         }
     }
 
@@ -216,9 +216,9 @@ impl capture::PointerState {
 
     /// The window lost focus: every shown hover hears its leave, and the waits stop.
     #[doc(hidden)] pub fn end_hover_delays(&mut self, queue: &mut ActionQueue) {
-        let paths: Vec<String> = self.hover_delays.paths().map(str::to_owned).collect();
-        for path in paths {
-            let _ = self.step_hover_delay(&path, Event::Ended, queue);
+        let paths: Vec<types::NodePath> = self.hover_delays.0.iter().map(|(p, _)| p.clone()).collect();
+        for path in &paths {
+            let _ = self.step_hover_delay(path, Event::Ended, queue);
         }
     }
 }
@@ -226,19 +226,13 @@ impl capture::PointerState {
 impl RuntimeCore {
     /// Starts or drops the waits of `hover_delays` elements whose inside changed.
     #[doc(hidden)] pub fn settle_hover_delays(&mut self) {
-        let mut paths =
+        let mut paths: Vec<types::NodePath> =
             Vec::with_capacity(self.pointer.hover_delays.0.len() + self.pointer.hover_within.len());
-        paths.extend(self.pointer.hover_delays.paths().map(str::to_owned));
-        paths.extend(
-            self.pointer
-                .hover_within
-                .iter()
-                .filter(|p| {
-                    self.node(p)
-                        .is_some_and(|n| n.handlers.hover_delay != [0.0; 2])
-                })
-                .cloned(),
-        );
+        paths.extend(self.pointer.hover_delays.0.iter().map(|(p, _)| p.clone()));
+        paths.extend(self.pointer.hover_within.iter().filter_map(|p| {
+            let n = self.node(p)?;
+            (n.handlers.hover_delay != [0.0; 2]).then(|| n.path.clone())
+        }));
         rune_core::sort::small_sort_unstable_by(&mut paths, |a, b| a < b);
         paths.dedup();
         let now = self.now_clock();
@@ -250,7 +244,7 @@ impl RuntimeCore {
             // stops waiting.
             let event = match self.node(&path).map(|n| n.handlers.hover_delay) {
                 Some(delay) => Event::Settle {
-                    inside: self.pointer.hover_within.contains(&path),
+                    inside: self.pointer.hover_within.iter().any(|p| p.as_str() == path.as_str()),
                     may_enter,
                     delay,
                     now,
@@ -275,10 +269,10 @@ impl RuntimeCore {
 
     /// Re-arms `path`'s delayed enter for `delay` from `self.clock` while the pointer remains
     /// inside `path` (`Tx::defer_hover_enter`).
-    #[doc(hidden)] pub fn defer_hover_enter(&mut self, path: &str, delay: std::time::Duration) {
+    #[doc(hidden)] pub fn defer_hover_enter(&mut self, path: &types::NodePath, delay: std::time::Duration) {
         if self.pointer.press.is_held()
             || self.pointer.hover_paused
-            || !self.pointer.hover_within.iter().any(|p| p == path)
+            || !self.pointer.hover_within.iter().any(|p| p.as_str() == path.as_str())
             || !self.node(path).is_some_and(|n| n.handlers.hover_delay != [0.0; 2])
         {
             return;

@@ -584,7 +584,7 @@ impl RuntimeCore {
     fn dispatch_drag(
         &mut self,
         app: &mut dyn AppDriver,
-        path: &str,
+        path: &types::NodePath,
         mut d: Drag,
         button: crate::PointerButton,
         repeat: bool,
@@ -598,7 +598,7 @@ impl RuntimeCore {
             .or_else(|| {
                 self.pointer
                     .press_held()
-                    .filter(|h| h.path == path && self.virtual_drag_alive(path))
+                    .filter(|h| h.path == path.as_str() && self.virtual_drag_alive(path))
                     .and_then(|h| h.drag_handler.clone())
             })
             .or_else(|| {
