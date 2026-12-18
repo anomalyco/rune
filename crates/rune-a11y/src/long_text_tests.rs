@@ -4,7 +4,7 @@ use crate::long_text::{
     long_text, long_text_selection, spelling_in_range, spelling_run_at, spelling_spans,
 };
 use crate::model::{Node, NodeId, TreeId, TreeInfo, TreeUpdate, UpdateKind};
-use crate::roles::{Role, TextDirection};
+use crate::roles::{Role, TextDirection, TextPosition, TextSelection};
 use crate::tree::A11yTree;
 
 #[test]
