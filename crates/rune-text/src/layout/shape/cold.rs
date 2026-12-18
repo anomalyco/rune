@@ -627,11 +627,48 @@ impl TextSystem {
                     },
                 )
             };
-            if scan.may_have_guarded_symbol {
-                crate::layout::symbol_spacing::merge_symbol_spacing(
-                    layout, text, scale, &mut exact,
-                    |at| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0)),
-                );
+            if scan.may_have_guarded_symbol
+                && scale.is_finite()
+                && scale > 0.0
+                && crate::layout::symbol_spacing::guarded_symbol_span(text).is_some()
+            {
+                // Compute collision clearance on the canonical unwrapped, start-aligned,
+                // unindented break so Stage-1 `ShapedParagraph` advances remain independent of
+                // wrap width, alignment, and indentation across cached and paragraph rebreaks.
+                let canonical = !indented
+                    && !has_indented_blocks
+                    && spec.line_layouts.is_empty()
+                    && text_indent == 0.0
+                    && hanging_indent == crate::HangingIndent::None
+                    && !fit
+                    && !pretty
+                    && align == Alignment::Start
+                    && (max_width.is_none()
+                        || (!layout.is_rtl()
+                            && layout.shaped.para_base_levels.is_empty()
+                            && layout.line_extras.is_empty()
+                            && layout.lines().all(|l| {
+                                matches!(
+                                    l.break_reason(),
+                                    crate::BreakReason::None | crate::BreakReason::Explicit
+                                )
+                            })));
+                let base_at = |at: usize| span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0));
+                if canonical {
+                    crate::layout::symbol_spacing::merge_symbol_spacing(
+                        layout, text, scale, &mut exact, base_at,
+                    );
+                } else {
+                    let mut probe = BrokenParagraph::default();
+                    self.engine_scratch.rebreak_into(
+                        &mut probe,
+                        Arc::clone(&layout.shaped),
+                        &EngineBreakParams::default(),
+                    );
+                    crate::layout::symbol_spacing::merge_symbol_spacing(
+                        &probe, text, scale, &mut exact, base_at,
+                    );
+                }
             }
             if !exact.is_empty() {
                 build_into(

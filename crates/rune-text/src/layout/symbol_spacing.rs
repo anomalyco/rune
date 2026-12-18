@@ -200,7 +200,7 @@ fn is_ascii_ws_byte(b: u8) -> bool {
 
 /// Byte span covering every collision-guarded symbol in `text` that is not provably isolated by
 /// ASCII whitespace on both sides, or `None` when no guarded symbol can collide with a neighbor.
-fn guarded_symbol_span(text: &str) -> Option<Range<usize>> {
+pub(crate) fn guarded_symbol_span(text: &str) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let mut min_byte = usize::MAX;
     let mut max_byte = 0usize;

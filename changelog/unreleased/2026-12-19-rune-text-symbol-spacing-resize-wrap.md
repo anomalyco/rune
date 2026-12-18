@@ -1,0 +1,1 @@
+- **Text (`rune-text`):** Compute adjacent-symbol collision spacing against the canonical unwrapped, start-aligned, unindented break during cold layout so Stage-1 `ShapedParagraph` advances stay independent of wrap width, alignment, and indentation, matching fresh line wrapping after resize on both single-paragraph and multi-paragraph layouts without discarding cached shapes.
