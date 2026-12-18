@@ -684,7 +684,7 @@ fn context_menu_opens_without_swipe_actions_and_swiping_is_noop() {
     // Zero swipe actions -> no bogus accessibility custom actions and no swipe tray/offset.
     let tree = rt.accessibility_json();
     let row0 = find_a11y(&tree, "post-0").expect("post-0 in accessibility tree");
-    assert!(row0["customActions"].as_array().is_none_or(Vec::is_empty));
+    assert!(row0["customActions"].as_array().is_none_or(|items| items.is_empty()));
     for (start_x, end_x) in [(20.0, 260.0), (300.0, 40.0)] {
         rt.touch(1, TouchPhase::Started, start_x, 24.0, 0.0);
         rt.touch(1, TouchPhase::Moved, end_x, 24.0, 0.15);
