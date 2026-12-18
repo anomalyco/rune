@@ -9,10 +9,10 @@ use super::super::incremental::take_incremental_hits;
 use super::{MinTop2, scan_min_content_width, take_min_width_hits};
 use crate::engine::breaker::splice::last_rebuilt_lines;
 use crate::paragraphs::ParagraphLayout;
-use crate::paragraphs::keying::hints::{clear_edit_hints, fx_hash_bytes};
 use crate::{
     Alignment, FontConfig, HangingIndent, Keep, Span, TextDir, TextInput, TextLayout, TextSystem,
 };
+use rune_text_types::edit::hints::{clear_edit_hints, fx_hash_bytes};
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
@@ -491,4 +491,190 @@ fn width_only_probe_fails_closed_for_ineligible_inputs() {
         ts.try_measure_min_content_width_only(&total_fit, 1.0, None)
             .is_none()
     );
+}
+
+fn cold_min_width_spec(spec: &TextInput<'_>, scale: f32) -> f32 {
+    let mut ts = isolated_inter();
+    ts.layout_for_spec(spec, scale, Some(0.0), Alignment::Start)
+        .width()
+}
+
+fn assert_probe_or_fallback_matches_cold(
+    ts: &mut TextSystem,
+    spec: &TextInput<'_>,
+    scale: f32,
+    predicted_width: Option<f32>,
+    label: &str,
+) -> Option<f32> {
+    let probed = ts.try_measure_min_content_width_only(spec, scale, predicted_width);
+    let resolved = probed.unwrap_or_else(|| {
+        ts.layout_for_spec(spec, scale, Some(0.0), Alignment::Start)
+            .width()
+    });
+    let expected = cold_min_width_spec(spec, scale);
+    assert_eq!(
+        resolved.to_bits(),
+        expected.to_bits(),
+        "{label}: resolved {resolved} (probed={probed:?}) != cold {expected}",
+    );
+    probed
+}
+
+#[test]
+fn min_content_cold_parity_cjk_empty_font_size_rtl_and_bidi() {
+    clear_edit_hints();
+    let style_14 = TextStyle::new(14.0, 400.0).lh(20.0);
+    let mut ts = isolated_inter();
+    let model = next_model_id();
+    let mut rev = 1u64;
+
+    // 1. CJK (pure and mixed with ASCII) across scales and wrap_anywhere modes.
+    let cjk = "日本語のテキスト折り返しテスト、漢字とひらがなとカタカナ。".repeat(12);
+    let cjk_mixed = "日本語のテスト alpha beta 漢字とカタカナ。".repeat(12);
+    for (label, text) in [("cjk", &cjk), ("cjk_mixed", &cjk_mixed)] {
+        for scale in [1.0_f32, 1.5] {
+            for wrap_anywhere in [false, true] {
+                let mut spec = TextInput::plain(text, &[], style_14);
+                spec.wrap_anywhere = wrap_anywhere;
+                assert_probe_or_fallback_matches_cold(
+                    &mut ts,
+                    &spec,
+                    scale,
+                    Some(320.0 * scale),
+                    &format!("{label} s={scale} wa={wrap_anywhere}"),
+                );
+                let mut scan_ts = isolated_inter();
+                let def =
+                    scan_ts.layout_for_spec(&spec, scale, Some(320.0 * scale), Alignment::Start);
+                if let Some(scanned) = scan_min_content_width(&def.shaped, wrap_anywhere) {
+                    let expected = cold_min_width_spec(&spec, scale);
+                    assert_eq!(
+                        scanned.max().to_bits(),
+                        expected.to_bits(),
+                        "{label} scan s={scale} wa={wrap_anywhere}",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Empty text (both initially and after warming the slot with a long paragraph).
+    let empty_spec = TextInput::plain("", &[], style_14);
+    assert!(
+        assert_probe_or_fallback_matches_cold(&mut ts, &empty_spec, 1.0, None, "empty").is_none()
+    );
+    let long = "alpha beta gamma supercalifragilistic delta epsilon zeta. ".repeat(8);
+    assert!(long.len() >= 256);
+    note_hint(&long, model, rev);
+    let long_14 = TextInput::plain(&long, &[], style_14);
+    let probed_14 =
+        assert_probe_or_fallback_matches_cold(&mut ts, &long_14, 1.0, Some(320.0), "long 14pt")
+            .expect("long LTR paragraph must hit width-only probe");
+    ts.end_commit();
+    rev += 1;
+    note_hint("", model, rev);
+    assert!(
+        assert_probe_or_fallback_matches_cold(
+            &mut ts,
+            &empty_spec,
+            1.0,
+            Some(320.0),
+            "empty after warm",
+        )
+        .is_none()
+    );
+    ts.end_commit();
+
+    // 3. Font-size change on the same text and TextSystem (up, down, and non-positive fail-closed).
+    let style_24 = TextStyle::new(24.0, 400.0).lh(32.0);
+    let style_10 = TextStyle::new(10.0, 400.0).lh(14.0);
+    let style_0 = TextStyle::new(0.0, 400.0);
+    for (label, style, scale) in [
+        ("font 24pt", style_24, 1.0_f32),
+        ("font 10pt", style_10, 1.0),
+        ("font 18pt@1.25", TextStyle::new(18.0, 400.0).lh(24.0), 1.25),
+    ] {
+        rev += 1;
+        note_hint(&long, model, rev);
+        let spec = TextInput::plain(&long, &[], style);
+        let w = assert_probe_or_fallback_matches_cold(&mut ts, &spec, scale, Some(320.0), label)
+            .expect("font-size change must still hit width-only probe");
+        if label == "font 24pt" {
+            assert!(w > probed_14, "24pt ({w}) must exceed 14pt ({probed_14})");
+        } else if label == "font 10pt" {
+            assert!(
+                w < probed_14,
+                "10pt ({w}) must be narrower than 14pt ({probed_14})"
+            );
+        }
+        ts.end_commit();
+    }
+    let zero_spec = TextInput::plain(&long, &[], style_0);
+    assert!(
+        assert_probe_or_fallback_matches_cold(&mut ts, &zero_spec, 1.0, None, "font 0pt").is_none()
+    );
+
+    // 4. RTL (Hebrew and Arabic, Fixed RTL and Plaintext) fails closed and matches cold width.
+    let hebrew = "שלום עולם בדיקת רוחב מינימלי טקסט עברי ארוך. ".repeat(12);
+    let arabic = "مرحبا بالعالم اختبار العرض الأدنى للنص العربي الطويل. ".repeat(12);
+    for (label, text, dir, by_para) in [
+        (
+            "hebrew fixed",
+            &hebrew,
+            TextDir::Fixed(crate::Flow::Rtl),
+            false,
+        ),
+        ("hebrew plain bp", &hebrew, TextDir::Plaintext(None), true),
+        (
+            "arabic fixed",
+            &arabic,
+            TextDir::Fixed(crate::Flow::Rtl),
+            false,
+        ),
+    ] {
+        rev += 1;
+        note_hint(text, model, rev);
+        let spec = TextInput {
+            dir,
+            by_paragraph: by_para,
+            ..TextInput::plain(text, &[], style_14)
+        };
+        assert!(
+            assert_probe_or_fallback_matches_cold(&mut ts, &spec, 1.0, Some(320.0), label)
+                .is_none()
+        );
+    }
+
+    // 5. BiDi (mixed LTR + RTL with LTR and RTL leads) matches cold width bit-for-bit.
+    let bidi_ltr = format!("{long} שלום עולם trailing words");
+    let bidi_rtl = format!("שלום עולם {long} בדיקה");
+    for (label, text, dir) in [
+        ("bidi ltr plain", &bidi_ltr, TextDir::Plaintext(None)),
+        (
+            "bidi ltr fixed",
+            &bidi_ltr,
+            TextDir::Fixed(crate::Flow::Ltr),
+        ),
+        ("bidi rtl plain", &bidi_rtl, TextDir::Plaintext(None)),
+    ] {
+        for wrap_anywhere in [false, true] {
+            let mut spec = TextInput {
+                dir,
+                ..TextInput::plain(text, &[], style_14)
+            };
+            spec.wrap_anywhere = wrap_anywhere;
+            let probed = assert_probe_or_fallback_matches_cold(
+                &mut ts,
+                &spec,
+                1.0,
+                Some(320.0),
+                &format!("{label} wa={wrap_anywhere}"),
+            );
+            assert!(
+                probed.is_none(),
+                "{label} wa={wrap_anywhere} must fail closed"
+            );
+        }
+    }
+    clear_edit_hints();
 }
