@@ -389,8 +389,9 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
 
     // 80 rows = 79 newlines (> CLASSIFIED_SPLICE_MAX_NEWLINES = 64), so `try_splice_paragraphs`
     // returns `Fallback` and every assertion below exercises the general `lay_out_paragraphs` path.
+    // Include U+0101 (outside Latin-1) so rows shape eagerly rather than deferring via Latin-1.
     for (label, suffix) in [
-        ("accented", "caf\u{00E9}, r\u{00E9}sum\u{00E9} and na\u{00EF}ve fa\u{00E7}ade for the daily log."),
+        ("accented", "caf\u{00E9}\u{0101}, r\u{00E9}sum\u{00E9} and na\u{00EF}ve fa\u{00E7}ade for the daily log."),
         ("mixed-bidi", "caf\u{00E9}, Hebrew \u{05E9}\u{05DC}\u{05D5}\u{05DD} end."),
     ] {
         let inserted: Vec<String> = (0..80).map(|i| format!("001 row {:04} {suffix}", i / 4)).collect();
@@ -410,6 +411,7 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
                     let _ = ts.ascii_line_with(style, scale, false, &[]);
                     let shaped_before = ts.shaped;
                     let pasted = expect_paragraphs(ts.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, scale, Some(220.0), align, Some(&prev_tl)));
+                    assert!(!pasted.waiting() && pasted.paragraphs.len() == 83, "{label}: expected 83 eagerly shaped rows");
                     assert!(Rc::ptr_eq(&pasted.paragraphs[0].layout, &prev_pl.paragraphs[0].layout), "{label}: head row must be kept");
                     assert_eq!(ts.shaped - shaped_before, 20, "{label} sep={sep:?} align={align:?} scale={scale}: expected 20 shapes for 20x4 repeated rows");
                     for g in 0..20 {
@@ -433,6 +435,7 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
         let mut ts_f = local_text_system();
         let prev_f = ts_f.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.333, Some(220.0), Alignment::Start, None);
         let pasted_f = expect_paragraphs(ts_f.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, 1.333, Some(220.0), Alignment::Start, Some(&prev_f)));
+        assert!(!pasted_f.waiting() && pasted_f.paragraphs.len() == 83, "{label}: expected 83 eagerly shaped rows");
         for i in 2..=80 {
             if pasted_f.paragraphs[i].layout.len() > 1 && pasted_f.paragraphs[i].y_frac != 0.0 {
                 assert!(!Rc::ptr_eq(&pasted_f.paragraphs[i - 1].layout, &pasted_f.paragraphs[i].layout));
@@ -445,17 +448,18 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
     // Subsequent middle edit, widen, narrow, and undo remain exact and pasted Rcs drop on rest_held_only.
     let (base_doc, base_ranges) = join_lines(&base_lines, "\n");
     let mut pasted_lines = vec![base_lines[0].clone()];
-    pasted_lines.extend((0..80).map(|i| format!("001 row {:04} caf\u{00E9} log.", i / 4)));
+    pasted_lines.extend((0..80).map(|i| format!("001 row {:04} caf\u{00E9}\u{0101} log.", i / 4)));
     pasted_lines.push(base_lines[1].clone());
     pasted_lines.push(base_lines[2].clone());
     let (pasted_doc, _) = join_lines(&pasted_lines, "\n");
     let mut ts = local_text_system();
     let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, None);
     let pasted = expect_paragraphs(ts.layout_text(&make_spec(&pasted_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, Some(&prev_tl)));
+    assert!(!pasted.waiting() && pasted.paragraphs.len() == 83);
     assert!(Rc::ptr_eq(&pasted.paragraphs[1].layout, &pasted.paragraphs[2].layout));
     let weak_pasted = Rc::downgrade(&pasted.paragraphs[1].layout);
     let mut edited_lines = pasted_lines.clone();
-    edited_lines[2] = "001 row EDITED caf\u{00E9} log.".into();
+    edited_lines[2] = "001 row EDITED caf\u{00E9}\u{0101} log.".into();
     let (edited_doc, edited_ranges) = join_lines(&edited_lines, "\n");
     let edited = expect_paragraphs(ts.layout_text(&make_spec(&edited_doc, &[], style, false, dir, false), true, 2.0, Some(220.0), Alignment::Start, Some(&TextLayout::Paragraphs(Rc::clone(&pasted)))));
     let edited_oracle = layout_oracle(&edited_doc, &[], style, false, dir, false, true, 2.0, Some(220.0), Alignment::Start);
@@ -479,9 +483,10 @@ fn incremental_paste_reuses_adjacent_repeated_rows_and_matches_oracle() {
 fn incremental_paste_reuse_breaks_on_kept_row_and_respects_exclusions() {
     let style = editor_style();
     let dir = TextDir::Plaintext(Some(Flow::Ltr));
-    let keep = "caf\u{00E9} keep";
-    let dup = "caf\u{00E9} dup";
-    let tail = "caf\u{00E9} tail";
+    // Include U+0101 (outside Latin-1) so rows shape eagerly rather than coalescing into a waiting run.
+    let keep = "caf\u{00E9}\u{0101} keep";
+    let dup = "caf\u{00E9}\u{0101} dup";
+    let tail = "caf\u{00E9}\u{0101} tail";
     let base_doc = format!("{keep}\n{tail}");
 
     // 1. Kept row breaks adjacency (> 64 pasted newlines bypasses `try_splice_paragraphs`):
@@ -495,6 +500,7 @@ fn incremental_paste_reuse_breaks_on_kept_row_and_respects_exclusions() {
     let prev_tl = ts.layout_text(&make_spec(&base_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, None);
     let prev_pl = match &prev_tl { TextLayout::Paragraphs(p) => Rc::clone(p), _ => panic!("expected Paragraphs") };
     let next_pl = expect_paragraphs(ts.layout_text(&make_spec(&next_doc, &[], style, false, dir, false), true, 1.0, Some(400.0), Alignment::Start, Some(&prev_tl)));
+    assert!(!next_pl.waiting() && next_pl.paragraphs.len() == 74);
     assert!(Rc::ptr_eq(&next_pl.paragraphs[0].layout, &prev_pl.paragraphs[0].layout));
     assert!(!Rc::ptr_eq(&next_pl.paragraphs[0].layout, &next_pl.paragraphs[1].layout), "kept row must break adjacency");
     assert!(Rc::ptr_eq(&next_pl.paragraphs[1].layout, &next_pl.paragraphs[2].layout), "adjacent inserted rows share Rc");
@@ -561,4 +567,74 @@ fn incremental_paste_reuse_breaks_on_kept_row_and_respects_exclusions() {
     .expect_err("expected intentional sentinel panic");
     assert_eq!(err.downcast_ref::<&str>().copied(), Some("sentinel"));
     assert!(FreshRowReuse::for_pass(true, true, true, 8, 1).begin_row(true, || true));
+}
+
+#[test]
+fn incremental_paste_latin1_defers_and_matches_oracle_after_fill() {
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let base_lines = [
+        "keep before".to_owned(),
+        "tail to keep".to_owned(),
+        "and after".to_owned(),
+    ];
+    let suffix =
+        "caf\u{00E9}, r\u{00E9}sum\u{00E9} and na\u{00EF}ve fa\u{00E7}ade for the daily log.";
+    let mut pasted_lines = vec![base_lines[0].clone()];
+    pasted_lines.extend((0..80).map(|i| format!("001 row {:04} {suffix}", i / 4)));
+    pasted_lines.push(base_lines[1].clone());
+    pasted_lines.push(base_lines[2].clone());
+    let (base_doc, _) = join_lines(&base_lines, "\n");
+    let (pasted_doc, pasted_ranges) = join_lines(&pasted_lines, "\n");
+
+    let mut ts = local_text_system();
+    let prev_tl = ts.layout_text(
+        &make_spec(&base_doc, &[], style, false, dir, false),
+        true,
+        1.0,
+        Some(220.0),
+        Alignment::Start,
+        None,
+    );
+    let prev_pl = match &prev_tl {
+        TextLayout::Paragraphs(p) => Rc::clone(p),
+        _ => panic!("expected Paragraphs"),
+    };
+    let pasted = expect_paragraphs(ts.layout_text(
+        &make_spec(&pasted_doc, &[], style, false, dir, false),
+        true,
+        1.0,
+        Some(220.0),
+        Alignment::Start,
+        Some(&prev_tl),
+    ));
+    assert!(
+        pasted.waiting(),
+        "plain Latin-1 paste should defer offscreen rows"
+    );
+    let filled = two_splice_tests::finish_fill(&mut ts, pasted);
+    assert_eq!(filled.paragraphs.len(), 83);
+    assert!(Rc::ptr_eq(
+        &filled.paragraphs[0].layout,
+        &prev_pl.paragraphs[0].layout
+    ));
+
+    let mut oracle_ts = local_text_system();
+    let oracle_raw = without_fresh_row_reuse(|| {
+        expect_paragraphs(oracle_ts.layout_text(
+            &make_spec(&pasted_doc, &[], style, false, dir, false),
+            true,
+            1.0,
+            Some(220.0),
+            Alignment::Start,
+            None,
+        ))
+    });
+    let oracle = two_splice_tests::finish_fill(&mut oracle_ts, oracle_raw);
+    assert_full_parity(
+        &filled,
+        &oracle,
+        &sample_offsets(&pasted_ranges),
+        "paste-latin1-deferred",
+    );
 }

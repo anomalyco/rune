@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{FontBlob as Blob, Language};
-use crate::PositionedItem;
+use crate::{FontBlob as Blob, Language, PositionedItem};
 
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
@@ -32,6 +31,13 @@ fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> Te
 fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(p) => p,
+        _ => panic!("expected TextLayout::Paragraphs"),
+    }
+}
+
+fn settle_pl(ts: &mut TextSystem, tl: TextLayout) -> Rc<ParagraphLayout> {
+    match tl {
+        TextLayout::Paragraphs(pl) => two_splice_tests::finish_fill(ts, pl),
         _ => panic!("expected TextLayout::Paragraphs"),
     }
 }
@@ -123,7 +129,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
     let style = TextStyle::new(14.0, 400.0);
     let scale = 1.0;
 
-    // 1a. Settled wrapping note (all lines wrap so 0 waiting lines).
+    // 1a. Settled wrapping note (drained before recording baseline pointers).
     let settled_doc: String = (0..120)
         .map(|i| {
             format!(
@@ -141,7 +147,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         Alignment::Start,
         None,
     );
-    let pl_s0 = as_paragraphs(&settled0).clone();
+    let pl_s0 = settle_pl(&mut ts, settled0);
     assert!(!pl_s0.waiting(), "wrapping settled note must have 0 waiting lines");
     assert_eq!(pl_s0.paragraphs.len(), 120);
     let settled_ptrs0 = layout_ptrs(&pl_s0);
@@ -180,7 +186,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         scale,
         settled_w,
         Alignment::Start,
-        Some(settled0),
+        Some(TextLayout::Paragraphs(Rc::clone(&pl_s0))),
     );
     assert_eq!(
         ts.shaped, shaped_before_settled,
@@ -246,7 +252,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let pl0 = as_paragraphs(&tl0).clone();
+    let pl0 = settle_pl(&mut ts, tl0);
     assert!(!pl0.waiting());
     assert_eq!(pl0.paragraphs.len(), 60);
     assert!(count_notdef(&pl0.paragraphs[7].layout) > 0, "CJK line must start with .notdef");
@@ -264,7 +270,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         scale,
         max_w,
         Alignment::Start,
-        Some(tl0),
+        Some(TextLayout::Paragraphs(Rc::clone(&pl0))),
     );
     let reshaped = ts.shaped - shaped_before;
     assert_eq!(
@@ -302,7 +308,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let cold_pl = as_paragraphs(&cold_tl);
+    let cold_pl = settle_pl(&mut cold, cold_tl);
     assert_eq!(pl1.width.to_bits(), cold_pl.width.to_bits());
     assert_eq!(pl1.full_width.to_bits(), cold_pl.full_width.to_bits());
     assert_eq!(pl1.height.to_bits(), cold_pl.height.to_bits());
@@ -329,8 +335,9 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         Alignment::Start,
         None,
     );
-    let base_ptrs = layout_ptrs(as_paragraphs(&base_tl));
-    let base_weaks = layout_weaks(as_paragraphs(&base_tl));
+    let base_pl = settle_pl(&mut ts2, base_tl);
+    let base_ptrs = layout_ptrs(&base_pl);
+    let base_weaks = layout_weaks(&base_pl);
     register_synthetic_cjk(&mut ts2);
     register_synthetic_emoji(&mut ts2);
 
@@ -350,7 +357,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         scale,
         max_w,
         Alignment::Start,
-        Some(base_tl),
+        Some(TextLayout::Paragraphs(base_pl)),
     );
     assert_eq!(
         ts2.shaped - shaped_before_edit,
