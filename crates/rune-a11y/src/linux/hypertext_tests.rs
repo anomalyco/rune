@@ -681,3 +681,165 @@ fn hypertext_registers_and_unregisters_on_incremental_updates_and_handles_long_t
             if *id == NodeId(1) && interfaces.contains(Interface::Hypertext)
     )));
 }
+
+#[test]
+fn nested_excluded_text_is_not_bridged_by_link_index_or_hyperlink_span() {
+    let mut hidden_wrap = with_children(Role::GenericContainer, &[NodeId(22)]);
+    hidden_wrap.set_hidden();
+    let (adapter, _) = build_adapter(vec![
+        (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+        (
+            NodeId(1),
+            with_children(Role::Document, &[NodeId(2), NodeId(20)]),
+        ),
+        (
+            NodeId(2),
+            make_link(
+                Some("https://outer.example"),
+                &[NodeId(3), NodeId(4), NodeId(6)],
+            ),
+        ),
+        (NodeId(3), make_run("A")),
+        (NodeId(4), with_children(Role::Label, &[NodeId(5)])),
+        (NodeId(5), make_run("B")),
+        (NodeId(6), make_run("C")),
+        (
+            NodeId(20),
+            make_link(
+                Some("https://hid.example"),
+                &[NodeId(21), NodeId(23), NodeId(24)],
+            ),
+        ),
+        (NodeId(21), make_run("X")),
+        (NodeId(23), hidden_wrap),
+        (NodeId(22), make_run("Y")),
+        (NodeId(24), make_run("Z")),
+    ]);
+
+    let doc = adapter.platform_node(NodeId(1));
+    assert_eq!(doc.text(0, 6).unwrap(), "ABCXYZ");
+    assert_eq!(doc.hypertext_n_links().unwrap(), 2);
+    assert_eq!(doc.hypertext_link_index(0).unwrap(), 0);
+    assert_eq!(doc.hypertext_link_index(1).unwrap(), -1);
+    assert_eq!(doc.hypertext_link_index(2).unwrap(), 0);
+    assert_eq!(doc.hypertext_link_index(3).unwrap(), 1);
+    assert_eq!(doc.hypertext_link_index(4).unwrap(), -1);
+    assert_eq!(doc.hypertext_link_index(5).unwrap(), 1);
+    assert_eq!(doc.hypertext_link_index(6).unwrap(), -1);
+    for id in [NodeId(2), NodeId(20)] {
+        let link = adapter.platform_node(id);
+        assert_eq!(link.hyperlink_start_index().unwrap(), -1);
+        assert_eq!(link.hyperlink_end_index().unwrap(), -1);
+    }
+}
+
+#[test]
+fn reconciles_unchanged_ancestor_document_hypertext_on_descendant_link_changes() {
+    let (mut adapter, log) = build_adapter(vec![
+        (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+        (NodeId(1), with_children(Role::Document, &[NodeId(2)])),
+        (NodeId(2), with_children(Role::Paragraph, &[NodeId(10)])),
+        (NodeId(10), make_run("hi ")),
+    ]);
+    let doc = adapter.platform_node(NodeId(1));
+    let count_reg = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    TestSignal::RegisterInterfaces { id, interfaces }
+                        if *id == NodeId(1) && interfaces.contains(Interface::Hypertext)
+                )
+            })
+            .count()
+    };
+    let count_unreg = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    TestSignal::UnregisterInterfaces { id, interfaces }
+                        if *id == NodeId(1) && interfaces.contains(Interface::Hypertext)
+                )
+            })
+            .count()
+    };
+    assert!(!doc.interfaces().unwrap().contains(Interface::Hypertext));
+    log.lock().unwrap().clear();
+
+    // Add Link under unchanged Document -> Paragraph.
+    adapter.update(incremental(vec![
+        (
+            NodeId(2),
+            with_children(Role::Paragraph, &[NodeId(10), NodeId(3)]),
+        ),
+        (
+            NodeId(3),
+            make_link(Some("https://a.example"), &[NodeId(4)]),
+        ),
+        (NodeId(4), make_run("a")),
+    ]));
+    assert_eq!((count_reg(), count_unreg()), (1, 0));
+    log.lock().unwrap().clear();
+
+    // Adding a second Link does not emit a duplicate registration.
+    adapter.update(incremental(vec![
+        (
+            NodeId(2),
+            with_children(Role::Paragraph, &[NodeId(10), NodeId(3), NodeId(5)]),
+        ),
+        (
+            NodeId(5),
+            make_link(Some("https://b.example"), &[NodeId(6)]),
+        ),
+        (NodeId(6), make_run("b")),
+    ]));
+    assert_eq!((count_reg(), count_unreg()), (0, 0));
+    log.lock().unwrap().clear();
+
+    // Hide the first Link and remove the second; Document stays unchanged yet unregisters once.
+    let mut hidden_link = make_link(Some("https://a.example"), &[NodeId(4)]);
+    hidden_link.set_hidden();
+    adapter.update(incremental(vec![
+        (
+            NodeId(2),
+            with_children(Role::Paragraph, &[NodeId(10), NodeId(3)]),
+        ),
+        (NodeId(3), hidden_link),
+    ]));
+    assert_eq!((count_reg(), count_unreg()), (0, 1));
+    log.lock().unwrap().clear();
+
+    // Unhide Link, then change its role to Button while both Paragraph and Document stay unchanged.
+    adapter.update(incremental(vec![(
+        NodeId(3),
+        make_link(Some("https://a.example"), &[NodeId(4)]),
+    )]));
+    assert_eq!((count_reg(), count_unreg()), (1, 0));
+    log.lock().unwrap().clear();
+
+    adapter.update(incremental(vec![(
+        NodeId(3),
+        with_children(Role::Button, &[NodeId(4)]),
+    )]));
+    assert_eq!((count_reg(), count_unreg()), (0, 1));
+    log.lock().unwrap().clear();
+
+    // Restore Link role, then remove it from Paragraph.
+    adapter.update(incremental(vec![(
+        NodeId(3),
+        make_link(Some("https://a.example"), &[NodeId(4)]),
+    )]));
+    assert_eq!((count_reg(), count_unreg()), (1, 0));
+    log.lock().unwrap().clear();
+
+    adapter.update(incremental(vec![(
+        NodeId(2),
+        with_children(Role::Paragraph, &[NodeId(10)]),
+    )]));
+    assert_eq!((count_reg(), count_unreg()), (0, 1));
+}

@@ -1,13 +1,14 @@
 //! Scoped AT-SPI2 `Hypertext` and `Hyperlink` resolution using Unicode scalar (`char`) offsets
 //! matching `node_text` (`org.a11y.atspi.Text`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::filter::{FilterResult, common_filter as filter};
 use crate::model::NodeId;
 use crate::roles::Role;
 use crate::tree::NodeRef;
 
+use super::wire::{Interface, InterfaceSet};
 use super::wrapper::NodeWrapper;
 
 #[inline]
@@ -80,13 +81,19 @@ fn enclosing_hypertext<'a>(link: NodeRef<'a>) -> Option<NodeRef<'a>> {
 }
 
 fn owning_link_in_scope(run: NodeRef<'_>, root_id: NodeId) -> Option<NodeId> {
+    if filter(&run) == FilterResult::ExcludeSubtree {
+        return None;
+    }
     let mut outermost_link = None;
     let mut cur = run.parent();
     while let Some(ancestor) = cur {
         if ancestor.id() == root_id {
             return outermost_link;
         }
-        if is_text_boundary(&ancestor) || NodeWrapper(&ancestor).supports_text() {
+        if is_text_boundary(&ancestor)
+            || NodeWrapper(&ancestor).supports_text()
+            || filter(&ancestor) == FilterResult::ExcludeSubtree
+        {
             return None;
         }
         if ancestor.role() == Role::Link {
@@ -106,25 +113,30 @@ fn run_usv_len(run: &NodeRef<'_>, is_masked: bool) -> usize {
     }
 }
 
+/// Appends `[start, end)`, coalescing only strictly adjacent runs so excluded nested text
+/// (such as `Label(B)` or a hidden subtree between `A` and `C`) is never bridged.
 #[inline]
-fn extend_span(slot: &mut Option<(usize, usize)>, start: usize, end: usize) {
-    match slot {
-        Some((s, e)) => {
-            *s = (*s).min(start);
-            *e = (*e).max(end);
-        }
-        None => *slot = Some((start, end)),
+fn push_owned_range(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some((_, prev_end)) = ranges.last_mut()
+        && *prev_end == start
+    {
+        *prev_end = end;
+    } else {
+        ranges.push((start, end));
     }
 }
 
-/// Computes `(link_id, Option<(start_usv, end_usv)>)` in document order. Links without owned
-/// `Role::TextRun` descendants (such as leaf sibling links or links inside a `long_text` field)
-/// are retained for `GetNLinks`/`GetLink` with `None` spans (`StartIndex`/`EndIndex == -1`).
-fn collect_link_spans(container: NodeRef<'_>) -> Vec<(NodeId, Option<(usize, usize)>)> {
+/// Computes `(link_id, owned_ranges)` in document order. Links without owned `Role::TextRun`
+/// descendants (such as leaf sibling links or links inside a `long_text` field) are retained
+/// for `GetNLinks`/`GetLink` with empty ranges (`StartIndex`/`EndIndex == -1`).
+fn collect_link_ranges(container: NodeRef<'_>) -> Vec<(NodeId, Vec<(usize, usize)>)> {
     let root_id = container.id();
-    let mut entries: Vec<(NodeId, Option<(usize, usize)>)> = container
+    let mut entries: Vec<(NodeId, Vec<(usize, usize)>)> = container
         .filtered_children(move |n| hypertext_link_filter(root_id, n))
-        .map(|n| (n.id(), None))
+        .map(|n| (n.id(), Vec::new()))
         .collect();
     if entries.is_empty() || !container.supports_text_ranges() {
         return entries;
@@ -148,7 +160,7 @@ fn collect_link_spans(container: NodeRef<'_>) -> Vec<(NodeId, Option<(usize, usi
         if let Some(link_id) = owning_link_in_scope(run, root_id)
             && let Some(&idx) = index_by_id.get(&link_id)
         {
-            extend_span(&mut entries[idx].1, run_start, run_end);
+            push_owned_range(&mut entries[idx].1, run_start, run_end);
         }
     }
     entries
@@ -158,11 +170,10 @@ pub(crate) fn link_index_at(container: NodeRef<'_>, character_offset: i32) -> i3
     let Ok(offset) = usize::try_from(character_offset) else {
         return -1;
     };
-    let spans = collect_link_spans(container);
-    for (idx, (_, span)) in spans.into_iter().enumerate() {
-        if let Some((start, end)) = span
-            && offset >= start
-            && offset < end
+    for (idx, (_, ranges)) in collect_link_ranges(container).into_iter().enumerate() {
+        if ranges
+            .iter()
+            .any(|&(start, end)| offset >= start && offset < end)
         {
             return i32::try_from(idx).unwrap_or(-1);
         }
@@ -170,6 +181,9 @@ pub(crate) fn link_index_at(container: NodeRef<'_>, character_offset: i32) -> i3
     -1
 }
 
+/// Returns the link's single contiguous `(start, end)` Unicode-scalar span inside its owning
+/// `Text` container, or `None` when it owns no runs or its owned runs are split across excluded
+/// nested text (so `StartIndex`/`EndIndex` never bridge non-link characters).
 pub(crate) fn hyperlink_span(link: NodeRef<'_>) -> Option<(i32, i32)> {
     let container = enclosing_hypertext(link)?;
     if !container.supports_text_ranges() {
@@ -179,7 +193,7 @@ pub(crate) fn hyperlink_span(link: NodeRef<'_>) -> Option<(i32, i32)> {
     let target_id = link.id();
     let is_masked = container.text_runs_need_masking();
     let mut cursor = 0usize;
-    let mut span: Option<(usize, usize)> = None;
+    let mut ranges = Vec::new();
     for run in container.text_runs() {
         let run_len = run_usv_len(&run, is_masked);
         let Some(run_end) = cursor.checked_add(run_len) else {
@@ -189,9 +203,82 @@ pub(crate) fn hyperlink_span(link: NodeRef<'_>) -> Option<(i32, i32)> {
         cursor = run_end;
 
         if owning_link_in_scope(run, root_id) == Some(target_id) {
-            extend_span(&mut span, run_start, run_end);
+            push_owned_range(&mut ranges, run_start, run_end);
         }
     }
-    let (start, end) = span?;
-    Some((i32::try_from(start).ok()?, i32::try_from(end).ok()?))
+    match ranges.as_slice() {
+        &[(start, end)] => Some((i32::try_from(start).ok()?, i32::try_from(end).ok()?)),
+        _ => None,
+    }
+}
+
+fn is_exposed(node: &NodeRef<'_>) -> bool {
+    if filter(node) != FilterResult::Include {
+        return false;
+    }
+    let mut cur = node.parent();
+    while let Some(ancestor) = cur {
+        if filter(&ancestor) == FilterResult::ExcludeSubtree {
+            return false;
+        }
+        cur = ancestor.parent();
+    }
+    true
+}
+
+/// Tracks enclosing `Text` ancestors across old and new parent chains during a tree update so
+/// unchanged containers (e.g. `Document` above a mutated `Paragraph`) gain or lose
+/// `Interface::Hypertext` on D-Bus without duplicating directly-updated nodes.
+#[derive(Default)]
+pub(crate) struct HypertextTracker {
+    candidates: HashMap<NodeId, (Option<bool>, Option<bool>)>,
+    handled: HashSet<NodeId>,
+}
+
+impl HypertextTracker {
+    pub(crate) fn mark_handled(&mut self, id: NodeId) {
+        self.handled.insert(id);
+    }
+
+    pub(crate) fn record_old(&mut self, node: &NodeRef<'_>) {
+        self.record_chain(node, false);
+    }
+
+    pub(crate) fn record_new(&mut self, node: &NodeRef<'_>) {
+        self.record_chain(node, true);
+    }
+
+    fn record_chain(&mut self, node: &NodeRef<'_>, is_new: bool) {
+        let mut cur = node.parent();
+        while let Some(ancestor) = cur {
+            if NodeWrapper(&ancestor).supports_text() {
+                let entry = self.candidates.entry(ancestor.id()).or_default();
+                let slot = if is_new { &mut entry.1 } else { &mut entry.0 };
+                if slot.is_none() {
+                    *slot = Some(is_exposed(&ancestor) && has_links(&ancestor));
+                }
+            }
+            cur = ancestor.parent();
+        }
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        added: &HashSet<NodeId>,
+        removed: &HashSet<NodeId>,
+        mut register: impl FnMut(NodeId, InterfaceSet),
+        mut unregister: impl FnMut(NodeId, InterfaceSet),
+    ) {
+        let iface = InterfaceSet::new(Interface::Hypertext);
+        for (id, (old, new)) in self.candidates.drain() {
+            if added.contains(&id) || removed.contains(&id) || self.handled.contains(&id) {
+                continue;
+            }
+            match (old.unwrap_or(false), new.unwrap_or(false)) {
+                (false, true) => register(id, iface),
+                (true, false) => unregister(id, iface),
+                _ => {}
+            }
+        }
+    }
 }
