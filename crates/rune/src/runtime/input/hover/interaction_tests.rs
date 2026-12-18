@@ -258,6 +258,7 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
             root = root.child(el().key(format!("plain-{i}")).size(4.0, 2.0));
         }
         root.child(el().key("p-hover").size(4.0, 2.0).hover(Color::WHITE))
+            .child(el().key("p-hover-fill").size(4.0, 2.0).hover_fill(Color::WHITE))
             .child(el().key("p-hover-border").size(4.0, 2.0).hover_border(Color::WHITE))
             .child(el().key("p-hover-radius").size(4.0, 2.0).hover_radius(4.0))
             .child(el().key("p-hover-bright").size(4.0, 2.0).hover_brightness(1.1))
@@ -268,6 +269,8 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
             .child(el().key("p-group-scale").size(4.0, 2.0).group_scale(1.05))
             .child(el().key("p-group-motion").size(4.0, 2.0).group_motion(Anim::INSTANT, Anim::INSTANT))
             .child(el().key("p-press").size(4.0, 2.0).press(Color::WHITE))
+            .child(el().key("p-press-color").size(4.0, 2.0).press_color(Color::WHITE))
+            .child(el().key("p-press-fill").size(4.0, 2.0).press_fill(Color::WHITE))
             .child(el().key("p-press-border").size(4.0, 2.0).press_border(Color::WHITE))
             .child(el().key("p-press-bright").size(4.0, 2.0).press_brightness(0.9))
             .child(el().key("p-press-scale").size(4.0, 2.0).press_scale(0.95))
@@ -280,6 +283,7 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
 
     let keys = [
         "p-hover",
+        "p-hover-fill",
         "p-hover-border",
         "p-hover-radius",
         "p-hover-bright",
@@ -290,6 +294,8 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
         "p-group-scale",
         "p-group-motion",
         "p-press",
+        "p-press-color",
+        "p-press-fill",
         "p-press-border",
         "p-press-bright",
         "p-press-scale",
@@ -306,7 +312,8 @@ fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
         "hover_or_press_nodes must stay strictly ascending"
     );
     assert_eq!(lists.hover_or_press_nodes, expected);
-    assert!(rt.tree.nodes.len() >= 77);
+    assert_eq!(keys.len(), 19);
+    assert!(rt.tree.nodes.len() >= 80);
     assert!(rt.tree.fresh_node_lists(rt.commit.commit_gen()).is_some());
 
     let mut candidates = Vec::new();
@@ -376,9 +383,15 @@ fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
     let s1 = rt.core().interaction_stamp();
     assert_eq!(s1.top_pos(), Some(leaf_a));
 
-    // Moving within `leaf-a` keeps the same top-keyed stamp and skips `fill_candidates`.
+    // Moving within `leaf-a` keeps the same top-keyed stamp, leaves `hover_dirty` clear, and
+    // skips `fill_candidates`.
+    assert!(!rt.core().pointer.hover_dirty);
     rt.core_mut().pointer.hover_hold.candidates = Vec::new();
     assert!(!rt.observe_pointer(80.0, 25.0));
+    assert!(
+        !rt.core().pointer.hover_dirty,
+        "same-top leaf observe_pointer must not mark hover_dirty"
+    );
     assert_eq!(rt.core().interaction_stamp(), s1);
     assert_eq!(
         rt.core().pointer.hover_hold.candidates.capacity(),
@@ -386,8 +399,7 @@ fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
         "same-top leaf move must short-circuit without populating candidates"
     );
 
-    // `refresh_hover` leaves `hover_dirty` clear when nothing changed, and marks it when `top` changes.
-    rt.core_mut().pointer.hover_dirty = false;
+    // `refresh_hover` also keeps `hover_dirty` clear when unchanged, and marks it when `top` changes.
     rt.core_mut().refresh_hover(80.0, 25.0);
     assert!(!rt.core().pointer.hover_dirty);
     rt.core_mut().refresh_hover(160.0, 25.0);
@@ -406,8 +418,10 @@ fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
     assert!(!rt.core().top_has_hover_or_press_descendants(plain_container));
     let sc1 = rt.core().interaction_stamp();
     assert_eq!(sc1.top_pos(), Some(plain_container));
+    assert!(!rt.core().pointer.hover_dirty);
     rt.core_mut().pointer.hover_hold.candidates = Vec::new();
     assert!(!rt.observe_pointer(70.0, 85.0));
+    assert!(!rt.core().pointer.hover_dirty);
     assert_eq!(rt.core().interaction_stamp(), sc1);
     assert_eq!(rt.core().pointer.hover_hold.candidates.capacity(), 0);
 }
