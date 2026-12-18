@@ -305,11 +305,11 @@ fn is_busy_and_is_inline_track_offloaded_and_panicked_states() {
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     worker.run(move || {
-        let _ = rx.recv();
+        rx.recv().unwrap();
     });
     assert!(worker.is_busy());
     assert!(!worker.is_inline());
-    let _ = tx.send(());
+    tx.send(()).unwrap();
     worker.wait();
     assert!(!worker.is_busy());
     assert!(!worker.is_inline());

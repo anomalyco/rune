@@ -530,5 +530,50 @@ fn present_worker_events_isolate_sessions_prune_stale_epochs_and_deliver_acquire
     push_background_present_worker(session_b, stale_ev);
     assert!(has_pending_background_present_workers());
     drop(obs_b);
+    drop(reports_b);
+    drop(obs_a);
+    drop(reports_a);
+    gate_a.set_enabled(false);
+    gate_b.set_enabled(false);
     assert!(!has_pending_background_present_workers());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for _ in 0..32 {
+            let gate = FrameGate::new(true);
+            let obs = HostObservability::new(
+                WindowObservability {
+                    on_frame_observation: Some(ObservationRegistration {
+                        gate: gate.clone(),
+                        hook: Box::new(|_| {}),
+                    }),
+                    ..Default::default()
+                },
+                Some("race"),
+            );
+            let mut reports =
+                FrameReports::with_observability(None, true, obs.observation_slot(), Some("race"));
+            let session = {
+                let mut scope = obs.enter_frame(&mut reports);
+                let (s, _) = reports.obs_session().expect("session");
+                scope.end();
+                reports.end_attempt(scope.saved_attempt());
+                s
+            };
+            let ev = PresentWorkerTiming {
+                seq: 1,
+                submit: Some(span),
+                present: None,
+            };
+            std::thread::scope(|s| {
+                s.spawn(move || push_background_present_worker(session, ev));
+                gate.set_enabled(false);
+            });
+            if !any_gate_enabled() {
+                assert!(!has_pending_background_present_workers());
+            }
+            drop(obs);
+            assert!(!has_pending_background_present_workers());
+        }
+    }
 }

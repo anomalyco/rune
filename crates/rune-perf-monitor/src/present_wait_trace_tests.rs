@@ -242,3 +242,91 @@ fn acquire_and_present_worker_export_on_separate_tracks_and_omit_missing_spans()
     assert_eq!(mon.capture_chrome_trace().event_count(), 1);
     assert_eq!(mon.snapshot(base).frames().count(), 0);
 }
+
+#[test]
+fn unanchored_present_worker_spans_anchor_at_start_and_rebase_earlier_arrivals() {
+    let base = rune::time::now();
+    let mut rec = ChromeTraceRecorder::new(16);
+    rec.set_recording(true);
+
+    // No prior stage event: submit [1ms, 3ms) and present [3ms, 7ms) must not both start at 0.
+    rec.observe(FrameObservation::PresentWorker(&PresentWorkerTiming {
+        seq: 1,
+        submit: Some(ObservationSpan {
+            completed_at: t(base, 3_000_000),
+            duration: Duration::from_millis(2),
+        }),
+        present: Some(ObservationSpan {
+            completed_at: t(base, 7_000_000),
+            duration: Duration::from_millis(4),
+        }),
+    }));
+
+    let root = JsonParser::parse(&rec.snapshot().to_json_string()).expect("valid JSON");
+    let spans: Vec<&Json> = root
+        .get("traceEvents")
+        .as_arr()
+        .iter()
+        .filter(|e| e.get("ph").as_str() == "X" && e.get("cat").as_str() == "gpu.present")
+        .collect();
+    assert_eq!(spans.len(), 2);
+    let submit = spans
+        .iter()
+        .find(|e| e.get("name").as_str() == "present_worker_submit")
+        .expect("submit");
+    let present = spans
+        .iter()
+        .find(|e| e.get("name").as_str() == "present_worker_present")
+        .expect("present");
+    assert_eq!(submit.get("ts").as_f64(), 0.0);
+    assert_eq!(submit.get("dur").as_f64(), 2_000.0);
+    assert_eq!(present.get("ts").as_f64(), 2_000.0);
+    assert_eq!(present.get("dur").as_f64(), 4_000.0);
+
+    // When a later stage anchors first, an earlier off-thread span pair rebases cleanly.
+    let mut rebased = ChromeTraceRecorder::new(16);
+    rebased.set_recording(true);
+    rebased.record_stage_parts(
+        t(base, 4_000_000),
+        FrameStage::Acquire,
+        StageBoundary::Begin,
+        Some(2),
+    );
+    rebased.observe(FrameObservation::PresentWorker(&PresentWorkerTiming {
+        seq: 1,
+        submit: Some(ObservationSpan {
+            completed_at: t(base, 3_000_000),
+            duration: Duration::from_millis(2),
+        }),
+        present: Some(ObservationSpan {
+            completed_at: t(base, 7_000_000),
+            duration: Duration::from_millis(4),
+        }),
+    }));
+    rebased.record_stage_parts(
+        t(base, 8_000_000),
+        FrameStage::Acquire,
+        StageBoundary::End,
+        Some(2),
+    );
+    let r_root = JsonParser::parse(&rebased.snapshot().to_json_string()).expect("valid JSON");
+    let r_events = r_root.get("traceEvents").as_arr();
+    let r_submit = r_events
+        .iter()
+        .find(|e| e.get("name").as_str() == "present_worker_submit")
+        .expect("rebased submit");
+    let r_present = r_events
+        .iter()
+        .find(|e| e.get("name").as_str() == "present_worker_present")
+        .expect("rebased present");
+    let r_acq = r_events
+        .iter()
+        .find(|e| e.get("cat").as_str() == "stage" && e.get("name").as_str() == "acquire")
+        .expect("rebased Acquire");
+    assert_eq!(r_submit.get("ts").as_f64(), 0.0);
+    assert_eq!(r_submit.get("dur").as_f64(), 2_000.0);
+    assert_eq!(r_present.get("ts").as_f64(), 2_000.0);
+    assert_eq!(r_present.get("dur").as_f64(), 4_000.0);
+    assert_eq!(r_acq.get("ts").as_f64(), 3_000.0);
+    assert_eq!(r_acq.get("dur").as_f64(), 4_000.0);
+}

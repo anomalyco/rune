@@ -18,6 +18,9 @@ use crate::timing::stage::{FrameObservation, WeakGate, any_gate_enabled};
 /// while no UI window draws.
 const MAX_PENDING_BACKGROUND_BUILDS: usize = 256;
 
+// Lock order: `PENDING_BACKGROUND_*` before `OBSERVERS`. Never hold both queue mutexes at once;
+// `OBSERVERS` is strictly a leaf lock. `clear_queued` and `retain_other_observer` always lock the
+// queue unconditionally so they serialize with `push_queued`'s in-lock session validation.
 static PENDING_BACKGROUND_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_BACKGROUND_BUILDS: Mutex<Vec<(ObserverSession, PipelineBuildEvent)>> =
     Mutex::new(Vec::new());
@@ -230,8 +233,8 @@ fn retain_other_observer<T>(
     queue: &Mutex<Vec<(ObserverSession, T)>>,
     observer_id: u64,
 ) {
-    if has_queued(count) {
-        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
         guard.retain(|(session, _)| session.observer_id != observer_id);
         count.store(guard.len(), Ordering::Release);
     }
@@ -243,10 +246,13 @@ fn push_queued<T>(
     session: ObserverSession,
     event: T,
 ) {
-    if !is_observer_session_active(session) {
+    if !any_gate_enabled() {
         return;
     }
     let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_observer_session_active(session) {
+        return;
+    }
     if guard.len() >= MAX_PENDING_BACKGROUND_BUILDS {
         guard.remove(0);
     }
@@ -263,10 +269,10 @@ fn drain_queued<T>(
     if !has_queued(count) {
         return;
     }
-    let active = snapshot_active_sessions();
-    let target_active = active.contains(&session);
     let drained = {
         let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let active = snapshot_active_sessions();
+        let target_active = active.contains(&session);
         let mut kept = Vec::new();
         let mut out = Vec::new();
         for (ev_session, ev) in guard.drain(..) {
@@ -288,12 +294,11 @@ fn drain_queued<T>(
 }
 
 fn clear_queued<T>(count: &AtomicUsize, queue: &Mutex<Vec<(ObserverSession, T)>>) {
-    if !has_queued(count) {
-        return;
-    }
     let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Vec::new();
-    count.store(0, Ordering::Release);
+    if !guard.is_empty() || guard.capacity() > 0 {
+        *guard = Vec::new();
+        count.store(0, Ordering::Release);
+    }
 }
 
 /// Returns `true` when at least one off-UI-thread [`PipelineBuildEvent`] is queued for delivery.

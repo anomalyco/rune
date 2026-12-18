@@ -24,9 +24,10 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::telemetry::{
-    AndroidGpuTelemetry, PresentWaitRecord, can_record_android_presented, can_time_android_gpu,
-    capture_worker_origin, compositor_state_blocks_unchanged_skip, compute_report_started,
-    deliver_acquire_timing, record_offloaded_present_timing, span_between, use_encoder_gpu_timer,
+    AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, can_record_android_presented,
+    can_time_android_gpu, capture_worker_origin, compositor_state_blocks_unchanged_skip,
+    compute_report_started, deliver_acquire_timing, record_offloaded_present_timing,
+    use_encoder_gpu_timer,
 };
 
 type AcquireSample = (
@@ -119,13 +120,12 @@ impl AndroidSurface {
         if attached.config.width == 0 || attached.config.height == 0 {
             return (Acquire::Missed(Missed::Occluded), worker_wait, None);
         }
-        let img_start = measure_image
-            .then(|| worker_wait.map_or_else(crate::time::now, |w| w.span.completed_at));
+        let mut image_timer = ImageAcquireTimer::new(measure_image, worker_wait);
         let gpu = &self.gpu;
         let got = acquire_guarded(
             || gpu.is_lost(),
             true,
-            || match attached.surface.get_current_texture() {
+            || match image_timer.record(|| attached.surface.get_current_texture()) {
                 rune_gpu::CurrentSurfaceTexture::Success(f) | rune_gpu::CurrentSurfaceTexture::Suboptimal(f) => {
                     AcquireOutcome::Ready(f)
                 }
@@ -136,8 +136,7 @@ impl AndroidSurface {
             },
             || crate::window::configure(&attached.surface, gpu, &attached.config),
         );
-        let image_wait = img_start.map(|t0| span_between(t0, crate::time::now()));
-        (got, worker_wait, image_wait)
+        (got, worker_wait, image_timer.finish())
     }
 
     fn reblend(

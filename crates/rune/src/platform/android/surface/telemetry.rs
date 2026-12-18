@@ -96,6 +96,47 @@ pub(crate) fn deliver_acquire_timing(
     }
 }
 
+/// Tracks swapchain image-acquisition wait time strictly when `get_current_texture` actually runs.
+///
+/// Leaves the resulting span as `None` when `measure` is `false` or when `acquire_guarded`'s
+/// inner GPU-loss / missing-surface guard returns early without invoking `get_texture`.
+pub(crate) struct ImageAcquireTimer {
+    measure: bool,
+    reuse_start: Option<Instant>,
+    first_start: Option<Instant>,
+    span: Option<crate::ObservationSpan>,
+}
+
+impl ImageAcquireTimer {
+    #[inline]
+    pub(crate) fn new(measure: bool, worker_wait: Option<PresentWaitRecord>) -> Self {
+        Self {
+            measure,
+            reuse_start: worker_wait.map(|w| w.span.completed_at),
+            first_start: None,
+            span: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        if !self.measure {
+            return f();
+        }
+        let start = *self
+            .first_start
+            .get_or_insert_with(|| self.reuse_start.take().unwrap_or_else(crate::time::now));
+        let out = f();
+        self.span = Some(span_between(start, crate::time::now()));
+        out
+    }
+
+    #[inline]
+    pub(crate) fn finish(self) -> Option<crate::ObservationSpan> {
+        self.span
+    }
+}
+
 /// Constructs an [`crate::ObservationSpan`] from `start` to `end`.
 #[inline]
 pub(crate) fn span_between(start: Instant, end: Instant) -> crate::ObservationSpan {

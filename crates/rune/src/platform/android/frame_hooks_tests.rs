@@ -821,4 +821,39 @@ fn android_acquire_and_present_worker_attribution_checks_session_and_preserves_n
         assert_eq!(w[0].seq, 0);
         assert!(w[0].submit.is_some() && w[0].present.is_some());
     }
+
+    // Inner GPU-loss guard skipping get_texture must keep image_wait as None.
+    let mut skipped_timer = super::surface::telemetry::ImageAcquireTimer::new(true, None);
+    let skipped = super::surface::acquire_guarded(
+        || true,
+        true,
+        || skipped_timer.record(|| super::surface::AcquireOutcome::Ready(())),
+        || Ok(()),
+    );
+    assert!(matches!(
+        skipped,
+        crate::frame::host_step::Acquire::Missed(crate::window::Missed::Unconfigured)
+    ));
+    assert_eq!(skipped_timer.finish(), None);
+
+    // When get_texture actually runs, image_wait is recorded when measuring and None when disabled.
+    let mut ok_timer = super::surface::telemetry::ImageAcquireTimer::new(true, None);
+    let ok = super::surface::acquire_guarded(
+        || false,
+        true,
+        || ok_timer.record(|| super::surface::AcquireOutcome::Ready(42u32)),
+        || Ok(()),
+    );
+    assert!(matches!(ok, crate::frame::host_step::Acquire::Ready(42)));
+    assert!(ok_timer.finish().is_some());
+
+    let mut off_timer = super::surface::telemetry::ImageAcquireTimer::new(false, None);
+    let off = super::surface::acquire_guarded(
+        || false,
+        true,
+        || off_timer.record(|| super::surface::AcquireOutcome::Ready(())),
+        || Ok(()),
+    );
+    assert!(matches!(off, crate::frame::host_step::Acquire::Ready(())));
+    assert_eq!(off_timer.finish(), None);
 }

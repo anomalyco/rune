@@ -117,6 +117,35 @@ impl ChromeTraceRecorder {
         );
     }
 
+    /// Anchors `self.epoch` to `start` when unset, or shifts already-recorded timestamps forward
+    /// when a span started before the current epoch so consecutive spans never collapse onto `0`.
+    fn anchor_epoch(&mut self, start: Instant) {
+        let Some(prev) = self.epoch else {
+            self.epoch = Some(start);
+            return;
+        };
+        if start >= prev {
+            return;
+        }
+        let shift = prev
+            .saturating_duration_since(start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        if let Some(ring) = &mut self.ring {
+            for ev in &mut ring.items {
+                ev.ts_ns = ev.ts_ns.saturating_add(shift);
+            }
+        }
+        for open in &mut self.open[..self.open_len] {
+            open.start_ns = open.start_ns.saturating_add(shift);
+        }
+        for slot in self.recent_encoded.iter_mut().flatten() {
+            slot.1 = slot.1.saturating_add(shift);
+        }
+        self.last_ts_ns = self.last_ts_ns.saturating_add(shift);
+        self.epoch = Some(start);
+    }
+
     fn record_present_span(
         &mut self,
         kind: PresentWaitKind,
@@ -124,9 +153,16 @@ impl ChromeTraceRecorder {
         waited_on_seq: Option<u64>,
         span: ObservationSpan,
     ) {
-        let end_ns = self.rel_ns(span.completed_at);
         let dur_ns = span.duration.as_nanos().min(u64::MAX as u128) as u64;
-        let start_ns = end_ns.saturating_sub(dur_ns);
+        let start_ns = match span.completed_at.checked_sub(span.duration) {
+            Some(start) => {
+                self.anchor_epoch(start);
+                let s = self.rel_ns(start);
+                let _ = self.rel_ns(span.completed_at);
+                s
+            }
+            None => self.rel_ns(span.completed_at).saturating_sub(dur_ns),
+        };
         self.push_event(
             start_ns,
             TraceEventKind::PresentWait(PresentWaitTrace {

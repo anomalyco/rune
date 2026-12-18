@@ -136,11 +136,12 @@ impl FrameGate {
                     return;
                 }
                 let next = (cur >> 1).wrapping_add(1) << 1;
-                match self
-                    .state
-                    .0
-                    .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
-                {
+                match self.state.0.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => {
                         dec_active_gates();
                         return;
