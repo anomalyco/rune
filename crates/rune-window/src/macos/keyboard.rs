@@ -2,14 +2,16 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::ptr::{self, NonNull};
 
+use rune_alloc::SmallBuf;
 use rune_objc::app_kit::{NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType};
 use rune_objc::cf::{CFData, CFDataGetBytePtr, CFType};
 use rune_objc::{AnyObject, CfRef, NSPoint, Retained, class, msg_send, objc_bool};
 
 use super::{ffi, objc::retain_obj, run_on_main};
-use crate::event::{ElementState, KeyEvent, Modifiers};
+use crate::event::{ElementState, KeyEvent, Modifiers, WindowEvent};
 use crate::keyboard::{
     Key, KeyCode, KeyLocation, ModifiersKeys, ModifiersState, NamedKey, NativeKey, NativeKeyCode,
     PhysicalKey, SmolStr, scancode::from_macos_scancode,
@@ -26,22 +28,49 @@ const NX_DEVICELALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0
 const NX_DEVICERALTKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_0040);
 const NX_DEVICERCTLKEYMASK: NSEventModifierFlags = NSEventModifierFlags(0x0000_2000);
 
-rune_alloc::bitflags! {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct ModLocationMask: u8 {
-        const LEFT  = 0b0001;
-        const RIGHT = 0b0010;
+/// Packed left/right physical key state for the four tracked macOS modifiers
+/// (`Control`, `Shift`, `Alt`, `Super`), two bits (`LEFT`, `RIGHT`) per modifier.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PhysicalModifiers(u8);
+
+impl PhysicalModifiers {
+    pub(crate) const LEFT: u8 = 0b01;
+    pub(crate) const RIGHT: u8 = 0b10;
+    const PAIR_MASK: u8 = Self::LEFT | Self::RIGHT;
+
+    #[inline]
+    fn shift(key: &Key) -> Option<u32> {
+        match key {
+            Key::Named(NamedKey::Control) => Some(0),
+            Key::Named(NamedKey::Shift) => Some(2),
+            Key::Named(NamedKey::Alt) => Some(4),
+            Key::Named(NamedKey::Super) => Some(6),
+            _ => None,
+        }
     }
-}
 
-crate::impl_flags_debug!(ModLocationMask);
-
-impl ModLocationMask {
-    pub(crate) fn from_location(loc: KeyLocation) -> Self {
+    #[inline]
+    pub(crate) const fn location_bit(loc: KeyLocation) -> u8 {
         match loc {
             KeyLocation::Left => Self::LEFT,
             KeyLocation::Right => Self::RIGHT,
-            _ => Self::empty(),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(self, key: &Key) -> u8 {
+        let Some(shift) = Self::shift(key) else {
+            return 0;
+        };
+        (self.0 >> shift) & Self::PAIR_MASK
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, key: &Key, mask: u8) {
+        if let Some(shift) = Self::shift(key) {
+            self.0 = (self.0 & !(Self::PAIR_MASK << shift)) | ((mask & Self::PAIR_MASK) << shift);
         }
     }
 }
@@ -378,19 +407,29 @@ pub(crate) fn get_right_modifier_code(key: &Key) -> Option<KeyCode> {
 pub(crate) fn flags_changed_key_events(
     ns_event: &NSEvent,
     current: Modifiers,
-    phys_mod_state: &mut std::collections::HashMap<Key, ModLocationMask>,
-) -> Vec<crate::event::WindowEvent> {
-    if ns_event.key_code() == 0 {
-        return Vec::new();
+    phys_mod_state: &Cell<PhysicalModifiers>,
+) -> SmallBuf<WindowEvent, 2> {
+    let mut phys = phys_mod_state.get();
+    let events = flags_changed_for_scancode(ns_event.key_code(), current, &mut phys);
+    phys_mod_state.set(phys);
+    events
+}
+
+fn flags_changed_for_scancode(
+    scancode: u16,
+    current: Modifiers,
+    phys_mod_state: &mut PhysicalModifiers,
+) -> SmallBuf<WindowEvent, 2> {
+    if scancode == 0 {
+        return SmallBuf::new();
     }
-    let scancode = ns_event.key_code();
     let physical_key = from_macos_scancode(u32::from(scancode));
     let logical_key = code_to_key(physical_key, scancode);
     let Some(event_modifier) = key_to_modifier(&logical_key) else {
-        return Vec::new();
+        return SmallBuf::new();
     };
     let location = code_to_location(physical_key);
-    let location_mask = ModLocationMask::from_location(location);
+    let location_mask = PhysicalModifiers::location_bit(location);
     let mut base = KeyEvent {
         physical_key,
         logical_key: logical_key.clone(),
@@ -401,50 +440,55 @@ pub(crate) fn flags_changed_key_events(
         text_with_all_modifiers: None,
         key_without_modifiers: logical_key.clone(),
     };
-    let phys_mod = phys_mod_state.entry(logical_key).or_insert(ModLocationMask::empty());
-    let mut events = Vec::with_capacity(2);
+    let mut phys_mod = phys_mod_state.get(&logical_key);
+    let mut events = SmallBuf::new();
     if !current.state().contains(event_modifier) {
         base.state = ElementState::Released;
-        if phys_mod.contains(ModLocationMask::LEFT)
+        if (phys_mod & PhysicalModifiers::LEFT) != 0
             && let Some(code) = get_left_modifier_code(&base.logical_key)
         {
             let mut ev = base.clone();
             ev.location = KeyLocation::Left;
             ev.physical_key = code.into();
-            events.push(crate::event::WindowEvent::KeyboardInput {
+            events.push(WindowEvent::KeyboardInput {
                 device_id: super::DEVICE_ID,
                 event: ev,
                 is_synthetic: false,
             });
         }
-        if phys_mod.contains(ModLocationMask::RIGHT)
+        if (phys_mod & PhysicalModifiers::RIGHT) != 0
             && let Some(code) = get_right_modifier_code(&base.logical_key)
         {
             base.location = KeyLocation::Right;
             base.physical_key = code.into();
-            events.push(crate::event::WindowEvent::KeyboardInput {
+            events.push(WindowEvent::KeyboardInput {
                 device_id: super::DEVICE_ID,
                 event: base,
                 is_synthetic: false,
             });
         }
-        *phys_mod = ModLocationMask::empty();
+        phys_mod = 0;
     } else {
-        if *phys_mod == location_mask {
+        if phys_mod == location_mask {
             base.state = ElementState::Pressed;
         } else {
-            phys_mod.toggle(location_mask);
-            base.state = if phys_mod.contains(location_mask) {
+            phys_mod ^= location_mask;
+            base.state = if (phys_mod & location_mask) == location_mask {
                 ElementState::Pressed
             } else {
                 ElementState::Released
             };
         }
-        events.push(crate::event::WindowEvent::KeyboardInput {
+        events.push(WindowEvent::KeyboardInput {
             device_id: super::DEVICE_ID,
             event: base,
             is_synthetic: false,
         });
     }
+    phys_mod_state.set(&logical_key, phys_mod);
     events
 }
+
+#[cfg(test)]
+#[path = "keyboard_tests.rs"]
+mod tests;

@@ -1,13 +1,12 @@
 //! Win32 keyboard layout translation cache (`ToUnicodeEx` 256-VK table) and modifier queries.
 
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_alloc::bitflags;
-use rune_core::{FxBuildHasher, FxHashMap};
+use rune_core::{FxBuildHasher, FxHashMap, FxHashSet};
 use rune_win32::Win32::System::SystemServices::{LANG_JAPANESE, LANG_KOREAN};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx,
@@ -101,8 +100,8 @@ const NUMPAD_VKEYS: [VIRTUAL_KEY; 16] = [
     VK_DECIMAL, VK_DIVIDE,
 ];
 
-fn numpad_keycodes() -> &'static HashSet<KeyCode> {
-    static SET: OnceLock<HashSet<KeyCode>> = OnceLock::new();
+fn numpad_keycodes() -> &'static FxHashSet<KeyCode> {
+    static SET: OnceLock<FxHashSet<KeyCode>> = OnceLock::new();
     SET.get_or_init(|| {
         [
             KeyCode::Numpad0, KeyCode::Numpad1, KeyCode::Numpad2, KeyCode::Numpad3,

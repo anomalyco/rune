@@ -586,10 +586,11 @@ impl super::view::RuneView {
         let prev = self.view_state().modifiers.get();
         self.view_state().modifiers.set(current);
         if is_flags_changed {
-            let events = {
-                let mut phys = self.view_state().phys_modifiers.borrow_mut();
-                super::keyboard::flags_changed_key_events(ns_event, current, &mut phys)
-            };
+            let events = super::keyboard::flags_changed_key_events(
+                ns_event,
+                current,
+                &self.view_state().phys_modifiers,
+            );
             for ev in events {
                 self.queue_event(ev);
             }
