@@ -324,6 +324,8 @@ impl OpenWithPending {
     all(unix, not(any(target_os = "ios", target_os = "android"))),
 ));
 
+#[doc(hidden)] pub const QUICK_LOOK_SUPPORTED_PLATFORM: bool = cfg!(target_os = "macos");
+
 #[cfg(feature = "desktop-shell")]
 impl crate::Tx {
     /// Open a local file or folder in the system's default application once this handler's frame
@@ -365,6 +367,34 @@ impl crate::Tx {
     /// ```
     pub fn reveal_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         self.queue_path(path.as_ref(), PathAction::Reveal)
+    }
+
+    /// Preview a local file or folder in macOS Quick Look (`QLPreviewPanel`) once this handler's
+    /// frame is done.
+    ///
+    /// Syntax is validated up front on every target (`Empty`, embedded NUL -> `Invalid`) without
+    /// touching the filesystem on the UI thread. On live macOS windows the path is resolved and
+    /// `stat`ed on a background worker thread, then presented via `QLPreviewPanel` on the main
+    /// thread (`QuickLookUI.framework` is loaded lazily on first use). On live non-macOS windows
+    /// (Windows, Linux, web, mobile) this returns `Err(OpenPathError::Unsupported)`. Headless runs
+    /// and tests record every valid request cross-platform without opening Quick Look; read them
+    /// with [`crate::Runtime::take_quick_look_requests`].
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use rune::{el, Tx};
+    ///
+    /// let _ = el().on_press(|_: &mut (), tx: &mut Tx| {
+    ///     let _ = tx.quick_look_path(Path::new("/tmp/notes.pdf"));
+    /// });
+    /// ```
+    pub fn quick_look_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+        let validated = check_quick_look_path(path.as_ref())?;
+        if self.open_urls_natively && !QUICK_LOOK_SUPPORTED_PLATFORM {
+            return Err(OpenPathError::Unsupported);
+        }
+        self.cold_mut().quick_look_paths.push(validated);
+        Ok(())
     }
 
     /// Open one or more local files or folders in a chosen application once this handler's frame
@@ -487,6 +517,16 @@ impl crate::Tx {
     }
 
     #[inline(always)]
+    pub fn quick_look_path(&mut self, path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+        let _ = check_quick_look_path(path.as_ref())?;
+        if crate::hooks::offscreen_dialogs_suppressed() {
+            Ok(())
+        } else {
+            Err(OpenPathError::Unsupported)
+        }
+    }
+
+    #[inline(always)]
     pub fn open_paths_with(
         &mut self,
         _application: impl AsRef<OsStr>,
@@ -595,6 +635,10 @@ impl crate::Tx {
         },
         true,
     )
+}
+
+#[doc(hidden)] pub fn check_quick_look_path(path: &Path) -> Result<PathBuf, OpenPathError> {
+    check_for_platform(path, true)
 }
 
 #[doc(hidden)] pub fn check_for_platform(path: &Path, supported: bool) -> Result<PathBuf, OpenPathError> {

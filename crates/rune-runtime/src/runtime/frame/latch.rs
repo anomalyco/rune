@@ -324,6 +324,8 @@ impl RuntimeCore {
         if !open_with_paths.is_empty() { self.open_paths_with(open_with_paths); }
         let trash_paths = tx.take_cold(|cold| &mut cold.trash_paths);
         if !trash_paths.is_empty() { self.trash_paths(trash_paths); }
+        let quick_look_paths = tx.take_cold(|cold| &mut cold.quick_look_paths);
+        if !quick_look_paths.is_empty() { self.quick_look_paths(quick_look_paths); }
         let look_ups = tx.take_cold(|cold| &mut cold.look_ups);
         if !look_ups.is_empty() { self.queue_look_ups(look_ups); }
         let url_schemes = tx.take_cold(|cold| &mut cold.url_schemes);
@@ -619,7 +621,7 @@ impl RuntimeCore {
         let mut tx = Tx { mods: self.kbd.held_mods, key_modifier_state: self.kbd.key_modifier_state, key_platform: Some(self.kbd.key_platform), selection,
             input_time: crate::input::time::current(), frame_id: self.frame.active_frame_id(), clock: self.polled_at(), wall_time_ns: Some(self.frame.wall_now_ns(self.polled_at())), t: self.t, scale: self.env.scale, double_click_interval: self.double_click_interval, focus_visible: self.kbd.focus.keyboard(), keyboard_focus_only: self.commit.defaults.keyboard_focus_only, keyboard_cues_latched: self.kbd.access_keys.cues_latched(),
             hover: self.hover_snapshot(),
-            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
+            assistive: self.host.a11y.is_some() || cfg!(target_arch = "wasm32"), window_hidden: !self.live_visible(), open_urls_natively: self.host.open_urls_natively, window_key: self.host.window_key.clone(), window_maximized: self.host.maximized, pointer_mode: self.pointer_mode(), raw_pointer: self.share_raw_pointer(), ..Tx::default() };
         self.refresh_tx_focus(&mut tx);
         if let Some(virtual_selection) = virtual_selection {
             tx.cold_mut().virtual_selection = Some(virtual_selection);

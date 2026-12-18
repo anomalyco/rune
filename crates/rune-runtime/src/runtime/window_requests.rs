@@ -199,6 +199,8 @@ use presentation::FitHold;
     open_with_pending: crate::open_path::OpenWithPending,
     /// Pending headless trash requests and in-flight trash callbacks (`Tx::trash_paths`).
     #[doc(hidden)] pub trash: crate::open_path::TrashQueue,
+    /// Local paths handlers asked to preview in Quick Look (`Runtime::take_quick_look_requests`).
+    quick_look_requests: Vec<std::path::PathBuf>,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -474,6 +476,7 @@ impl HostState {
             open_with_requests: Vec::new(),
             open_with_pending: Default::default(),
             trash: Default::default(),
+            quick_look_requests: Vec::new(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),
@@ -704,6 +707,18 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
         self.open_with_requests.push(request);
+    }
+
+    /// Takes the Quick Look preview requests (`Tx::quick_look_path`) that this runtime didn't
+    /// execute natively: all of them in a headless run or test, none in a window.
+    #[inline]
+    #[doc(hidden)] pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.quick_look_requests)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn push_quick_look_request(&mut self, path: std::path::PathBuf) {
+        self.quick_look_requests.push(path);
     }
 
     #[inline]

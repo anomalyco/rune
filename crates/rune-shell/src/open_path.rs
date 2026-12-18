@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)] pub mod freedesktop;
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub mod macos;
+#[cfg(target_os = "macos")]
+mod quick_look_macos;
 #[doc(hidden)] pub mod trash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod windows_shell;
@@ -54,7 +56,10 @@ pub use rune_el::open_path::{
 use rune_el::open_path::TrashReply;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use rune_el::open_path::check_for_platform;
-use rune_el::open_path::{OpenWithReply, SUPPORTED_PLATFORM, make_open_with_request, make_request};
+use rune_el::open_path::{
+    OpenWithReply, QUICK_LOOK_SUPPORTED_PLATFORM, SUPPORTED_PLATFORM, check_quick_look_path,
+    make_open_with_request, make_request,
+};
 
 /// Open a local file or folder in the system's default application without a [`crate::Tx`], for
 /// windowless app-half services and background worker callers.
@@ -94,6 +99,27 @@ pub fn reveal_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
         SUPPORTED_PLATFORM,
         headless(),
         dispatch_native,
+    )
+}
+
+/// Preview a local file or folder in macOS Quick Look (`QLPreviewPanel`) without a [`crate::Tx`],
+/// for windowless app-half services and background worker callers.
+///
+/// Validates `path` syntactically on every target (`Empty`, embedded NUL -> `Invalid`). Under
+/// headless runs, tests, and offscreen dialog suppression, this validates `path` and returns
+/// `Ok(())` on every platform without opening Quick Look. On live non-macOS targets it returns
+/// `Err(OpenPathError::Unsupported)`. On live macOS it resolves and `stat`s `path` on the shared
+/// `rune-open-path` worker thread, then lazily loads `QuickLookUI.framework` and presents
+/// `QLPreviewPanel` on the main queue. When a [`crate::Tx`] is available, prefer
+/// [`crate::Tx::quick_look_path`] so headless runtimes record requests for
+/// [`crate::Runtime::take_quick_look_requests`].
+pub fn quick_look_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    rune_host::app::ensure_host_hooks();
+    dispatch_quick_look_for_platform(
+        path.as_ref(),
+        QUICK_LOOK_SUPPORTED_PLATFORM,
+        headless(),
+        dispatch_quick_look_native,
     )
 }
 
@@ -166,6 +192,35 @@ pub fn open_paths_with(
     launch(request)
 }
 
+
+#[doc(hidden)] pub fn dispatch_quick_look_for_platform(
+    path: &Path,
+    supported: bool,
+    is_headless: bool,
+    launch: impl FnOnce(PathBuf) -> Result<(), OpenPathError>,
+) -> Result<(), OpenPathError> {
+    let validated = check_quick_look_path(path)?;
+    if is_headless {
+        return Ok(());
+    }
+    if !supported {
+        return Err(OpenPathError::Unsupported);
+    }
+    launch(validated)
+}
+
+#[inline]
+#[doc(hidden)] pub fn dispatch_quick_look_native(path: PathBuf) -> Result<(), OpenPathError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::dispatch_quick_look_native(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(OpenPathError::Unsupported)
+    }
+}
 
 #[inline]
 #[doc(hidden)] pub fn dispatch_path_native(request: PathRequest) -> Result<(), OpenPathError> {

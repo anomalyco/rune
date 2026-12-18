@@ -405,6 +405,23 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_path_requests(&mut self) -> Vec<crate::PathRequest> { self.core_mut().host.take_path_requests() }
 
+    /// Takes the Quick Look preview requests queued by [`Tx::quick_look_path`] that this runtime
+    /// didn't execute natively (all of them in headless runs and tests across every platform, none
+    /// in a live window).
+    ///
+    /// ```no_run
+    /// use std::path::PathBuf;
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
+    /// rt.update(|_, tx| { tx.quick_look_path("/tmp/notes.pdf").unwrap(); });
+    /// assert_eq!(rt.take_quick_look_requests(), [PathBuf::from("/tmp/notes.pdf")]);
+    /// ```
+    #[inline(always)]
+    pub fn take_quick_look_requests(&mut self) -> Vec<std::path::PathBuf> {
+        self.core_mut().host.take_quick_look_requests()
+    }
+
     /// Takes the open-with requests queued by [`Tx::open_paths_with`] that this runtime didn't
     /// execute natively (all of them in headless runs and tests, none in a live desktop window).
     ///

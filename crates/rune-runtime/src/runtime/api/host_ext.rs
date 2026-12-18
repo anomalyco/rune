@@ -49,6 +49,27 @@ impl HostState {
         }
     }
 
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.dispatch_quick_look_paths(paths, crate::runtime::host_hooks::quick_look_path_native);
+    }
+
+    #[doc(hidden)] pub fn dispatch_quick_look_paths(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        mut launch: impl FnMut(std::path::PathBuf) -> Result<(), OpenPathError>,
+    ) {
+        for path in paths {
+            if self.open_urls_natively {
+                let display = path.display().to_string();
+                if let Err(e) = launch(path) {
+                    eprintln!("rune: quick_look_path({display}): {e}");
+                }
+            } else {
+                self.push_quick_look_request(path);
+            }
+        }
+    }
+
 }
 
 impl RuntimeCore {
@@ -99,6 +120,19 @@ impl RuntimeCore {
     #[cfg(not(feature = "desktop-shell"))]
     #[inline(always)]
     #[doc(hidden)] pub fn open_paths(&mut self, _requests: Vec<PathRequest>) {}
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            return;
+        }
+        self.host.quick_look_paths(paths);
+    }
+
+    #[cfg(not(feature = "desktop-shell"))]
+    #[inline(always)]
+    #[doc(hidden)] pub fn quick_look_paths(&mut self, _paths: Vec<std::path::PathBuf>) {}
 
     #[cfg(feature = "desktop-shell")]
     #[inline]
