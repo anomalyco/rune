@@ -6,7 +6,7 @@ use crate::{Click, Notification};
 
 pub(crate) fn click_from_url(url: &str) -> Option<Click> {
     let scheme = super::scheme()?;
-    windows_format::parse_protocol_click(url, &scheme)
+    crate::click_from_url_with_scheme(url, &scheme)
 }
 
 /// The toast's XML without per-notification image overrides.

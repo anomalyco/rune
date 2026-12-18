@@ -240,7 +240,7 @@ fn check_id(id: &str) -> Result<(), String> {
 
 /// `scheme` lowercased, when it's a URL scheme.
 fn valid_scheme(scheme: &str) -> Result<String, String> {
-    if !windows_format::is_valid_scheme(scheme) {
+    if !crate::protocol::is_valid_scheme(scheme) {
         return Err(format!("not a URL scheme: {scheme:?}"));
     }
     Ok(scheme.to_ascii_lowercase())
