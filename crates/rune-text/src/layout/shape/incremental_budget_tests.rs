@@ -377,7 +377,7 @@ fn alternating_fair_share_fields_evict_idle_borrower_and_stay_resident() {
         Some((2, u(100 * KIB).unwrap())),
     ];
     let mut next_evict = 0usize;
-    let mut touch = |model: u64, len: usize| -> bool {
+    let mut touch = |slots: &mut [Option<(u64, SlotUsage)>; INCR_SLOTS], model: u64, len: usize| {
         let owned = slots
             .iter()
             .position(|s| s.is_some_and(|(m, _)| m == model));
@@ -403,7 +403,7 @@ fn alternating_fair_share_fields_evict_idle_borrower_and_stay_resident() {
     };
 
     // First arrival of the 200 KiB fair-share field evicts the 295 KiB borrower (model 1).
-    assert!(touch(3, 200 * KIB));
+    assert!(touch(&mut slots, 3, 200 * KIB));
     let active = |s: &[Option<(u64, SlotUsage)>; INCR_SLOTS]| -> Vec<u64> {
         let mut ids: Vec<u64> = s.iter().flatten().map(|(m, _)| *m).collect();
         ids.sort_unstable();
@@ -413,14 +413,14 @@ fn alternating_fair_share_fields_evict_idle_borrower_and_stay_resident() {
 
     // Alternating 100 KiB and 200 KiB fair-share fields keeps both resident indefinitely.
     for _ in 0..6 {
-        assert!(touch(2, 100 * KIB));
+        assert!(touch(&mut slots, 2, 100 * KIB));
         assert_eq!(active(&slots), vec![2, 3]);
-        assert!(touch(3, 200 * KIB));
+        assert!(touch(&mut slots, 3, 200 * KIB));
         assert_eq!(active(&slots), vec![2, 3]);
     }
 
     // The displaced 295 KiB borrower yields while both fair-share slots are occupied.
-    assert!(!touch(1, 295 * KIB));
+    assert!(!touch(&mut slots, 1, 295 * KIB));
     assert_eq!(active(&slots), vec![2, 3]);
 }
 
