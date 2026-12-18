@@ -109,6 +109,11 @@ fn damage_whole_reasons_splits_gate_tbdr_scroll_and_drag_buckets() {
     assert_eq!(r.scroll_fallback, 2);
     assert_eq!(r.drag_resize, 1);
     assert_eq!(r.total(), 8);
+
+    r.record_reason("whole present");
+    assert_eq!(r.kept_behind_or_init, 0);
+    assert_eq!(r.other, 1);
+    assert_eq!(r.total(), 9);
 }
 
 #[test]

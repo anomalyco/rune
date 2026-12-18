@@ -208,6 +208,7 @@ pub fn scroll_blit_fits(_: (u32, u32), _: TextureFormat) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeptDraw {
     Partial,
+    PartialWholePresent,
     Whole,
 }
 

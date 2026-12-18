@@ -453,27 +453,24 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         false
     };
     // Every frame, so a frame drawn whole leaves the kept frame behind; catch-up (`KeptDraw::Whole`)
-    // presents whole, while unchanged contained `effect_backdrop` fallbacks keep dirty rects.
+    // and preserving whole-copy restores (`KeptDraw::PartialWholePresent`) both present whole,
+    // while unchanged contained `effect_backdrop` fallbacks keep dirty rects.
     let preserve_present = prepared
         .part
         .as_deref()
         .is_some_and(|part| renderer.can_present_whole_as_partial(part, prepared.size));
-    match (renderer.damage_drawn(), prepared.part.take()) {
-        (Ok(crate::render::KeptDraw::Partial), part) => prepared.present_rect = part,
-        (Ok(crate::render::KeptDraw::Whole), Some(_)) => {
-            prepared.whole_why = Some("kept behind");
-            profile.set_whole_why("kept behind");
-        }
-        (Err(why), Some(part)) if preserve_present => {
-            prepared.present_rect = Some(part);
-            prepared.whole_why = Some(why);
+    let (present_rect, whole_why) = resolve_kept_draw_present(
+        renderer.damage_drawn(),
+        prepared.part.take(),
+        preserve_present,
+        prepared.whole_why,
+    );
+    prepared.present_rect = present_rect;
+    if whole_why != prepared.whole_why {
+        prepared.whole_why = whole_why;
+        if let Some(why) = whole_why {
             profile.set_whole_why(why);
         }
-        (Err(why), Some(_)) => {
-            prepared.whole_why = Some(why);
-            profile.set_whole_why(why);
-        }
-        (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => {}
     }
     // A client-side frame's rounded bottom corners: faded off the premultiplied composition,
     // before a surface that takes straight alpha converts it.
@@ -531,6 +528,34 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
     RenderFrameOutcome {
         comp_animating,
         gpu_failed: false,
+    }
+}
+
+/// Resolves `(present_rect, whole_why)` from `renderer.damage_drawn()` and the planned partial
+/// present rectangles. [`crate::render::KeptDraw::PartialWholePresent`] clears `present_rect` so
+/// preserving swap chains (e.g. DX12 `Present1`) still present the full frame after
+/// `CopyPlan::Whole`, while labeling it `"whole present"` instead of `"kept behind"`.
+#[inline]
+#[doc(hidden)]
+pub fn resolve_kept_draw_present(
+    drawn: Result<crate::render::KeptDraw, &'static str>,
+    part: Option<damage::RectList<[i32; 4]>>,
+    preserve_present: bool,
+    prior_whole_why: Option<&'static str>,
+) -> (Option<damage::RectList<[i32; 4]>>, Option<&'static str>) {
+    match (drawn, part) {
+        (Ok(crate::render::KeptDraw::Partial), part) => (part, prior_whole_why),
+        (Ok(crate::render::KeptDraw::PartialWholePresent), Some(_)) => {
+            (None, Some("whole present"))
+        }
+        (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
+        (Err(why), Some(part)) if preserve_present => (Some(part), Some(why)),
+        (Err(why), Some(_)) => (None, Some(why)),
+        (
+            Ok(crate::render::KeptDraw::PartialWholePresent | crate::render::KeptDraw::Whole)
+            | Err(_),
+            None,
+        ) => (None, prior_whole_why),
     }
 }
 
