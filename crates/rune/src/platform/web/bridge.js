@@ -4847,6 +4847,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-multiline', item.ml ? 'true' : undefined],
         ['aria-readonly', item.ro ? 'true' : undefined],
         ['aria-invalid', item.inv ? 'true' : undefined],
+        ['aria-modal', item.mo ? 'true' : undefined],
         ['aria-sort', item.so || undefined],
         ['aria-roledescription', item.rd],
         ['aria-placeholder', item.ph],
@@ -5477,6 +5478,7 @@ export function focusA11y(h, json) {
     if (f.rq) el.setAttribute('aria-required', 'true');
     if (f.ml) el.setAttribute('aria-multiline', 'true');
     if (f.inv) el.setAttribute('aria-invalid', 'true');
+    if (f.mo) el.setAttribute('aria-modal', 'true');
     if (f.so) el.setAttribute('aria-sort', f.so);
     if (f.ph) el.setAttribute('aria-placeholder', f.ph);
     if (f.ks) el.setAttribute('aria-keyshortcuts', f.ks);

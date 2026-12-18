@@ -413,6 +413,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         if aria.multiline() { o["ml"] = json!(true); }
         if aria.read_only() { o["ro"] = json!(true); }
         if aria.invalid() { o["inv"] = json!(true); }
+        if aria.modal() { o["mo"] = json!(true); }
         if let Some(so) = aria.sorted_aria() { o["so"] = json!(so); }
         if let Some(rd) = aria.role_description.as_deref() { o["rd"] = json!(rd); }
         if let Some(ph) = aria.placeholder.as_deref() { o["ph"] = json!(ph); }
