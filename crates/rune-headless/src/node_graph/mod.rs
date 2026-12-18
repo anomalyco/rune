@@ -1,4 +1,4 @@
-//! Design-system-agnostic headless node graph engine ([`NodeGraph`], [`NodeGraphState`],
+//! Design-system-agnostic headless node graph engine ([`NodeGraph`], [`ErasedNodeGraph`], [`NodeGraphState`],
 //! [`NodeGraphLook`]) built on [`ZoomPan`](crate::ZoomPan) in unbounded mode,
 //! [`LiveShape`](rune::LiveShape) vector layers, typed input/output ports, cubic Bézier / straight
 //! / orthogonal edge routing, multi-selection, marquee box selection, auto-sized groups, cycle
@@ -105,9 +105,17 @@ pub use validation::has_cycle;
 pub use validation::validate_connection;
 pub use validation::validate_connection_with_self_loops;
 pub use validation::would_create_cycle;
+pub use view::ErasedNodeGraph;
 pub use view::HeadlessNodeGraph;
 pub use view::NodeGraph;
+pub use view::NodeGraphChangeHandler;
+pub use view::NodeGraphConnectionValidator;
+pub use view::NodeGraphEdgeLabelPressHandler;
+pub use view::NodeGraphNodeActivateHandler;
+pub use view::NodeGraphReparentValidator;
 
+#[cfg(test)]
+mod erased_tests;
 #[cfg(test)]
 mod features_tests;
 #[cfg(test)]
