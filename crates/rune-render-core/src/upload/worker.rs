@@ -46,9 +46,9 @@ pub(crate) use counters::{
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted, set_disabled_compression_features};
-#[cfg(not(target_arch = "wasm32"))] pub(super) use counters::worker_disabled_compression_features;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-use counters::lookup_half_write_hook;
+use counters::{lookup_half_write_hook, worker_disabled_compression_features};
+#[cfg(all(not(any(test, feature = "test-hooks")), not(target_arch = "wasm32")))] #[inline] fn worker_disabled_compression_features(_: u64) -> rune_gpu::Features { rune_gpu::Features::empty() }
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].

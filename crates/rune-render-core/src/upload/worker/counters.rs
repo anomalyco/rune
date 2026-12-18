@@ -180,17 +180,9 @@ pub(crate) fn set_disabled_compression_features(device_key: u64, features: rune_
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 #[inline]
 pub(super) fn worker_disabled_compression_features(device_key: u64) -> rune_gpu::Features {
-    #[cfg(any(test, feature = "test-hooks"))]
-    {
-        let list = DISABLED_COMPRESSION.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter().find(|&&(k, _)| k == device_key).map_or(rune_gpu::Features::empty(), |&(_, f)| f)
-    }
-    #[cfg(not(any(test, feature = "test-hooks")))]
-    {
-        let _unused = device_key;
-        rune_gpu::Features::empty()
-    }
+    let list = DISABLED_COMPRESSION.lock().unwrap_or_else(|e| e.into_inner());
+    list.iter().find(|&&(k, _)| k == device_key).map_or(rune_gpu::Features::empty(), |&(_, f)| f)
 }
