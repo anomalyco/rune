@@ -38,7 +38,7 @@ enum ToastProgress {
 }
 
 pub struct Toast {
-    title: String,
+    title: Option<String>,
     description: Option<String>,
     wrap_title: bool,
     icon: Option<El>,
@@ -59,9 +59,25 @@ pub struct Toast {
 impl Toast {
     #[inline]
     pub fn new(key: impl Into<String>, title: impl Into<String>) -> Toast {
-        Toast::new_inner(key.into(), title.into())
+        Toast::new_inner(key.into(), Some(title.into()))
     }
-    fn new_inner(key: String, title: String) -> Toast {
+    /// Creates a toast with a caller-supplied `body` element and no forced title row, preserving
+    /// the standard toast surface, elevation, live-region role, hover/focus hooks, optional
+    /// progress or countdown bar, optional action row, and enter motion.
+    ///
+    /// When [`Self::icon`], [`Self::lead`], [`Self::on_close`], or [`Self::closable`] is also set
+    /// without [`Self::description`], `body` is placed inside the top row beside those accessories
+    /// instead of beneath an empty header.
+    #[inline]
+    pub fn custom(key: impl Into<String>, body: El) -> Toast {
+        Toast::custom_inner(key.into(), body)
+    }
+    fn custom_inner(key: String, body: El) -> Toast {
+        let mut toast = Toast::new_inner(key, None);
+        toast.children.push(body);
+        toast
+    }
+    fn new_inner(key: String, title: Option<String>) -> Toast {
         Toast {
             key,
             title,
@@ -271,80 +287,102 @@ impl Toast {
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
-        // The status's name and description read the title and the line under it.
-        let title =
-            text(self.title.clone()).key("title").font(TextStyle { line_height: k.text_size(20.0), ..k.ty.ui_medium }).color(c.text_base);
-        let title = if self.wrap_title { title.wrap().w_full() } else { title.truncate() };
-        let mut content = col().key("content").grow(1.0).shrink().gap(4.0).a11y_hidden().child(title);
+        let has_icon = self.icon.is_some();
+        let has_title = self.title.is_some();
         let described = self.description.clone().unwrap_or_default();
-        if let Some(d) = self.description {
-            content = content.child(text(d).key("description").font(k.ty.ui).color(c.text_muted).wrap().w_full());
-        }
-        let mut top = row().key("top").w_full().gap(12.0).items_start();
-        if let Some(i) = self.icon {
-            top = top.child(el().key("icon").size(k.text_size(16.0), k.text_size(20.0)).center().child(i).a11y_hidden());
-        }
-        top = top.child(content);
-        if let Some(a) = self.close {
-            let visual_side = k.text_size(20.0);
-            let b = if k.touch_controls() {
-                let hit_side = k.touch_floor(visual_side);
-                let pad = ((hit_side - visual_side) * 0.5).max(0.0);
-                let visual = k.apply_interaction_motion(
-                    row()
-                        .key("close-visual")
-                        .size(visual_side, visual_side)
-                        .center()
-                        .radius(4.0)
-                        .group_fill(c.hover)
-                        .a11y_hidden()
-                        .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
+        let mut children = self.children;
+        let has_header = has_title || self.description.is_some() || has_icon || self.close.is_some();
+        let mut surface = k.elevate(
+            col().w(self.width).padding(12.0).gap(12.0).radius(SURFACE_RADIUS).fill(c.layer_01),
+            &k.elevation.floating,
+        );
+        if has_header {
+            let mut top = row().key("top").w_full().gap(12.0).items_start();
+            if let Some(i) = self.icon {
+                top = top.child(
+                    el().key("icon").size(k.text_size(16.0), k.text_size(20.0)).center().child(i).a11y_hidden(),
                 );
-                k.focus_ring(
-                    row()
-                        .key("close")
-                        .role("button")
-                        .label(rune::labels::label(rune::Label::Close))
-                        .size(hit_side, hit_side)
-                        .mx(-pad)
-                        .my(-pad)
-                        .center()
-                        .radius(4.0)
-                        .focusable(true)
-                        .hover_group_pointer()
-                        .child(visual),
-                    2.0,
-                    0.0,
-                )
-            } else {
-                k.interactive(k.focus_ring(
-                    row()
-                        .key("close")
-                        .role("button")
-                        .label(rune::labels::label(rune::Label::Close))
-                        .size(visual_side, visual_side)
-                        .center()
-                        .radius(4.0)
-                        .focusable(true)
-                        .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
-                    2.0,
-                    0.0,
-                ))
-            };
-            top = top.child(a.apply(b, true));
+            }
+            if has_title || self.description.is_some() {
+                // The status's name and description read the title and the line under it.
+                let mut content = col().key("content").grow(1.0).shrink().gap(4.0).a11y_hidden();
+                if let Some(ref title_text) = self.title {
+                    let title = text(title_text.clone())
+                        .key("title")
+                        .font(TextStyle { line_height: k.text_size(20.0), ..k.ty.ui_medium })
+                        .color(c.text_base);
+                    let title = if self.wrap_title { title.wrap().w_full() } else { title.truncate() };
+                    content = content.child(title);
+                }
+                if let Some(d) = self.description {
+                    content = content.child(
+                        text(d).key("description").font(k.ty.ui).color(c.text_muted).wrap().w_full(),
+                    );
+                }
+                top = top.child(content);
+            } else if !children.is_empty() {
+                let body = children.remove(0);
+                top = top.child(col().grow(1.0).shrink().child(body));
+            }
+            if let Some(a) = self.close {
+                let visual_side = k.text_size(20.0);
+                let b = if k.touch_controls() {
+                    let hit_side = k.touch_floor(visual_side);
+                    let pad = ((hit_side - visual_side) * 0.5).max(0.0);
+                    let visual = k.apply_interaction_motion(
+                        row()
+                            .key("close-visual")
+                            .size(visual_side, visual_side)
+                            .center()
+                            .radius(4.0)
+                            .group_fill(c.hover)
+                            .a11y_hidden()
+                            .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
+                    );
+                    k.focus_ring(
+                        row()
+                            .key("close")
+                            .role("button")
+                            .label(rune::labels::label(rune::Label::Close))
+                            .size(hit_side, hit_side)
+                            .mx(-pad)
+                            .my(-pad)
+                            .center()
+                            .radius(4.0)
+                            .focusable(true)
+                            .hover_group_pointer()
+                            .child(visual),
+                        2.0,
+                        0.0,
+                    )
+                } else {
+                    k.interactive(k.focus_ring(
+                        row()
+                            .key("close")
+                            .role("button")
+                            .label(rune::labels::label(rune::Label::Close))
+                            .size(visual_side, visual_side)
+                            .center()
+                            .radius(4.0)
+                            .focusable(true)
+                            .child(icon(k.glyph.close, k.text_size(16.0)).color(c.icon_muted)),
+                        2.0,
+                        0.0,
+                    ))
+                };
+                top = top.child(a.apply(b, true));
+            }
+            surface = surface.child(top);
         }
-        let mut surface = k
-            .elevate(
-                col().w(self.width).padding(12.0).gap(12.0).radius(SURFACE_RADIUS).fill(c.layer_01),
-                &k.elevation.floating,
-            )
-            .child(top);
-        if !self.children.is_empty() {
-            surface = surface.children(self.children);
+        if !children.is_empty() {
+            surface = surface.children(children);
         }
         if !self.actions.is_empty() {
-            let indent = 16.0 + 12.0;
-            surface = surface.child(row().key("actions").pl(indent).gap(8.0).flex_wrap().children(self.actions));
+            let mut actions = row().key("actions").gap(8.0).flex_wrap().children(self.actions);
+            if has_icon {
+                actions = actions.pl(16.0 + 12.0);
+            }
+            surface = surface.child(actions);
         }
         if let Some(progress) = self.progress {
             let fill_color = self.progress_color.unwrap_or(c.border_active);
@@ -415,11 +453,13 @@ impl Toast {
                 .child(track);
             surface = surface.child(clip);
         }
-        let mut toast = crate::headless::Toast::new(self.key)
-            .role(self.role)
-            .label(self.title)
-            .description(described)
-            .content(surface);
+        let mut toast = crate::headless::Toast::new(self.key).role(self.role).content(surface);
+        if let Some(title) = self.title {
+            toast = toast.label(title);
+        }
+        if has_title || !described.is_empty() {
+            toast = toast.description(described);
+        }
         if let Some(live) = self.live {
             toast = toast.live_region(live);
         }
