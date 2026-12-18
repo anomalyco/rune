@@ -598,3 +598,50 @@ fn stale_view_trim_memory_is_rejected_across_machine_jni_and_kotlin() {
         "Host::matches_view must verify the sending JNI view against self.bridge via IsSameObject",
     );
 }
+
+#[test]
+fn android_trim_memory_dispatches_compositor_trim_caches_after_init() {
+    use crate::compose::{CacheTrim, Compositor, Frame};
+
+    struct TrimComp(Arc<Mutex<Vec<CacheTrim>>>);
+    impl Compositor<()> for TrimComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            f.draw_ui();
+        }
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.0.lock().unwrap().push(trim);
+            true
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(AppSpec::new(
+        "AndroidTrim",
+        (200.0, 200.0),
+        || (),
+        |_, _| el().size(200.0, 200.0),
+    ))
+    .compositor(TrimComp(Arc::clone(&seen)));
+    let mut stack = make_stack();
+    stack.set_viewport((200.0, 200.0), 1.0);
+    stack.set_initial(vec![WindowSpec::from_app("main", app).into()]);
+
+    // Uninitialized page does not invoke the compositor hook.
+    assert!(!stack.trim_memory(TrimMemoryAction::Pressure));
+    assert!(seen.lock().unwrap().is_empty());
+
+    stack.step_top_frame(0.0);
+    assert!(!stack.trim_memory(TrimMemoryAction::Soft));
+    assert!(!stack.trim_memory(TrimMemoryAction::Rest));
+    assert!(!stack.trim_memory(TrimMemoryAction::UiHidden));
+    assert!(!stack.trim_memory(TrimMemoryAction::Pressure));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            CacheTrim::Active,
+            CacheTrim::Rest { all: false },
+            CacheTrim::Rest { all: true },
+            CacheTrim::MemoryWarning { all: true },
+        ]
+    );
+}

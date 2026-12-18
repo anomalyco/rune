@@ -166,7 +166,7 @@ impl ErasedLayerHost {
         });
     }
 
-    pub(crate) fn trim_memory(&mut self, rt: &mut RuntimeCore, all: bool) {
+    pub(crate) fn trim_memory(&mut self, rt: &mut RuntimeCore, all: bool, extra_dropped: bool) {
         if all {
             rt.drop_images();
             if !rt.live_visible() {
@@ -186,7 +186,7 @@ impl ErasedLayerHost {
             self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();
             self.core.renderer.trim_uploads();
-        } else if released_damage {
+        } else if released_damage || extra_dropped {
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();
         }
     }

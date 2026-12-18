@@ -180,3 +180,100 @@ fn outlined_turn_scope_panic_recovery_catches_enter_panic_and_still_leaves() {
     dyn_win.leave_turn();
     assert!(LEFT_WITH_MAIN.load(Ordering::SeqCst), "leave_turn must run with the captured window key");
 }
+
+#[test]
+fn compositor_trim_caches_dispatches_across_active_rest_and_memory_warning() {
+    use std::sync::Mutex;
+
+    use crate::CacheTrim;
+
+    let seen: Arc<Mutex<Vec<(&'static str, Option<CacheTrim>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let drop_flag = Arc::new(AtomicBool::new(false));
+
+    struct NoopComp;
+    impl Compositor<()> for NoopComp {
+        fn render(&mut self, _: &mut Frame<'_, ()>) {}
+    }
+    let mut noop = NoopComp;
+    assert!(!noop.trim_caches(CacheTrim::Active));
+
+    struct TrimComp {
+        seen: Arc<Mutex<Vec<(&'static str, Option<CacheTrim>)>>>,
+        drop_flag: Arc<AtomicBool>,
+    }
+    impl Compositor<Arc<Mutex<Vec<(&'static str, Option<CacheTrim>)>>>> for TrimComp {
+        fn render(
+            &mut self,
+            _: &mut Frame<'_, Arc<Mutex<Vec<(&'static str, Option<CacheTrim>)>>>>,
+        ) {
+        }
+
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.seen.lock().unwrap().push(("compositor", Some(trim)));
+            self.drop_flag.load(Ordering::SeqCst)
+        }
+    }
+
+    // Without a compositor, trim_compositor_caches is a no-op returning false.
+    let mut plain = TypedWindowApp::from_app(
+        App::new(AppSpec::new("PlainTrim", (120.0, 80.0), || 0u32, unit_view)),
+        noop_waker(),
+    );
+    assert!(!plain.trim_compositor_caches(CacheTrim::MemoryWarning { all: true }));
+
+    let seen_init = Arc::clone(&seen);
+    let app = App::new(AppSpec::without_init(
+        "TrimComp",
+        (120.0, 80.0),
+        |_: &Arc<Mutex<Vec<(&'static str, Option<CacheTrim>)>>>, _| el().size(120.0, 80.0),
+    ))
+    .init(move || seen_init)
+    .on_active_trim(|log, _| {
+        log.lock().unwrap().push(("on_active_trim", None));
+        false
+    })
+    .on_rest(|log, _| {
+        log.lock().unwrap().push(("on_rest", None));
+        false
+    })
+    .on_memory_warning(|log, _| {
+        log.lock().unwrap().push(("on_memory_warning", None));
+        false
+    })
+    .compositor(TrimComp {
+        seen: Arc::clone(&seen),
+        drop_flag: Arc::clone(&drop_flag),
+    });
+    let mut win = TypedWindowApp::from_app(app, noop_waker());
+
+    // Return value propagates whether GPU resources were dropped without dirtying the view.
+    assert!(!win.trim_compositor_caches(CacheTrim::Active));
+    drop_flag.store(true, Ordering::SeqCst);
+    assert!(win.trim_compositor_caches(CacheTrim::Active));
+    seen.lock().unwrap().clear();
+
+    // Dispatches even when no frame has been rendered; dropping GPU resources does not mark stale.
+    assert!(!super::trim_unused_app(&mut win));
+    assert!(!super::give_back_app(&mut win, false, false));
+    assert!(!super::give_back_app(&mut win, true, false));
+    assert!(!super::memory_warning_app(&mut win, false, false));
+    assert!(!super::memory_warning_app(&mut win, true, false));
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            ("on_active_trim", None),
+            ("compositor", Some(CacheTrim::Active)),
+            ("on_rest", None),
+            ("compositor", Some(CacheTrim::Rest { all: false })),
+            ("on_rest", None),
+            ("compositor", Some(CacheTrim::Rest { all: true })),
+            ("on_rest", None),
+            ("on_memory_warning", None),
+            ("compositor", Some(CacheTrim::MemoryWarning { all: false })),
+            ("on_rest", None),
+            ("on_memory_warning", None),
+            ("compositor", Some(CacheTrim::MemoryWarning { all: true })),
+        ]
+    );
+}

@@ -28,7 +28,7 @@ pub mod effect {
     use super::paint::{AtlasPrepareBefore, draw_default_ui};
     #[allow(unused_imports)]
     use super::{
-        Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
+        CacheTrim, Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
         PaintBuffers, ScaledPaint, effect_slots_in,
     };
     #[allow(unused_imports)]

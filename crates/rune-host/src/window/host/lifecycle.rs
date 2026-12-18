@@ -630,11 +630,18 @@ impl Host {
     fn trim_unused(&mut self) {
         #[cfg(target_os = "macos")]
         self.revoke_metal_pose_lease();
-        if super::app::trim_unused_app(&mut *self.app) {
+        let (stale, comp_dropped) = super::app::trim_unused_app_with_drop(&mut *self.app);
+        if stale {
             self.request_active_redraw();
         }
         if let Some((gpu, renderer)) = &mut self.gpu {
-            let pools = self.retire.trim_unused(gpu, renderer, self.app.rt_mut(), self.native_handle.residency_detail());
+            let pools = self.retire.trim_unused_with_drop(
+                gpu,
+                renderer,
+                self.app.rt_mut(),
+                self.native_handle.residency_detail(),
+                comp_dropped,
+            );
             self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -654,16 +661,24 @@ impl Host {
             w.presented = None;
         }
         let launcher = self.launcher();
-        let stale = if memory_warning {
-            super::app::memory_warning_app(&mut *self.app, all, launcher)
+        let (stale, comp_dropped) = if memory_warning {
+            super::app::memory_warning_app_with_drop(&mut *self.app, all, launcher)
         } else {
-            super::app::give_back_app(&mut *self.app, all, launcher)
+            super::app::give_back_app_with_drop(&mut *self.app, all, launcher)
         };
         if stale { self.request_active_redraw(); }
         if let Some((gpu, renderer)) = &mut self.gpu {
             // Out of sight, what the last frame used goes too, and the staging chunks, without
             // waiting on the GPU: work still in flight retires on a later turn (`retire_due`).
-            let pools = self.retire.give_back(gpu, renderer, self.app.rt_mut(), all, crate::time::now(), self.native_handle.residency_detail());
+            let pools = self.retire.give_back_with_drop(
+                gpu,
+                renderer,
+                self.app.rt_mut(),
+                all,
+                crate::time::now(),
+                self.native_handle.residency_detail(),
+                comp_dropped,
+            );
             self.native_handle.sync_runtime_residency(self.app.rt(), pools);
         } else {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

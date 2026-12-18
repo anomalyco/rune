@@ -98,6 +98,7 @@ impl<S: 'static> AndroidDrawTarget for TypedAndroidDrawTarget<'_, S> {
     fn compositor_animating(&self) -> bool;
     #[cfg(target_os = "android")]
     fn release_compositor_gpu(&mut self);
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn has_back_gesture_handler(&self) -> bool;
     fn connect_shared(&mut self, wake: Waker);
     fn set_shared_visible(&self, visible: bool);
@@ -206,6 +207,9 @@ impl<S: 'static> AndroidPageState for TypedAndroidPageState<S> {
         if let Some(c) = self.compositor.as_mut() {
             c.release_gpu();
         }
+    }
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
     }
 
     fn has_back_gesture_handler(&self) -> bool {

@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{
-    INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent, RetireSet, dedup_shared_arcs,
-    drain_host_gpus_for_drop, gpu_resources_dropped, should_poll_dropped_gpu,
+    INITIAL_RETRY, MAX_RETRY, Retire, RetireEffect, RetireEvent, RetireSet, VisibleRestPoll,
+    dedup_shared_arcs, drain_host_gpus_for_drop, gpu_resources_dropped, plan_visible_rest_poll,
+    should_poll_dropped_gpu, should_poll_trim_unused,
 };
 use crate::render::loss_latch::{GpuLossLatch, GpuLossPolicy, TerminalLoss};
 use crate::render::residency::ResidencyDetail;
@@ -934,4 +935,66 @@ fn give_back_false_retires_dropped_backdrop_blur_textures_without_retained_damag
     if !overlapped {
         assert!(!busy.async_window, "give_back(false) with dropped backdrop textures must retire without blocking");
     }
+}
+
+#[test]
+fn visible_rest_poll_plan_coalesces_to_at_most_one_poll() {
+    // Empty rest on macOS or with oversized uploads polls once without arming deferred retry.
+    assert_eq!(plan_visible_rest_poll(false, true, false, false, false), VisibleRestPoll::PollOnce);
+    assert_eq!(plan_visible_rest_poll(false, false, true, false, false), VisibleRestPoll::PollOnce);
+    // Empty rest on non-macOS without oversized uploads skips polling.
+    assert_eq!(plan_visible_rest_poll(false, false, false, false, false), VisibleRestPoll::None);
+    // Drops coalesce with macOS / oversized idle poll into one RetireNow (never two polls).
+    assert_eq!(plan_visible_rest_poll(false, true, false, false, true), VisibleRestPoll::RetireNow);
+    assert_eq!(plan_visible_rest_poll(false, true, true, true, true), VisibleRestPoll::RetireNow);
+    assert_eq!(plan_visible_rest_poll(false, false, true, false, true), VisibleRestPoll::RetireNow);
+    assert_eq!(plan_visible_rest_poll(false, false, false, true, false), VisibleRestPoll::RetireNow);
+    // Lost devices never poll; drops still clear stale Retire state.
+    assert_eq!(plan_visible_rest_poll(true, true, true, false, false), VisibleRestPoll::None);
+    assert_eq!(plan_visible_rest_poll(true, true, true, false, true), VisibleRestPoll::ClearLost);
+    use rune_gpu::{PollStatus, PollType};
+    let now = crate::time::now();
+    let busy_retire = || {
+        let mut r: Retire<()> = Retire::default();
+        r.step(RetireEvent::Busy { gpu: (), done: Arc::new(AtomicBool::new(false)), now });
+        r
+    };
+    // Execute every combination across all poll outcomes (including GPU-busy PollStatus::Poll in
+    // retire_now_with, async and sync callback completion) and count actual poll calls.
+    for bits in 0u8..32 {
+        let oversized = bits & 4 != 0;
+        let plan = plan_visible_rest_poll(bits & 1 != 0, bits & 2 != 0, oversized, bits & 8 != 0, bits & 16 != 0);
+        for case in 0u8..4 {
+            let (mut retire, mut polls, mut armed) = (busy_retire(), 0u8, 0u8);
+            let trim = retire.run_visible_rest_poll(
+                plan, oversized, || (), now,
+                |k| { assert!(matches!(k, PollType::Poll)); polls += 1; match case { 0 => Some(PollStatus::QueueEmpty), 1 | 2 => Some(PollStatus::Poll), _ => None } },
+                |flag| { armed += 1; if case == 2 { flag.store(true, Ordering::Release); } },
+            );
+            let expected = u8::from(matches!(plan, VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow));
+            assert_eq!((polls, trim), (expected, oversized && expected == 1), "bits={bits:#07b} case={case}");
+            assert!(polls <= 1);
+            assert_eq!(armed, u8::from(plan == VisibleRestPoll::RetireNow && matches!(case, 1 | 2)));
+            assert_eq!(retire.deadline().is_some(), matches!(plan, VisibleRestPoll::None | VisibleRestPoll::PollOnce) || (plan == VisibleRestPoll::RetireNow && case == 1));
+        }
+    }
+    let (mut lost, mut lost_polls) = (busy_retire(), 0u8);
+    lost.retire_now_with(true, || (), now, |_| { lost_polls += 1; Some(PollStatus::Poll) }, |_| panic!("must not arm when lost"));
+    assert_eq!((lost_polls, lost.deadline()), (0, None));
+}
+
+#[test]
+fn trim_unused_poll_triggers_on_gl_compositor_drop_and_coalesces() {
+    use rune_gpu::Backend;
+    // GL skips renderer-only active drop polls, but always polls when compositor dropped caches.
+    assert!(!should_poll_trim_unused(false, false, false, Backend::Gl, 0, true, false));
+    assert!(should_poll_trim_unused(false, false, false, Backend::Gl, 0, false, true));
+    // Oversized upload + DX12/Vulkan renderer drop + compositor drop collapse into one poll.
+    for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::Gl] {
+        assert!(should_poll_trim_unused(false, false, false, backend, 0, false, true));
+        assert!(should_poll_trim_unused(false, true, true, backend, 0, true, true));
+        assert!(!should_poll_trim_unused(true, true, true, backend, 0, true, true));
+    }
+    assert!(should_poll_trim_unused(false, false, true, Backend::Vulkan, 0, true, false));
+    assert!(!should_poll_trim_unused(false, false, false, Backend::Dx12, 0, false, false));
 }

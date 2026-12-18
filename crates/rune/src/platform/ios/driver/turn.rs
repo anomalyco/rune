@@ -8,10 +8,22 @@ use super::BoxedApp;
 
 impl BoxedApp {
     pub(super) fn trim_memory_impl(&mut self, all: bool, memory_warning: bool) -> bool {
-        let (Some(host), Some(core)) = (&mut self.host, self.state.core_mut()) else {
+        let Some(host) = &mut self.host else {
             return false;
         };
-        host.trim_memory(core, all);
+        if self.state.core().is_none() {
+            return false;
+        }
+        let trim = if memory_warning {
+            crate::compose::CacheTrim::MemoryWarning { all }
+        } else {
+            crate::compose::CacheTrim::Rest { all }
+        };
+        let comp_dropped = self.state.trim_compositor_caches(trim);
+        let Some(core) = self.state.core_mut() else {
+            return false;
+        };
+        host.trim_memory(core, all, comp_dropped);
         self.state.run_on_rest();
         if memory_warning {
             self.state.run_on_memory_warning();

@@ -649,6 +649,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         }
     }
 
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.comp.as_mut().is_some_and(|c| c.trim_caches(trim))
+    }
+
     fn has_frame_drawn_hook(&self) -> bool { self.on_frame_drawn.is_some() }
 
     fn inspect_frame(&mut self) {

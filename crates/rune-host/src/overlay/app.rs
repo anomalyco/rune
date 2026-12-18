@@ -73,6 +73,9 @@ use crate::window::DriverBridge;
     fn compositor_animating(&self) -> bool;
     fn render_compositor(&mut self, args: OverlayRenderArgs<'_>) -> bool;
     fn release_compositor_gpu(&mut self);
+    fn trim_compositor_caches(&mut self, _trim: crate::compose::CacheTrim) -> bool {
+        false
+    }
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
     fn scene_names(&self) -> Vec<&'static str>;
     #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
@@ -452,6 +455,10 @@ macro_rules! impl_overlay_app {
                 if let Some(c) = self.compositor.as_mut() {
                     c.release_gpu();
                 }
+            }
+
+            fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+                self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
             }
 
             #[allow(dead_code)]

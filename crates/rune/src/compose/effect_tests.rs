@@ -127,6 +127,57 @@ fn effect_registry_non_generic_installer_and_stateless_adapter_work_across_state
     assert!(!reg2.draws_own());
 }
 
+#[test]
+fn effect_registry_and_stateless_adapter_forward_trim_caches_without_short_circuiting() {
+    use std::sync::Mutex;
+
+    struct TrimPainter {
+        tag: u8,
+        dropped: bool,
+        log: Arc<Mutex<Vec<(u8, CacheTrim)>>>,
+    }
+    impl EffectPainter for TrimPainter {
+        fn draw(&mut self, _: &mut rune_gpu::RenderPass<'_>, _: &EffectSite<'_>) {}
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.log.lock().unwrap().push((self.tag, trim));
+            self.dropped
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = EffectRegistry::new();
+    registry.register_fn(1, |_, _| {});
+    assert!(!registry.trim_caches(CacheTrim::Active));
+
+    registry.register(
+        GLOW_MARK,
+        TrimPainter {
+            tag: 1,
+            dropped: true,
+            log: Arc::clone(&log),
+        },
+    );
+    registry.register(
+        SPARKLE_MARK,
+        TrimPainter {
+            tag: 2,
+            dropped: false,
+            log: Arc::clone(&log),
+        },
+    );
+
+    let boxed: Box<dyn EffectCompositor> = Box::new(registry);
+    let mut comp: StatelessCompositor = StatelessCompositor::new(boxed);
+    let trim = CacheTrim::MemoryWarning { all: true };
+    assert!(<StatelessCompositor as Compositor<()>>::trim_caches(
+        &mut comp, trim
+    ));
+
+    let mut recorded = log.lock().unwrap().clone();
+    recorded.sort_by_key(|(tag, _)| *tag);
+    assert_eq!(recorded, vec![(1, trim), (2, trim)]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn stateless_compositor_and_effect_registry_render_headless_parity() {

@@ -15,8 +15,8 @@ use std::collections::HashMap;
 
 use super::paint::{AtlasPrepareBefore, draw_default_ui};
 use super::{
-    Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame, GpuHandle,
-    PaintBuffers, ScaledPaint, effect_slots_in,
+    CacheTrim, Compositor, CpuEffectSite, CpuFrame, CpuPaintFrame, DeviceKey, EffectSlot, Frame,
+    GpuHandle, PaintBuffers, ScaledPaint, effect_slots_in,
 };
 use crate::frame::stage::{FrameStage, StageGuard};
 use crate::render::{EffectBackdropHook, EffectSite, Instance, Renderer};
@@ -413,6 +413,11 @@ pub trait EffectCompositor: 'static {
     /// Drops GPU resources owned by this compositor when Rune drops its `wgpu::Device`.
     fn release_gpu(&mut self) {}
 
+    /// Trims cold compositor-owned caches (see [`Compositor::trim_caches`]).
+    fn trim_caches(&mut self, _trim: CacheTrim) -> bool {
+        false
+    }
+
     /// True while something this compositor draws animates on its own.
     fn animating(&self) -> bool {
         false
@@ -453,6 +458,10 @@ impl EffectCompositor for Box<dyn EffectCompositor> {
 
     fn release_gpu(&mut self) {
         (**self).release_gpu();
+    }
+
+    fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+        (**self).trim_caches(trim)
     }
 
     fn animating(&self) -> bool {
@@ -525,6 +534,10 @@ impl<S: 'static, C: EffectCompositor> Compositor<S> for StatelessCompositor<C> {
         self.0.release_gpu();
     }
 
+    fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+        self.0.trim_caches(trim)
+    }
+
     fn animating(&self) -> bool {
         self.0.animating()
     }
@@ -568,6 +581,11 @@ pub trait EffectPainter: 'static {
 
     /// Drops GPU resources owned by this painter on device loss or release.
     fn release_gpu(&mut self) {}
+
+    /// Trims cold painter-owned caches (see [`Compositor::trim_caches`]).
+    fn trim_caches(&mut self, _trim: CacheTrim) -> bool {
+        false
+    }
 
     /// True while this painter animates continuously on its own.
     fn animating(&self) -> bool {
@@ -704,6 +722,14 @@ impl EffectCompositor for EffectRegistry {
         for painter in self.painters.values_mut() {
             painter.release_gpu();
         }
+    }
+
+    fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+        let mut dropped = false;
+        for painter in self.painters.values_mut() {
+            dropped |= painter.trim_caches(trim);
+        }
+        dropped
     }
 
     fn animating(&self) -> bool {

@@ -100,6 +100,7 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn run_on_edr_headroom(&mut self, headroom: EdrHeadroom);
     fn run_on_rest(&mut self);
     fn run_on_memory_warning(&mut self);
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self);
 
@@ -273,6 +274,10 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
         {
             let _ = rt.update_if(|s, tx| on_memory_warning(s, tx));
         }
+    }
+
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
     }
 
     fn run_on_close(&mut self) {
