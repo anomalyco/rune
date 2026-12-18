@@ -889,18 +889,22 @@ fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
     // Offscreen suppression drops callback-bearing requests and delivers Failed on the next frame.
     let _guard = crate::compose::suppress_offscreen_dialogs();
     rt.host.open_urls_natively = false;
+    let mut suppressed_res = None;
     rt.update(|_, tx| {
-        let _ = tx.open_paths_with_then(
+        suppressed_res = Some(tx.open_paths_with_then(
             "suppressed",
             ["/h.txt"],
             |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
                 s.push(("suppressed", res));
             },
-        );
+        ));
     });
     assert!(rt.take_open_with_requests().is_empty());
     rt.frame(1.0 / 60.0);
     if SUPPORTED_PLATFORM {
+        assert_eq!(suppressed_res, Some(Ok(())));
         assert!(rt.state.iter().any(|(k, r)| *k == "suppressed" && matches!(r, Err(OpenPathError::Failed(_)))));
+    } else {
+        assert_eq!(suppressed_res, Some(Err(OpenPathError::Unsupported)));
     }
 }
