@@ -24,11 +24,6 @@ use crate::color::Color;
 use crate::el::Shadow;
 use crate::flight::TextFlight;
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
-#[cfg(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    any(test, feature = "test-helpers")
-))]
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
 use crate::runtime::input::help::draw::TipRow;
@@ -228,7 +223,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub scale_settling: fn(&PaintState) -> bool,
     #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &Scene),
     #[doc(hidden)] pub record_static_scale_target: fn(&mut PaintState, NodeId, f32),
-    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut std::collections::HashMap<u64, u64>),
+    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut HashMap<u64, u64>),
     #[doc(hidden)] pub begin_frame: fn(&mut PaintState),
     #[doc(hidden)] pub record_moved_one: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub record_moved_slice: fn(&mut PaintState, &[NodeId]),
@@ -500,7 +495,7 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn scale_settling(ps: &PaintState) -> bool { ps.scale_frame.is_some() || (ps.pixel_snap.as_slot().is_some() && (table().scale_settling)(ps)) }
 #[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, scene); } }
 #[inline] #[doc(hidden)] pub fn record_static_scale_target(ps: &mut PaintState, id: NodeId, target: f32) { (table().record_static_scale_target)(ps, id, target) }
-#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut std::collections::HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
+#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
 #[inline] #[doc(hidden)] pub fn begin_frame(ps: &mut PaintState) { (table().begin_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn record_moved_one(ps: &mut PaintState, id: NodeId) { if ps.keep.as_slot().is_some() { (table().record_moved_one)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) { if !ids.is_empty() && ps.keep.as_slot().is_some() { (table().record_moved_slice)(ps, ids); } }

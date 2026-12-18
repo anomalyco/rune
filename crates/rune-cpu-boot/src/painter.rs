@@ -3,7 +3,7 @@
 //! between frames, and says which rectangles of the buffer changed so the window copies only
 //! those to the screen.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::sync::Mutex;
 
 use super::bin::{Bins, BinsScratch, Show, TILE_H, TILE_W};

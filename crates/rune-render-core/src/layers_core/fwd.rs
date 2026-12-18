@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::ops::Range;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};

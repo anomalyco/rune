@@ -16,7 +16,7 @@
 //! (default [`DEFAULT_CACHE_BUDGET`] = 64 MiB), with idle/periodic eviction via
 //! [`LayerCache::trim_unused`] and [`LayerCache::give_back`].
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use super::bin::{Bins, Layer, Show};
 use super::blend::{self, q};

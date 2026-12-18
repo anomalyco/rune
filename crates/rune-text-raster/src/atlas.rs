@@ -247,9 +247,9 @@ pub struct Atlas {
     dirty_rect: Option<(u32, u32, u32, u32)>,
     /// `(node_id, signature)` of `El::cache` targets currently resident in the GPU renderer.
     #[doc(hidden)]
-    pub resident_caches: HashMap<u64, u64>,
+    pub resident_caches: rune_core::HashMap<u64, u64>,
     #[doc(hidden)]
-    pub resident_cache_tiles: HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
+    pub resident_cache_tiles: rune_core::HashMap<u64, (u64, u32, [u32; 2], Vec<u64>)>,
     /// Secondary and overflow shelf pages (`page >= 1` lives at `pages[page - 1]`).
     #[doc(hidden)]
     pub pages: Vec<AtlasPage>,
@@ -534,8 +534,8 @@ impl Atlas {
             data: Vec::new(),
             dirty: None,
             dirty_rect: None,
-            resident_caches: HashMap::new(),
-            resident_cache_tiles: HashMap::new(),
+            resident_caches: Default::default(),
+            resident_cache_tiles: Default::default(),
             pages: Vec::new(),
             owner_id: NEXT_ATLAS_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             resets: 0,

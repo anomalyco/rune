@@ -639,7 +639,7 @@ fn give_back_and_trim_unused_trim_surfaces_and_retire_idle_completion() {
         "2-slot ByteRing should expose an evictable standby slot before trim"
     );
 
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     let images = ImageAtlas::default();
     renderer.trim_unused(&mut resident, &images);
     assert_eq!(

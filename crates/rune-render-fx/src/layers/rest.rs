@@ -389,7 +389,7 @@ impl LayersRestFxExt for crate::Renderer {
     fn give_back(
         &mut self,
         all: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
         self.give_back_inner(all, cfg!(target_arch = "wasm32") && all, resident, images)
@@ -399,7 +399,7 @@ impl LayersRestFxExt for crate::Renderer {
     #[cfg(any(test, feature = "test-hooks"))]
     fn give_back_evicting_active(
         &mut self,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
         self.give_back_inner(true, true, resident, images)
@@ -447,7 +447,7 @@ impl LayersRestFxExt for crate::Renderer {
     /// trims staging chunks, and demotes quiet upload shadows. After `5 s` without compilation
     /// (once pinned pipelines have settled), discards shader modules and DX12 blobs while keeping
     /// compiled pipelines warm.
-    fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
+    fn trim_unused(&mut self, resident: &mut rune_core::HashMap<u64, u64>, images: &ImageAtlas) {
         if let Some(h) = super::hooks::get() {
             (h.trim_unused_layers_pre)(self, resident);
         }
@@ -525,7 +525,7 @@ impl LayersRestFxExt for crate::Renderer {
         self.layers.fx.layers_ref().map_or(0, |fx| fx.spare.len())
     }
 
-    fn sync_resident_caches(&self, out: &mut std::collections::HashMap<u64, u64>) {
+    fn sync_resident_caches(&self, out: &mut rune_core::HashMap<u64, u64>) {
         if !out.is_empty() {
             out.clear();
         }
@@ -598,20 +598,20 @@ pub(crate) trait LayersRestFxExt {
     fn report_pools(&self);
     fn backdrop_frame(&self, p0: (u32, u32), p1: bool) -> ([u32; 2], [u32; 2]);
     fn prepare_backdrops(&mut self, p0: &rune_gpu::Device, p1: (u32, u32), p2: bool);
-    fn give_back(&mut self, p0: bool, p1: &mut std::collections::HashMap<u64, u64>, p2: &ImageAtlas) -> bool;
+    fn give_back(&mut self, p0: bool, p1: &mut rune_core::HashMap<u64, u64>, p2: &ImageAtlas) -> bool;
     #[cfg(any(test, feature = "test-hooks"))]
-    fn give_back_evicting_active(&mut self, p0: &mut std::collections::HashMap<u64, u64>, p1: &ImageAtlas) -> bool;
+    fn give_back_evicting_active(&mut self, p0: &mut rune_core::HashMap<u64, u64>, p1: &ImageAtlas) -> bool;
     #[cfg(target_os = "windows")]
     fn clear_dx12_shader_cache(p0: &rune_gpu::Device) -> usize;
     fn drop_shader_modules(&mut self);
     #[cfg(not(target_arch = "wasm32"))]
     fn release_pipeline_cache(&mut self);
-    fn trim_unused(&mut self, p0: &mut std::collections::HashMap<u64, u64>, p1: &ImageAtlas);
+    fn trim_unused(&mut self, p0: &mut rune_core::HashMap<u64, u64>, p1: &ImageAtlas);
     fn trim_uploads(&self);
     fn has_oversized_uploads_in_flight(&self) -> bool;
     #[cfg(any(test, feature = "test-hooks"))]
     fn spare_layers(&self) -> usize;
-    fn sync_resident_caches(&self, p0: &mut std::collections::HashMap<u64, u64>);
+    fn sync_resident_caches(&self, p0: &mut rune_core::HashMap<u64, u64>);
     fn layer_stats(&self) -> LayerStats;
 }
 
@@ -659,7 +659,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
         &mut self,
         all: bool,
         evict_active_caches: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
         images: &ImageAtlas,
     ) -> bool {
         if let Some(h) = super::hooks::get() {
@@ -675,7 +675,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
                 self.clear_images();
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let empty = std::collections::HashSet::new();
+                    let empty = Default::default();
                     let _ = crate::upload::worker::evict_stale_for_device(self.device_key.as_u64(), &empty, rune_core::time::now(), crate::upload::worker::REST_EVICT_STALE_AGE);
                 }
             }
@@ -763,7 +763,7 @@ impl LayersRestPrivFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersRestPrivFxExt {
     fn drop_inactive_backdrops(&mut self);
-    fn give_back_inner(&mut self, p0: bool, p1: bool, p2: &mut std::collections::HashMap<u64, u64>, p3: &ImageAtlas) -> bool;
+    fn give_back_inner(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>, p3: &ImageAtlas) -> bool;
     fn shader_cache_for_trim(&self) -> Option<crate::pipelines::cache::CacheHandle>;
     fn apply_shader_purge(&mut self, p0: ShaderEffect);
 }

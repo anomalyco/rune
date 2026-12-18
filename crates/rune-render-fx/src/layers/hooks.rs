@@ -13,7 +13,7 @@
 //! encoder, pools, and shaders cleanly while preserving 100% `Renderer` API and struct-layout
 //! compatibility.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::ops::Range;
 use std::sync::OnceLock;
 

@@ -423,7 +423,7 @@ fn cpu_painter_reuses_worker_and_caller_scratch_and_releases_on_give_back() {
     assert!(after.hits > warm.hits);
 
     // Hidden rest give_back(true) drops all retained worker & caller scratch buffers.
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     painter.give_back(true, &mut resident);
     let rested = painter.scratch_stats();
     assert_eq!(rested.populated, 0);
@@ -512,14 +512,12 @@ fn cpu_painter_reading_released_gpu_only_image_triggers_reload_and_repaints() {
 
 #[test]
 fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_frames() {
-    use std::collections::HashMap;
-
     let size = (256u32, 128u32);
     let tiles = (size.0.div_ceil(TILE_W) * size.1.div_ceil(TILE_H)) as usize;
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
 
     let make_scene = |dx: f32, first_fill: [f32; 4]| -> Vec<Instance> {
         let mut out = Vec::with_capacity(64);
@@ -613,7 +611,7 @@ fn cpu_painter_reuses_layer_scroll_blur_recolour_and_fill_scratch_and_reclaims_o
 
     let mut painter = CpuPainter::new(2);
     let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
 
     // 1. Fill glyph masks through CpuPainter::fill_masks -> populates fill_scratch.
     text.begin_frame();

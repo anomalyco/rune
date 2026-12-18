@@ -1,7 +1,5 @@
 //! Rest-time and periodic soft shrinking of glyph atlas CPU shadow buffers and lookup tables.
 
-use std::collections::HashMap;
-
 use super::{ATLAS_CPU_START_ROWS, ATLAS_SIZE, Atlas, AtlasBacking, GlyphMap, union_rows};
 use crate::IconCacheKey;
 
@@ -297,8 +295,8 @@ impl Atlas {
         self.data = Vec::new();
         self.dirty = None;
         self.dirty_rect = None;
-        self.resident_caches = HashMap::new();
-        self.resident_cache_tiles = HashMap::new();
+        self.resident_caches = Default::default();
+        self.resident_cache_tiles = Default::default();
         self.pages = Vec::new();
         self.clock += 1;
         self.resets += 1;

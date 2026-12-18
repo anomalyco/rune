@@ -11,7 +11,7 @@
 //! strictly disjoint integer rectangles (`any(p < 0.0) || any(p >= rect.zw)` discards outside each
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -328,7 +328,7 @@ impl TiledLayers {
     /// incomplete, and removes affected node IDs from `resident` when provided.
     pub fn evict_image_backed_active(
         &mut self,
-        mut resident: Option<&mut std::collections::HashMap<u64, u64>>,
+        mut resident: Option<&mut HashMap<u64, u64>>,
     ) -> bool {
         let mut evicted = false;
         let mut removed_layer = false;

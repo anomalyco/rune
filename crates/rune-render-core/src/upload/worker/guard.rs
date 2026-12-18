@@ -520,7 +520,7 @@ pub fn evict_image_uploader_by_key(device_key: u64) {
 #[doc(hidden)]
 pub fn touch_active_for_device(
     device_key: u64,
-    active_slot_ptrs: &std::collections::HashSet<usize>,
+    active_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
 ) {
     if !rune_core::render_used::image_used() || active_slot_ptrs.is_empty() {
@@ -537,7 +537,7 @@ pub fn touch_active_for_device(
 #[doc(hidden)]
 pub fn evict_stale_for_device(
     device_key: u64,
-    keep_slot_ptrs: &std::collections::HashSet<usize>,
+    keep_slot_ptrs: &rune_core::HashSet<usize>,
     now: rune_core::time::Instant,
     min_age: std::time::Duration,
 ) -> bool {

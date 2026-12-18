@@ -691,7 +691,7 @@ impl CpuCanvas {
     pub(super) fn give_back(
         &mut self,
         all: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) -> CpuGiveBackOutcome {
         let evicted = self.painter.give_back(all, resident);
         if all {

@@ -319,7 +319,7 @@ impl PaintStateCachesExt for PaintState {
         &mut self,
         has_cache: bool,
         scene: &Scene,
-        resident_caches: &mut std::collections::HashMap<u64, u64>,
+        resident_caches: &mut HashMap<u64, u64>,
     ) {
         if !has_cache {
             if let Some(caches) = self.node_caches.get_mut()
@@ -463,7 +463,7 @@ impl PaintStateCachesExt for PaintState {
     fn record_static_scale_target(&mut self, id: NodeId, target: f32);
     #[cfg(any(test, feature = "test-helpers"))]
     fn tracks_static_scale(&self, id: NodeId) -> bool;
-    fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut std::collections::HashMap<u64, u64>);
+    fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>);
     fn begin_frame(&mut self);
     fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>);
     fn note_cycle_other_deadline(&mut self);

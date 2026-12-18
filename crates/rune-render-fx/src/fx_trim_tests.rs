@@ -49,7 +49,8 @@ fn give_back_drains_cached_layer_pools_and_damage_volatile_requires_confirmed_id
     renderer.prepare_layers(&device, &queue, &plain, (128, 128));
     assert!(!renderer.layers_fx().retained.is_empty());
 
-    let mut resident = std::collections::HashMap::from([(42u64, 1u64)]);
+    let mut resident = rune_core::HashMap::default();
+    resident.insert(42u64, 1u64);
     let images = rune_image::pixels::ImageAtlas::default();
     renderer.give_back(false, &mut resident, &images);
     assert!(renderer.layers_fx().retained.is_empty());

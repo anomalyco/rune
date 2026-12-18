@@ -369,7 +369,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
         &mut self,
         all: bool,
         evict_active_caches: bool,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) {
         if all && evict_active_caches {
             self.layers.plan.clear();
@@ -445,7 +445,7 @@ impl LayersRestSpare2FxExt for crate::Renderer {
 
     fn trim_unused_layers_pre_impl(
         &mut self,
-        resident: &mut std::collections::HashMap<u64, u64>,
+        resident: &mut rune_core::HashMap<u64, u64>,
     ) {
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
@@ -500,9 +500,9 @@ impl LayersRestSpare2FxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersRestSpare2FxExt {
     fn invalidate_layer_format_layers_impl(&mut self);
-    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut std::collections::HashMap<u64, u64>);
+    fn give_back_layers_pre_impl(&mut self, p0: bool, p1: bool, p2: &mut rune_core::HashMap<u64, u64>);
     fn give_back_layers_post_impl(&mut self, p0: bool);
-    fn trim_unused_layers_pre_impl(&mut self, p0: &mut std::collections::HashMap<u64, u64>);
+    fn trim_unused_layers_pre_impl(&mut self, p0: &mut rune_core::HashMap<u64, u64>);
     fn trim_unused_layers_post_impl(&mut self, p0: u64, p1: bool);
 }
 

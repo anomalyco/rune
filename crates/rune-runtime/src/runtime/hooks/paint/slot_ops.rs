@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap as StdHashMap;
+use rune_core::HashMap;
 use std::sync::OnceLock;
 
 use rune_motion::NodeId;
@@ -57,7 +57,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub finish_frame_telemetry: fn(&mut PaintState, bool, bool, bool, u32, u32),
     #[doc(hidden)] pub set_frame_candidates: fn(&mut PaintState, bool, bool, bool),
     #[doc(hidden)] pub has_node_caches: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub invalidate_resident_cache_idle: fn(&mut PaintState, &StdHashMap<u64, u64>),
+    #[doc(hidden)] pub invalidate_resident_cache_idle: fn(&mut PaintState, &HashMap<u64, u64>),
     #[doc(hidden)] pub note_atlas_miss_glyphs: fn(&mut PaintState, bool) -> bool,
     #[doc(hidden)] pub can_reuse_keep_same_frame: fn(&PaintState) -> bool,
     #[doc(hidden)] pub invalidate_idle_and_can_reuse_keep_same_frame: fn(&mut PaintState) -> bool,
@@ -193,7 +193,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn finish_frame_telemetry(ps: &mut PaintState, committed: bool, retained_spliced: bool, view_committed: bool, paint_hits: u32, paint_misses: u32) { if paint_hits != 0 || paint_misses != 0 || ps.keep.as_slot().is_some() { (slot_ops().finish_frame_telemetry)(ps, committed, retained_spliced, view_committed, paint_hits, paint_misses); } }
 #[inline] #[doc(hidden)] pub fn set_frame_candidates(ps: &mut PaintState, quiet: bool, pixels: bool, active_shape: bool) { if quiet || pixels || active_shape || ps.fast.as_slot().is_some() { (slot_ops().set_frame_candidates)(ps, quiet, pixels, active_shape); } }
 #[inline] #[doc(hidden)] pub fn has_node_caches(ps: &PaintState) -> bool { ps.node_caches.as_slot().is_some() && (slot_ops().has_node_caches)(ps) }
-#[inline] #[doc(hidden)] pub fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &StdHashMap<u64, u64>) { if ps.node_caches.as_slot().is_some() { (slot_ops().invalidate_resident_cache_idle)(ps, resident_caches); } }
+#[inline] #[doc(hidden)] pub fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) { if ps.node_caches.as_slot().is_some() { (slot_ops().invalidate_resident_cache_idle)(ps, resident_caches); } }
 #[inline] #[doc(hidden)] pub fn note_atlas_miss_glyphs(ps: &mut PaintState, missed_now: bool) -> bool { if !missed_now && ps.fast.as_slot().is_none() { return false; } (slot_ops().note_atlas_miss_glyphs)(ps, missed_now) }
 #[inline] #[doc(hidden)] pub fn can_reuse_keep_same_frame(ps: &PaintState) -> bool { ps.fast.as_slot().is_none() || (slot_ops().can_reuse_keep_same_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn invalidate_idle_and_can_reuse_keep_same_frame(ps: &mut PaintState) -> bool { if ps.fast.as_slot().is_none() { return true; } (slot_ops().invalidate_idle_and_can_reuse_keep_same_frame)(ps) }

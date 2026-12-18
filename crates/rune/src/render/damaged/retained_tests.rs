@@ -472,7 +472,7 @@ fn give_back_clears_dx12_hal_shader_cache_while_keeping_pipelines_valid() {
     // `Renderer::give_back` clears the attached GPU's DX12 HAL shader_cache via `drop_shader_modules`.
     let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     renderer.attach_gpu(&gpu);
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     renderer.give_back(false, &mut resident, &crate::pixels::ImageAtlas::default());
 
     assert_eq!(

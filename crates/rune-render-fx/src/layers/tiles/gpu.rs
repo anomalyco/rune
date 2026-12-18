@@ -5,7 +5,7 @@ pub(crate) mod draw;
 #[cfg(test)]
 pub(super) use draw::{saturate_tile_scissor, tile_scissor};
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
