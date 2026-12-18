@@ -14,11 +14,12 @@ mod strip_tests;
 
 pub use builder::{
     TabClosePlacement, TabDropOntoHandler, TabReorderHandler, TabStrip, TabStripItem,
-    TabStripItemState, TabTearMoveHandler, TabTearOutHandler, aria_tab_close,
+    TabStripItemMeta, TabStripItemState, TabTearMoveHandler, TabTearOutHandler, aria_tab_close,
 };
 pub use drag::{
-    TAB_DRAG_SLOP, TabDragCommit, TabDragOptions, TabDragPhase, TabDragState, TabDropOnto,
-    TabTearMove, TabTearOut, TearOutSpec, tab_partition_for_groups, tab_strip_drag_auto_scroll,
+    TAB_DRAG_SLOP, TabDragCommit, TabDragOptions, TabDragOutcome, TabDragPhase, TabDragState,
+    TabDropOnto, TabTearMove, TabTearOut, TearOutSpec, tab_partition_for_groups,
+    tab_strip_drag_auto_scroll,
 };
 
 use std::ops::Range;
@@ -258,6 +259,9 @@ pub fn resolve_drop_onto_slot(
     let len = pitches.len();
     let start_i = lo.min(len);
     let end_i = hi.min(len);
+    if start_i >= end_i {
+        return None;
+    }
     let from_clamped = from.clamp(start_i, end_i);
     let from_start: f32 = pitches[start_i..from_clamped]
         .iter()

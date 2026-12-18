@@ -111,12 +111,24 @@ pub struct TabDragOptions {
 }
 
 /// Outcome returned when a pointer drag ends or is stepped to completion.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TabDragCommit {
     /// Gesture is still in progress, still inside slop, or ended as a no-op (`from == to`).
     None,
     /// Commit reordering the tab from `from` to post-removal index `to`.
     Reorder { from: usize, to: usize },
+    /// Drag was cancelled (Escape, focus loss, `cancel()`, or released outside tear-out bounds).
+    Cancelled { from: usize },
+}
+
+/// Extended outcome returned by [`TabDragState::finish_drag_outcome`] and
+/// [`TabDragState::step_drag_with_options`], preserving the exhaustive `Eq` [`TabDragCommit`]
+/// contract on [`TabDragState::finish_drag`] and [`TabDragState::step_drag`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum TabDragOutcome {
+    /// No-op, still in progress, reorder, or cancel ([`TabDragCommit`]).
+    Commit(TabDragCommit),
     /// Commit dropping tab `from` onto tab `to`'s middle 50% band.
     DropOnto { from: usize, to: usize },
     /// Commit tearing tab `from` out of the strip.
@@ -126,8 +138,6 @@ pub enum TabDragCommit {
         window_point: Option<[f32; 2]>,
         screen_point: Option<(i32, i32)>,
     },
-    /// Drag was cancelled (Escape, focus loss, `cancel()`, or released outside cancel bounds).
-    Cancelled { from: usize },
 }
 
 /// Active gesture lane captured when a press begins so `Phase::Move` / `Phase::Up` stay consistent.
@@ -368,8 +378,22 @@ impl TabDragState {
         self.phase = TabDragPhase::Dragging { from: index, to, delta, over_lane, pinned };
     }
 
-    /// Finishes the current pointer drag (`cancelled = true` on Escape / focus loss).
+    /// Finishes the current pointer drag (`cancelled = true` on Escape / focus loss), mapping any
+    /// drop-onto or tear-out gesture (only produced via [`Self::step_drag_with_options`]) to
+    /// [`TabDragCommit::Cancelled`]. Use [`Self::finish_drag_outcome`] to observe drop-onto and
+    /// tear-out outcomes.
     pub fn finish_drag(&mut self, cancelled: bool) -> TabDragCommit {
+        match self.finish_drag_outcome(cancelled) {
+            TabDragOutcome::Commit(commit) => commit,
+            TabDragOutcome::DropOnto { from, .. } | TabDragOutcome::TearOut { from, .. } => {
+                TabDragCommit::Cancelled { from }
+            }
+        }
+    }
+
+    /// Finishes the current pointer drag (`cancelled = true` on Escape / focus loss), returning a
+    /// [`TabDragOutcome`] that distinguishes drop-onto and tear-out gestures from [`TabDragCommit`].
+    pub fn finish_drag_outcome(&mut self, cancelled: bool) -> TabDragOutcome {
         self.lane = None;
         self.allow_drop_onto.clear();
         let was_torn = std::mem::take(&mut self.torn);
@@ -378,26 +402,28 @@ impl TabDragState {
         let window_point = self.last_window.take();
         let screen_point = self.last_screen.take();
         match std::mem::replace(&mut self.phase, TabDragPhase::Idle) {
-            TabDragPhase::Idle | TabDragPhase::Pressed { .. } => TabDragCommit::None,
+            TabDragPhase::Idle | TabDragPhase::Pressed { .. } => {
+                TabDragOutcome::Commit(TabDragCommit::None)
+            }
             TabDragPhase::Dragging { from, to, over_lane, .. } => {
                 self.swallow_click = true;
                 if cancelled {
-                    TabDragCommit::Cancelled { from }
+                    TabDragOutcome::Commit(TabDragCommit::Cancelled { from })
                 } else if was_torn {
-                    TabDragCommit::TearOut {
+                    TabDragOutcome::TearOut {
                         from,
                         offset,
                         window_point,
                         screen_point,
                     }
                 } else if !over_lane {
-                    TabDragCommit::Cancelled { from }
+                    TabDragOutcome::Commit(TabDragCommit::Cancelled { from })
                 } else if let Some(target) = drop_onto {
-                    TabDragCommit::DropOnto { from, to: target }
+                    TabDragOutcome::DropOnto { from, to: target }
                 } else if from == to {
-                    TabDragCommit::None
+                    TabDragOutcome::Commit(TabDragCommit::None)
                 } else {
-                    TabDragCommit::Reorder { from, to }
+                    TabDragOutcome::Commit(TabDragCommit::Reorder { from, to })
                 }
             }
         }
@@ -446,7 +472,7 @@ impl TabDragState {
     }
 
     /// Extended [`Self::step_drag`] supporting drop-onto middle-band targeting and tear-out
-    /// hysteresis. Returns `(commit, tear_move_state)`, where `tear_move_state` is `Some(torn)` on
+    /// hysteresis. Returns `(outcome, tear_move_state)`, where `tear_move_state` is `Some(torn)` on
     /// `Phase::Move` while detached or on the frame a torn-out tab reattaches.
     #[allow(clippy::too_many_arguments)]
     pub fn step_drag_with_options(
@@ -459,7 +485,7 @@ impl TabDragState {
         bounds: Range<usize>,
         orientation: Orientation,
         opts: TabDragOptions,
-    ) -> (TabDragCommit, Option<bool>) {
+    ) -> (TabDragOutcome, Option<bool>) {
         let rtl =
             orientation == Orientation::Horizontal && drag.direction() == rune::Direction::Rtl;
         let (along, cross) = match orientation {
@@ -483,7 +509,7 @@ impl TabDragState {
                 if opts.allow_drop_onto {
                     self.allow_drop_onto = allow_drop_onto.to_vec();
                 }
-                (TabDragCommit::None, None)
+                (TabDragOutcome::Commit(TabDragCommit::None), None)
             }
             Phase::Move => {
                 let was_torn = self.torn;
@@ -495,7 +521,7 @@ impl TabDragState {
                 }
                 let tear_move =
                     (opts.tear_out.is_some() && (self.torn || was_torn)).then_some(self.torn);
-                (TabDragCommit::None, tear_move)
+                (TabDragOutcome::Commit(TabDragCommit::None), tear_move)
             }
             Phase::Up => {
                 self.update_drag_with_options(along, cross, opts);
@@ -504,7 +530,7 @@ impl TabDragState {
                     self.last_window = Some(drag.window_point());
                     self.last_screen = drag.screen_point();
                 }
-                (self.finish_drag(drag.cancelled()), None)
+                (self.finish_drag_outcome(drag.cancelled()), None)
             }
         }
     }
@@ -543,7 +569,7 @@ impl DragCallbacks {
         id: &str,
         ids: &[String],
         grab: [f32; 2],
-        commit: TabDragCommit,
+        outcome: TabDragOutcome,
         tear_move: Option<bool>,
     ) {
         if let (Some(torn), Some(cb)) = (tear_move, &self.on_tear_move) {
@@ -557,13 +583,13 @@ impl DragCallbacks {
             };
             cb(s.reborrow(), ev, tx);
         }
-        match commit {
-            TabDragCommit::Reorder { from, to } => {
+        match outcome {
+            TabDragOutcome::Commit(TabDragCommit::Reorder { from, to }) => {
                 if let Some(cb) = &self.on_reorder {
                     cb(s, from, to, tx);
                 }
             }
-            TabDragCommit::DropOnto { from, to } => {
+            TabDragOutcome::DropOnto { from, to } => {
                 if let Some(cb) = &self.on_drop {
                     let ev = TabDropOnto {
                         id: ids.get(from).cloned().unwrap_or_else(|| id.to_owned()),
@@ -574,7 +600,7 @@ impl DragCallbacks {
                     cb(s, ev, tx);
                 }
             }
-            TabDragCommit::TearOut {
+            TabDragOutcome::TearOut {
                 from,
                 offset,
                 window_point,
@@ -591,12 +617,12 @@ impl DragCallbacks {
                     cb(s, ev, tx);
                 }
             }
-            TabDragCommit::Cancelled { from } => {
+            TabDragOutcome::Commit(TabDragCommit::Cancelled { from }) => {
                 if let Some(cb) = &self.on_cancel {
                     cb(s, from, id, tx);
                 }
             }
-            TabDragCommit::None => {}
+            TabDragOutcome::Commit(TabDragCommit::None) => {}
         }
     }
 }

@@ -40,8 +40,8 @@ pub enum TabClosePlacement {
     Leading,
 }
 
-type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>) -> El>;
-type TabStripWrapperFn = Rc<dyn Fn(TabStripItemState<'_>, El, Option<El>) -> El>;
+type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>, TabStripItemMeta) -> El>;
+type TabStripWrapperFn = Rc<dyn Fn(TabStripItemState<'_>, TabStripItemMeta, El, Option<El>) -> El>;
 
 /// Decorates a tab's close button with `role="button"`, accessible `"Close {tab_label}"`
 /// (preserving any explicit non-blank [`El::label`] already set on `button`), and explicit
@@ -66,22 +66,31 @@ pub struct TabStripItemState<'a> {
     pub label: &'a str,
     /// Whether this tab is currently active/selected.
     pub selected: bool,
-    /// Whether this tab is disabled (skipped by focus and pointer activation).
+    /// Whether this tab is disabled.
     pub disabled: bool,
-    /// Whether this tab is `aria-disabled` (remains focusable while ignoring activation/reorder).
-    pub aria_disabled: bool,
     /// Whether this tab is in the leading pinned partition.
     pub pinned: bool,
     /// Whether this tab exposes a close button.
     pub closable: bool,
     /// Whether this tab is actively being dragged.
     pub dragging: bool,
-    /// Whether this tab's slot is the current drag reorder drop target.
+    /// Whether this tab's slot is the current drag drop target.
     pub drop_target: bool,
-    /// Whether this tab is the current drop-onto middle-band target.
-    pub drop_onto_target: bool,
     /// Whether the close button is a keyboard Tab stop (`close_tab_stop`).
     pub close_tab_stop: bool,
+}
+
+/// Extended per-tab metadata passed alongside [`TabStripItemState`] to
+/// [`TabStrip::render_tab_with_meta`], [`TabStrip::render_close_with_meta`], and
+/// [`TabStrip::render_tab_wrapper_with_meta`], keeping [`TabStripItemState`] struct-literal
+/// compatible for existing callers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TabStripItemMeta {
+    /// Whether this tab is `aria-disabled` (remains focusable while ignoring activation/reorder).
+    pub aria_disabled: bool,
+    /// Whether this tab is the current drop-onto middle-band target.
+    pub drop_onto_target: bool,
 }
 
 /// One tab definition inside a headless [`TabStrip`].
@@ -271,11 +280,38 @@ impl TabStrip {
             on_tear_out_handler => on_tear_out: TabTearOutHandler,
             on_tear_move_handler => on_tear_move: TabTearMoveHandler
         )
-        (rc:
-            render_tab: impl Fn(TabStripItemState<'_>) -> El + 'static,
-            render_close: impl Fn(TabStripItemState<'_>) -> El + 'static
-        )
     );
+
+    /// Renders each tab trigger from its [`TabStripItemState`].
+    pub fn render_tab(mut self, render: impl Fn(TabStripItemState<'_>) -> El + 'static) -> Self {
+        self.render_tab = Some(Rc::new(move |st, _| render(st)));
+        self
+    }
+
+    /// Like [`Self::render_tab`], also receiving [`TabStripItemMeta`] (`aria_disabled`,
+    /// `drop_onto_target`).
+    pub fn render_tab_with_meta(
+        mut self,
+        render: impl Fn(TabStripItemState<'_>, TabStripItemMeta) -> El + 'static,
+    ) -> Self {
+        self.render_tab = Some(Rc::new(render));
+        self
+    }
+
+    /// Renders each tab's close button from its [`TabStripItemState`].
+    pub fn render_close(mut self, render: impl Fn(TabStripItemState<'_>) -> El + 'static) -> Self {
+        self.render_close = Some(Rc::new(move |st, _| render(st)));
+        self
+    }
+
+    /// Like [`Self::render_close`], also receiving [`TabStripItemMeta`].
+    pub fn render_close_with_meta(
+        mut self,
+        render: impl Fn(TabStripItemState<'_>, TabStripItemMeta) -> El + 'static,
+    ) -> Self {
+        self.render_close = Some(Rc::new(render));
+        self
+    }
 
     /// Overrides the arrow-key roving focus axis (defaults to matching [`Self::orientation`]).
     pub fn axis(mut self, axis: RovingAxis) -> Self {
@@ -303,6 +339,15 @@ impl TabStrip {
     pub fn render_tab_wrapper(
         mut self,
         render: impl Fn(TabStripItemState<'_>, El, Option<El>) -> El + 'static,
+    ) -> Self {
+        self.render_tab_wrapper = Some(Rc::new(move |st, _, tab, close| render(st, tab, close)));
+        self
+    }
+
+    /// Like [`Self::render_tab_wrapper`], also receiving [`TabStripItemMeta`].
+    pub fn render_tab_wrapper_with_meta(
+        mut self,
+        render: impl Fn(TabStripItemState<'_>, TabStripItemMeta, El, Option<El>) -> El + 'static,
     ) -> Self {
         self.render_tab_wrapper = Some(Rc::new(render));
         self
@@ -450,19 +495,21 @@ impl TabStrip {
                 label: &item.label,
                 selected: is_selected,
                 disabled: item.disabled,
-                aria_disabled: is_aria_disabled,
                 pinned: item.pinned,
                 closable: item.closable,
                 dragging: dragged_idx == Some(i),
                 drop_target: target_idx == Some(i),
-                drop_onto_target: drop_onto_idx == Some(i),
                 close_tab_stop: self.close_tab_stop,
+            };
+            let item_meta = TabStripItemMeta {
+                aria_disabled: is_aria_disabled,
+                drop_onto_target: drop_onto_idx == Some(i),
             };
 
             let raw_tab = self
                 .render_tab
                 .as_ref()
-                .map_or_else(|| item.trigger.take().unwrap_or_else(el), |r| r(snapshot));
+                .map_or_else(|| item.trigger.take().unwrap_or_else(el), |r| r(snapshot, item_meta));
             if track_reorder {
                 explicit_keys.push(raw_tab.key_ref().is_some());
             }
@@ -579,7 +626,7 @@ impl TabStrip {
                 let close_el = item
                     .close_button
                     .take()
-                    .or_else(|| self.render_close.as_ref().map(|r| r(snapshot)));
+                    .or_else(|| self.render_close.as_ref().map(|r| r(snapshot, item_meta)));
                 if let Some(mut btn) = close_el {
                     if btn.key_ref().is_none() {
                         btn = btn.key(format!("{}-close-{i}", self.key));
@@ -613,7 +660,7 @@ impl TabStrip {
             let tab_focusable = !item.disabled;
             let entry = if let Some(render_wrap) = &self.render_tab_wrapper {
                 tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
-                let mut wrap = render_wrap(snapshot, tab_el, close_btn);
+                let mut wrap = render_wrap(snapshot, item_meta, tab_el, close_btn);
                 if wrap.key_ref().is_none() {
                     wrap = wrap.key(format!("{}-wrap-{i}", self.key));
                 }

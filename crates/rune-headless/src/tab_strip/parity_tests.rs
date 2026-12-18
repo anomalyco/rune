@@ -33,9 +33,10 @@ fn send_key<S: 'static>(rt: &mut Runtime<S>, key: Key, mods: Mods, t: &mut f64) 
 
 #[test]
 fn sibling_close_is_independent_tab_stop_and_not_roving_item() {
-    fn view(_: &(), _: &mut Cx<()>) -> El {
+    fn view(selected: &usize, _: &mut Cx<usize>) -> El {
         let strip = TabStrip::new("sc")
-            .selected(0)
+            .selected(*selected)
+            .on_select(|s: &mut usize, i, _| *s = i)
             .sibling_close(true)
             .close_tab_stop(true)
             .close_placement(TabClosePlacement::Leading)
@@ -51,7 +52,7 @@ fn sibling_close_is_independent_tab_stop_and_not_roving_item() {
             .child(row().key("after").size(30.0, 20.0).focusable(true))
     }
 
-    let mut rt = Runtime::new((), view, (320.0, 80.0), Env::new(true, 1.0));
+    let mut rt = Runtime::new(0usize, view, (320.0, 80.0), Env::new(true, 1.0));
     let mut t = 0.0;
     rt.frame(t);
 
@@ -72,7 +73,9 @@ fn sibling_close_is_independent_tab_stop_and_not_roving_item() {
         "leading close must precede tab: close={close0_x} tab={tab0_x}"
     );
 
-    // Tab order: before -> sc-close-0 -> sc-tab-0 -> (Right -> sc-tab-1) -> sc-close-1 -> after.
+    // With TabClosePlacement::Leading, DOM order is sc-close-0, sc-tab-0, sc-close-1, sc-tab-1.
+    // Right skips sc-close-1 and selects/focuses sc-tab-1; Tab advances to after, while Shift+Tab
+    // steps back to sc-close-1 and Tab returns to sc-tab-1.
     send_key(&mut rt, Key::Tab, Mods::default(), &mut t);
     assert_eq!(focused_key(&rt).as_deref(), Some("before"));
     send_key(&mut rt, Key::Tab, Mods::default(), &mut t);
@@ -81,10 +84,16 @@ fn sibling_close_is_independent_tab_stop_and_not_roving_item() {
     assert_eq!(focused_key(&rt).as_deref(), Some("sc-tab-0"));
     send_key(&mut rt, Key::Right, Mods::default(), &mut t);
     assert_eq!(focused_key(&rt).as_deref(), Some("sc-tab-1"));
-    send_key(&mut rt, Key::Tab, Mods::default(), &mut t);
-    assert_eq!(focused_key(&rt).as_deref(), Some("sc-close-1"));
+    assert_eq!(rt.state, 1);
     send_key(&mut rt, Key::Tab, Mods::default(), &mut t);
     assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+    let shift = Mods { shift: true, ..Mods::default() };
+    send_key(&mut rt, Key::Tab, shift, &mut t);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sc-tab-1"));
+    send_key(&mut rt, Key::Tab, shift, &mut t);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sc-close-1"));
+    send_key(&mut rt, Key::Tab, Mods::default(), &mut t);
+    assert_eq!(focused_key(&rt).as_deref(), Some("sc-tab-1"));
 }
 
 #[test]
@@ -214,20 +223,20 @@ fn tab_strip_disabled_aria_disabled_press_on_return_and_middle_press() {
     rt.frame(t);
 
     let elems = rt.elements();
-    assert!(
-        !elems
-            .iter()
-            .find(|e| e.key.as_deref() == Some("st-tab-1"))
-            .unwrap()
-            .disabled
-    );
-    assert!(
-        elems
-            .iter()
-            .find(|e| e.key.as_deref() == Some("st-tab-2"))
-            .unwrap()
-            .disabled
-    );
+    let tab1 = elems
+        .iter()
+        .find(|e| e.key.as_deref() == Some("st-tab-1"))
+        .unwrap();
+    let tab2 = elems
+        .iter()
+        .find(|e| e.key.as_deref() == Some("st-tab-2"))
+        .unwrap();
+    // ElementInfo::disabled reports true for both aria-disabled and disabled; distinguish them by
+    // focusability (aria-disabled stays focusable while disabled is skipped/unfocusable).
+    assert!(tab1.focusable);
+    assert!(tab1.disabled);
+    assert!(!tab2.focusable);
+    assert!(tab2.disabled);
 
     rt.update(|_, tx| tx.focus("st-tab-0", true));
     t += 0.016;
@@ -253,6 +262,9 @@ fn tab_strip_disabled_aria_disabled_press_on_return_and_middle_press() {
     );
     assert_eq!(rt.state.selected, vec![0]);
     assert_eq!(rt.state.reorders, 0);
+    // Arrow-right from st-tab-1 skips disabled st-tab-2 and wraps back to st-tab-0 (wrap defaults to true).
+    send_key(&mut rt, Key::Right, Mods::default(), &mut t);
+    assert_eq!(focused_key(&rt).as_deref(), Some("st-tab-0"));
 
     let r0 = elems
         .iter()
@@ -305,6 +317,10 @@ fn tab_strip_drag_cancel_drop_onto_and_tear_out_hysteresis() {
         resolve_drop_onto_slot(&pitches, &allow, 0, 0, 3, 50.0, 200.0),
         None
     );
+    // Reversed and empty partition bounds must return None without panicking.
+    assert_eq!(resolve_drop_onto_slot(&pitches, &allow, 1, 3, 1, 50.0, 0.0), None);
+    assert_eq!(resolve_drop_onto_slot(&pitches, &allow, 0, 2, 0, 50.0, 0.0), None);
+    assert_eq!(resolve_drop_onto_slot(&pitches, &allow, 1, 2, 2, 50.0, 0.0), None);
 
     #[derive(Default)]
     struct App {
@@ -433,4 +449,30 @@ fn tab_strip_drag_cancel_drop_onto_and_tear_out_hysteresis() {
     rt.pointer_up(50.0, 62.0);
     step(&mut rt, &mut t);
     assert_eq!(rt.state.cancels, vec![(0, "a".to_owned())]);
+
+    // Exhaustive Eq TabDragCommit and original TabStripItemState struct literal remain intact.
+    fn assert_eq_trait<T: Eq>() {}
+    assert_eq_trait::<TabDragCommit>();
+    let _literal = TabStripItemState {
+        index: 0,
+        id: "a",
+        label: "Alpha",
+        selected: true,
+        disabled: false,
+        pinned: false,
+        closable: false,
+        dragging: false,
+        drop_target: false,
+        close_tab_stop: false,
+    };
+    let meta_log = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let meta_cb = std::rc::Rc::clone(&meta_log);
+    let _built = TabStrip::new("meta")
+        .tab(TabStripItem::new("a", "Alpha").aria_disabled(true))
+        .render_tab_with_meta(move |_st, m| {
+            meta_cb.borrow_mut().push((m.aria_disabled, m.drop_onto_target));
+            row()
+        })
+        .build();
+    assert_eq!(*meta_log.borrow(), vec![(true, false)]);
 }
