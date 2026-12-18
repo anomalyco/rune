@@ -5,13 +5,20 @@
 mod vtbl;
 pub use vtbl::*;
 
+#[cfg(test)]
+mod tests;
+
 use core::ffi::c_void;
+use core::mem::size_of;
 use core::ptr;
 
 use rune_win32::Win32::Foundation::{HANDLE, HMODULE};
 use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 use rune_win32::Win32::System::LibraryLoader::GetProcAddress;
+use rune_win32::core::BOOL;
 
+pub use crate::event_query::D3d11EventQueryStatus;
+use crate::event_query::classify_event_query_getdata;
 use crate::win_com::dxgi::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use crate::win_com::{
     ComResult, D3D_DRIVER_TYPE, D3D_FEATURE_LEVEL, DxWrapper, HResult, load_system_dll,
@@ -45,6 +52,22 @@ pub const D3D11_RESOURCE_MISC_SHARED_NTHANDLE: D3D11_RESOURCE_MISC_FLAG = D3D11_
 dx_enum!(pub struct D3D11_USAGE(pub i32););
 pub const D3D11_USAGE_DEFAULT: D3D11_USAGE = D3D11_USAGE(0);
 pub const D3D11_USAGE_STAGING: D3D11_USAGE = D3D11_USAGE(3);
+
+dx_enum!(pub struct D3D11_QUERY(pub i32););
+pub const D3D11_QUERY_EVENT: D3D11_QUERY = D3D11_QUERY(0);
+
+dx_flags!(pub struct D3D11_QUERY_MISC_FLAG(pub u32););
+pub const D3D11_QUERY_MISC_PREDICATEHINT: D3D11_QUERY_MISC_FLAG = D3D11_QUERY_MISC_FLAG(1);
+
+dx_flags!(pub struct D3D11_ASYNC_GETDATA_FLAG(pub u32););
+pub const D3D11_ASYNC_GETDATA_DONOTFLUSH: D3D11_ASYNC_GETDATA_FLAG = D3D11_ASYNC_GETDATA_FLAG(1);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct D3D11_QUERY_DESC {
+    pub Query: D3D11_QUERY,
+    pub MiscFlags: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -99,6 +122,8 @@ dx_interface!(pub struct ID3D11Resource : FreeThreaded, vtbl = ID3D11ResourceVtb
 dx_interface!(pub struct ID3D11Texture2D : FreeThreaded, vtbl = ID3D11Texture2DVtbl, iid = 0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
 dx_interface!(pub struct ID3D11View : FreeThreaded, vtbl = ID3D11ViewVtbl, iid = 0x839d1216_bb2e_412b_b7f4_a9dbebe08ed1);
 dx_interface!(pub struct ID3D11RenderTargetView : FreeThreaded, vtbl = ID3D11RenderTargetViewVtbl, iid = 0xdfdba067_0b8d_4865_875b_d7b4516cc164);
+dx_interface!(pub struct ID3D11Asynchronous : FreeThreaded, vtbl = ID3D11AsynchronousVtbl, iid = 0x4b35d0cd_1e15_4258_9c98_1b1333f6dd3b);
+dx_interface!(pub struct ID3D11Query : FreeThreaded, vtbl = ID3D11QueryVtbl, iid = 0xd6c00747_87b7_425e_b84d_44d108560afd);
 dx_interface!(pub struct ID3D11Fence : FreeThreaded, vtbl = ID3D11FenceVtbl, iid = 0xaffde9d1_1df7_4bb7_8a34_0f46251dab80);
 dx_interface!(pub struct ID3D11Multithread : FreeThreaded, vtbl = ID3D11MultithreadVtbl, iid = 0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
 dx_interface!(pub struct ID3D11Device : FreeThreaded, vtbl = ID3D11DeviceVtbl, iid = 0xdb6f6ddb_ac77_4e88_8253_819df9bbf140);
@@ -121,6 +146,31 @@ impl ID3D11Texture2D {
         let mut out = ptr::null_mut();
         unsafe { (self.vtbl().base.base.GetDevice)(self.as_raw(), &mut out) };
         unsafe { ID3D11Device::from_raw_opt(out) }.ok_or(HResult::E_POINTER)
+    }
+}
+
+impl ID3D11Asynchronous {
+    pub unsafe fn GetDevice(&self) -> ComResult<ID3D11Device> {
+        let mut out = ptr::null_mut();
+        unsafe { (self.vtbl().base.GetDevice)(self.as_raw(), &mut out) };
+        unsafe { ID3D11Device::from_raw_opt(out) }.ok_or(HResult::E_POINTER)
+    }
+    pub unsafe fn GetDataSize(&self) -> u32 {
+        unsafe { (self.vtbl().GetDataSize)(self.as_raw()) }
+    }
+}
+
+impl ID3D11Query {
+    pub unsafe fn GetDevice(&self) -> ComResult<ID3D11Device> {
+        let mut out = ptr::null_mut();
+        unsafe { (self.vtbl().base.base.GetDevice)(self.as_raw(), &mut out) };
+        unsafe { ID3D11Device::from_raw_opt(out) }.ok_or(HResult::E_POINTER)
+    }
+    pub unsafe fn GetDataSize(&self) -> u32 {
+        unsafe { (self.vtbl().base.GetDataSize)(self.as_raw()) }
+    }
+    pub unsafe fn GetDesc(&self, desc: *mut D3D11_QUERY_DESC) {
+        unsafe { (self.vtbl().GetDesc)(self.as_raw(), desc) };
     }
 }
 
@@ -172,6 +222,17 @@ impl ID3D11Device {
         if let Some(slot) = out { *slot = unsafe { ID3D11RenderTargetView::from_raw_opt(raw) }; }
         Ok(())
     }
+    pub unsafe fn CreateQuery(
+        &self,
+        desc: *const D3D11_QUERY_DESC,
+        out: Option<&mut Option<ID3D11Query>>,
+    ) -> ComResult<()> {
+        let mut raw = ptr::null_mut();
+        let out_ptr = if out.is_some() { &mut raw } else { ptr::null_mut() };
+        unsafe { (self.vtbl().CreateQuery)(self.as_raw(), desc, out_ptr) }.ok()?;
+        if let Some(slot) = out { *slot = unsafe { ID3D11Query::from_raw_opt(raw) }; }
+        Ok(())
+    }
     pub unsafe fn GetDeviceRemovedReason(&self) -> ComResult<()> {
         unsafe { (self.vtbl().GetDeviceRemovedReason)(self.as_raw()) }.ok()
     }
@@ -215,8 +276,59 @@ macro_rules! impl_d3d11_ctx_methods {
             pub unsafe fn Unmap(&self, resource: &impl DxWrapper, sub: u32) {
                 unsafe { (self.ctx_vtbl().Unmap)(self.as_raw(), resource.as_raw(), sub) };
             }
+            pub unsafe fn Begin(&self, async_obj: &impl DxWrapper) {
+                unsafe { (self.ctx_vtbl().Begin)(self.as_raw(), async_obj.as_raw()) };
+            }
+            pub unsafe fn End(&self, async_obj: &impl DxWrapper) {
+                unsafe { (self.ctx_vtbl().End)(self.as_raw(), async_obj.as_raw()) };
+            }
+            /// Returns the raw `HResult` so callers distinguish `HResult::S_OK` (data ready),
+            /// `HResult::S_FALSE` (work still pending), and negative error codes.
+            #[must_use]
+            pub unsafe fn GetData(
+                &self,
+                async_obj: &impl DxWrapper,
+                data: Option<*mut c_void>,
+                data_size: u32,
+                flags: u32,
+            ) -> HResult {
+                unsafe {
+                    (self.ctx_vtbl().GetData)(
+                        self.as_raw(),
+                        async_obj.as_raw(),
+                        data.unwrap_or(ptr::null_mut()),
+                        data_size,
+                        flags,
+                    )
+                }
+            }
+            /// Polls a `D3D11_QUERY_EVENT` query once with caller-chosen `GetData` flags
+            /// (`0` to allow an implicit flush, or `D3D11_ASYNC_GETDATA_DONOTFLUSH.0`).
+            ///
+            /// Returns `Ok(D3d11EventQueryStatus::Completed)` only when `GetData` returns
+            /// `HResult::S_OK` and writes a non-zero `BOOL`; `HResult::S_FALSE` (or zero `BOOL`)
+            /// stays `Ok(D3d11EventQueryStatus::Pending)`, and failed `HRESULT`s return `Err(hr)`.
+            pub unsafe fn poll_event_query(
+                &self,
+                query: &ID3D11Query,
+                flags: u32,
+            ) -> ComResult<D3d11EventQueryStatus> {
+                let mut done: BOOL = 0;
+                let hr = unsafe {
+                    self.GetData(
+                        query,
+                        Some((&raw mut done).cast()),
+                        size_of::<BOOL>() as u32,
+                        flags,
+                    )
+                };
+                classify_event_query_getdata(hr.0, done).map_err(HResult)
+            }
             pub unsafe fn CopySubresourceRegion(&self, dst: &impl DxWrapper, dst_sub: u32, dst_x: u32, dst_y: u32, dst_z: u32, src: &impl DxWrapper, src_sub: u32, src_box: Option<*const D3D11_BOX>) {
                 unsafe { (self.ctx_vtbl().CopySubresourceRegion)(self.as_raw(), dst.as_raw(), dst_sub, dst_x, dst_y, dst_z, src.as_raw(), src_sub, src_box.unwrap_or(ptr::null())) };
+            }
+            pub unsafe fn CopyResource(&self, dst: &impl DxWrapper, src: &impl DxWrapper) {
+                unsafe { (self.ctx_vtbl().CopyResource)(self.as_raw(), dst.as_raw(), src.as_raw()) };
             }
             pub unsafe fn UpdateSubresource(&self, dst: &impl DxWrapper, dst_sub: u32, dst_box: Option<*const D3D11_BOX>, src_data: *const c_void, row_pitch: u32, depth_pitch: u32) {
                 unsafe { (self.ctx_vtbl().UpdateSubresource)(self.as_raw(), dst.as_raw(), dst_sub, dst_box.unwrap_or(ptr::null()), src_data, row_pitch, depth_pitch) };

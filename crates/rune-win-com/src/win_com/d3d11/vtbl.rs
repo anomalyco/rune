@@ -1,17 +1,18 @@
-//! Direct3D 11 core COM vtables (16 core interfaces + `ID3D11View`/`ID3D11RenderTargetView`).
+//! Direct3D 11 core COM vtables (16 core interfaces + `ID3D11View`/`ID3D11RenderTargetView` +
+//! `ID3D11Asynchronous`/`ID3D11Query`).
 
 #![allow(unsafe_code, non_snake_case, non_camel_case_types, clippy::too_many_arguments)]
 
 use core::ffi::c_void;
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
 
 use rune_win32::Win32::Foundation::HANDLE;
 use rune_win32::core::BOOL;
 use rune_win32::Win32::Security::SECURITY_ATTRIBUTES;
 
 use super::{
-    D3D11_BOX, D3D11_FENCE_FLAG, D3D11_MAP, D3D11_MAPPED_SUBRESOURCE, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC,
+    D3D11_BOX, D3D11_FENCE_FLAG, D3D11_MAP, D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
 };
 use crate::win_com::{Guid, HResult, IUnknownVtbl};
 
@@ -44,6 +45,18 @@ pub struct ID3D11ViewVtbl {
 pub struct ID3D11RenderTargetViewVtbl {
     pub base: ID3D11ViewVtbl,
     pub _pad_8: usize,
+}
+
+#[repr(C)]
+pub struct ID3D11AsynchronousVtbl {
+    pub base: ID3D11DeviceChildVtbl,
+    pub GetDataSize: unsafe extern "system" fn(this: *mut c_void) -> u32,
+}
+
+#[repr(C)]
+pub struct ID3D11QueryVtbl {
+    pub base: ID3D11AsynchronousVtbl,
+    pub GetDesc: unsafe extern "system" fn(this: *mut c_void, desc: *mut D3D11_QUERY_DESC),
 }
 
 #[repr(C)]
@@ -87,7 +100,13 @@ pub struct ID3D11DeviceVtbl {
         desc: *const c_void,
         rt_view: *mut *mut c_void,
     ) -> HResult,
-    pub _pad_10_38: [usize; 29],
+    pub _pad_10_23: [usize; 14],
+    pub CreateQuery: unsafe extern "system" fn(
+        this: *mut c_void,
+        desc: *const D3D11_QUERY_DESC,
+        query: *mut *mut c_void,
+    ) -> HResult,
+    pub _pad_25_38: [usize; 14],
     pub GetDeviceRemovedReason: unsafe extern "system" fn(this: *mut c_void) -> HResult,
     pub _pad_40_42: [usize; 3],
 }
@@ -143,7 +162,17 @@ pub struct ID3D11DeviceContextVtbl {
         mapped: *mut D3D11_MAPPED_SUBRESOURCE,
     ) -> HResult,
     pub Unmap: unsafe extern "system" fn(this: *mut c_void, resource: *mut c_void, subresource: u32),
-    pub _pad_16_45: [usize; 30],
+    pub _pad_16_26: [usize; 11],
+    pub Begin: unsafe extern "system" fn(this: *mut c_void, async_obj: *mut c_void),
+    pub End: unsafe extern "system" fn(this: *mut c_void, async_obj: *mut c_void),
+    pub GetData: unsafe extern "system" fn(
+        this: *mut c_void,
+        async_obj: *mut c_void,
+        data: *mut c_void,
+        data_size: u32,
+        flags: u32,
+    ) -> HResult,
+    pub _pad_30_45: [usize; 16],
     pub CopySubresourceRegion: unsafe extern "system" fn(
         this: *mut c_void,
         dst: *mut c_void,
@@ -191,6 +220,10 @@ pub struct ID3D11DeviceContext4Vtbl {
 
 const _: () = {
     const PTR: usize = size_of::<usize>();
+    assert!(size_of::<D3D11_QUERY_DESC>() == 8);
+    assert!(align_of::<D3D11_QUERY_DESC>() == 4);
+    assert!(offset_of!(D3D11_QUERY_DESC, Query) == 0);
+    assert!(offset_of!(D3D11_QUERY_DESC, MiscFlags) == 4);
     assert!(size_of::<ID3D11DeviceChildVtbl>() == 7 * PTR);
     assert!(offset_of!(ID3D11DeviceChildVtbl, GetDevice) == 3 * PTR);
     assert!(size_of::<ID3D11ResourceVtbl>() == 10 * PTR);
@@ -198,6 +231,10 @@ const _: () = {
     assert!(offset_of!(ID3D11Texture2DVtbl, GetDesc) == 10 * PTR);
     assert!(size_of::<ID3D11ViewVtbl>() == 8 * PTR);
     assert!(size_of::<ID3D11RenderTargetViewVtbl>() == 9 * PTR);
+    assert!(size_of::<ID3D11AsynchronousVtbl>() == 8 * PTR);
+    assert!(offset_of!(ID3D11AsynchronousVtbl, GetDataSize) == 7 * PTR);
+    assert!(size_of::<ID3D11QueryVtbl>() == 9 * PTR);
+    assert!(offset_of!(ID3D11QueryVtbl, GetDesc) == 8 * PTR);
     assert!(size_of::<ID3D11FenceVtbl>() == 10 * PTR);
     assert!(offset_of!(ID3D11FenceVtbl, CreateSharedHandle) == 7 * PTR);
     assert!(size_of::<ID3D11MultithreadVtbl>() == 7 * PTR);
@@ -205,6 +242,7 @@ const _: () = {
     assert!(size_of::<ID3D11DeviceVtbl>() == 43 * PTR);
     assert!(offset_of!(ID3D11DeviceVtbl, CreateTexture2D) == 5 * PTR);
     assert!(offset_of!(ID3D11DeviceVtbl, CreateRenderTargetView) == 9 * PTR);
+    assert!(offset_of!(ID3D11DeviceVtbl, CreateQuery) == 24 * PTR);
     assert!(offset_of!(ID3D11DeviceVtbl, GetDeviceRemovedReason) == 39 * PTR);
     assert!(size_of::<ID3D11Device1Vtbl>() == 50 * PTR);
     assert!(offset_of!(ID3D11Device1Vtbl, OpenSharedResource1) == 48 * PTR);
@@ -216,7 +254,11 @@ const _: () = {
     assert!(offset_of!(ID3D11Device5Vtbl, CreateFence) == 68 * PTR);
     assert!(size_of::<ID3D11DeviceContextVtbl>() == 115 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, Map) == 14 * PTR);
+    assert!(offset_of!(ID3D11DeviceContextVtbl, Begin) == 27 * PTR);
+    assert!(offset_of!(ID3D11DeviceContextVtbl, End) == 28 * PTR);
+    assert!(offset_of!(ID3D11DeviceContextVtbl, GetData) == 29 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, CopySubresourceRegion) == 46 * PTR);
+    assert!(offset_of!(ID3D11DeviceContextVtbl, CopyResource) == 47 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, ClearRenderTargetView) == 50 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, ClearState) == 110 * PTR);
     assert!(offset_of!(ID3D11DeviceContextVtbl, Flush) == 111 * PTR);

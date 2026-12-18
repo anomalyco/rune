@@ -8,6 +8,8 @@
 #![cfg_attr(not(any(target_os = "windows", test)), no_std)]
 
 #[cfg(any(target_os = "windows", test))]
+mod event_query;
+#[cfg(any(target_os = "windows", test))]
 mod system_dll;
 #[cfg(target_os = "windows")]
 mod win_com;
