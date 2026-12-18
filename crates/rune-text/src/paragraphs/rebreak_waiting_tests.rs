@@ -631,11 +631,12 @@ fn fractional_scale_rebreak_reuses_fitting_run_after_wrapping_header() {
                 panic!("{label}: expected initial ParagraphLayout");
             };
             assert!(pl0.waiting(), "{label}: expected waiting run");
+            let orig_lines = pl0.total_visual_lines();
             let _ = layout::take_rebreak_run_rescans();
-            let pl1 = relayout(&mut ts, &spec, true, scale, Some(narrow_w), Alignment::Start, pl0.clone(), use_owned, &label);
+            let pl1 = relayout(&mut ts, &spec, true, scale, Some(narrow_w), Alignment::Start, pl0, use_owned, &label);
             assert_eq!(layout::take_rebreak_run_rescans(), 0, "{label}: fitting fractional-height waiting run must not rescan");
             assert!(pl1.waiting(), "{label}: waiting run must remain deferred");
-            assert!(pl1.total_visual_lines() > pl0.total_visual_lines(), "{label}: eager header line must wrap");
+            assert!(pl1.total_visual_lines() > orig_lines, "{label}: eager header line must wrap");
 
             let mut cold_ts = local_text_system();
             let TextLayout::Paragraphs(cold_pre) = cold_ts.layout_text(&spec, true, scale, Some(narrow_w), Alignment::Start, None) else {
