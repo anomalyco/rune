@@ -864,3 +864,68 @@ fn unphased_continuous_scroll_holds_macos_pacing_across_short_gaps_and_settles()
     let _ = dl.stop();
     assert_eq!(dl.unphased_scroll_hold_deadline(now), None);
 }
+
+#[test]
+fn quiet_timer_frame_preserves_unphased_scroll_hold_until_expiry_and_respects_gates() {
+    use super::super::quiet::{UnchangedPacing, settle_unchanged_core_with_hold};
+    use super::gesture_pacing_eligible;
+    use crate::el::{col, el};
+    use crate::platform::display_link_machine::{DisplayLinkCore, LinkState, unphased_scroll_grace};
+    use crate::window::surface::Presented;
+    use crate::{Env, Runtime};
+
+    let period = Duration::from_nanos(1_000_000_000 / 120);
+    let grace = unphased_scroll_grace(period);
+    let mut rt = Runtime::new((), |_: &(), _| col().child(el().size(10.0, 10.0)), (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut dl = DisplayLinkCore::new(period);
+    let _ = dl.start();
+    let t0 = crate::time::now();
+    dl.note_unphased_precise_scroll(t0);
+    let mid = t0 + period;
+    let expired = t0 + grace;
+    let mut presented: Option<Presented> = None;
+    let mut idle = true;
+
+    // Unchanged quiet timer frame (quiet_tick = false) inside grace keeps link active (no StopQuiet).
+    let hold_mid = gesture_pacing_eligible(dl.has_unphased_precise_scroll_hold(mid), false, false, false, true);
+    assert!(hold_mid);
+    let (action, settled) = settle_unchanged_core_with_hold(
+        &mut presented, &mut idle, rt.core(), false, false, None, false, hold_mid, false, false, false, 1, true, false, false,
+    );
+    assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: false });
+    assert!(!settled);
+    assert_eq!(dl.state(), LinkState::Active);
+    assert_eq!(dl.unphased_scroll_hold_deadline(mid), Some(expired));
+
+    // Phased gesture without unphased hold remains suppressed when quiet_tick = false.
+    let (action, _) = settle_unchanged_core_with_hold(
+        &mut presented, &mut idle, rt.core(), false, false, None, true, false, false, false, false, 1, true, false, false,
+    );
+    assert_eq!(action, UnchangedPacing::StopQuiet);
+
+    // Gating flags (hidden, live_resize, async_pending, !platform_paced/native_blocking) still stop.
+    for (hidden, live_resize, async_pending, platform_paced) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, true),
+        (false, false, false, false),
+    ] {
+        let hold = gesture_pacing_eligible(dl.has_unphased_precise_scroll_hold(mid), hidden, live_resize, async_pending, platform_paced);
+        assert!(!hold);
+        let (action, _) = settle_unchanged_core_with_hold(
+            &mut presented, &mut idle, rt.core(), false, false, None, false, hold, false, hidden, async_pending, 1, true, false, false,
+        );
+        assert_eq!(action, UnchangedPacing::StopQuiet);
+    }
+
+    // Once grace elapses, quiet_tick = false returns StopQuiet and clears/stops the link cleanly.
+    assert!(!dl.has_unphased_precise_scroll_hold(expired));
+    let (action, _) = settle_unchanged_core_with_hold(
+        &mut presented, &mut idle, rt.core(), false, false, None, false, false, false, false, false, 1, true, false, false,
+    );
+    assert_eq!(action, UnchangedPacing::StopQuiet);
+    let _ = dl.stop();
+    assert_eq!(dl.state(), LinkState::Stopped);
+    assert_eq!(dl.unphased_scroll_hold_deadline(expired), None);
+}
