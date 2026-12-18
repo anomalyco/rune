@@ -41,6 +41,9 @@ mod android_tests;
 #[path = "credentials/delete_tests.rs"]
 mod delete_tests;
 #[cfg(test)]
+#[path = "credentials/legacy_keyring_tests.rs"]
+mod legacy_keyring_tests;
+#[cfg(test)]
 #[path = "credentials/tests.rs"]
 #[allow(unsafe_code)]
 mod tests;
