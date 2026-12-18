@@ -703,8 +703,9 @@ fn preserving_three_buffer_ring_subrect_copy_matches_fresh_render_byte_for_byte(
                 assert_eq!(plan, Some(CopyPlan::Whole));
             }
             2 | 3 => {
-                // Preserving CopyPlan::Whole catch-up must report Whole so Present1 presents the full frame.
-                assert_eq!(drawn, Ok(KeptDraw::Whole));
+                // Preserving CopyPlan::Whole after a partial kept draw must report PartialWholePresent
+                // so Present1 presents the full frame without marking the kept frame "kept behind".
+                assert_eq!(drawn, Ok(KeptDraw::PartialWholePresent));
                 assert_eq!(plan, Some(CopyPlan::Whole));
             }
             4 => {

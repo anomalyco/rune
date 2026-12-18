@@ -618,9 +618,16 @@ pub(super) fn encode_gpu_frame(
     } else {
         match (side.renderer.damage_drawn(), prepared.part.take()) {
             (Ok(crate::render::KeptDraw::Partial), part) => (part, prepared.whole_why),
+            (Ok(crate::render::KeptDraw::PartialWholePresent), Some(_)) => {
+                (None, Some("whole present"))
+            }
             (Ok(crate::render::KeptDraw::Whole), Some(_)) => (None, Some("kept behind")),
             (Err(why), Some(_)) => (None, Some(why)),
-            (Ok(crate::render::KeptDraw::Whole) | Err(_), None) => (None, prepared.whole_why),
+            (
+                Ok(crate::render::KeptDraw::PartialWholePresent | crate::render::KeptDraw::Whole)
+                | Err(_),
+                None,
+            ) => (None, prepared.whole_why),
         }
     };
     app.rt_mut().record_gpu_present_damage(present_rect.as_deref(), whole_why);

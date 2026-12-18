@@ -613,19 +613,15 @@ pub(crate) fn resolve_embed_damage_report(
             whole_why: Some(planned_whole_why.unwrap_or("whole")),
         };
     }
-    match drawn {
-        Ok(crate::render::KeptDraw::Partial) => EmbedDamageReport {
-            damage_pct: planned_damage_pct,
-            whole_why: None,
-        },
-        Ok(crate::render::KeptDraw::Whole) => EmbedDamageReport {
-            damage_pct: 100,
-            whole_why: Some("kept behind"),
-        },
-        Err(why) => EmbedDamageReport {
-            damage_pct: 100,
-            whole_why: Some(why),
-        },
+    let (damage_pct, whole_why) = match drawn {
+        Ok(crate::render::KeptDraw::Partial) => (planned_damage_pct, None),
+        Ok(crate::render::KeptDraw::PartialWholePresent) => (100, Some("whole present")),
+        Ok(crate::render::KeptDraw::Whole) => (100, Some("kept behind")),
+        Err(why) => (100, Some(why)),
+    };
+    EmbedDamageReport {
+        damage_pct,
+        whole_why,
     }
 }
 

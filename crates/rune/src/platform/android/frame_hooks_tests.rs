@@ -436,6 +436,13 @@ fn embed_damage_report_preserves_partial_scroll_blit_and_whole_reasons() {
         EmbedDamageReport { damage_pct: 18, whole_why: None }
     );
     assert_eq!(
+        resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::PartialWholePresent)),
+        EmbedDamageReport {
+            damage_pct: 100,
+            whole_why: Some("whole present")
+        }
+    );
+    assert_eq!(
         resolve_embed_damage_report(true, 18, None, Ok(KeptDraw::Whole)),
         EmbedDamageReport { damage_pct: 100, whole_why: Some("kept behind") }
     );

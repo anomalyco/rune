@@ -615,12 +615,62 @@ fn unchanged_present_blit_fallback_clears_synthetic_part_and_presents_whole() {
     assert!(part.is_none());
     assert!(!synthetic_present);
     let mut present_rect = None;
-    for drawn in [Ok(KeptDraw::Partial), Ok(KeptDraw::Whole), Err("effect")] {
+    for drawn in [
+        Ok(KeptDraw::Partial),
+        Ok(KeptDraw::PartialWholePresent),
+        Ok(KeptDraw::Whole),
+        Err("effect"),
+    ] {
         match (drawn, part.take()) {
             (Ok(KeptDraw::Partial), p) => present_rect = p,
             (Err(_), Some(p)) => present_rect = Some(p),
-            (Ok(KeptDraw::Whole) | Err(_), _) => {}
+            (Ok(KeptDraw::PartialWholePresent | KeptDraw::Whole) | Err(_), _) => {}
         }
         assert!(present_rect.is_none(), "stale {drawn:?} must not populate present_rect after fallback");
     }
+}
+
+#[test]
+fn partial_whole_present_drops_present_rect_without_kept_behind_telemetry() {
+    let rect = [0, 0, 120, 80];
+    let part = || Some(super::damage::RectList::single(rect));
+
+    let (present, why) =
+        super::resolve_kept_draw_present(Ok(KeptDraw::PartialWholePresent), part(), false, None);
+    assert!(
+        present.is_none(),
+        "Present1 must still present the whole frame"
+    );
+    assert_eq!(why, Some("whole present"));
+
+    let mut snap = crate::DamageFastPathSnapshot::new().with_producer(1);
+    snap.record_frame(100, why);
+    assert_eq!(snap.whole_reasons.kept_behind_or_init, 0);
+    assert_eq!(snap.whole_reasons.other, 1);
+
+    let (present_whole, why_whole) =
+        super::resolve_kept_draw_present(Ok(KeptDraw::Whole), part(), false, None);
+    assert!(present_whole.is_none());
+    assert_eq!(why_whole, Some("kept behind"));
+    snap.record_frame(100, why_whole);
+    assert_eq!(snap.whole_reasons.kept_behind_or_init, 1);
+
+    let (present_part, why_part) =
+        super::resolve_kept_draw_present(Ok(KeptDraw::Partial), part(), false, None);
+    assert_eq!(present_part.as_deref(), Some(&[rect][..]));
+    assert_eq!(why_part, None);
+
+    let (present_preserved, why_err) =
+        super::resolve_kept_draw_present(Err("effect"), part(), true, None);
+    assert_eq!(present_preserved.as_deref(), Some(&[rect][..]));
+    assert_eq!(why_err, Some("effect"));
+
+    let (present_unarmed, why_unarmed) = super::resolve_kept_draw_present(
+        Ok(KeptDraw::PartialWholePresent),
+        None,
+        false,
+        Some("many changed"),
+    );
+    assert!(present_unarmed.is_none());
+    assert_eq!(why_unarmed, Some("many changed"));
 }

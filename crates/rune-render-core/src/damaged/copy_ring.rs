@@ -66,9 +66,12 @@ pub enum CopyPlan {
 /// Classifies `d.drawn` after an armed draw completes. On [`CopyRingTarget::Preserving`] targets
 /// (such as DX12 `FLIP_SEQUENTIAL`), a [`CopyPlan::Whole`] copy during initial ring seeding,
 /// after resize/reset, or when merged history reaches the area threshold copies the entire kept
-/// texture into a potentially uninitialized back buffer, so reporting [`super::KeptDraw::Whole`]
-/// ensures `Present1` presents the full frame instead of only the local dirty rect. `NonPreserving`
-/// and non-copy blit paths keep [`super::KeptDraw::Partial`] whenever `partial` is true.
+/// texture into a potentially uninitialized back buffer, so reporting
+/// [`super::KeptDraw::PartialWholePresent`] when `partial` is true ensures `Present1` presents the
+/// full frame instead of only the local dirty rect without mislabeling a current, partially
+/// rasterized kept frame as [`super::KeptDraw::Whole`] (`"kept behind"`). Genuinely non-partial
+/// draws (`partial == false`) return [`super::KeptDraw::Whole`]; `NonPreserving` and non-copy blit
+/// paths keep [`super::KeptDraw::Partial`] whenever `partial` is true.
 #[inline]
 pub(super) const fn kept_draw_for(
     partial: bool,
@@ -76,13 +79,16 @@ pub(super) const fn kept_draw_for(
     copy_target: CopyRingTarget,
     copy_plan: &CopyPlan,
 ) -> super::KeptDraw {
+    if !partial {
+        return super::KeptDraw::Whole;
+    }
     let whole_present_needed = can_copy
         && matches!(copy_target, CopyRingTarget::Preserving { .. })
         && matches!(copy_plan, CopyPlan::Whole);
-    if partial && !whole_present_needed {
-        super::KeptDraw::Partial
+    if whole_present_needed {
+        super::KeptDraw::PartialWholePresent
     } else {
-        super::KeptDraw::Whole
+        super::KeptDraw::Partial
     }
 }
 
