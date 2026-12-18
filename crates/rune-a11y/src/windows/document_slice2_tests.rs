@@ -163,8 +163,14 @@ fn text_child_pattern_and_root_web_area_parity() {
     assert!(text_child_of(&ctx, NodeId(20)).is_none());
     assert!(text_child_of(&ctx, NodeId(10)).is_none());
 
-    // Descendant of an empty nested document does not leak across the inner boundary.
-    assert!(text_child_of(&ctx, NodeId(7)).is_none());
+    // Descendant of an empty nested document stays scoped to `empty-inner` (never leaks to `doc`).
+    let inner_child = text_child_of(&ctx, NodeId(7)).unwrap();
+    // SAFETY: in-process COM provider call in unit test.
+    let ic = unsafe { test_client::text_child_container(&inner_child) }.unwrap().unwrap();
+    assert_eq!(automation_id(&ic), "empty-inner");
+    // SAFETY: in-process COM provider call in unit test.
+    let ir = unsafe { test_client::text_child_range(&inner_child) }.unwrap().unwrap();
+    assert_eq!(range_text(&ir), "");
 
     // QueryInterface directly on canonical slot-0 succeeds for ITextChildProvider.
     let p1_simple = simple_of(&ctx, NodeId(2));

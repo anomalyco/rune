@@ -85,6 +85,7 @@ impl Markdown {
             trailing_last_line: None,
             justify: false,
             reveal_lines: None,
+            heading_level_offset: 0,
         }
     }
 
@@ -176,6 +177,10 @@ impl Markdown {
     markdown_setters! {
         /// Replaces the kit-derived style in [`Self::build`].
         [some] style(style: MarkdownStyle) => style;
+        /// Shifts the accessibility heading level (ARIA `aria-level`, clamped to `1..=6`) of every
+        /// Markdown heading by `offset` (`0` by default) without changing visual font size, colour,
+        /// or margins.
+        [set] heading_level_offset(offset: u8) => heading_level_offset;
         /// Justify paragraphs and list items total-fit ([`El::justify_total_fit`]), keeping inline
         /// code and links whole. Headings, code, tables and quotes with code stay ragged.
         /// While [`Self::streaming`] is on without [`Self::reveal_lines`], the still-open trailing
@@ -431,6 +436,7 @@ impl Markdown {
             trailing_last_line: _,
             justify,
             reveal_lines,
+            heading_level_offset,
         } = self;
         Markdown {
             src: MarkdownSource::default(),
@@ -489,6 +495,7 @@ impl Markdown {
             trailing_last_line: None,
             justify: *justify,
             reveal_lines: *reveal_lines,
+            heading_level_offset: *heading_level_offset,
         }
     }
 }

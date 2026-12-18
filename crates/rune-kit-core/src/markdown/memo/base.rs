@@ -57,7 +57,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         renderers: _, diagram_frame: _, diagram_frame_key: _,
         code_frame: _, code_frame_key: _, diff_frame: _, code_wrap: _, code_wrap_key: _,
         quote_frame: _, link_favicon: _, link_pill: _, emoji: _, images: _, on_image: _, missing_image,
-        trailing_last_line: _, justify, reveal_lines,
+        trailing_last_line: _, justify, reveal_lines, heading_level_offset,
     } = *cfg;
     let mut h = PairHasher::new();
     // `InlineTextCtx::style()` exposes `text_width` to memoizable `on_inline_text` callbacks.
@@ -72,6 +72,7 @@ fn compute_base(r: &Renderer<'_>) -> (u64, u64) {
         reveal_lines.map(f32::to_bits),
         *missing_image,
         *mono_tab_columns,
+        *heading_level_offset,
     ).hash(&mut h);
     r.hash_inline_text_meta(&mut h);
     h.finish128()

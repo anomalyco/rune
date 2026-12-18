@@ -12,7 +12,7 @@ use rune_win32::core::BOOL;
 
 use crate::long_text::{Unit, long_text};
 use crate::text::{TextPosition as Position, TextRange as Range, WeakRange};
-use crate::{A11yTree, NodeId, NodeRef};
+use crate::{A11yTree, NodeId, NodeRef, Role};
 
 use super::com::ITextRangeProvider;
 use super::context::Context;
@@ -376,7 +376,7 @@ impl super::node::PlatformNode {
             return Ok(SupportedTextSelection_Single);
         }
         self.resolve_for_text_pattern(|node| {
-            if node.has_text_selection() {
+            if node.has_text_selection() || node.role() == Role::Document {
                 Ok(SupportedTextSelection_Single)
             } else {
                 Ok(SupportedTextSelection_None)
