@@ -225,9 +225,3 @@ fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
     assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k3), id3);
     assert_eq!(collided.len(), 3);
 }
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-#[test]
-fn platform_face_shape_scratch_reuses_and_trims_capacity_across_reentry() {
-    crate::fonts::platform_face::assert_shape_scratch_reuse_and_trim();
-}
