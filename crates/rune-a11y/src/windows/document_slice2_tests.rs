@@ -391,6 +391,325 @@ fn find_text_runs_long_text_case_and_unicode_boundaries() {
     }
     .unwrap()
     .expect("expected merged Heading1 span across empty paragraph run");
-    assert_eq!(range_text(&hit), "Part1Part2");
+    assert_eq!(range_text(&hit), "Part1\nPart2");
     assert_eq!(attr_i32(&hit, UIA_StyleIdAttributeId), StyleId_Heading1);
+}
+
+#[test]
+fn get_text_separates_blocks_with_newline_without_splitting_inline_or_soft_wrapped_runs() {
+    use rune_core::com::HResult;
+
+    let mut h1 = container(Role::Heading, "h1", vec![NodeId(3)]);
+    h1.set_level(0);
+    let mut h2 = container(Role::Heading, "h2", vec![NodeId(5)]);
+    h2.set_level(1);
+    let mut linked_a = text_run("Join");
+    linked_a.set_next_on_line(NodeId(21));
+    let mut linked_b = text_run("ed");
+    linked_b.set_previous_on_line(NodeId(19));
+
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            container(
+                Role::Document,
+                "doc",
+                vec![
+                    NodeId(2),
+                    NodeId(4),
+                    NodeId(6),
+                    NodeId(9),
+                    NodeId(12),
+                    NodeId(14),
+                    NodeId(16),
+                    NodeId(18),
+                    NodeId(20),
+                ],
+            ),
+        ),
+        (NodeId(2), h1),
+        (NodeId(3), text_run("Reply Heading")),
+        (NodeId(4), h2),
+        (NodeId(5), text_run("Sub Heading")),
+        (NodeId(6), container(Role::List, "ol", vec![NodeId(7)])),
+        (NodeId(7), container(Role::ListItem, "li", vec![NodeId(8)])),
+        (NodeId(8), container(Role::Label, "li-lbl", vec![NodeId(22)])),
+        (NodeId(22), text_run("First ordered item")),
+        (NodeId(9), container(Role::Label, "wrap", vec![NodeId(10), NodeId(11)])),
+        (NodeId(10), text_run("Soft wrap ")),
+        (NodeId(11), text_run("continues")),
+        (NodeId(12), container(Role::Label, "br", vec![NodeId(13)])),
+        (NodeId(13), text_run("Explicit break\n")),
+        (NodeId(14), container(Role::Label, "after", vec![NodeId(15)])),
+        (NodeId(15), text_run("After break")),
+        (NodeId(16), container(Role::Paragraph, "p", vec![NodeId(23), NodeId(17)])),
+        (NodeId(23), text_run("See ")),
+        (NodeId(17), container(Role::Link, "lnk", vec![NodeId(24)])),
+        (NodeId(24), text_run("docs")),
+        (NodeId(18), container(Role::Label, "la", vec![NodeId(19)])),
+        (NodeId(19), linked_a),
+        (NodeId(20), container(Role::Label, "lb", vec![NodeId(21)])),
+        (NodeId(21), linked_b),
+    ]);
+
+    let full = doc_range(&ctx, NodeId(1));
+    assert_eq!(
+        range_text(&full),
+        "Reply Heading\nSub Heading\nFirst ordered item\nSoft wrap continues\nExplicit break\nAfter break\nSee docs\nJoined",
+    );
+
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        assert_eq!(test_client::range_get_text(&full, -2).err(), Some(HResult::E_INVALIDARG));
+        assert_eq!(test_client::range_get_text(&full, 0).unwrap().to_string_lossy(), "");
+        assert_eq!(test_client::range_get_text(&full, 13).unwrap().to_string_lossy(), "Reply Heading");
+        assert_eq!(test_client::range_get_text(&full, 14).unwrap().to_string_lossy(), "Reply Heading\n");
+        assert_eq!(test_client::range_get_text(&full, 15).unwrap().to_string_lossy(), "Reply Heading\nS");
+        let h1_child = text_child_of(&ctx, NodeId(2)).unwrap();
+        let h1_range = test_client::text_child_range(&h1_child).unwrap().unwrap();
+        assert_eq!(range_text(&h1_range), "Reply Heading");
+    }
+}
+
+#[test]
+fn live_region_name_strips_trailing_zwsp_while_preserving_repeat_notifications() {
+    use super::changes::AdapterChangeHandler;
+    use super::util::QueuedEvent;
+    use crate::Live;
+    use rune_win32::Win32::System::Variant::VT_EMPTY;
+
+    let name_of = |ctx: &Arc<Context>, id: NodeId| -> Option<String> {
+        let el = simple_of(ctx, id);
+        // SAFETY: in-process COM provider call in unit test.
+        let val: Variant = unsafe { test_client::get_property_value(&el, UIA_NamePropertyId) }.unwrap();
+        match val.vt() {
+            VT_EMPTY => None,
+            VT_BSTR => {
+                // SAFETY: `vt() == VT_BSTR`; `ManuallyDrop` borrows `bstrVal` owned by `val`.
+                let b = unsafe {
+                    core::mem::ManuallyDrop::new(BStr::from_raw(val.as_raw().Anonymous.Anonymous.Anonymous.bstrVal))
+                };
+                Some(b.to_string_lossy())
+            }
+            other => panic!("unexpected VT {other}"),
+        }
+    };
+    let apply = |ctx: &Arc<Context>, node: Node| -> Vec<QueuedEvent> {
+        let mut handler = AdapterChangeHandler::new(ctx);
+        let mut tree = ctx.write_tree();
+        tree.apply_update(
+            TreeUpdate {
+                nodes: vec![(NodeId(1), node)],
+                tree: None,
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+                kind: UpdateKind::Incremental,
+            },
+            &mut handler,
+        );
+        handler.finish(&tree);
+        handler.queue
+    };
+
+    let mut status = Node::new(Role::Status);
+    status.set_live(Live::Assertive);
+    status.set_label("Disk full\u{200B}");
+    let mut only_zwsp = Node::new(Role::Status);
+    only_zwsp.set_live(Live::Polite);
+    only_zwsp.set_label("\u{200B}");
+    let mut non_live = Node::new(Role::Label);
+    non_live.set_live(Live::Off);
+    non_live.set_label("Keep\u{200B}");
+
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1), NodeId(2), NodeId(3)])),
+        (NodeId(1), status),
+        (NodeId(2), only_zwsp),
+        (NodeId(3), non_live),
+    ]);
+
+    assert_eq!(name_of(&ctx, NodeId(1)).as_deref(), Some("Disk full"));
+    assert_eq!(name_of(&ctx, NodeId(2)), None);
+    assert_eq!(name_of(&ctx, NodeId(3)).as_deref(), Some("Keep\u{200B}"));
+
+    for raw in ["Disk full", "Disk full\u{200B}"] {
+        let mut next = Node::new(Role::Status);
+        next.set_live(Live::Assertive);
+        next.set_label(raw);
+        let events = apply(&ctx, next);
+        let notifs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                QueuedEvent::Notification { display_string, .. } => Some(display_string.to_string_lossy()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notifs, vec!["Disk full"], "raw={raw:?} must still raise clean notification");
+        assert!(
+            !events.iter().any(|e| matches!(e, QueuedEvent::PropertyChanged { property_id: UIA_NamePropertyId, .. })),
+            "raw={raw:?} must not emit spurious ZWSP Name PropertyChanged",
+        );
+        assert_eq!(name_of(&ctx, NodeId(1)).as_deref(), Some("Disk full"));
+    }
+}
+
+#[test]
+fn get_text_keeps_inline_code_together_and_separates_code_blocks() {
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            container(
+                Role::Document,
+                "doc",
+                vec![
+                    NodeId(2),
+                    NodeId(7),
+                    NodeId(12),
+                    NodeId(14),
+                    NodeId(16),
+                    NodeId(23),
+                    NodeId(28),
+                    NodeId(34),
+                    NodeId(38),
+                    NodeId(42),
+                    NodeId(46),
+                    NodeId(50),
+                ],
+            ),
+        ),
+        (
+            NodeId(2),
+            container(
+                Role::Paragraph,
+                "p-inline",
+                vec![NodeId(3), NodeId(4), NodeId(6)],
+            ),
+        ),
+        (NodeId(3), text_run("Use ")),
+        (NodeId(4), container(Role::Code, "c-p", vec![NodeId(5)])),
+        (NodeId(5), text_run("foo")),
+        (NodeId(6), text_run(" here")),
+        (
+            NodeId(7),
+            container(
+                Role::Label,
+                "lbl-inline",
+                vec![NodeId(8), NodeId(9), NodeId(11)],
+            ),
+        ),
+        (NodeId(8), text_run("Use ")),
+        (NodeId(9), container(Role::Code, "c-l", vec![NodeId(10)])),
+        (NodeId(10), text_run("foo")),
+        (NodeId(11), text_run(" here")),
+        (
+            NodeId(12),
+            container(Role::Code, "c-block", vec![NodeId(13)]),
+        ),
+        (NodeId(13), text_run("fn main() {}")),
+        (
+            NodeId(14),
+            container(Role::Code, "c-block-2", vec![NodeId(15)]),
+        ),
+        (NodeId(15), text_run("let x = 1;")),
+        (
+            NodeId(16),
+            container(
+                Role::Blockquote,
+                "bq",
+                vec![NodeId(17), NodeId(19), NodeId(21)],
+            ),
+        ),
+        (
+            NodeId(17),
+            container(Role::Paragraph, "bq-p", vec![NodeId(18)]),
+        ),
+        (NodeId(18), text_run("Quote")),
+        (NodeId(19), container(Role::Code, "bq-c1", vec![NodeId(20)])),
+        (NodeId(20), text_run("echo hi")),
+        (NodeId(21), container(Role::Code, "bq-c2", vec![NodeId(22)])),
+        (NodeId(22), text_run("echo bye")),
+        (
+            NodeId(23),
+            container(Role::GenericContainer, "gen", vec![NodeId(24), NodeId(26)]),
+        ),
+        (NodeId(24), container(Role::Code, "g-c1", vec![NodeId(25)])),
+        (NodeId(25), text_run("a = 1")),
+        (NodeId(26), container(Role::Code, "g-c2", vec![NodeId(27)])),
+        (NodeId(27), text_run("b = 2")),
+        (
+            NodeId(28),
+            container(
+                Role::Paragraph,
+                "p-link-code",
+                vec![NodeId(29), NodeId(30), NodeId(33)],
+            ),
+        ),
+        (NodeId(29), text_run("See ")),
+        (NodeId(30), container(Role::Link, "lnk-c", vec![NodeId(31)])),
+        (NodeId(31), container(Role::Code, "c-lnk", vec![NodeId(32)])),
+        (NodeId(32), text_run("bar")),
+        (NodeId(33), text_run(" now")),
+        (
+            NodeId(34),
+            container(Role::Heading, "h-code", vec![NodeId(35), NodeId(36)]),
+        ),
+        (NodeId(35), text_run("Call ")),
+        (NodeId(36), container(Role::Code, "c-h", vec![NodeId(37)])),
+        (NodeId(37), text_run("baz")),
+        (
+            NodeId(38),
+            container(Role::ListItem, "li-code", vec![NodeId(39), NodeId(40)]),
+        ),
+        (NodeId(39), text_run("Run ")),
+        (NodeId(40), container(Role::Code, "c-li", vec![NodeId(41)])),
+        (NodeId(41), text_run("qux")),
+        (
+            NodeId(42),
+            container(Role::Cell, "cell-code", vec![NodeId(43), NodeId(44)]),
+        ),
+        (NodeId(43), text_run("Set ")),
+        (
+            NodeId(44),
+            container(Role::Code, "c-cell", vec![NodeId(45)]),
+        ),
+        (NodeId(45), text_run("ok")),
+        (
+            NodeId(46),
+            container(Role::Link, "doc-lnk", vec![NodeId(47), NodeId(48)]),
+        ),
+        (NodeId(47), text_run("Open ")),
+        (
+            NodeId(48),
+            container(Role::Code, "c-doc-lnk", vec![NodeId(49)]),
+        ),
+        (NodeId(49), text_run("api")),
+        (
+            NodeId(50),
+            container(Role::Code, "c-after-lnk", vec![NodeId(51)]),
+        ),
+        (NodeId(51), text_run("done()")),
+    ]);
+
+    let expected = [
+        "Use foo here",
+        "Use foo here",
+        "fn main() {}",
+        "let x = 1;",
+        "Quote",
+        "echo hi",
+        "echo bye",
+        "a = 1",
+        "b = 2",
+        "See bar now",
+        "Call baz",
+        "Run qux",
+        "Set ok",
+        "Open api",
+        "done()",
+    ]
+    .join("\n");
+    assert_eq!(range_text(&doc_range(&ctx, NodeId(1))), expected);
+    assert_eq!(range_text(&doc_range(&ctx, NodeId(7))), "Use foo here");
 }

@@ -463,3 +463,74 @@ fn grid_get_item_stops_at_nested_uncounted_table() {
         assert_eq!(test_client::grid_get_item(&gp, 1, 1).unwrap_err(), HResult::E_INVALIDARG);
     }
 }
+
+#[test]
+fn markdown_shaped_table_exposes_table_grid_and_item_patterns_through_wrappers() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+
+    let mut table = Node::new(Role::Table);
+    table.set_author_id("md_table");
+    table.set_row_count(3);
+    table.set_column_count(2);
+    table.set_children(vec![NodeId(2)]);
+
+    let mut scroll = Node::new(Role::ScrollView);
+    scroll.set_children(vec![NodeId(3), NodeId(4)]);
+
+    let mut th = Node::new(Role::Row);
+    th.set_row_index(0);
+    th.set_children(vec![NodeId(10), NodeId(11)]);
+
+    let mut body_wrap = Node::new(Role::GenericContainer);
+    body_wrap.set_children(vec![NodeId(5), NodeId(6)]);
+
+    let mut r0 = Node::new(Role::Row);
+    r0.set_row_index(1);
+    r0.set_children(vec![NodeId(12), NodeId(13)]);
+
+    let mut r1 = Node::new(Role::Row);
+    r1.set_row_index(2);
+    r1.set_children(vec![NodeId(14), NodeId(15)]);
+
+    let ctx = make_context(vec![
+        (NodeId(0), root),
+        (NodeId(1), table),
+        (NodeId(2), scroll),
+        (NodeId(3), th),
+        (NodeId(4), body_wrap),
+        (NodeId(5), r0),
+        (NodeId(6), r1),
+        (NodeId(10), cell_node(Role::ColumnHeader, "h0", None, 0, None, None)),
+        (NodeId(11), cell_node(Role::ColumnHeader, "h1", None, 1, None, None)),
+        (NodeId(12), cell_node(Role::Cell, "c00", None, 0, None, None)),
+        (NodeId(13), cell_node(Role::Cell, "c01", None, 1, None, None)),
+        (NodeId(14), cell_node(Role::Cell, "c10", None, 0, None, None)),
+        (NodeId(15), cell_node(Role::Cell, "c11", None, 1, None, None)),
+    ]);
+
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        let t_el = provider_for(&ctx, "md_table");
+        let tp: ComPtr<ITableProvider> = test_client::get_pattern_provider(&t_el, UIA_TablePatternId).unwrap().unwrap().cast().unwrap();
+        let gp: ComPtr<IGridProvider> = test_client::get_pattern_provider(&t_el, UIA_GridPatternId).unwrap().unwrap().cast().unwrap();
+        assert_eq!((test_client::grid_row_count(&gp).unwrap(), test_client::grid_column_count(&gp).unwrap()), (3, 2));
+        assert_eq!(unpack_provider_ids(test_client::get_column_headers(&tp).unwrap()), vec!["h0", "h1"]);
+
+        for (key, row, col, hdr) in [
+            ("h0", 0, 0, None),
+            ("h1", 0, 1, None),
+            ("c00", 1, 0, Some("h0")),
+            ("c01", 1, 1, Some("h1")),
+            ("c10", 2, 0, Some("h0")),
+            ("c11", 2, 1, Some("h1")),
+        ] {
+            let el = provider_for(&ctx, key);
+            let gi: ComPtr<IGridItemProvider> = test_client::get_pattern_provider(&el, UIA_GridItemPatternId).unwrap().unwrap().cast().unwrap();
+            let ti: ComPtr<ITableItemProvider> = test_client::get_pattern_provider(&el, UIA_TableItemPatternId).unwrap().unwrap().cast().unwrap();
+            assert_eq!((test_client::grid_row(&gi).unwrap(), test_client::grid_column(&gi).unwrap()), (row, col), "{key}");
+            let want: Vec<&str> = hdr.into_iter().collect();
+            assert_eq!(unpack_provider_ids(test_client::get_column_header_items(&ti).unwrap()), want, "{key}");
+        }
+    }
+}

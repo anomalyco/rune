@@ -274,7 +274,7 @@ fn enclosing_element_and_children_respect_hierarchy_and_boundaries() {
     let tp = text_provider_of(&ctx, NodeId(1));
     // SAFETY: in-process COM call in unit test.
     let doc_r = unsafe { test_client::document_range(&tp) }.unwrap();
-    assert_eq!(range_text(&doc_r), "HiHello worlditem");
+    assert_eq!(range_text(&doc_r), "Hi\nHello world\nitem");
     assert_eq!(enclosing_id(&doc_r), "doc");
     // Direct included children only: `GenericContainer` skipped; nested input/doc internals excluded.
     assert_eq!(child_ids(&doc_r), vec!["h", "p1", "img", "list", "nested-in", "nested-doc"]);
@@ -600,14 +600,14 @@ fn get_children_includes_partially_overlapping_children_and_excludes_enclosing()
     let mid = unsafe { test_client::document_range(&tp) }.unwrap();
     assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_Start, 2), 2);
     assert_eq!(move_ep(&mid, TextPatternRangeEndpoint_End, -2), -2);
-    assert_eq!(range_text(&mid), "lloMidWor");
+    assert_eq!(range_text(&mid), "llo\nMid\nWor");
     assert_eq!(enclosing_id(&mid), "doc");
     assert_eq!(child_ids(&mid), vec!["p1", "p2", "p3"]);
 
     // Non-overlapping trailing paragraph `p3` is excluded when ending midway through `p2`.
     let partial_12 = clone_range(&mid);
     assert_eq!(move_ep(&partial_12, TextPatternRangeEndpoint_End, -4), -4);
-    assert_eq!(range_text(&partial_12), "lloMi");
+    assert_eq!(range_text(&partial_12), "llo\nMi");
     assert_eq!(enclosing_id(&partial_12), "doc");
     assert_eq!(child_ids(&partial_12), vec!["p1", "p2"]);
 
