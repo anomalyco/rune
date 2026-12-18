@@ -367,8 +367,9 @@ fn deferred_latin1_with_opentype_features_and_arrow_ligatures_matches_shaped_lay
     for row in ["é x=>x", "x=>x"] {
         let (doc, ranges) = build_rows(112, "\n", |_| row.to_owned());
         for &(scale, max_w) in &[(1.0_f32, 610.0_f32), (1.25, 610.0), (1.333, 40.0)] {
+            let ss05 = [(*b"ss05", 1)];
             let mut input = editor_input(&doc, style);
-            input.element_features = &[(*b"ss05", 1)];
+            input.element_features = &ss05;
             let mut ts = local_ts();
             let TextLayout::Paragraphs(pl) =
                 ts.layout_text(&input, true, scale, Some(max_w * scale), Alignment::Start, None)
