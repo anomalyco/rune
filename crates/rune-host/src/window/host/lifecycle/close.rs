@@ -300,7 +300,7 @@ impl Host {
                     self.clipboard.flush_core(self.app.rt_mut());
                 }
                 let launcher = self.launcher();
-                if !launcher {
+                if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
                     self.app.rt_mut().drop_images();
                 }
                 if self.release_gpu && !launcher {
@@ -447,7 +447,7 @@ impl Host {
         self.stop_showing();
         self.wind_down();
         let launcher = self.launcher();
-        if !launcher {
+        if should_drop_images_on_unseen(launcher, rune_image::gpu_budget_active()) {
             self.app.rt_mut().drop_images();
         }
         if self.release_gpu && !launcher {
@@ -751,4 +751,19 @@ impl Host {
         state.native_handle.set_shown(false);
         DestroyedOutcome::KeptRunning { quit_after }
     }
+}
+
+/// Whether a window entering an unseen state (`Host::covered`, `Host::hide_window`, or
+/// `Host::destroyed` under `keep_running`) should call `RuntimeCore::drop_images()` after
+/// `RestEvent::Unseen`.
+///
+/// Launchers keep their atlas warm for instant re-open. Non-launcher windows under an active
+/// `GpuBudget` rely on `RestEvent::Unseen` (`RuntimeCore::rest_unseen()`) to demote budgeted heads
+/// to `Volatile` while keeping shared tails, atlas pages, and warm `El::memo` entries intact;
+/// when `release_gpu_when_closed` is enabled, `Host::release()` immediately calls
+/// `RuntimeCore::release_hidden()` (which calls `drop_images()`). Without a `GpuBudget`,
+/// non-launcher windows still drop images immediately (#2675).
+#[doc(hidden)]
+pub const fn should_drop_images_on_unseen(launcher: bool, gpu_budget_active: bool) -> bool {
+    !launcher && !gpu_budget_active
 }

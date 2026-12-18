@@ -1121,6 +1121,9 @@ pub mod host {
             #[cfg(test)]
             #[path = "host/lifecycle/close_tests.rs"]
             mod tests;
+            #[cfg(all(test, feature = "png"))]
+            #[path = "host/lifecycle/close_budget_tests.rs"]
+            mod budget_tests;
         }
         #[cfg(test)]
         #[doc(hidden)]
