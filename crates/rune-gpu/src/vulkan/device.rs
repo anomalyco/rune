@@ -481,8 +481,12 @@ impl VulkanDevice {
             return Err(VulkanError::from_vk("vkBindImageMemory", err));
         }
 
-        let init_state = super::state_for_layout(super::texture::initial_texture_layout(desc.usage));
+        let init_layout = super::texture::initial_texture_layout(desc.usage);
+        let init_state = super::state_for_layout(init_layout);
         let subresources = (mip_levels as usize).saturating_mul(array_layers as usize).max(1);
+        let transient_valid_aspects = super::texture::initial_transient_valid_aspects(
+            desc.usage, desc.format, init_layout, subresources,
+        );
         let tex = VulkanTexture {
             inner: Arc::new(VulkanTextureInner {
                 shared: Arc::clone(&self.shared),
@@ -498,6 +502,7 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects,
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
@@ -581,6 +586,9 @@ impl VulkanDevice {
                 view_formats: Arc::from(desc.view_formats),
                 view_components,
                 subresource_states: Mutex::new(vec![init_state; subresources]),
+                transient_valid_aspects: super::texture::initial_transient_valid_aspects(
+                    desc.usage, desc.format, initial_layout, subresources,
+                ),
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: None,
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),

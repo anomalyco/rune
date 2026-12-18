@@ -101,6 +101,83 @@ pub(crate) const fn attachment_initial_layout(
     }
 }
 
+/// Returns the depth/stencil aspect flags enabled by `format` and `include_depth` / `include_stencil`.
+#[must_use]
+pub(crate) fn depth_stencil_aspect_mask(
+    format: TextureFormat,
+    include_depth: bool,
+    include_stencil: bool,
+) -> vk::ImageAspectFlags {
+    let mut mask = vk::ImageAspectFlags::empty();
+    if include_depth && format.has_depth_aspect() {
+        mask |= vk::ImageAspectFlags::DEPTH;
+    }
+    if include_stencil && format.has_stencil_aspect() {
+        mask |= vk::ImageAspectFlags::STENCIL;
+    }
+    mask
+}
+
+/// Validates that every transient attachment aspect requested with `LoadOp::Load` is currently
+/// initialized (not in `UNDEFINED` layout and present in `valid_aspects`).
+pub(crate) fn validate_transient_attachment_load(
+    required_aspects: vk::ImageAspectFlags,
+    current_layout: vk::ImageLayout,
+    valid_aspects: vk::ImageAspectFlags,
+) -> Result<(), VulkanError> {
+    if required_aspects.is_empty() {
+        return Ok(());
+    }
+    if current_layout == vk::ImageLayout::UNDEFINED || !valid_aspects.contains(required_aspects) {
+        let msg = if required_aspects.contains(vk::ImageAspectFlags::COLOR) {
+            "cannot load uninitialized or discarded transient color attachment"
+        } else {
+            "cannot load uninitialized or discarded transient depth/stencil attachment"
+        };
+        return Err(VulkanError::InvalidArgument(msg));
+    }
+    Ok(())
+}
+
+/// Computes the tracked post-pass subresource state for a transient attachment: preserves
+/// `active_state` when at least one aspect was stored, and marks the layout back to `UNDEFINED`
+/// (retaining stage and access masks so later transitions order after prior attachment writes)
+/// when all aspects were discarded.
+#[must_use]
+pub(crate) const fn transient_post_pass_state(
+    active_state: ImageAccessState,
+    stored_aspects: vk::ImageAspectFlags,
+) -> ImageAccessState {
+    if stored_aspects.is_empty() {
+        ImageAccessState {
+            layout: vk::ImageLayout::UNDEFINED,
+            ..active_state
+        }
+    } else {
+        active_state
+    }
+}
+
+/// Initializes per-subresource valid-aspect tracking for `TRANSIENT_ATTACHMENT` textures (`None`
+/// for non-transient textures to avoid extra allocation and locking).
+#[must_use]
+pub(crate) fn initial_transient_valid_aspects(
+    usage: TextureUsages,
+    format: TextureFormat,
+    init_layout: vk::ImageLayout,
+    subresources: usize,
+) -> Option<Mutex<Vec<vk::ImageAspectFlags>>> {
+    if !usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        return None;
+    }
+    let valid = if init_layout == vk::ImageLayout::UNDEFINED {
+        vk::ImageAspectFlags::empty()
+    } else {
+        super::texture_aspect_flags(format, TextureAspect::All)
+    };
+    Some(Mutex::new(vec![valid; subresources]))
+}
+
 /// Validates a `TextureDescriptor` against WebGPU rules and device capabilities.
 pub(crate) fn validate_texture_desc(
     shared: &VulkanDeviceShared,
@@ -295,6 +372,7 @@ pub(crate) struct VulkanTextureInner {
     pub(crate) view_formats: Arc<[TextureFormat]>,
     pub(crate) view_components: vk::ComponentMapping,
     pub(crate) subresource_states: Mutex<Vec<ImageAccessState>>,
+    pub(crate) transient_valid_aspects: Option<Mutex<Vec<vk::ImageAspectFlags>>>,
     pub(crate) last_used_serial: AtomicU64,
     pub(crate) swapchain_frame: Option<(Arc<super::swapchain::SwapchainGeneration>, Arc<AtomicBool>)>,
     pub(crate) _live: Option<super::query::VkLive>,
@@ -314,6 +392,33 @@ impl VulkanTextureInner {
             .get(idx)
             .copied()
             .unwrap_or(ImageAccessState::UNDEFINED)
+    }
+
+    pub(crate) fn snapshot_transient_valid_aspects(
+        &self,
+        mip: u32,
+        layer: u32,
+    ) -> vk::ImageAspectFlags {
+        let Some(states) = &self.transient_valid_aspects else {
+            return vk::ImageAspectFlags::empty();
+        };
+        let idx = self.subresource_index(mip, layer);
+        lock_unpoison(states).get(idx).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn set_transient_valid_aspects(
+        &self,
+        mip: u32,
+        layer: u32,
+        aspects: vk::ImageAspectFlags,
+    ) {
+        let Some(states) = &self.transient_valid_aspects else {
+            return;
+        };
+        let idx = self.subresource_index(mip, layer);
+        if let Some(slot) = lock_unpoison(states).get_mut(idx) {
+            *slot = aspects;
+        }
     }
 
     pub(crate) fn mark_used(&self, serial: u64) {

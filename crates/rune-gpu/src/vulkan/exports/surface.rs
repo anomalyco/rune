@@ -714,6 +714,7 @@ impl<'window> Surface<'window> {
                 view_formats,
                 view_components: vk::ComponentMapping::default(),
                 subresource_states: Mutex::new(vec![super::super::state_for_layout(init_layout)]),
+                transient_valid_aspects: None,
                 last_used_serial: AtomicU64::new(0),
                 swapchain_frame: Some((Arc::clone(&st.generation), Arc::clone(&frame_live))),
                 _live: None,

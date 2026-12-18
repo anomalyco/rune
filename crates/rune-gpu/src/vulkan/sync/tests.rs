@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::vulkan::vk_ffi as vk;
 
-use super::fixup::{FixupTransition, plan_batch_layout_fixups};
+use super::fixup::{FixupTransition, plan_batch_layout_fixups, plan_batch_layout_fixups_checked};
 use super::{RetainedObject, RetainedResources, SubmitSignal, VulkanSync};
 use crate::types::{DeviceDescriptor, InstanceFlags, PowerPreference};
 use crate::vulkan::device::ImageAccessState;
 use crate::vulkan::surface::VulkanSurfaceHandle;
 use crate::vulkan::swapchain::SwapchainRetired;
-use crate::vulkan::{VulkanInstance, lock_unpoison, state_for_layout};
+use crate::vulkan::{VulkanError, VulkanInstance, lock_unpoison, state_for_layout};
 
 fn make_transition(
     tex_key: usize,
@@ -30,6 +30,8 @@ fn make_transition(
         assumed_initial,
         final_state,
         first_use_barrier: false,
+        required_aspects: vk::ImageAspectFlags::empty(),
+        final_valid_aspects: None,
     }
 }
 
@@ -498,4 +500,220 @@ fn fence_ring_concurrent_waiters_pin_slots_safely() {
         assert!(sync.last_completed_serial() >= serial);
     }
     assert!(sync.shutdown(&device.shared));
+}
+
+fn make_transient_transition(
+    tex_key: usize,
+    raw_img: u64,
+    aspect_mask: vk::ImageAspectFlags,
+    assumed_initial: ImageAccessState,
+    final_state: ImageAccessState,
+    required_aspects: vk::ImageAspectFlags,
+    final_valid_aspects: vk::ImageAspectFlags,
+) -> FixupTransition {
+    FixupTransition {
+        tex_key,
+        image: vk::Image::from_raw(raw_img),
+        aspect_mask,
+        mip: 0,
+        layer: 0,
+        assumed_initial,
+        final_state,
+        first_use_barrier: false,
+        required_aspects,
+        final_valid_aspects: Some(final_valid_aspects),
+    }
+}
+
+#[test]
+fn fixup_transient_store_then_load_preserves_contents_and_rejects_uninitialized_or_discarded() {
+    use crate::vulkan::texture::transient_post_pass_state;
+
+    let color = state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let color_discarded = transient_post_pass_state(color, vk::ImageAspectFlags::empty());
+    let ds = state_for_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let ds_discarded = transient_post_pass_state(ds, vk::ImageAspectFlags::empty());
+    let empty = vk::ImageAspectFlags::empty();
+    let c_mask = vk::ImageAspectFlags::COLOR;
+    let d_mask = vk::ImageAspectFlags::DEPTH;
+    let s_mask = vk::ImageAspectFlags::STENCIL;
+    let ds_mask = d_mask | s_mask;
+
+    // Separately recorded cb0 (Clear + Store) -> cb1 (Load + Store) preserves contents via a
+    // COLOR_ATTACHMENT_OPTIMAL -> COLOR_ATTACHMENT_OPTIMAL barrier (no UNDEFINED discard).
+    let cb_store = with_first_use_barrier(make_transient_transition(
+        100,
+        0x500,
+        c_mask,
+        ImageAccessState::UNDEFINED,
+        color,
+        empty,
+        c_mask,
+    ));
+    let cb_load_store = make_transient_transition(100, 0x500, c_mask, color, color, c_mask, c_mask);
+    let cb_load_discard =
+        make_transient_transition(100, 0x500, c_mask, color, color_discarded, c_mask, empty);
+
+    let plans = plan_batch_layout_fixups_checked(
+        &[vec![cb_store], vec![cb_load_store], vec![cb_load_discard]],
+        |_, _, _| (ImageAccessState::UNDEFINED, empty),
+    )
+    .expect("Store -> Load+Store -> Load+Discard across separate CBs must succeed");
+    assert!(plans[0].is_empty());
+    assert!(plans[1].memory_barriers.is_empty());
+    assert_eq!(plans[1].image_barriers.len(), 1);
+    assert_eq!(
+        plans[1].image_barriers[0].barrier.old_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_eq!(
+        plans[1].image_barriers[0].barrier.new_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_eq!(plans[2].image_barriers.len(), 1);
+    assert_eq!(
+        plans[2].image_barriers[0].barrier.old_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_eq!(
+        plans[2].image_barriers[0].barrier.new_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+
+    // First-use Load (color & depth/stencil) and out-of-order [Load, Store] are rejected.
+    let ds_load = make_transient_transition(101, 0x501, ds_mask, ds, ds, d_mask, d_mask);
+    for (label, batch) in [
+        ("first-use color load", vec![vec![cb_load_discard]]),
+        (
+            "out-of-order load before store",
+            vec![vec![cb_load_store], vec![cb_store]],
+        ),
+        ("first-use depth load", vec![vec![ds_load]]),
+    ] {
+        assert!(
+            matches!(
+                plan_batch_layout_fixups_checked(&batch, |_, _, _| (
+                    ImageAccessState::UNDEFINED,
+                    empty
+                )),
+                Err(VulkanError::InvalidArgument(_))
+            ),
+            "{label}"
+        );
+    }
+
+    // Post-discard Load across CBs is rejected even when the texture started initialized globally.
+    let cb_clear_discard = with_first_use_barrier(make_transient_transition(
+        102,
+        0x502,
+        c_mask,
+        color,
+        color_discarded,
+        empty,
+        empty,
+    ));
+    let cb_load_102 = make_transient_transition(102, 0x502, c_mask, color, color, c_mask, c_mask);
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(
+            &[vec![cb_clear_discard], vec![cb_load_102]],
+            |_, _, _| (color, c_mask)
+        ),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(
+            &[vec![cb_store], vec![cb_load_discard], vec![cb_load_store]],
+            |_, _, _| (ImageAccessState::UNDEFINED, empty),
+        ),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+
+    // A Clear+Discard after Clear+Discard still synchronizes with a global VkMemoryBarrier
+    // (never emits an illegal newLayout = UNDEFINED image barrier).
+    let cb_clear_100 = with_first_use_barrier(make_transient_transition(
+        100,
+        0x500,
+        c_mask,
+        ImageAccessState::UNDEFINED,
+        color_discarded,
+        empty,
+        empty,
+    ));
+    let discard_chain =
+        plan_batch_layout_fixups_checked(&[vec![cb_clear_100], vec![cb_clear_100]], |_, _, _| {
+            (ImageAccessState::UNDEFINED, empty)
+        })
+        .expect("Clear+Discard -> Clear+Discard must succeed");
+    assert!(discard_chain[0].is_empty());
+    assert!(discard_chain[1].image_barriers.is_empty());
+    assert_eq!(discard_chain[1].memory_barriers.len(), 1);
+
+    // Depth/stencil: partial discard (depth stored, stencil discarded) permits depth-only load,
+    // rejects stencil or combined load; full discard rejects depth load.
+    let ds_store_depth_only = with_first_use_barrier(make_transient_transition(
+        103,
+        0x503,
+        ds_mask,
+        ImageAccessState::UNDEFINED,
+        ds,
+        empty,
+        d_mask,
+    ));
+    let ds_load_depth_only =
+        make_transient_transition(103, 0x503, ds_mask, ds, ds_discarded, d_mask, empty);
+    let ds_load_both =
+        make_transient_transition(103, 0x503, ds_mask, ds, ds_discarded, ds_mask, empty);
+    let ds_load_stencil =
+        make_transient_transition(103, 0x503, ds_mask, ds, ds_discarded, s_mask, empty);
+    let ds_ok = plan_batch_layout_fixups_checked(
+        &[vec![ds_store_depth_only], vec![ds_load_depth_only]],
+        |_, _, _| (ImageAccessState::UNDEFINED, empty),
+    )
+    .expect("stored depth may be loaded while stencil is discarded");
+    assert_eq!(ds_ok[1].image_barriers.len(), 1);
+    assert_eq!(
+        ds_ok[1].image_barriers[0].barrier.old_layout,
+        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    );
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(
+            &[vec![ds_store_depth_only], vec![ds_load_both]],
+            |_, _, _| (ImageAccessState::UNDEFINED, empty),
+        ),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(
+            &[vec![ds_store_depth_only], vec![ds_load_stencil]],
+            |_, _, _| (ImageAccessState::UNDEFINED, empty),
+        ),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(
+            &[
+                vec![ds_store_depth_only],
+                vec![ds_load_depth_only],
+                vec![ds_load_depth_only],
+            ],
+            |_, _, _| (ImageAccessState::UNDEFINED, empty),
+        ),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+
+    // Defense-in-depth: a transition claiming required_aspects with assumed_initial = UNDEFINED
+    // is rejected even when the texture is currently stored and valid.
+    let bad_undef_load = make_transient_transition(
+        104,
+        0x504,
+        c_mask,
+        ImageAccessState::UNDEFINED,
+        color,
+        c_mask,
+        c_mask,
+    );
+    assert!(matches!(
+        plan_batch_layout_fixups_checked(&[vec![bad_undef_load]], |_, _, _| (color, c_mask)),
+        Err(VulkanError::InvalidArgument(_))
+    ));
 }

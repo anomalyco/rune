@@ -572,7 +572,8 @@ pub(crate) fn check_resolve_attachment(
 pub(crate) fn stage_view_transition(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
-    out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout)>,
+    preserve_contents: bool,
+    out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool)>,
 ) {
     if let Some(tex) = view.texture() {
         out.push((
@@ -582,6 +583,42 @@ pub(crate) fn stage_view_transition(
             view.inner.base_array_layer,
             view.inner.array_layer_count,
             layout,
+            preserve_contents,
         ));
+    }
+}
+
+/// Transient attachment aspect-validity update staged during `begin_render_pass` validation and
+/// applied only after all fallible pass-creation steps succeed.
+pub(crate) struct StagedTransient {
+    pub(crate) tex_key: usize,
+    pub(crate) base_mip: u32,
+    pub(crate) mip_count: u32,
+    pub(crate) base_layer: u32,
+    pub(crate) layer_count: u32,
+    pub(crate) layout: vk::ImageLayout,
+    pub(crate) required: vk::ImageAspectFlags,
+    pub(crate) stored: vk::ImageAspectFlags,
+}
+
+/// Stages a transient attachment's required and stored aspect masks for post-pass local tracking.
+pub(crate) fn stage_transient_view(
+    view: &VulkanTextureView,
+    layout: vk::ImageLayout,
+    required: vk::ImageAspectFlags,
+    stored: vk::ImageAspectFlags,
+    out: &mut Vec<StagedTransient>,
+) {
+    if let Some(tex) = view.inner.texture.as_ref() {
+        out.push(StagedTransient {
+            tex_key: Arc::as_ptr(tex).addr(),
+            base_mip: view.inner.base_mip_level,
+            mip_count: view.inner.mip_level_count,
+            base_layer: view.inner.base_array_layer,
+            layer_count: view.inner.array_layer_count,
+            layout,
+            required,
+            stored,
+        });
     }
 }

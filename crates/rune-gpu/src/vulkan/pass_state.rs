@@ -646,6 +646,11 @@ pub(crate) fn transition_texture_selector(
         }
         None => (0, tex.mip_level_count(), 0, tex.array_layer_count()),
     };
+    if tex.usage().contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        // Render passes own transient attachment transitions; an explicit `UNDEFINED -> optimal`
+        // barrier neither initializes contents nor is safe ahead of an earlier unsubmitted `Store`.
+        return Ok(());
+    }
     if mc > 0 && lc > 0 {
         enc.transition_subresources(tex, bm, mc, bl, lc, state_for_layout(layout));
     }
