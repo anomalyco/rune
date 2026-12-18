@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use rune::{Color, El, KeyEvent, KeyHandler, Shadow, Side, Transition, Tx, col, el, row, text};
+use rune::{Color, El, HasPopup, KeyEvent, KeyHandler, Shadow, Side, Transition, Tx, col, el, row, text};
 
 mod arrow;
 
@@ -57,6 +57,8 @@ pub struct Popover {
     description: Option<String>,
     body: Vec<El>,
     open: bool,
+    has_popup: Option<HasPopup>,
+    controls: bool,
     placement: Placement,
     gutter: f32,
     boundary: Option<String>,
@@ -98,6 +100,8 @@ impl Popover {
             description: None,
             body: Vec::new(),
             open: false,
+            has_popup: Some(HasPopup::Dialog),
+            controls: true,
             placement: Placement::Bottom,
             gutter: 4.0,
             boundary: None,
@@ -133,6 +137,20 @@ impl Popover {
 
     pub fn trigger(mut self, t: El) -> Self {
         self.trigger = Some(t);
+        self
+    }
+
+    /// Sets `aria-haspopup` on the trigger (defaults to `Some(HasPopup::Dialog)`, matching
+    /// [`crate::headless::Popover`]). Pass `None` to omit `aria-haspopup`.
+    pub fn has_popup(mut self, kind: Option<HasPopup>) -> Self {
+        self.has_popup = kind;
+        self
+    }
+
+    /// Whether the trigger emits `aria-controls` targeting the open surface key (defaults to
+    /// `true`, omitted while closed, matching [`crate::headless::Popover`]).
+    pub fn controls(mut self, on: bool) -> Self {
+        self.controls = on;
         self
     }
 
@@ -465,10 +483,20 @@ impl Popover {
     }
 
     fn trigger_el(&mut self) -> El {
-        // The trigger reads as open or closed; omit has_popup/controls to keep existing a11y
-        // trees stable across Popover and Combobox callers.
         let open = self.open;
-        let trigger = self.trigger.take().map(|t| t.expanded(open));
+        let has_popup = self.has_popup;
+        let panel_key = (open && self.controls)
+            .then(|| self.content_key.clone().unwrap_or_else(|| content_key(&self.key)));
+        let trigger = self.trigger.take().map(|mut t| {
+            t = t.expanded(open);
+            if let Some(kind) = has_popup {
+                t = t.has_popup(kind);
+            }
+            if let Some(panel_key) = panel_key {
+                t = t.controls(panel_key);
+            }
+            t
+        });
         anchor_trigger(trigger_key(&self.key), trigger)
     }
 

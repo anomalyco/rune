@@ -205,7 +205,10 @@ fn menus_read_items_checks_shortcuts_and_submenus() {
     assert_eq!(node(&tree, "file-item5")["description"], "New");
     let export = node(&tree, "file-item6");
     assert!(has(export, "collapsed"), "a submenu reads closed: {export}");
-    assert!(with_role(&tree, "splitter").is_empty() && with_role(&tree, "image").is_empty());
+    assert_eq!(with_role(&tree, "splitter").len(), 1);
+    assert_eq!(node(&tree, "sep3")["role"], "splitter");
+    assert_eq!(said(node(&tree, "group4")), ("group", "Share"));
+    assert!(with_role(&tree, "image").is_empty());
     golden("menu", &tree);
 
     assert!(act(&mut rt, "file-item1", Action::Click));
@@ -242,7 +245,10 @@ fn popovers_and_tooltips_name_describe_and_open() {
     tap(&mut rt, "share-button");
     assert!(rt.state.open);
     let tree = rt.accessibility_json();
-    assert!(has(node(&tree, "share-button"), "expanded"));
+    let share_btn = node(&tree, "share-button");
+    assert!(has(share_btn, "expanded"));
+    assert_eq!(share_btn["hasPopup"], "dialog");
+    assert_eq!(share_btn["controls"], rune::rune_json::json!(["share-content"]));
     let panel = node(&tree, "share-content");
     assert_eq!((said(panel), panel["description"].as_str()), (("dialog", "Share"), Some("Anyone with the link can view")));
     assert_eq!(said(node(panel, "link")), ("label", "example.com/f/1"));
@@ -348,12 +354,18 @@ fn a_combobox_reads_its_choice_search_and_results() {
     let field = node(&tree, "model-value-trigger");
     assert_eq!((said(field), field["value"].as_str()), (("combo-box", "Model"), Some("Fast")));
     assert!(has(field, "collapsed"));
+    assert_eq!(field["hasPopup"], "dialog");
+    assert!(field["controls"].is_null());
     assert!(act(&mut rt, "model-value-trigger", Action::Expand));
     let tree = rt.accessibility_json();
-    assert!(has(node(&tree, "model-value-trigger"), "expanded"));
+    let open_field = node(&tree, "model-value-trigger");
+    assert!(has(open_field, "expanded"));
+    assert_eq!(open_field["hasPopup"], "dialog");
+    assert_eq!(open_field["controls"], rune::rune_json::json!(["model-content"]));
     let search = node(node(&tree, "search"), "input");
-    assert_eq!(said(search), ("text-input", "Search Model"));
-    assert!(has(search, "focused"), "the search field takes focus");
+    assert_eq!(said(search), ("editable-combo-box", "Search Model"));
+    assert!(has(search, "focused") && has(search, "expanded"), "the search field takes focus and reads expanded");
+    assert_eq!(search["controls"], rune::rune_json::json!(["viewport"]));
     let results = node(&tree, "viewport");
     assert_eq!(said(results), ("list-box", "Model"));
     assert_eq!(results["children"][0]["setSize"], 3, "the list says how many results it has: {results}");
@@ -418,25 +430,25 @@ fn combobox_search_label_overrides_default_and_handles_edges() {
     // outer label and search_placeholder.
     let tree = open_tree(Some("Modèle : Fixture"), Some("Rechercher des modèles..."), Some("Rechercher des modèles"));
     let search = node(node(&tree, "search"), "input");
-    assert_eq!(said(search), ("text-input", "Rechercher des modèles"));
+    assert_eq!(said(search), ("editable-combo-box", "Rechercher des modèles"));
     assert_eq!(search["placeholder"].as_str(), Some("Rechercher des modèles..."));
     assert_eq!(said(node(&tree, "models-value-trigger")), ("combo-box", "Modèle : Fixture"));
 
     // RTL search_label is preserved verbatim.
     let tree_rtl = open_tree(Some("النموذج"), Some("ابحث..."), Some("البحث عن النماذج"));
-    assert_eq!(said(node(node(&tree_rtl, "search"), "input")), ("text-input", "البحث عن النماذج"));
+    assert_eq!(said(node(node(&tree_rtl, "search"), "input")), ("editable-combo-box", "البحث عن النماذج"));
 
     // Blank search_label falls back to the existing default ("Search <label>" or "Search").
     for blank in ["", "   "] {
         let with_outer = open_tree(Some("Model"), None, Some(blank));
-        assert_eq!(said(node(node(&with_outer, "search"), "input")), ("text-input", "Search Model"));
+        assert_eq!(said(node(node(&with_outer, "search"), "input")), ("editable-combo-box", "Search Model"));
         let without_outer = open_tree(None, None, Some(blank));
-        assert_eq!(said(node(node(&without_outer, "search"), "input")), ("text-input", "Search"));
+        assert_eq!(said(node(node(&without_outer, "search"), "input")), ("editable-combo-box", "Search"));
     }
 
     // Unset search_label without outer label or placeholder keeps the exact "Search" fallback.
     let bare = open_tree(None, None, None);
-    assert_eq!(said(node(node(&bare, "search"), "input")), ("text-input", "Search"));
+    assert_eq!(said(node(node(&bare, "search"), "input")), ("editable-combo-box", "Search"));
 }
 
 fn toasts(_: &App, _: &mut Cx<App>) -> El {

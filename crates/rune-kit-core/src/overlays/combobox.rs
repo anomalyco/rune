@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Color, Direction, El, Icon, Tx, col, el, icon, row};
+use rune::{Color, Direction, El, HasPopup, Icon, Tx, col, el, icon, row};
 pub use rune_headless::{
     ComboboxChipRemove, ComboboxChipState, ComboboxEffect, ComboboxEvent, ComboboxLabels,
     ComboboxOption, ComboboxPhase, ComboboxState,
@@ -27,7 +27,7 @@ mod macros;
 use self::bind::{ComboboxBind, ComboboxHandlers};
 use self::chips::{MultiTriggerSpec, build_multi_trigger};
 pub(crate) use self::macros::{builder_setters, menu_width_setters, popup_surface_setters};
-use super::overlay::{anchor_trigger, trigger_key};
+use super::overlay::{anchor_trigger, content_key, trigger_key};
 use super::popover::{MenuWidth, PopupSurface};
 use super::popup_list::{PopupListCore, PopupRowRef, PopupRows, SlotEl};
 use crate::list_nav::page_size;
@@ -318,6 +318,7 @@ impl ComboboxCore {
         };
         let mut popover = Popover::new(&self.key)
             .label(name.clone())
+            .has_popup(Some(HasPopup::Dialog))
             .placement(self.placement)
             .padding(0.0)
             .width(menu_w)
@@ -344,7 +345,8 @@ impl ComboboxCore {
             .placeholder(search_placeholder)
             .label(search_label)
             .auto_complete(rune::AutoComplete::List)
-            .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)));
+            .active_descendant(active.map(|i| combobox_option_key(&self.key, &self.options[i].id)))
+            .combobox_popup(true, "viewport".into());
         // Without it, an edit's commit is instant: the filtered rows and the height land with the text.
         let multiple = self.multiple;
         let has_chips = multiple && !has_custom_trigger && !self.selected.is_empty();
@@ -437,8 +439,11 @@ impl ComboboxCore {
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let open = self.state.is_open() && !self.disabled && !self.read_only;
         let fill = self.fills_trigger(k);
-        let trigger = self.make_trigger(k, bind);
-        let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(open)));
+        let mut trigger = self.make_trigger(k, bind).expanded(open).has_popup(HasPopup::Dialog);
+        if open {
+            trigger = trigger.controls(content_key(&self.key));
+        }
+        let anchor = anchor_trigger(trigger_key(&self.key), Some(trigger));
         if fill { anchor.w_full().shrink() } else { anchor }
     }
 
@@ -455,7 +460,10 @@ impl ComboboxCore {
         let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = if !self.state.is_open() || self.disabled || self.read_only {
-            anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false)))
+            anchor_trigger(
+                trigger_key(&self.key),
+                Some(trigger.expanded(false).has_popup(HasPopup::Dialog)),
+            )
         } else {
             self.build_open_popover(k, Some(trigger), has_custom_trigger, bind).build(k, layer)
         };

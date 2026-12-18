@@ -77,39 +77,40 @@
                           "actions": [
                             "scroll-into-view"
                           ],
+                          "key": "sep3",
+                          "role": "splitter"
+                        },
+                        {
+                          "actions": [
+                            "scroll-into-view"
+                          ],
                           "children": [
                             {
                               "actions": [
+                                "focus",
                                 "scroll-into-view"
                               ],
-                              "name": "Share",
-                              "role": "label"
+                              "description": "New",
+                              "key": "file-item5",
+                              "name": "Publish",
+                              "role": "menu-item"
+                            },
+                            {
+                              "actions": [
+                                "focus",
+                                "scroll-into-view"
+                              ],
+                              "key": "file-item6",
+                              "name": "Export",
+                              "role": "menu-item",
+                              "states": [
+                                "collapsed"
+                              ]
                             }
                           ],
-                          "key": "label4",
+                          "key": "group4",
+                          "name": "Share",
                           "role": "group"
-                        },
-                        {
-                          "actions": [
-                            "focus",
-                            "scroll-into-view"
-                          ],
-                          "description": "New",
-                          "key": "file-item5",
-                          "name": "Publish",
-                          "role": "menu-item"
-                        },
-                        {
-                          "actions": [
-                            "focus",
-                            "scroll-into-view"
-                          ],
-                          "key": "file-item6",
-                          "name": "Export",
-                          "role": "menu-item",
-                          "states": [
-                            "collapsed"
-                          ]
                         }
                       ],
                       "key": "rows",
