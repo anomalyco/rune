@@ -379,7 +379,24 @@ fn deferred_latin1_with_opentype_features_and_arrow_ligatures_matches_shaped_lay
             let dr = drain_clone(&pl);
             assert_eq!(pl.total_visual_lines(), dr.total_visual_lines(), "{row} {scale} {max_w}");
             assert_eq!(pl.height.to_bits(), dr.height.to_bits(), "{row} {scale} {max_w}");
-            assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "{row} {scale} {max_w}");
+            if row == "x=>x" && max_w > 40.0 {
+                // Wide plain-ASCII `!can_shape` rows (`=>`) intentionally stay deferred on initial
+                // open with `AsciiLine::one_line_with_pairs`'s conservative `max_x_advance` upper
+                // bound (`lazy/ascii.rs:623-640`), while `assert_row_parity` verifies exact geometry.
+                assert!(!pl.piece_at(ranges[45].0).shaped, "{row} {scale} {max_w} should defer");
+                let ascii = ts.ascii_line_with(style, scale, false, &ss05).expect("ascii");
+                assert!(
+                    ascii.one_line_with_pairs_exact(row, Some(max_w * scale), 0.0, true, None).is_none(),
+                    "{row} {scale} {max_w} must fail closed for exact width",
+                );
+                let (_, expected_bound) = ascii
+                    .one_line_with_pairs(row, Some(max_w * scale), 0.0, true, None)
+                    .expect("conservative bound");
+                assert_eq!(pl.width.to_bits(), expected_bound.to_bits(), "{row} {scale} {max_w} bound");
+                assert!(dr.width <= pl.width && pl.width <= max_w * scale, "{row} {scale} {max_w} range");
+            } else {
+                assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "{row} {scale} {max_w}");
+            }
             assert_row_parity(&pl, &dr, &doc, ranges[45], &format!("{row}-{scale}-{max_w}"));
         }
     }
