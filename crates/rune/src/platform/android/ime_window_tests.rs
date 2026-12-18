@@ -813,3 +813,164 @@ fn huge_document_stays_bounded_and_oversized_selection_degrades_cleanly() {
     assert_eq!(h.ime_window.window_text().as_deref(), Some("fresh"));
 }
 
+#[test]
+fn tapping_focused_field_with_selection_reports_collapsed_caret_alongside_non_restarting_set_ime() {
+    use crate::TouchPhase;
+
+    struct DialogState {
+        note: TextEdit,
+    }
+
+    fn dialog_view(s: &DialogState, _: &mut Cx<DialogState>) -> El {
+        col().size(320.0, 120.0).child(
+            text_input(&s.note, TextStyle::new(16.0, 400.0))
+                .key("note")
+                .label("Amount")
+                .single_line()
+                .on_edit(|st: &mut DialogState| &mut st.note)
+                .size(280.0, 40.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        DialogState { note: TextEdit::new("12.50") },
+        dialog_view,
+        (320.0, 120.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.016);
+
+    let mut host = State::default();
+    let _ = machine::step(&mut host, Event::Resumed);
+    let _ = machine::step(
+        &mut host,
+        Event::SurfaceCreated { width_px: 640, height_px: 240, scale: 2.0, dark: true },
+    );
+    let mut ime_window = ImeWindow::default();
+
+    let step = |rt: &mut Runtime<DialogState>,
+                host: &mut State,
+                ime_window: &mut ImeWindow|
+     -> (Vec<Effect>, WindowSync, Option<SelectionState>) {
+        let _ = machine::step(host, Event::Frame);
+        rt.frame(0.016);
+        let core = rt.core_mut();
+        let ed = editor::sample_editor(core);
+        let ime_allowed = ed.config.is_some();
+        let prev_start = if ed.reset { None } else { ime_window.origin() };
+        let ime_text = if ime_allowed { core.ime_text_window(prev_start) } else { None };
+        let preedit = if ime_allowed { core.focused_preedit() } else { None };
+        let sync = ime_window.sync_after_frame(ime_allowed, ime_text, preedit, ed.reset);
+        let effects: Vec<_> = machine::step(
+            host,
+            Event::FrameDone {
+                drew: true,
+                animating: false,
+                wake_after_secs: None,
+                editor: ed.config,
+                ime_restart: ed.reset || sync.restart_input,
+                field_tap: ed.field_tap,
+            },
+        )
+        .into_iter()
+        .collect();
+        let ime_restarted = effects
+            .iter()
+            .any(|e| matches!(e, Effect::SetIme { restart: true, .. }));
+        let reported = sync.selection_to_report(host.ime_editor.is_some(), ime_restarted);
+        (effects, sync, reported)
+    };
+
+    // 1. Focus the field programmatically with all of "12.50" selected (value-entry dialog).
+    rt.update(|s, _| {
+        s.note.anchor = 0;
+        s.note.focus = s.note.text.len();
+        s.note.focused = true;
+    });
+    let (effects, _sync, reported) = step(&mut rt, &mut host, &mut ime_window);
+    assert!(matches!(effects.as_slice(), [Effect::SetIme { editor: Some(_), restart: true }]));
+    assert_eq!(
+        reported, None,
+        "restarting SetIme passes initialSelStart/End via EditorInfo, so updateSelection stays skipped",
+    );
+    assert_eq!(
+        ime_window.selection_state(),
+        Some(SelectionState { sel_start: 0, sel_end: 5, composing_start: -1, composing_end: -1 }),
+    );
+
+    // 2. Touch tap inside the already-focused field collapses the selection and sets field_tap.
+    let (fx, fy) = rt.find("note").expect("note bounds");
+    // Field is 280 dp wide centered at fx; tap ~22 dp from left edge (inside "12.50", past '1').
+    let tap_x = fx - 140.0 + 22.0;
+    rt.touch(1, TouchPhase::Started, tap_x, fy, 0.10);
+    rt.touch(1, TouchPhase::Ended, tap_x, fy, 0.14);
+    let (effects, sync, reported) = step(&mut rt, &mut host, &mut ime_window);
+    let (a, b) = rt.state.note.range();
+    assert_eq!(a, b, "tapping inside the selected field must collapse the selection");
+    assert!(a > 0 && a <= 5, "tap must land inside \"12.50\", got offset {a}");
+    assert!(matches!(effects.as_slice(), [Effect::SetIme { editor: Some(_), restart: false }]));
+    let expected = SelectionState {
+        sel_start: a as i32,
+        sel_end: a as i32,
+        composing_start: -1,
+        composing_end: -1,
+    };
+    assert_eq!(sync.update_selection, Some(expected));
+    assert_eq!(
+        reported,
+        Some(expected),
+        "non-restarting SetIme on field tap must still report the collapsed selection",
+    );
+
+    // 3. Steady frame emits neither SetIme nor a duplicate updateSelection.
+    let (effects, sync, reported) = step(&mut rt, &mut host, &mut ime_window);
+    assert!(effects.is_empty());
+    assert_eq!(sync, WindowSync::NONE);
+    assert_eq!(reported, None);
+
+    // 4. Subsequent Backspace (deleteSurroundingText(1, 0)) deletes one character, not the whole text.
+    assert!(apply_ime_edit(
+        rt.core_mut(),
+        &mut ime_window,
+        ImeEdit::DeleteSurrounding { before: 1, after: 0, in_code_points: false },
+    ));
+    let _ = step(&mut rt, &mut host, &mut ime_window);
+    assert_eq!(rt.state.note.text.len(), 4);
+
+    // 5. Direct truth-table check on WindowSync::selection_to_report.
+    let pending = WindowSync { restart_input: false, update_selection: Some(expected) };
+    assert_eq!(pending.selection_to_report(true, false), Some(expected));
+    assert_eq!(pending.selection_to_report(true, true), None);
+    assert_eq!(pending.selection_to_report(false, false), None);
+    assert_eq!(pending.selection_to_report(false, true), None);
+}
+
+#[test]
+fn android_emit_sends_update_selection_alongside_non_restarting_set_ime() {
+    let emit_src = include_str!("host/emit.rs");
+    let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+
+    assert!(
+        emit_src.contains("ime_restarted |= restart;"),
+        "emit.rs must track whether any SetIme effect restarted input",
+    );
+    assert!(
+        emit_src.contains(".selection_to_report(host.state.ime_editor.is_some(), ime_restarted)"),
+        "emit.rs must gate pending_selection on WindowSync::selection_to_report",
+    );
+    assert!(
+        !emit_src.contains("if pending_ime.is_none()\n"),
+        "emit.rs must not skip update_selection on a non-restarting pending_ime",
+    );
+    assert!(
+        !emit_src.contains("else if let Some((obj, method, sel)) = pending_selection"),
+        "emit.rs must invoke pending_selection independently of a non-restarting pending_ime",
+    );
+    assert!(
+        emit_src.contains("if let Some((obj, method, sel)) = pending_selection"),
+        "emit.rs must invoke updateImeSelection when pending_selection is populated",
+    );
+    assert!(view_src.contains("if (!wasEnabled || restart) {\n                imm.restartInput(this)"));
+    assert!(view_src.contains("fun updateImeSelection("));
+}
+

@@ -537,8 +537,10 @@ pub(super) fn dispatch_with_target(
                                 field_tap: editor.field_tap,
                             },
                         );
+                        let mut ime_restarted = false;
                         for next in follow {
                             if let Effect::SetIme { editor, restart } = next {
+                                ime_restarted |= restart;
                                 let next_ime = {
                                     let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.as_ref().map(|v| {
@@ -554,9 +556,8 @@ pub(super) fn dispatch_with_target(
                                 apply_view_schedule(env, &host.bridge, next);
                             }
                         }
-                        if pending_ime.is_none()
-                            && host.state.ime_editor.is_some()
-                            && let Some(sel) = window_sync.update_selection
+                        if let Some(sel) = window_sync
+                            .selection_to_report(host.state.ime_editor.is_some(), ime_restarted)
                         {
                             let next_selection = {
                                 let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
@@ -742,7 +743,8 @@ pub(super) fn dispatch_with_target(
                 jni_clear_exception(env);
             }
         }
-    } else if let Some((obj, method, sel)) = pending_selection {
+    }
+    if let Some((obj, method, sel)) = pending_selection {
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
         unsafe {
             call_void_4_ints(

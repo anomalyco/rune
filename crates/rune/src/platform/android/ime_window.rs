@@ -57,6 +57,27 @@ impl WindowSync {
         restart_input: false,
         update_selection: None,
     };
+
+    /// Returns the selection update to deliver via `InputMethodManager.updateSelection` after
+    /// applying the frame's `Effect::SetIme` transitions.
+    ///
+    /// Only a restarting `SetIme` (`restart == true`, which calls `imm.restartInput` and passes
+    /// fresh `EditorInfo.initialSelStart/End`) supersedes `updateSelection`. A non-restarting
+    /// `SetIme { editor: Some(_), restart: false }` (such as re-showing the keyboard on a tap
+    /// inside an already-focused field) keeps the active `InputConnection`, so the selection
+    /// update must still be sent.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) const fn selection_to_report(
+        self,
+        ime_active: bool,
+        ime_restarted: bool,
+    ) -> Option<SelectionState> {
+        if ime_active && !ime_restarted {
+            self.update_selection
+        } else {
+            None
+        }
+    }
 }
 
 /// One `InputConnection` edit request routed through [`ImeWindow`].
