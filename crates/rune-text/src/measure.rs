@@ -108,6 +108,7 @@ thread_local! {
 /// out-of-view measurement rebuilds cheaply without re-parsing font files.
 pub(crate) fn rest() {
     cache::clear_cache();
+    ink::clear_cache();
     let dropped = MEASURER
         .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
         .ok()
@@ -184,32 +185,22 @@ pub fn font_epoch() -> u64 {
     measure_scope::scoped_font_epoch()
 }
 
-/// Cache stamp for [`ink`], combining [`font_epoch`] with the active lent [`TextSystem`]'s
-/// identity and `text_epoch` so async fallback arrival invalidates live non-isolated windows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct InkEpoch {
-    font: u64,
-    instance: u64,
-    text: u64,
-}
-
-pub(super) fn ink_epoch() -> InkEpoch {
-    let font = font_epoch();
-    let (instance, text) = if !measure_scope::has_override() {
-        LENT.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|slot| slot.as_ref().map(|t| (t.instance_id, t.text_epoch())))
-                .unwrap_or((0, 0))
-        })
-    } else {
-        (0, 0)
-    };
-    InkEpoch {
-        font,
-        instance,
-        text,
-    }
+/// Returns a 128-bit stamp identifying this thread's active, synced measurement environment, or
+/// `None` while the active [`TextSystem`] has an unresolved font fallback so callers never cache
+/// placeholder (tofu) metrics.
+///
+/// Sibling non-isolated windows sharing a font collection and shaping configuration produce the
+/// same stamp. It changes whenever the shared collection mutates, per-instance shaping config
+/// changes (families, emoji family, script fallbacks, family features, language, runtime faces,
+/// system-font policy, lazy PUA or on-demand epochs, and browser `document.fonts` generation on
+/// `wasm32`), `pretty_wrap` flips, or an isolated or custom-measurer [`TextSystem`] advances.
+pub fn metrics_stamp() -> Option<(u64, u64)> {
+    with_text(|t| {
+        if t.font_state.has_unresolved_fallback {
+            return None;
+        }
+        Some(cache::scope_of(t).stamp())
+    })
 }
 
 /// Runs `f` on this thread's text system, built from the fonts the app was given.
@@ -222,6 +213,7 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
             Ok(mut slot) => match slot.as_mut() {
                 Some(text) => {
                     text.follow_full_faces();
+                    text.follow_global_epochs();
                     Ok(f(text))
                 }
                 None => Err(f),
@@ -269,8 +261,11 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
                     });
                 }
             }
+        } else if let Some(m) = m.as_mut() {
+            m.text.follow_full_faces();
         }
         let m = m.as_mut().expect("set above");
+        m.text.follow_global_epochs();
         m.calls = m.calls.wrapping_add(1);
         if m.calls.is_multiple_of(EVICT_EVERY) {
             m.text.end_commit();

@@ -8,12 +8,14 @@ use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
 use crate::PositionedItem;
+use rune_core::fx::{FxHashMap, FxHasher};
+use rune_core::tok::TextStyle;
 use rune_font::{F2Dot14, FontRef, GlyphId, GlyphScratch, OutlineSink};
 use rune_svg::aaa::{Mask, Scratch};
 use rune_svg::{Command, Format, Origin, Placement, Vector};
 
+use super::cache::{MeasureScope, StyleKey, scope_of};
 use super::with_text;
-use rune_core::tok::TextStyle;
 
 /// Rasterizing at this many times the size puts every measurement within 1/8 pt.
 const OVERSAMPLE: f32 = 8.0;
@@ -49,42 +51,71 @@ impl TextInk {
 
 struct Entry {
     text: Box<str>,
-    style: TextStyle,
+    style: StyleKey,
     ink: Option<TextInk>,
 }
 
 impl Entry {
-    fn bytes(&self) -> usize { size_of::<Entry>() + self.text.len() }
+    fn bytes(&self) -> usize {
+        size_of::<Entry>() + self.text.len()
+    }
 }
 
 struct LastInk {
     key: u64,
     text: String,
-    style: TextStyle,
+    style: StyleKey,
     ink: Option<TextInk>,
 }
 
-/// Inks by a hash of text and style, checked against both on a hit, so a hit allocates nothing.
-/// Oldest out first, bounded in entries and bytes, fronted by a 1-slot cache for repeated queries.
+/// Inks by a collision-verified hash of text and canonical style, so a hit allocates nothing.
+/// Oldest out first, bounded in entries and bytes, fronted by a 2-slot LRU cache so alternating
+/// style pairs hit without overwriting `String` buffers.
 #[derive(Default)]
 struct Cache {
-    last: Option<LastInk>,
-    entries: rune_core::HashMap<u64, Entry>,
+    last: [Option<LastInk>; 2],
+    last_next: usize,
+    entries: FxHashMap<u64, Entry>,
     order: VecDeque<u64>,
     bytes: usize,
-    /// The [`super::ink_epoch`] the entries were measured in.
-    epoch: super::InkEpoch,
+    /// The [`MeasureScope`] the entries were measured in.
+    scope: Option<MeasureScope>,
 }
 
 impl Cache {
-    fn key(text: &str, style: TextStyle) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
+    #[inline]
+    fn key(text: &str, style: StyleKey) -> u64 {
+        let mut h = FxHasher::default();
         (text, style).hash(&mut h);
         h.finish()
     }
 
-    fn set_last(&mut self, key: u64, text: &str, style: TextStyle, ink: Option<TextInk>) {
-        match &mut self.last {
+    fn reset(&mut self, scope: Option<MeasureScope>) {
+        self.scope = scope;
+        self.last = [None, None];
+        self.last_next = 0;
+        self.entries = FxHashMap::default();
+        self.order = VecDeque::new();
+        self.bytes = 0;
+    }
+
+    fn drop_last_key(&mut self, key: u64) {
+        for slot in &mut self.last {
+            if slot.as_ref().is_some_and(|l| l.key == key) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn set_last(&mut self, key: u64, text: &str, style: StyleKey, ink: Option<TextInk>) {
+        let idx = self
+            .last
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|l| l.key == key))
+            .or_else(|| self.last.iter().position(Option::is_none))
+            .unwrap_or(self.last_next & 1);
+        self.last_next = idx ^ 1;
+        match &mut self.last[idx] {
             Some(last) => {
                 last.key = key;
                 last.text.clear();
@@ -96,27 +127,32 @@ impl Cache {
                 last.ink = ink;
             }
             None => {
-                self.last = Some(LastInk { key, text: text.to_owned(), style, ink });
+                self.last[idx] = Some(LastInk { key, text: text.to_owned(), style, ink });
             }
         }
     }
 
-    fn get(&mut self, key: u64, text: &str, style: TextStyle) -> Option<Option<TextInk>> {
-        if let Some(last) = &self.last
-            && last.key == key
-            && last.text == text
-            && last.style == style
-        {
-            return Some(last.ink);
+    fn get(&mut self, key: u64, text: &str, style: StyleKey) -> Option<Option<TextInk>> {
+        for (i, slot) in self.last.iter().enumerate() {
+            if let Some(last) = slot
+                && last.key == key
+                && last.style == style
+                && last.text == text
+            {
+                self.last_next = i ^ 1;
+                return Some(last.ink);
+            }
         }
-        let ink = self.entries.get(&key).filter(|e| &*e.text == text && e.style == style)?.ink;
+        let ink = self.entries.get(&key).filter(|e| e.style == style && &*e.text == text)?.ink;
         self.set_last(key, text, style, ink);
         Some(ink)
     }
 
-    fn insert(&mut self, key: u64, text: &str, style: TextStyle, ink: Option<TextInk>) {
+    fn insert(&mut self, key: u64, text: &str, style: StyleKey, ink: Option<TextInk>) {
         let entry = Entry { text: text.into(), style, ink };
-        if entry.bytes() > MAX_BYTES { return; }
+        if entry.bytes() > MAX_BYTES {
+            return;
+        }
         self.bytes += entry.bytes();
         // A colliding text takes the slot (and its place in line).
         match self.entries.insert(key, entry) {
@@ -125,20 +161,20 @@ impl Cache {
         }
         let mut evicted_key = false;
         while self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES {
-            let Some(oldest) = self.order.pop_front() else { break };
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             if let Some(old) = self.entries.remove(&oldest) {
                 self.bytes -= old.bytes();
                 if oldest == key {
                     evicted_key = true;
-                } else if self.last.as_ref().is_some_and(|l| l.key == oldest) {
-                    self.last = None;
+                } else {
+                    self.drop_last_key(oldest);
                 }
             }
         }
         if evicted_key {
-            if self.last.as_ref().is_some_and(|l| l.key == key) {
-                self.last = None;
-            }
+            self.drop_last_key(key);
         } else {
             self.set_last(key, text, style, ink);
         }
@@ -152,35 +188,43 @@ thread_local! {
 /// Drops this thread's cached [`ink`] measurements on idle rest so cold strings and hash buckets
 /// do not stay resident indefinitely.
 pub(crate) fn clear_cache() {
-    CACHE.try_with(|cell| {
-        if let Ok(mut c) = cell.try_borrow_mut() {
-            let epoch = c.epoch;
-            *c = Cache { epoch, ..Cache::default() };
-        }
-    }).ok();
+    CACHE
+        .try_with(|cell| {
+            if let Ok(mut c) = cell.try_borrow_mut() {
+                c.reset(None);
+            }
+        })
+        .ok();
 }
 
 #[cfg(test)]
 pub(crate) fn cache_len_for_test() -> usize {
-    CACHE.with_borrow(|c| c.entries.len() + usize::from(c.last.is_some()))
+    CACHE.with_borrow(|c| c.entries.len() + c.last.iter().filter(|l| l.is_some()).count())
 }
 
 /// Where `text` set in `style` puts its ink, or None when it draws nothing (spaces, empty).
-/// Cached per text and style for the thread; the first call for each costs one shaping pass and
-/// a raster of each glyph at 8× size.
+/// Cached per text and style for the thread's active measurement scope; the first call for each
+/// costs one shaping pass and a raster of each glyph at 8× size.
 pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
-    let key = Cache::key(text, style);
-    let epoch = super::ink_epoch();
-    let hit = CACHE.with_borrow_mut(|c| {
-        if c.epoch != epoch {
-            *c = Cache { epoch, ..Cache::default() };
-        }
-        c.get(key, text, style)
-    });
-    if let Some(hit) = hit {
-        return hit;
-    }
-    let found = with_text(|t| {
+    let style_key = StyleKey::from(style);
+    let key = Cache::key(text, style_key);
+    with_text(|t| {
+        let scope_before = if t.font_state.has_unresolved_fallback {
+            None
+        } else {
+            let scope = scope_of(t);
+            let hit = CACHE.with_borrow_mut(|c| {
+                if c.scope != Some(scope) {
+                    c.reset(Some(scope));
+                    return None;
+                }
+                c.get(key, text, style_key)
+            });
+            if let Some(hit) = hit {
+                return hit;
+            }
+            Some(scope)
+        };
         let layout = t.layout_rich(text, &[], style, OVERSAMPLE, None);
         let mut acc = Acc::default();
         let mut coords = Vec::new();
@@ -220,16 +264,25 @@ pub fn ink(text: &str, style: TextStyle) -> Option<TextInk> {
                 }
             }
         }
-        acc.done()
-    });
-    let epoch_after = super::ink_epoch();
-    CACHE.with_borrow_mut(|c| {
-        if c.epoch != epoch_after {
-            *c = Cache { epoch: epoch_after, ..Cache::default() };
+        let found = acc.done();
+        if let Some(scope_before) = scope_before {
+            let unresolved_after = t.font_state.has_unresolved_fallback;
+            let scope_after = scope_of(t);
+            if unresolved_after || scope_after != scope_before {
+                if !unresolved_after {
+                    CACHE.with_borrow_mut(|c| c.reset(Some(scope_after)));
+                }
+                return found;
+            }
+            CACHE.with_borrow_mut(|c| {
+                if c.scope != Some(scope_after) {
+                    c.reset(Some(scope_after));
+                }
+                c.insert(key, text, style_key, found);
+            });
         }
-        c.insert(key, text, style, found);
-    });
-    found
+        found
+    })
 }
 
 struct InkPen<'a>(&'a mut Vec<Command>);

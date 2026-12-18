@@ -302,6 +302,7 @@ impl TextSystem {
             frame_counter: 0,
             instance_id: next_instance_id(),
             measurer: None,
+            measure_config: std::cell::Cell::new(None),
         }
     }
 
