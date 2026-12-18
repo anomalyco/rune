@@ -3,7 +3,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::Range;
@@ -37,7 +36,7 @@ use super::hooks::{
     ActiveDirectKeyDown, KeyMetadataQueue, has_standard_menu_handler,
     invoke_standard_menu_handler, is_standard_menu_selector,
 };
-use super::keyboard::{ModLocationMask, create_key_event};
+use super::keyboard::{PhysicalModifiers, create_key_event};
 use super::objc::{
     ENC_BOOL_0, ENC_BOOL_OBJ, ENC_BOOL_SEL, ENC_OBJ_0, ENC_OBJ_PT, ENC_OBJ_RANGE_RANGEPTR,
     ENC_RANGE_0, ENC_RECT_RANGE_RANGEPTR, ENC_USIZE_OBJ, ENC_USIZE_PT, ENC_VOID_0, ENC_VOID_1,
@@ -49,7 +48,6 @@ use super::view_ime::{LazyInputContext, MacosIme};
 use super::window::RuneWindow;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
-use crate::keyboard::Key;
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
 };
@@ -76,7 +74,7 @@ pub(crate) struct ViewState {
     pub(crate) ime_position: Cell<NSPoint>,
     pub(crate) ime_size: Cell<NSSize>,
     pub(crate) modifiers: Cell<Modifiers>,
-    pub(crate) phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
+    pub(crate) phys_modifiers: Cell<PhysicalModifiers>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
     pub(crate) observing_frame: Cell<bool>,
     pub(crate) ime: Cell<MacosIme>,
@@ -673,7 +671,7 @@ impl RuneView {
             ime_position: Cell::new(NSPoint::new(0.0, 0.0)),
             ime_size: Cell::new(NSSize::new(0.0, 0.0)),
             modifiers: Cell::default(),
-            phys_modifiers: RefCell::default(),
+            phys_modifiers: Cell::default(),
             tracking_rect: Cell::new(None),
             observing_frame: Cell::new(false),
             ime: Cell::default(),
