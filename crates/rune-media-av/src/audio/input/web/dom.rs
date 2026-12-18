@@ -2,8 +2,9 @@
 
 use super::super::{AudioInputDevice, AudioInputError, AudioInputStream, SharedInput};
 use super::{
-    PcmConverter, RESUME_TIMEOUT_MS, ResumeState, WORKLET_PROCESSOR_JS, WORKLET_PROCESSOR_NAME,
-    classify_web_input_error, parse_web_input_devices, worklet_dropped_samples,
+    AckGuard, PcmConverter, RESUME_TIMEOUT_MS, ResumeState, WORKLET_PROCESSOR_JS,
+    WORKLET_PROCESSOR_NAME, classify_web_input_error, dropped_output_samples,
+    parse_web_input_devices,
 };
 use rune_core::web_promise::{JsFuture, spawn_local};
 use std::cell::RefCell;
@@ -185,11 +186,23 @@ impl Drop for ResumeTimerGuard {
     }
 }
 
+/// Marks `promise` as handled using a single process-wide no-op JS closure (no per-call leak and
+/// no `eval` / `new Function`) without altering `promise`'s own settlement for callers.
+fn suppress_unhandled_rejection(promise: &js_sys::Promise) {
+    thread_local! {
+        static NOOP: Closure<dyn FnMut(JsValue)> = Closure::<dyn FnMut(JsValue)>::new(|_: JsValue| {});
+    }
+    NOOP.with(|noop| drop(promise.then2(noop, noop)));
+}
+
 async fn await_resume_with_timeout(
     window: &web_sys::Window,
     inner: &Rc<RefCell<WebInputInner>>,
     resume_promise: js_sys::Promise,
 ) -> Result<(), AudioInputError> {
+    // Attach before checking cancellation or scheduling the timer so an early return never leaves
+    // `AudioContext.resume()` as an unhandled rejection.
+    suppress_unhandled_rejection(&resume_promise);
     if inner.borrow().stopped {
         return Err(AudioInputError::OpenFailed("audio input stopped during startup".into()));
     }
@@ -213,6 +226,9 @@ async fn await_resume_with_timeout(
     });
     let guard = ResumeTimerGuard { window: window.clone(), inner: Rc::downgrade(inner), id: timer_id, closure: timeout_cb };
     if schedule_failed {
+        let mut s = state.get();
+        s.settle(ResumeState::ScheduleFailed);
+        state.set(s);
         return Err(AudioInputError::OpenFailed("couldn't schedule AudioContext.resume timeout".into()));
     }
     let pair = js_sys::Array::of2(&resume_promise, &timeout_promise);
@@ -670,31 +686,53 @@ pub(crate) fn open_stream_async(
             if shared.is_stopped() {
                 return;
             }
-            let Ok(data) = js_sys::Reflect::get(&ev, &JsValue::from_str("data")) else { return; };
-            let ack_port = msg_inner.upgrade()
+            let ack_port = msg_inner
+                .upgrade()
                 .and_then(|s| s.try_borrow().ok().and_then(|g| g.worklet_node.clone()))
                 .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("port")).ok())
                 .filter(|v| !v.is_null() && !v.is_undefined());
+            // Arm before any early return so malformed packets or PCM extraction failures still
+            // return exactly one plain `"ack"` credit to the worklet.
+            let ack = AckGuard::new(ack_port, |port| post_worklet_ack(&port, None));
+            let Ok(data) = js_sys::Reflect::get(&ev, &JsValue::from_str("data")) else {
+                return;
+            };
+            if !data.is_object() {
+                return;
+            }
             let dropped_frames = js_sys::Reflect::get(&data, &JsValue::from_str("dropped"))
-                .ok().and_then(|v| v.as_f64()).filter(|d| d.is_finite() && *d >= 1.0)
+                .ok()
+                .and_then(|v| v.as_f64())
+                .filter(|d| d.is_finite() && *d >= 1.0)
                 .map_or(0u64, |d| d.min(u64::MAX as f64) as u64);
             if dropped_frames > 0 {
-                shared.record_dropped(worklet_dropped_samples(dropped_frames, shared.channels));
+                shared.record_dropped(dropped_output_samples(
+                    dropped_frames,
+                    actual_rate,
+                    shared.sample_rate,
+                    shared.channels,
+                ));
             }
             let in_ch = js_sys::Reflect::get(&data, &JsValue::from_str("ch"))
-                .ok().and_then(|v| v.as_f64()).filter(|c| c.is_finite() && *c >= 1.0 && *c <= 64.0)
+                .ok()
+                .and_then(|v| v.as_f64())
+                .filter(|c| c.is_finite() && *c >= 1.0 && *c <= 64.0)
                 .map_or(1usize, |c| c as usize);
-            let Ok(pcm_val) = js_sys::Reflect::get(&data, &JsValue::from_str("pcm")) else { return; };
-            let Ok(pcm) = pcm_val.dyn_into::<js_sys::Float32Array>() else { return; };
+            let Ok(pcm_val) = js_sys::Reflect::get(&data, &JsValue::from_str("pcm")) else {
+                return;
+            };
+            let Ok(pcm) = pcm_val.dyn_into::<js_sys::Float32Array>() else {
+                return;
+            };
             let pcm_buf = js_sys::Reflect::get(pcm.as_ref(), &JsValue::from_str("buffer")).ok();
             let len = pcm.length() as usize;
             if len == 0 {
-                if let Some(ref p) = ack_port { post_worklet_ack(p, pcm_buf.as_ref()); }
+                ack.send(|port| post_worklet_ack(&port, pcm_buf.as_ref()));
                 return;
             }
             rx_scratch.resize(len, 0.0);
             pcm.copy_to(&mut rx_scratch);
-            if let Some(ref p) = ack_port { post_worklet_ack(p, pcm_buf.as_ref()); }
+            ack.send(|port| post_worklet_ack(&port, pcm_buf.as_ref()));
             let converted = converter.convert(&rx_scratch, in_ch);
             if !converted.is_empty() {
                 shared.push_captured(converted);

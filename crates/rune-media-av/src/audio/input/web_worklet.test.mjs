@@ -169,3 +169,113 @@ test('resume timeout race clears timers on resolve/reject, aborts on cancel, and
     assert.equal(out3.err.name, 'AbortError');
     assert.equal(t3.active.size, 0);
 });
+
+test('malformed worklet messages always emit exactly one plain ack and restore credits', () => {
+    const { proc, posted } = loadProcessor();
+    const quantum = new Float32Array(128);
+    for (let i = 0; i < 16; i++) {
+        assert.equal(proc.process([[quantum]]), true);
+    }
+    assert.equal(proc._credits, 0);
+
+    // Mirrors `dom.rs` `onmessage` + `AckGuard`: arms before reading `ev.data` and sends plain
+    // `"ack"` on any malformed payload or `{ type: "ack", buf }` once PCM is copied.
+    const sentAcks = [];
+    const postAck = (buf) => {
+        const msg = buf ? { type: 'ack', buf } : 'ack';
+        sentAcks.push(msg);
+        proc.port.onmessage({ data: msg });
+    };
+    const handleMessage = (ev) => {
+        let acked = false;
+        const send = (buf) => {
+            assert.equal(acked, false, 'AckGuard must never send twice');
+            acked = true;
+            postAck(buf ?? null);
+        };
+        try {
+            if (ev === null || (typeof ev !== 'object' && typeof ev !== 'function')) return;
+            const data = ev.data;
+            if (!data || typeof data !== 'object') return;
+            if (!(data.pcm instanceof Float32Array)) return;
+            send(data.pcm.buffer);
+        } finally {
+            if (!acked) send(null);
+        }
+    };
+
+    const malformed = [
+        null,
+        undefined,
+        'not-an-event',
+        {},
+        { data: null },
+        { data: undefined },
+        { data: 42 },
+        { data: {} },
+        { data: { ch: 1, pcm: null } },
+        { data: { ch: 1, pcm: 'not-a-float32-array' } },
+        { data: { ch: 1, pcm: new Uint8Array(8), dropped: 128 } },
+    ];
+    for (const ev of malformed) {
+        handleMessage(ev);
+    }
+    assert.equal(sentAcks.length, malformed.length);
+    assert.ok(sentAcks.every((m) => m === 'ack'), 'malformed packets must emit plain "ack"');
+    assert.equal(proc._credits, malformed.length);
+
+    // Valid packets replenish the remaining credits and transfer their ArrayBuffer back once.
+    for (let i = 0; i < 16 - malformed.length; i++) {
+        handleMessage({ data: posted[i].msg });
+    }
+    assert.equal(sentAcks.length, 16);
+    assert.equal(proc._credits, 16);
+    assert.equal(proc._pool.length, 16 - malformed.length);
+});
+
+test('resume suppresses unhandled rejection on early cancel and setTimeout failure', async () => {
+    const unhandled = [];
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        async function awaitResume(resumePromise, { stopped = false, failTimer = false } = {}) {
+            // Mirrors `suppress_unhandled_rejection(&resume_promise)` via `Promise.then(noop, noop)`.
+            const noop = () => {};
+            resumePromise.then(noop, noop);
+            if (stopped) return { ok: false, reason: 'stopped' };
+            let timerId = null;
+            let scheduleFailed = false;
+            const timeoutPromise = new Promise((_resolve, reject) => {
+                if (failTimer) {
+                    scheduleFailed = true;
+                    return;
+                }
+                timerId = setTimeout(() => reject(new Error('timeout')), 3000);
+            });
+            try {
+                if (scheduleFailed) return { ok: false, reason: 'schedule_failed' };
+                await Promise.race([resumePromise, timeoutPromise]);
+                return { ok: true };
+            } catch (err) {
+                return { ok: false, reason: err.message };
+            } finally {
+                if (timerId !== null) clearTimeout(timerId);
+            }
+        }
+
+        const r1 = await awaitResume(Promise.reject(new Error('cancelled-late')), { stopped: true });
+        assert.deepEqual(r1, { ok: false, reason: 'stopped' });
+
+        const r2 = await awaitResume(Promise.reject(new Error('timer-failed-late')), { failTimer: true });
+        assert.deepEqual(r2, { ok: false, reason: 'schedule_failed' });
+
+        // Normal rejection still surfaces to the caller when not cancelled.
+        const r3 = await awaitResume(Promise.reject(new Error('real-error')));
+        assert.deepEqual(r3, { ok: false, reason: 'real-error' });
+
+        await new Promise((r) => setImmediate(r));
+        assert.deepEqual(unhandled, []);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});

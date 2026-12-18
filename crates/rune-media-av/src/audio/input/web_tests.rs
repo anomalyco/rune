@@ -141,7 +141,9 @@ fn open_async_rejects_invalid_config_and_list_async_returns_ok_off_web() {
 
 #[test]
 fn worklet_script_and_resume_state_enforce_bounds_and_first_wins() {
-    use super::web::{MAX_IN_FLIGHT, RESUME_TIMEOUT_MS, ResumeState, worklet_dropped_samples};
+    use super::web::{
+        AckGuard, MAX_IN_FLIGHT, RESUME_TIMEOUT_MS, ResumeState, dropped_output_samples,
+    };
 
     assert_eq!(MAX_IN_FLIGHT, 16);
     assert_eq!(RESUME_TIMEOUT_MS, 3_000);
@@ -178,6 +180,51 @@ fn worklet_script_and_resume_state_enforce_bounds_and_first_wins() {
     assert!(rej.settle(ResumeState::Rejected));
     assert!(rej.needs_teardown());
 
-    assert_eq!(worklet_dropped_samples(128, 2), 256);
-    assert_eq!(worklet_dropped_samples(u64::MAX, 2), u64::MAX);
+    let mut sched = ResumeState::Pending;
+    assert!(sched.settle(ResumeState::ScheduleFailed));
+    assert!(!sched.settle(ResumeState::Resolved));
+    assert!(!sched.settle(ResumeState::TimedOut));
+    assert!(!sched.settle(ResumeState::Rejected));
+    assert!(!sched.settle(ResumeState::Cancelled));
+    assert!(sched.needs_teardown());
+    assert!(!sched.should_clear_timer());
+
+    // AckGuard: drop (malformed early return) sends once via on_drop; send() sends once and disarms.
+    let mut events = Vec::new();
+    {
+        let _malformed = AckGuard::new(Some("port-a"), |p| events.push((p, "plain")));
+    }
+    assert_eq!(events, vec![("port-a", "plain")]);
+
+    let mut events2 = Vec::new();
+    {
+        let valid = AckGuard::new(Some("port-b"), |_| unreachable!("send must disarm drop"));
+        valid.send(|p| events2.push((p, "with-buf")));
+    }
+    assert_eq!(events2, vec![("port-b", "with-buf")]);
+
+    drop(AckGuard::new(None::<&str>, |_| {
+        unreachable!("None port must not ack")
+    }));
+    let none_guard = AckGuard::new(None::<&str>, |_| unreachable!("None port must not ack"));
+    none_guard.send(|_| unreachable!("None port must not ack"));
+
+    // dropped_output_samples scales input frames by out_rate / in_rate (rounded) before channels.
+    assert_eq!(dropped_output_samples(384, 48_000, 16_000, 1), 128);
+    assert_eq!(dropped_output_samples(384, 48_000, 16_000, 2), 256);
+    assert_eq!(dropped_output_samples(128, 48_000, 16_000, 1), 43);
+    assert_eq!(dropped_output_samples(128, 16_000, 48_000, 1), 384);
+    assert_eq!(dropped_output_samples(128, 16_000, 48_000, 2), 768);
+    assert_eq!(dropped_output_samples(128, 48_000, 48_000, 2), 256);
+    assert_eq!(dropped_output_samples(128, 0, 16_000, 2), 256);
+    assert_eq!(dropped_output_samples(128, 48_000, 0, 2), 0);
+    assert_eq!(dropped_output_samples(0, 48_000, 16_000, 2), 0);
+    assert_eq!(
+        dropped_output_samples(u64::MAX, 16_000, 48_000, 1),
+        u64::MAX
+    );
+    assert_eq!(
+        dropped_output_samples(u64::MAX, 48_000, 48_000, 2),
+        u64::MAX
+    );
 }

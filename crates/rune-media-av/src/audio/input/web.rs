@@ -103,6 +103,7 @@ pub(super) enum ResumeState {
     Rejected,
     TimedOut,
     Cancelled,
+    ScheduleFailed,
 }
 
 impl ResumeState {
@@ -115,18 +116,72 @@ impl ResumeState {
     }
 
     pub(super) const fn needs_teardown(self) -> bool {
-        matches!(self, Self::Rejected | Self::TimedOut | Self::Cancelled)
+        matches!(
+            self,
+            Self::Rejected | Self::TimedOut | Self::Cancelled | Self::ScheduleFailed
+        )
     }
 
     #[cfg(test)]
     pub(super) const fn should_clear_timer(self) -> bool {
-        !matches!(self, Self::Pending)
+        !matches!(self, Self::Pending | Self::ScheduleFailed)
     }
 }
 
-/// Converts worklet-dropped render-quantum frames into output-channel-aligned sample counts.
-pub(super) const fn worklet_dropped_samples(dropped_frames: u64, channels: u16) -> u64 {
-    dropped_frames.saturating_mul(channels as u64)
+/// One-shot acknowledgment guard guaranteeing every received worklet packet posts at most one ack
+/// (explicitly via [`Self::send`], or via `on_drop` when dropped on an early return or unwind).
+pub(super) struct AckGuard<P, F: FnOnce(P)> {
+    port: Option<P>,
+    on_drop: Option<F>,
+}
+
+impl<P, F: FnOnce(P)> AckGuard<P, F> {
+    pub(super) fn new(port: Option<P>, on_drop: F) -> Self {
+        Self {
+            port,
+            on_drop: Some(on_drop),
+        }
+    }
+
+    pub(super) fn send(mut self, f: impl FnOnce(P)) {
+        self.on_drop = None;
+        if let Some(port) = self.port.take() {
+            f(port);
+        }
+    }
+}
+
+impl<P, F: FnOnce(P)> Drop for AckGuard<P, F> {
+    fn drop(&mut self) {
+        if let (Some(port), Some(on_drop)) = (self.port.take(), self.on_drop.take()) {
+            on_drop(port);
+        }
+    }
+}
+
+/// Converts worklet-dropped input frames into output-rate, output-channel-aligned sample counts
+/// using saturating `u128` arithmetic rounded to the nearest whole output frame when
+/// `in_rate > 0 && in_rate != out_rate` (matching `SampleRing`'s frame-aligned drop accounting).
+pub(super) const fn dropped_output_samples(
+    dropped_in_frames: u64,
+    in_rate: u32,
+    out_rate: u32,
+    out_channels: u16,
+) -> u64 {
+    let out_frames = if in_rate > 0 && in_rate != out_rate {
+        let num = (dropped_in_frames as u128)
+            .saturating_mul(out_rate as u128)
+            .saturating_add((in_rate as u128) / 2);
+        let scaled = num / (in_rate as u128);
+        if scaled > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            scaled as u64
+        }
+    } else {
+        dropped_in_frames
+    };
+    out_frames.saturating_mul(out_channels as u64)
 }
 
 /// Maps a browser `DOMException` / JS error `(name, message)` thrown during `stage`
