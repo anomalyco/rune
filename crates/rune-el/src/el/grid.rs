@@ -124,7 +124,7 @@ impl std::fmt::Debug for GridCell {
 /// `rune-text::BrokenParagraph`.
 #[doc(hidden)]
 pub trait ErasedLaidRow: Any {
-    /// Heap bytes retained by the boxed row layout and its cached cell-layout vector.
+    /// Heap bytes retained by the boxed row layout and its cached cell-layout slice.
     fn retained_vec_bytes(&self) -> usize;
     fn as_any(&self) -> &dyn Any;
 }
@@ -791,5 +791,15 @@ impl DrawnRow {
             #[cfg(any(test, feature = "test-helpers"))]
             hits: std::cell::Cell::new(0),
         }
+    }
+
+    /// Returns this row's cleared `instances` and `pages` backing buffers for reuse across
+    /// invalidations.
+    #[inline]
+    #[doc(hidden)]
+    pub fn into_buffers(mut self) -> (Vec<crate::render::Instance>, Vec<(u16, u32)>) {
+        self.instances.clear();
+        self.pages.clear();
+        (self.instances, self.pages)
     }
 }

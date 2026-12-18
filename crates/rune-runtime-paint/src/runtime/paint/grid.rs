@@ -111,8 +111,13 @@ impl PaintStateGridExt for state::PaintState {
                 replay_drawn_row(d, dy, clip, glyph_count, text, instances);
                 continue;
             }
+            let (prev_instances, prev_pages) = row
+                .drawn
+                .borrow_mut()
+                .take()
+                .map_or_else(|| (Vec::new(), Vec::new()), DrawnRow::into_buffers);
             let (start, glyphs) = (instances.len(), *glyph_count);
-            let mut pages = Some(Vec::new());
+            let mut pages = Some(prev_pages);
             let laid = laid_row(text, s, row, cols * cw, flow);
             let laid_epoch = text.text_epoch();
             if !laid.cached {
@@ -213,7 +218,24 @@ impl PaintStateGridExt for state::PaintState {
             {
                 pages = None;
             }
-            *row.drawn.borrow_mut() = pages.map(|pages| DrawnRow::new(key(text.emit_key()), ry0, [clip[1], clip[3]], bounds.min_glyph_y1, bounds.max_glyph_y0, bounds.min_rel_y, bounds.max_rel_y, has_shape, has_radial, instances[start..].to_vec(), pages, *glyph_count - glyphs));
+            if let Some(pages) = pages {
+                let (cached_instances, cached_pages) =
+                    refill_drawn_buffers(prev_instances, &instances[start..], pages);
+                *row.drawn.borrow_mut() = Some(DrawnRow::new(
+                    key(text.emit_key()),
+                    ry0,
+                    [clip[1], clip[3]],
+                    bounds.min_glyph_y1,
+                    bounds.max_glyph_y0,
+                    bounds.min_rel_y,
+                    bounds.max_rel_y,
+                    has_shape,
+                    has_radial,
+                    cached_instances,
+                    cached_pages,
+                    *glyph_count - glyphs,
+                ));
+            }
         }
         if let (Some((col, row)), Some(caret_color)) = (g.caret, caret_color)
             && col < g.cols
@@ -257,7 +279,7 @@ pub(crate) fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f
             .and_then(|l| l.as_any().downcast_ref::<LaidRow>())
             .filter(|l| fits(l))
         {
-            return LaidRowRef { line: l.line.clone(), cells: l.cells.clone(), cached: true };
+            return LaidRowRef { line: l.line.clone(), cells: Rc::clone(&l.cells), cached: true };
         }
         *row.laid.borrow_mut() = None;
         // As commit lays a text node out: its direction from the element's flow (unless
@@ -268,20 +290,23 @@ pub(crate) fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f
         line_in.dir = dir;
         let line = text.layout_grid_spec(&line_in, s, row.line.wrap.then_some(width_pt * s), line_alignment(&row.line));
         let line_epoch = text.text_epoch();
-        let cell_dir = if row.byte_order { crate::el::TextDir::ByteOrder } else { crate::el::TextDir::Fixed(flow) };
-        let pretty = crate::text::pretty_wrap();
-        let cells: Vec<_> = row
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(idx, c)| {
-                let spans = row.cell_extra(idx).map_or(&[][..], |ex| ex.spans.as_slice());
-                let mut input = crate::text::TextInput::plain(c.content.as_str(), spans, c.style());
-                input.dir = cell_dir;
-                input.pretty = pretty;
-                text.layout_grid_spec(&input, s, None, crate::text::Alignment::Start)
-            })
-            .collect();
+        let cells: Rc<[Rc<crate::text::BrokenParagraph>]> = if row.cells.is_empty() {
+            empty_laid_cells()
+        } else {
+            let cell_dir = if row.byte_order { crate::el::TextDir::ByteOrder } else { crate::el::TextDir::Fixed(flow) };
+            let pretty = crate::text::pretty_wrap();
+            row.cells
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| {
+                    let spans = row.cell_extra(idx).map_or(&[][..], |ex| ex.spans.as_slice());
+                    let mut input = crate::text::TextInput::plain(c.content.as_str(), spans, c.style());
+                    input.dir = cell_dir;
+                    input.pretty = pretty;
+                    text.layout_grid_spec(&input, s, None, crate::text::Alignment::Start)
+                })
+                .collect()
+        };
         let cached = text.text_epoch() == line_epoch;
         if cached {
             *row.laid.borrow_mut() = Some(Box::new(LaidRow {
@@ -290,7 +315,7 @@ pub(crate) fn laid_row(text: &mut TextSystem, s: f32, row: &GridRow, width_pt: f
                 epoch: line_epoch,
                 flow,
                 line: line.clone(),
-                cells: cells.clone(),
+                cells: Rc::clone(&cells),
             }));
         }
         LaidRowRef { line, cells, cached }
@@ -640,6 +665,45 @@ fn replay_drawn_row(
     }
 }
 
+/// Minimum retained non-empty capacity for reused `DrawnRow` buffers (matching `Vec`'s
+/// `MIN_NON_ZERO_CAP` for 8 B `(u16, u32)` and 128 B `Instance` so steady 1–4 item rows avoid
+/// `shrink_to` / grow churn).
+const DRAWN_MIN_RETAINED_CAP: usize = 4;
+
+#[inline]
+fn trim_drawn_vec<T>(v: &mut Vec<T>, len: usize) {
+    debug_assert!(v.len() <= len);
+    if len == 0 {
+        if v.capacity() > 0 {
+            *v = Vec::new();
+        }
+    } else if v.capacity() > len.saturating_mul(2).max(DRAWN_MIN_RETAINED_CAP) {
+        v.shrink_to(len.max(DRAWN_MIN_RETAINED_CAP));
+    }
+}
+
+#[inline]
+fn refill_drawn_buffers(
+    mut instances: Vec<Instance>,
+    src: &[Instance],
+    mut pages: Vec<(u16, u32)>,
+) -> (Vec<Instance>, Vec<(u16, u32)>) {
+    instances.clear();
+    trim_drawn_vec(&mut instances, src.len());
+    instances.extend_from_slice(src);
+    let pages_len = pages.len();
+    trim_drawn_vec(&mut pages, pages_len);
+    (instances, pages)
+}
+
+#[inline]
+fn empty_laid_cells() -> Rc<[Rc<crate::text::BrokenParagraph>]> {
+    thread_local! {
+        static EMPTY: Rc<[Rc<crate::text::BrokenParagraph>]> = Rc::from([]);
+    }
+    EMPTY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from([]))
+}
+
 /// Cached shaped line and cells stored type-erased inside [`GridRow::laid`].
 #[doc(hidden)] pub struct LaidRow {
     #[doc(hidden)] pub scale: u32,
@@ -647,16 +711,20 @@ fn replay_drawn_row(
     #[doc(hidden)] pub epoch: u64,
     #[doc(hidden)] pub flow: crate::el::Flow,
     #[doc(hidden)] pub line: Rc<crate::text::BrokenParagraph>,
-    #[doc(hidden)] pub cells: Vec<Rc<crate::text::BrokenParagraph>>,
+    #[doc(hidden)] pub cells: Rc<[Rc<crate::text::BrokenParagraph>]>,
 }
 
 impl ErasedLaidRow for LaidRow {
     fn retained_vec_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(
+        // Empty rows share one thread-local `Rc<[_]>`, so only non-empty slices charge storage.
+        let cells_bytes = if self.cells.is_empty() {
+            0
+        } else {
             self.cells
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Rc<crate::text::BrokenParagraph>>()),
-        )
+                .len()
+                .saturating_mul(std::mem::size_of::<Rc<crate::text::BrokenParagraph>>())
+        };
+        std::mem::size_of::<Self>().saturating_add(cells_bytes)
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -667,6 +735,10 @@ impl ErasedLaidRow for LaidRow {
 /// A row's laid-out line and cells, for one paint.
 pub(crate) struct LaidRowRef {
     pub(crate) line: Rc<crate::text::BrokenParagraph>,
-    pub(crate) cells: Vec<Rc<crate::text::BrokenParagraph>>,
+    pub(crate) cells: Rc<[Rc<crate::text::BrokenParagraph>]>,
     pub(crate) cached: bool,
 }
+
+#[cfg(test)]
+#[path = "grid_tests.rs"]
+mod tests;
