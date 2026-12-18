@@ -404,6 +404,25 @@ impl TypedPage {
         #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
         action: crate::platform::android::memory::TrimMemoryAction,
     ) -> bool {
+        if self.state.core().is_none() {
+            return false;
+        }
+        let trim = match action {
+            crate::platform::android::memory::TrimMemoryAction::Soft => {
+                crate::compose::CacheTrim::Active
+            }
+            crate::platform::android::memory::TrimMemoryAction::Rest => {
+                crate::compose::CacheTrim::Rest { all: false }
+            }
+            crate::platform::android::memory::TrimMemoryAction::UiHidden => {
+                crate::compose::CacheTrim::Rest { all: true }
+            }
+            crate::platform::android::memory::TrimMemoryAction::Pressure => {
+                crate::compose::CacheTrim::MemoryWarning { all: true }
+            }
+        };
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+        let comp_dropped = self.state.trim_compositor_caches(trim);
         let Some(core) = self.state.core_mut() else {
             return false;
         };
@@ -416,6 +435,12 @@ impl TypedPage {
                     if let Some(renderer) = &mut self.renderer {
                         renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
                         renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+                        if comp_dropped
+                            && let Some(gpu) = gpu
+                            && !gpu.is_lost()
+                        {
+                            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
+                        }
                     }
                 }
                 crate::platform::android::memory::TrimMemoryAction::Rest
@@ -444,7 +469,7 @@ impl TypedPage {
                                 rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
                             }
                             renderer.trim_uploads();
-                        } else if released_damage
+                        } else if (released_damage || comp_dropped)
                             && let Some(gpu) = gpu
                             && !gpu.is_lost()
                         {

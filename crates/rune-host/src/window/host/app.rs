@@ -93,14 +93,19 @@ mod typed;
 /// returns whether the view became stale and needs a redraw. When the callback returns `false`,
 /// flushes pending `Tx::wake_after` / keyed wakes so they do not stall on a loop-only window.
 #[doc(hidden)] pub fn trim_unused_app(app: &mut dyn WindowApp) -> bool {
+    trim_unused_app_with_drop(app).0
+}
+
+pub(super) fn trim_unused_app_with_drop(app: &mut dyn WindowApp) -> (bool, bool) {
     let dirty_before = app.rt().needs_commit();
     app.rt_mut().trim_unused();
     let rt_dirty = !dirty_before && app.rt().needs_commit();
     let stale = app.run_on_active_trim() || rt_dirty;
+    let comp_dropped = app.trim_compositor_caches(crate::compose::CacheTrim::Active);
     if !stale {
         app.rt_mut().schedule_pending_wakes();
     }
-    stale
+    (stale, comp_dropped)
 }
 
 /// Runs the runtime and app half of [`crate::window::RestEffect::GiveBackUnused`] (`all == false`)
@@ -113,12 +118,22 @@ mod typed;
 /// trims the runtime first, runs `on_rest`, and sweeps any remaining atlas pages if `on_rest`
 /// dropped handles. Returns whether a still-visible window (`!all`) became stale and needs a redraw.
 #[doc(hidden)] pub fn give_back_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    give_back_app_with_drop(app, all, launcher).0
+}
+
+pub(super) fn give_back_app_with_drop(
+    app: &mut dyn WindowApp,
+    all: bool,
+    launcher: bool,
+) -> (bool, bool) {
+    let trim = crate::compose::CacheTrim::Rest { all };
     if !all {
         let stale = app.run_on_rest();
+        let comp_dropped = app.trim_compositor_caches(trim);
         let dirty_before = app.rt().needs_commit();
         app.rt_mut().rest();
         let rt_dirty = !dirty_before && app.rt().needs_commit();
-        return stale || rt_dirty;
+        return (stale || rt_dirty, comp_dropped);
     }
     let unseen_budgeted = !launcher && rune_image::gpu_budget_active();
     if !launcher {
@@ -132,8 +147,9 @@ mod typed;
         app.rt_mut().rest();
     }
     let _ = app.run_on_rest();
+    let comp_dropped = app.trim_compositor_caches(trim);
     app.rt_mut().sweep_images_after_on_rest(unseen_budgeted);
-    false
+    (false, comp_dropped)
 }
 
 /// Runs the runtime and app half of a desktop OS memory-pressure warning: for visible windows
@@ -142,18 +158,28 @@ mod typed;
 /// (`all == true`), drops unseen images and trims first, runs both hooks, and sweeps any remaining
 /// atlas pages. Returns whether a still-visible window (`!all`) became stale and needs a redraw.
 #[doc(hidden)] pub fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    memory_warning_app_with_drop(app, all, launcher).0
+}
+
+pub(super) fn memory_warning_app_with_drop(
+    app: &mut dyn WindowApp,
+    all: bool,
+    launcher: bool,
+) -> (bool, bool) {
     let critical =
         crate::platform::memory_pressure::current_level() == crate::platform::memory_pressure::MemoryPressure::Critical;
+    let trim = crate::compose::CacheTrim::MemoryWarning { all };
     if !all {
         let rest_stale = app.run_on_rest();
         let warn_stale = app.run_on_memory_warning();
+        let comp_dropped = app.trim_compositor_caches(trim);
         let dirty_before = app.rt().needs_commit();
         if rune_image::gpu_budget_active() {
             app.rt_mut().on_memory_pressure(critical, false);
         }
         app.rt_mut().rest();
         let rt_dirty = !dirty_before && app.rt().needs_commit();
-        return rest_stale || warn_stale || rt_dirty;
+        return (rest_stale || warn_stale || rt_dirty, comp_dropped);
     }
     let unseen_budgeted = !launcher && rune_image::gpu_budget_active();
     if rune_image::gpu_budget_active() {
@@ -171,8 +197,9 @@ mod typed;
     }
     let _ = app.run_on_rest();
     let _ = app.run_on_memory_warning();
+    let comp_dropped = app.trim_compositor_caches(trim);
     app.rt_mut().sweep_images_after_on_rest(unseen_budgeted);
-    false
+    (false, comp_dropped)
 }
 
 /// Everything the non-generic window host needs of its typed app state `S`.
@@ -239,6 +266,7 @@ mod typed;
     fn compositor_offscreen_wake(&mut self, gpu: Option<(&crate::render::Gpu, &mut crate::render::Renderer)>) -> Option<crate::compose::OffscreenUpdate>;
     fn compositor_offscreen_wake_finished(&mut self);
     fn release_compositor_gpu(&mut self);
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool;
     fn has_frame_drawn_hook(&self) -> bool;
     fn inspect_frame(&mut self);
     fn text_idle_owed(&self) -> bool;

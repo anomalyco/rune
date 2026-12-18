@@ -212,6 +212,19 @@ impl Retire<Weak<Gpu>> {
         now: Instant,
         detail: ResidencyDetail,
     ) -> Option<LayerSurfacePools> {
+        self.give_back_with_drop(gpu, renderer, rt, all, now, detail, false)
+    }
+
+    pub(crate) fn give_back_with_drop(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        all: bool,
+        now: Instant,
+        detail: ResidencyDetail,
+        extra_dropped: bool,
+    ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
         let before = (!all && !gpu.is_lost()).then(|| renderer.gpu_resource_usage_for(wid));
         // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
@@ -225,10 +238,11 @@ impl Retire<Weak<Gpu>> {
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
         let after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
-        let dropped_resources = before
-            .as_ref()
-            .zip(after.as_ref())
-            .is_some_and(|(b, a)| gpu_resources_dropped(b, a));
+        let dropped_resources = extra_dropped
+            || before
+                .as_ref()
+                .zip(after.as_ref())
+                .is_some_and(|(b, a)| gpu_resources_dropped(b, a));
         if all {
             // Poll once so completed submissions retire and hand back staging chunks before
             // trimming; what is still in flight retires on a later turn.
@@ -257,6 +271,17 @@ impl Retire<Weak<Gpu>> {
         rt: &mut RuntimeCore,
         detail: ResidencyDetail,
     ) -> Option<LayerSurfacePools> {
+        self.trim_unused_with_drop(gpu, renderer, rt, detail, false)
+    }
+
+    pub(crate) fn trim_unused_with_drop(
+        &mut self,
+        gpu: &Arc<Gpu>,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+        detail: ResidencyDetail,
+        extra_dropped: bool,
+    ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
         let watch_resource_drop = !gpu.is_lost()
             && crate::window::rest::should_poll_after_resource_drop(
@@ -274,9 +299,10 @@ impl Retire<Weak<Gpu>> {
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
         let after = renderer.gpu_resource_usage_for(wid);
-        let dropped_resources = before
-            .as_ref()
-            .is_some_and(|b| gpu_resources_dropped(b, &after));
+        let dropped_resources = extra_dropped
+            || before
+                .as_ref()
+                .is_some_and(|b| gpu_resources_dropped(b, &after));
         if !gpu.is_lost()
             && crate::window::rest::should_poll_after_resource_drop(
                 gpu.backend(),

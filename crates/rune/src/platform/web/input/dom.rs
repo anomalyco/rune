@@ -351,6 +351,7 @@ impl Running {
             rt.rest();
             rt.release_hidden();
         }
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all: true });
         if let Some(cpu) = self.draw.cpu_mut() {
             let outcome = cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches);
             if outcome.evicted_caches {

@@ -408,6 +408,7 @@ impl Running {
     fn trim_unused_covered(&mut self) {
         self.app.rt_mut().trim_unused();
         let stale = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         self.app.rt_mut().schedule_pending_wakes();
         let in_canvas_dirty = self.in_canvas.trim_unused_covered();
         if stale || in_canvas_dirty || self.app.rt().stale() || self.app.rt().needs_commit() {
@@ -420,6 +421,7 @@ impl Running {
     fn trim_unused(&mut self) -> bool {
         self.app.rt_mut().trim_unused();
         let mut needs_redraw = self.app.run_on_active_trim();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Active);
         if !needs_redraw {
             self.app.rt_mut().schedule_pending_wakes();
         } else {
@@ -469,6 +471,7 @@ impl Running {
         }
         self.app.rt_mut().rest();
         let stale = self.app.run_on_rest();
+        let _ = self.app.trim_compositor_caches(crate::compose::CacheTrim::Rest { all });
         let mut needs_redraw = !all && stale;
         if needs_redraw {
             self.frame_touch.mark_full();

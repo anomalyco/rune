@@ -99,6 +99,9 @@ use super::runtime_start::drain_runtime_updates_checked;
         }
     }
     fn release_compositor_gpu(&mut self);
+    fn trim_compositor_caches(&mut self, _trim: crate::compose::CacheTrim) -> bool {
+        false
+    }
     fn inspect_frame(&mut self);
     fn state_group(&self) -> Option<u64> {
         None
@@ -628,6 +631,10 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         if let Some(c) = self.compositor.as_mut() {
             c.release_gpu();
         }
+    }
+
+    fn trim_compositor_caches(&mut self, trim: crate::compose::CacheTrim) -> bool {
+        self.compositor.as_mut().is_some_and(|c| c.trim_caches(trim))
     }
 
     fn inspect_frame(&mut self) {

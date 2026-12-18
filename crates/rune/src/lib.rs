@@ -307,7 +307,7 @@ pub use clock::ClockChangeKind;
 pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 #[cfg(feature = "full-runtime")]
 pub use compose::{
-    Compositor, CpuFrame, CpuPaintFrame, EffectCompositor, EffectPainter, EffectRegistry,
+    CacheTrim, Compositor, CpuFrame, CpuPaintFrame, EffectCompositor, EffectPainter, EffectRegistry,
     EffectSlot, Frame, GpuHandle, OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint,
     StatelessCompositor,
 };

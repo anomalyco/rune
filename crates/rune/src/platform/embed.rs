@@ -592,6 +592,10 @@ impl<S: 'static> LayerHost<S> {
     /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS). Never acquires a swapchain
     /// drawable or blocks on the GPU.
     pub fn trim_memory(&mut self, all: bool) {
+        let comp_dropped = self
+            .compositor
+            .as_mut()
+            .is_some_and(|c| c.trim_caches(crate::compose::CacheTrim::Rest { all }));
         let rt = self.rt.core_mut();
         if all {
             rt.drop_images();
@@ -606,7 +610,7 @@ impl<S: 'static> LayerHost<S> {
             self.core.damage.reset();
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();
             self.core.renderer.trim_uploads();
-        } else if released_damage {
+        } else if released_damage || comp_dropped {
             rune_gpu::health::poll(&self.core.gpu.device, rune_gpu::PollType::Poll).ok();
         }
     }

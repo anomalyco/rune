@@ -23,6 +23,18 @@ pub use effect::{
 };
 #[doc(hidden)] pub use paint::{draw_default_ui, precheck_pose_arm_stream};
 
+/// Scope of a cache-trim notification delivered to [`Compositor::trim_caches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CacheTrim {
+    /// Periodic soft trim during sustained active drawing (or mild foreground pressure).
+    Active,
+    /// Idle rest (`all == false`) or unseen/hidden give-back (`all == true`).
+    Rest { all: bool },
+    /// Operating-system memory-pressure warning (`all == true` when unseen or releasing all caches).
+    MemoryWarning { all: bool },
+}
+
 /// Draws a frame in place of Rune's default.
 ///
 /// To paint custom content at `El::effect` slots, draw the frame with `Renderer::draw_with` and
@@ -117,6 +129,15 @@ pub trait Compositor<S: 'static>: 'static {
     /// to fail until those resources are dropped. The default does nothing so existing compositors
     /// keep building without changes.
     fn release_gpu(&mut self) {}
+
+    /// Trims cold compositor-owned caches (textures, buffers, offscreen targets) during periodic
+    /// active trims, idle/hidden rest, or OS memory warnings, even when no frame is rendered.
+    ///
+    /// Return `true` if GPU resources were dropped so the host can issue a single non-blocking
+    /// device poll to retire them promptly. Defaults to `false` (no-op).
+    fn trim_caches(&mut self, _trim: CacheTrim) -> bool {
+        false
+    }
 
     /// True while something the compositor draws moves on its own: the window keeps its display
     /// link running. False lets it go idle (no frames at rest) and rest: a due `wake_after`

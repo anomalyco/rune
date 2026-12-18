@@ -297,6 +297,32 @@ fn overlay_app_forwards_release_compositor_gpu() {
 }
 
 #[test]
+fn overlay_app_forwards_trim_compositor_caches() {
+    use std::sync::{Arc, Mutex};
+    use crate::compose::CacheTrim;
+
+    struct TrimComp(Arc<Mutex<Vec<CacheTrim>>>);
+    impl Compositor<()> for TrimComp {
+        fn render(&mut self, f: &mut Frame<'_, ()>) { f.draw_ui(); }
+        fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+            self.0.lock().unwrap().push(trim);
+            matches!(trim, CacheTrim::Rest { all: true })
+        }
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(120.0, 80.0) }
+    let app = AppSpec::new("overlay-trim-caches", (120.0, 80.0), || (), view);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let spec = OverlaySpec::new("overlay-trim-caches", app.size, view)
+        .options(Default::default())
+        .compositor(TrimComp(seen.clone()));
+    let (mut host, _) = OverlayHost::new(spec, (), &app, Default::default());
+    assert!(!host.app.trim_compositor_caches(CacheTrim::Active));
+    assert!(host.app.trim_compositor_caches(CacheTrim::Rest { all: true }));
+    assert_eq!(*seen.lock().unwrap(), vec![CacheTrim::Active, CacheTrim::Rest { all: true }]);
+}
+
+#[test]
 fn overlay_compositor_exposes_instance_and_adapter_when_gpu_is_attached() {
     use std::sync::{Arc, Mutex};
     use crate::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
