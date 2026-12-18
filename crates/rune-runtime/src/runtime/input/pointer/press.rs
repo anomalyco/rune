@@ -398,7 +398,7 @@ impl RuntimeCore {
             self.refresh_hover(x, y);
         }
         if let Some(threshold) = app_drag_threshold {
-            self.arm_app_drag(path.to_string(), (x, y), threshold);
+            self.arm_app_drag(path, (x, y), threshold);
         }
         if !touch {
             self.arm_mouse_long_press((x, y), now, activation);
@@ -597,11 +597,16 @@ impl RuntimeCore {
         let interval = self.double_click_interval;
         let Some(h) = self.pointer.press.held() else { return false };
         // Only clicks pair: a press that dragged or was held past the interval is neither half.
-        let first = (!input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
+        let first = if !input_capture && !h.hit.second() && h.inside() && !h.moved && now - h.down_at <= interval
             && h.button == crate::PointerButton::Primary
             && h.modified_press.is_none()
-            && self.live_index(&h.path).is_some_and(|i| self.tree.nodes[i].handlers.on_double_press.is_some()))
-            .then(|| capture::FirstClick { path: h.path.clone(), at: h.down_at, point: h.at, touch: h.touch });
+            && let Some(i) = self.live_index(&h.path)
+            && self.tree.nodes[i].handlers.on_double_press.is_some()
+        {
+            Some(capture::FirstClick { path: self.tree.nodes[i].path.clone(), at: h.down_at, point: h.at, touch: h.touch })
+        } else {
+            None
+        };
         let Some(held) = self.pointer.press.release(first) else { return false };
         self.sync_pressing_observer(false);
         let (inside, double) = (held.inside(), held.hit.second());

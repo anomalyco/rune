@@ -3,6 +3,7 @@
 //! ([`Held`]) and the press machine between down and up ([`Press`]).
 use crate::PointerButton;
 use crate::el::Drag;
+use crate::runtime::types::NodePath;
 
 /// Where a held press stands against its element: a browser's `:active` while it's inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +49,7 @@ impl Hit {
 /// The first click of a possible double press: the element, its down time, point and modality.
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub struct FirstClick {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub at: f64,
     #[doc(hidden)] pub point: (f32, f32),
     #[doc(hidden)] pub touch: bool,

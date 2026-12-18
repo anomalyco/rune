@@ -24,14 +24,14 @@ use super::*;
     Idle,
     /// Primary press landed on an `app_drag` source; waiting to cross `threshold`.
     Pending {
-        path: String,
+        path: types::NodePath,
         origin: (f32, f32),
         threshold: f32,
     },
     /// Threshold crossed; payload drag session `id` is published in the process-global slot.
     Dragging {
         id: AppDragId,
-        source_path: String,
+        source_path: types::NodePath,
         payload: DragPayload,
         source_window: AppDragWindowId,
     },
@@ -41,7 +41,7 @@ use super::*;
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum AppDragEvent {
     /// Primary press landed on an `app_drag` source at `origin`.
-    Arm { path: String, origin: (f32, f32), threshold: f32 },
+    Arm { path: types::NodePath, origin: (f32, f32), threshold: f32 },
     /// Pointer moved while armed.
     Move { at: (f32, f32) },
     /// Source element returned `Some(payload)` after crossing threshold.
@@ -64,13 +64,13 @@ use super::*;
 #[derive(Clone, Debug)]
 #[doc(hidden)] pub enum AppDragEffect {
     /// Ask the runtime to evaluate the source element's payload builder at `path`.
-    RequestStart { path: String },
+    RequestStart { path: types::NodePath },
     /// Drag session started: notify `on_payload_drag_start`.
-    NotifyStart { source_path: String, payload: DragPayload },
+    NotifyStart { source_path: types::NodePath, payload: DragPayload },
     /// Release arrived in this window while dragging: resolve drop locally.
-    ResolveLocalDrop { id: AppDragId, source_path: String, payload: DragPayload },
+    ResolveLocalDrop { id: AppDragId, source_path: types::NodePath, payload: DragPayload },
     /// Drag ended without a local drop (escaped, cancelled, or finished remotely).
-    Finish { id: AppDragId, source_path: String, outcome: PayloadDragOutcome },
+    Finish { id: AppDragId, source_path: types::NodePath, outcome: PayloadDragOutcome },
 }
 
 /// Pure transition function for an in-app payload drag owned by one window.
@@ -179,7 +179,7 @@ use super::*;
 /// Currently hovered in-app drop target in this window, with a fallback handler so `Leave` still
 /// fires if the target unmounts mid-drag.
 struct HoveredAppDrop {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: types::NodePath,
     #[doc(hidden)] pub id: AppDragId,
     #[doc(hidden)] pub payload: DragPayload,
     on_hover: Option<PayloadHoverFn>,
@@ -211,15 +211,15 @@ impl AppDragState {
 
     #[inline] #[doc(hidden)] pub fn is_idle(&self) -> bool { matches!(self.phase, AppDragPhase::Idle) }
     #[inline] #[doc(hidden)] pub fn is_pending(&self) -> bool { matches!(self.phase, AppDragPhase::Pending { .. }) }
-    #[inline] #[doc(hidden)] pub fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path), _ => None } }
+    #[inline] #[doc(hidden)] pub fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path.as_str()), _ => None } }
     #[inline] #[doc(hidden)] pub fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if global::is_global_id(*id)) }
     #[inline] #[doc(hidden)] pub fn has_hover(&self) -> bool { self.hovered.is_some() }
 
     #[doc(hidden)] pub fn rebind_path(&mut self, old: &str, next: &str) {
         if let AppDragPhase::Pending { path, .. } = &mut self.phase
-            && path == old
+            && path.as_str() == old
         {
-            *path = next.to_owned();
+            *path = types::NodePath::from(next);
         }
     }
 
@@ -291,7 +291,7 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.leave_after_release(false);
                     self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                        path: source_path,
+                        path: String::from(source_path),
                         outcome,
                     })));
                 }
@@ -417,7 +417,7 @@ impl RuntimeCore {
                 for effect in effects {
                     if let AppDragEffect::Finish { source_path, .. } = effect {
                         self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                            path: source_path,
+                            path: String::from(source_path),
                             outcome,
                         })));
                     }

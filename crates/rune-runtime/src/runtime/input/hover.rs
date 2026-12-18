@@ -96,7 +96,7 @@ impl RuntimeCore {
             }
         };
         let hover_top = hovers.then_some(top).flatten()
-            .filter(|&i| self.capture_allows_within(i, captured, self.pointer.hover_hit.as_deref() == Some(self.tree.nodes[i].path.as_str())));
+            .filter(|&i| self.capture_allows_within(i, captured, self.pointer.hover_hit.as_ref() == Some(&self.tree.nodes[i].path)));
         let hovered = hovers.then(|| self.hover_target(top, x, y)).flatten()
             .filter(|&i| self.capture_allows_hovered(i, captured));
         // What `within_next` and `decide_hold` read under the pointer's own position.
@@ -158,9 +158,9 @@ impl RuntimeCore {
 
     fn apply_hover_hit(&mut self, mut top: Option<usize>, held: bool) -> bool {
         if held { top = self.pointer.hover_hit.as_deref().and_then(|p| self.held_stays(p, top)); }
-        let next = top.map(|i| self.tree.nodes[i].path.as_str());
-        if next == self.pointer.hover_hit.as_deref() { return false; }
-        set_opt_path(&mut self.pointer.hover_hit, next);
+        let next = top.map(|i| &self.tree.nodes[i].path);
+        if next == self.pointer.hover_hit.as_ref() { return false; }
+        self.pointer.hover_hit = next.cloned();
         true
     }
 

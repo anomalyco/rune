@@ -485,7 +485,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn text_hover_held_stays(&self, i: usize, cur: &HoveredTextOffset) -> bool {
         if !self.hand_carries(i) { return true; }
         let Some((x, y)) = self.pointer.pos else { return false };
-        self.pointer.hover_hit.as_deref() == Some(cur.path.as_str())
+        self.pointer.hover_hit.as_ref() == Some(&cur.path)
             && self.node_glyph_offset_at(i, x, y) == Some(cur.offset)
     }
 

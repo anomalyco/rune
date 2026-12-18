@@ -451,3 +451,217 @@ fn snapshot_alignment_preserves_grab_offset_on_handoff() {
     img.align_snapshot_to_bounds(rect, handoff_bounds, handoff_press);
     assert_eq!(img.frame(handoff_bounds, handoff_press, (80.0, 40.0)), [200.0, 30.0, 80.0, 40.0]);
 }
+
+fn node_path_ptr<S>(rt: &Runtime<S>, key: &str) -> *const u8 {
+    rt.tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some(key))
+        .expect("node with key")
+        .path
+        .as_str()
+        .as_ptr()
+}
+
+#[test]
+fn hover_hit_pressing_observer_and_app_drag_share_node_path() {
+    use crate::runtime::input::action::Action;
+    use crate::runtime::input::capture::Press;
+    use crate::runtime::types::NodePath;
+
+    // 1. `AppDrag` state machine shares `NodePath` across Arm, Move, Started, and Escape.
+    let src = NodePath::from("root/card");
+    let src_ptr = src.as_str().as_ptr();
+    let mut phase = AppDragPhase::Idle;
+    let win = alloc_window_id();
+    let id = alloc_drag_id();
+    let payload = DragPayload::new(DocId(1));
+
+    assert!(
+        step_app_drag(
+            &mut phase,
+            AppDragEvent::Arm {
+                path: src,
+                origin: (10.0, 10.0),
+                threshold: 6.0
+            }
+        )
+        .into_iter()
+        .next()
+        .is_none()
+    );
+    assert!(
+        matches!(&phase, AppDragPhase::Pending { path, .. } if path.as_str().as_ptr() == src_ptr)
+    );
+    assert!(
+        step_app_drag(&mut phase, AppDragEvent::Move { at: (12.0, 10.0) })
+            .into_iter()
+            .next()
+            .is_none()
+    );
+    let move_eff: Vec<_> = step_app_drag(&mut phase, AppDragEvent::Move { at: (20.0, 10.0) })
+        .into_iter()
+        .collect();
+    assert!(matches!(
+        move_eff.as_slice(),
+        [AppDragEffect::RequestStart { path }] if path.as_str().as_ptr() == src_ptr
+    ));
+    assert!(
+        matches!(&phase, AppDragPhase::Pending { path, .. } if path.as_str().as_ptr() == src_ptr)
+    );
+    let start_eff: Vec<_> = step_app_drag(
+        &mut phase,
+        AppDragEvent::Started {
+            id,
+            payload,
+            source_window: win,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert!(matches!(
+        start_eff.as_slice(),
+        [AppDragEffect::NotifyStart { source_path, .. }] if source_path.as_str().as_ptr() == src_ptr
+    ));
+    assert!(matches!(
+        &phase,
+        AppDragPhase::Dragging { source_path, .. } if source_path.as_str().as_ptr() == src_ptr
+    ));
+    let end_eff: Vec<_> = step_app_drag(&mut phase, AppDragEvent::Escape)
+        .into_iter()
+        .collect();
+    assert!(matches!(
+        end_eff.as_slice(),
+        [AppDragEffect::Finish { source_path, outcome: PayloadDragOutcome::Escaped, .. }]
+            if source_path.as_str().as_ptr() == src_ptr
+    ));
+
+    // 2. `hover_hit`, `PressingObserver`, and `FirstClick` share `Node::path`.
+    #[derive(Default)]
+    struct HoverState {
+        presses: u32,
+        doubles: u32,
+        pressing: Vec<bool>,
+    }
+
+    fn hover_view(_: &HoverState, _: &mut Cx<HoverState>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                el().key("a")
+                    .absolute(10.0, 10.0)
+                    .size(80.0, 40.0)
+                    .on_press(|s: &mut HoverState| s.presses += 1)
+                    .on_double_press(|s: &mut HoverState| s.doubles += 1)
+                    .on_pressing_change(|s: &mut HoverState, p, _| s.pressing.push(p)),
+            )
+            .child(
+                el().key("b")
+                    .absolute(100.0, 10.0)
+                    .size(80.0, 40.0)
+                    .on_press(|s: &mut HoverState| s.presses += 1),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        HoverState::default(),
+        hover_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let a_ptr = node_path_ptr(&rt, "a");
+    let b_ptr = node_path_ptr(&rt, "b");
+    let (ax, ay) = rt.find("a").unwrap();
+    let (bx, by) = rt.find("b").unwrap();
+
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.pointer.hover_hit.as_ref().map(|p| p.as_str().as_ptr()),
+        Some(a_ptr)
+    );
+    rt.pointer_move(bx, by);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        rt.pointer.hover_hit.as_ref().map(|p| p.as_str().as_ptr()),
+        Some(b_ptr)
+    );
+    rt.pointer_leave();
+    rt.frame(3.0 / 60.0);
+    assert!(rt.pointer.hover_hit.is_none());
+    rt.pointer_move(ax, ay);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        rt.pointer.hover_hit.as_ref().map(|p| p.as_str().as_ptr()),
+        Some(a_ptr)
+    );
+
+    rt.pointer_down(ax, ay);
+    assert_eq!(
+        rt.pointer
+            .pressing_observer
+            .as_deref()
+            .map(|o| o.path.as_str().as_ptr()),
+        Some(a_ptr)
+    );
+    let down_ptr = rt.frame.queue.iter().find_map(|a| match a {
+        Action::PressingChange(p, true, _) => Some(p.as_str().as_ptr()),
+        _ => None,
+    });
+    assert_eq!(down_ptr, Some(a_ptr));
+    rt.frame(5.0 / 60.0);
+    assert_eq!(rt.state.pressing, [true]);
+
+    rt.pointer_up(ax, ay);
+    assert!(matches!(
+        &rt.pointer.press,
+        Press::Up { first: Some(f) } if f.path.as_str().as_ptr() == a_ptr
+    ));
+    let up_ptr = rt.frame.queue.iter().find_map(|a| match a {
+        Action::PressingChange(p, false, _) => Some(p.as_str().as_ptr()),
+        _ => None,
+    });
+    assert_eq!(up_ptr, Some(a_ptr));
+    rt.frame(6.0 / 60.0);
+    assert_eq!(rt.state.presses, 1);
+    assert_eq!(rt.state.doubles, 0);
+    assert_eq!(rt.state.pressing, [true, false]);
+
+    // 3. Live runtime `AppDragPhase` and `HoveredAppDrop` share `Node::path`.
+    let _g = Guard::acquire();
+    let mut drag_rt = Runtime::new(
+        DualApp::dual(),
+        dual_view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    drag_rt.frame(0.0);
+    let doc_ptr = node_path_ptr(&drag_rt, "doc");
+    let folder_ptr = node_path_ptr(&drag_rt, "folder");
+    drag_rt.pointer_down(25.0, 25.0);
+    assert!(matches!(
+        &drag_rt.pointer.app_drag.phase,
+        AppDragPhase::Pending { path, .. } if path.as_str().as_ptr() == doc_ptr
+    ));
+    drag_rt.pointer_move(120.0, 30.0);
+    assert!(matches!(
+        &drag_rt.pointer.app_drag.phase,
+        AppDragPhase::Dragging { source_path, .. } if source_path.as_str().as_ptr() == doc_ptr
+    ));
+    drag_rt.frame(1.0 / 60.0);
+    assert_eq!(
+        drag_rt
+            .pointer
+            .app_drag
+            .hovered
+            .as_ref()
+            .map(|h| h.path.as_str().as_ptr()),
+        Some(folder_ptr)
+    );
+    drag_rt.pointer_up(120.0, 30.0);
+    drag_rt.frame(2.0 / 60.0);
+    assert!(matches!(drag_rt.pointer.app_drag.phase, AppDragPhase::Idle));
+    assert!(drag_rt.pointer.app_drag.hovered.is_none());
+}

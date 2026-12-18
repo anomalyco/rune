@@ -1,5 +1,7 @@
 //! Pointer input for arming, moving, releasing, and cancelling an in-app drag.
 
+use crate::runtime::types::NodePath;
+
 use super::global::ActiveAppDrag;
 
 use super::{
@@ -9,7 +11,7 @@ use super::{
 
 impl RuntimeCore {
     /// Arms a pending in-app drag on primary press-down over an `app_drag` source element.
-    #[doc(hidden)] pub fn arm_app_drag(&mut self, path: String, origin: (f32, f32), threshold: f32) {
+    #[doc(hidden)] pub fn arm_app_drag(&mut self, path: NodePath, origin: (f32, f32), threshold: f32) {
         let armed_rect = self.live_index(&path).and_then(|i| self.source_drag_rect(i));
         self.pointer.app_drag.preview.note_armed_rect(armed_rect);
         let effects = step_app_drag(
@@ -20,7 +22,7 @@ impl RuntimeCore {
             if let AppDragEffect::Finish { id, source_path, outcome } = effect {
                 super::global::clear_global_if_owner(self.pointer.app_drag.window_id, id);
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                    path: source_path,
+                    path: String::from(source_path),
                     outcome,
                 })));
             }
@@ -79,7 +81,7 @@ impl RuntimeCore {
         for effect in effects {
             if let AppDragEffect::NotifyStart { source_path, payload } = effect {
                 self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::Start {
-                    path: source_path,
+                    path: String::from(source_path),
                     payload,
                 })));
             }
@@ -150,7 +152,7 @@ impl RuntimeCore {
                             outside,
                             screen,
                             source_window: self.pointer.app_drag.window_id,
-                            source_path,
+                            source_path: String::from(source_path),
                         })));
                     }
                 }
@@ -195,7 +197,7 @@ impl RuntimeCore {
             for effect in effects {
                 if let AppDragEffect::Finish { id: _, source_path, outcome } = effect {
                     self.frame.queue.push(Action::AppDrag(Box::new(AppDragAction::End {
-                        path: source_path,
+                        path: String::from(source_path),
                         outcome,
                     })));
                 }

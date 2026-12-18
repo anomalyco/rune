@@ -102,7 +102,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingObserver {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub activation: Option<crate::PressActivation>,
     #[doc(hidden)] pub delivered: bool,
@@ -112,7 +112,7 @@ impl GestureOwners {
 #[derive(Clone)]
 #[doc(hidden)] pub struct PressingGone {
     #[doc(hidden)] pub id: u64,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub handler: crate::el::WindowFocusFn,
     #[doc(hidden)] pub delivered: bool,
 }
@@ -200,7 +200,7 @@ impl GestureOwners {
     /// `flush_cancel_pointer`, consumed when pruning the detached pending action batch.
     #[doc(hidden)] pub cancelled_gesture_owners: Option<Box<GestureOwners>>,
     /// Path of the topmost live hover hit (`top_hover_hit`), held across `HoverHold`.
-    #[doc(hidden)] pub hover_hit: Option<String>,
+    #[doc(hidden)] pub hover_hit: Option<NodePath>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
     #[doc(hidden)] pub hover_dirty: bool,
     /// Inputs observed at the last completed `update_interaction` pass.
@@ -633,7 +633,7 @@ impl PointerState {
             let rebound_obs = if let Some(obs) = self.pressing_observer.as_deref_mut()
                 && obs.path == old
             {
-                obs.path = next.to_owned();
+                obs.path = NodePath::from(next);
                 Some(obs.id)
             } else {
                 None
