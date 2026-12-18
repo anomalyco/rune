@@ -549,6 +549,7 @@ fn consts0() {
     check_val!(Win32::UI::Input::KeyboardAndMouse::MOD_WIN);
     check_val!(Win32::UI::Input::KeyboardAndMouse::TME_LEAVE);
     check_val!(Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT);
+    check_val!(Win32::UI::Input::KeyboardAndMouse::VK_0);
     check_val!(Win32::UI::Input::KeyboardAndMouse::VK_2);
     check_val!(Win32::UI::Input::KeyboardAndMouse::VK_A);
     check_val!(Win32::UI::Input::KeyboardAndMouse::VK_ABNT_C2);

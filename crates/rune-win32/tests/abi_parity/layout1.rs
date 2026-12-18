@@ -127,6 +127,9 @@ fn layout1() {
     check_layout!(Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
     check_offsets!(Win32::UI::WindowsAndMessaging::CREATESTRUCTW => lpCreateParams, hInstance, hMenu, hwndParent, cy, cx, y, x, style, lpszName, lpszClass, dwExStyle);
     check_default::<rune_win32::Win32::UI::WindowsAndMessaging::CREATESTRUCTW>();
+    check_layout!(Win32::UI::WindowsAndMessaging::CWPSTRUCT);
+    check_offsets!(Win32::UI::WindowsAndMessaging::CWPSTRUCT => lParam, wParam, message, hwnd);
+    check_default::<rune_win32::Win32::UI::WindowsAndMessaging::CWPSTRUCT>();
     check_layout!(Win32::UI::WindowsAndMessaging::FLASHWINFO);
     check_offsets!(Win32::UI::WindowsAndMessaging::FLASHWINFO => cbSize, hwnd, dwFlags, uCount, dwTimeout);
     check_default::<rune_win32::Win32::UI::WindowsAndMessaging::FLASHWINFO>();

@@ -129,6 +129,7 @@ fn consts1() {
     check_val!(Win32::UI::WindowsAndMessaging::WA_INACTIVE);
     check_val!(Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE);
     check_val!(Win32::UI::WindowsAndMessaging::WDA_NONE);
+    check_val!(Win32::UI::WindowsAndMessaging::WH_CALLWNDPROC);
     check_val!(Win32::UI::WindowsAndMessaging::WH_CBT);
     check_val!(Win32::UI::WindowsAndMessaging::WH_KEYBOARD_LL);
     check_val!(Win32::UI::WindowsAndMessaging::WH_MOUSE_LL);
@@ -137,6 +138,7 @@ fn consts1() {
     check_val!(Win32::UI::WindowsAndMessaging::WM_ACTIVATE);
     check_val!(Win32::UI::WindowsAndMessaging::WM_ACTIVATEAPP);
     check_val!(Win32::UI::WindowsAndMessaging::WM_APP);
+    check_val!(Win32::UI::WindowsAndMessaging::WM_APPCOMMAND);
     check_val!(Win32::UI::WindowsAndMessaging::WM_CANCELMODE);
     check_val!(Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED);
     check_val!(Win32::UI::WindowsAndMessaging::WM_CHAR);
@@ -279,6 +281,8 @@ fn consts1() {
     check_val!(Win32::UI::WindowsAndMessaging::WS_THICKFRAME);
     check_val!(Win32::UI::WindowsAndMessaging::WS_VISIBLE);
     check_val!(Win32::UI::WindowsAndMessaging::WVR_VALIDRECTS);
+    check_val!(Win32::UI::WindowsAndMessaging::XBUTTON1);
+    check_val!(Win32::UI::WindowsAndMessaging::XBUTTON2);
     check_val!(Win32::Foundation::DV_E_FORMATETC);
     check_val!(Win32::Foundation::ERROR_CANCELLED);
     check_val!(Win32::System::Com::APTTYPE_MTA);

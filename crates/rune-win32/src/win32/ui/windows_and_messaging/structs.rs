@@ -26,6 +26,21 @@ impl Default for CREATESTRUCTW {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct CWPSTRUCT {
+    pub lParam: crate::Win32::Foundation::LPARAM,
+    pub wParam: crate::Win32::Foundation::WPARAM,
+    pub message: u32,
+    pub hwnd: crate::Win32::Foundation::HWND,
+}
+
+impl Default for CWPSTRUCT {
+    fn default() -> Self {
+        unsafe { ::core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct FLASHWINFO {
     pub cbSize: u32,
     pub hwnd: crate::Win32::Foundation::HWND,
