@@ -325,6 +325,10 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(container_tag("region"), Some("section"));
     assert_eq!(container_tag("complementary"), Some("aside"));
     assert_eq!(container_tag("list"), Some("ul"));
+    assert_eq!(container_tag("sidebar-list"), Some("ul"));
+    assert_eq!(container_aria("sidebar-list"), None);
+    assert_eq!(container_tag("blockquote"), Some("blockquote"));
+    assert_eq!(container_aria("blockquote"), None);
     assert_eq!(container_tag("listitem"), Some("li"));
     assert_eq!(container_tag("description-list"), Some("dl"));
     assert_eq!(container_aria("description-list"), None);
@@ -361,8 +365,21 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(focus_role(Role::Log), "log");
     assert_eq!(container_aria("table"), Some("table"));
     for role in [
-        "menu", "menubar", "tree", "treegrid", "tabpanel", "toolbar", "grid", "gridcell",
-        "rowgroup", "form", "search",
+        "menu",
+        "menubar",
+        "tree",
+        "treegrid",
+        "tabpanel",
+        "toolbar",
+        "grid",
+        "gridcell",
+        "rowgroup",
+        "form",
+        "search",
+        "note",
+        "code",
+        "separator",
+        "document",
     ] {
         assert_eq!(
             container_tag(role),

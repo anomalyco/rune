@@ -15803,3 +15803,71 @@ test('applyA11yItem mirrors and clears aria-selected, aria-checked, and aria-pre
         bridge.destroy(h);
     }
 });
+test('syncA11y renders semantic container roles with expected tags, roles, and non-void nesting', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/doc', r: [0, 0, 320, 400], g: 'div', o: 'document' },
+            { k: 'group', p: '#0/code', a: 0, r: [0, 0, 300, 40], g: 'div', o: 'code' },
+            { k: 'text', p: '#0/code-line', a: 1, r: [0, 0, 300, 20], t: 'let x = 1;' },
+            { k: 'text', p: '#0/code-leaf', a: 0, r: [0, 44, 120, 20], o: 'code', t: 'fn()' },
+            { k: 'group', p: '#0/quote', a: 0, r: [0, 70, 300, 30], g: 'blockquote' },
+            { k: 'text', p: '#0/quote-line', a: 4, r: [0, 70, 300, 20], t: 'Quoted' },
+            { k: 'group', p: '#0/sep', a: 0, r: [0, 108, 300, 1], g: 'div', o: 'separator', t: 'Break', or: 'horizontal' },
+            { k: 'text', p: '#0/sep-child', a: 6, r: [0, 108, 40, 1], t: '' },
+            { k: 'group', p: '#0/note', a: 0, r: [0, 120, 300, 24], g: 'div', o: 'note', t: 'Heads up' },
+            { k: 'group', p: '#0/list', a: 0, r: [0, 150, 200, 40], g: 'ul', t: 'Sections' },
+            { k: 'group', p: '#0/item', a: 9, r: [0, 150, 200, 20], g: 'li' },
+        ]));
+
+        const docEl = h.a11yNodes.get('div:#0/doc');
+        const codeEl = h.a11yNodes.get('div:#0/code');
+        const codeLine = h.a11yNodes.get('p:#0/code-line');
+        const codeLeaf = h.a11yNodes.get('p:#0/code-leaf');
+        const quoteEl = h.a11yNodes.get('blockquote:#0/quote');
+        const quoteLine = h.a11yNodes.get('p:#0/quote-line');
+        const sepEl = h.a11yNodes.get('div:#0/sep');
+        const sepChild = h.a11yNodes.get('p:#0/sep-child');
+        const noteEl = h.a11yNodes.get('div:#0/note');
+        const listEl = h.a11yNodes.get('ul:#0/list');
+        const itemEl = h.a11yNodes.get('li:#0/item');
+
+        assert.equal(docEl.tagName, 'DIV');
+        assert.equal(docEl.getAttribute('role'), 'document');
+        assert.equal(codeEl.tagName, 'DIV');
+        assert.equal(codeEl.getAttribute('role'), 'code');
+        assert.equal(codeLine.parentElement, codeEl);
+        assert.equal(codeLeaf.tagName, 'P');
+        assert.equal(codeLeaf.getAttribute('role'), 'code');
+        assert.equal(quoteEl.tagName, 'BLOCKQUOTE');
+        assert.equal(quoteEl.getAttribute('role'), null);
+        assert.equal(quoteLine.parentElement, quoteEl);
+        assert.equal(sepEl.tagName, 'DIV');
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-label'), 'Break');
+        assert.equal(sepEl.getAttribute('aria-orientation'), 'horizontal');
+        assert.equal(sepChild.parentElement, sepEl);
+        assert.equal(noteEl.tagName, 'DIV');
+        assert.equal(noteEl.getAttribute('role'), 'note');
+        assert.equal(noteEl.getAttribute('aria-label'), 'Heads up');
+        assert.equal(listEl.tagName, 'UL');
+        assert.equal(listEl.getAttribute('role'), null);
+        assert.equal(listEl.getAttribute('aria-label'), 'Sections');
+        assert.equal(itemEl.parentElement, listEl);
+
+        // Incremental patch clears orientation on separator and updates quote child text cleanly.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/sep', r: [0, 108, 300, 1], g: 'div', o: 'separator' },
+                { k: 'text', p: '#0/quote-line', r: [0, 70, 300, 20], t: 'Updated' },
+            ],
+        }));
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-orientation'), null);
+        assert.equal(sepEl.getAttribute('aria-label'), null);
+        assert.equal(quoteLine.textContent, 'Updated');
+    } finally {
+        bridge.destroy(h);
+    }
+});

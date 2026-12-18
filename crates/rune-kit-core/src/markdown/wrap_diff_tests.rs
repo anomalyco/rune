@@ -89,7 +89,7 @@ fn wrap_anywhere_wraps_long_tokens_in_paragraphs_headings_code_diffs_and_tables(
         assert!(roles.contains(&expected), "element tree missing role {expected:?}: {roles:?}");
     }
     let a11y = on.a11y_json();
-    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"table\"", "\"cell\""] {
+    for expected in ["\"heading\"", "\"ul\"", "\"li\"", "\"blockquote\"", "\"code\"", "\"table\"", "\"cell\""] {
         assert!(a11y.contains(expected), "web a11y mirror missing {expected}: {a11y}");
     }
 }
