@@ -216,7 +216,7 @@ pub(super) fn layer(
                 }
             }
         }
-        cuts.sort_unstable();
+        rune_core::sort::sort_u32(cuts);
         cuts.dedup();
         let mut out: Vec<Span> = Vec::new();
         let (mut si, mut wi) = (0usize, 0usize);

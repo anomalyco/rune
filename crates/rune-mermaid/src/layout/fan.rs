@@ -41,11 +41,12 @@ pub(super) fn spread(group: &[FanEnd], c: f32, reach: f32) -> Vec<f32> {
     for r in &runs {
         let mid = group[r.clone()].iter().map(|e| e.2).sum::<f32>() / r.len() as f32;
         let slope = |e: &FanEnd| (e.3[0] - mid) / e.3[1];
-        order[r.clone()].sort_unstable_by(|&a, &b| {
+        crate::sort::small_sort_unstable_by(&mut order[r.clone()], |&a, &b| {
             slope(&group[a])
                 .total_cmp(&slope(&group[b]))
                 .then(group[a].2.total_cmp(&group[b].2))
                 .then(group[a].4.cmp(&group[b].4))
+                .is_lt()
         });
         for (n, k) in r.clone().enumerate() {
             xs[k] = mid + (n as f32 - (r.len() - 1) as f32 / 2.0) * PORT_GAP;

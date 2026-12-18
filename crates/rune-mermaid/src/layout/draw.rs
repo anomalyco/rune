@@ -321,10 +321,11 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     };
     let mut title_boxes = Vec::with_capacity(clusters.len());
     let mut order: Vec<usize> = (0..clusters.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
+    crate::sort::small_sort_unstable_by(&mut order, |&a, &b| {
         depth_of(Some(a))
             .cmp(&depth_of(Some(b)))
             .then_with(|| a.cmp(&b))
+            .is_lt()
     });
     for i in order {
         let b = placed.clusters[i];
@@ -382,7 +383,7 @@ fn crossings(paths: &[Vec<[f32; 2]>], y: f32, x0: f32, x1: f32) -> Vec<f32> {
         .map(|w| w[0][0] + (w[1][0] - w[0][0]) * (y - w[0][1]) / (w[1][1] - w[0][1]))
         .filter(|x| (x0..=x1).contains(x))
         .collect();
-    xs.sort_unstable_by(f32::total_cmp);
+    crate::sort::small_sort_unstable_by(&mut xs, |a, b| a.total_cmp(b).is_lt());
     xs
 }
 

@@ -225,7 +225,7 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
     {
         return;
     }
-    free.sort_unstable_by_key(|c| c.buffer.size());
+    rune_core::sort::small_sort_unstable_by(free, |a, b| a.buffer.size() < b.buffer.size());
     let mut kept_bytes = 0u64;
     let mut keep_len = 0usize;
     for c in &*free {
@@ -251,7 +251,7 @@ pub(crate) fn trim_active_free(
     keep_chunk_max: u64,
     retired: &mut Vec<Chunk>,
 ) {
-    free.sort_unstable_by_key(|c| c.buffer.size());
+    rune_core::sort::small_sort_unstable_by(free, |a, b| a.buffer.size() < b.buffer.size());
     let mut active_order: Vec<(u64, usize)> = Vec::with_capacity(active.len());
     for (i, c) in active.iter_mut().enumerate() {
         let size = c.buffer.size();
@@ -264,7 +264,7 @@ pub(crate) fn trim_active_free(
             c.recyclable = false;
         }
     }
-    active_order.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut active_order, |a, b| a < b);
 
     let (mut fi, mut ai) = (0usize, 0usize);
     let (mut kept_chunks, mut kept_bytes) = (0usize, 0u64);

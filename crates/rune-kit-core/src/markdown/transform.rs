@@ -183,13 +183,7 @@ fn apply_edits(raw: &str, mut edits: Vec<InputEdit>) -> Transformed {
     }
     if !edits.is_sorted_by_key(|e| e.range.start) {
         let mut order: Vec<usize> = (0..edits.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            edits[a]
-                .range
-                .start
-                .cmp(&edits[b].range.start)
-                .then_with(|| a.cmp(&b))
-        });
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (edits[a].range.start, a) < (edits[b].range.start, b));
         for start in 0..order.len() {
             let mut cur = start;
             while order[cur] != start {

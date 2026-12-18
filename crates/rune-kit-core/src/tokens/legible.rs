@@ -107,7 +107,7 @@ pub fn legible_on_all(fg: Color, fills: &[Color], min: f32) -> Color {
     let resolved: Vec<Color> = fills.iter().map(|&fill| opaque_over(fill, base)).collect();
     let start = opaque_over(fg, base);
     let mut lum: Vec<f64> = resolved.iter().map(|&fill| clamped_luminance(fill)).collect();
-    lum.sort_unstable_by(f64::total_cmp);
+    rune_core::sort::small_sort_unstable_by(&mut lum, |a, b| a.total_cmp(b).is_lt());
     let goal = (f64::from(min) * GOAL_HEADROOM).min(MAX_WCAG_CONTRAST * GOAL_HEADROOM);
     let (reach, tight) = if !has_window(&lum, goal) {
         (highest_reach(&lum, goal), true)

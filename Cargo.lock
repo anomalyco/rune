@@ -1814,6 +1814,7 @@ dependencies = [
  "js-sys",
  "procwatch",
  "rune",
+ "rune-core",
  "rune-deflate",
  "rune-font",
  "rune-headless",
@@ -1919,6 +1920,7 @@ dependencies = [
  "js-sys",
  "procwatch",
  "rune",
+ "rune-core",
  "wasm-bindgen",
  "web-sys",
 ]
@@ -2211,6 +2213,7 @@ version = "0.0.1"
 name = "rune-staging"
 version = "0.0.1"
 dependencies = [
+ "rune-core",
  "rune-gpu",
 ]
 

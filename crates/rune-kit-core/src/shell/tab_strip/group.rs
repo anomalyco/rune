@@ -472,15 +472,16 @@ pub(super) fn build_ghost(
     )
 }
 
-/// Sorts `slice` stably by `key` without instantiating `driftsort`: already-sorted slices exit
-/// with zero allocation; unsorted slices sort original indices via `sort_unstable_by` with an
-/// index tie-breaker and apply the resulting permutation in place.
+/// Sorts `slice` stably by `key` without instantiating `driftsort` or `ipnsort`: already-sorted
+/// slices exit with zero allocation; unsorted slices sort original indices via
+/// [`rune_core::sort::small_sort_unstable_by`] with an index tie-breaker and apply the resulting
+/// permutation in place.
 pub(super) fn stable_sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     if slice.is_sorted_by_key(&mut key) {
         return;
     }
     let mut order: Vec<usize> = (0..slice.len()).collect();
-    order.sort_unstable_by(|&a, &b| key(&slice[a]).cmp(&key(&slice[b])).then_with(|| a.cmp(&b)));
+    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| key(&slice[a]).cmp(&key(&slice[b])).then_with(|| a.cmp(&b)).is_lt());
     for start in 0..order.len() {
         let mut cur = start;
         while order[cur] != start {

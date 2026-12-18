@@ -7,7 +7,6 @@
 mod controls;
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
 use std::ops::Range;
 
 pub use self::controls::{FOLD_LANE_WIDTH, FoldLabel};
@@ -157,7 +156,7 @@ impl FoldMap {
             .map(|&r| FoldRange { end_line: r.end_line.min(max_line), ..r })
             .filter(|r| r.end_line > r.start_line)
             .collect();
-        ranges.sort_unstable_by_key(|r| (r.start_line, Reverse(r.end_line), Reverse(r.collapsed)));
+        rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| (a.start_line, b.end_line, b.collapsed) < (b.start_line, a.end_line, a.collapsed));
         ranges.dedup_by_key(|r| r.start_line);
 
         let mut map = Self { line_count, ranges, hidden: Vec::new(), hidden_total: 0 };
@@ -544,7 +543,7 @@ impl FoldByteMap {
         if normalized.is_empty() {
             return Self::empty(source_len);
         }
-        normalized.sort_unstable_by_key(|r| (r.start, r.end));
+        rune_core::sort::small_sort_unstable_by(&mut normalized, |a, b| (a.start, a.end) < (b.start, b.end));
         let mut spans: Vec<FoldByteSpan> = Vec::with_capacity(normalized.len());
         let mut hidden_after = 0usize;
         for r in normalized {

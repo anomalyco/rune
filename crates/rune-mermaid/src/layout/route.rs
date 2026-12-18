@@ -207,7 +207,7 @@ impl<'a> Ctx<'a> {
                 ends.push((from, sides[i][0], natural[i][0], departure(anchors, true), i, 0));
                 ends.push((to, sides[i][1], natural[i][1], departure(anchors, false), i, 1));
             }
-            ends.sort_unstable_by(|p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)));
+            crate::sort::small_sort_unstable_by(&mut ends, |p, q| (p.0, p.1).cmp(&(q.0, q.1)).then(p.2.total_cmp(&q.2)).is_lt());
             let mut changed = false;
             for group in ends.chunk_by(|p, q| (p.0, p.1) == (q.0, q.1)) {
                 let (c, reach) = (self.centers[group[0].0][0], self.fan_reach(group[0].0));
@@ -351,7 +351,7 @@ impl<'a> Ctx<'a> {
             }
         });
         if nodes.len() > 1 {
-            nodes.sort_unstable();
+            crate::sort::sort_usize(&mut nodes);
             nodes.dedup();
         }
         let mut boxes: Vec<[f32; 4]> = Vec::new();
@@ -532,7 +532,7 @@ impl<'a> Ctx<'a> {
                 *slot = c - span + 2.0 * span * k as f32 / 8.0;
             }
             xs[9] = aim.clamp(c - span, c + span);
-            xs.sort_unstable_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()).then_with(|| a.total_cmp(b)));
+            crate::sort::small_sort_unstable_by(&mut xs, |a, b| (a - aim).abs().total_cmp(&(b - aim).abs()).then_with(|| a.total_cmp(b)).is_lt());
             slotted.into_iter().chain(xs).map(|x| self.port_within(v, x, s)).find(|&p| self.clear(i, p, toward, ends))
         };
         if let Some(a) = near(from, out[1], s0, slot[0]) {

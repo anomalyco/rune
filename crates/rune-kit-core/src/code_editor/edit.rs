@@ -182,7 +182,7 @@ pub(super) fn sorted_snapped_carets_checked(edit: &TextEdit) -> (Vec<SnappedCare
             SnappedCaret { primary: idx == 0, start, end, forward: c.focus >= c.anchor }
         })
         .collect();
-    entries.sort_unstable_by_key(|e| (e.start, e.end, !e.primary));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| (a.start, a.end, !a.primary) < (b.start, b.end, !b.primary));
     let mut merged: Vec<SnappedCaret> = Vec::with_capacity(entries.len());
     for cur in entries {
         if let Some(prev) = merged.last_mut()

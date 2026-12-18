@@ -98,9 +98,7 @@ pub(super) fn resolve_spans(
                 });
                 if !raw.is_sorted_by_key(|s| s.start) {
                     let mut order: Vec<usize> = (0..raw.len()).collect();
-                    order.sort_unstable_by(|&a, &b| {
-                        raw[a].start.cmp(&raw[b].start).then_with(|| a.cmp(&b))
-                    });
+                    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (raw[a].start, a) < (raw[b].start, b));
                     for start in 0..order.len() {
                         let mut cur = start;
                         while order[cur] != start {

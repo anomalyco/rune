@@ -167,6 +167,8 @@ use parser::{Diagram, parse, parse_with, try_parse_with};
 use parser::{Parsed, cleaned, guarded};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) use rune_core::sort;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use sheet::{
     EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,
     parse_edge_style_props, parse_px, parse_style_props,

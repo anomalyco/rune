@@ -44,7 +44,7 @@ impl CodeSpans {
             .filter_map(|&(a, b, st)| (st == Style::Code).then_some((a as usize, b as usize)))
             .collect();
         if !ranges.is_sorted_by_key(|&(a, b)| (a, b)) {
-            ranges.sort_unstable();
+            rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a < b);
         }
         Self(ranges)
     }

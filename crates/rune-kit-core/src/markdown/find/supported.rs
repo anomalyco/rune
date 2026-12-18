@@ -88,7 +88,7 @@ impl SupportedMemo {
             return;
         }
         let mut order: Vec<(u64, usize)> = self.map.values().map(|s| (s.used, s.bytes)).collect();
-        order.sort_unstable_by_key(|&(u, _)| u);
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.0 < b.0);
         let mut rem = self.bytes;
         let mut cutoff = 0u64;
         for (u, b) in order {

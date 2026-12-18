@@ -322,7 +322,7 @@ fn collect_ripple_diffs(
             is_ripple: true,
         });
     }
-    diffs.sort_unstable_by(|a, b| a.before_start.cmp(&b.before_start).then_with(|| a.clip_id.cmp(&b.clip_id)));
+    rune_core::sort::small_sort_unstable_by(&mut diffs, |a, b| a.before_start.cmp(&b.before_start).then_with(|| a.clip_id.cmp(&b.clip_id)).is_lt());
     diffs
 }
 
@@ -330,7 +330,7 @@ fn check_track_intervals(
     intervals: &mut [(Frame, Frame, usize, &ClipId)],
     primary_clip_id: &ClipId,
 ) -> Option<TimelineRejectReason> {
-    intervals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    rune_core::sort::small_sort_unstable_by(intervals, |a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)).is_lt());
     for pair in intervals.windows(2) {
         let (_, prev_end, _, prev_id) = pair[0];
         let (next_start, _, _, next_id) = pair[1];

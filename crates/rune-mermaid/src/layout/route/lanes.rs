@@ -42,7 +42,7 @@ impl Ctx<'_> {
         }
 
         let mut lanes: Vec<(usize, f32)> = path[1..path.len() - 1].iter().enumerate().map(|(ord, p)| (ord, p[0])).collect();
-        lanes.sort_unstable_by(|x, y| ((x.1 - a[0]).abs() + (x.1 - b[0]).abs()).total_cmp(&((y.1 - a[0]).abs() + (y.1 - b[0]).abs())).then_with(|| x.0.cmp(&y.0)));
+        crate::sort::small_sort_unstable_by(&mut lanes, |x, y| ((x.1 - a[0]).abs() + (x.1 - b[0]).abs()).total_cmp(&((y.1 - a[0]).abs() + (y.1 - b[0]).abs())).then_with(|| x.0.cmp(&y.0)).is_lt());
         lanes.dedup_by(|x, y| (x.1 - y.1).abs() < 1.0);
         for (_, x) in lanes {
             if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
@@ -106,7 +106,7 @@ impl Ctx<'_> {
         }
         let cost = |&(_, a, b): &(usize, f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
         let best = |mut pairs: Vec<(usize, f32, f32)>| {
-            pairs.sort_unstable_by(|p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)));
+            crate::sort::small_sort_unstable_by(&mut pairs, |p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.cmp(&q.0)).is_lt());
             pairs.dedup_by(|p, q| (p.1 - q.1).abs() < 0.5 && (p.2 - q.2).abs() < 0.5);
             pairs.into_iter().take(TRIES).find_map(|(_, x0, x1)| {
                 let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));
