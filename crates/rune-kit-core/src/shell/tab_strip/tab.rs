@@ -170,7 +170,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     // What the pointer lays over the slot's ground where the tab has no overlay of its own.
     let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
     let look = SlotLook { status, active: at.active, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
-    if let Some(slot) = status_slot(look, st, bind, &id, k) {
+    if let Some(slot) = status_slot(look, item.close_label, st, bind, &id, k) {
         pill = pill.child(slot);
     }
     if let Some(accent) = at.group_accent {
