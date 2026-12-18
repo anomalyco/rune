@@ -9,10 +9,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::edit::ImeText;
-use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines};
+use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp};
+use crate::runtime::selection::field_lines_lazy::FocusedFieldLinesOrLazy;
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
 
 use super::doc::{DocKind, TextDoc};
+use super::geometry::{self, SelectionRect};
+use super::lazy_lines::LazyFieldLines;
 use super::traits::TextTraits;
 
 /// Globally unique session identifier across all `RuneView` instances and focus transitions.
@@ -41,8 +44,9 @@ pub(crate) struct SessionSnapshot {
     pub(crate) secure_nonempty: bool,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_lazy: Option<LazyFieldLines>,
     /// Non-owning stamp paired with an exact snapshot of the non-secure display bytes when fresh
-    /// lines are eligible for reuse on subsequent frames (`None` when reused or ineligible).
+    /// eager lines are eligible for reuse on subsequent frames (`None` when reused, lazy, or ineligible).
     lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
     /// Set to `Some((prev.id, stamp))` when `sample_runtime_for` verified `prev`'s lines and exact
     /// display bytes are still equal so `SessionManager::sync` retains `cur.lines` in place.
@@ -54,6 +58,10 @@ pub(crate) struct SessionSnapshot {
 impl SessionSnapshot {
     pub(crate) fn reused_lines(&self) -> bool {
         self.lines_reused_from.is_some()
+    }
+
+    pub(crate) fn is_lazy_lines(&self) -> bool {
+        self.lines_lazy.is_some()
     }
 }
 
@@ -114,8 +122,83 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_lazy: Option<LazyFieldLines>,
     lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
     responder: ResponderState,
+}
+
+impl ActiveSession {
+    fn reuse_ref(&self) -> Option<(FieldLinesStamp, &[u8])> {
+        if let Some(lazy) = &self.lines_lazy {
+            Some((lazy.stamp(), lazy.content_bytes()))
+        } else {
+            self.lines_reuse.as_ref().map(|(s, b)| (*s, b.as_ref()))
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn first_rect_for_range(&self, start_u16: usize, end_u16: usize) -> [f32; 4] {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.first_rect_for_range(&self.doc, self.caret_rect, start_u16, end_u16),
+            None => geometry::first_rect_for_range(&self.doc, &self.lines, self.caret_rect, start_u16, end_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn caret_rect_for_position(&self, pos_u16: usize) -> [f32; 4] {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.caret_rect_for_position(&self.doc, self.caret_rect, pos_u16),
+            None => geometry::caret_rect_for_position(&self.doc, &self.lines, self.caret_rect, pos_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn selection_rects_for_range(&self, start_u16: usize, end_u16: usize) -> Vec<SelectionRect> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.selection_rects_for_range(&self.doc, start_u16, end_u16),
+            None => geometry::selection_rects_for_range(&self.doc, &self.lines, start_u16, end_u16),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn closest_position_to_point(&self, point: (f32, f32), clamp_range: Option<(usize, usize)>) -> usize {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.closest_position_to_point(&self.doc, point, clamp_range),
+            None => geometry::closest_position_to_point(&self.doc, &self.lines, point, clamp_range),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn character_range_at_point(&self, point: (f32, f32)) -> Option<(usize, usize)> {
+        match &self.lines_lazy {
+            Some(lazy) => lazy.character_range_at_point(&self.doc, point),
+            None => geometry::character_range_at_point(&self.doc, &self.lines, point),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_lazy_lines(&self) -> bool { self.lines_lazy.is_some() }
+
+    #[cfg(test)]
+    pub(crate) fn has_no_lines(&self) -> bool { self.lines.is_empty() && self.lines_lazy.is_none() }
+
+    #[cfg(test)]
+    pub(crate) fn lines_ptr(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(self.lines.as_ptr() as usize, LazyFieldLines::identity_ptr)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialized_line_count(&self) -> usize {
+        self.lines_lazy.as_ref().map_or(self.lines.len(), LazyFieldLines::materialized_line_count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_lines(&self) -> std::borrow::Cow<'_, [FieldLine]> {
+        match &self.lines_lazy {
+            Some(lazy) => std::borrow::Cow::Owned(lazy.materialize_all()),
+            None => std::borrow::Cow::Borrowed(&self.lines),
+        }
+    }
 }
 
 /// Owns the currently active iOS text-input session (at most one per `RuneView`).
@@ -147,6 +230,7 @@ pub(crate) fn sample_runtime_for(
             secure_nonempty: false,
             caret_rect: [0.0; 4],
             lines: Vec::new(),
+            lines_lazy: None,
             lines_reuse: None,
             lines_reused_from: None,
             field_tap,
@@ -198,22 +282,21 @@ pub(crate) fn sample_runtime_for(
             let plain_active = !secure && traits.is_some_and(|t| !t.secure_text_entry);
             let prev_reuse = previous.filter(|_| plain_active).and_then(|prev| {
                 if prev.target == target && !prev.traits.secure_text_entry {
-                    prev.lines_reuse
-                        .as_ref()
-                        .map(|(stamp, bytes)| (prev.id, *stamp, bytes.as_ref()))
+                    prev.reuse_ref().map(|(stamp, bytes)| (prev.id, stamp, bytes))
                 } else {
                     None
                 }
             });
-            let (lines, lines_reuse, lines_reused_from) = if !plain_active {
-                (Vec::new(), None, None)
+            let (lines, lines_lazy, lines_reuse, lines_reused_from) = if !plain_active {
+                (Vec::new(), None, None, None)
             } else {
-                match rt.focused_field_lines_with_reuse(prev_reuse.map(|(_, s, b)| (s, b))) {
-                    FocusedFieldLines::None => (Vec::new(), None, None),
-                    FocusedFieldLines::Reused(stamp) => {
-                        (Vec::new(), None, prev_reuse.map(|(id, _, _)| (id, stamp)))
+                match rt.focused_field_lines_with_reuse_or_lazy(prev_reuse.map(|(_, s, b)| (s, b))) {
+                    FocusedFieldLinesOrLazy::None => (Vec::new(), None, None, None),
+                    FocusedFieldLinesOrLazy::Reused(stamp) => {
+                        (Vec::new(), None, None, prev_reuse.map(|(id, _, _)| (id, stamp)))
                     }
-                    FocusedFieldLines::Fresh { lines, reuse } => (lines, reuse, None),
+                    FocusedFieldLinesOrLazy::Fresh { lines, reuse } => (lines, None, reuse, None),
+                    FocusedFieldLinesOrLazy::Lazy(src) => (Vec::new(), Some(LazyFieldLines::new(src)), None, None),
                 }
             };
             SessionSnapshot {
@@ -224,6 +307,7 @@ pub(crate) fn sample_runtime_for(
                 secure_nonempty,
                 caret_rect,
                 lines,
+                lines_lazy,
                 lines_reuse,
                 lines_reused_from,
                 field_tap,
@@ -320,11 +404,11 @@ impl SessionManager {
                     preedit_ref,
                     snapshot.secure_nonempty,
                 );
-                let (lines, lines_reuse) =
+                let (lines, lines_lazy, lines_reuse) =
                     if traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
-                        (Vec::new(), None)
+                        (Vec::new(), None, None)
                     } else {
-                        (snapshot.lines, snapshot.lines_reuse)
+                        (snapshot.lines, snapshot.lines_lazy, snapshot.lines_reuse)
                     };
                 self.active = Some(ActiveSession {
                     id,
@@ -334,6 +418,7 @@ impl SessionManager {
                     doc,
                     caret_rect: snapshot.caret_rect,
                     lines,
+                    lines_lazy,
                     lines_reuse,
                     responder: ResponderState::Active,
                 });
@@ -354,20 +439,18 @@ impl SessionManager {
         if let Some((from_id, stamp)) = snapshot.lines_reused_from
             && from_id == cur.id
             && !next_traits.secure_text_entry
-            && cur
-                .lines_reuse
-                .as_ref()
-                .is_some_and(|(cur_stamp, _)| *cur_stamp == stamp)
+            && cur.reuse_ref().is_some_and(|(cur_stamp, _)| cur_stamp == stamp)
         {
-            // Verified geometry and exact display bytes matched: retain `cur.lines` in place.
+            // Verified geometry and exact display bytes matched: retain `cur.lines` / `cur.lines_lazy`.
         } else {
             cur.lines = snapshot.lines;
-            cur.lines_reuse =
-                if next_traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
-                    None
-                } else {
-                    snapshot.lines_reuse
-                };
+            if next_traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
+                cur.lines_lazy = None;
+                cur.lines_reuse = None;
+            } else {
+                cur.lines_lazy = snapshot.lines_lazy;
+                cur.lines_reuse = snapshot.lines_reuse;
+            }
         }
         let preedit_ref = snapshot
             .preedit

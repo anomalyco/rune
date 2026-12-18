@@ -19,6 +19,7 @@ pub(crate) mod doc;
 pub(crate) mod geometry;
 #[cfg(target_os = "ios")]
 pub(crate) mod input;
+pub(crate) mod lazy_lines;
 pub(crate) mod session;
 pub(crate) mod traits;
 pub(crate) mod undo;
@@ -29,6 +30,8 @@ mod autocap_tests;
 mod autofill_tests;
 #[cfg(test)]
 mod geometry_tests;
+#[cfg(test)]
+mod lazy_lines_tests;
 #[cfg(test)]
 mod return_tests;
 #[cfg(test)]

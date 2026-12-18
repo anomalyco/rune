@@ -475,6 +475,13 @@ impl ParagraphLayout {
         true
     }
 
+    /// Whether paragraph `index` uses fixed/bounded proportional wrapping (`Paragraph::is_fixed_wrap`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_piece_fixed_wrap(&self, index: usize) -> bool {
+        self.paragraphs.get(index).is_some_and(Paragraph::is_fixed_wrap)
+    }
+
     /// Exact unrounded `f64` starting vertical offset (device px) of waiting piece `p`.
     #[doc(hidden)]
     #[inline]

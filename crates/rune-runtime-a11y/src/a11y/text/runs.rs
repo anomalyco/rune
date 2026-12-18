@@ -3,6 +3,7 @@
 //! and `(line, character)` indices.
 
 #[doc(hidden)] pub mod shaped;
+#[doc(hidden)] pub mod slice;
 
 use crate::text::TextFlow;
 #[doc(hidden)] pub use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
@@ -88,7 +89,7 @@ pub use crate::runtime::semantic::hooks::Line;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_waiting_ascii_line(
+pub(super) fn push_waiting_ascii_line(
     words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
     mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, shaped_advs: Option<&[f32]>,
     content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,

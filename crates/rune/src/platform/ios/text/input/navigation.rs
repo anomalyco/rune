@@ -269,9 +269,7 @@ extern "C-unwind" fn ti_first_rect_for_range(
         return to_cg_rect([0.0; 4]);
     };
     let rect = unsafe {
-        query_text_session(&view, sid, |s| {
-            geometry::first_rect_for_range(&s.doc, &s.lines, s.caret_rect, start, end)
-        })
+        query_text_session(&view, sid, |s| s.first_rect_for_range(start, end))
     }
     .unwrap_or([0.0; 4]);
     to_cg_rect(rect)
@@ -291,9 +289,7 @@ extern "C-unwind" fn ti_caret_rect_for_position(
         return to_cg_rect([0.0; 4]);
     };
     let rect = unsafe {
-        query_text_session(&view, sid, |s| {
-            geometry::caret_rect_for_position(&s.doc, &s.lines, s.caret_rect, pos)
-        })
+        query_text_session(&view, sid, |s| s.caret_rect_for_position(pos))
     }
     .unwrap_or([0.0; 4]);
     to_cg_rect(rect)
@@ -309,9 +305,7 @@ extern "C-unwind" fn ti_selection_rects_for_range(
             unsafe { with_bridge(this, |b| Some((b.upgrade_live()?, b.session_id))).flatten() }?;
         let (start, end) = unsafe { read_range_for(range, sid) }?;
         unsafe {
-            query_text_session(&view, sid, |s| {
-                geometry::selection_rects_for_range(&s.doc, &s.lines, start, end)
-            })
+            query_text_session(&view, sid, |s| s.selection_rects_for_range(start, end))
         }
     })()
     .unwrap_or_default();
@@ -330,14 +324,7 @@ extern "C-unwind" fn ti_closest_position_to_point(
         return ptr::null_mut();
     };
     let pos = unsafe {
-        query_text_session(&view, sid, |s| {
-            geometry::closest_position_to_point(
-                &s.doc,
-                &s.lines,
-                (point.x as f32, point.y as f32),
-                None,
-            )
-        })
+        query_text_session(&view, sid, |s| s.closest_position_to_point((point.x as f32, point.y as f32), None))
     }
     .unwrap_or(0);
     unsafe { return_position(sid, pos) }
@@ -358,14 +345,7 @@ extern "C-unwind" fn ti_closest_position_to_point_in_range(
         return ptr::null_mut();
     };
     let pos = unsafe {
-        query_text_session(&view, sid, |s| {
-            geometry::closest_position_to_point(
-                &s.doc,
-                &s.lines,
-                (point.x as f32, point.y as f32),
-                Some((start, end)),
-            )
-        })
+        query_text_session(&view, sid, |s| s.closest_position_to_point((point.x as f32, point.y as f32), Some((start, end))))
     }
     .unwrap_or(start);
     unsafe { return_position(sid, pos) }
@@ -382,9 +362,7 @@ extern "C-unwind" fn ti_character_range_at_point(
         return ptr::null_mut();
     };
     let Some((start, end)) = (unsafe {
-        query_text_session(&view, sid, |s| {
-            geometry::character_range_at_point(&s.doc, &s.lines, (point.x as f32, point.y as f32))
-        })
+        query_text_session(&view, sid, |s| s.character_range_at_point((point.x as f32, point.y as f32)))
         .flatten()
     }) else {
         return ptr::null_mut();

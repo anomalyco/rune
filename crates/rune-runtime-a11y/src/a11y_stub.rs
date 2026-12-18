@@ -128,6 +128,9 @@ pub use rune_runtime::runtime::semantic::throttle;
 
         #[inline(always)] #[doc(hidden)] pub fn lines(_layout: crate::text::TextFlow<'_>, _content: &str, _pills: &[crate::text::PillChip], _s: f32, _origin: [f32; 2]) -> Vec<Line> { Vec::new() }
         #[inline(always)] #[doc(hidden)] pub fn geometry_lines(_g: &[crate::el::TextGeometryLine], _content: &str, _origin: [f32; 2], _z: f32) -> Vec<Line> { Vec::new() }
+        #[doc(hidden)] pub mod slice {
+            #[inline(always)] #[doc(hidden)] pub fn plain_piece_lines(_pl: &crate::text::ParagraphLayout, _p: crate::text::Piece<'_>, _content: &str, _s: f32, _origin: [f32; 2], _row_range: Option<std::ops::Range<usize>>) -> (Vec<super::Line>, bool) { (Vec::new(), false) }
+        }
     }
 
     #[inline(always)] #[doc(hidden)] pub fn grid_rows(_view: SemanticView<'_>, _i: usize, _g: &crate::el::grid::Grid, _w: &Walk, _out: &mut Vec<(AkId, AkNode)>) {}

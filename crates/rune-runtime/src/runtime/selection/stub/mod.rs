@@ -480,6 +480,21 @@ macro_rules! stub_voids {
     }
 }
 
+#[doc(hidden)] pub mod field_lines_lazy {
+    use std::rc::Rc;
+    use super::field_lines::{FieldLine, FieldLinesStamp};
+    #[derive(Clone)] #[doc(hidden)] pub struct FocusedFieldLinesSource {
+        #[doc(hidden)] pub stamp: FieldLinesStamp, #[doc(hidden)] pub layout: Rc<crate::text::ParagraphLayout>,
+        #[doc(hidden)] pub content: Rc<str>, #[doc(hidden)] pub origin: [f32; 2],
+        #[doc(hidden)] pub scale: f32, #[doc(hidden)] pub drawn_scale: f32,
+        #[doc(hidden)] pub zoom: f32, #[doc(hidden)] pub line_px: f32,
+    }
+    impl std::fmt::Debug for FocusedFieldLinesSource { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("FocusedFieldLinesSource") } }
+    impl PartialEq for FocusedFieldLinesSource { fn eq(&self, _: &Self) -> bool { true } }
+    #[derive(Clone, Debug, PartialEq)] #[doc(hidden)] pub enum FocusedFieldLinesOrLazy {
+        None, Reused(FieldLinesStamp), Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> }, Lazy(FocusedFieldLinesSource),
+    }
+}
 #[doc(hidden)] pub mod field_lines {
     pub use rune_el::runtime::field_lines::TextLine;
 
@@ -502,6 +517,9 @@ macro_rules! stub_voids {
         None,
         Reused(FieldLinesStamp),
         Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> },
+    }
+    #[doc(hidden)] pub fn field_line_from_run(_run: crate::runtime::semantic::Line, _zoom: f32) -> FieldLine {
+        FieldLine { range: 0..0, rect: [0.0; 4], lengths: Vec::new(), positions: Vec::new(), widths: Vec::new(), rtl: false, continues_line: false }
     }
 
     stub_fns! {

@@ -331,6 +331,10 @@ impl ParagraphLayout {
 
     #[doc(hidden)]
     #[inline]
+    pub fn is_piece_fixed_wrap(&self, _index: usize) -> bool { false }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn waiting_piece_base_y(&self, p: &Piece<'_>) -> f64 { f64::from(p.y) }
 
     pub fn waiting_line_x_offset(&self, _p: &Piece<'_>, _words: &str) -> f32 { 0.0 }
