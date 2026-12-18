@@ -311,9 +311,7 @@ impl RuntimeCore {
         let q_start = self.frame.queue.len();
         let prev_sel = self.selection_obs_active();
         let prev_arena = self.pointer.gesture_arena.has_mouse_contact();
-        let was_touch_active = touch_id.is_some()
-            && (self.pointer.touch.state.is_active()
-                || self.pointer.gesture_arena.has_touch_contact());
+        let was_touch_active = touch_id.is_some() && self.pointer.touching();
         let out = f(self);
         let (mut handled, _, action_target) = self.classify_queued_actions(q_start);
         let held_idx = if primary {
@@ -422,9 +420,7 @@ impl RuntimeCore {
         });
         let target_idx = action_target.or(held_idx).or(pre_hit);
         let touch = touch_id.is_some();
-        let still_touching = touch
-            && (self.pointer.touch.state.is_active()
-                || self.pointer.gesture_arena.has_touch_contact());
+        let still_touching = touch && self.pointer.touching();
         let down = if primary {
             let candidate = obs.last_down.take();
             if cancelled || still_touching {

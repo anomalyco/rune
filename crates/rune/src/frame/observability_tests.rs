@@ -607,3 +607,78 @@ fn wheel_hook_classifies_after_handler_runs() {
         assert_eq!(log[0].trace_name(), Some("plain_wheel"));
     }
 }
+
+#[test]
+fn raw_first_multi_touch_does_not_synthesize_click() {
+    use crate::{TouchEvent, TouchPhase};
+
+    #[derive(Default)]
+    struct RawDemo {
+        claim: bool,
+        raw_seen: usize,
+    }
+
+    fn view(_: &RawDemo, _: &mut Cx<RawDemo>) -> El {
+        col()
+            .size(200.0, 160.0)
+            .child(el().trace_name("raw_pad").size(200.0, 80.0).on_touch(
+                |s: &mut RawDemo, _ev: TouchEvent, _| {
+                    s.raw_seen += 1;
+                    s.claim
+                },
+            ))
+            .child(el().trace_name("plain_pad").size(200.0, 80.0))
+    }
+
+    let events = Rc::new(RefCell::new(Vec::<WindowPointerEvent>::new()));
+    let sink = Rc::clone(&events);
+    let app = App::new(AppSpec::new(
+        "raw-touch-obs",
+        (200.0, 160.0),
+        RawDemo::default,
+        view,
+    ))
+    .on_window_pointer(move |ev| sink.borrow_mut().push(ev.clone()));
+    let (spec, state, _, runtime) = app.into_parts(None);
+    let mut rt = crate::app::runtime_for_configured(
+        &spec,
+        state,
+        spec.size,
+        Env::new(false, 1.0),
+        Arc::new(|| {}),
+        Some(runtime),
+    );
+    rt.state.claim = true;
+    rt.frame(1.0 / 60.0);
+
+    // 1. Finger A holds a claimed raw `on_touch` target; finger B taps plain area -> no Click.
+    rt.touch(1, TouchPhase::Started, 20.0, 40.0, 0.10);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.raw_seen, 1);
+    assert!(rt.touching());
+    rt.touch(2, TouchPhase::Started, 20.0, 120.0, 0.12);
+    rt.touch(2, TouchPhase::Ended, 20.0, 120.0, 0.14);
+    rt.touch(1, TouchPhase::Ended, 20.0, 40.0, 0.16);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !events
+            .borrow()
+            .iter()
+            .any(|e| e.kind() == WindowPointerKind::Click)
+    );
+    events.borrow_mut().clear();
+
+    // 2. Single-finger tap on a declined raw `on_touch` target still synthesizes a Click.
+    rt.state.claim = false;
+    rt.touch(3, TouchPhase::Started, 20.0, 40.0, 0.20);
+    rt.frame(1.0 / 60.0);
+    rt.touch(3, TouchPhase::Ended, 20.0, 40.0, 0.22);
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| e.kind() == WindowPointerKind::Click)
+            .count(),
+        1
+    );
+}
