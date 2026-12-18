@@ -200,7 +200,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.keep_end();
-        self.record_scroll_slots([0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale]);
+        let vp = [0.0, 0.0, self.viewport.0 * self.env.scale, self.viewport.1 * self.env.scale];
+        self.record_scroll_slots(vp);
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        self.record_offset_slots(vp);
         self.prune_versioned_shape_slots();
         #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
         self.prune_direct_fill_slots();

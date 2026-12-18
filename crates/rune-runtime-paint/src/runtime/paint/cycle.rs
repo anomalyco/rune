@@ -38,6 +38,7 @@ use super::*;
     #[doc(hidden)] pub spliced_shape_ranges: Vec<std::ops::Range<u32>>,
     #[doc(hidden)] pub icons: Vec<IconSlot>,
     #[doc(hidden)] pub track_slots: Vec<fast::OpacityTrackSlot>,
+    #[doc(hidden)] pub offsets: Vec<offset::OffsetTrackSlot>,
     #[doc(hidden)] pub scrolls: Vec<scroll::ScrollSlot>,
     /// Recycled `ScrollSlot` allocations kept across `begin()` frames so non-power-of-two DPI
     /// builds reuse inner `Vec` capacities without per-frame heap churn; released on `rest()`.
@@ -453,6 +454,7 @@ impl CyclePaint {
         shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
+        shrink_vec(&mut self.offsets, 8);
         self.scroll_pool.clear();
         self.scroll_pool.shrink_to_fit();
         shrink_vec(&mut self.scrolls, 8);
@@ -485,6 +487,7 @@ impl CyclePaint {
         self.spliced_shape_ranges.clear();
         self.icons.clear();
         self.track_slots.clear();
+        self.offsets.clear();
         for mut sl in self.scrolls.drain(..) {
             sl.clear_for_reuse();
             self.scroll_pool.push(sl);
@@ -604,10 +607,12 @@ impl CyclePaint {
             sl.instances.start > start || (self.open != Some(k) && sl.instances.end > start)
         });
         let hit_scroll = self.scrolls.iter().any(|sl| sl.inst.end > start);
+        let hit_offset = self.offsets.iter().any(|sl| sl.inst.end > start);
         if hit_rot { self.rotations.retain(|s| s.at <= start); }
         if hit_icon { self.icons.retain(|s| s.at <= start); }
         if hit_scroll { self.scrolls.retain(|sl| sl.inst.end <= start); }
-        if hit_rot || hit_icon || hit_slide || hit_scroll {
+        if hit_offset { self.offsets.retain(|sl| sl.inst.end <= start); }
+        if hit_rot || hit_icon || hit_slide || hit_scroll || hit_offset {
             self.mixed = true;
         }
     }
@@ -661,6 +666,11 @@ impl CyclePaint {
                 if sl.inst.start > start { sl.inst.start -= 1; }
                 if sl.inst.end > start { sl.inst.end -= 1; }
             }
+            for sl in &mut self.offsets {
+                if sl.inst.start > start { sl.inst.start -= 1; }
+                if sl.inst.end > start { sl.inst.end -= 1; }
+                sl.shift_check_after(start);
+            }
         }
         if let Some(cp) = self.caret_pulse.as_mut() {
             if !cp.rects.is_empty() && cp.rects.iter().all(|&(at, _)| at > start) {
@@ -705,6 +715,7 @@ impl CyclePaint {
             || self.slides.iter().any(|sl| (i >= sl.window && i < sl.end) || (sl.instances.start < abs_end && abs_start < sl.instances.end))
             || self.track_slots.iter().any(|ts| i >= ts.node && i < ts.end)
             || self.scrolls.iter().any(|sl| sl.inst.start < abs_end && abs_start < sl.inst.end)
+            || self.offsets.iter().any(|sl| (i >= sl.node && i < sl.end) || (sl.inst.start < abs_end && abs_start < sl.inst.end))
     }
 
     #[doc(hidden)] pub fn note_missed(&mut self, why: &'static str) {
@@ -765,6 +776,8 @@ fn detail() -> bool {
 #[doc(hidden)] pub mod fast;
 #[path = "cycle/layers.rs"]
 #[doc(hidden)] pub mod layers;
+#[path = "cycle/offset.rs"]
+#[doc(hidden)] pub mod offset;
 #[path = "cycle/quiet.rs"]
 #[doc(hidden)] pub mod quiet;
 #[path = "cycle/scroll.rs"]

@@ -867,3 +867,112 @@ fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
         cyc.scrolls.capacity() * std::mem::size_of::<scroll::ScrollSlot>()
     );
 }
+
+fn mark_caches_resident<S: 'static>(rt: &mut Runtime<S>) {
+    let ids: Vec<_> = rt.paint.node_caches.or_init().iter().map(|(&id, e)| (id.0, e.signature)).collect();
+    for (id, sig) in ids { rt.text.atlas.resident_caches.insert(id, sig); }
+}
+
+fn run_checked_steps<S: 'static>(rt: &mut Runtime<S>, n: usize, dt: f64, label: &str) -> (usize, bool) {
+    let (mut hits, mut fell_back) = (0usize, false);
+    for step in 0..n {
+        let res = rt.core_mut().loop_step_checked(dt);
+        rt.frame(dt);
+        if res == Err("checked against an ordinary frame") {
+            assert_eq!(rt.core_mut().loop_checked(), Some((0, 0.0)), "{label} step={step}");
+            hits += 1;
+        } else if hits > 0 { fell_back = true; break; }
+    }
+    (hits, fell_back)
+}
+
+#[test]
+fn loop_step_patches_cached_live_offset_strips_and_preserves_wakes() {
+    const DT: f64 = 1.0 / 60.0;
+    struct StripState { tween: Tween<[f32; 2]>, label: LiveText }
+    fn strip(s: &StripState) -> El {
+        let cached = el().w(264.4).h(44.0).cache_key(1)
+            .child(el().absolute(4.0, 4.0).size(80.0, 32.0).fill(rgb(0.2, 0.6, 0.9)))
+            .child(el().absolute(100.0, 8.0).size(90.0, 24.0).fill(rgb(0.9, 0.5, 0.2)));
+        let mover = el().absolute(0.0, 0.0).w(264.4).h(44.0).live_offset(&s.tween).child(cached);
+        col().child(text("seq 1").h(16.0).live_text(&s.label)).child(el().w(260.0).h(44.0).clip_x().child(mover))
+    }
+    fn view(s: &StripState, _: &mut Cx<StripState>) -> El {
+        col().size(320.0, 260.0).padding(12.0).gap(8.0).child(strip(s)).child(strip(s)).child(strip(s))
+    }
+    let mk = || StripState {
+        tween: Tween::linear([0.0f32, 0.0], [-27.0, 0.0], Duration::from_millis(400)),
+        label: LiveText::new("seq 1"),
+    };
+    for scale in [1.0f32, 1.5f32, 2.0f32] {
+        let mut rt = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, scale));
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0); mark_caches_resident(&mut rt); rt.frame(DT);
+        assert_eq!(rt.paint.keep.or_init().cycles.offsets.len(), 3, "scale={scale}");
+        let (hits, fell_back) = run_checked_steps(&mut rt, 35, DT, &format!("scale={scale}"));
+        assert!(hits >= 15 && fell_back, "scale={scale}: hits={hits} fell_back={fell_back}");
+    }
+    let mut fast = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 2.0));
+    let mut ref_rt = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 2.0));
+    enable_virtual_loop_step(&mut fast);
+    fast.core_mut().frame.set_test_clock(crate::ManualClock::new(60.0));
+    ref_rt.set_system_reduced_motion(false);
+    fast.frame(0.0); mark_caches_resident(&mut fast);
+    fast.core_mut().frame.test_clock_mut().unwrap().step(); fast.frame(DT);
+    ref_rt.frame(0.0); mark_caches_resident(&mut ref_rt);
+    ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
+    let (mut fast_hits, mut max_patched, mut fell_back) = (0usize, 0usize, false);
+    for step in 0..30 {
+        fast.core_mut().frame.test_clock_mut().unwrap().step();
+        let kb0 = fast.paint.keep.or_init().keep_begin_count;
+        match fast.core_mut().loop_step(DT) {
+            Ok(p) => { assert_eq!(fast.paint.keep.or_init().keep_begin_count, kb0); fast_hits += 1; max_patched = max_patched.max(p.len()); }
+            Err(_) => { if fast_hits > 0 { fell_back = true; } fast.frame(DT); }
+        }
+        ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
+        assert_instances_byte_eq(&fast, &ref_rt, &format!("cached offset step={step}"));
+    }
+    assert!(fast_hits >= 15 && max_patched == 3 && fell_back, "fast_hits={fast_hits} max_patched={max_patched}");
+
+    let mut wake_rt = Runtime::new(mk(), view, (320.0, 260.0), Env::new(true, 1.0));
+    enable_virtual_loop_step(&mut wake_rt);
+    wake_rt.core_mut().frame.set_test_clock(crate::ManualClock::new(60.0));
+    wake_rt.frame(0.0); mark_caches_resident(&mut wake_rt);
+    wake_rt.core_mut().frame.test_clock_mut().unwrap().step(); wake_rt.frame(DT);
+    wake_rt.state.label.set("seq 2");
+    wake_rt.core_mut().frame.test_clock_mut().unwrap().step();
+    assert_eq!(wake_rt.core_mut().loop_step(DT), Err("a live value"));
+    assert!(wake_rt.core().frame.live.waker().visible_pending() && wake_rt.core().live_pending());
+}
+
+#[test]
+fn loop_step_offset_visibility_crossing_rigid_and_fail_closed_guards() {
+    const DT: f64 = 1.0 / 60.0;
+    fn exit_view(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        let cached = el().w(40.0).h(40.0).cache_key(1).child(el().size(40.0, 40.0).fill(rgb(0.3, 0.7, 0.5)));
+        el().w(200.0).h(60.0).clip_x().child(el().absolute(10.0, 4.0).w(40.0).h(40.0).live_offset(tw).child(cached))
+    }
+    let mut exit_rt = Runtime::new(Tween::linear([0.0, 0.0], [-120.0, 0.0], Duration::from_millis(400)), exit_view, (200.0, 60.0), Env::new(true, 1.0));
+    exit_rt.set_system_reduced_motion(false);
+    exit_rt.frame(0.0); mark_caches_resident(&mut exit_rt); exit_rt.frame(DT);
+    let (hits, early_fallback) = run_checked_steps(&mut exit_rt, 16, DT, "exit");
+    assert!(hits >= 5 && early_fallback, "expected fallback before clip cull: hits={hits}");
+
+    fn rigid_view(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        el().size(200.0, 100.0).clip_soft(0.0).child(el().absolute(20.0, 20.0).size(40.0, 24.0).fill(rgb(0.4, 0.5, 0.8)).live_offset(tw))
+    }
+    let mut rigid = Runtime::new(Tween::linear([0.0, 0.0], [160.0, 0.0], Duration::from_millis(400)), rigid_view, (200.0, 100.0), Env::new(true, 1.0));
+    rigid.set_system_reduced_motion(false); rigid.frame(0.0);
+    let (rhits, rfall) = run_checked_steps(&mut rigid, 24, DT, "rigid");
+    assert!(rhits >= 10 && rfall, "rigid offset: rhits={rhits} rfall={rfall}");
+
+    fn bad_text(tw: &Tween<[f32; 2]>, _: &mut Cx<Tween<[f32; 2]>>) -> El {
+        el().size(200.0, 80.0).clip_soft(0.0).child(text("hi").absolute(20.0, 20.0).live_offset(tw))
+    }
+    let mut bt = Runtime::new(Tween::linear([0.0, 0.0], [20.0, 0.0], Duration::from_millis(400)), bad_text, (200.0, 80.0), Env::new(true, 1.5));
+    enable_virtual_loop_step(&mut bt);
+    bt.core_mut().frame.set_test_clock(crate::ManualClock::new(60.0));
+    bt.frame(0.0);
+    assert!(bt.paint.keep.or_init().cycles.offsets.is_empty());
+    assert_eq!(bt.core_mut().loop_step(DT), Err("a live value"));
+}
