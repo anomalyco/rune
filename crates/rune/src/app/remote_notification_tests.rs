@@ -451,6 +451,12 @@ fn non_ios_noop_parity_and_el_tx_size_invariants() {
     assert!(!a.take_cold(|cold| &mut cold.register_remote_notifications));
 }
 
+/// Verifies `TypedWindowApp` integration using injected test `Channel`s (bypassing native
+/// `NSApplicationDelegate` installation and AppKit/APNs delivery): pre-listener FIFO buffering,
+/// wake + `has_updates()`, `drain_startup` (including re-entrant `tx.register_remote_notifications()`
+/// during the startup error callback), `RemoteNotificationCompletion::noop()`, subsequent live
+/// token/payload draining in `drain_window`, and `close_shared()` unsubscribe. Native APNs
+/// delivery and macOS AppKit delegate wiring require a macOS target build and run.
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[test]
 fn desktop_typed_window_app_drains_buffered_and_live_remote_notifications() {

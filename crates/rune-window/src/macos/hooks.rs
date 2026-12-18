@@ -253,8 +253,12 @@ fn invoke_remote_notification(
     slot: &'static std::thread::LocalKey<Cell<Option<RemoteNotificationHandler>>>,
     arg: Option<&AnyObject>,
 ) {
-    if let Some(handler) = slot.try_with(Cell::get).ok().flatten() {
-        let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(arg)));
+    if let Some(handler) = slot.try_with(Cell::get).ok().flatten()
+        && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(arg)))
+        && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+    {
+        // A panicking `Drop` on a caught `panic_any` payload must never unwind into AppKit.
+        std::mem::forget(nested);
     }
 }
 
