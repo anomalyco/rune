@@ -55,7 +55,9 @@ pub(super) trait AndroidPage {
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
     fn sync_env(&mut self, env: StackEnv);
+    fn color_scheme(&self) -> ColorScheme;
     fn set_color_scheme(&mut self, scheme: ColorScheme, system_dark: bool);
+    fn take_tx_color_scheme(&mut self) -> Option<ColorScheme>;
     #[cfg(target_os = "android")]
     fn srgb_blend(&self) -> bool;
     fn announce_created(&mut self);
@@ -246,7 +248,9 @@ impl AndroidPage for TypedPage {
     fn connect_shared(&mut self, wake: Waker) { self.connect_shared_inner(wake); }
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker) { self.ensure_runtime_inner(env, wake); }
     fn sync_env(&mut self, env: StackEnv) { self.sync_env_inner(env); }
+    fn color_scheme(&self) -> ColorScheme { self.color_scheme_inner() }
     fn set_color_scheme(&mut self, scheme: ColorScheme, system_dark: bool) { self.set_color_scheme_inner(scheme, system_dark); }
+    fn take_tx_color_scheme(&mut self) -> Option<ColorScheme> { self.take_tx_color_scheme_inner() }
     #[cfg(target_os = "android")]
     fn srgb_blend(&self) -> bool { self.srgb_blend_inner() }
     fn announce_created(&mut self) { self.announce_created_inner(); }

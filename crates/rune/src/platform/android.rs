@@ -25,6 +25,8 @@ mod bridge_tests;
 pub(crate) mod credentials_jni;
 #[cfg(test)]
 mod capture_exclusion_tests;
+#[cfg(test)]
+mod color_scheme_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;

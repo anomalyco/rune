@@ -153,7 +153,7 @@ impl<S: 'static> AppHandle<S> {
     /// On macOS this sets `NSApplication.sharedApplication.appearance` (`nil` for
     /// [`ColorScheme::System`](crate::ColorScheme::System), `NSAppearanceNameAqua` for `Light`,
     /// `NSAppearanceNameDarkAqua` for `Dark`), so native menus, open/save panels, traffic lights,
-    /// system materials, and windows with no per-window override follow it. On Windows and Linux
+    /// system materials, and windows with no per-window override follow it. On Windows, Linux, and Android
     /// this applies to every window whose own color scheme is `ColorScheme::System`, including
     /// windows created or recreated later. Windows with an explicit per-window `Light` or `Dark`
     /// override keep their own scheme. Safe to call from any thread; no-op on web and headless.

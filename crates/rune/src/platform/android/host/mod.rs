@@ -78,6 +78,7 @@ pub(super) struct ViewBridge {
     pub(super) set_exclude_from_capture: jmethodID,
     pub(super) set_pointer_icon: jmethodID,
     pub(super) set_back_gesture_intercept: jmethodID,
+    pub(super) set_color_scheme: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
     pub(super) on_first_frame_presented: jmethodID,
 }
@@ -144,6 +145,7 @@ impl ViewBridge {
             let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
             let set_back_gesture_intercept =
                 get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
+            let set_color_scheme = get_method(c"setColorScheme", c"(I)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
@@ -183,6 +185,7 @@ impl ViewBridge {
                 set_exclude_from_capture,
                 set_pointer_icon,
                 set_back_gesture_intercept,
+                set_color_scheme,
                 target_refresh_hz,
                 on_first_frame_presented,
             })
@@ -202,6 +205,7 @@ pub(super) struct Host {
     exclude_from_capture: bool,
     pointer_icon: i32,
     back_gesture_intercept: bool,
+    color_scheme: Option<i32>,
     pub(super) first_frame: first_frame::FirstFrameLatch,
     native_window: *mut rune_core::android_ffi::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
@@ -240,6 +244,7 @@ impl Host {
             exclude_from_capture: false,
             pointer_icon: super::touch::POINTER_ICON_ARROW,
             back_gesture_intercept: false,
+            color_scheme: None,
             first_frame: first_frame::FirstFrameLatch::new(),
             native_window: ptr::null_mut(),
             bridge,
@@ -363,6 +368,29 @@ impl Host {
         Some((obj, view.set_back_gesture_intercept, want))
     }
 
+    /// Returns a pending `RuneView.setColorScheme(int)` call (`0 = System`, `1 = Light`,
+    /// `2 = Dark`) whenever the top page's color scheme differs from what was last pushed to
+    /// `RuneView` (or has not yet been pushed after init/reattach).
+    pub(super) fn take_color_scheme_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, i32)> {
+        let _ = self.stack.sync_tx_color_scheme();
+        let want = i32::from(self.stack.top_color_scheme().to_u8());
+        if self.color_scheme == Some(want) {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_color_scheme.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.color_scheme = Some(want);
+        Some((obj, view.set_color_scheme, want))
+    }
+
     /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
     /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
     /// configuration change.
@@ -388,6 +416,7 @@ impl Host {
         self.exclude_from_capture = false;
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         self.back_gesture_intercept = false;
+        self.color_scheme = None;
         self.first_frame.reset();
     }
 
@@ -509,6 +538,18 @@ pub(super) unsafe fn apply_bool_sync(
         // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method`
         // matches `(Z)V`, and `HOST` is not borrowed.
         unsafe { bridge::call_void_bool(env, obj.obj(), method, value) };
+    }
+}
+
+/// Invokes an `(I)V` `RuneView` setter outside the `HOST` borrow when present.
+pub(super) unsafe fn apply_int_sync(
+    env: *mut JNIEnv,
+    sync: Option<(bridge::LocalRef, jmethodID, i32)>,
+) {
+    if let Some((obj, method, value)) = sync {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method`
+        // matches `(I)V`, and `HOST` is not borrowed.
+        unsafe { bridge::call_void_int(env, obj.obj(), method, value) };
     }
 }
 

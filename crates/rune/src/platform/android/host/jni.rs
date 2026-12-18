@@ -226,14 +226,14 @@ unsafe extern "system" fn native_init(
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
         crate::app::saved_state::clear_pending();
-        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, pending_color_scheme, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, None, None, false);
+                return (None, None, None, None, false);
             };
             host.stack.pump();
             super::inspect::maybe_bind_host(host);
-            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.has_initial)
+            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.take_color_scheme_sync(env), host.has_initial)
         });
         if should_settle {
             crate::open_url::incoming::settle();
@@ -246,6 +246,7 @@ unsafe extern "system" fn native_init(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_color_scheme);
         }
     })
 }
@@ -657,6 +658,7 @@ unsafe extern "system" fn native_reattach(
         let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let mut pending_back_intercept = None;
+        let mut pending_color_scheme = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
@@ -687,6 +689,7 @@ unsafe extern "system" fn native_reattach(
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);
+            pending_color_scheme = host.take_color_scheme_sync(env);
             true
         });
         if let Some(unused) = incoming {
@@ -709,6 +712,7 @@ unsafe extern "system" fn native_reattach(
         unsafe {
             super::apply_bool_sync(env, pending_translucent);
             super::apply_bool_sync(env, pending_back_intercept);
+            super::apply_int_sync(env, pending_color_scheme);
         }
         if reattached { JNI_TRUE } else { JNI_FALSE }
     })
