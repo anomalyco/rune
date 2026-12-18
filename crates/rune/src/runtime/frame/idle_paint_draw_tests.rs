@@ -776,8 +776,8 @@ fn direct_live_fill_multi_clip_occlusion_and_custom_layer_bailout() {
                     .size(28.0, 52.0)
                     .fill(OCC),
             )
-            // 40 filled siblings exceed `MIN_UPLOAD_PREFIX_INSTANCES`.
-            .children((0..40).map(|i| {
+            // 80 filled siblings exceed `MIN_UPLOAD_PREFIX_INSTANCES` (64).
+            .children((0..80).map(|i| {
                 el().key(format!("sib-{i}"))
                     .absolute(i as f32 * 2.0, 280.0)
                     .size(1.0, 1.0)
@@ -800,7 +800,7 @@ fn direct_live_fill_multi_clip_occlusion_and_custom_layer_bailout() {
                         .absolute(340.0, 200.0)
                         .size(24.0, 24.0)
                         .fill(Color::WHITE.alpha(0.2))
-                        .backdrop_blur(BackdropBlur::new(8.0)),
+                        .backdrop_blur(BackdropBlur::new(8.0).saturate(1.5)),
                 );
             }
         }
@@ -841,6 +841,10 @@ fn direct_live_fill_multi_clip_occlusion_and_custom_layer_bailout() {
     let mut lrt = make(true, CustomLayer::None);
     let mut rrt = make(false, CustomLayer::None);
     assert!(!lrt.core().paint.has_custom_layer_draws());
+    assert!(
+        lrt.instances().len()
+            >= crate::runtime::paint::keep::scan::upload_prefix::MIN_UPLOAD_PREFIX_INSTANCES
+    );
     assert_same_instances(lrt.instances(), rrt.instances(), "multi init");
 
     let rect_of = |r: [f32; 4]| {
