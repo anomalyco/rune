@@ -2,7 +2,8 @@ use std::sync::atomic::Ordering;
 
 use super::{
     AttachedGpuCheck, BUILD_SLOW, GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode,
-    WatchAction, check_attached_gpu, defers_software, step_pick,
+    WatchAction, check_attached_gpu, defers_software, should_defer_adapter, should_defer_handover,
+    step_pick,
 };
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
@@ -510,4 +511,70 @@ fn cpu_first_gpu_defers_software_under_automatic_and_hands_over_when_pinned_or_h
         CpuFirst::Gpu.needs_gpu_policy(Policy::Automatic, CpuGpuState::Failed, true, NeedsGpu::LayerBlur),
         NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu },
     );
+}
+
+#[test]
+fn nvidia_kepler_nvk_defers_under_automatic_handover_only() {
+    use crate::gpu::pick::policy_for_adapter_name;
+    use crate::gpu::present_policy::NVIDIA_VENDOR_ID;
+    use crate::gpu::{AdapterInfo, Backend, DeviceType};
+
+    let make = |backend: Backend, device: u32, name: &str, driver: &str| AdapterInfo {
+        name: name.into(),
+        vendor: NVIDIA_VENDOR_ID,
+        device,
+        driver: driver.into(),
+        ..AdapterInfo::new(DeviceType::DiscreteGpu, backend)
+    };
+
+    for (device, name) in [
+        (0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)"),
+        (0x1180, "NVIDIA GeForce GTX 680 (NVK GK104)"),
+        (0x11C0, "NVIDIA GeForce GTX 660 (NVK GK106)"),
+        (0x1004, "NVIDIA GeForce GTX 780 (NVK GK110)"),
+        (0x128B, "NVIDIA GeForce GT 710 (NVK GK208B)"),
+    ] {
+        let kepler = make(Backend::Vulkan, device, name, "Vulkan");
+        assert!(should_defer_adapter(&kepler), "expected defer for {name}");
+        assert!(should_defer_handover(CpuFirst::Auto, Policy::Automatic, &kepler));
+        assert!(should_defer_handover(CpuFirst::Gpu, Policy::Automatic, &kepler));
+    }
+
+    let gtx650_nvk = make(Backend::Vulkan, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)", "Vulkan");
+    // Explicit WGPU_ADAPTER_NAME pin and CpuFirst::Off / CpuFirst::Only do not defer idle handover.
+    let pinned = policy_for_adapter_name(Some("GTX 650"));
+    assert_eq!(pinned, Policy::Pinned);
+    assert!(!should_defer_handover(CpuFirst::Auto, pinned, &gtx650_nvk));
+    assert!(!should_defer_handover(CpuFirst::Gpu, pinned, &gtx650_nvk));
+    assert!(!should_defer_handover(CpuFirst::Off, Policy::Automatic, &gtx650_nvk));
+    assert!(!should_defer_handover(CpuFirst::Only, Policy::Automatic, &gtx650_nvk));
+
+    // Proprietary NVIDIA driver and non-Vulkan backends on GK107 stay enabled.
+    let gtx650_prop = make(Backend::Vulkan, 0x0FC6, "NVIDIA GeForce GTX 650", "NVIDIA");
+    let gtx650_dx12 = make(Backend::Dx12, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)", "NVK");
+    assert!(!should_defer_handover(CpuFirst::Auto, Policy::Automatic, &gtx650_prop));
+    assert!(!should_defer_handover(CpuFirst::Auto, Policy::Automatic, &gtx650_dx12));
+
+    // Maxwell and newer GPUs on NVK are never deferred.
+    for (device, name) in [
+        (0x1340, "NVIDIA GeForce 830M (NVK GM108)"),
+        (0x1380, "NVIDIA GeForce GTX 750 Ti (NVK GM107)"),
+        (0x1B06, "NVIDIA GeForce GTX 1080 Ti (NVK GP102)"),
+        (0x1E04, "NVIDIA GeForce RTX 2080 Ti (NVK TU102)"),
+        (0x2206, "NVIDIA GeForce RTX 3080 (NVK GA102)"),
+        (0x2C05, "NVIDIA GeForce RTX 5070 Ti (NVK GB203)"),
+    ] {
+        let newer = make(Backend::Vulkan, device, name, "Vulkan");
+        assert!(!should_defer_handover(CpuFirst::Auto, Policy::Automatic, &newer), "must not defer {name}");
+    }
+
+    // Automatic handover state machine skips warm frame and defers Kepler NVK; pinned switches.
+    let mut auto_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, Policy::Automatic) };
+    let deferred = should_defer_adapter(&gtx650_nvk);
+    assert_eq!(step_pick(&mut auto_pick, PickEvent::AdapterFound { software: deferred }).into_iter().collect::<Vec<_>>(), vec![PickEffect::SkipWarmFrame]);
+    assert_eq!(step_pick(&mut auto_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::DeferSoftware]);
+
+    let mut pinned_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, pinned) };
+    assert_eq!(step_pick(&mut pinned_pick, PickEvent::AdapterFound { software: deferred }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
+    assert_eq!(step_pick(&mut pinned_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
 }
