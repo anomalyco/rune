@@ -245,6 +245,7 @@ fn close_request_defer_and_poll_hidden_title_work_while_latched_without_redraw()
         turn_scope_key: None,
         keep_layout: None,
         kept_layout: None,
+        remote_notifications: None,
         #[cfg(all(debug_assertions, not(target_os = "android")))]
         dev_state: None,
     };

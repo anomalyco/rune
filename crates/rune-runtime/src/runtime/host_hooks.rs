@@ -108,7 +108,7 @@ pub struct PlatformRuntimeHooks {
     #[cfg(target_os = "linux")]
     #[doc(hidden)]
     pub wayland_primary_needs_wake: fn() -> bool,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     #[doc(hidden)]
     pub ios_register_remote_notifications: fn(),
     #[doc(hidden)]
@@ -311,7 +311,7 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     wayland_primary_dispatch_pending: || false,
     #[cfg(target_os = "linux")]
     wayland_primary_needs_wake: || false,
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
     ios_register_remote_notifications: || {},
     take_foreground_requests: rune_el::runtime_pods::foreground::take_requests,
     live_page_url_gen: || 0,
@@ -847,7 +847,7 @@ pub fn wayland_primary_needs_wake() -> bool {
     (platform().wayland_primary_needs_wake)()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "macos"))]
 #[inline]
 #[doc(hidden)]
 pub fn ios_register_remote_notifications() {

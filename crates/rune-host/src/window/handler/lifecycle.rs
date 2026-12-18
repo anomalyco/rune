@@ -102,6 +102,8 @@ impl Windows {
             this.network_watch.sync(&this.hosts, &this.proxy);
             this.clock_watch.sync(&mut this.hosts, &this.proxy);
             crate::window::shell_hooks::incoming_settle();
+            #[cfg(target_os = "macos")]
+            crate::app::remote_notification::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
             this.cleanup(event_loop);

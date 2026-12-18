@@ -580,16 +580,16 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_share(f: impl Fn(&mut S, SharedContent, &mut Tx) + 'static) => on_share;
-        /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
-        /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
+        /// iOS and macOS: runs on the UI thread with the result of registering for remote (APNs)
+        /// notifications via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///
-        /// Wired to `UIApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
+        /// Wired to `UIApplicationDelegate` / `NSApplicationDelegate`'s `application:didRegisterForRemoteNotificationsWithDeviceToken:`
         /// (`Ok(raw_token_bytes)`) and `application:didFailToRegisterForRemoteNotificationsWithError:`
         /// (`Err(localized_description)`). Callbacks arriving before the first frame are buffered in
         /// arrival order and delivered before the first frame; callbacks arriving while running
         /// (including while backgrounded) wake the app and run in a normal update transaction.
         /// `UNUserNotificationCenter.delegate` is left untouched for the app to own. Never called on
-        /// non-iOS platforms.
+        /// other platforms.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -600,19 +600,19 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_remote_notification_token(f: impl Fn(&mut S, Result<Vec<u8>, String>, &mut Tx) + 'static) => on_remote_notification_token;
-        /// iOS: runs on the UI thread when UIKit delivers a background or silent remote notification
-        /// (`application:didReceiveRemoteNotification:fetchCompletionHandler:`).
+        /// iOS and macOS: runs on the UI thread when UIKit or AppKit delivers a remote
+        /// notification (`application:didReceiveRemoteNotification:fetchCompletionHandler:` on iOS,
+        /// `application:didReceiveRemoteNotification:` on macOS).
         ///
         /// Receives the `userInfo` dictionary serialized as a JSON string alongside a `Send + Sync`
-        /// [`crate::RemoteNotificationCompletion`] token. Call
+        /// [`crate::RemoteNotificationCompletion`] token. On iOS, call
         /// [`crate::RemoteNotificationCompletion::finish`] with a
         /// [`crate::RemoteNotificationFetchResult`] (on the UI thread or from a background worker)
-        /// once refresh work finishes. Dropping the token without calling `finish` (including on early
-        /// return or panic unwind), or leaving this hook unregistered, completes automatically with
-        /// [`crate::RemoteNotificationFetchResult::NoData`] so UIKit's completion block always runs
-        /// once. Deliveries arriving while backgrounded run on CPU without touching Metal or starting
-        /// `CADisplayLink`. `UNUserNotificationCenter.delegate` is left untouched. Never called on
-        /// non-iOS platforms.
+        /// once refresh work finishes; dropping it without calling `finish` completes automatically
+        /// with [`crate::RemoteNotificationFetchResult::NoData`]. On macOS, AppKit provides no
+        /// fetch-completion handler so the token is a no-op. `UNUserNotificationCenter.delegate` is
+        /// left untouched for the app to own.
+        /// Never called on other platforms.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, RemoteNotificationFetchResult, el};

@@ -385,6 +385,11 @@ fn run_configured(
         inspect,
     };
     super::shell_hooks::incoming_prepare();
+    #[cfg(target_os = "macos")]
+    let _remote_notifications_guard = {
+        crate::app::remote_notification::prepare();
+        crate::platform::macos::remote_notification::install_guard()
+    };
     crate::app::service::prepare(&config.service_messages);
     super::shell_hooks::instance_start_dbus(config.single_instance_dbus);
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -420,6 +425,8 @@ fn run_configured(
     let result = event_loop.run_app(&mut windows);
     crate::marks::mark("loop.exited");
     drop(_desktop_pointer_guard);
+    #[cfg(target_os = "macos")]
+    drop(_remote_notifications_guard);
     // Mark every surviving Wayland helper dead, detach any surviving `SessionLockWire`, and shut
     // down global TLS helpers *before* `linux_display_guard` / `wayland_owned_display` drops the
     // last `OwnedDisplayHandle` and closes `wl_display`.

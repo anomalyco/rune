@@ -147,6 +147,9 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
             crate::platform::wayland::primary_selection::wire::needs_wake_on_read,
         #[cfg(target_os = "ios")]
         ios_register_remote_notifications: crate::platform::ios::register_remote_notifications,
+        #[cfg(target_os = "macos")]
+        ios_register_remote_notifications:
+            crate::platform::macos::remote_notification::register_remote_notifications,
         take_foreground_requests: crate::platform::foreground::take_requests,
         live_page_url_gen: crate::platform::web_history::live_page_url_gen,
         live_page_url: crate::platform::web_history::live_page_url,

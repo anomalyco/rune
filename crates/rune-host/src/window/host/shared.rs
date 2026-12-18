@@ -258,6 +258,7 @@ impl Host {
             turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
+            remote_notifications: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         });

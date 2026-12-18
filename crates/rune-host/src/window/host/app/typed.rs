@@ -50,6 +50,7 @@ use crate::window::shell_hooks::{OnOpenArgs, ShortcutsGuard};
     /// `App::layout_seed`'s keeper, and the seed it was last given (or the launch's own).
     #[doc(hidden)] pub keep_layout: Option<Box<dyn FnMut(crate::LayoutSeed)>>,
     #[doc(hidden)] pub kept_layout: Option<crate::LayoutSeed>,
+    #[doc(hidden)] pub remote_notifications: Option<crate::app::remote_notification::RemoteNotificationHost<S>>,
     #[cfg(all(debug_assertions, not(target_os = "android")))]
     #[doc(hidden)] pub dev_state: Option<crate::app::DevState<S>>,
 }
@@ -91,6 +92,7 @@ impl<S: 'static> TypedWindowApp<S> {
             turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
+            remote_notifications: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         }
@@ -160,6 +162,7 @@ impl<S: 'static> TypedWindowApp<S> {
             turn_scope_key: None,
             keep_layout: None,
             kept_layout: None,
+            remote_notifications: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state: None,
         }
@@ -201,6 +204,7 @@ impl<S: 'static> TypedWindowApp<S> {
         Self {
             rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_active_space, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
+            remote_notifications: None,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
         }
@@ -570,6 +574,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
                 true
             });
         }
+        if let Some(rn) = self.remote_notifications.as_ref() && rn.has_pending() {
+            let _receiving = shortcuts.receiving();
+            let _ran = rn.drain_host(&mut self.rt, || menus.drain());
+        }
         super::sync_native_menubar_startup(self.rt.core_mut(), menus);
     }
 
@@ -583,6 +591,10 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             updated |= changed;
             menus.drain();
         });
+        if let Some(rn) = self.remote_notifications.as_ref() && rn.has_pending() && rn.drain_host(&mut self.rt, || menus.drain()) {
+            had_updates = true;
+            updated = true;
+        }
         if super::sync_native_menubar_after_drain(self.rt.core_mut(), menus) {
             updated = true;
         }
@@ -592,7 +604,11 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         (requests, had_updates, updated)
     }
 
-    fn has_updates(&self) -> bool { self.shared.has_updates() || self.rt.is_shared_stale() }
+    fn has_updates(&self) -> bool {
+        self.shared.has_updates()
+            || self.rt.is_shared_stale()
+            || self.remote_notifications.as_ref().is_some_and(crate::app::remote_notification::RemoteNotificationHost::has_pending)
+    }
 
     fn sync_shared_state(&mut self) -> bool { self.rt.sync_shared_revision() }
 
@@ -608,6 +624,9 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
     }
 
     fn close_shared(&mut self) {
+        if let Some(rn) = self.remote_notifications.as_mut() {
+            rn.shutdown();
+        }
         self.shared.close_host();
     }
 
