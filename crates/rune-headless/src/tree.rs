@@ -22,6 +22,7 @@ use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use rune::{El, KeyEvent, Mods, Tx};
 
@@ -91,8 +92,7 @@ enum Shown { Hidden, Path, Match }
 
 struct Filter { shown: Vec<Shown>, closed: Vec<bool> }
 
-#[derive(Default)]
-struct Visible { rows: Vec<usize>, row_of: Vec<usize> }
+struct Visible { rows: Vec<usize>, row_of: Vec<usize>, version: u64 }
 
 /// Data-agnostic tree topology, expand/collapse state, filter, multi-selection, type-ahead
 /// buffer, and keyboard cursor shared by `rune_kit::TreeModel` and custom headless trees.
@@ -150,6 +150,13 @@ impl TreeState {
     pub fn clear_selection(&mut self) { self.nodes.iter_mut().for_each(|n| n.selected = false); }
     pub fn is_filtering(&self) -> bool { self.filter.is_some() }
     pub fn visible_len(&self) -> usize { self.rows().rows.len() }
+
+    /// Process-unique identity of the cached visible row order.
+    ///
+    /// Stays unchanged across selection, cursor, and inline edit updates that leave the flattened
+    /// rows intact, and changes whenever the visible list is rebuilt (including across `clear` and
+    /// fresh `TreeState` replacements). Any future in-place node ID mutation must call `dirty()`.
+    pub fn visible_version(&self) -> u64 { self.rows().version }
 
     /// Updates cached viewport height and row height used for `PageUp` / `PageDown`.
     pub fn update_viewport(&mut self, height: f32, row_height: f32, tx: &mut Tx) {
@@ -472,7 +479,9 @@ impl TreeState {
 
     fn rows(&self) -> Ref<'_, Visible> {
         if self.visible.borrow().is_none() {
-            let mut v = Visible { rows: Vec::new(), row_of: vec![usize::MAX; self.nodes.len()] };
+            static NEXT_VISIBLE_VERSION: AtomicU64 = AtomicU64::new(1);
+            let version = NEXT_VISIBLE_VERSION.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut v = Visible { rows: Vec::new(), row_of: vec![usize::MAX; self.nodes.len()], version };
             let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
             while let Some(i) = stack.pop() {
                 if !self.shown(i) { continue; }
