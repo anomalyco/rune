@@ -520,18 +520,24 @@ fn live_region_name_strips_trailing_zwsp_while_preserving_repeat_notifications()
     only_zwsp.set_label("\u{200B}");
     let mut non_live = Node::new(Role::Label);
     non_live.set_live(Live::Off);
-    non_live.set_label("Keep\u{200B}");
+    // `Role::Label` has `label_comes_from_value() == true`, so its UIA `Name` reads `value`.
+    non_live.set_value("Keep\u{200B}");
+    let mut non_live_status = Node::new(Role::Status);
+    non_live_status.set_live(Live::Off);
+    non_live_status.set_label("Keep status\u{200B}");
 
     let ctx = make_context(vec![
-        (NodeId(0), container(Role::Window, "win", vec![NodeId(1), NodeId(2), NodeId(3)])),
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4)])),
         (NodeId(1), status),
         (NodeId(2), only_zwsp),
         (NodeId(3), non_live),
+        (NodeId(4), non_live_status),
     ]);
 
     assert_eq!(name_of(&ctx, NodeId(1)).as_deref(), Some("Disk full"));
     assert_eq!(name_of(&ctx, NodeId(2)), None);
     assert_eq!(name_of(&ctx, NodeId(3)).as_deref(), Some("Keep\u{200B}"));
+    assert_eq!(name_of(&ctx, NodeId(4)).as_deref(), Some("Keep status\u{200B}"));
 
     for raw in ["Disk full", "Disk full\u{200B}"] {
         let mut next = Node::new(Role::Status);

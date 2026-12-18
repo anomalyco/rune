@@ -5,11 +5,11 @@
 
 #![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
 
-use rune_a11y::{Action as Ak, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
+use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
 use super::node;
-use super::tree::{LINK_BASE, Walk, block_id, element_id, icon_id, line_id, lines_box_id, link_id, round};
+use super::tree::{LINK_BASE, Walk, block_id, element_id, icon_id, line_id, lines_box_id, round};
 use crate::el::{Extract, TextSpec};
 use crate::a11y_ext::SemanticViewA11yExt;
 use crate::runtime::semantic::SemanticView;
@@ -104,6 +104,7 @@ impl std::ops::Deref for LocalLines {
 /// materializing per-character `TextRun` nodes for long buffers.
 const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"));
 
+
 /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
 /// links and named inline icons of any text, pushed after it as its children.
 #[doc(hidden)] pub fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
@@ -118,16 +119,76 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
     let runs = (n.input.is_some() || spec.selectable) && !n.is_secure();
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
+    let has_heading = spec.cold.blocks.iter().any(|b| b.is_heading());
+    let mut deferred_links: Option<(Vec<Option<(AkId, AkNode)>>, Vec<bool>)> = None;
+    let db = view.drawn_box(i);
+    let box_base = [round(f64::from(db[0]) + w.shift[0]), round(f64::from(db[1]) + w.shift[1])];
+    let local_box = [0.0, 0.0, db[2] - db[0], db[3] - db[1]];
     if let Some((content, lines)) = found {
         let sel = crate::runtime::hooks::a11y_field_selection(view, i, &content, &lines);
         out.reserve(lines.len());
         let dr = view.drawn()[i];
         let base = [round(f64::from(dr[0]) + w.shift[0]), round(f64::from(dr[1]) + w.shift[1])];
-        if !spec.cold.blocks.iter().any(|b| b.is_heading()) {
-            for_each_run(lines, &content, n.id, base, w, |_, _, id, run, _| {
-                out[me].1.push_child(id);
-                out.push((id, run));
-            });
+        if !has_heading {
+            let wrappable = if !spec.redacted
+                && n.input.is_none()
+                && spec.positioned().is_none()
+                && !view.node_is_secure(i)
+            {
+                lang::flatten_wrappable_links(spec)
+            } else {
+                Vec::new()
+            };
+            if wrappable.is_empty() {
+                for_each_run(lines, &content, n.id, base, w, |_, _, _, id, run, _| {
+                    out[me].1.push_child(id);
+                    out.push((id, run));
+                });
+            } else {
+                let merged_uncopied = if spec.cold.uncopied.is_empty() {
+                    Vec::new()
+                } else {
+                    uncopied::merge_uncopied(&content, &spec.cold.uncopied)
+                };
+                let mut built = lang::build_link_nodes(view, i, spec, w, box_base, local_box);
+                let mut emitted = vec![false; built.len()];
+                let mut closed = vec![false; built.len()];
+                let mut active: Option<(usize, usize)> = None;
+                for_each_run(lines, &content, n.id, base, w, |l_start, l_end, _, id, run, _| {
+                    let (rs, re) = uncopied::trim_uncopied(&merged_uncopied, l_start, l_end);
+                    let owner = (rs < re).then(|| {
+                        let idx = wrappable.partition_point(|&(_, e, _)| e <= rs);
+                        wrappable.get(idx).and_then(|&(s, e, k)| {
+                            (rs >= s
+                                && re <= e
+                                && !closed[k]
+                                && (active.is_some_and(|(ak, _)| ak == k) || built[k].is_some()))
+                            .then_some(k)
+                        })
+                    }).flatten();
+                    if active.map(|(ak, _)| ak) != owner {
+                        if let Some((prev, _)) = active.take() {
+                            closed[prev] = true;
+                        }
+                        if let Some(k) = owner
+                            && let Some((lid, lnode)) = built[k].take()
+                        {
+                            emitted[k] = true;
+                            out[me].1.push_child(lid);
+                            let slot = out.len();
+                            out.push((lid, lnode));
+                            active = Some((k, slot));
+                        }
+                    }
+                    if let Some((_, slot)) = active {
+                        out[slot].1.push_child(id);
+                    } else {
+                        out[me].1.push_child(id);
+                    }
+                    out.push((id, run));
+                });
+                deferred_links = Some((built, emitted));
+            }
         } else {
             struct OpenHeading {
                 para: usize,
@@ -163,7 +224,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
             let mut para_idx = 0usize;
             let bytes = content.as_bytes();
             let mut extras: Vec<(AkId, AkNode)> = Vec::with_capacity(lines.len());
-            for_each_run(lines, &content, n.id, base, w, |l_start, run_text, id, run, bounds| {
+            for_each_run(lines, &content, n.id, base, w, |l_start, _, run_text, id, run, bounds| {
                 let start = l_start.min(bytes.len());
                 if start < byte_at {
                     byte_at = 0;
@@ -228,48 +289,20 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
         }
     }
     if spec.redacted { return; }
-    let db = view.drawn_box(i);
-    let box_base = [round(f64::from(db[0]) + w.shift[0]), round(f64::from(db[1]) + w.shift[1])];
-    let local_box = [0.0, 0.0, db[2] - db[0], db[3] - db[1]];
-    let boxes = view.link_boxes(i, local_box);
-    for (k, l) in spec.cold.links.iter().enumerate() {
-        let Some(r) = boxes.iter().filter(|(j, _)| *j == k).fold(None, |u: Option<[f32; 4]>, (_, r)| {
-            Some(u.map_or(*r, |u| [u[0].min(r[0]), u[1].min(r[1]), u[2].max(r[2]), u[3].max(r[3])]))
-        }) else { continue };
-        let role = crate::a11y::roles::map(l.role, &crate::a11y::roles::RoleCtx {
-            pressable: true, focusable: true, input: false, multiline: false, secure: false, scrolls: false, modal: false,
-            default_button: false, labelled: true, keyed: true, has_text: true, image: false,
-        }).unwrap_or(Role::Link);
-        let mut link = AkNode::new(role);
-        let words = spoken_slice_with(spec, nodes[i].input.as_deref(), l.start, l.end);
-        link.set_label(l.label.as_deref().unwrap_or(words.as_ref()));
-        link.set_author_id(l.id.as_str());
-        if role == Role::Link
-            && let Some(url) = crate::runtime::selection::link_menu::link_url(spec, l)
-        {
-            link.set_url(url);
-        }
-        let bounds = AkRect {
-            x0: round(f64::from(r[0]) + box_base[0]), y0: round(f64::from(r[1]) + box_base[1]),
-            x1: round(f64::from(r[2]) + box_base[0]), y1: round(f64::from(r[3]) + box_base[1]),
-        };
-        if let Some(bounds) = w.clip_bounds(bounds, w.shift) { link.set_bounds(bounds); }
-        let disabled = view.node_disabled(i) || n.inert();
-        if disabled { link.set_disabled(); }
-        if view.allowed(i) {
-            if !disabled && spec.cold.on_link.is_some() { link.add_action(Ak::Click); }
-            if view.can_focus(i) { link.add_action(Ak::Focus); }
-            if !disabled
-                && (spec.cold.on_link_secondary.is_some()
-                    || (!view.ancestor_has_secondary_press(i)
-                        && crate::runtime::selection::link_menu::link_address(spec, l).is_some()))
+    if let Some((built, emitted)) = deferred_links {
+        for (k, entry) in built.into_iter().enumerate() {
+            if !emitted[k]
+                && let Some((id, link)) = entry
             {
-                link.add_action(Ak::ShowContextMenu);
+                out[me].1.push_child(id);
+                out.push((id, link));
             }
         }
-        let id = link_id(n.id, k);
-        out[me].1.push_child(id);
-        out.push((id, link));
+    } else if !spec.cold.links.is_empty() {
+        for (id, link) in lang::build_link_nodes(view, i, spec, w, box_base, local_box).into_iter().flatten() {
+            out[me].1.push_child(id);
+            out.push((id, link));
+        }
     }
     // An inline icon with a name (`InlineIcon::label`): an image where it draws, as
     // `<span role="img" aria-label>` is on a web page.
@@ -526,8 +559,16 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
         if !spec.cold.uncopied.is_empty() || !spec.cold.a11y_replacements.is_empty() {
             uncopied::strip_lines(&content, spec, &mut lines);
         }
-        if !n.is_secure() && !view.node_is_secure(i) && lang::has_span_lang(&spec.cold.span_styles) {
-            lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+        if !n.is_secure() && !view.node_is_secure(i) {
+            if lang::has_span_lang(&spec.cold.span_styles) {
+                lines = lang::split_lines_for_lang(Some(&content), lines, &spec.cold.span_styles, LINK_BASE as usize - 2, true);
+            }
+            if !spec.redacted && !spec.cold.blocks.iter().any(|b| b.is_heading()) {
+                let wrappable = lang::flatten_wrappable_links(spec);
+                if !wrappable.is_empty() {
+                    lines = lang::split_lines_for_link_ranges(Some(&content), lines, &wrappable, LINK_BASE as usize - 2, true);
+                }
+            }
         }
         lines = runs::chunk_lines(&content, lines);
         if lines.len() > (LINK_BASE as usize - 2) {

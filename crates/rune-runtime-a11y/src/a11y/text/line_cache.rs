@@ -124,6 +124,7 @@ impl LineCacheKey {
             && spec.cold.pills.is_empty()
             && spec.cold.uncopied.is_empty()
             && spec.cold.a11y_replacements.is_empty()
+            && spec.cold.links.is_empty()
             && !super::lang::has_span_lang(&spec.cold.span_styles)
         {
             0
@@ -137,6 +138,12 @@ impl LineCacheKey {
             }
             spec.cold.uncopied.hash(&mut h);
             spec.cold.a11y_replacements.hash(&mut h);
+            if !spec.cold.links.is_empty() {
+                (spec.redacted, spec.cold.blocks.iter().any(|b| b.is_heading())).hash(&mut h);
+                for l in &spec.cold.links {
+                    (l.start, l.end, l.label.is_none(), l.role == "link" || l.role.is_empty()).hash(&mut h);
+                }
+            }
             for s in &spec.cold.span_styles { if let Some(l) = s.span_lang() { (s.start(), s.end(), l).hash(&mut h); } }
             h.finish()
         };

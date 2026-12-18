@@ -253,6 +253,8 @@ pub mod text {
     use std::borrow::Cow;
     #[path = "text/custom_tests.rs"]
     mod custom_tests;
+    #[path = "text/link_runs_tests.rs"]
+    mod link_runs_tests;
     #[path = "text/long_field_tests.rs"]
     mod long_field_tests;
     #[path = "text/runs_alloc_tests.rs"]

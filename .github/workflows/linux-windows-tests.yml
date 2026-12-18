@@ -318,7 +318,7 @@ jobs:
           -p rune-log -p rune-markdown -p rune-patch -p rune-rand -p rune-sha
           -p rune-time -p rune-toml -p rune-unicode -p rune-url -p rune-webp
           -p rune-zstd -p rune-win32 -p rune-win-com
-          --features rune-perf-monitor/ui
+          --features rune-perf-monitor/ui,rune-a11y/windows
 
   windows-rune-core:
     name: Windows — Shard 2 (rune-core-suite)
