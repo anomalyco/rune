@@ -460,10 +460,11 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// On web, runs when an already-registered Service Worker has a waiting update
-    /// (`reg.waiting` on attach, or `updatefound` -> `installed` while `navigator.serviceWorker.controller`
-    /// is active, so first-ever installs do not fire). Listeners are torn down automatically on
-    /// app teardown.
+    /// On web, runs when the page's Service Worker has a waiting update (`reg.waiting` on attach,
+    /// or `updatefound` -> `installed` while `navigator.serviceWorker.controller` is active, so
+    /// first-ever installs do not fire). Checks `navigator.serviceWorker.getRegistration()` on
+    /// mount and falls back to `navigator.serviceWorker.ready` when the Service Worker is
+    /// registered after mount. Listeners are torn down automatically on app teardown.
     ///
     /// Call `rune::web::service_worker::apply_update()` (or
     /// `rune::web::service_worker::apply_update_with_message`) to ask the waiting worker to

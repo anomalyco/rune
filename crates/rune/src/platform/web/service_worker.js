@@ -42,8 +42,9 @@ function cancelActiveApply() {
 }
 
 /**
- * Watches the page's already-registered Service Worker for a waiting update.
- * Fires `onUpdate()` immediately if `reg.waiting` is already present, and whenever a newly
+ * Watches the page's Service Worker for a waiting update, checking `getRegistration()` first and
+ * falling back to `navigator.serviceWorker.ready` when the Service Worker is registered after
+ * mount. Fires `onUpdate()` immediately if `reg.waiting` is already present, and whenever a newly
  * found worker reaches `'installed'` while `navigator.serviceWorker.controller` is set (so
  * first-ever installs do not fire). Returns an idempotent dispose function.
  */
@@ -111,23 +112,35 @@ export function watchServiceWorkerUpdate(onUpdate) {
         attachInstalling(reg.installing);
     };
 
+    const attachRegistration = (found) => {
+        if (disposed || !found) return;
+        reg = found;
+        if (typeof reg.addEventListener === 'function') {
+            try {
+                reg.addEventListener('updatefound', onUpdateFound);
+            } catch {
+                // Ignore listener errors.
+            }
+        }
+        if (reg.waiting) {
+            notify(reg.waiting);
+        } else if (reg.installing && sw.controller) {
+            attachInstalling(reg.installing);
+        }
+    };
+
     try {
         Promise.resolve(sw.getRegistration())
             .then(
                 (found) => {
-                    if (disposed || !found) return;
-                    reg = found;
-                    if (typeof reg.addEventListener === 'function') {
-                        try {
-                            reg.addEventListener('updatefound', onUpdateFound);
-                        } catch {
-                            // Ignore listener errors.
-                        }
+                    if (disposed) return;
+                    if (found) {
+                        attachRegistration(found);
+                        return;
                     }
-                    if (reg.waiting) {
-                        notify(reg.waiting);
-                    } else if (reg.installing && sw.controller) {
-                        attachInstalling(reg.installing);
+                    const ready = sw.ready;
+                    if (ready && typeof ready.then === 'function') {
+                        return Promise.resolve(ready).then(attachRegistration, () => {});
                     }
                 },
                 () => {},

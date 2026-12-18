@@ -1,0 +1,1 @@
+- **Web (`App::on_service_worker_update`):** `watchServiceWorkerUpdate` now falls back to `navigator.serviceWorker.ready` when `navigator.serviceWorker.getRegistration()` resolves to a falsy value at mount time, so fresh sessions that register their Service Worker after mount/first paint still receive `updatefound` notifications.

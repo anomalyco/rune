@@ -318,3 +318,162 @@ test('exceptions thrown during getRegistration fulfillment produce zero unhandle
         process.off('unhandledRejection', onUnhandled);
     }
 });
+
+test('falls back to navigator.serviceWorker.ready when getRegistration resolves to undefined', async () => {
+    const ready1 = deferred();
+    const sw1 = new FakeTarget();
+    sw1.controller = null;
+    sw1.getRegistration = () => Promise.resolve(undefined);
+    sw1.ready = ready1.promise;
+
+    await withGlobals({ serviceWorker: sw1 }, { reload() {} }, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+
+        // SW registers and activates after mount (e.g. after first paint).
+        const reg = new FakeTarget();
+        sw1.controller = {};
+        ready1.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        assert.equal(reg.count('updatefound'), 1);
+
+        // Subsequent deployment while the tab stays open notifies once.
+        const w2 = new FakeWorker('installing');
+        reg.installing = w2;
+        reg.emit('updatefound');
+        assert.equal(w2.count('statechange'), 1);
+        w2.state = 'installed';
+        reg.waiting = w2;
+        w2.emit('statechange');
+        assert.equal(updates, 1);
+        assert.equal(w2.count('statechange'), 0);
+
+        // Dispose removes listeners attached via sw.ready.
+        dispose();
+        assert.equal(reg.count('updatefound'), 0);
+        const w3 = new FakeWorker('installing');
+        reg.installing = w3;
+        reg.emit('updatefound');
+        assert.equal(w3.count('statechange'), 0);
+        assert.equal(updates, 1);
+    });
+
+    // When sw.ready resolves to a registration with a waiting worker, notify immediately.
+    const ready2 = deferred();
+    const sw2 = new FakeTarget();
+    sw2.getRegistration = () => Promise.resolve(undefined);
+    sw2.ready = ready2.promise;
+
+    await withGlobals({ serviceWorker: sw2 }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        const reg = new FakeTarget();
+        reg.waiting = new FakeWorker('installed');
+        ready2.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 1);
+        assert.equal(reg.count('updatefound'), 1);
+        dispose();
+        assert.equal(reg.count('updatefound'), 0);
+    });
+});
+
+test('sw.ready respects dispose, ignores rejected/throwing ready, and is skipped when getRegistration finds a registration', async () => {
+    const rejections = [];
+    const onUnhandled = (reason) => rejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        // Dispose while sw.ready is pending prevents attaching or notifying on resolution.
+        const ready1 = deferred();
+        const sw1 = new FakeTarget();
+        sw1.getRegistration = () => Promise.resolve(undefined);
+        sw1.ready = ready1.promise;
+        await withGlobals({ serviceWorker: sw1 }, undefined, async () => {
+            let updates = 0;
+            const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+            await flushMicrotasks();
+            dispose();
+            const reg = new FakeTarget();
+            reg.waiting = new FakeWorker('installed');
+            ready1.resolve(reg);
+            await flushMicrotasks();
+            assert.equal(updates, 0);
+            assert.equal(reg.count('updatefound'), 0);
+        });
+
+        // Rejected sw.ready produces no notifications or unhandled rejections.
+        const sw2 = new FakeTarget();
+        sw2.getRegistration = () => Promise.resolve(undefined);
+        sw2.ready = Promise.reject(new Error('ready failed'));
+        await withGlobals({ serviceWorker: sw2 }, undefined, async () => {
+            let updates = 0;
+            const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+            await flushMicrotasks();
+            await new Promise((r) => setImmediate(r));
+            assert.equal(updates, 0);
+            dispose();
+        });
+
+        // Throwing sw.ready getter and hostile registration from sw.ready produce zero unhandled rejections.
+        const sw3 = new FakeTarget();
+        sw3.getRegistration = () => Promise.resolve(undefined);
+        Object.defineProperty(sw3, 'ready', {
+            get() {
+                throw new Error('ready getter blocked');
+            },
+        });
+        await withGlobals({ serviceWorker: sw3 }, undefined, async () => {
+            let updates = 0;
+            const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+            await flushMicrotasks();
+            await new Promise((r) => setImmediate(r));
+            assert.equal(updates, 0);
+            dispose();
+        });
+
+        const sw4 = new FakeTarget();
+        sw4.getRegistration = () => Promise.resolve(undefined);
+        sw4.ready = Promise.resolve({
+            addEventListener() {},
+            removeEventListener() {},
+            get waiting() {
+                throw new Error('hostile ready waiting getter');
+            },
+        });
+        await withGlobals({ serviceWorker: sw4 }, undefined, async () => {
+            let updates = 0;
+            const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+            await flushMicrotasks();
+            await new Promise((r) => setImmediate(r));
+            assert.equal(updates, 0);
+            dispose();
+        });
+
+        // When getRegistration already returns a registration, sw.ready is not read.
+        let readyReads = 0;
+        const existingReg = new FakeTarget();
+        const sw5 = new FakeTarget();
+        sw5.getRegistration = () => Promise.resolve(existingReg);
+        Object.defineProperty(sw5, 'ready', {
+            get() {
+                readyReads += 1;
+                return Promise.resolve(existingReg);
+            },
+        });
+        await withGlobals({ serviceWorker: sw5 }, undefined, async () => {
+            const dispose = watchServiceWorkerUpdate(() => {});
+            await flushMicrotasks();
+            assert.equal(readyReads, 0);
+            assert.equal(existingReg.count('updatefound'), 1);
+            dispose();
+        });
+
+        assert.equal(rejections.length, 0);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});
