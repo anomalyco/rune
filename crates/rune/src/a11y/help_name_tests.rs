@@ -132,8 +132,10 @@ fn existing_content_text_or_labelled_by_wins_over_help() {
     assert_eq!(tab_icon.label(), Some("Settings"));
     assert_eq!(tab_icon.description(), None);
 
+    let (pref_heading_id, _) = ak_node(&tree, "pref-heading");
     let (_, pref) = ak_node(&tree, "pref-btn");
     assert_eq!(pref.label(), Some("Preferences"));
+    assert_eq!(pref.labelled_by(), &[pref_heading_id]);
     assert_eq!(pref.description(), Some("Open workspace settings"));
 
     let (_, plain) = ak_node(&tree, "plain-text");
@@ -214,4 +216,45 @@ fn blank_help_and_help_when_truncated_do_not_become_name() {
     assert_eq!(dyn_btn.label(), None);
     assert_eq!(dyn_btn.description(), Some("Rotate"));
     assert_eq!(find(&rt.accessibility_json(), "dyn").unwrap()["name"], "Turn");
+}
+
+#[test]
+fn labelled_by_populates_target_node_id_and_tracks_visibility_changes() {
+    #[derive(Default)]
+    struct S {
+        hide_label: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let mut lbl = text("Workspace").key("ws-lbl");
+        if s.hide_label {
+            lbl = lbl.a11y_hidden();
+        }
+        col().size(400.0, 300.0).child(lbl).child(
+            row()
+                .key("ws-btn")
+                .role("button")
+                .labelled_by("ws-lbl")
+                .on_press(|_: &mut S| {}),
+        )
+    }
+    let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.a11y_activate("Window");
+    rt.a11y_update();
+    let tree = rt.accessibility_tree();
+    let (lbl_id, _) = ak_node(&tree, "ws-lbl");
+    let (_, btn) = ak_node(&tree, "ws-btn");
+    assert_eq!(btn.label(), Some("Workspace"));
+    assert_eq!(btn.labelled_by(), &[lbl_id]);
+
+    // Hiding the label from the accessibility tree keeps the resolved name text while clearing
+    // `labelled_by` (no dangling NodeId) and invalidating the cached node fingerprint.
+    rt.update(|s, _| s.hide_label = true);
+    rt.frame(0.0);
+    let upd = rt
+        .a11y_update()
+        .expect("hiding labelled_by target must emit an a11y update");
+    let (_, btn_upd) = ak_node(&upd, "ws-btn");
+    assert_eq!(btn_upd.label(), Some("Workspace"));
+    assert_eq!(btn_upd.labelled_by(), &[]);
 }

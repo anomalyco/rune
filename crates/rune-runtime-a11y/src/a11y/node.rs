@@ -241,6 +241,12 @@ fn role_with_text(
             m.proxy.actions, m.proxy.omit_bounds, m.proxy.modal, m.proxy.actions.is_some() && w.flags.has(WalkFlags::DELEGATED_A11Y)).hash(&mut h);
         if let Some(r) = m.range { [r.value, r.min, r.max, r.step.unwrap_or(f64::NAN)].map(f64::to_bits).hash(&mut h); }
         [m.controls.as_deref(), m.owns.as_deref()].map(|k| k.and_then(|k| rels.related_target(view, i, k)).map(|j| nodes[j].id.0)).hash(&mut h);
+        m.labelled_by
+            .as_deref()
+            .and_then(|k| rels.keyed(view, i, k))
+            .filter(|&j| in_tree(view, j) && !view.node_is_secure(j))
+            .map(|j| nodes[j].id.0)
+            .hash(&mut h);
     }
     if n.owns_portal() && !n.is_secure() {
         for j in rels.portal_owned(view, i) {
@@ -550,6 +556,14 @@ fn role_with_text(
         set_ak_enum!(node, m.orientation, set_orientation, Orientation => AkOrient { Horizontal, Vertical });
         set_ak_enum!(node, m.auto_complete, set_auto_complete, AutoComplete => AkAuto { Inline, List, Both });
         set_ak_enum!(node, m.current, set_aria_current, Current => AkCurrent { Page, Step, Location, Date, Time, True });
+        if let Some(j) = m
+            .labelled_by
+            .as_deref()
+            .and_then(|k| rels.keyed(view, i, k))
+            .filter(|&j| in_tree(view, j) && !view.node_is_secure(j))
+        {
+            node.set_labelled_by(vec![element_id(nodes[j].id)]);
+        }
         if let Some(j) = m.controls.as_deref().and_then(|k| rels.related_target(view, i, k)) {
             node.set_controls(vec![element_id(nodes[j].id)]);
         }

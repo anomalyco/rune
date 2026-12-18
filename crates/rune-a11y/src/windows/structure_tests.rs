@@ -378,6 +378,84 @@ fn structure_changed_emits_add_remove_and_coalesces_bulk_updates() {
         structure_events(&ev5),
         vec![(root_raw, StructureChangeType_ChildrenInvalidated, None)]
     );
+
+    // Simultaneous reorder + single addition must emit ChildrenInvalidated, not just ChildAdded.
+    let mut r6 = Node::new(Role::Window);
+    r6.set_children(vec![NodeId(4), NodeId(5), NodeId(3), NodeId(6)]);
+    let ev6 = apply_update(
+        &ctx,
+        vec![(NodeId(0), r6), (NodeId(6), Node::new(Role::Button))],
+    );
+    assert_eq!(
+        structure_events(&ev6),
+        vec![(root_raw, StructureChangeType_ChildrenInvalidated, None)]
+    );
+
+    // Simultaneous reorder + single removal must emit ChildrenInvalidated, not just ChildRemoved.
+    let mut r7 = Node::new(Role::Window);
+    r7.set_children(vec![NodeId(6), NodeId(4), NodeId(3)]);
+    let ev7 = apply_update(&ctx, vec![(NodeId(0), r7)]);
+    assert_eq!(
+        structure_events(&ev7),
+        vec![(root_raw, StructureChangeType_ChildrenInvalidated, None)]
+    );
+}
+
+#[test]
+fn structure_changed_tracks_reorders_and_visibility_inside_excluded_container() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut gc = Node::new(Role::GenericContainer);
+    gc.set_children(vec![NodeId(2), NodeId(3)]);
+    let ctx = make_context(
+        vec![
+            (NodeId(0), root),
+            (NodeId(1), gc),
+            (NodeId(2), Node::new(Role::Button)),
+            (NodeId(3), Node::new(Role::Button)),
+        ],
+        NodeId(0),
+    );
+    let root_el = simple(&ctx, NodeId(0));
+    let root_raw = root_el.as_raw();
+
+    // Reordering children inside an excluded GenericContainer notifies the visible parent.
+    let mut gc_swap = Node::new(Role::GenericContainer);
+    gc_swap.set_children(vec![NodeId(3), NodeId(2)]);
+    let ev_swap = apply_update(&ctx, vec![(NodeId(1), gc_swap)]);
+    assert_eq!(
+        structure_events(&ev_swap),
+        vec![(root_raw, StructureChangeType_ChildrenInvalidated, None)]
+    );
+
+    // Pure single append inside GenericContainer stays ChildAdded on the added child.
+    let mut gc_add = Node::new(Role::GenericContainer);
+    gc_add.set_children(vec![NodeId(3), NodeId(2), NodeId(4)]);
+    let ev_add = apply_update(
+        &ctx,
+        vec![(NodeId(1), gc_add), (NodeId(4), Node::new(Role::Button))],
+    );
+    let el4 = simple(&ctx, NodeId(4));
+    assert_eq!(
+        structure_events(&ev_add),
+        vec![(
+            el4.as_raw(),
+            StructureChangeType_ChildAdded,
+            Some(runtime_id_from_node_id(TreeId::ROOT, NodeId(4)))
+        )]
+    );
+
+    // Simultaneous reorder + single addition inside GenericContainer emits ChildrenInvalidated.
+    let mut gc_both = Node::new(Role::GenericContainer);
+    gc_both.set_children(vec![NodeId(2), NodeId(3), NodeId(4), NodeId(5)]);
+    let ev_both = apply_update(
+        &ctx,
+        vec![(NodeId(1), gc_both), (NodeId(5), Node::new(Role::Button))],
+    );
+    assert_eq!(
+        structure_events(&ev_both),
+        vec![(root_raw, StructureChangeType_ChildrenInvalidated, None)]
+    );
 }
 
 #[test]

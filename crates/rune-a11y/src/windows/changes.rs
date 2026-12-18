@@ -13,14 +13,15 @@ use rune_win32::Win32::{
 use crate::long_text::long_text;
 use crate::{
     A11yTree, BridgeChangeHandler, ChangeFlags, FilterResult, Live, NodeId, NodeRef, Role,
-    common_filter as filter, common_filter_with_root_exception as filter_with_root_exception,
+    common_filter as filter,
 };
 
 use super::adapter::init_uia;
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::document::{VisibleClip, is_text_boundary, visible_clip_rect};
-use super::node::{PlatformNode, runtime_id_from_node_id};
+use super::node::PlatformNode;
+use super::structure::StructureTracker;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
 use super::wrapper::NodeWrapper;
 
@@ -198,13 +199,6 @@ struct SelectionChanges {
     removed_items: FxHashSet<NodeId>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StructureChange {
-    ChildAdded(NodeId),
-    ChildRemoved(NodeId),
-    ChildrenInvalidated,
-}
-
 pub(crate) struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     pub(crate) queue: Vec<QueuedEvent>,
@@ -214,15 +208,7 @@ pub(crate) struct AdapterChangeHandler<'a> {
     /// all callbacks complete, and suppressed from `pending_text_changed` so removing a child
     /// `TextRun` never recreates a cached `PlatformNode` for an evicted parent text field.
     removed_ids: FxHashSet<NodeId>,
-    /// Nodes added or transitioning from excluded to included in this update; suppresses redundant
-    /// nested `StructureChanged` events on newly exposed containers.
-    newly_included_ids: FxHashSet<NodeId>,
-    /// Coalesced per-parent UIA structure changes flushed in `finish()`: one single add/remove
-    /// emits `ChildAdded` / `ChildRemoved`; any second change or mixed add+remove collapses into
-    /// a single `ChildrenInvalidated` on the parent so bulk updates never flood UIA.
-    structure_changed: FxHashMap<NodeId, StructureChange>,
-    structure_changed_order: Vec<NodeId>,
-    reordered_parents: Vec<NodeId>,
+    structure: StructureTracker,
     /// Ancestors of any `TextRun` / `Label` added, removed, or modified outside pure geometry in
     /// this update, populated before non-`TextRun` updates run so `is_bounds_or_transform_only`
     /// detects descendant text edits (including grandchildren) in O(1).
@@ -238,94 +224,10 @@ impl<'a> AdapterChangeHandler<'a> {
             text_changed: FxHashSet::default(),
             pending_text_changed: Vec::new(),
             removed_ids: FxHashSet::default(),
-            newly_included_ids: FxHashSet::default(),
-            structure_changed: FxHashMap::default(),
-            structure_changed_order: Vec::new(),
-            reordered_parents: Vec::new(),
+            structure: StructureTracker::default(),
             dirty_text_ancestors: FxHashSet::default(),
             selection_changed: FxHashMap::default(),
         }
-    }
-
-    fn record_structure_change(&mut self, parent_id: NodeId, change: StructureChange) {
-        match self.structure_changed.get_mut(&parent_id) {
-            Some(existing) if *existing == change => {}
-            Some(existing) => *existing = StructureChange::ChildrenInvalidated,
-            None => {
-                self.structure_changed.insert(parent_id, change);
-                self.structure_changed_order.push(parent_id);
-            }
-        }
-    }
-
-    fn record_child_added(&mut self, node: &NodeRef<'_>) {
-        self.newly_included_ids.insert(node.id());
-        if let Some(parent) = node.filtered_parent(&filter_with_root_exception) {
-            self.record_structure_change(parent.id(), StructureChange::ChildAdded(node.id()));
-        }
-    }
-
-    fn record_child_removed(&mut self, old_node: &NodeRef<'_>) {
-        if let Some(parent) = old_node.filtered_parent(&filter_with_root_exception) {
-            self.record_structure_change(parent.id(), StructureChange::ChildRemoved(old_node.id()));
-        }
-    }
-
-    fn take_structure_changes(&mut self, tree: &A11yTree) -> Vec<QueuedEvent> {
-        for pid in std::mem::take(&mut self.reordered_parents) {
-            if !self.structure_changed.contains_key(&pid) {
-                self.record_structure_change(pid, StructureChange::ChildrenInvalidated);
-            }
-        }
-        let mut out = Vec::new();
-        let tree_id = tree.tree_id();
-        for parent_id in self.structure_changed_order.drain(..) {
-            let Some(change) = self.structure_changed.remove(&parent_id) else {
-                continue;
-            };
-            if self.removed_ids.contains(&parent_id) || self.newly_included_ids.contains(&parent_id)
-            {
-                continue;
-            }
-            let Some(parent_node) = tree.node_by_id(parent_id) else {
-                continue;
-            };
-            if filter_with_root_exception(&parent_node) != FilterResult::Include {
-                continue;
-            }
-            let (target_id, change_type, runtime_id) = match change {
-                StructureChange::ChildAdded(child_id) => {
-                    if self.removed_ids.contains(&child_id)
-                        || !tree
-                            .node_by_id(child_id)
-                            .is_some_and(|c| filter(&c) == FilterResult::Include)
-                    {
-                        continue;
-                    }
-                    (
-                        child_id,
-                        StructureChangeType_ChildAdded,
-                        Some(runtime_id_from_node_id(tree_id, child_id)),
-                    )
-                }
-                StructureChange::ChildRemoved(child_id) => (
-                    parent_id,
-                    StructureChangeType_ChildRemoved,
-                    Some(runtime_id_from_node_id(tree_id, child_id)),
-                ),
-                StructureChange::ChildrenInvalidated => {
-                    (parent_id, StructureChangeType_ChildrenInvalidated, None)
-                }
-            };
-            if let Ok(node) = self.context.get_or_create_platform_node(target_id) {
-                out.push(QueuedEvent::StructureChanged {
-                    element: node.into_simple(),
-                    change_type,
-                    runtime_id,
-                });
-            }
-        }
-        out
     }
 
     fn mark_dirty_text_ancestors(&mut self, node: &NodeRef<'_>) {
@@ -451,7 +353,9 @@ impl<'a> AdapterChangeHandler<'a> {
                 });
             }
         }
-        let mut struct_events = self.take_structure_changes(tree);
+        let mut struct_events =
+            self.structure
+                .take_events(self.context, tree, &self.removed_ids);
         if !struct_events.is_empty() {
             struct_events.append(&mut self.queue);
             self.queue = struct_events;
@@ -590,7 +494,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if filter(node) != FilterResult::Include {
             return;
         }
-        self.record_child_added(node);
+        self.structure.record_child_added(node);
         let mut buffer = StringBuffer::acquire();
         let mut wrapper = NodeWrapper {
             node,
@@ -626,18 +530,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         let old_node_was_filtered_out = old_filter != FilterResult::Include;
         if new_filter != FilterResult::Include {
             if !old_node_was_filtered_out {
-                if new_filter == FilterResult::ExcludeNode
-                    && old_node.filtered_children(&filter).next().is_some()
-                {
-                    if let Some(parent) = old_node.filtered_parent(&filter_with_root_exception) {
-                        self.record_structure_change(
-                            parent.id(),
-                            StructureChange::ChildrenInvalidated,
-                        );
-                    }
-                } else {
-                    self.record_child_removed(old_node);
-                }
+                self.structure.record_became_excluded(old_node, new_filter);
                 if old_node.is_dialog()
                     && let Ok(platform_node) = self.context.get_or_create_platform_node(old_node.id())
                 {
@@ -654,6 +547,15 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
                 if old_wrapper.is_selection_item_pattern_supported() && old_wrapper.is_selected() {
                     self.handle_selection_state_change(old_node, false);
                 }
+            } else if old_filter == FilterResult::ExcludeNode
+                && new_filter == FilterResult::ExcludeNode
+                && flags.contains(ChangeFlags::CHILDREN)
+            {
+                self.structure
+                    .record_excluded_children_diff(old_node, new_node);
+            } else {
+                self.structure
+                    .record_wrapper_visibility(old_node, new_node, old_filter, new_filter);
             }
             return;
         }
@@ -665,48 +567,14 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
             return;
         }
         if old_node_was_filtered_out {
-            self.newly_included_ids.insert(new_node.id());
-            if let Some(parent) = new_node.filtered_parent(&filter_with_root_exception) {
-                let change = if old_filter == FilterResult::ExcludeNode
-                    && new_node.filtered_children(&filter).next().is_some()
-                {
-                    StructureChange::ChildrenInvalidated
-                } else {
-                    StructureChange::ChildAdded(new_node.id())
-                };
-                self.record_structure_change(parent.id(), change);
-            }
+            self.structure.record_became_included(old_filter, new_node);
         } else {
             if old_node.parent_id() != new_node.parent_id() {
-                let old_parent = old_node
-                    .filtered_parent(&filter_with_root_exception)
-                    .map(|p| p.id());
-                let new_parent = new_node
-                    .filtered_parent(&filter_with_root_exception)
-                    .map(|p| p.id());
-                if old_parent != new_parent {
-                    if let Some(pid) = old_parent {
-                        self.record_structure_change(
-                            pid,
-                            StructureChange::ChildRemoved(old_node.id()),
-                        );
-                    }
-                    if let Some(pid) = new_parent {
-                        self.record_structure_change(
-                            pid,
-                            StructureChange::ChildAdded(new_node.id()),
-                        );
-                    }
-                }
+                self.structure.record_reparented(old_node, new_node);
             }
-            if flags.contains(ChangeFlags::CHILDREN)
-                && !self.structure_changed.contains_key(&new_node.id())
-                && old_node
-                    .filtered_children(&filter)
-                    .map(|c| c.id())
-                    .ne(new_node.filtered_children(&filter).map(|c| c.id()))
-            {
-                self.reordered_parents.push(new_node.id());
+            if flags.contains(ChangeFlags::CHILDREN) {
+                self.structure
+                    .record_children_diff(old_node, new_node, new_node.id());
             }
         }
         let Ok(platform_node) = self.context.get_or_create_platform_node(new_node.id()) else {
@@ -776,7 +644,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if filter(node) != FilterResult::Include {
             return;
         }
-        self.record_child_removed(node);
+        self.structure.record_child_removed(node);
         if node.is_dialog() {
             let platform_node = PlatformNode::new(self.context, node.id());
             self.queue.push(QueuedEvent::Simple {

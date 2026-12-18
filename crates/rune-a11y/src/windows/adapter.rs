@@ -685,9 +685,9 @@ impl QueuedEvents {
                     element,
                     change_type,
                     runtime_id,
-                } => {
-                    raise_structure_changed(&element, change_type, runtime_id).ok();
-                }
+                } => match raise_structure_changed(&element, change_type, runtime_id).ok() {
+                    Ok(()) | Err(_) => {}
+                },
             }
         }
     }

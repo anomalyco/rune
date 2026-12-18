@@ -12,6 +12,7 @@ mod com;
 mod context;
 mod node;
 mod patterns;
+mod structure;
 mod table_scroll;
 mod text;
 mod document;
