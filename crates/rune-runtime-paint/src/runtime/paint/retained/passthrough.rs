@@ -702,7 +702,7 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
 
     #[inline]
     fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
-        rune_core::render_used::retained_layer_used().then(|| self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)).flatten()
+        super::latch::used().then(|| self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)).flatten()
     }
 
     #[inline]

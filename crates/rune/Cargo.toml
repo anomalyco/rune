@@ -810,6 +810,10 @@ name = "layer_hook_unregistered"
 required-features = ["text-selection", "virtual-list"]
 
 [[test]]
+name = "retained_layers_disabled"
+required-features = ["retained-paint", "virtual-list"]
+
+[[test]]
 name = "macos_harness"
 harness = false
 required-features = ["desktop-shell"]

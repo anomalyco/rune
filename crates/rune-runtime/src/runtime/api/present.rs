@@ -102,6 +102,9 @@ impl RuntimeCore {
         &mut self,
         update: PropertyUpdate,
     ) -> Option<Arc<PresentedFrame>> {
+        if !crate::present::PresentBridge::ENABLED {
+            return None;
+        }
         let now_s = hooks::paint::present_clock_s(self);
         let frame = hooks::paint::ensure_present_bridge(self, false)
             .send_property(update, now_s);
@@ -121,6 +124,9 @@ impl RuntimeCore {
         &mut self,
         patch: ScenePatch,
     ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
+        if !crate::present::PresentBridge::ENABLED {
+            return Err(PatchApplyError::Stopped);
+        }
         let now_s = hooks::paint::present_clock_s(self);
         let res = hooks::paint::ensure_present_bridge(self, false)
             .apply_external_patch(patch, now_s);

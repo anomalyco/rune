@@ -198,7 +198,9 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
     /// Lazily activates an implicit retained scrollport for a single scrolling vertical
     /// `virtual_rows` / `virtual_grid` viewport (keeping stationary frames zero-overhead).
     fn sync_auto_pose_scrollport_for_paint(&mut self) {
-        if self.paint.is_snapshot() { return; }
+        if !PresentBridge::ENABLED || self.paint.is_snapshot() {
+            return;
+        }
         let h = self.retained_hints();
         let (cg, ng) = (self.commit.commit_gen(), self.tree.nodes_gen());
         let has_explicit = self.tree.has_retained_layer

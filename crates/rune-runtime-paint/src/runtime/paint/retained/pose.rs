@@ -232,7 +232,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     /// scroll request moves a viewport outside the in-certificate `PoseOnly` path.
     #[inline]
     fn invalidate_pose_for_programmatic_scroll(&mut self) {
-        if rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
+        if super::latch::used() && self.paint.present.as_deref().and_then(PresentBridge::armed_pose_layer).is_some() {
             self.invalidate_pose_on_route(PoseRejectReason::UnrelatedDirtyOrCommit, None, Vec2::ZERO, false);
         }
     }
@@ -596,7 +596,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn last_composited_present_frame_id(&self) -> Option<crate::present::FrameId> {
-        if !rune_core::render_used::retained_layer_used() { return None; }
+        if !super::latch::used() { return None; }
         self.paint.present.as_deref().and_then(|b| {
             b.pending_pose_plan()
                 .map(|p| p.encoded_frame_id)
@@ -607,7 +607,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     /// Returns admission and exact rejection-reason telemetry for GPU pose-only retained scrolling.
     #[inline]
     fn present_pose_telemetry(&self) -> PoseTelemetry {
-        if !rune_core::render_used::retained_layer_used() { return PoseTelemetry::default(); }
+        if !super::latch::used() { return PoseTelemetry::default(); }
         self.paint.present.as_deref().map_or_else(PoseTelemetry::default, PresentBridge::pose_telemetry)
     }
 
@@ -722,7 +722,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     /// Whether any submitted retained frame is still awaiting a platform scanout timestamp.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn has_pending_present_confirmations(&self) -> bool { rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations) }
+    fn has_pending_present_confirmations(&self) -> bool { super::latch::used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_pending_confirmations) }
 
     /// Whether any eligible retained layer is currently live.
     #[inline]
@@ -733,28 +733,28 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn has_busy_retained_layers(&self) -> bool {
-        rune_core::render_used::retained_layer_used() && (self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active())
+        super::latch::used() && (self.paint.has_busy_retained_layers() || self.wheel_ease_pose_active())
     }
 
     /// Whether a newer `PresentedFrame` has not yet been composited into `self.instances`.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn has_uncomposited_retained_frame(&self) -> bool {
-        rune_core::render_used::retained_layer_used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
+        super::latch::used() && self.paint.present.as_deref().is_some_and(PresentBridge::has_uncomposited_frame)
     }
 
     /// Whether the lazy presenter still has active spring motion, scroll momentum, or an active `PoseOnly` `WheelEase` glide.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn retained_present_animating(&self) -> bool {
-        rune_core::render_used::retained_layer_used() && (self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active())
+        super::latch::used() && (self.paint.present.as_deref().is_some_and(PresentBridge::is_animating) || self.wheel_ease_pose_active() || self.only_armed_chrome_opacity_tracks_active())
     }
 
     /// Next host wake deadline requested by `InlinePresenter`, or `None` when unused/idle.
     #[inline]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> {
-        if !rune_core::render_used::retained_layer_used() { return None; }
+        if !super::latch::used() { return None; }
         self.paint.present.as_deref().and_then(PresentBridge::next_wake_deadline)
     }
 }

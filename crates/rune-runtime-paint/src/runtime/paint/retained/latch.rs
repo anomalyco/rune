@@ -26,20 +26,23 @@ use crate::runtime::paint::state::PaintState;
 use crate::runtime::{AppDriver, RuntimeCore};
 
 #[inline(always)]
-fn used() -> bool {
-    rune_core::render_used::retained_layer_used()
+pub(super) fn used() -> bool {
+    PresentBridge::ENABLED && rune_core::render_used::retained_layer_used()
 }
 
-/// Latches `RETAINED_LAYER` when an active `El::virtual_rows` / `El::virtual_grid` /
-/// `El::virtualize` list can lazily promote a vertical scrollport onto the implicit auto-pose path
-/// without an explicit `El::retained_layer`.
+/// Latches `RETAINED_LAYER` when `PresentBridge::ENABLED` and an active `El::virtual_rows` /
+/// `El::virtual_grid` / `El::virtualize` list can lazily promote a vertical scrollport onto the
+/// implicit auto-pose path without an explicit `El::retained_layer`.
 ///
-/// Only checks `USED_VIRTUAL` (never `RETAINED_LAYER`), so binaries without virtual lists fold
-/// `USED_VIRTUAL` to `false` first and discard the `mark_retained_layer()` store before folding
-/// `RETAINED_LAYER` to `false`.
+/// Only checks `PresentBridge::ENABLED` and `USED_VIRTUAL` (never `RETAINED_LAYER`), so binaries
+/// without retained layers or virtual lists fold the branch to `false` first and discard the
+/// `mark_retained_layer()` store before folding `RETAINED_LAYER` to `false`.
 #[inline(always)]
 fn latch_if_virtual_active(rt: &RuntimeCore) {
-    if crate::el::used::USED_VIRTUAL.load(Ordering::Relaxed) && !rt.commit.virtuals.is_empty() {
+    if PresentBridge::ENABLED
+        && crate::el::used::USED_VIRTUAL.load(Ordering::Relaxed)
+        && !rt.commit.virtuals.is_empty()
+    {
         rune_core::render_used::mark_retained_layer();
     }
 }

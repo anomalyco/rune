@@ -26,6 +26,13 @@ use crate::types::{FrameId, RetainedLayerId};
 
 pub(super) static FULL_POSE_STATE: PoseFastPathState = PoseFastPathState::Full;
 
+impl PresentBridge {
+    /// Whether this build compiles the full retained-layer [`PresentBridge`] implementation
+    /// (`feature = "retained-layers"` or `cfg(test)` on `rune-present`) rather than the inert
+    /// no-op stub.
+    pub const ENABLED: bool = cfg!(any(feature = "retained-layers", test));
+}
+
 #[cfg(any(feature = "retained-layers", test))]
 #[inline(always)]
 pub(super) fn used() -> bool {

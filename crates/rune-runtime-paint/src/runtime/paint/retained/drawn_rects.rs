@@ -150,7 +150,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// `reconcile_retired_pose_frame()`.
     #[inline]
     fn sync_captured_drawn_rects_latest(&self) {
-        if !rune_core::render_used::retained_layer_used()
+        if !super::latch::used()
             || self
                 .paint
                 .keep
@@ -462,7 +462,7 @@ impl PaintRetainedDrawnRectsCoreExt for RuntimeCore {
     /// host short-circuits from skipping `maybe_stage_arm_retained_pose`.
     #[inline]
     fn wants_pending_pose_arm(&self) -> bool {
-        rune_core::render_used::retained_layer_used()
+        super::latch::used()
             && !self.has_pending_input()
             && !self.stale()
             && !self.has_continuous_pose_blocker()
