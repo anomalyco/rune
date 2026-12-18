@@ -348,7 +348,7 @@ impl WebGpuDevice {
         let buffers = if buffers.is_empty() {
             empty_buffers()
         } else {
-            buffers.with_slice(Rc::from)
+            buffers.with_slice(|slice| Rc::from(slice))
         };
         WebGpuBindGroup {
             raw: Rc::new(raw),

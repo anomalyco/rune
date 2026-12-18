@@ -888,7 +888,7 @@ fn bind_group_buffers_use_smallbuf_inline_and_shared_empty_rc() {
             }
         }
         assert_eq!(buf.spilled(), n > 4);
-        let collected = if buf.is_empty() { empty_handles() } else { buf.with_slice(std::rc::Rc::from) };
+        let collected = if buf.is_empty() { empty_handles() } else { buf.with_slice(|slice| std::rc::Rc::from(slice)) };
         assert_eq!(collected.as_ref(), handles.as_slice());
         if n == 0 {
             assert!(std::rc::Rc::ptr_eq(&collected, &shared));
@@ -909,7 +909,7 @@ fn webgpu_bind_group_and_write_scratch_source_guards() {
     let pipeline_code = strip_rust_comments(include_str!("pipeline.rs"));
     assert!(pipeline_code.contains("SmallBuf<WebGpuBuffer, 4>"));
     assert!(pipeline_code.contains("empty_buffers()"));
-    assert!(pipeline_code.contains("buffers.with_slice(Rc::from)"));
+    assert!(pipeline_code.contains("buffers.with_slice(|slice| Rc::from(slice))"));
 
     let resources_code = strip_rust_comments(include_str!("resources.rs"));
     assert!(resources_code.contains("MAX_WRITE_SCRATCH_CAP: usize = 1 << 20"));
