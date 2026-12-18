@@ -576,12 +576,13 @@ pub(crate) fn stage_view_transition(
     out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool)>,
 ) {
     if let Some(tex) = view.texture() {
+        // Framebuffers are created with `layers: 1` (single mip, single layer).
         out.push((
             tex,
             view.inner.base_mip_level,
-            view.inner.mip_level_count,
+            view.inner.mip_level_count.min(1),
             view.inner.base_array_layer,
-            view.inner.array_layer_count,
+            view.inner.array_layer_count.min(1),
             layout,
             preserve_contents,
         ));
@@ -613,9 +614,9 @@ pub(crate) fn stage_transient_view(
         out.push(StagedTransient {
             tex_key: Arc::as_ptr(tex).addr(),
             base_mip: view.inner.base_mip_level,
-            mip_count: view.inner.mip_level_count,
+            mip_count: view.inner.mip_level_count.min(1),
             base_layer: view.inner.base_array_layer,
-            layer_count: view.inner.array_layer_count,
+            layer_count: view.inner.array_layer_count.min(1),
             layout,
             required,
             stored,

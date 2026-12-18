@@ -799,3 +799,162 @@ fn live_transient_load_validation_and_cross_cb_store_load_preservation() {
         );
     }
 }
+
+#[test]
+fn live_transient_single_layer_validity_and_transition_texture_guard() {
+    use crate::types::TextureViewDimension;
+
+    let Some((device, queue)) = open_test_device() else {
+        return;
+    };
+    let transient = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT;
+    let mk_tex = |layers| {
+        let desc = TextureDescriptor {
+            label: None,
+            size: Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: transient,
+            view_formats: &[],
+        };
+        device.0.create_texture(&desc).expect("transient texture")
+    };
+    fn begin_color(
+        enc: &mut super::super::command::VulkanCommandEncoder,
+        view: &super::VulkanTextureView,
+        load: LoadOp<Color>,
+        store: StoreOp,
+    ) -> Result<(), VulkanError> {
+        let atts = [Some(ColorAttachment {
+            view,
+            resolve_target: None,
+            ops: Operations { load, store },
+        })];
+        let desc = RenderPassDesc {
+            color_attachments: &atts,
+            depth_stencil_attachment: None,
+        };
+        enc.begin_render_pass(&desc).map(drop)
+    }
+    let clr = LoadOp::Clear(Color::TRANSPARENT);
+
+    // 1. Storing via a 2-layer transient view only renders and validates base_array_layer (0).
+    let arr = mk_tex(2);
+    let mk_view = |dim, base, count| {
+        arr.create_view(&TextureViewDescriptor {
+            dimension: Some(dim),
+            base_array_layer: base,
+            array_layer_count: Some(count),
+            ..Default::default()
+        })
+        .expect("view")
+    };
+    let (both, layer0, layer1) = (
+        mk_view(TextureViewDimension::D2Array, 0, 2),
+        mk_view(TextureViewDimension::D2, 0, 1),
+        mk_view(TextureViewDimension::D2, 1, 1),
+    );
+    let arr_key = Arc::as_ptr(&arr.inner).addr();
+    let mut enc = device.0.create_command_encoder().expect("enc");
+    begin_color(&mut enc, &both, clr, StoreOp::Store).expect("store 2-layer view");
+    assert!(enc.local_images.contains_key(&(arr_key, 0, 0)));
+    assert!(!enc.local_images.contains_key(&(arr_key, 0, 1)));
+    assert_eq!(
+        enc.local_transient.get(&(arr_key, 0, 0)).copied(),
+        Some((vk::ImageAspectFlags::empty(), vk::ImageAspectFlags::COLOR))
+    );
+    assert!(!enc.local_transient.contains_key(&(arr_key, 0, 1)));
+    queue
+        .0
+        .submit(vec![enc.finish().expect("finish")])
+        .expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert_eq!(
+        arr.committed_layout(0, 0),
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_eq!(arr.committed_layout(0, 1), vk::ImageLayout::UNDEFINED);
+    assert!(arr.inner.snapshot_transient_valid_aspects(0, 1).is_empty());
+
+    // Subsequent LoadOp::Load on unrendered layer 1 must fail at submit.
+    let mut enc_l1 = device.0.create_command_encoder().expect("enc_l1");
+    begin_color(&mut enc_l1, &layer1, LoadOp::Load, StoreOp::Discard).expect("record l1 load");
+    assert!(matches!(
+        queue.0.submit(vec![enc_l1.finish().expect("finish l1")]),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+
+    // Same-encoder: discard layer 1, store `both` (base 0), then load layer 1 -> immediate Err.
+    let mut enc_same = device.0.create_command_encoder().expect("enc_same");
+    begin_color(&mut enc_same, &layer1, clr, StoreOp::Discard).expect("discard l1");
+    begin_color(&mut enc_same, &both, clr, StoreOp::Store).expect("store base 0");
+    assert!(matches!(
+        begin_color(&mut enc_same, &layer1, LoadOp::Load, StoreOp::Discard),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+    drop(enc_same);
+
+    // Loading layer 0 after storing via `both` succeeds.
+    let mut enc_l0 = device.0.create_command_encoder().expect("enc_l0");
+    begin_color(&mut enc_l0, &layer0, LoadOp::Load, StoreOp::Store).expect("load l0");
+    queue
+        .0
+        .submit(vec![enc_l0.finish().expect("finish l0")])
+        .expect("submit l0");
+
+    // 2. Public `transition_texture` is a no-op on transient textures before Load and across Store->Load.
+    let tex = mk_tex(1);
+    let view = tex
+        .create_view(&TextureViewDescriptor::default())
+        .expect("view");
+    let mut enc_pre = device.0.create_command_encoder().expect("enc_pre");
+    enc_pre
+        .transition_texture(&tex, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .expect("no-op");
+    assert!(enc_pre.local_images.is_empty());
+    begin_color(&mut enc_pre, &view, LoadOp::Load, StoreOp::Discard).expect("record load");
+    assert!(matches!(
+        queue.0.submit(vec![enc_pre.finish().expect("finish pre")]),
+        Err(VulkanError::InvalidArgument(_))
+    ));
+
+    let mut enc_s = device.0.create_command_encoder().expect("enc_s");
+    begin_color(&mut enc_s, &view, clr, StoreOp::Store).expect("store");
+    let cb_store = enc_s.finish().expect("cb_store");
+    let mut enc_l = device.0.create_command_encoder().expect("enc_l");
+    enc_l
+        .transition_texture(&tex, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .expect("no-op");
+    enc_l
+        .transition_texture(&tex, vk::ImageLayout::GENERAL)
+        .expect("no-op");
+    assert!(enc_l.local_images.is_empty());
+    begin_color(&mut enc_l, &view, LoadOp::Load, StoreOp::Store).expect("load");
+    let cb_load = enc_l.finish().expect("cb_load");
+    let tr = cb_load
+        .uses
+        .image_transitions
+        .iter()
+        .find(|t| t.texture.raw() == tex.raw())
+        .expect("load transition");
+    assert!(!tr.first_use_barrier);
+    assert_eq!(
+        tr.assumed_initial.layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    queue
+        .0
+        .submit(vec![cb_store, cb_load])
+        .expect("Store -> transition_texture -> Load");
+    device.poll(PollType::wait_indefinitely()).expect("poll");
+    assert_eq!(
+        tex.committed_layout(0, 0),
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+}

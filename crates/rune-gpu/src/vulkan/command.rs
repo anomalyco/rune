@@ -430,6 +430,11 @@ impl VulkanCommandEncoder {
     /// Transitions all subresources of `texture` to `new_layout` locally (reconciled at submit).
     pub fn transition_texture(&mut self, texture: &VulkanTexture, new_layout: vk::ImageLayout) -> Result<(), VulkanError> {
         check_same_device(&self.shared, &texture.inner.shared)?;
+        if texture.usage().contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+            // Render passes own transient attachment transitions; an explicit `UNDEFINED -> optimal`
+            // barrier neither initializes contents nor is safe ahead of an earlier unsubmitted `Store`.
+            return Ok(());
+        }
         self.transition_subresources(
             texture, 0, texture.mip_level_count(), 0, texture.array_layer_count(), state_for_layout(new_layout),
         );
@@ -542,31 +547,26 @@ impl VulkanCommandEncoder {
     }
 
     fn validate_transient_view_load(&self, view: &VulkanTextureView, required: vk::ImageAspectFlags) -> Result<(), VulkanError> {
-        if required.is_empty() { return Ok(()); }
+        if required.is_empty() || view.inner.mip_level_count == 0 || view.inner.array_layer_count == 0 { return Ok(()); }
         let Some(tex) = view.inner.texture.as_ref() else { return Ok(()); };
-        let key = Arc::as_ptr(tex).addr();
-        let (bm, mc, bl, lc) = (view.inner.base_mip_level, view.inner.mip_level_count, view.inner.base_array_layer, view.inner.array_layer_count);
-        for mip in bm..bm.saturating_add(mc) {
-            for layer in bl..bl.saturating_add(lc) {
-                if let Some(&(_, valid)) = self.local_transient.get(&(key, mip, layer)) {
-                    let layout = self.local_images.get(&(key, mip, layer)).map_or(vk::ImageLayout::UNDEFINED, |e| e.2.layout);
-                    super::texture::validate_transient_attachment_load(required, layout, valid)?;
-                }
-            }
+        // Framebuffers are created with `layers: 1`, so only `(base_mip_level, base_array_layer)` is rendered.
+        let key = (Arc::as_ptr(tex).addr(), view.inner.base_mip_level, view.inner.base_array_layer);
+        if let Some(&(_, valid)) = self.local_transient.get(&key) {
+            let layout = self.local_images.get(&key).map_or(vk::ImageLayout::UNDEFINED, |e| e.2.layout);
+            super::texture::validate_transient_attachment_load(required, layout, valid)?;
         }
         Ok(())
     }
 
     fn record_transient_attachment(&mut self, st: &validate::StagedTransient) {
+        if st.mip_count == 0 || st.layer_count == 0 { return; }
         let post = super::texture::transient_post_pass_state(state_for_layout(st.layout), st.stored);
-        for mip in st.base_mip..st.base_mip.saturating_add(st.mip_count) {
-            for layer in st.base_layer..st.base_layer.saturating_add(st.layer_count) {
-                if let Some(entry) = self.local_images.get_mut(&(st.tex_key, mip, layer)) { entry.2 = post; }
-                match self.local_transient.entry((st.tex_key, mip, layer)) {
-                    Entry::Vacant(e) => { e.insert((st.required, st.stored)); }
-                    Entry::Occupied(mut e) => { e.get_mut().1 = st.stored; }
-                }
-            }
+        // Framebuffers are created with `layers: 1`, so only `(base_mip, base_layer)` is stored or discarded.
+        let key = (st.tex_key, st.base_mip, st.base_layer);
+        if let Some(entry) = self.local_images.get_mut(&key) { entry.2 = post; }
+        match self.local_transient.entry(key) {
+            Entry::Vacant(e) => { e.insert((st.required, st.stored)); }
+            Entry::Occupied(mut e) => { e.get_mut().1 = st.stored; }
         }
     }
 
