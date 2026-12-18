@@ -661,5 +661,8 @@ fn apply_final_image_states(transitions: &[SubresourceTransition]) {
         if let Some(slot) = lock_unpoison(&tr.texture.inner.subresource_states).get_mut(idx) {
             *slot = tr.final_state;
         }
+        if let Some(valid) = tr.final_valid_aspects {
+            tr.texture.inner.set_transient_valid_aspects(tr.mip, tr.layer, valid);
+        }
     }
 }

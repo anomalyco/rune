@@ -223,6 +223,7 @@ pub struct DepthStencilAttachmentKey {
     pub depth_store: u8,
     pub stencil_load: u8,
     pub stencil_store: u8,
+    pub initial_layout: vk::ImageLayout,
 }
 
 pub(crate) fn load_op_code<V>(op: &LoadOp<V>) -> u8 {
@@ -233,11 +234,11 @@ pub(crate) const fn store_op_code(op: StoreOp) -> u8 {
     match op { StoreOp::Store => 0, StoreOp::Discard => 1 }
 }
 
-const fn vk_load_op(code: u8) -> vk::AttachmentLoadOp {
+pub(crate) const fn vk_load_op(code: u8) -> vk::AttachmentLoadOp {
     match code { 0 => vk::AttachmentLoadOp::LOAD, 1 => vk::AttachmentLoadOp::CLEAR, _ => vk::AttachmentLoadOp::DONT_CARE }
 }
 
-const fn vk_store_op(code: u8) -> vk::AttachmentStoreOp {
+pub(crate) const fn vk_store_op(code: u8) -> vk::AttachmentStoreOp {
     match code { 0 => vk::AttachmentStoreOp::STORE, _ => vk::AttachmentStoreOp::DONT_CARE }
 }
 
@@ -295,7 +296,7 @@ pub(crate) fn get_or_create_render_pass(shared: &VulkanDeviceShared, key: &Rende
             store_op: vk_store_op(ds.depth_store),
             stencil_load_op: vk_load_op(ds.stencil_load),
             stencil_store_op: vk_store_op(ds.stencil_store),
-            initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            initial_layout: ds.initial_layout,
             final_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             ..Default::default()
         });
@@ -529,6 +530,7 @@ impl VulkanRenderPipeline {
             depth_stencil: desc.depth_stencil.as_ref().map(|ds| DepthStencilAttachmentKey {
                 format: ds.format, samples: desc.multisample.count.max(1),
                 depth_load: 0, depth_store: 0, stencil_load: 0, stencil_store: 0,
+                initial_layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             }),
         };
         let render_pass = get_or_create_render_pass(shared, &rp_key)?;

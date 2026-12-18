@@ -331,3 +331,22 @@ fn google_display_timing_abi_matches_vulkan_spec() {
         assert_eq!(offset_of!(PresentTimesInfoGOOGLE, p_times), 12);
     }
 }
+
+#[test]
+fn transient_attachment_and_lazy_memory_flags_match_vulkan_spec() {
+    assert_eq!(ImageUsageFlags::TRANSIENT_ATTACHMENT.as_raw(), 0x0000_0040);
+    let other_usage = ImageUsageFlags::TRANSFER_SRC
+        | ImageUsageFlags::TRANSFER_DST
+        | ImageUsageFlags::SAMPLED
+        | ImageUsageFlags::STORAGE
+        | ImageUsageFlags::COLOR_ATTACHMENT
+        | ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    assert!(!other_usage.intersects(ImageUsageFlags::TRANSIENT_ATTACHMENT));
+
+    assert_eq!(MemoryPropertyFlags::LAZILY_ALLOCATED.as_raw(), 0x0000_0010);
+    let other_mem = MemoryPropertyFlags::DEVICE_LOCAL
+        | MemoryPropertyFlags::HOST_VISIBLE
+        | MemoryPropertyFlags::HOST_COHERENT
+        | MemoryPropertyFlags::HOST_CACHED;
+    assert!(!other_mem.intersects(MemoryPropertyFlags::LAZILY_ALLOCATED));
+}

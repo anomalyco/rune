@@ -16,6 +16,7 @@ use crate::vulkan::vk_ffi as vk;
 use crate::types::TextureAspect;
 use crate::vulkan::command::{VulkanCommandBuffer, VulkanCommandEncoder};
 use crate::vulkan::device::{ImageAccessState, VulkanDeviceShared};
+use crate::vulkan::texture::validate_transient_attachment_load;
 use crate::vulkan::{VulkanError, texture_aspect_flags};
 
 /// Pure, hardware-free description of one subresource transition recorded in a command buffer.
@@ -29,6 +30,8 @@ pub(crate) struct FixupTransition {
     pub(crate) assumed_initial: ImageAccessState,
     pub(crate) final_state: ImageAccessState,
     pub(crate) first_use_barrier: bool,
+    pub(crate) required_aspects: vk::ImageAspectFlags,
+    pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
 }
 
 /// Planned global `VkMemoryBarrier` emitted ahead of a command buffer when `assumed_initial` is
@@ -86,16 +89,18 @@ fn resolve_src_stage(
 /// Plans per-command-buffer layout and memory fixup barriers for an entire submission batch without
 /// mutating global texture subresource state.
 ///
-/// The working `(tex_key, mip, layer) -> ImageAccessState` map is lazily seeded on first touch via
-/// `snapshot`, then advanced to each `cb_i`'s `final_state` before planning `cb_{i+1}`.
-pub(crate) fn plan_batch_layout_fixups<F>(
+/// The working `(tex_key, mip, layer) -> (ImageAccessState, vk::ImageAspectFlags)` map is lazily
+/// seeded on first touch via `snapshot`, validated for any transient `LoadOp::Load`, and advanced
+/// to each `cb_i`'s `final_state` (and `final_valid_aspects`) before planning `cb_{i+1}`.
+pub(crate) fn plan_batch_layout_fixups_checked<F>(
     batches: &[Vec<FixupTransition>],
     mut snapshot: F,
-) -> Vec<CbFixupPlan>
+) -> Result<Vec<CbFixupPlan>, VulkanError>
 where
-    F: FnMut(usize, usize, &FixupTransition) -> ImageAccessState,
+    F: FnMut(usize, usize, &FixupTransition) -> (ImageAccessState, vk::ImageAspectFlags),
 {
-    let mut working: HashMap<(usize, u32, u32), ImageAccessState> = HashMap::new();
+    let mut working: HashMap<(usize, u32, u32), (ImageAccessState, vk::ImageAspectFlags)> =
+        HashMap::new();
     let mut plans = Vec::with_capacity(batches.len());
 
     for (cb_idx, transitions) in batches.iter().enumerate() {
@@ -103,14 +108,23 @@ where
 
         for (tr_idx, tr) in transitions.iter().enumerate() {
             let key = (tr.tex_key, tr.mip, tr.layer);
-            let cur = *working
+            let (cur, cur_valid) = *working
                 .entry(key)
                 .or_insert_with(|| snapshot(cb_idx, tr_idx, tr));
+
+            validate_transient_attachment_load(tr.required_aspects, cur.layout, cur_valid)?;
 
             if matches!(
                 tr.assumed_initial.layout,
                 vk::ImageLayout::UNDEFINED | vk::ImageLayout::PREINITIALIZED
             ) {
+                if !tr.required_aspects.is_empty()
+                    && tr.assumed_initial.layout == vk::ImageLayout::UNDEFINED
+                {
+                    return Err(VulkanError::InvalidArgument(
+                        "cannot load transient attachment through a recorded UNDEFINED transition",
+                    ));
+                }
                 // Never emit a VkImageMemoryBarrier with `newLayout = UNDEFINED` (VUID-01198).
                 // Synchronize any prior layout/access via a global VkMemoryBarrier instead so
                 // `cb_i`'s own `UNDEFINED -> dst` transition is ordered after prior GPU work.
@@ -169,13 +183,39 @@ where
         // Advance per-submit working state to `cb_i`'s final state before planning `cb_{i+1}`,
         // leaving global `subresource_states` untouched until `vkQueueSubmit` succeeds.
         for tr in transitions {
-            working.insert((tr.tex_key, tr.mip, tr.layer), tr.final_state);
+            let key = (tr.tex_key, tr.mip, tr.layer);
+            let next_valid = tr.final_valid_aspects.unwrap_or_else(|| {
+                working
+                    .get(&key)
+                    .map_or(vk::ImageAspectFlags::empty(), |(_, v)| *v)
+            });
+            working.insert(key, (tr.final_state, next_valid));
         }
 
         plans.push(plan);
     }
 
-    plans
+    Ok(plans)
+}
+
+#[cfg(test)]
+pub(crate) fn plan_batch_layout_fixups<F>(
+    batches: &[Vec<FixupTransition>],
+    mut snapshot: F,
+) -> Vec<CbFixupPlan>
+where
+    F: FnMut(usize, usize, &FixupTransition) -> ImageAccessState,
+{
+    plan_batch_layout_fixups_checked(batches, |cb_idx, tr_idx, tr| {
+        let state = snapshot(cb_idx, tr_idx, tr);
+        let valid = if state.layout == vk::ImageLayout::UNDEFINED {
+            vk::ImageAspectFlags::empty()
+        } else {
+            tr.aspect_mask
+        };
+        (state, valid)
+    })
+    .expect("plan_batch_layout_fixups received invalid transient attachment load")
 }
 
 /// Materializes one optional preamble `VulkanCommandBuffer` per input command buffer, intended to
@@ -203,17 +243,20 @@ pub(crate) fn build_interleaved_layout_fixups(
                     assumed_initial: tr.assumed_initial,
                     final_state: tr.final_state,
                     first_use_barrier: tr.first_use_barrier,
+                    required_aspects: tr.required_aspects,
+                    final_valid_aspects: tr.final_valid_aspects,
                 })
                 .collect()
         })
         .collect();
 
-    let plans = plan_batch_layout_fixups(&batches, |cb_idx, tr_idx, tr| {
-        cbs[cb_idx].uses.image_transitions[tr_idx]
-            .texture
-            .inner
-            .snapshot_subresource(tr.mip, tr.layer)
-    });
+    let plans = plan_batch_layout_fixups_checked(&batches, |cb_idx, tr_idx, tr| {
+        let inner = &cbs[cb_idx].uses.image_transitions[tr_idx].texture.inner;
+        (
+            inner.snapshot_subresource(tr.mip, tr.layer),
+            inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),
+        )
+    })?;
 
     let mut preambles = Vec::with_capacity(plans.len());
     for plan in plans {
