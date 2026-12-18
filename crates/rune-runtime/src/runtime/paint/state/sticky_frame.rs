@@ -33,8 +33,10 @@ fn is_pure_viewport_band(f: &[f32; 8]) -> bool {
     overflow: Vec<(u32, u32)>,
     ancestors: BitVec,
     sticky_x_ancestors: BitVec,
+    sticky_y_ancestors: BitVec,
     ancestors_gen: Option<(u64, u64)>,
     has_below_sticky_x: bool,
+    has_below_sticky_y: bool,
 }
 
 /// Iterator yielding `&[f32; 8]` per node in a [`StickyFrameTable`].
@@ -127,8 +129,10 @@ impl StickyFrameTable {
         self.overflow.clear();
         self.ancestors.clear();
         self.sticky_x_ancestors.clear();
+        self.sticky_y_ancestors.clear();
         self.ancestors_gen = None;
         self.has_below_sticky_x = false;
+        self.has_below_sticky_y = false;
     }
 
     #[inline(always)]
@@ -139,6 +143,16 @@ impl StickyFrameTable {
     #[inline(always)]
     #[doc(hidden)] pub fn has_below_sticky_x(&self) -> bool {
         self.has_below_sticky_x
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn mark_below_sticky_y(&mut self) {
+        self.has_below_sticky_y = true;
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn has_below_sticky_y(&self) -> bool {
+        self.has_below_sticky_y
     }
 
     #[inline(always)]
@@ -156,38 +170,59 @@ impl StickyFrameTable {
         self.ancestors.get(i).copied().unwrap_or(false)
     }
 
+    #[inline]
+    fn mark_axis_ancestor(anc: &mut BitVec, i: usize, side: usize, n_nodes: usize) -> bool {
+        let bits = n_nodes * 2;
+        if anc.len() != bits {
+            anc.clear_and_resize(bits);
+        }
+        let bit = i * 2 + side;
+        if anc[bit] {
+            return true;
+        }
+        anc.set(bit, true);
+        false
+    }
+
+    #[inline(always)]
+    fn axis_ancestor_mask(anc: &BitVec, i: usize) -> u8 {
+        let bit = i * 2;
+        if bit + 1 >= anc.len() {
+            return 0;
+        }
+        u8::from(anc[bit]) | (u8::from(anc[bit + 1]) << 1)
+    }
+
     /// Marks node `i` as a strict ancestor (strictly beneath its enclosing horizontal scroll
     /// viewport) of a horizontal sticky node pinned to `side` (`0` = physical Left, `1` = physical
     /// Right). Lazily allocates `2 * n_nodes` bits only when a horizontal sticky node exists, and
     /// returns `true` when that `(i, side)` bit was already set.
     #[inline]
-    #[doc(hidden)] pub fn mark_sticky_x_ancestor(
-        &mut self,
-        i: usize,
-        side: usize,
-        n_nodes: usize,
-    ) -> bool {
-        let bits = n_nodes * 2;
-        if self.sticky_x_ancestors.len() != bits {
-            self.sticky_x_ancestors.clear_and_resize(bits);
-        }
-        let bit = i * 2 + side;
-        if self.sticky_x_ancestors[bit] {
-            return true;
-        }
-        self.sticky_x_ancestors.set(bit, true);
-        false
+    #[doc(hidden)] pub fn mark_sticky_x_ancestor(&mut self, i: usize, side: usize, n_nodes: usize) -> bool {
+        Self::mark_axis_ancestor(&mut self.sticky_x_ancestors, i, side, n_nodes)
     }
 
     /// Two-bit physical-side mask (`1` = Left, `2` = Right) of horizontal sticky descendants
     /// strictly beneath node `i` owned by `i`'s nearest enclosing horizontal scroll viewport.
     #[inline(always)]
     #[doc(hidden)] pub fn sticky_x_ancestor_mask(&self, i: usize) -> u8 {
-        let bit = i * 2;
-        if bit + 1 >= self.sticky_x_ancestors.len() {
-            return 0;
-        }
-        u8::from(self.sticky_x_ancestors[bit]) | (u8::from(self.sticky_x_ancestors[bit + 1]) << 1)
+        Self::axis_ancestor_mask(&self.sticky_x_ancestors, i)
+    }
+
+    /// Marks node `i` as a strict ancestor (strictly beneath its enclosing vertical scroll
+    /// viewport) of a vertical sticky or held node pinned to `side` (`0` = Top, `1` = Bottom).
+    /// Lazily allocates `2 * n_nodes` bits only when a vertical sticky/held node exists, and
+    /// returns `true` when that `(i, side)` bit was already set.
+    #[inline]
+    #[doc(hidden)] pub fn mark_sticky_y_ancestor(&mut self, i: usize, side: usize, n_nodes: usize) -> bool {
+        Self::mark_axis_ancestor(&mut self.sticky_y_ancestors, i, side, n_nodes)
+    }
+
+    /// Two-bit side mask (`1` = Top, `2` = Bottom) of vertical sticky or held descendants
+    /// strictly beneath node `i` owned by `i`'s nearest enclosing vertical scroll viewport.
+    #[inline(always)]
+    #[doc(hidden)] pub fn sticky_y_ancestor_mask(&self, i: usize) -> u8 {
+        Self::axis_ancestor_mask(&self.sticky_y_ancestors, i)
     }
 
     #[inline(always)]
@@ -251,6 +286,7 @@ impl StickyFrameTable {
         self.overflow.clear();
         self.idx.clear();
         self.has_below_sticky_x = false;
+        self.has_below_sticky_y = false;
         reserve_twin_headroom(&mut self.idx, n, 64);
         self.idx.resize(n, 0);
         if let Some(expected_key) = key
@@ -261,6 +297,7 @@ impl StickyFrameTable {
         }
         self.ancestors.clear_and_resize(n);
         self.sticky_x_ancestors.clear();
+        self.sticky_y_ancestors.clear();
         self.ancestors_gen = key;
         true
     }
@@ -473,6 +510,8 @@ impl StickyFrameTable {
         self.ancestors.shrink_tight(floor);
         let sticky_x_floor = if self.sticky_x_ancestors.len() == 0 { 0 } else { floor * 2 };
         self.sticky_x_ancestors.shrink_tight(sticky_x_floor);
+        let sticky_y_floor = if self.sticky_y_ancestors.len() == 0 { 0 } else { floor * 2 };
+        self.sticky_y_ancestors.shrink_tight(sticky_y_floor);
     }
 
     /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
@@ -482,7 +521,10 @@ impl StickyFrameTable {
         shrink_tight_clear(&mut self.overflow, 0);
         self.ancestors.shrink_tight_clear(node_floor);
         self.sticky_x_ancestors.shrink_tight_clear(0);
+        self.sticky_y_ancestors.shrink_tight_clear(0);
         self.ancestors_gen = None;
+        self.has_below_sticky_x = false;
+        self.has_below_sticky_y = false;
     }
 
     /// O(1) retained heap bytes of all backing buffers in this table.
@@ -493,5 +535,6 @@ impl StickyFrameTable {
             + self.overflow.capacity().saturating_mul(std::mem::size_of::<(u32, u32)>())
             + self.ancestors.heap_bytes()
             + self.sticky_x_ancestors.heap_bytes()
+            + self.sticky_y_ancestors.heap_bytes()
     }
 }

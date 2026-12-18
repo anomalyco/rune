@@ -468,3 +468,124 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_x_subtree() {
     }
     assert_eq!(layer_ys.len(), 3, "unexpected soft_fade_isolate layer count: {layer_ys:?}");
 }
+
+#[test]
+fn soft_fade_isolation_stays_scoped_to_below_sticky_y_subtree() {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        StickyTop,
+        StickyBottom,
+        Plain,
+    }
+    fn scroller(key: &'static str, fade: ScrollFade, kind: Kind) -> El {
+        let card = match kind {
+            Kind::StickyTop => col()
+                .key("card")
+                .size(100.0, 300.0)
+                .fill(BLUE)
+                .child(el().key("hdr").size(100.0, 30.0).fill(RED).sticky_top(0.0))
+                .child(el().key("body").size(100.0, 270.0).fill(GREEN)),
+            Kind::StickyBottom => col()
+                .key("card")
+                .size(100.0, 300.0)
+                .fill(BLUE)
+                .child(el().key("body").size(100.0, 270.0).fill(GREEN))
+                .child(el().key("ftr").size(100.0, 30.0).fill(RED).sticky_bottom(0.0)),
+            Kind::Plain => col()
+                .key("card")
+                .size(100.0, 300.0)
+                .fill(BLUE)
+                .child(el().key("hdr").size(100.0, 30.0).fill(RED))
+                .child(el().key("body").size(100.0, 270.0).fill(GREEN)),
+        };
+        col()
+            .key(key)
+            .size(100.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(fade)
+            .child(card)
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let below = ScrollFade::strength(24.0).below_sticky();
+        let plain = ScrollFade::strength(24.0);
+        let nested_outer = col()
+            .key("nested_outer")
+            .size(100.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(below)
+            .child(
+                col().key("wrap").size(100.0, 300.0).fill(BLUE).child(
+                    col()
+                        .key("nested_inner")
+                        .size(100.0, 100.0)
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(el().key("inner_hdr").size(100.0, 30.0).fill(RED).sticky_top(0.0))
+                        .child(el().key("inner_body").size(100.0, 200.0).fill(GREEN)),
+                ),
+            );
+        row()
+            .size(600.0, 120.0)
+            .child(scroller("active", below, Kind::StickyTop))
+            .child(scroller("plain", plain, Kind::StickyTop))
+            .child(scroller("non_sticky", below, Kind::Plain))
+            .child(nested_outer)
+            .child(scroller("unscrolled", below, Kind::StickyTop))
+            .child(scroller("bottom", below, Kind::StickyBottom))
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        for key in ["active", "plain", "non_sticky", "nested_outer"] {
+            tx.scroll_to_instant(key, 0.0, 40.0);
+        }
+    });
+    rt.frame(0.0);
+
+    let active_hdr = rt
+        .core()
+        .instances
+        .iter()
+        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false) && i.rect[0] < 50.0)
+        .expect("active sticky_top header rect");
+    assert_eq!(crate::render::unpack_fade(active_hdr.fade).0[1], 0.0, "active sticky_top header stays unfaded on top");
+    let active_body = rt
+        .core()
+        .instances
+        .iter()
+        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, true, false) && i.rect[0] < 50.0)
+        .expect("active body rect");
+    assert!((active_body.clip[1] - 30.0).abs() <= 0.5, "active body clips at sticky_top edge 30: {:?}", active_body.clip);
+    assert!(crate::render::unpack_fade(active_body.fade).0[1] > 0.0, "active body keeps top fade below header");
+
+    let bottom_ftr = rt
+        .core()
+        .instances
+        .iter()
+        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false) && i.rect[0] >= 500.0)
+        .expect("bottom sticky_bottom footer rect");
+    assert_eq!(crate::render::unpack_fade(bottom_ftr.fade).0[3], 0.0, "sticky_bottom footer stays unfaded on bottom");
+
+    let layer_xs: Vec<f32> = rt
+        .core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_LAYER)
+        .map(|i| i.rect[0])
+        .collect();
+    assert!(!layer_xs.iter().any(|&x| x < 50.0), "active below_sticky sticky_top card defers soft_fade_isolate: {layer_xs:?}");
+    assert!(!layer_xs.iter().any(|&x| x >= 500.0), "active below_sticky sticky_bottom card defers soft_fade_isolate: {layer_xs:?}");
+    for (label, expected_x) in [
+        ("non-below_sticky sibling scroller", 100.0_f32),
+        ("below_sticky sibling with non-sticky child", 200.0_f32),
+        ("outer wrapper of nested vertical scroller", 300.0_f32),
+        ("unscrolled below_sticky sticky_top scroller", 400.0_f32),
+    ] {
+        assert!(
+            layer_xs.iter().any(|&x| (x - expected_x).abs() <= 0.5),
+            "{label} must retain soft_fade_isolate at x={expected_x}: {layer_xs:?}",
+        );
+    }
+    assert_eq!(layer_xs.len(), 4, "unexpected soft_fade_isolate layer count: {layer_xs:?}");
+}

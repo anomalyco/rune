@@ -1,4 +1,4 @@
-//! Horizontal sticky-band fades under [`crate::ScrollFade::below_sticky`].
+//! Sticky-band fades and soft-fade deferral under [`crate::ScrollFade::below_sticky`].
 use super::*;
 
 /// Pre-band paint clip edges preserved for sticky children of `parent` while scrolled siblings
@@ -120,6 +120,63 @@ impl RuntimeCore {
         };
         (want_left && !edges.fade_style.end_only && left_hidden > 0.0)
             || (want_right && right_hidden > 0.0)
+    }
+
+    /// Whether node `i` must defer `soft_fade_isolate` so an enclosing vertical
+    /// [`crate::ScrollFade::below_sticky`] viewport's edge fade does not wrap a descendant
+    /// [`crate::El::sticky_top`] / [`crate::El::sticky_bottom`] (or held) element in an isolated
+    /// `marker.fade` layer that dims it despite `exempt_sticky_fade`.
+    ///
+    /// Restricted strictly to ancestors between an active vertical `below_sticky` scroll viewport
+    /// and a top/bottom sticky (or held) descendant owned by that same viewport, on a side
+    /// currently carrying vertical fade, positive edge width, and hidden scroll extent (including
+    /// `stick_bottom` slack via [`Self::stuck_offset`]). Unrelated scrollers, outer wrappers of
+    /// nested vertical scrollers, and unscrolled sides retain fade isolation.
+    #[doc(hidden)] pub fn defers_soft_fade_to_sticky_y(
+        &self,
+        i: usize,
+        fade: [f32; 4],
+    ) -> bool {
+        if (fade[1] == 0.0 && fade[3] == 0.0) || !self.scroll.sticky_frame.has_below_sticky_y() {
+            return false;
+        }
+        let mask = self.scroll.sticky_frame.sticky_y_ancestor_mask(i);
+        let want_top = fade[1] != 0.0 && (mask & 1) != 0;
+        let want_bottom = fade[3] != 0.0 && (mask & 2) != 0;
+        if !want_top && !want_bottom {
+            return false;
+        }
+        let Some(viewport) =
+            std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
+                .find(|&a| {
+                    let nd = &self.tree.nodes[a];
+                    nd.scroll.is_some() && nd.scroll_axes.y()
+                })
+        else {
+            return false;
+        };
+        let vp_node = &self.tree.nodes[viewport];
+        let edges = vp_node.scroll_edges;
+        if !edges.fade_style.below_sticky || edges.fade <= 0.0 {
+            return false;
+        }
+        let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
+            return false;
+        };
+        let stuck = self
+            .scene
+            .presented(vp_node.id)
+            .and_then(|p| self.stuck_offset(viewport, p.rect.edges()[3]));
+        let top_hidden = stuck.unwrap_or(st.offset) + f64::from(st.slack.height());
+        let bottom_hidden = if stuck.is_some() {
+            f64::from((-st.slack.height()).max(0.0))
+        } else {
+            (st.max - top_hidden).max(0.0)
+        };
+        (want_top && !edges.fade_style.end_only && top_hidden > 0.0)
+            || (want_bottom
+                && edges.fade_style.edge(edges.fade, true).1 > 0.0
+                && bottom_hidden > 0.0)
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], insets the horizontal paint clip and fade of
