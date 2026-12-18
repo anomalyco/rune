@@ -80,7 +80,8 @@ pub struct ErasedCombobox {
 
 impl ErasedCombobox {
     /// Creates a type-erased headless combobox keyed `key` reading from `state` and routing
-    /// mutations through `lens`.
+    /// mutations through `lens`. Defaults `has_popup` to `Some(HasPopup::Dialog)` to match the
+    /// controlled `role("dialog")` popup (override or clear with [`Self::has_popup`]).
     #[inline]
     pub fn new(
         key: impl Into<String>,
@@ -121,7 +122,9 @@ impl ErasedCombobox {
             invalid: false,
             read_only: false,
             modal_wheel_outside: false,
-            has_popup: Some(HasPopup::Listbox),
+            // Matches the controlled `Popover` popup's `role("dialog")` (WAI-ARIA 1.2);
+            // override or clear with `has_popup(...)`.
+            has_popup: Some(HasPopup::Dialog),
             controls: true,
             wire_trigger_role: true,
             trigger: None,
