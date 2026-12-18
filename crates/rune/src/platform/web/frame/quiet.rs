@@ -41,26 +41,43 @@ impl WebFrameHost<'_> {
         reason: web_math::draw_mode::CpuReason,
     ) {
         self.drawn = false;
+        if !self.r.presented {
+            let collapse = match self.window.html_canvas().as_ref() {
+                None => Some((true, (0, 0))),
+                Some(c) => {
+                    let hidden = super::super::health::canvas_hidden_or_detached(c);
+                    let client = (c.client_width(), c.client_height());
+                    let rect = c.get_bounding_client_rect();
+                    web_math::cpu_canvas::canvas_live_box_collapsed(
+                        hidden,
+                        client,
+                        (rect.width(), rect.height()),
+                    )
+                    .then_some((hidden, client))
+                }
+            };
+            if let Some((hidden, client)) = collapse {
+                let action =
+                    web_math::cpu_canvas::live_collapse_action(self.r.suspended, hidden, client);
+                self.r.suspended = true;
+                self.r.last_presented = None;
+                self.r.reset_idle_surface();
+                if let Some(cpu) = self.r.draw.cpu_mut() {
+                    cpu.on_host_resized();
+                }
+                if action == web_math::cpu_canvas::LiveCollapseAction::SuspendAndResetCachedSize {
+                    self.window.reset_cached_size();
+                }
+                return;
+            }
+        }
         self.r.cpu_blocked_on_gpu = true;
         self.r.note_covered_dirty();
         self.cpu_needs_gpu_at = Some(self.now.unwrap_or_else(crate::time::Instant::now));
-        let live_collapsed = self.window.html_canvas().as_ref().is_none_or(|c| {
-            let rect = c.get_bounding_client_rect();
-            web_math::cpu_canvas::canvas_live_box_collapsed(
-                super::super::health::canvas_hidden_or_detached(c),
-                (c.client_width(), c.client_height()),
-                (rect.width(), rect.height()),
-            )
-        });
-        if live_collapsed && !self.r.suspended {
-            self.r.frame_touch.mark_full();
-            self.window.reset_cached_size();
-        }
-        let covered = live_collapsed || self.r.is_covered_now();
         if web_math::cpu_canvas::should_fail_cpu_pre_present(
             self.r.presented,
             self.r.suspended,
-            covered,
+            self.r.is_covered_now(),
             size,
             reason,
         ) {

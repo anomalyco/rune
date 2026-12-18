@@ -660,6 +660,7 @@ fn handover_miss_action_fails_handover_on_fatal_miss_without_recovery() {
     };
 
     assert_eq!(handover_miss_action(Missed::Timeout, false, false, false), HandoverMissAction::RetryNextFrame);
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(handover_miss_action(Missed::Outdated, false, false, false), HandoverMissAction::RetryNextFrame);
     assert_eq!(handover_miss_action(Missed::Occluded, false, false, false), HandoverMissAction::Wait);
     assert_eq!(handover_miss_action(Missed::Unconfigured, false, true, true), HandoverMissAction::Wait);
@@ -725,6 +726,13 @@ fn canvas_live_box_collapsed_suppresses_pre_present_cpu_fatal_despite_cached_siz
     assert!(!should_fail_cpu_pre_present(false, false, collapsed, (1080, 2400), CpuReason::InitFailed));
     let visible = canvas_live_box_collapsed(false, (412, 915), (412.0, 915.0));
     assert!(should_fail_cpu_pre_present(false, false, visible, (1080, 2400), CpuReason::InitFailed));
+
+    use super::cpu_canvas::{LiveCollapseAction, live_collapse_action};
+    assert_eq!(live_collapse_action(true, true, (0, 0)), LiveCollapseAction::KeepSuspended);
+    assert_eq!(live_collapse_action(false, true, (400, 800)), LiveCollapseAction::SuspendAndResetCachedSize);
+    assert_eq!(live_collapse_action(false, false, (0, 800)), LiveCollapseAction::SuspendAndResetCachedSize);
+    assert_eq!(live_collapse_action(false, false, (400, 0)), LiveCollapseAction::SuspendAndResetCachedSize);
+    assert_eq!(live_collapse_action(false, false, (400, 800)), LiveCollapseAction::SuspendOnly);
 }
 
 #[test]

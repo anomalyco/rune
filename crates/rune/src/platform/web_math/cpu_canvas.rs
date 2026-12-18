@@ -723,6 +723,36 @@ pub(crate) fn canvas_live_box_collapsed(
         || bounding.1 <= 0.0
 }
 
+/// Action taken when pre-Frame-0 `CpuCanvas::paint` fails on a live collapsed canvas box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveCollapseAction {
+    /// Already suspended: stay idle without re-arming `ResizeObserver`.
+    KeepSuspended,
+    /// Transitioned `!suspended -> suspended` with a detached, hidden, or zero-client layout box:
+    /// reset cached `old_size` to `0x0` and re-arm `ResizeObserver` once.
+    SuspendAndResetCachedSize,
+    /// Transitioned `!suspended -> suspended` while the untransformed layout box is still
+    /// non-zero (for example `transform: scale(0)`): suspend without re-arming `ResizeObserver`,
+    /// which would immediately re-report the untransformed non-zero size.
+    SuspendOnly,
+}
+
+/// Chooses how to suspend a canvas whose live DOM box collapsed before Frame 0.
+#[inline]
+pub(crate) const fn live_collapse_action(
+    was_suspended: bool,
+    hidden_or_detached: bool,
+    client: (i32, i32),
+) -> LiveCollapseAction {
+    if was_suspended {
+        LiveCollapseAction::KeepSuspended
+    } else if hidden_or_detached || client.0 <= 0 || client.1 <= 0 {
+        LiveCollapseAction::SuspendAndResetCachedSize
+    } else {
+        LiveCollapseAction::SuspendOnly
+    }
+}
+
 #[cfg(test)]
 #[path = "cpu_canvas_tests.rs"]
 mod tests;
