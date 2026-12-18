@@ -348,7 +348,7 @@ fn corner_point_clear(dx: f32, dy: f32, radius: f32) -> bool {
 
 /// True when an inner rounded corner (`r_in`) inset `(dx, dy)` inside an outer rounded corner
 /// (`r_out`) stays clear of the outer corner's curve, including the `0.5` px AA band on both.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn corner_arc_clear(dx: f32, dy: f32, r_out: f32, r_in: f32) -> bool {
     if corner_point_clear(dx, dy, r_out) {
         return true;

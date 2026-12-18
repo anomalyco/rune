@@ -100,7 +100,7 @@ pub(super) fn gather_mask<const N: usize>(m: &[u8; N], lut: &[f32; 256]) -> ([f3
     all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn gather_lcd<const N: usize>(
     m: &[u8],
     channel: &[f32; 256],

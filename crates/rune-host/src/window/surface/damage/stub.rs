@@ -91,7 +91,7 @@ impl GlyphAtlas {
 }
 
 impl InlinePlan {
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn into_plan(self) -> Plan {
         match self {
             Self::All(why) => Plan::All(why),
@@ -274,7 +274,7 @@ impl Damage {
         MOST_PCT
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_scroll_hint_inline(
         &mut self,
         _prev: Option<&[Instance]>,
@@ -294,7 +294,7 @@ impl Damage {
         self.inline_all(size)
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_scroll_hint_and_most_inline(
         &mut self,
         _prev: Option<&[Instance]>,
@@ -420,7 +420,7 @@ impl Damage {
         self.inline_all(size)
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn plan_with_images_surfaces_and_whole_prefix_scroll_inline(
         &mut self,
         _prev: Option<&[Instance]>,

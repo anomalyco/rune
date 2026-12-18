@@ -43,7 +43,7 @@ use super::*;
 
 /// Resting edges for an actively animating `live_w_frac` / `live_h_frac` spring, or `None` when
 /// neither fraction is springing or the resting edges already match `cur_edges`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn frac_rest_edges(
     scene: &Scene,
     n: &Node,
@@ -119,7 +119,7 @@ use super::*;
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn flight_cover(
     launches: &flights::Launches,
     node_id: NodeId,

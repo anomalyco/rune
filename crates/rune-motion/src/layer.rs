@@ -244,7 +244,7 @@ impl Layer {
     /// `(offset, velocity)` at absolute time `now`. Physics layers return exactly `(0, 0)` once
     /// `now ≥ end`; timed layers (tweens, keyframe cubics) hold their end state, so the velocity
     /// a keyframe ends with is handed to the next one.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn sample(&self, now: f64) -> (f32, f32) {
         if self.kind == Kind::Rest
             || (now >= self.end && !matches!(self.kind, Kind::Tween | Kind::Poly))

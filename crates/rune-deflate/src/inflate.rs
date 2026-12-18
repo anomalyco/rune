@@ -227,7 +227,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn refill(&mut self) {
         if self.len >= 56 {
             return;
@@ -267,7 +267,7 @@ impl<'a> BitReader<'a> {
         Ok(val)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn decode(&mut self, table: HuffmanView<'_>) -> Result<u16, DeflateError> {
         let tb = u32::from(table.table_bits);
         if tb == 0 {

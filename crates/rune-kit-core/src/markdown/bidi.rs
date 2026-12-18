@@ -152,7 +152,7 @@ pub(super) fn shows_address(inl: &Inline, a: usize, b: usize, url: &str) -> bool
 fn units(inl: &Inline) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = Vec::new();
     let mut code: Vec<Range<usize>> = inl.spans.iter().filter(|s| matches!(s.2, Style::Code | Style::CodePad | Style::Math)).map(|s| s.0 as usize..s.1 as usize).collect();
-    code.sort_unstable_by_key(|r| r.start);
+    rune_core::sort::small_sort_unstable_by(&mut code, |a, b| a.start < b.start);
     for r in code {
         match out.last_mut() {
             Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
@@ -170,6 +170,6 @@ fn units(inl: &Inline) -> Vec<Range<usize>> {
             out.push(r);
         }
     }
-    out.sort_unstable_by_key(|r| r.start);
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| a.start < b.start);
     out
 }

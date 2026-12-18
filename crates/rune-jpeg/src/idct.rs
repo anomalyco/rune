@@ -130,7 +130,7 @@ pub(crate) fn idct_8x8(coeffs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], st
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn idct_1d(d: [i32; 8]) -> [i32; 8] {
     // Even part.
     let z2 = d[2];

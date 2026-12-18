@@ -42,7 +42,7 @@ pub fn exp(x: f32) -> f32 {
 }
 
 /// `(sin x, cos x)` with an absolute error under 3e-7 for |x| < 1e5.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub fn sin_cos(x: f32) -> (f32, f32) {
     let (q, r) = reduce_pio2(x);
     let z = r * r;
@@ -65,7 +65,7 @@ pub fn sin_cos(x: f32) -> (f32, f32) {
 }
 
 /// `x = q·π/2 + r` with |r| ≤ π/4; returns the low bits of q and r.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::approx_constant)]
 fn reduce_pio2(x: f32) -> (u32, f32) {
     if !x.is_finite() {

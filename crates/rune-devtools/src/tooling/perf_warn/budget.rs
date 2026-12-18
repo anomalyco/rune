@@ -52,7 +52,7 @@ impl Commit {
     }
 
     /// The commit is done; `why` is what made the frame commit, as `CommitWhy` bits.
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn end(self, why: u16) {
         let Some((start, outer)) = self.0 else { return };
         DEPTH.set(DEPTH.get() - 1);

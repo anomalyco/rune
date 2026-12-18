@@ -704,7 +704,7 @@ impl ZlibInflater {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn refill_bits(bit_buf: &mut u64, bit_len: &mut u32, input: &[u8], in_pos: &mut usize) {
     if *bit_len >= 56 {
         return;
@@ -727,7 +727,7 @@ fn refill_bits(bit_buf: &mut u64, bit_len: &mut u32, input: &[u8], in_pos: &mut 
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn try_decode_bits(
     bit_buf: &mut u64,
     bit_len: &mut u32,

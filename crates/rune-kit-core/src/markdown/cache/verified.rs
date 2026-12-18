@@ -281,7 +281,7 @@ impl VerifiedCache {
             .filter(|&(&k, s)| k != keep && !(now > 0 && s.commit + 1 >= now))
             .map(|(&k, s)| (s.used, k))
             .collect();
-        cold.sort_unstable_by_key(|&(used, _)| used);
+        rune_core::sort::small_sort_unstable_by(&mut cold, |a, b| a.0 < b.0);
         for (_, k) in cold {
             if self.map.len() <= self.max_entries && self.bytes <= byte_target {
                 break;
@@ -295,7 +295,7 @@ impl VerifiedCache {
         if self.map.len() > self.max_entries || (self.bytes > self.max_bytes && self.map.len() > 1) {
             let mut rest: Vec<(u64, VerifiedSlotKey)> =
                 self.map.iter().filter(|&(&k, _)| k != keep).map(|(&k, s)| (s.used, k)).collect();
-            rest.sort_unstable_by_key(|&(used, _)| used);
+            rune_core::sort::small_sort_unstable_by(&mut rest, |a, b| a.0 < b.0);
             for (_, k) in rest {
                 if self.map.len() <= self.max_entries && self.bytes <= self.max_bytes {
                     break;

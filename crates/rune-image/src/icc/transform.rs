@@ -208,7 +208,7 @@ impl CompiledTransform {
         None
     }
 
-    #[inline(always)]
+    #[inline]
     fn map_rgb(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
         match self {
             Self::MatrixShaper { lut_r, lut_g, lut_b, matrix } => {
@@ -348,7 +348,7 @@ impl GrayTransform {
     }
 
     /// Maps one 8-bit luminance channel to encoded RGB bytes in the target space.
-    #[inline(always)]
+    #[inline]
     pub(crate) fn map_luma(&self, g: u8) -> [u8; 3] {
         match self {
             Self::Shaper { lut } => {
