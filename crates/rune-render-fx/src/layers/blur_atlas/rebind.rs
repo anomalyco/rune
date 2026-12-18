@@ -4,6 +4,8 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
+use rune_alloc::SmallVec;
+
 use super::super::*;
 use super::{
     ATLAS_PARENT_ID, AtlasCaptureSlot, AtlasPage, BlurAtlasQuad, BlurPassUniform, PageCaptureMode,
@@ -38,8 +40,9 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
         let work_gen = fx.blur_pool.work_gen();
         let active_pages = fx.blur_atlas.active_pages;
 
+        let mut needed_parents: SmallVec<(u64, u32), 8> = SmallVec::new();
         for page_idx in 0..active_pages {
-            let mut needed_parents: Vec<(u64, u32)> = Vec::new();
+            needed_parents.clear();
             let tile_count = fx.blur_atlas.pages[page_idx].tiles.len();
             for ti in 0..tile_count {
                 let layer_idx = fx.blur_atlas.pages[page_idx].tiles[ti].layer_index;
