@@ -1,4 +1,4 @@
-use rune::{Color, Cx, Direction, El, Env, Runtime, col, el, text};
+use rune::{Color, Cx, Direction, El, Env, Runtime, col, el, row, text};
 use rune::rune_json::Value;
 
 use super::*;
@@ -244,7 +244,8 @@ fn leading_icon_custom_slot_mono_and_a11y() {
     assert_eq!(mono_std.line_height, k.ty.text_small_medium.line_px());
     assert_eq!(mono_std.tracking, k.ty.mono.tracking);
 
-    // Accessibility: status nodes with icon or leading keep their name and expose no decorative children.
+    // Accessibility: default badges are static (not live `status` regions), keep decorative vector
+    // icons hidden, expose inner label text once, and leave custom leading/trailing slots visible.
     let tree = rt.accessibility_json();
     for (key, expected_name) in [
         ("warning", "Warning"),
@@ -253,10 +254,28 @@ fn leading_icon_custom_slot_mono_and_a11y() {
         ("mono-compact", "E404"),
     ] {
         let node = find_a11y(&tree, key).unwrap_or_else(|| panic!("missing a11y node {key}"));
-        assert_eq!(node["role"], "status");
-        assert_eq!(node["name"], expected_name);
-        assert!(node["children"].is_null(), "{key} decorative children must stay hidden: {node}");
+        assert_ne!(
+            node["role"], "status",
+            "{key} must not default to live status: {node}"
+        );
+        assert!(
+            node.get("name").is_none(),
+            "{key} must not echo outer name: {node}"
+        );
+        assert!(
+            find_a11y(node, "icon").is_none(),
+            "{key} vector icon stays hidden: {node}"
+        );
+        assert_eq!(
+            find_a11y(node, "label").expect("label child")["name"],
+            expected_name
+        );
     }
+    let with_lead = find_a11y(&tree, "with-leading").expect("with-leading node");
+    assert!(
+        find_a11y(with_lead, "dot").is_some(),
+        "custom leading slot is exposed by default"
+    );
 }
 
 #[test]
@@ -358,6 +377,7 @@ fn badge_role_non_live_a11y_label_and_children_guard_against_echo() {
             )
             .child(
                 Badge::new("Rust")
+                    .role(Some("status"))
                     .a11y_children(true)
                     .icon(k.glyph.check)
                     .trailing(el().key("dismiss").role("button").label("Remove Rust").size(12.0, 12.0))
@@ -497,4 +517,83 @@ fn badge_custom_font_truncate_wrap_anywhere_and_dir() {
     let rtl_ic = child_of("dir-rtl", "icon");
     let rtl_lab = child_of("dir-rtl", "label");
     assert!(rtl_ic.rect[0] > rtl_lab.rect[0] + rtl_lab.rect[2]);
+}
+
+#[test]
+fn badge_default_exposes_trailing_button_and_divider_vertical_sets_orientation() {
+    fn v(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(300.0, 200.0)
+            .child(
+                Badge::new("Rust")
+                    .icon(k.glyph.check)
+                    .trailing(
+                        el().key("dismiss")
+                            .role("button")
+                            .label("Remove Rust")
+                            .size(12.0, 12.0),
+                    )
+                    .build(&k)
+                    .key("chip"),
+            )
+            .child(
+                Badge::new("Muted")
+                    .a11y_children(false)
+                    .trailing(el().key("hidden-slot").size(6.0, 6.0))
+                    .build(&k)
+                    .key("muted-chip"),
+            )
+            .child(
+                Badge::new("Live")
+                    .role(Some("status"))
+                    .build(&k)
+                    .key("live-badge"),
+            )
+            .child(Divider::horizontal().build(&k).key("div-h"))
+            .child(
+                row()
+                    .h(24.0)
+                    .child(Divider::vertical().build(&k).key("div-v")),
+            )
+    }
+    let mut rt = Runtime::new((), v, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    let chip = find_a11y(&tree, "chip").expect("chip");
+    assert_ne!(chip["role"], "status");
+    assert!(find_a11y(chip, "icon").is_none());
+    assert_eq!(find_a11y(chip, "label").expect("label")["name"], "Rust");
+    let dismiss = find_a11y(chip, "dismiss").expect("trailing dismiss exposed by default");
+    assert_eq!(
+        (dismiss["role"].as_str(), dismiss["name"].as_str()),
+        (Some("button"), Some("Remove Rust"))
+    );
+
+    let muted = find_a11y(&tree, "muted-chip").expect("muted-chip");
+    assert!(
+        find_a11y(muted, "hidden-slot").is_none(),
+        "a11y_children(false) still hides slot"
+    );
+
+    let live = find_a11y(&tree, "live-badge").expect("live-badge");
+    assert_eq!(
+        (live["role"].as_str(), live["name"].as_str()),
+        (Some("status"), Some("Live"))
+    );
+    assert!(
+        live["states"]
+            .as_array()
+            .is_some_and(|s| s.iter().any(|x| x.as_str() == Some("live-polite")))
+    );
+    assert!(live["children"].is_null());
+
+    let div_h = find_a11y(&tree, "div-h").expect("div-h");
+    assert!(
+        div_h.get("orientation").is_none(),
+        "horizontal divider keeps default orientation"
+    );
+    let div_v = find_a11y(&tree, "div-v").expect("div-v");
+    assert_eq!(div_v["orientation"].as_str(), Some("vertical"));
 }

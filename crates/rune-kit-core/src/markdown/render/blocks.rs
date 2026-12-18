@@ -122,8 +122,10 @@ impl Renderer<'_> {
             None => icon(t.check, t.size * 0.625).key("mark").color(t.mark).opacity(if checked { 1.0 } else { 0.0 }),
         };
         let (ml, mr) = self.s.task_margins(indent);
-        let mut control = el()
+        let control = el()
             .key("control")
+            .role("checkbox")
+            .label(item_label(item))
             .size(t.size, t.size)
             .ml(ml)
             .mr(mr)
@@ -134,28 +136,49 @@ impl Renderer<'_> {
             .border(1.0, border)
             .token_motion(t.motion)
             .focus_ring(1.0, 0.0, t.focus_ring)
-            .child(mark)
-            .a11y_hidden();
+            .child(mark.a11y_hidden());
+        let mut control = if active.is_some() {
+            control.checked_mixed().description_static("In progress")
+        } else {
+            control.checked(checked)
+        }
+        .read_only(!interactive)
+        .focus_selected(checked)
+        .focusable(interactive);
         if interactive {
             control = control.hover(t.hover);
             if let Some((enter, exit)) = t.hover_motion {
                 control = control.token_hover_motion(enter, exit);
             }
         }
-        let r = row().key(format!("i{k}")).role("checkbox").label(item_label(item));
-        let mut r = if active.is_some() { r.checked_mixed().description_static("In progress") } else { r.checked(checked) }
-            .read_only(!interactive)
-            .focus_selected(checked)
-            .focusable(interactive)
+        let task_handler = self
+            .on_task
+            .as_ref()
+            .filter(|_| !self.tasks_read_only)
+            .map(|on_task| (on_task, self.current_block_key.borrow().clone()));
+        if let Some((on_task, block_key)) = &task_handler {
+            // An open or in-progress box checks; a checked one unchecks.
+            control = on_task(
+                control.cursor(Cursor::Pointer),
+                block_key.clone(),
+                item_idx,
+                !checked,
+            );
+        }
+        let mut r = row()
+            .key(format!("i{k}"))
+            .role("listitem")
             .w_full()
             .child(control)
             .child(item_body.shrink());
         if let Some(sz) = set_size {
             r = r.position_in_set(k + 1, sz);
         }
-        if let Some(on_task) = self.on_task.as_ref().filter(|_| !self.tasks_read_only) {
-            let block_key = self.current_block_key.borrow().clone();
-            // An open or in-progress box checks; a checked one unchecks.
+        if let Some((on_task, block_key)) = task_handler {
+            // Keep the full-row pointer hit target on the listitem while keeping `role("checkbox")`
+            // and keyboard focus solely on `control`. `Action::Press` runs only on the single
+            // topmost primary target, so clicking `control`, an inline link, or a nested task item
+            // never double-toggles or bubbles into the enclosing row.
             r = on_task(r.cursor(Cursor::Pointer), block_key, item_idx, !checked);
         }
         r
@@ -378,16 +401,21 @@ fn item_label(blocks: &[Block]) -> String {
     for b in blocks {
         let text = match b {
             Block::Para(inl) | Block::Heading(_, inl) => unpadded_cow(&inl.text),
-            Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            Block::Code(s) | Block::Diff(s) | Block::Mermaid(s) if out.is_empty() => {
+                std::borrow::Cow::Borrowed(s.as_str())
+            }
             Block::Image { alt, .. } => std::borrow::Cow::Borrowed(alt.as_str()),
             _ => continue,
         };
-        if !text.is_empty() {
+        if !text.trim().is_empty() {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&text);
         }
+    }
+    if out.is_empty() {
+        return String::from("Task");
     }
     out
 }

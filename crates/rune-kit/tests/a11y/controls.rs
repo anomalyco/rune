@@ -304,7 +304,7 @@ fn status(s: &App, _: &mut Cx<App>) -> El {
     let k = kit();
     col()
         .gap(8.0)
-        .child(Badge::new("Beta").build(&k).key("beta"))
+        .child(Badge::new("Beta").role(Some("status")).build(&k).key("beta"))
         .child(Divider::horizontal().build(&k))
         .child(Keybind::new(&["Ctrl", "K"]).build(&k).key("keys"))
         .child(Spinner::new().build(&k).key("spinner"))

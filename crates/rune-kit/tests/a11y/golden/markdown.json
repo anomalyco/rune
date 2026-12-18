@@ -39,29 +39,57 @@
           "children": [
             {
               "actions": [
-                "click",
-                "focus"
+                "click"
+              ],
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "key": "control",
+                  "name": "tests pass",
+                  "role": "check-box",
+                  "states": [
+                    "checked"
+                  ]
+                },
+                {
+                  "key": "b0",
+                  "name": "tests pass",
+                  "role": "label"
+                }
               ],
               "key": "i0",
-              "name": "tests pass",
               "position": 1,
-              "role": "check-box",
-              "states": [
-                "checked"
-              ]
+              "role": "list-item"
             },
             {
               "actions": [
-                "click",
-                "focus"
+                "click"
+              ],
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus"
+                  ],
+                  "key": "control",
+                  "name": "docs",
+                  "role": "check-box",
+                  "states": [
+                    "unchecked"
+                  ]
+                },
+                {
+                  "key": "b0",
+                  "name": "docs",
+                  "role": "label"
+                }
               ],
               "key": "i1",
-              "name": "docs",
               "position": 2,
-              "role": "check-box",
-              "states": [
-                "unchecked"
-              ]
+              "role": "list-item"
             }
           ],
           "key": "b3",
