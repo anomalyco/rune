@@ -825,7 +825,12 @@ fn quiet_compositor_enables_preserving_copy_ring_scroll_blit_and_single_prepare_
         let out = drive_compositor_frame(&gpu, &mut app, &mut renderer, &mut damage, &targets[step % 3], size, preserving);
         assert_eq!(renderer.core.uploads.prefix_stats.frames_total - before, 1);
         if out.scroll_blit.is_some() {
-            assert_eq!(out.drawn, Ok(KeptDraw::Partial));
+            let expected = if matches!(out.copy_plan, Some(CopyPlan::SubRects(_))) {
+                Ok(KeptDraw::Partial)
+            } else {
+                Ok(KeptDraw::Whole)
+            };
+            assert_eq!(out.drawn, expected);
             saw_scroll_blit = true;
         }
     }

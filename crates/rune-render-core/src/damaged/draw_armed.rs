@@ -510,7 +510,7 @@ impl Renderer {
         if can_copy {
             d.last_copy_plan.record(copy_plan);
         }
-        d.drawn = Some(Ok(if partial { KeptDraw::Partial } else { KeptDraw::Whole }));
+        d.drawn = Some(Ok(copy_ring::kept_draw_for(partial, can_copy, copy_target, &copy_plan)));
         drop(d);
         drop(retired_scroll);
         true

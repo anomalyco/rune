@@ -291,8 +291,8 @@ impl FrameProfile {
 #[cfg(not(target_arch = "wasm32"))]
 use self::quiet_blit::{
     EmptyDamageBlitGate, can_prepare_unchanged_present_blit, has_no_effects,
-    try_draw_empty_damage_blit_core, try_draw_unchanged_present_blit_core,
-    ui_baseline_ready_for_unchanged_draw,
+    reset_unchanged_blit_fallback_present, try_draw_empty_damage_blit_core,
+    try_draw_unchanged_present_blit_core, ui_baseline_ready_for_unchanged_draw,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 use self::quiet_blit::retained_ready_for_unchanged_blit;
@@ -367,6 +367,17 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         #[cfg(target_arch = "wasm32")]
         let fast_blitted = false;
         if !fast_blitted {
+            // UnchangedPresentBlit does not arm damage, so the fallback draws whole without
+            // updating `d.drawn`; clear the synthetic 1x1 rect and flag so Present1 presents whole.
+            #[cfg(not(target_arch = "wasm32"))]
+            reset_unchanged_blit_fallback_present(
+                &mut prepared.part,
+                &mut l.damage.synthetic_present,
+            );
+            #[cfg(target_arch = "wasm32")]
+            {
+                prepared.part = None;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             let baseline_ready = ui_baseline_ready_for_unchanged_draw(
                 host.app.rt(),
