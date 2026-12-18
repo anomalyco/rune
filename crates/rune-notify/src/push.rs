@@ -314,6 +314,129 @@ pub(crate) fn decode_base64url(input: &str) -> Result<Vec<u8>, &'static str> {
 }
 
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+const P256_P: [u64; 4] = [
+    0xffff_ffff_ffff_ffff,
+    0x0000_0000_ffff_ffff,
+    0x0000_0000_0000_0000,
+    0xffff_ffff_0000_0001,
+];
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+const P256_B: [u64; 4] = [
+    0x3bce_3c3e_27d2_604b,
+    0x651d_06b0_cc53_b0f6,
+    0xb3eb_bd55_7698_86bc,
+    0x5ac6_35d8_aa3a_93e7,
+];
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_from_be(bytes: &[u8]) -> [u64; 4] {
+    let limb = |o: usize| {
+        u64::from_be_bytes([
+            bytes[o],
+            bytes[o + 1],
+            bytes[o + 2],
+            bytes[o + 3],
+            bytes[o + 4],
+            bytes[o + 5],
+            bytes[o + 6],
+            bytes[o + 7],
+        ])
+    };
+    [limb(24), limb(16), limb(8), limb(0)]
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_lt(a: [u64; 4], b: [u64; 4]) -> bool {
+    for i in (0..4).rev() {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+    }
+    false
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    (out, carry != 0)
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0u128;
+    for i in 0..4 {
+        let lhs = u128::from(a[i]);
+        let rhs = u128::from(b[i]) + borrow;
+        if lhs >= rhs {
+            out[i] = (lhs - rhs) as u64;
+            borrow = 0;
+        } else {
+            out[i] = ((1u128 << 64) + lhs - rhs) as u64;
+            borrow = 1;
+        }
+    }
+    (out, borrow != 0)
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (sum, carry) = p256_add_raw(a, b);
+    if carry || !p256_lt(sum, P256_P) {
+        p256_sub_raw(sum, P256_P).0
+    } else {
+        sum
+    }
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (diff, borrow) = p256_sub_raw(a, b);
+    if borrow {
+        p256_add_raw(diff, P256_P).0
+    } else {
+        diff
+    }
+}
+
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn p256_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut acc = [0u64; 4];
+    for limb in b.into_iter().rev() {
+        for bit in (0..64).rev() {
+            acc = p256_add(acc, acc);
+            if (limb >> bit) & 1 != 0 {
+                acc = p256_add(acc, a);
+            }
+        }
+    }
+    acc
+}
+
+/// Returns whether a 65-byte uncompressed SEC1 key (`0x04 || x || y`) lies on NIST P-256
+/// (`secp256r1`): `0 <= x, y < p` and `y^2 ≡ x^3 - 3x + b (mod p)`.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+fn is_valid_p256_point(bytes: &[u8; VAPID_PUBLIC_KEY_LEN]) -> bool {
+    let x = p256_from_be(&bytes[1..33]);
+    let y = p256_from_be(&bytes[33..65]);
+    if !p256_lt(x, P256_P) || !p256_lt(y, P256_P) {
+        return false;
+    }
+    let lhs = p256_mul(y, y);
+    let x2 = p256_mul(x, x);
+    let x3 = p256_mul(x2, x);
+    let three_x = p256_add(p256_add(x, x), x);
+    let rhs = p256_add(p256_sub(x3, three_x), P256_B);
+    lhs == rhs
+}
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 pub(crate) fn decode_vapid_public_key(
     vapid_key: &str,
 ) -> Result<[u8; VAPID_PUBLIC_KEY_LEN], PushError> {
@@ -333,6 +456,11 @@ pub(crate) fn decode_vapid_public_key(
     if bytes[0] != 0x04 {
         return Err(PushError::Failed(
             "invalid VAPID public key: expected uncompressed P-256 point (0x04 prefix)".into(),
+        ));
+    }
+    if !is_valid_p256_point(&bytes) {
+        return Err(PushError::Failed(
+            "invalid VAPID public key: point is not on the P-256 curve".into(),
         ));
     }
     Ok(bytes)
@@ -372,10 +500,57 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<String, PushError> {
         ));
     }
     let rest = &endpoint[8..];
-    if rest.is_empty() || rest.starts_with(['/', '?', '#']) {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return Err(PushError::Failed(
+            "PushSubscription endpoint has an invalid or missing host".into(),
+        ));
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((inner, tail)) = after_open.split_once(']') else {
+            return Err(PushError::Failed(
+                "PushSubscription endpoint has an unterminated IPv6 host".into(),
+            ));
+        };
+        if inner.contains(['[', ']']) {
+            return Err(PushError::Failed(
+                "PushSubscription endpoint has an invalid IPv6 host".into(),
+            ));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(PushError::Failed(
+                "PushSubscription endpoint has an invalid host/port".into(),
+            ));
+        };
+        (inner, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err(PushError::Failed(
+                "PushSubscription endpoint IPv6 host must be bracketed".into(),
+            ));
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() {
         return Err(PushError::Failed(
             "PushSubscription endpoint is missing a host".into(),
         ));
+    }
+    if let Some(p) = port {
+        let valid_port = !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n >= 1);
+        if !valid_port {
+            return Err(PushError::Failed(
+                "PushSubscription endpoint has an invalid port".into(),
+            ));
+        }
     }
     Ok(endpoint.to_owned())
 }

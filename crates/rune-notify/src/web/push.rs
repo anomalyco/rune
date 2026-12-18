@@ -227,10 +227,10 @@ async fn subscribe_inner(
     perm_promise: Option<Promise>,
 ) -> Result<PushSubscription, PushError> {
     if let Some(promise) = perm_promise {
-        let resolved = match JsFuture::from(promise).await {
-            Ok(val) => web_format::permission_from_str(val.as_string().as_deref()),
-            Err(_) => web::permission_now(),
-        };
+        let val = JsFuture::from(promise)
+            .await
+            .map_err(|err| classify_js_err(&err))?;
+        let resolved = web_format::permission_from_str(val.as_string().as_deref());
         if resolved != initial_perm {
             crate::deliver_permission(resolved);
         }

@@ -47,19 +47,43 @@ fn base64url_round_trips_and_rejects_malformed_inputs() {
     }
 }
 
+fn p256_uncompressed(x_hex: &str, y_hex: &str) -> [u8; VAPID_PUBLIC_KEY_LEN] {
+    let mut out = [0u8; VAPID_PUBLIC_KEY_LEN];
+    out[0] = 0x04;
+    for (i, slot) in out[1..33].iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&x_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    for (i, slot) in out[33..65].iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&y_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    out
+}
+
 #[test]
 fn vapid_public_key_decoding_enforces_uncompressed_p256() {
-    let mut key = [0u8; VAPID_PUBLIC_KEY_LEN];
-    key[0] = 0x04;
-    for (i, slot) in key[1..].iter_mut().enumerate() {
-        *slot = (i as u8).wrapping_mul(7).wrapping_add(1);
-    }
+    // Official NIST P-256 base point G, 2G, and -G = (Gx, p - Gy).
+    let gx = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+    let gy = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
+    let g2x = "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978";
+    let g2y = "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1";
+    let neg_gy = "b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a";
+    let p_hex = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff";
+    let key = p256_uncompressed(gx, gy);
     let unpadded = encode_base64url(&key);
     assert_eq!(unpadded.len(), 87);
     assert_eq!(decode_vapid_public_key(&unpadded).unwrap(), key);
-
-    let padded = format!("{unpadded}=");
-    assert_eq!(decode_vapid_public_key(&padded).unwrap(), key);
+    assert_eq!(
+        decode_vapid_public_key(&format!("{unpadded}=")).unwrap(),
+        key
+    );
+    assert_eq!(
+        decode_vapid_public_key(&encode_base64url(&p256_uncompressed(g2x, g2y))).unwrap(),
+        p256_uncompressed(g2x, g2y)
+    );
+    assert_eq!(
+        decode_vapid_public_key(&encode_base64url(&p256_uncompressed(gx, neg_gy))).unwrap(),
+        p256_uncompressed(gx, neg_gy)
+    );
 
     assert!(decode_vapid_public_key("").is_err());
     assert!(decode_vapid_public_key(&encode_base64url(&key[..64])).is_err());
@@ -71,6 +95,30 @@ fn vapid_public_key_decoding_enforces_uncompressed_p256() {
         let mut bad = key;
         bad[0] = bad_prefix;
         assert!(decode_vapid_public_key(&encode_base64url(&bad)).is_err());
+    }
+    // Off-curve point (Gy + 1), synthetic non-curve bytes, x >= p, y >= p, and (0, 0).
+    let mut off_curve = key;
+    off_curve[64] = off_curve[64].wrapping_add(1);
+    let mut synthetic = [0u8; VAPID_PUBLIC_KEY_LEN];
+    synthetic[0] = 0x04;
+    for (i, slot) in synthetic[1..].iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(7).wrapping_add(1);
+    }
+    let zero = [0x04u8].into_iter().chain([0u8; 64]).collect::<Vec<_>>();
+    for invalid in [
+        off_curve.as_slice(),
+        synthetic.as_slice(),
+        p256_uncompressed(p_hex, gy).as_slice(),
+        p256_uncompressed(gx, p_hex).as_slice(),
+        zero.as_slice(),
+    ] {
+        assert!(
+            matches!(
+                decode_vapid_public_key(&encode_base64url(invalid)),
+                Err(PushError::Failed(_))
+            ),
+            "expected off-curve VAPID key rejection"
+        );
     }
     assert!(matches!(
         decode_vapid_public_key("not+valid"),
@@ -89,13 +137,42 @@ fn support_endpoint_subscription_and_json_escaping() {
     assert!(!is_push_supported(true, Some(true), true, true, false));
 
     let ep = "https://fcm.googleapis.com/fcm/send/abc-123";
-    assert_eq!(validate_endpoint(ep).unwrap(), ep);
+    for good in [
+        ep,
+        "https://push.example.com:8443/v1?k=1",
+        "https://[::1]/push",
+        "https://[::1]:443/push",
+        "HTTPS://EXAMPLE.COM:443",
+        "https://example.com/push?a=@b",
+    ] {
+        assert_eq!(
+            validate_endpoint(good).unwrap(),
+            good,
+            "expected valid endpoint {good:?}"
+        );
+    }
     for bad in [
         "",
         "http://example.com/push",
         "javascript:alert(1)",
         "https://",
         "https:///x",
+        "https:///path",
+        "https://?q=1",
+        "https://#frag",
+        "https://:443/path",
+        "https://@/push",
+        "https://user:pass@example.com/push",
+        "https://example.com:/push",
+        "https://example.com:0/push",
+        "https://example.com:65536/push",
+        "https://example.com:abc/push",
+        "https://example.com:+443/push",
+        "https://[]/push",
+        "https://[::1/push",
+        "https://[::1]foo/push",
+        "https://[::1]:/push",
+        "https://::1/push",
         "https://ex.com/\n",
         "https://ex.com/ a",
     ] {
