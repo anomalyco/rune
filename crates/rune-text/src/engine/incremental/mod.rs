@@ -301,12 +301,10 @@ pub(crate) fn try_shape_incremental(
             return None;
         }
 
-        let mut win_builder = ShapedParagraphBuilder::new(
+        let Some(win_builder) = shaper.shape_window(
             p.new_text.len() as u32,
             old.base_level,
             old.quantize,
-        );
-        if !shaper.shape_window_into(
             p.new_text,
             win_start_byte..win_end_new_byte,
             analysis,
@@ -314,17 +312,16 @@ pub(crate) fn try_shape_incremental(
             collection,
             p.verified_faces,
             require_ascii_table,
-            &mut win_builder,
-        ) {
+        ) else {
             return None;
-        }
+        };
         if !win_builder.para_base_levels.is_empty() || !win_builder.isolate_events.is_empty() {
             return None;
         }
 
         let Some((left_seam, win_left_seam)) = verify_left_seam(
             old,
-            &win_builder,
+            win_builder,
             win_left_old_ci,
             core_left_ci,
             p.default_style_idx,
@@ -333,7 +330,7 @@ pub(crate) fn try_shape_incremental(
         };
         let Some((old_right_seam, win_right_seam)) = verify_right_seam(
             old,
-            &win_builder,
+            win_builder,
             win_right_old_ci,
             core_right_ci,
             byte_delta,
@@ -347,7 +344,7 @@ pub(crate) fn try_shape_incremental(
 
         let (shaped, run_delta, cluster_delta, window_has_notdef) = splice::splice_shaped_paragraph(
             old,
-            &win_builder,
+            win_builder,
             left_seam,
             old_right_seam,
             win_left_seam,

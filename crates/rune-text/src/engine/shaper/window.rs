@@ -57,16 +57,187 @@ pub(crate) fn take_old_certify_scan_bytes() -> usize {
     OLD_CERTIFY_SCAN_BYTES.with(|c| c.replace(0))
 }
 
+const MAX_WINDOW_BUILDER_VEC_CAP: usize = 4_096;
+
+#[inline]
+fn reset_window_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_WINDOW_BUILDER_VEC_CAP {
+        v.shrink_to(MAX_WINDOW_BUILDER_VEC_CAP);
+    }
+}
+
+#[inline]
+fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn reset_window_builder(
+    builder: &mut ShapedParagraphBuilder,
+    text_len: u32,
+    base_level: BidiLevel,
+    quantize: bool,
+) {
+    let ShapedParagraphBuilder {
+        text_len: dst_text_len,
+        base_level: dst_base_level,
+        quantize: dst_quantize,
+        runs,
+        run_style_indices,
+        clusters,
+        glyphs,
+        faces,
+        font_metrics,
+        normalized_coords,
+        span_metrics,
+        span_flags,
+        style_span_ids,
+        cluster_style_indices,
+        has_multi_span_cluster,
+        ligature_advances,
+        large_cluster_byte_lens,
+        large_cluster_glyph_lens,
+        large_run_coords,
+        para_base_levels,
+        l1_resettable_clusters,
+        isolate_events,
+    } = builder;
+    *dst_text_len = text_len;
+    *dst_base_level = base_level;
+    *dst_quantize = quantize;
+    *has_multi_span_cluster = false;
+    reset_window_vec(runs);
+    reset_window_vec(run_style_indices);
+    reset_window_vec(clusters);
+    reset_window_vec(glyphs);
+    reset_window_vec(faces);
+    reset_window_vec(font_metrics);
+    reset_window_vec(normalized_coords);
+    reset_window_vec(span_metrics);
+    reset_window_vec(span_flags);
+    reset_window_vec(style_span_ids);
+    reset_window_vec(cluster_style_indices);
+    reset_window_vec(ligature_advances);
+    reset_window_vec(large_cluster_byte_lens);
+    reset_window_vec(large_cluster_glyph_lens);
+    reset_window_vec(large_run_coords);
+    reset_window_vec(para_base_levels);
+    reset_window_vec(l1_resettable_clusters);
+    reset_window_vec(isolate_events);
+}
+
 impl Shaper {
+    /// Heap bytes retained by the pooled incremental [`ShapedParagraphBuilder`] (box + 18 `Vec`
+    /// capacities, excluding shared `FontBlob` bytes).
+    pub(crate) fn window_builder_retained_bytes(&self) -> usize {
+        let Some(b) = self.window_builder.as_deref() else {
+            return 0;
+        };
+        let ShapedParagraphBuilder {
+            text_len: _,
+            base_level: _,
+            quantize: _,
+            runs,
+            run_style_indices,
+            clusters,
+            glyphs,
+            faces,
+            font_metrics,
+            normalized_coords,
+            span_metrics,
+            span_flags,
+            style_span_ids,
+            cluster_style_indices,
+            has_multi_span_cluster: _,
+            ligature_advances,
+            large_cluster_byte_lens,
+            large_cluster_glyph_lens,
+            large_run_coords,
+            para_base_levels,
+            l1_resettable_clusters,
+            isolate_events,
+        } = b;
+        std::mem::size_of::<ShapedParagraphBuilder>()
+            + vec_heap_bytes(runs)
+            + vec_heap_bytes(run_style_indices)
+            + vec_heap_bytes(clusters)
+            + vec_heap_bytes(glyphs)
+            + vec_heap_bytes(faces)
+            + vec_heap_bytes(font_metrics)
+            + vec_heap_bytes(normalized_coords)
+            + vec_heap_bytes(span_metrics)
+            + vec_heap_bytes(span_flags)
+            + vec_heap_bytes(style_span_ids)
+            + vec_heap_bytes(cluster_style_indices)
+            + vec_heap_bytes(ligature_advances)
+            + vec_heap_bytes(large_cluster_byte_lens)
+            + vec_heap_bytes(large_cluster_glyph_lens)
+            + vec_heap_bytes(large_run_coords)
+            + vec_heap_bytes(para_base_levels)
+            + vec_heap_bytes(l1_resettable_clusters)
+            + vec_heap_bytes(isolate_events)
+    }
+
+    /// Lazily initializes and reuses `self.window_builder` to shape `win_byte_range` of
+    /// `full_text`, returning `None` if windowed shaping must abort to a full-run pass.
+    ///
+    /// Clears all 18 backing `Vec`s in place (shrinking any past `4,096` capacity) before reuse
+    /// and on failure, always restores `self.window_builder`, and syncs retained bytes once after
+    /// restoration so `total_retained_bytes()` never observes a transient dip.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_window(
+        &mut self,
+        text_len: u32,
+        base_level: BidiLevel,
+        quantize: bool,
+        full_text: &str,
+        win_byte_range: Range<usize>,
+        analysis: &Analysis,
+        default_span: &SpanInput<'_>,
+        collection: &FontCollection,
+        verified_faces: Option<&[VerifiedFace]>,
+        require_ascii_table: bool,
+    ) -> Option<&ShapedParagraphBuilder> {
+        let mut builder = match self.window_builder.take() {
+            Some(mut b) => {
+                reset_window_builder(&mut b, text_len, base_level, quantize);
+                b
+            }
+            None => Box::new(ShapedParagraphBuilder::new(text_len, base_level, quantize)),
+        };
+        let (ok, grew) = self.shape_window_into(
+            full_text,
+            win_byte_range,
+            analysis,
+            default_span,
+            collection,
+            verified_faces,
+            require_ascii_table,
+            &mut builder,
+        );
+        if !ok {
+            reset_window_builder(&mut builder, text_len, base_level, quantize);
+        }
+        self.window_builder = Some(builder);
+        if grew || self.retained_bytes() != self.last_reported_bytes {
+            self.sync_retained_bytes();
+        }
+        if !ok {
+            return None;
+        }
+        self.window_builder.as_deref()
+    }
+
     /// Shapes only `win_byte_range` of `full_text` into `builder` using true pre/post context
     /// from `full_text` and exact `whole_text = (0..full_text.len())` without touching
     /// `SegmentedAsciiScratch`.
     ///
-    /// Returns `false` (aborting to full-run shaping) if an unseen face outside `verified_faces`
-    /// is selected, or if a face is contextual (`!window_safe`) and cannot be shaped strictly via
-    /// `AsciiShapeTable::can_shape` without falling through to `rune-font`.
+    /// Returns `(ok, grew)` — `ok == false` (aborting to full-run shaping) if an unseen face
+    /// outside `verified_faces` is selected, or if a face is contextual (`!window_safe`) and
+    /// cannot be shaped strictly via `AsciiShapeTable::can_shape` without falling through to
+    /// `rune-font`. The caller restores `self.window_builder` and syncs retained bytes.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn shape_window_into(
+    fn shape_window_into(
         &mut self,
         full_text: &str,
         win_byte_range: Range<usize>,
@@ -76,9 +247,9 @@ impl Shaper {
         verified_faces: Option<&[VerifiedFace]>,
         require_ascii_table: bool,
         builder: &mut ShapedParagraphBuilder,
-    ) -> bool {
+    ) -> (bool, bool) {
         if win_byte_range.is_empty() {
-            return true;
+            return (true, false);
         }
         self.face_buckets.begin_shape();
         let flattened = FlattenedSpans {
@@ -125,10 +296,7 @@ impl Shaper {
         }
         self.segments_scratch = segments;
         self.box_splits_scratch = box_splits;
-        if grew || self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
-        ok
+        (ok, grew)
     }
 
     /// Returns `true` iff `self.ascii_fast_path` is enabled and the cached (or newly built)
