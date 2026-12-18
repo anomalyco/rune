@@ -9,11 +9,16 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use super::first_line_in_band;
-use crate::atlas::place::{Face, Placed, atlas_quad, place};
+use crate::atlas::place::{Face, Placed, RunPlacePlan, atlas_quad};
 use crate::engine::breaker::{
     MASK_COLOR, MASK_EMPTY, MASK_PLACED, MaskEpochStamp, PackedMask,
 };
 use crate::*;
+
+#[inline]
+fn active_inks(raster: &raster::RasterState, skia: bool) -> &[u8] {
+    if skia { raster.windows.inks() } else { raster.apple.inks() }
+}
 
 #[inline]
 fn copy_page_gens(atlas: &Atlas) -> [u64; 8] {
@@ -131,6 +136,12 @@ impl TextSystem {
         }
 
         let quarters = self.quarter_pens();
+        let glide = self.raster.glide;
+        let has_ink_spans = !self.raster.ink_spans.is_empty();
+        // `RasterState::windows`/`apple` ink tables stay invariant across replay; re-borrow `inks`
+        // only after `&mut self` calls (`prewarm_platform_glyphs`, `touch_color_glyph`, `push_glyph`).
+        let mut inks = active_inks(&self.raster, skia);
+        let bucket0 = inks.first().copied().unwrap_or(0);
         let glyphs = inline.broken_glyphs.as_slice();
         let runs = inline.broken_runs.as_slice();
         let shaped = &layout.shaped;
@@ -168,28 +179,35 @@ impl TextSystem {
                             gi += 1;
                         }
                         self.prewarm_platform_glyphs(&face, k, &reqs);
+                        if stamp.atlas_clock != self.atlas.clock {
+                            invalidate_stale_pages(&mut stamp, masks, &self.atlas);
+                        }
+                        inks = active_inks(&self.raster, skia);
                     } else {
                         gi += 1;
                     }
                 }
             }
 
-            let mut cur_run: Option<u16> = None;
-            let mut baseline = 0.0_f32;
-            let mut size = 0.0_f32;
+            let mut cur_run = glyphs[g_start_u].run_meta;
+            let first_meta = runs[cur_run as usize];
+            let mut baseline = (origin[1] + first_meta.baseline * k).round();
+            let mut plan = RunPlacePlan::new(
+                baseline,
+                shaped.runs[first_meta.run_index as usize].font_size * k,
+                glide,
+                quarters,
+            );
             let mut cur_face: Option<Face> = None;
 
             for gi in g_start_u..g_end_u {
-                if stamp.atlas_clock != self.atlas.clock {
-                    invalidate_stale_pages(&mut stamp, masks, &self.atlas);
-                }
                 let g = glyphs[gi];
-                if cur_run != Some(g.run_meta) {
+                if cur_run != g.run_meta {
                     let meta = runs[g.run_meta as usize];
                     let srun = &shaped.runs[meta.run_index as usize];
-                    cur_run = Some(g.run_meta);
+                    cur_run = g.run_meta;
                     baseline = (origin[1] + meta.baseline * k).round();
-                    size = srun.font_size * k;
+                    plan = RunPlacePlan::new(baseline, srun.font_size * k, glide, quarters);
                     cur_face = None;
                 }
                 let at = if k == 1.0 {
@@ -197,10 +215,10 @@ impl TextSystem {
                 } else {
                     [origin[0] + g.pen_x * k, baseline + g.y * k]
                 };
-                let ink = if self.raster.ink_spans.is_empty() {
-                    0
-                } else {
+                let ink = if has_ink_spans {
                     self.ink_at(g.byte, &mut cursor)
+                } else {
+                    0
                 };
                 let out_byte = if bytes { g.byte } else { 0 };
                 let pm = masks[gi].get();
@@ -212,12 +230,16 @@ impl TextSystem {
                     {
                         self.raster.color_replays += 1;
                     }
-                    out.push(c.quad(at[0], at[1], self.raster.glide, ink, out_byte));
+                    out.push(c.quad(at[0], at[1], glide, ink, out_byte));
+                    inks = active_inks(&self.raster, skia);
                     continue;
                 }
-                let ([fx, fy], sub) = place(at, size, self.raster.glide, quarters);
-                let inks = if skia { self.raster.windows.inks() } else { self.raster.apple.inks() };
-                let bucket = inks.get(ink as usize).or(inks.first()).copied().unwrap_or(0);
+                let ([fx, fy], sub) = plan.place(at);
+                let bucket = if ink == 0 {
+                    bucket0
+                } else {
+                    inks.get(ink as usize).copied().unwrap_or(bucket0)
+                };
                 if let Some(bs_key) = PackedMask::bucket_sub_key(bucket, sub)
                     && pm.matches_bucket_sub(bs_key)
                 {
@@ -272,6 +294,7 @@ impl TextSystem {
                     },
                     Placed::Other => masks[gi].set(PackedMask::UNKNOWN),
                 }
+                inks = active_inks(&self.raster, skia);
             }
         }
         layout.mask_stamp.set(stamp);
