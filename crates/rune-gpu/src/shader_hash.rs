@@ -90,7 +90,7 @@ pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) ->
         .enumerate()
         .map(|(orig_idx, &(k, v))| (orig_idx, k, if v == 0.0 { 0.0 } else { v }))
         .collect();
-    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(&b.0)));
+    rune_core::sort::small_sort_unstable_by(&mut sorted, |a, b| (a.1, a.0) < (b.1, b.0));
     let mut write_idx = 0usize;
     for read_idx in 0..sorted.len() {
         if write_idx > 0 && sorted[write_idx - 1].1 == sorted[read_idx].1 {
@@ -118,3 +118,7 @@ pub fn variant_key(hash: &rune_core::blake3::Hash, constants: &[(&str, f64)]) ->
 pub fn archive_blake3_hex(bytes: &[u8]) -> String {
     rune_core::blake3::hash(bytes).to_hex().to_string()
 }
+
+#[cfg(test)]
+#[path = "shader_hash_tests.rs"]
+mod tests;

@@ -54,7 +54,7 @@ pub(crate) fn decode_args(args: &str) -> Vec<(String, String)> {
             (unpercent(k), unpercent(v))
         })
         .collect();
-    pairs.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut pairs, |a, b| a < b);
     pairs
 }
 

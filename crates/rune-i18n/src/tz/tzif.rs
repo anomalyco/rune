@@ -371,7 +371,7 @@ impl PosixRule {
         if events.is_empty() {
             return None;
         }
-        events.sort_unstable_by_key(|e| e.0);
+        rune_core::sort::small_sort_unstable_by(&mut events, |a, b| a.0 < b.0);
         // If two transitions share the exact same instant (e.g. permanent-DST rule), collapse.
         events.dedup_by(|later, earlier| {
             if later.0 == earlier.0 {

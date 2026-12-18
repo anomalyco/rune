@@ -352,7 +352,7 @@ impl DiskStore {
                 found.push((effective_ts, prev_seq, key, payload_len));
             }
         }
-        found.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut found, |a, b| a < b);
         st.next_lru = 0;
         for (effective_ts, _, key, payload_bytes) in found {
             st.next_lru = st.next_lru.wrapping_add(1);
