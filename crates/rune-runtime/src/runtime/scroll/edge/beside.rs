@@ -194,19 +194,47 @@ impl RuntimeCore {
     /// from [`StickyBand`] and stay unfaded.
     #[inline]
     #[doc(hidden)] pub fn fade_beside_sticky(&mut self, row: usize, s: f32) {
-        self.fade_beside_sticky_at_scale(row, s, None, true);
+        self.fade_beside_sticky_at_scale_with_own(row, s, None, true, None);
+    }
+
+    /// Like [`Self::fade_beside_sticky`], also insetting and repacking horizontal clip/fade edges
+    /// on `row`'s own already-emitted instances starting at `first_instance` (excluding
+    /// `faded_slot`) when `row` scrolls strictly inside its horizontal `below_sticky` viewport.
+    #[inline]
+    #[doc(hidden)] pub fn fade_beside_sticky_with_own(
+        &mut self,
+        row: usize,
+        s: f32,
+        first_instance: usize,
+        faded_slot: Option<usize>,
+    ) {
+        self.fade_beside_sticky_at_scale_with_own(row, s, None, true, Some((first_instance, faded_slot)));
     }
 
     /// Like [`Self::fade_beside_sticky`], parameterized for isolated scaled walks
     /// (`scale_ratio = Some(ratio)`, `record_band = false`) so scaled captures apply the exact
     /// same horizontal band clips and fades to scrolled siblings without mutating live
     /// `sticky_bands`.
+    #[inline]
     #[doc(hidden)] pub fn fade_beside_sticky_at_scale(
         &mut self,
         row: usize,
         s: f32,
         scale_ratio: Option<f32>,
         record_band: bool,
+    ) {
+        self.fade_beside_sticky_at_scale_with_own(row, s, scale_ratio, record_band, None);
+    }
+
+    /// Shared implementation for [`Self::fade_beside_sticky_at_scale`] and
+    /// [`Self::fade_beside_sticky_with_own`].
+    #[doc(hidden)] pub fn fade_beside_sticky_at_scale_with_own(
+        &mut self,
+        row: usize,
+        s: f32,
+        scale_ratio: Option<f32>,
+        record_band: bool,
+        own_instances: Option<(usize, Option<usize>)>,
     ) {
         if !self.scroll.sticky_frame.has_below_sticky_x()
             || !self.scroll.sticky_frame.is_ancestor(row)
@@ -387,8 +415,60 @@ impl RuntimeCore {
             self.paint
                 .store_inh_clips(inh.clip_id, inh_clip, inh_paint_clip, &mut next_cold);
         let new_cold = self.paint.store_inh_cold(inh.cold, next_cold);
-        let inh = &mut self.paint.inh_scratch[row];
-        inh.clip_id = new_clip_id;
-        inh.cold = new_cold;
+        let row_inh = &mut self.paint.inh_scratch[row];
+        row_inh.clip_id = new_clip_id;
+        row_inh.cold = new_cold;
+        if let Some((first_instance, faded_slot)) = own_instances
+            && viewport != row
+            && im.turn == 0
+            && first_instance < self.instances.len()
+            && self.scroll.sticky_x_of(&self.tree.nodes, row).is_none()
+        {
+            let patch_left = band_left.is_some();
+            let patch_right = band_right.is_some();
+            for (idx, inst) in self.instances[first_instance..].iter_mut().enumerate() {
+                let abs = first_instance + idx;
+                if inst.params[1] == crate::render::KIND_LAYER_END
+                    || faded_slot.is_some_and(|at| abs == at || abs == at + 1)
+                {
+                    continue;
+                }
+                let mut next_clip = inst.clip;
+                let left_moved = patch_left && inh_paint_clip[0] > next_clip[0];
+                let right_moved = patch_right && inh_paint_clip[2] < next_clip[2];
+                if left_moved {
+                    next_clip[0] = inh_paint_clip[0];
+                }
+                if right_moved {
+                    next_clip[2] = inh_paint_clip[2];
+                }
+                inst.clip = next_clip;
+                if (left_moved || right_moved) && inst.fade[3] != 0 {
+                    let mut radii = crate::render::unpack_clip_radii(inst.fade[3]);
+                    if left_moved {
+                        radii[0] = 0.0;
+                        radii[3] = 0.0;
+                    }
+                    if right_moved {
+                        radii[1] = 0.0;
+                        radii[2] = 0.0;
+                    }
+                    inst.fade[3] = crate::render::pack_clip_radii(next_clip, radii);
+                }
+                let packed = crate::render::pack_fade(
+                    next_cold.paint_fade,
+                    next_cold.paint_fade_origin,
+                    next_clip,
+                );
+                if patch_left {
+                    inst.fade[0] = (inst.fade[0] & 0xffff_0000) | (packed[0] & 0x0000_ffff);
+                    inst.fade[2] = (inst.fade[2] & 0xffff_ff00) | (packed[2] & 0x0000_00ff);
+                }
+                if patch_right {
+                    inst.fade[1] = (inst.fade[1] & 0xffff_0000) | (packed[1] & 0x0000_ffff);
+                    inst.fade[2] = (inst.fade[2] & 0xff00_ffff) | (packed[2] & 0x00ff_0000);
+                }
+            }
+        }
     }
 }

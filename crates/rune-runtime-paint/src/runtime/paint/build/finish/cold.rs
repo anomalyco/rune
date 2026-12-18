@@ -636,7 +636,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
 
     #[cold]
     #[inline(never)]
-    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32) {
+    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>) {
         let n = &self.tree.nodes[i];
         if n.scroll.is_some()
             && n.scroll_edges.fade_style.below_sticky
@@ -650,7 +650,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             }
         }
         self.fade_below_header(i, s);
-        self.fade_beside_sticky(i, s);
+        self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
     }
 
     #[cold]
@@ -689,6 +689,6 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     fn apply_node_cover_cold(k: f32, c: [f32; 2], p_rect: rune_motion::Rect, pinh_dy: f32, pinh_clip: [f32; 4], r: [f32; 4], rect_pt: [f32; 4], pc_fade: [f32; 4], pc_fade_origin: [f32; 4], clip: &mut [f32; 4], hit_clip: &mut [f32; 4], scale: &mut f32, anchor: &mut [f32; 2], anchor_to: &mut [f32; 2], dx: &mut f32, dy: &mut f32, cover_offset: &mut [f32; 2], outer: &mut Option<[[f32; 4]; 3]>);
     fn store_unturned_drawn_cold(&mut self, i: usize, n_nodes: usize, r: [f32; 4], s: f32, direct_shape_turn: bool, full_clip: [f32; 4]);
     fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32);
-    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32);
+    fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>);
     fn record_retained_chrome_span_cold(&mut self, i: usize, first_instance: usize, layers: &[(usize, usize, usize)]);
 }

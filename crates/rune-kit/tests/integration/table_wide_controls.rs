@@ -710,3 +710,80 @@ fn table_scroll_fade_wide_frozen_leading_and_trailing_bands() {
         assert_eq!(t, 0.0, "c4 header top fade stays 0.0: {:?}", unpack_fade(g.fade).0);
     }
 }
+
+#[test]
+fn table_scroll_fade_fades_row_own_paint_beside_frozen_columns() {
+    struct RowApp {
+        table: TableState,
+        trail: usize,
+        custom_fill: bool,
+    }
+    fn row_view(s: &RowApp, _: &mut Cx<RowApp>) -> El {
+        let k = Kit::neutral(false);
+        let mut t = Table::new(
+            |s: &RowApp| &s.table,
+            |s: &mut RowApp| &mut s.table,
+            |_: &RowApp| 20,
+            |_: &RowApp, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .frozen_columns(1)
+        .frozen_trailing_columns(s.trail)
+        .scroll_bar(true)
+        .scroll_fade(ScrollFade::strength(24.0))
+        .on_select(|_: &mut RowApp, _, _| {})
+        .row(|s: &RowApp, _i, r| {
+            if s.custom_fill {
+                r.fill(rune::Color::srgb_u8(204, 217, 230))
+            } else {
+                r
+            }
+        });
+        for c in 0..10 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(120.0));
+        }
+        col()
+            .size(480.0, 300.0)
+            .child(t.cell(|_: &RowApp, i, c| Cell::text(format!("{c}-{i}"))).build(s, &k).h(300.0))
+    }
+
+    for (trail, custom_fill) in [(1usize, true), (0, true), (1, false)] {
+        let mut state = TableState::new().key("grid");
+        state.select("r0");
+        let mut rt = Runtime::new(
+            RowApp { table: state, trail, custom_fill },
+            row_view,
+            (480.0, 300.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_scroll_bars(ScrollBars::Always);
+        frames(&mut rt, 4);
+        rt.update(|_, tx| tx.scroll_to_instant("grid/viewport-scroll-area/viewport", 132.0, 0.0));
+        frames(&mut rt, 3);
+
+        let c0_hdr = header_by_id(&rt, "c0").expect("c0 header").rect;
+        let c0_right = c0_hdr[0] + c0_hdr[2];
+        let c9_left = (trail > 0).then(|| header_by_id(&rt, "c9").expect("c9 header").rect[0]);
+        let row_rects: Vec<&Instance> = rt
+            .instances()
+            .iter()
+            .filter(|i| i.params[1] == KIND_RECT && i.rect[2] > 600.0 && i.rect[1] > c0_hdr[1] + c0_hdr[3] - 1.0 && i.fill[3] > 0.005)
+            .collect();
+        assert!(!row_rects.is_empty(), "trail={trail} custom={custom_fill}: expected wide row rects");
+        for inst in row_rects {
+            let (fw, fo) = unpack_fade(inst.fade);
+            assert!(
+                (inst.clip[0] - c0_right).abs() < 0.5 && fw[0] > 0.0 && fo[0] <= 0.02,
+                "trail={trail} custom={custom_fill}: leading row paint {:?} clip {:?} fade {fw:?} off {fo:?}",
+                inst.rect, inst.clip,
+            );
+            if let Some(right_edge) = c9_left {
+                assert!(
+                    (inst.clip[2] - right_edge).abs() < 0.5 && fw[2] > 0.0 && fo[2] <= 0.02,
+                    "trail={trail} custom={custom_fill}: trailing row paint {:?} clip {:?} fade {fw:?} off {fo:?}",
+                    inst.rect, inst.clip,
+                );
+            }
+        }
+    }
+}
