@@ -127,9 +127,9 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
     );
 
     // Hidden line 2 marker is omitted; header line 1 and line 0 lanes 0..=1 exist.
-    assert!(find_el(&rt, "ed-gutter-marker-0-2").is_none());
-    let m0 = find_el(&rt, "ed-gutter-marker-0-0").expect("lane 0 line 0");
-    let m1 = find_el(&rt, "ed-gutter-marker-1-0").expect("lane 1 line 0");
+    assert!(find_el(&rt, "gutter-marker-p2:ed:l1:0:2").is_none());
+    let m0 = find_el(&rt, "gutter-marker-p2:ed:l1:0:0").expect("lane 0 line 0");
+    let m1 = find_el(&rt, "gutter-marker-p2:ed:l1:1:0").expect("lane 1 line 0");
     assert_eq!(m0.role, "button");
     assert!(m0.focusable);
     assert_eq!(m0.label.as_deref(), Some("Warn line 1"));
@@ -137,27 +137,27 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
     assert!((m0.rect[2] - MARKER_LANE_WIDTH).abs() < 0.01);
 
     // Fallback accessible label uses 1-based line number (line 1 -> "Marker at line 2").
-    let mh = find_el(&rt, "ed-gutter-marker-0-1").expect("fold header marker");
+    let mh = find_el(&rt, "gutter-marker-p2:ed:l1:0:1").expect("fold header marker");
     assert_eq!(mh.label.as_deref(), Some("Marker at line 2"));
 
     // Clicking marker fires on_marker_press with highest-priority first-tied winner and anchor_key,
     // without falling through to on_gutter_press.
-    click_key(&mut rt, "ed-gutter-marker-0-0");
+    click_key(&mut rt, "gutter-marker-p2:ed:l1:0:0");
     assert_eq!(rt.state.gutter_downs, 0);
     assert_eq!(
         rt.state.pressed,
-        vec![MarkerEvent { id: "tie-first".into(), line: 0, anchor_key: "ed-gutter-marker-0-0".into() }]
+        vec![MarkerEvent { id: "tie-first".into(), line: 0, anchor_key: "gutter-marker-p2:ed:l1:0:0".into() }]
     );
 
     // Disabled marker is not focusable and does not fire press or fall through to gutter.
-    let md = find_el(&rt, "ed-gutter-marker-0-4").expect("disabled marker");
+    let md = find_el(&rt, "gutter-marker-p2:ed:l1:0:4").expect("disabled marker");
     assert!(md.disabled && !md.focusable);
-    click_key(&mut rt, "ed-gutter-marker-0-4");
+    click_key(&mut rt, "gutter-marker-p2:ed:l1:0:4");
     assert_eq!(rt.state.pressed.len(), 1);
     assert_eq!(rt.state.gutter_downs, 0);
 
     // Keyboard Enter activates focused marker.
-    rt.update(|_, tx| tx.focus("ed-gutter-marker-1-0", true));
+    rt.update(|_, tx| tx.focus("gutter-marker-p2:ed:l1:1:0", true));
     settle(&mut rt);
     rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
     settle(&mut rt);
@@ -167,20 +167,20 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
     // RTL parent keeps gutter LTR-isolated (lane 0 still left of lane 1).
     rt.update(|s, _| s.rtl = true);
     settle(&mut rt);
-    let m0_rtl = find_el(&rt, "ed-gutter-marker-0-0").unwrap();
-    let m1_rtl = find_el(&rt, "ed-gutter-marker-1-0").unwrap();
+    let m0_rtl = find_el(&rt, "gutter-marker-p2:ed:l1:0:0").unwrap();
+    let m1_rtl = find_el(&rt, "gutter-marker-p2:ed:l1:1:0").unwrap();
     assert!(m0_rtl.rect[0] < m1_rtl.rect[0]);
 
     // Without on_marker_press, markers become non-focusable labeled images and still block
     // primary presses from falling through to the gutter without advertising Action::Click.
     rt.update(|s, _| s.interactive = false);
     settle(&mut rt);
-    let m0_static = find_el(&rt, "ed-gutter-marker-0-0").unwrap();
+    let m0_static = find_el(&rt, "gutter-marker-p2:ed:l1:0:0").unwrap();
     assert_eq!(m0_static.role, "image");
     assert!(!m0_static.focusable);
-    assert!(!rt.accessibility_action("ed-gutter-marker-0-0", rune::a11y::Action::Click, None));
-    click_key(&mut rt, "ed-gutter-marker-0-0");
-    click_key(&mut rt, "ed-gutter-marker-0-4");
+    assert!(!rt.accessibility_action("gutter-marker-p2:ed:l1:0:0", rune::a11y::Action::Click, None));
+    click_key(&mut rt, "gutter-marker-p2:ed:l1:0:0");
+    click_key(&mut rt, "gutter-marker-p2:ed:l1:0:4");
     assert_eq!(rt.state.gutter_downs, 0);
     assert_eq!(rt.state.pressed.len(), 2);
 
@@ -190,7 +190,7 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
         s.folds.clear();
     });
     settle(&mut rt);
-    assert!(find_el(&rt, "ed-gutter-marker-0-0").is_none());
+    assert!(find_el(&rt, "gutter-marker-p2:ed:l1:0:0").is_none());
     assert!((find_el(&rt, "gutter").unwrap().rect[2] - base_w).abs() < 0.01);
 }
 
@@ -235,21 +235,22 @@ fn code_view_and_line_number_gutter_align_wrapped_and_chunked_markers() {
     settle(&mut rt);
 
     // Wrapped marker aligns to first visual row height (not the full multi-row wrapped height).
-    let wm = find_el(&rt, "cv-gutter-marker-0-0").expect("wrapped CodeView marker");
+    let wm = find_el(&rt, "gutter-marker-p2:cv:l1:0:0").expect("wrapped CodeView marker");
     assert!((wm.rect[3] - line_px).abs() < 1.0, "marker height {} must match single visual row {line_px}", wm.rect[3]);
 
-    click_key(&mut rt, "cv-gutter-marker-0-0");
+    click_key(&mut rt, "gutter-marker-p2:cv:l1:0:0");
     assert_eq!(rt.state.events.len(), 1);
     assert_eq!(rt.state.events[0].id, "wrap-0");
 
     // Standalone LineNumberGutter respects first_line in both anchor key and fallback label (101 + 1 = 102).
-    let sm = find_el(&rt, "l101-gutter-marker-0-1").expect("standalone gutter marker");
+    let sm = find_el(&rt, "gutter-marker-l101:0:1").expect("standalone gutter marker");
     assert_eq!(sm.label.as_deref(), Some("Marker at line 102"));
     assert_eq!(sm.role, "image");
 }
 
 #[test]
 fn standalone_gutters_produce_distinct_anchor_keys_and_static_markers_block_selection() {
+    use super::markers::marker_anchor_key;
     struct S {
         edit: TextEdit,
         events: Vec<MarkerEvent>,
@@ -319,10 +320,10 @@ fn standalone_gutters_produce_distinct_anchor_keys_and_static_markers_block_sele
     settle(&mut rt);
 
     for (key, id) in [
-        ("gutter-marker-0-0", "c1"),
-        ("l101-gutter-marker-0-0", "c2"),
-        ("left-gutter-marker-0-0", "l"),
-        ("right-gutter-marker-0-0", "r"),
+        ("gutter-marker-l1:0:0", "c1"),
+        ("gutter-marker-l101:0:0", "c2"),
+        ("gutter-marker-p4:left:l1:0:0", "l"),
+        ("gutter-marker-p5:right:l1:0:0", "r"),
     ] {
         click_key(&mut rt, key);
         let ev = rt.state.events.last().expect("marker event");
@@ -330,8 +331,15 @@ fn standalone_gutters_produce_distinct_anchor_keys_and_static_markers_block_sele
     }
 
     let initial_sel = (rt.state.edit.anchor, rt.state.edit.focus);
-    click_key(&mut rt, "static-gutter-marker-0-0");
-    click_key(&mut rt, "sel-gutter-marker-0-0");
+    click_key(&mut rt, "gutter-marker-p6:static:l1:0:0");
+    click_key(&mut rt, "gutter-marker-p3:sel:l1:0:0");
     assert_eq!(rt.state.gutter_downs, 0);
     assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), initial_sel);
+
+    // Length-prefixed encoding prevents collisions across prefixes and first_line boundaries.
+    assert_ne!(marker_anchor_key(Some("left"), 101, 0, 0), marker_anchor_key(Some("left-l101"), 1, 0, 0));
+    assert_ne!(marker_anchor_key(Some("left"), 101, 0, 0), marker_anchor_key(Some("left:l101"), 1, 0, 0));
+    assert_ne!(marker_anchor_key(None, 101, 0, 0), marker_anchor_key(Some("l101"), 1, 0, 0));
+    assert_ne!(marker_anchor_key(None, 101, 0, 0), marker_anchor_key(Some("p0:"), 101, 0, 0));
+    assert_eq!(marker_anchor_key(Some(""), 101, 0, 0), marker_anchor_key(None, 101, 0, 0));
 }

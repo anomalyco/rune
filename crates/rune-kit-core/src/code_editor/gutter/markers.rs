@@ -226,7 +226,6 @@ pub(in crate::code_editor) struct PlacedMarker<'a> {
     pub(in crate::code_editor) marker: &'a GutterMarker,
     pub(in crate::code_editor) line: usize,
     pub(in crate::code_editor) lane: u8,
-    pub(in crate::code_editor) first_line: usize,
     pub(in crate::code_editor) line_number: usize,
     pub(in crate::code_editor) y: f32,
     pub(in crate::code_editor) height: f32,
@@ -268,7 +267,6 @@ pub(in crate::code_editor) fn resolve_visible_markers<'a>(
             marker,
             line,
             lane,
-            first_line: plan.first_line,
             line_number: plan.first_line.saturating_add(line),
             y,
             height: first_subrow_h,
@@ -283,11 +281,9 @@ pub(in crate::code_editor) fn marker_anchor_key(
     lane: u8,
     line: usize,
 ) -> String {
-    match (prefix.filter(|s| !s.is_empty()), first_line > 1) {
-        (Some(p), true) => format!("{p}-l{first_line}-gutter-marker-{lane}-{line}"),
-        (Some(p), false) => format!("{p}-gutter-marker-{lane}-{line}"),
-        (None, true) => format!("l{first_line}-gutter-marker-{lane}-{line}"),
-        (None, false) => format!("gutter-marker-{lane}-{line}"),
+    match prefix.filter(|s| !s.is_empty()) {
+        Some(p) => format!("gutter-marker-p{}:{p}:l{first_line}:{lane}:{line}", p.len()),
+        None => format!("gutter-marker-l{first_line}:{lane}:{line}"),
     }
 }
 
