@@ -9,7 +9,7 @@ use rune_headless::table::{self as htable, SortDir};
 
 #[cfg(test)]
 pub(super) use super::resize::clamp_pair_resize;
-use super::resize::ResizeDrag;
+use super::resize::{KeyResizeSession, ResizeDrag};
 use super::{TableColumn, Width, order, window};
 use crate::grip::Grip;
 use crate::list_nav::{NavAction, NavPolicy, page_size};
@@ -299,6 +299,8 @@ pub struct TableState {
     /// when a sibling flex column becomes fixed (including max-capped flex columns).
     pub(super) header_width: f32,
     pub(super) resize: Grip<ResizeDrag>,
+    pub(super) key_resize: Option<KeyResizeSession>,
+    pub(super) focused_divider: Option<String>,
     pub(super) selected: HashSet<String>,
     pub(super) cursor: Option<String>,
     /// Where the cursor's row was last seen, to find it again without a scan.
@@ -339,6 +341,8 @@ impl TableState {
             laid_out: HashMap::new(),
             header_width: 0.0,
             resize: Grip::Idle,
+            key_resize: None,
+            focused_divider: None,
             selected: HashSet::new(),
             cursor: None,
             cursor_hint: std::cell::Cell::new(0),

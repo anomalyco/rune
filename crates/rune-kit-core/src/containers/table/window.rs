@@ -23,7 +23,7 @@ use std::rc::Rc;
 
 use rune::{Color, Direction, El, Key, KeyEvent, Shadow, Tx, el};
 
-use super::{TableColumn, TableState, Width};
+use super::{ColumnResizeMode, TableColumn, TableState, Width};
 
 /// Horizontal step in points for Left/Right keys on a `scroll_wide` table, matching Rune's
 /// `scroller_key` `LINE` constant and Blink's `kPixelsPerLineStep`.
@@ -296,22 +296,36 @@ pub(super) fn apply_frozen(el: El, pin: FrozenPin, fill: Color, rule: Color) -> 
 }
 
 /// Visible indices of non-frozen columns that must remain mounted (resizing, reordering, or focused).
-pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec<usize> {
-    let mut out = Vec::with_capacity(4);
-    for id in state.resizing_pair().into_iter().flatten() {
-        if let Some(idx) = columns.iter().position(|c| c.id == id) {
+pub(super) fn pinned_indices(
+    state: &TableState,
+    columns: &[TableColumn],
+    resize_mode: ColumnResizeMode,
+) -> Vec<usize> {
+    let mut out = Vec::with_capacity(6);
+    let mut push = |idx: usize| {
+        if !out.contains(&idx) {
             out.push(idx);
         }
-    }
-    if let Some(id) = state.held_column_id()
-        && let Some(idx) = columns.iter().position(|c| c.id == id)
+    };
+    for id in state
+        .resizing_pair()
+        .into_iter()
+        .chain([state.held_column_id(), state.columns.focused_column()])
+        .flatten()
     {
-        out.push(idx);
+        if let Some(idx) = columns.iter().position(|c| c.id == id) {
+            push(idx);
+        }
     }
-    if let Some(id) = state.columns.focused_column()
-        && let Some(idx) = columns.iter().position(|c| c.id == id)
+    if let Some(id) = state.focused_divider()
+        && let Some(idx) = columns.iter().position(|c| c.id == id && c.resizable)
     {
-        out.push(idx);
+        push(idx);
+        if resize_mode == ColumnResizeMode::Pair
+            && columns.get(idx + 1).is_some_and(|n| n.resizable)
+        {
+            push(idx + 1);
+        }
     }
     out
 }
@@ -780,7 +794,7 @@ mod tests {
 
         // pinned_indices resolves the held column by id rather than its stale press index.
         st.reorder.press(super::super::order::ColumnLift::Pressed { id: "c10".into(), index: 10 }, None);
-        assert_eq!(pinned_indices(&st, &cols[2..]), [8]);
-        assert!(pinned_indices(&st, &cols[..5]).is_empty());
+        assert_eq!(pinned_indices(&st, &cols[2..], ColumnResizeMode::Pair), [8]);
+        assert!(pinned_indices(&st, &cols[..5], ColumnResizeMode::Pair).is_empty());
     }
 }
