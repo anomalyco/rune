@@ -157,7 +157,7 @@ impl OffsetTrackSlot {
         || m.vis_flags.hit() || m.vis_flags.hover_group() || m.window_drag() != crate::el::WindowDrag::None
         || m.focus.get().is_some_and(|f| f.enabled) || m.help.is_some()
         || m.vis.cold.get().is_some_and(|c| c.image_menu.is_some())
-        || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit())
+        || m.handlers.get().is_some_and(|h| h.cursor.is_some() || h.takes_hit() || h.edge_drags.is_some() || h.drop.is_some() || h.app_drop.is_some())
         || m.text_spec().is_some_and(|t| t.selectable || t.cold.get().is_some_and(|tc| {
             !tc.links.is_empty() || !tc.helps.is_empty() || tc.on_hover_offset.is_some()
         }))
@@ -192,7 +192,7 @@ fn text_is_static(m: &Node, check_nowrap: bool) -> bool {
     m.text_spec().is_none_or(|t| !t.selectable && !t.redacted && (!check_nowrap || t.positioned().is_none())
         && t.cold.get().is_none_or(|tc| tc.live.is_none() && tc.advance_in.is_none()
             && tc.links.is_empty() && tc.helps.is_empty() && (!check_nowrap || !tc.has_nowrap_line_layout())
-            && !tc.pills.iter().any(crate::text::PillChip::has_image)))
+            && !tc.pills.iter().any(|p| p.has_image() || p.bare.as_deref().is_some_and(|b| b.help.is_some()))))
 }
 
 #[inline] fn drawn_from_screen(screen_r: [f32; 4], s: f32) -> [f32; 4] {
@@ -631,8 +631,8 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 if vis_nodes.iter().any(|e| e[2] + lo_x <= sl.vis_vp[0] + SAFE_PAD || e[0] + hi_x >= sl.vis_vp[2] - SAFE_PAD
                     || e[3] + lo_y <= sl.vis_vp[1] + SAFE_PAD || e[1] + hi_y >= sl.vis_vp[3] - SAFE_PAD) { return None; }
             }
-            OffsetKind::Rigid { safe, vis_bounds, has_pointer_interactive, .. } => {
-                if *has_pointer_interactive && self.pointer.pos.is_some() { return None; }
+            OffsetKind::Rigid { safe, vis_bounds, has_pointer_interactive, has_hits, .. } => {
+                if (*has_pointer_interactive || *has_hits) && self.pointer.pos.is_some() { return None; }
                 let axis_ok = |a: usize, d_pt: f32, d_px: f32, d_sn: f32| (d_pt == 0.0 && d_sn == 0.0)
                     || (sign_safe(vis_bounds[a], vis_bounds[a + 2], d_px)
                         && vis_bounds[a] >= safe[a] + SAFE_PAD && vis_bounds[a + 2] <= safe[a + 2] - SAFE_PAD
