@@ -225,10 +225,27 @@ impl timer_wake::FrameState {
         clock: f64,
     ) {
         for &i in live {
-            if let Some(node) = nodes.get_mut(i)
-                && let Some(rare) = node.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
-            {
-                for bound in &mut rare.live { bound.attach(&self.live_clock, clock); }
+            if let Some(node) = nodes.get_mut(i) {
+                let node_id = node.id;
+                let mut collapse = false;
+                if let Some(rare) = node
+                    .cold
+                    .get_mut_if_some()
+                    .and_then(|c| c.rare.get_mut_if_some())
+                {
+                    for bound in &mut rare.live {
+                        bound.attach(&self.live_clock, clock);
+                        if bound.mode == crate::live::Bound::MODE_AUTO_CLOSED
+                            || (bound.is_auto_open()
+                                && scene.store().is_animating(node_id, P_LIVE_H))
+                        {
+                            collapse = true;
+                        }
+                    }
+                }
+                if collapse {
+                    node.set_collapsing(true);
+                }
             }
         }
         if live_sources.is_empty() && self.live_subscriptions.is_empty() {

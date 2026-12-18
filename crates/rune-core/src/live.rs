@@ -459,6 +459,20 @@ impl Property {
         matches!(self, Property::Width | Property::Height)
     }
 }
+/// Upper clamp (logical points) for `live_width`, `live_height`, and declarative animated sizes.
+#[doc(hidden)]
+pub const MAX_LIVE_SIZE: f32 = 1_000_000.0;
+
+#[inline]
+fn encode_declarative_size(value: f32) -> u128 {
+    if value.is_finite() {
+        let c = value.clamp(0.0, MAX_LIVE_SIZE);
+        (if c == 0.0 { 0.0 } else { c }).to_bits() as u128
+    } else {
+        f32::NAN.to_bits() as u128
+    }
+}
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Bound {
@@ -469,8 +483,16 @@ pub struct Bound {
     /// How it returns to a pulse's resting value or moves downward, when not as `enter`.
     pub leave: Option<Anim>,
     pub seen: Option<(u128, u64)>,
+    /// Binding mode: external `Live`/`Tween` (`0`), declarative length (`1`), or declarative
+    /// `0 <-> auto` collapsible height (closed `2`, open `3`).
+    pub mode: u8,
 }
 impl Bound {
+    pub const MODE_LIVE: u8 = 0;
+    pub const MODE_DECL: u8 = 1;
+    pub const MODE_AUTO_CLOSED: u8 = 2;
+    pub const MODE_AUTO_OPEN: u8 = 3;
+
     pub fn new<T: LiveValue>(binding: impl Into<Binding<T>>, property: Property) -> Self {
         let b = binding.into();
         Self {
@@ -479,7 +501,108 @@ impl Bound {
             enter: b.enter,
             leave: b.leave,
             seen: None,
+            mode: Self::MODE_LIVE,
         }
+    }
+    /// Creates a declarative layout-size binding (`El::animated_width` / `El::animated_height`).
+    pub fn declarative_f32(value: f32, anim: Anim, property: Property) -> Self {
+        Self {
+            source: Source::new_with_kind(encode_declarative_size(value), KIND_SET),
+            property,
+            enter: Some(anim),
+            leave: None,
+            seen: None,
+            mode: Self::MODE_DECL,
+        }
+    }
+    /// Creates a declarative `0 <-> auto` size binding (`El::animated_height_auto`).
+    pub fn declarative_auto(open: bool, anim: Anim, property: Property) -> Self {
+        let bits = if open {
+            f32::NAN.to_bits() as u128
+        } else {
+            0.0_f32.to_bits() as u128
+        };
+        Self {
+            source: Source::new_with_kind(bits, KIND_SET),
+            property,
+            enter: Some(anim),
+            leave: None,
+            seen: None,
+            mode: if open {
+                Self::MODE_AUTO_OPEN
+            } else {
+                Self::MODE_AUTO_CLOSED
+            },
+        }
+    }
+    #[inline]
+    pub const fn is_declarative(&self) -> bool {
+        self.mode != Self::MODE_LIVE
+    }
+    #[inline]
+    pub const fn is_auto_size(&self) -> bool {
+        self.mode == Self::MODE_AUTO_CLOSED || self.mode == Self::MODE_AUTO_OPEN
+    }
+    #[inline]
+    pub const fn is_auto_open(&self) -> bool {
+        self.mode == Self::MODE_AUTO_OPEN
+    }
+    /// Whether `self` and `other` represent the same logical binding on a reconciled node.
+    #[inline]
+    pub fn same_identity(&self, other: &Self) -> bool {
+        if self.property != other.property {
+            return false;
+        }
+        if self.is_auto_size() && other.is_auto_size() {
+            true
+        } else if self.mode == Self::MODE_DECL && other.mode == Self::MODE_DECL {
+            true
+        } else {
+            self.mode == Self::MODE_LIVE
+                && other.mode == Self::MODE_LIVE
+                && Arc::ptr_eq(&self.source, &other.source)
+        }
+    }
+    /// Value-aware equality for memo verification diffs.
+    #[inline]
+    pub fn matches_for_diff(&self, other: &Self) -> bool {
+        if self.property != other.property
+            || self.enter != other.enter
+            || self.leave != other.leave
+            || self.mode != other.mode
+        {
+            return false;
+        }
+        if self.mode == Self::MODE_LIVE {
+            Arc::ptr_eq(&self.source, &other.source)
+        } else {
+            self.source.load_value() == other.source.load_value()
+        }
+    }
+    #[inline]
+    pub fn raw_value_bits(&self) -> u128 {
+        self.source.load_value()
+    }
+    #[inline]
+    pub fn mark_seen_current(&mut self) {
+        let snap = self.source.snapshot();
+        self.seen = Some((snap.value, snap.op_seq));
+    }
+    /// Arms `Bound::read` to emit `LatchOp::Set` instead of `LatchOp::Snap` on the next latch.
+    #[inline]
+    pub fn mark_pending_set(&mut self) {
+        self.seen = Some((0, u64::MAX));
+    }
+    /// Replaces a freshly built declarative binding's target with a freshly measured intrinsic size
+    /// without mutating any cached `Source`.
+    #[inline]
+    pub fn replace_target_f32(&mut self, value: f32) {
+        let bits = if value.is_finite() {
+            encode_declarative_size(value)
+        } else {
+            0
+        };
+        self.source = Source::new_with_kind(bits, KIND_SET);
     }
     pub fn attach(&self, clock: &Arc<()>, now: f64) {
         if let Some(linear) = &self.source.linear {

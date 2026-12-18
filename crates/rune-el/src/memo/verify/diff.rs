@@ -733,12 +733,11 @@ fn diff_el_cold(el_a: &El, el_b: &El, path: &str) -> Option<MemoDiff> {
         return Some(d);
     }
     if a.live.len() != b.live.len()
-        || !a.live.iter().zip(&b.live).all(|(x, y)| {
-            Arc::ptr_eq(&x.source, &y.source)
-                && x.property == y.property
-                && x.enter == y.enter
-                && x.leave == y.leave
-        })
+        || !a
+            .live
+            .iter()
+            .zip(&b.live)
+            .all(|(x, y)| x.matches_for_diff(y))
     {
         return Some(diff(path, "live binding", None));
     }

@@ -34,6 +34,82 @@ use super::*;
     }
 }
 
+fn carry_declarative_live(
+    bound: &mut crate::live::Bound,
+    previous: &crate::live::Bound,
+    old: &Node,
+    local_h: f32,
+    scene: &mut Scene,
+    tx: &Tx,
+    collapse: &mut Option<bool>,
+) {
+    let is_height = bound.property == crate::live::Property::Height;
+    let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
+    let sanitize = crate::runtime::commit::live_size::sanitize_live_size;
+    let old_local = sanitize(if is_height { old.local.h } else { old.local.w });
+    let lands_all = tx.commit.lands()
+        || scene.store().reduced_motion()
+        || bound.enter.is_none_or(|a| a.is_instant());
+    let snap_change = lands_all || tx.commit == Commit::Instant;
+    if bound.is_auto_open() {
+        let measured = sanitize(local_h).unwrap_or(0.0);
+        let was_anim = scene.store().is_animating(old.id, prop);
+        bound.replace_target_f32(measured);
+        if lands_all
+            || (snap_change && !previous.is_auto_open())
+            || (previous.is_auto_open() && !was_anim)
+        {
+            scene.snap(old.id, prop, measured);
+            bound.mark_seen_current();
+            *collapse = Some(false);
+        } else {
+            if scene.get(old.id, prop).is_none()
+                && let Some(cur) = old_local
+            {
+                scene.snap(old.id, prop, cur);
+            }
+            bound.mark_pending_set();
+            *collapse = Some(true);
+        }
+    } else if bound.mode == crate::live::Bound::MODE_AUTO_CLOSED {
+        *collapse = Some(true);
+        let changed = previous.mode != crate::live::Bound::MODE_AUTO_CLOSED;
+        if lands_all || (snap_change && changed) {
+            bound.seen = None;
+        } else {
+            let was_anim = scene.store().is_animating(old.id, prop);
+            if (scene.get(old.id, prop).is_none() || (previous.is_auto_open() && !was_anim))
+                && let Some(cur) = old_local
+            {
+                scene.snap(old.id, prop, cur);
+            }
+            if changed {
+                bound.mark_pending_set();
+            } else {
+                bound.mark_seen_current();
+            }
+        }
+    } else {
+        let new_bits = bound.raw_value_bits();
+        let prev_bits = previous.raw_value_bits();
+        if f32::from_bits(new_bits as u32).is_nan() {
+            bound.source = previous.source.clone();
+            bound.seen = if lands_all { None } else { previous.seen };
+        } else if lands_all || (snap_change && new_bits != prev_bits) {
+            bound.seen = None;
+        } else if new_bits == prev_bits {
+            bound.mark_seen_current();
+        } else {
+            if scene.get(old.id, prop).is_none()
+                && let Some(cur) = old_local
+            {
+                scene.snap(old.id, prop, cur);
+            }
+            bound.mark_pending_set();
+        }
+    }
+}
+
 // Kept inlined into `RuntimeCore::apply` so the common path with no live bindings stays a
 // tight scan without an extra call frame.
 #[inline]
@@ -63,19 +139,28 @@ use super::*;
         let Some(&i) = node_index.get(&old.id) else { return };
         let mut kept = paint_tracks::LiveColors::default();
         let mut kept_range = false;
+        let local_h = nodes[i].local.h;
+        let mut collapse: Option<bool> = None;
         if !old_rare.live.is_empty()
             && let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
         {
             for bound in &mut rare.live {
-                if let Some(previous) = old_rare.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
-                    // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
-                    // re-apply the current or finished tween value on the upcoming latch pass.
-                    bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
+                if let Some(previous) = old_rare.live.iter().find(|b| b.same_identity(bound)) {
+                    if bound.is_declarative() {
+                        carry_declarative_live(
+                            bound, previous, old, local_h, scene, tx, &mut collapse,
+                        );
+                    } else {
+                        // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
+                        // re-apply the current or finished tween value on the upcoming latch pass.
+                        bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
+                        kept_range |= bound.property == crate::live::Property::RangeValue;
+                    }
                     kept.add(bound.property);
-                    kept_range |= bound.property == crate::live::Property::RangeValue;
                 }
             }
         }
+        if let Some(c) = collapse { nodes[i].set_collapsing(c); }
         // A kept colour binding keeps the colour it last latched until it publishes again.
         kept.carry(old, &mut nodes[i]);
         // So does a kept live range value, over the number the view built with.

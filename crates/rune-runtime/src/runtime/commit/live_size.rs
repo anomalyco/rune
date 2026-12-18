@@ -15,7 +15,8 @@ use super::*;
 
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
 /// arithmetic accurate even at 4× display scale without overflowing Taffy or pixel snapping.
-#[doc(hidden)] pub const MAX_LIVE_SIZE: f32 = 1_000_000.0;
+#[doc(hidden)]
+pub use crate::live::MAX_LIVE_SIZE;
 
 fn set_node_style(taffy: &mut LayoutEngine, nodes: &[Node], idx: usize, style: CompactStyle) {
     if let Some(n) = nodes.get(idx) {
@@ -46,7 +47,28 @@ fn set_node_style(taffy: &mut LayoutEngine, nodes: &[Node], idx: usize, style: C
 #[doc(hidden)] pub struct LiveSizePatch {
     #[doc(hidden)] pub id: NodeId,
     #[doc(hidden)] pub is_height: bool,
+    /// Logical-point length (`0.0..=MAX_LIVE_SIZE`), or `f32::NAN` to restore `Dimension::auto()`.
     #[doc(hidden)] pub value: f32,
+}
+
+impl LiveSizePatch {
+    #[inline]
+    #[doc(hidden)]
+    pub const fn auto(id: NodeId, is_height: bool) -> Self {
+        Self {
+            id,
+            is_height,
+            value: f32::NAN,
+        }
+    }
+    #[inline]
+    fn dim(self) -> Dimension {
+        if self.value.is_nan() {
+            Dimension::auto()
+        } else {
+            length(self.value)
+        }
+    }
 }
 
 /// Outcome of [`RuntimeCore::apply_live_sizes`].
@@ -99,28 +121,42 @@ impl RuntimeCore {
         let lists = self.node_lists();
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut any_running = false;
-        let store = self.scene.store();
         for &i in &lists.live {
-            if i >= present_len {
+            let Some(id) = (i < present_len).then(|| self.tree.nodes[i].id) else {
                 continue;
+            };
+            let mut collapse: Option<bool> = None;
+            if let Some(cold) = self.tree.nodes[i].cold.get() {
+                for b in &cold.live {
+                    if b.enter.is_none() {
+                        continue;
+                    }
+                    let (is_height, prop) = match b.property {
+                        crate::live::Property::Width => (false, P_LIVE_W),
+                        crate::live::Property::Height => (true, P_LIVE_H),
+                        _ => continue,
+                    };
+                    let animating = self.scene.store().is_animating(id, prop);
+                    any_running |= animating;
+                    if b.is_auto_open() && !animating {
+                        self.frame
+                            .live_size_patches
+                            .push(LiveSizePatch::auto(id, is_height));
+                        collapse = Some(false);
+                    } else if let Some(v) = self.scene.get(id, prop).and_then(sanitize_live_size) {
+                        self.frame.live_size_patches.push(LiveSizePatch {
+                            id,
+                            is_height,
+                            value: v,
+                        });
+                        if b.is_auto_size() {
+                            collapse = Some(true);
+                        }
+                    }
+                }
             }
-            let Some(n) = self.tree.nodes.get(i) else { continue };
-            let Some(cold) = n.cold.get() else { continue };
-            for b in &cold.live {
-                if b.enter.is_none() {
-                    continue;
-                }
-                let (is_height, prop) = match b.property {
-                    crate::live::Property::Width => (false, P_LIVE_W),
-                    crate::live::Property::Height => (true, P_LIVE_H),
-                    _ => continue,
-                };
-                if store.is_animating(n.id, prop) {
-                    any_running = true;
-                }
-                if let Some(v) = self.scene.get(n.id, prop).and_then(sanitize_live_size) {
-                    self.frame.live_size_patches.push(LiveSizePatch { id: n.id, is_height, value: v });
-                }
+            if let Some(c) = collapse {
+                self.tree.nodes[i].set_collapsing(c);
             }
         }
         self.frame.live_size_springs = any_running;
@@ -203,7 +239,7 @@ impl RuntimeCore {
         for &patch in patches {
             let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
             let n = &self.tree.nodes[idx];
-            let dim = length(patch.value);
+            let dim = patch.dim();
             let cur = self
                 .commit
                 .reuse
@@ -288,7 +324,7 @@ impl RuntimeCore {
         // Apply the live dimension patches onto the restored Taffy styles.
         for &patch in patches {
             let Some(idx) = self.mounted_live_patch_node(patch, present_len, fits_w, fits_h) else { continue };
-            let dim = length(patch.value);
+            let dim = patch.dim();
             let cur = self.commit.layout.style(self.tree.nodes[idx].taffy);
             if if patch.is_height { cur.size().height == dim } else { cur.size().width == dim } {
                 continue;

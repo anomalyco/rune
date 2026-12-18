@@ -203,3 +203,33 @@ fn linear_tween_ignores_non_finite_timestamps_and_invalid_durations() {
         assert_eq!(valid.sample(to_bits, bad_elapsed), (from_bits, false));
     }
 }
+
+#[test]
+fn declarative_bound_sanitizes_and_matches_by_value() {
+    let anim = Anim::from(Spring::new(0.2, 0.0));
+    let neg = Bound::declarative_f32(-12.0, anim, Property::Width);
+    let neg_zero = Bound::declarative_f32(-0.0, anim, Property::Width);
+    let zero = Bound::declarative_f32(0.0, anim, Property::Width);
+    assert!(neg.matches_for_diff(&zero));
+    assert!(neg_zero.matches_for_diff(&zero));
+    assert_eq!(zero.peek_f32().map(f32::to_bits), Some(0.0_f32.to_bits()));
+
+    let nan = Bound::declarative_f32(f32::NAN, anim, Property::Width);
+    let inf = Bound::declarative_f32(f32::INFINITY, anim, Property::Width);
+    assert!(nan.peek_f32().is_some_and(f32::is_nan));
+    assert!(nan.matches_for_diff(&inf));
+
+    let huge = Bound::declarative_f32(1e30, anim, Property::Width);
+    assert_eq!(huge.peek_f32(), Some(MAX_LIVE_SIZE));
+
+    let closed = Bound::declarative_auto(false, anim, Property::Height);
+    let open = Bound::declarative_auto(true, anim, Property::Height);
+    assert!(closed.same_identity(&open));
+    assert!(!closed.matches_for_diff(&open));
+    assert!(!closed.same_identity(&Bound::declarative_f32(0.0, anim, Property::Height)));
+
+    let live = Live::new(0.0_f32);
+    let ext = Bound::new(&live, Property::Width);
+    assert!(!ext.same_identity(&zero));
+    assert!(!ext.matches_for_diff(&zero));
+}

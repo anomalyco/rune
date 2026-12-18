@@ -2,7 +2,7 @@
 
 use std::hash::Hasher;
 
-use crate::{Decay, Fx, Spring, SpringTrack};
+use crate::{Anim, AnimExt, Curve, Decay, Easing, Fx, Spring, SpringTrack};
 
 fn fx_bytes(bytes: &[u8]) -> u64 {
     let mut h = Fx::default();
@@ -88,4 +88,21 @@ fn decay_helpers_match_analytic_exponential_coast() {
     let expected_vel = 500.0 * (-k * 0.5).exp();
     assert!((pos1 - expected_pos).abs() < 1e-9);
     assert!((vel1 - expected_vel).abs() < 1e-9);
+}
+
+#[test]
+fn curve_and_anim_is_instant_covers_none_instant_and_zero_duration() {
+    assert!(Curve::Instant.is_instant());
+    assert!(Curve::Spring(Spring::NONE).is_instant());
+    assert!(Curve::tween(0.0, Easing::EASE_OUT).is_instant());
+    assert!(Curve::tween(-0.1, Easing::EASE_OUT).is_instant());
+    assert!(Curve::tween(f32::NAN, Easing::EASE_OUT).is_instant());
+    assert!(!Curve::Spring(Spring::new(0.2, 0.0)).is_instant());
+    assert!(!Curve::tween(0.2, Easing::EASE_OUT).is_instant());
+
+    assert!(Anim::INSTANT.is_instant());
+    assert!(Anim::from(Spring::NONE).is_instant());
+    assert!(!Anim::INSTANT.delay(0.1).is_instant());
+    assert!(Anim::INSTANT.delay(f32::NAN).is_instant());
+    assert!(!Anim::from(Spring::new(0.2, 0.0)).is_instant());
 }
