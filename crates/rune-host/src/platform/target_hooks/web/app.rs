@@ -277,7 +277,7 @@ impl ErasedWebApp {
         let ambient_period = app.ambient_period;
         let unfocused_period = app.unfocused_period;
         let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
-        let whole_frames = app.whole_frames;
+        let whole_frames = app.window_options.is_whole_frames();
         let cpu_first = app.cpu_first;
         let gpu_loss_policy = app.gpu_loss_policy;
         let font_urls = std::mem::take(&mut app.font_urls);
@@ -394,7 +394,7 @@ fn build_start<S: 'static>(
     );
     let cpu_first = app.cpu_first;
     let web_idle_surface_reconfigure = app.web_idle_surface_reconfigure;
-    let whole_frames = app.whole_frames;
+    let whole_frames = app.window_options.is_whole_frames();
     let test_id_attribute = app.runtime.test_id_attribute.clone();
     let on_quit_request = app.on_quit_request;
     let on_quit = app.on_quit;
@@ -506,7 +506,7 @@ fn queued_from_shared<S: 'static>(
     let inhibit_shortcuts = defaults.inhibit_shortcuts;
     let web_idle_surface_reconfigure =
         island.web_idle_surface_reconfigure.unwrap_or(defaults.web_idle_surface_reconfigure);
-    let whole_frames = island.whole_frames.unwrap_or(defaults.whole_frames);
+    let whole_frames = defaults.whole_frames;
     let cpu_first = island.cpu_first.unwrap_or(defaults.cpu_first);
     let on_ready: Option<OnWindow> = island.on_ready.take().map(|f| f as OnWindow);
     let on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>> =

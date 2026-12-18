@@ -351,14 +351,30 @@ pub(super) struct PreparedGpu {
     capture: Option<(crate::frame::capture::GpuCaptureBatch, Option<rune_gpu::Device>)>,
 }
 
+/// Resolves effective web `whole_frames` (honoring `globalThis.RUNE_WHOLE_FRAMES`) and releases
+/// any resident retained-damage texture before opening a command encoder or branching on pose frames.
+pub(super) fn effective_whole_frames_and_release(side: &mut GpuSide, configured: bool) -> bool {
+    let force = crate::window::damage::resolve_whole_frames(
+        crate::window::damage::web_whole_frames_override(),
+        configured,
+    );
+    let has_retained = side.renderer.core.retained_damage_residency().is_some();
+    if super::web_math::present::should_release_retained_for_whole_frames(force, has_retained) {
+        side.renderer.core.release_damage_copy();
+    }
+    force
+}
+
 /// Prepares a 16-byte GPU pose-only frame without image uploads, damage diffing, or instance
 /// re-upload (`StagedPoseOp::PoseOnly` was already staged on `side.renderer`).
 pub(super) fn prepare_gpu_pose_frame(
     side: &mut GpuSide,
     frame: rune_gpu::SurfaceTexture,
+    whole_frames: bool,
     encoded_present_frame_id: Option<crate::present::FrameId>,
 ) -> PreparedGpu {
     let size = (side.config.width, side.config.height);
+    let _ = effective_whole_frames_and_release(side, whole_frames);
     side.damage.reset();
     let encoder = side.renderer.core.create_command_encoder(&side.gpu.device, &Default::default());
     PreparedGpu {
@@ -417,11 +433,8 @@ pub(super) fn prepare_gpu_frame(
     let has_surfaces = !rt.surfaces.is_empty();
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
+    let force_whole_frames = effective_whole_frames_and_release(side, whole_frames);
     let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
-    let force_whole_frames = crate::window::damage::resolve_whole_frames(
-        crate::window::damage::web_whole_frames_override(),
-        whole_frames,
-    );
     let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
         super::web_math::present::WebGpuDamageGate {
             images_changed,
@@ -438,9 +451,6 @@ pub(super) fn prepare_gpu_frame(
         side.damage.reset();
         (false, None, Some("retained pose arm"))
     } else if let Some(why) = whole_reason {
-        if force_whole_frames && side.renderer.core.retained_damage_residency().is_some() {
-            side.renderer.core.release_damage_copy();
-        }
         if compositor_draws_own {
             side.damage.reset();
         } else {

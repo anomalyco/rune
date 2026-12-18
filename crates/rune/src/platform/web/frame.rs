@@ -334,7 +334,7 @@ impl FrameHost for WebFrameHost<'_> {
                 return RenderPrep::Abort;
             };
             if pose_only {
-                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, fid)));
+                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, self.r.whole_frames, fid)));
             }
             let (dirty, comp_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
             if dirty { side.damage.reset(); }

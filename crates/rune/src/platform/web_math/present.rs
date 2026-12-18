@@ -467,6 +467,16 @@ pub(crate) fn classify_web_presented_record(input: WebPresentedRecordInput) -> W
     }
 }
 
+/// Whether a web GPU frame should release an existing retained-damage `"last frame"` texture
+/// before entering pose-only, pose-arming, or whole-frame branches.
+#[inline]
+pub(crate) const fn should_release_retained_for_whole_frames(
+    force_whole_frames: bool,
+    has_retained_damage: bool,
+) -> bool {
+    force_whole_frames && has_retained_damage
+}
+
 /// Pre-planning inputs for deciding whether `platform::web::gpu::prepare_gpu_frame` should
 /// short-circuit to whole-frame rendering before scanning instances for partial damage.
 ///

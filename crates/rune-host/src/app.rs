@@ -290,8 +290,6 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub preserve_host_focus: bool,
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
-    #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
-    #[doc(hidden)] pub whole_frames: bool,
     /// `App::font_url`'s fonts, which a web app fetches before its first frame.
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub font_urls: Vec<String>,
@@ -450,7 +448,6 @@ impl<S: 'static> App<S> {
             click_through_empty: false,
             preserve_host_focus: false,
             web_idle_surface_reconfigure: Some(DEFAULT_WEB_IDLE_SURFACE_RECONFIGURE),
-            whole_frames: false,
             #[cfg(target_arch = "wasm32")]
             font_urls: Vec::new(),
             #[cfg(target_arch = "wasm32")]

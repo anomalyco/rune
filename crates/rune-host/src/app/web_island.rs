@@ -300,7 +300,6 @@ pub struct WebIsland<S: 'static> {
     #[doc(hidden)] pub transparent: bool,
     #[doc(hidden)] pub cpu_first: Option<crate::CpuFirst>,
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<Option<std::time::Duration>>,
-    #[doc(hidden)] pub whole_frames: Option<bool>,
     #[doc(hidden)] pub click_through_empty: bool,
     #[doc(hidden)] pub preserve_host_focus: bool,
     #[doc(hidden)] pub on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
@@ -327,7 +326,6 @@ impl<S: 'static> WebIsland<S> {
             transparent: false,
             cpu_first: None,
             web_idle_surface_reconfigure: None,
-            whole_frames: None,
             click_through_empty: false,
             preserve_host_focus: false,
             on_key: None,
@@ -390,15 +388,6 @@ impl<S: 'static> WebIsland<S> {
     /// on WebGL2, CPU 2D canvases, and native targets.
     pub fn web_idle_surface_reconfigure(mut self, after: Option<std::time::Duration>) -> Self {
         self.web_idle_surface_reconfigure = Some(after.filter(|d| !d.is_zero()));
-        self
-    }
-
-    /// Overrides the owning [`crate::App`]'s [`crate::App::whole_frames`] setting for this island.
-    ///
-    /// When unset (the default), inherits the owning app's setting. `globalThis.RUNE_WHOLE_FRAMES`
-    /// overrides both at runtime without a rebuild. Ignored on native platforms.
-    pub fn whole_frames(mut self, enabled: bool) -> Self {
-        self.whole_frames = Some(enabled);
         self
     }
 
