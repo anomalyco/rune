@@ -152,28 +152,58 @@ impl Dx12SyncState {
         })
     }
 
+    pub(crate) fn register_trim_hooks(sync: &Arc<Self>) {
+        pool::register_thread_hooks(sync);
+    }
+
+    /// Drops all idle pooled command allocators and closed command lists outside pool mutexes
+    /// without touching in-flight GPU submissions.
+    pub(crate) fn trim_unused(&self) {
+        self.cmd_pool.trim();
+    }
+
     pub(crate) fn acquire_allocator(
         &self,
         vendor_id: u32,
     ) -> Result<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState), Dx12Error> {
-        self.cmd_pool.acquire_allocator(&self.device, vendor_id, "")
+        self.cmd_pool.acquire_allocator(
+            &self.device,
+            vendor_id,
+            self.removed.load(Ordering::Acquire),
+            "CreateCommandAllocator",
+        )
     }
 
     pub(crate) fn acquire_command_list(
         &self,
         allocator: &ID3D12CommandAllocator,
     ) -> Result<SendCom<ID3D12GraphicsCommandList>, Dx12Error> {
-        self.cmd_pool.acquire_command_list(&self.device, allocator, "")
+        self.cmd_pool.acquire_command_list(
+            &self.device,
+            allocator,
+            self.removed.load(Ordering::Acquire),
+            "CreateCommandList",
+        )
     }
 
     pub(crate) fn acquire_command_pair(
         &self,
-        label: &str,
+        alloc_context: &'static str,
+        list_context: &'static str,
     ) -> Result<
-        (SendCom<ID3D12CommandAllocator>, AllocatorTrimState, SendCom<ID3D12GraphicsCommandList>),
+        (
+            SendCom<ID3D12CommandAllocator>,
+            AllocatorTrimState,
+            SendCom<ID3D12GraphicsCommandList>,
+        ),
         Dx12Error,
     > {
-        self.cmd_pool.acquire_pair(&self.device, label)
+        self.cmd_pool.acquire_pair(
+            &self.device,
+            self.removed.load(Ordering::Acquire),
+            alloc_context,
+            list_context,
+        )
     }
 
     pub(crate) fn release_allocator(
@@ -210,7 +240,11 @@ impl Dx12SyncState {
     /// is empty, without invoking user work-done or map callbacks. Must be called outside
     /// `submit_lock` and `reap_lock`.
     pub(crate) fn try_reap_idle_buffers(&self) {
-        if !self.cmd_pool.needs_reap() || self.removed.load(Ordering::Acquire) {
+        if self.removed.load(Ordering::Acquire) {
+            self.cmd_pool.trim();
+            return;
+        }
+        if !self.cmd_pool.needs_reap() {
             return;
         }
         if self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
@@ -239,6 +273,9 @@ impl Dx12SyncState {
             }
         }
         let removed = self.removed.load(Ordering::Acquire);
+        if removed {
+            self.cmd_pool.trim();
+        }
         for batch in retired_buffers {
             for mut cb in batch {
                 // Recycle closed command list & drop retained GPU dependencies before resetting
@@ -291,6 +328,7 @@ impl Dx12SyncState {
     pub(crate) fn fail_pending_maps_on_loss(
         &self,
     ) -> Vec<Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>> {
+        self.cmd_pool.trim();
         let mut cbs = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
         cbs.drain(..).map(|p| p.callback).collect()
     }
@@ -350,6 +388,7 @@ impl Dx12SyncState {
 
     fn drain_removed_and_reap(&self) {
         self.removed.store(true, Ordering::Release);
+        self.cmd_pool.trim();
         self.drain.drain_on_removed();
         self.reap_and_run_callbacks(self.fence.completed());
         self.fail_and_run_pending_maps_on_loss();
@@ -447,7 +486,10 @@ impl Dx12SyncState {
         if transitions.is_empty() {
             return Ok(None);
         }
-        let (allocator, trim_state, list) = self.acquire_command_pair("preamble")?;
+        let (allocator, trim_state, list) = self.acquire_command_pair(
+            "CreateCommandAllocator(preamble)",
+            "CreateCommandList(preamble)",
+        )?;
         let raw_barriers: Vec<D3D12_RESOURCE_BARRIER> = transitions
             .iter()
             .map(|(res, sub, before, after)| D3D12_RESOURCE_BARRIER {

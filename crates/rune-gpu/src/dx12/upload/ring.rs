@@ -575,7 +575,10 @@ impl UploadRing {
         let staged_guard = StagedUploadGuard { ring: Arc::clone(self), copies };
         let device = &sync.device;
         let drain = &sync.drain;
-        let (allocator, trim_state, list) = sync.acquire_command_pair("upload")?;
+        let (allocator, trim_state, list) = sync.acquire_command_pair(
+            "CreateCommandAllocator(upload)",
+            "CreateCommandList(upload)",
+        )?;
 
         let mut retained = RetainedResources::default();
         let record_res = (|| -> Result<(), Dx12Error> {

@@ -370,7 +370,10 @@ pub(crate) fn build_lazy_init_preamble(
         let drain = &sync.drain;
         let ring = &sync.upload_ring;
         let commands = (bufs.len() + tasks.len()) as u32;
-        let (allocator, trim_state, list) = sync.acquire_command_pair("lazy_init_preamble")?;
+        let (allocator, trim_state, list) = sync.acquire_command_pair(
+            "CreateCommandAllocator(lazy_init_preamble)",
+            "CreateCommandList(lazy_init_preamble)",
+        )?;
         let mut retained = RetainedResources::default();
         let record_res = (|| -> Result<(), Dx12Error> {
             zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut retained)?;
