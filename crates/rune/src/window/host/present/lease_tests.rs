@@ -924,70 +924,64 @@ fn mixed_drain_preserves_latched_input_post_latch_arrival_and_pending_metadata()
     assert_eq!(reports.drawn(Some(ms(24)), None, ms(22), 0.5), Some(2));
     reports.end_attempt(saved);
 
+    assert_eq!(*obs_seqs.borrow(), vec![2]);
+
+    // Inverse transition: queued while gate is disabled, drained after enabling, while the live UI
+    // attempt remains latched disabled.
+    push_worker_frame(&lease, 4, 36.0, || ms(26), Some(12));
+    push_worker_frame(&lease, 5, 48.0, || ms(27), None);
     let saved2 = reports.begin_attempt(Some(gate.state()));
+    gate.set_enabled(true);
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
     reports.latch_input();
-    assert_eq!(reports.drawn(Some(ms(30)), None, ms(28), 0.5), Some(3));
+    assert_eq!(reports.drawn(Some(ms(30)), None, ms(28), 0.5), Some(5));
     reports.end_attempt(saved2);
 
     let frames = frames.borrow();
-    assert_eq!(frames.len(), 4);
+    assert_eq!(frames.len(), 6);
 
-    let (w_draw, w_skip, ui_first, ui_next) = (&frames[0], &frames[1], &frames[2], &frames[3]);
-    assert_eq!(
-        (
-            w_draw.seq(),
-            w_draw.outcome(),
-            w_draw.started(),
-            w_draw.at()
-        ),
-        (0, FrameOutcome::Drawn, Some(ms(15)), ms(16)),
-    );
+    let (w_draw, w_skip, ui_first) = (&frames[0], &frames[1], &frames[2]);
+    assert_eq!(w_draw.seq(), 0);
+    assert_eq!(w_draw.outcome(), FrameOutcome::Drawn);
+    assert_eq!(w_draw.started(), Some(ms(15)));
+    assert_eq!(w_draw.at(), ms(16));
     assert_eq!(w_draw.present_returned(), Some(ms(17)));
-    assert_eq!(
-        (w_draw.update_ms(), w_draw.encode_ms()),
-        (Some(0.0), Some(1.0))
-    );
-    assert_eq!(
-        (w_draw.input_to_frame(), w_draw.cache_counts()),
-        (None, None)
-    );
+    assert_eq!(w_draw.update_ms(), Some(0.0));
+    assert_eq!(w_draw.encode_ms(), Some(1.0));
+    assert_eq!(w_draw.input_to_frame(), None);
+    assert_eq!(w_draw.cache_counts(), None);
     assert_eq!(w_draw.exec_path(), FrameExecPath::PoseOnly);
-    assert_eq!(
-        (w_draw.pacing_code(), w_draw.paint_passes()),
-        (FramePacingCode::Unknown, 0)
-    );
+    assert_eq!(w_draw.pacing_code(), FramePacingCode::Unknown);
+    assert_eq!(w_draw.paint_passes(), 0);
     assert_eq!(w_draw.present_frame_id(), Some(FrameId(2)));
     assert_eq!(w_draw.drawable_seq(), Some(11));
     assert_eq!(w_draw.presented_translation(), Some(Vec2::new(12.0, 0.0)));
 
-    assert_eq!((w_skip.seq(), w_skip.outcome()), (1, FrameOutcome::Skipped));
-    assert_eq!(
-        (w_skip.skipped(), w_skip.at()),
-        (Some(FrameSkip::Timeout), ms(22))
-    );
-    assert_eq!(
-        (w_skip.input_to_frame(), w_skip.cache_counts()),
-        (None, None)
-    );
+    assert_eq!(w_skip.seq(), 1);
+    assert_eq!(w_skip.outcome(), FrameOutcome::Skipped);
+    assert_eq!(w_skip.skipped(), Some(FrameSkip::Timeout));
+    assert_eq!(w_skip.at(), ms(22));
+    assert_eq!(w_skip.input_to_frame(), None);
+    assert_eq!(w_skip.cache_counts(), None);
     assert_eq!(w_skip.exec_path(), FrameExecPath::SkippedTimeout);
     assert_eq!(w_skip.pacing_code(), FramePacingCode::Unknown);
 
-    assert_eq!(
-        (ui_first.seq(), ui_first.outcome()),
-        (2, FrameOutcome::Drawn)
-    );
+    assert_eq!(ui_first.seq(), 2);
+    assert_eq!(ui_first.outcome(), FrameOutcome::Drawn);
     assert_eq!(ui_first.input_to_frame(), Some(Duration::from_millis(14)));
     assert_eq!(ui_first.cache_counts(), Some(cache));
     assert_eq!(ui_first.exec_path(), FrameExecPath::Commit);
-    assert_eq!(
-        (ui_first.pacing_code(), ui_first.paint_passes()),
-        (FramePacingCode::Tick, 2)
-    );
+    assert_eq!(ui_first.pacing_code(), FramePacingCode::Tick);
+    assert_eq!(ui_first.paint_passes(), 2);
     assert_eq!(ui_first.present_frame_id(), Some(FrameId(99)));
     assert_eq!(ui_first.drawable_seq(), Some(500));
     assert_eq!(ui_first.presented_translation(), Some(Vec2::new(3.0, 4.0)));
 
-    assert_eq!((ui_next.seq(), ui_next.outcome()), (3, FrameOutcome::Drawn));
-    assert_eq!(ui_next.input_to_frame(), Some(Duration::from_millis(12)));
-    assert_eq!(*obs_seqs.borrow(), vec![0, 1, 2]);
+    assert_eq!(frames[3].input_to_frame(), None);
+    assert_eq!(frames[4].input_to_frame(), None);
+    assert_eq!(frames[5].seq(), 5);
+    assert_eq!(frames[5].outcome(), FrameOutcome::Drawn);
+    assert_eq!(frames[5].input_to_frame(), Some(Duration::from_millis(12)));
+    assert_eq!(*obs_seqs.borrow(), vec![2, 3, 4]);
 }

@@ -544,7 +544,7 @@ impl FrameReports {
         let r = self.0.as_mut()?;
         let seq = r.seq;
         let deliver_legacy = r.hook.is_some();
-        let deliver_obs = r.obs_wanted();
+        let deliver_obs = r.obs.as_ref().is_some_and(|o| o.gate().enabled());
         if deliver_legacy || deliver_obs {
             self.report(
                 deliver_legacy,
