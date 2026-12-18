@@ -328,7 +328,8 @@ mod tests {
         let bins = bin::Bins::of(&scene);
         assert_eq!(bins.layers.len(), 1);
         assert_eq!(bins.layers[0].show, Show::Render);
-        assert_eq!(bins.layers[0].bounds, [10, 6, 30, 18]);
+        // Unclipped `Kind::Rect` expands by `GROW_RECT_PAD = 1.0` on each side.
+        assert_eq!(bins.layers[0].bounds, [9, 5, 31, 19]);
 
         let mut expected = vec![0u8; TILE_PX * 4];
         paint(&scene, &mut Target::new(&mut expected, TILE_W, TILE_H), 1).unwrap();
@@ -369,7 +370,7 @@ mod tests {
             assert_eq!(painter.depth, 1);
             for y in 0..TILE_H as usize {
                 for x in 0..TILE_W as usize {
-                    let inside = (10..30).contains(&x) && (6..18).contains(&y);
+                    let inside = (9..31).contains(&x) && (5..19).contains(&y);
                     let want = if inside { [0.0; 4] } else { SENTINEL };
                     assert_eq!(
                         painter.layers[0].px[y * TILE_W as usize + x],
@@ -378,7 +379,7 @@ mod tests {
                     );
                 }
             }
-            painter.draw(1, [10, 6, 30, 18]);
+            painter.draw(1, [9, 5, 31, 19]);
             painter.n = 2;
             // Pass the full tile to confirm `close` clamps to `l.bounds ∩ tile`.
             painter.close(&insts[2], tile);
@@ -388,7 +389,7 @@ mod tests {
         assert!(expected[(10 * TILE_W as usize + 12) * 4 + 3] > 0);
         for y in 0..TILE_H as usize {
             for x in 0..TILE_W as usize {
-                if !(10..30).contains(&x) || !(6..18).contains(&y) {
+                if !(9..31).contains(&x) || !(5..19).contains(&y) {
                     let at = (y * TILE_W as usize + x) * 4;
                     assert_eq!(&pixels[at..at + 4], &[0, 0, 0, 0], "sentinel leaked at ({x}, {y})");
                 }

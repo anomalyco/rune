@@ -107,6 +107,8 @@ fn f16x4_matches_scalar_rtz_across_boundaries_subnormals_and_specials() {
     let assert_lane_parity = |lane: [f32; 4]| {
         let got = f16x4(lane);
         let want = lane.map(f16);
+        // Bit-exact parity for all finite, zero, signed-zero, and infinite values; NaN is
+        // checked via `is_nan()` because `simd128` arithmetic does not mandate identical payloads.
         for ch in 0..4 {
             if want[ch].is_nan() {
                 assert!(got[ch].is_nan(), "expected NaN for {:#010x}", lane[ch].to_bits());
