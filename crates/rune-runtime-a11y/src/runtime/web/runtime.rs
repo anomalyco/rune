@@ -775,9 +775,13 @@ impl WebRuntimeCoreExt for RuntimeCore {
                     // apply the reported `anchor`/`focus` below instead of overwriting with `start..end`.
                     invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
                     preserve_noop_clamp = mirror_matches && mirror.is_clamped();
-                } else if kind == "edit" && mirror_matches && mirror.is_clamped() && expected.get(a..b) == Some(text) {
-                    // No-op `edit` on a clamped mirror (e.g. cancelled `compositionend` restoring
-                    // the mirrored slice): leave text untouched and keep the clamped selection.
+                } else if kind == "edit" && mirror_matches && mirror.is_clamped()
+                    && (event["cancel"].as_bool().unwrap_or(false) || (a == b && text.is_empty()))
+                {
+                    // Explicit cancelled `compositionend` (or empty zero-width no-op) on a clamped
+                    // mirror: leave text untouched and keep the clamped selection. A genuine
+                    // replacement whose `text` happens to equal `expected[a..b]` falls through so
+                    // clamped-edge expansion still replaces the full model selection.
                     preserve_noop_clamp = true;
                     if mirror_was_composing || composing_before { mirror_composing = Some(false); }
                 } else {

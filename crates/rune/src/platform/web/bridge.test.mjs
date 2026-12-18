@@ -14634,10 +14634,39 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
             assert.ok(cancelEv);
             assert.equal(cancelEv.start, cancelEv.end);
             assert.equal(cancelEv.text, '');
+            assert.equal(cancelEv.cancel, true);
             assert.equal(cancelEv.anchor, 0);
             assert.equal(cancelEv.focus, 512);
             assert.equal(h.clamped, true);
             assert.deepEqual([h.textarea.selectionStart, h.textarea.selectionEnd], [0, 512]);
+        }
+
+        // 6. Genuine commit/paste/input of the exact 512 mirrored 'a's over 20,000 'a's emits a
+        //    full 0..512 replacement (not a cancel/no-op) so Rust shrinks 20,000 -> 512.
+        for (const mode of ['compositionend', 'insertFromPaste', 'insertText']) {
+            bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+            events.length = 0;
+            if (mode === 'compositionend') {
+                h.textarea.dispatchEvent({ type: 'compositionstart' });
+                h.textarea.value = tail;
+                h.textarea.setSelectionRange(512, 512);
+                h.textarea.dispatchEvent({ type: 'compositionupdate', data: tail });
+                await Promise.resolve();
+                events.length = 0;
+                h.textarea.dispatchEvent({ type: 'compositionend', data: tail });
+            } else {
+                h.textarea.value = tail;
+                h.textarea.setSelectionRange(512, 512);
+                h.textarea.dispatchEvent({ type: 'input', inputType: mode, data: mode === 'insertText' ? tail : null, isComposing: false });
+            }
+            const ev = events.find(e => e.kind === 'edit');
+            assert.ok(ev, `${mode} must emit edit`);
+            assert.equal(ev.cancel, undefined);
+            assert.equal(ev.start, 0);
+            assert.equal(ev.end, 512);
+            assert.equal(ev.text, tail);
+            assert.equal(h.clamped, false);
+            assert.equal(applyClamped(full, ev, true, false, 0, 20_000).length, 512);
         }
     } finally {
         bridge.destroy(h);

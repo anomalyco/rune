@@ -68,24 +68,23 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
         );
     }
 
-    // 2. Cancelled compositionend restoring original DOM value preserves the full clamped selection
-    //    whether the browser reports the restored slice selection, a collapsed slice edge, or a
-    //    full-slice no-op replacement (both forward and backward).
+    // 2. Cancelled compositionend (explicit `cancel: true` or empty zero-width edit) preserves the
+    //    full clamped selection whether reporting the slice range or a collapsed slice edge.
     let repeated = "a".repeat(20_000);
     rt.state.edit = crate::TextEdit::new(repeated.clone());
     rt.state.edit.set_selection(0, 20_000);
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror) && mirror.is_clamped());
-    for (anchor, focus, full_slice) in [
-        (0, mirror.focus, false),
-        (mirror.focus, mirror.focus, false),
+    for (anchor, focus, explicit_cancel) in [
         (0, mirror.focus, true),
+        (mirror.focus, mirror.focus, true),
+        (0, mirror.focus, false),
     ] {
         let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"あ", "anchor":1, "focus":1});
         rt.web_edit(&pre, &mut mirror);
         assert!(rt.state.edit.is_composing());
-        let cancel = if full_slice {
-            json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":mirror.text.as_str(), "anchor":anchor, "focus":focus})
+        let cancel = if explicit_cancel {
+            json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.focus, "text":"", "cancel":true, "anchor":anchor, "focus":focus})
         } else {
             json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.focus, "text":"", "anchor":anchor, "focus":focus})
         };
@@ -94,6 +93,19 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
         assert_eq!(&*rt.state.edit.text, repeated);
         assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (0, 20_000));
     }
+
+    // 2b. Genuine commit/paste whose text equals the exact mirrored slice (no `cancel: true`)
+    //     replaces all 20,000 'a's with only the mirrored slice instead of being dropped as a no-op.
+    let mirror_len = mirror.text.len();
+    let mirror_copy = mirror.text.clone();
+    let equal_commit = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":mirror_copy.as_str(), "anchor":mirror.focus, "focus":mirror.focus});
+    rt.web_edit(&equal_commit, &mut mirror);
+    assert_eq!(rt.state.edit.text.len(), mirror_len);
+    assert_eq!(&*rt.state.edit.text, mirror_copy.as_str());
+    assert_eq!(
+        (rt.state.edit.anchor, rt.state.edit.focus),
+        (mirror_len, mirror_len)
+    );
 
     let back = format!("HEAD{}TAIL", "z".repeat(8_000));
     let total = back.len();

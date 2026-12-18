@@ -68,11 +68,12 @@ function boundary(text, at, forward) {
     return at;
 }
 
-function replacement(old, next, composition, caret, clampSel) {
+function replacement(old, next, composition, caret, clampSel, allowEqual = false) {
     // Do not trim common prefix/suffix inside a replaced clamped selection (e.g. selecting all of
-    // `"a".repeat(20_000)` and typing `"a"`), which would otherwise shrink past the clamped edge.
+    // `"a".repeat(20_000)` and typing `"a"`, or genuinely committing/inserting the exact mirrored
+    // slice when `allowEqual` is set), which would otherwise shrink past the clamped edge.
     let maxStart = old.length, minEnd = 0;
-    if (clampSel && old !== next) {
+    if (clampSel && (old !== next || allowEqual)) {
         const cs = boundary(old, Math.max(0, Math.min(old.length, clampSel[0])), false);
         const ce = boundary(old, Math.max(cs, Math.min(old.length, clampSel[1])), true);
         const tail = old.length - ce;
@@ -94,7 +95,7 @@ function replacement(old, next, composition, caret, clampSel) {
         const from = caret - composition.length;
         const to = caret + old.length - next.length;
         if (from <= to && to <= old.length) {
-            if (old === next) { start = from; end = to; nextEnd = caret; }
+            if (old === next && !allowEqual) { start = from; end = to; nextEnd = caret; }
             else { start = Math.min(start, from); end = Math.max(end, to); nextEnd = end + next.length - old.length; }
         }
     }
@@ -1276,7 +1277,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (sendFast) sendFast(FAST_POINTER_MOTION, 0, dx, dy);
         else send({ kind: 'pointer_motion', dx, dy });
     }, { capture: true, passive: true });
-    function changed(field, preedit = false) {
+    function changed(field, preedit = false, replaceEqual = false, cancel = false) {
         const val = field.value;
         const rawStart = typeof field.selectionStart === 'number' ? field.selectionStart : val.length;
         const rawEnd = typeof field.selectionEnd === 'number' ? field.selectionEnd : val.length;
@@ -1287,7 +1288,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             && (prevSel[0] === 0 || prevSel[1] === h.domValue.length)
             ? prevSel
             : null;
-        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel);
+        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel, replaceEqual);
         const start = domToRaw(edit.start, h.crlfs);
         const end = domToRaw(edit.end, h.crlfs);
         const mapNext = pos => {
@@ -1296,7 +1297,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (pos <= insertedEnd) return start + (pos - edit.start);
             return start + edit.text.length + (domToRaw(edit.end + (pos - insertedEnd), h.crlfs) - end);
         };
-        const [rStart, rEnd, rBack] = h.clamped && !preedit && h.composing && val === h.domValue && prevSel
+        const [rStart, rEnd, rBack] = cancel && prevSel
             && prevSel[0] < prevSel[1] && rawStart === rawEnd
             && (rawEnd === prevSel[0] || rawEnd === prevSel[1] || rawEnd === 0 || rawEnd === val.length)
             ? [prevSel[0], prevSel[1], prevSel[2] === 'backward']
@@ -1314,15 +1315,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.value = nextValue;
             h.domValue = dom;
             h.crlfs = crlfs;
-            if (!(h.clamped && nextValue === expected)) {
+            const noopClamp = h.clamped && (cancel || (nextValue === expected && start === end && edit.text.length === 0));
+            if (!noopClamp) {
                 h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
                 if (h.clamped && (start === 0 || end === expected.length)) h.clamped = false;
             }
         }
-        send({ kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
+        const msg = { kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
             start, end, text: edit.text,
             anchor: rBack ? selEnd : selStart,
-            focus: rBack ? selStart : selEnd });
+            focus: rBack ? selStart : selEnd };
+        if (cancel && !preedit) msg.cancel = true;
+        send(msg);
     }
     const isAppImeField = field => !h.key && h.appIme && field === textarea && h.field === textarea;
     const setAppImeEnabled = enabled => {
@@ -1401,7 +1405,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
             const isPreedit = h.composing || event.isComposing;
             if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
-            changed(textField, isPreedit);
+            const inputType = event.inputType ?? '';
+            const hasData = typeof event.data === 'string' && event.data.length > 0;
+            const isInsert = inputType === 'insertText' || inputType === 'insertFromPaste'
+                || inputType === 'insertFromPasteAsQuotation' || inputType === 'insertReplacementText'
+                || inputType === 'insertFromComposition' || inputType === 'insertFromDrop'
+                || inputType === 'insertFromYank';
+            changed(textField, isPreedit, isPreedit ? hasData : (isInsert || hasData));
         });
         listen(textField, 'compositionstart', () => {
             if ((h.key && h.field === textField) || isAppImeField(textField)) {
@@ -1472,9 +1482,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.compositionPending = false;
             h.compositionGen += 1;
             const syncBefore = h.syncGen;
-            changed(textField);
+            const committed = typeof event?.data === 'string' ? normalizeTextarea(event.data).dom : '';
+            const prevSel = h.selection;
+            const committedMatchesMirror = committed.length > 0 && !!prevSel && prevSel[0] < prevSel[1]
+                && committed === h.domValue.slice(prevSel[0], prevSel[1]);
+            const cancel = h.clamped && textField.value === h.domValue && !committedMatchesMirror;
+            changed(textField, false, committedMatchesMirror, cancel);
             h.composing = false; h.imeSoftReset = false; h.composition = '';
-            if (h.clamped && textField.value === h.domValue) reselect(h);
+            if (cancel && h.clamped && textField.value === h.domValue) reselect(h);
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
                 const endGen = ++h.compositionGen;
