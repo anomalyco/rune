@@ -76,7 +76,7 @@ use crate::{DisplayTarget, OverlayOptions, OverlayPlacement};
             .is_some_and(|p| p.pointer_offset().is_some())
     {
         let monitor = pinned
-            .and_then(|p| event_loop.available_monitors().find(|m| m == p))
+            .and_then(|p| event_loop.available_monitors().find(|m| crate::overlay::options::same_monitor(m, p)))
             .or_else(|| window.current_monitor());
         if let Some(monitor) = monitor {
             let pointer = sampled.or_else(|| sample_pointer(event_loop));
@@ -385,7 +385,7 @@ fn clamp_i32(v: i64) -> i32 {
     let monitors: Vec<_> = event_loop.available_monitors().collect();
     let primary = event_loop
         .primary_monitor()
-        .and_then(|p| monitors.iter().position(|m| *m == p));
+        .and_then(|p| monitors.iter().position(|m| crate::overlay::options::same_monitor(m, &p)));
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     let resolved = if let DisplayTarget::Native(crate::NativeDisplayId::X11Output(output)) = target
     {
@@ -401,9 +401,7 @@ fn clamp_i32(v: i64) -> i32 {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
     let target = resolved.as_ref().unwrap_or(target);
     let requested = match target {
-        DisplayTarget::Id(id) => id
-            .monitor()
-            .and_then(|target| monitors.iter().position(|m| m == target)),
+        DisplayTarget::Id(id) => monitors.iter().position(|m| id.matches_monitor(m)),
         DisplayTarget::Native(id) => monitors.iter().position(|m| {
             crate::DisplayId::from_monitor(m.clone(), crate::window::is_wayland(event_loop))
                 .native_id()

@@ -159,3 +159,204 @@ fn placement_helpers_and_scale_under_guard_non_finite_and_overflow() {
     assert_eq!(scale_under([-1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), None);
     assert_eq!(scale_under([1920.0, 0.0, 1e20, 100.0], &[([1e20, 0.0, 1920.0, 1080.0], 2.0)]), Some(2.0));
 }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn display_id_stays_stable_across_mode_changes_and_distinguishes_outputs() {
+    use std::cmp::Ordering;
+    use std::collections::{BTreeMap, HashMap, hash_map::DefaultHasher};
+    use std::hash::{Hash, Hasher};
+
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+    use winit::monitor::{MonitorHandle, MonitorInfo, MonitorNativeId, VideoModeInfo};
+
+    use crate::overlay::lifetime::{WaylandOutputTarget, resolve_wayland_output};
+
+    let hash_of = |id: &DisplayId| {
+        let mut h = DefaultHasher::new();
+        id.hash(&mut h);
+        h.finish()
+    };
+    let make_id = |handle: MonitorHandle, native: Option<NativeDisplayId>| {
+        DisplayId(DisplayIdInner::Monitor { handle, native })
+    };
+
+    let before_info = MonitorInfo {
+        name: Some("OUT-1".into()),
+        size: PhysicalSize::new(1558, 858),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::Wayland(48),
+        video_modes: Vec::new(),
+    };
+    let after_info = MonitorInfo {
+        name: Some("OUT-1".into()),
+        size: PhysicalSize::new(1878, 1038),
+        position: PhysicalPosition::new(120, 40),
+        scale_factor: 2.0,
+        refresh_rate_millihertz: Some(120_000),
+        native_id: MonitorNativeId::Wayland(48),
+        video_modes: vec![VideoModeInfo {
+            size: PhysicalSize::new(1878, 1038),
+            bit_depth: 32,
+            refresh_rate_millihertz: 120_000,
+        }],
+    };
+    // Distinct wl_output global name reusing the exact same connector name and geometry.
+    let reused_name_info = MonitorInfo {
+        native_id: MonitorNativeId::Wayland(49),
+        ..before_info.clone()
+    };
+
+    let before_mon = MonitorHandle::new(before_info);
+    let after_mon = MonitorHandle::new(after_info);
+    let reused_mon = MonitorHandle::new(reused_name_info);
+    // Underlying MonitorHandle remains a snapshot comparison.
+    assert_ne!(before_mon, after_mon);
+
+    let stored = make_id(before_mon.clone(), Some(NativeDisplayId::Wayland(48)));
+    let updated = make_id(after_mon.clone(), Some(NativeDisplayId::Wayland(48)));
+    let reused = make_id(reused_mon.clone(), Some(NativeDisplayId::Wayland(49)));
+
+    assert_eq!(stored, updated);
+    assert_eq!(stored.cmp(&updated), Ordering::Equal);
+    assert_eq!(hash_of(&stored), hash_of(&updated));
+    assert_eq!(DisplayTarget::Id(stored.clone()), DisplayTarget::Id(updated.clone()));
+    assert!(stored.matches_monitor(&after_mon));
+    assert!(same_monitor(&before_mon, &after_mon));
+
+    assert_ne!(stored, reused);
+    assert!(stored < reused);
+    assert!(!stored.matches_monitor(&reused_mon));
+    assert!(!same_monitor(&before_mon, &reused_mon));
+
+    // Per-display maps keyed by the pre-change DisplayId resolve with the post-change DisplayId.
+    #[allow(clippy::mutable_key_type)]
+    let mut btree = BTreeMap::new();
+    btree.insert(stored.clone(), "main");
+    assert_eq!(btree.get(&updated), Some(&"main"));
+    assert_eq!(btree.get(&reused), None);
+
+    #[allow(clippy::mutable_key_type)]
+    let mut hmap = HashMap::new();
+    hmap.insert(stored.clone(), "main");
+    assert_eq!(hmap.get(&updated), Some(&"main"));
+    assert_eq!(hmap.get(&reused), None);
+
+    // Wayland overlay target still resolves to output 48 after mode change, and Gone after replug.
+    let live = [after_mon.clone()];
+    let resolved = resolve_wayland_output(
+        &DisplayTarget::Id(stored.clone()),
+        |id| live.iter().find(|m| id.matches_monitor(m)).and_then(|m| match *m.native_id_info() {
+            MonitorNativeId::Wayland(n) => Some(n),
+            _ => None,
+        }),
+        |n| n == 48,
+        None,
+    );
+    assert_eq!(resolved, WaylandOutputTarget::Output(48));
+
+    let replugged = [reused_mon.clone()];
+    let gone = resolve_wayland_output(
+        &DisplayTarget::Id(stored.clone()),
+        |id| replugged.iter().find(|m| id.matches_monitor(m)).and_then(|m| match *m.native_id_info() {
+            MonitorNativeId::Wayland(n) => Some(n),
+            _ => None,
+        }),
+        |n| n == 49,
+        Some(49),
+    );
+    assert_eq!(gone, WaylandOutputTarget::Gone);
+
+    // Same X11 CRTC stays stable across mode changes and never collides with Wayland/synthetic IDs.
+    let x11_before = MonitorHandle::new(MonitorInfo {
+        name: Some("DP-1".into()),
+        size: PhysicalSize::new(1920, 1080),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: Some(60_000),
+        native_id: MonitorNativeId::X11(48),
+        video_modes: Vec::new(),
+    });
+    let x11_after = MonitorHandle::new(MonitorInfo {
+        name: Some("DP-1".into()),
+        size: PhysicalSize::new(2560, 1440),
+        position: PhysicalPosition::new(1920, 0),
+        scale_factor: 1.5,
+        refresh_rate_millihertz: Some(144_000),
+        native_id: MonitorNativeId::X11(48),
+        video_modes: Vec::new(),
+    });
+    let x11_id_a = make_id(x11_before.clone(), Some(NativeDisplayId::X11Crtc(48)));
+    let x11_id_b = make_id(x11_after.clone(), Some(NativeDisplayId::X11Crtc(48)));
+    let synth = DisplayId::from_raw(48);
+    assert_eq!(x11_id_a, x11_id_b);
+    assert_eq!(hash_of(&x11_id_a), hash_of(&x11_id_b));
+    assert!(x11_id_a.matches_monitor(&x11_after));
+    assert!(same_monitor(&x11_before, &x11_after));
+    assert_ne!(stored, x11_id_a);
+    assert_ne!(stored, synth);
+    assert!(!stored.matches_monitor(&x11_before));
+    assert!(!synth.matches_monitor(&after_mon));
+
+    // Sentinel 0 / absent native IDs fall back to snapshot comparison and never collide.
+    let fb_a = MonitorHandle::new(MonitorInfo {
+        name: None,
+        size: PhysicalSize::new(1920, 1080),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: None,
+        native_id: MonitorNativeId::X11(0),
+        video_modes: Vec::new(),
+    });
+    let fb_b = MonitorHandle::new(MonitorInfo {
+        name: None,
+        size: PhysicalSize::new(1280, 720),
+        position: PhysicalPosition::new(0, 0),
+        scale_factor: 1.0,
+        refresh_rate_millihertz: None,
+        native_id: MonitorNativeId::X11(0),
+        video_modes: Vec::new(),
+    });
+    let fb_id_a = make_id(fb_a.clone(), Some(NativeDisplayId::X11Crtc(0)));
+    let fb_id_b = make_id(fb_b.clone(), Some(NativeDisplayId::X11Crtc(0)));
+    assert_ne!(fb_id_a, fb_id_b);
+    assert!(!fb_id_a.matches_monitor(&fb_b));
+    assert!(!same_monitor(&fb_a, &fb_b));
+    assert_eq!(fb_id_a, make_id(fb_a.clone(), None));
+    assert!(fb_id_a.matches_monitor(&fb_a));
+
+    // DisplayEvent::Changed carries a DisplayId equal to the pre-change DisplayId.
+    let d_before = crate::Display {
+        id: Some(stored.clone()),
+        name: Some("OUT-1".into()),
+        position: (0, 0),
+        size: (1558, 858),
+        scale: 1.0,
+        primary: true,
+    };
+    let d_after = crate::Display {
+        id: Some(updated),
+        size: (1878, 1038),
+        ..d_before.clone()
+    };
+    let events = crate::window::displays::watch::diff_displays(&[d_before], &[d_after]);
+    match events.as_slice() {
+        [crate::DisplayEvent::Changed(changed)] => assert_eq!(changed.id.as_ref(), Some(&stored)),
+        other => panic!("expected single Changed event, got {other:?}"),
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        assert_eq!(
+            DisplayId::from_monitor(before_mon.clone(), true),
+            DisplayId::from_monitor(after_mon.clone(), true),
+        );
+        #[cfg(feature = "x11")]
+        assert_eq!(
+            DisplayId::from_monitor(x11_before.clone(), false),
+            DisplayId::from_monitor(x11_after.clone(), false),
+        );
+    }
+}

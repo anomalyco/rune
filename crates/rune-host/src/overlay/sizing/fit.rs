@@ -45,7 +45,7 @@ impl crate::overlay::OverlayCore {
             let monitor = self
                 .pinned_monitor
                 .as_ref()
-                .and_then(|p| event_loop.available_monitors().find(|m| m == p))
+                .and_then(|p| event_loop.available_monitors().find(|m| crate::overlay::options::same_monitor(m, p)))
                 .or_else(|| self.live_window().and_then(|w| w.current_monitor()))
                 .or_else(|| crate::overlay::placement::monitor(event_loop, &self.options.display));
             let scale = self

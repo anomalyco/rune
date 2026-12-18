@@ -225,7 +225,7 @@ impl OverlayCore {
         let output_ids: Vec<u32> = monitors.iter().map(|m| m.native_id()).collect();
         let primary_id = event_loop
             .primary_monitor()
-            .and_then(|p| monitors.iter().find(|m| **m == p).map(|m| m.native_id()));
+            .and_then(|p| monitors.iter().find(|m| crate::overlay::options::same_monitor(m, &p)).map(|m| m.native_id()));
         let display_key = crate::platform::wayland::pointer::display_key(display);
         let under_pointer = crate::platform::wayland::pointer::resolve_under_pointer_output(
             display_key,
@@ -234,7 +234,7 @@ impl OverlayCore {
         );
         let output = match super::lifetime::resolve_wayland_output(
             &self.options.display,
-            |id| id.monitor().filter(|m| monitors.contains(*m)).map(|m| m.native_id()),
+            |id| monitors.iter().find(|m| id.matches_monitor(m)).map(|m| m.native_id()),
             |id| output_ids.contains(&id),
             under_pointer,
         ) {
