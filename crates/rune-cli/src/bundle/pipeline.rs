@@ -12,8 +12,8 @@ use crate::args::error_fmt;
 use crate::bundle::archive::{hash_file, non_symlink_metadata};
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
-    BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt, BundleTargetOs,
-    CommandSpec, linux, macos, windows,
+    AppImageRuntimeReceipt, BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt,
+    BundleTargetOs, CommandSpec, linux, macos, windows,
 };
 use crate::cargo_program;
 
@@ -38,6 +38,13 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
                 None => " (dir)".to_string(),
             };
             println!("  [{:<9}] {}{hash_info}", art.format.as_str(), art.path.display());
+        }
+        if let Some(rt) = &receipt.appimage_runtime {
+            let info = match &rt.sha256 {
+                Some(sha) => format!(" ({} bytes, sha256:{})", rt.bytes, short_sha_prefix(sha)),
+                None => String::new(),
+            };
+            println!("  [runtime  ] {}{info}", rt.path.display());
         }
         if !cfg.dry_run {
             println!("  [receipt  ] {}", receipt_path(&cfg).display());
@@ -139,6 +146,21 @@ pub fn execute_bundle_for_host(
         artifacts.push(measure_artifact(format, cfg.arch, path)?);
     }
 
+    let appimage_runtime = if cfg.target_os == BundleTargetOs::Linux
+        && cfg.formats.contains(&BundleFormat::AppImage)
+        && let Some(runtime_path) = &cfg.appimage_runtime_file
+    {
+        let (bytes, sha256, blake3) = hash_file(runtime_path)?;
+        Some(AppImageRuntimeReceipt {
+            path: runtime_path.clone(),
+            bytes,
+            sha256: Some(sha256),
+            blake3: Some(blake3),
+        })
+    } else {
+        None
+    };
+
     let receipt = BundleReceipt {
         schema: 1,
         app_id: cfg.app_id.clone(),
@@ -150,6 +172,7 @@ pub fn execute_bundle_for_host(
         signed,
         notarized,
         artifacts,
+        appimage_runtime,
     };
 
     let mut json = receipt.to_json_pretty()?;
@@ -169,6 +192,7 @@ fn build_dry_run_receipt(
     cfg: &ResolvedBundleConfig,
     host_os: BundleTargetOs,
 ) -> Result<BundleReceipt, CliError> {
+    let mut appimage_runtime = None;
     let (signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
             let mode = macos::resolve_sign_mode(cfg, host_os)?;
@@ -181,7 +205,18 @@ fn build_dry_run_receipt(
             let method = windows::resolve_windows_sign_method(cfg)?;
             (method.is_some(), false)
         }
-        BundleTargetOs::Linux => (false, false),
+        BundleTargetOs::Linux => {
+            if cfg.formats.contains(&BundleFormat::AppImage) {
+                let opts = linux::resolve_appimage_options(cfg)?;
+                appimage_runtime = opts.runtime_file.map(|path| AppImageRuntimeReceipt {
+                    path,
+                    bytes: 0,
+                    sha256: None,
+                    blake3: None,
+                });
+            }
+            (false, false)
+        }
     };
 
     let artifacts = cfg
@@ -215,6 +250,7 @@ fn build_dry_run_receipt(
         signed,
         notarized,
         artifacts,
+        appimage_runtime,
     })
 }
 

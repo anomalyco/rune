@@ -139,16 +139,14 @@ pub fn resolve_windows_sign_method(
     Ok(method)
 }
 
-/// Tokenizes a `WINDOWS_SIGN_CMD` template into `[program, args...]` without invoking a shell.
-///
-/// Supports whitespace splitting, single quotes `'...'` (literal), and double quotes `"..."`
-/// (escaping `\"` while preserving Windows drive/path backslashes like `C:\tools\sign.exe`).
-pub fn parse_command_template(template: &str) -> Result<Vec<String>, CliError> {
+/// Tokenizes an argv string without invoking a shell (whitespace splitting, literal `'...'`, and
+/// `"..."` with `\"` escaping while preserving Windows drive/path backslashes).
+pub(crate) fn tokenize_command_args(raw: &str, label: &str) -> Result<Vec<String>, CliError> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
-    let mut chars = template.chars().peekable();
+    let mut chars = raw.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match quote {
@@ -191,12 +189,21 @@ pub fn parse_command_template(template: &str) -> Result<Vec<String>, CliError> {
 
     if quote.is_some() {
         return Err(usage_fmt(format_args!(
-            "unterminated quote in WINDOWS_SIGN_CMD: {template}"
+            "unterminated quote in {label}: {raw}"
         )));
     }
     if in_token {
         tokens.push(current);
     }
+    Ok(tokens)
+}
+
+/// Tokenizes a `WINDOWS_SIGN_CMD` template into `[program, args...]` without invoking a shell.
+///
+/// Supports whitespace splitting, single quotes `'...'` (literal), and double quotes `"..."`
+/// (escaping `\"` while preserving Windows drive/path backslashes like `C:\tools\sign.exe`).
+pub fn parse_command_template(template: &str) -> Result<Vec<String>, CliError> {
+    let tokens = tokenize_command_args(template, "WINDOWS_SIGN_CMD")?;
     if tokens.is_empty() || tokens[0].is_empty() {
         return Err(CliError::usage(
             "WINDOWS_SIGN_CMD must specify a non-empty signer executable",

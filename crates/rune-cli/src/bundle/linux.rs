@@ -16,6 +16,7 @@ use crate::bundle::config::{ResolvedBundleConfig, validate_single_line_text};
 use crate::bundle::macos::icon_composer_stem;
 use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::windows::DEFAULT_MSIX_ICON_PNG;
+use crate::bundle::windows::sign::tokenize_command_args;
 use crate::bundle::{BundleFormat, BundleTargetOs, CommandSpec};
 
 const DEB_DESKTOP_HOOK: &str = "#!/bin/sh\nset -e\nif command -v update-desktop-database >/dev/null 2>&1; then\n  update-desktop-database -q /usr/share/applications || true\nfi\n";
@@ -181,15 +182,72 @@ pub const fn render_deb_desktop_hook() -> &'static str {
     DEB_DESKTOP_HOOK
 }
 
-/// Builds the `appimagetool` command spec for turning an AppDir into an `.AppImage`.
+/// Resolved, validated invocation options for `appimagetool`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppImageOptions {
+    pub tool: Option<PathBuf>,
+    pub runtime_file: Option<PathBuf>,
+    pub extra_args: Vec<String>,
+}
+
+/// Validates and resolves `appimagetool` options from a [`ResolvedBundleConfig`].
+pub fn resolve_appimage_options(cfg: &ResolvedBundleConfig) -> Result<AppImageOptions, CliError> {
+    if let Some(tool) = &cfg.appimagetool {
+        validate_single_line_text("appimagetool", &tool.to_string_lossy())?;
+    }
+    if let Some(runtime) = &cfg.appimage_runtime_file {
+        validate_single_line_text("appimage-runtime-file", &runtime.to_string_lossy())?;
+    }
+    let extra_args = match cfg.env.appimagetool_args.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            validate_single_line_text("APPIMAGETOOL_ARGS", raw)?;
+            tokenize_command_args(raw, "APPIMAGETOOL_ARGS")?
+        }
+        _ => Vec::new(),
+    };
+    if cfg.appimage_runtime_file.is_some()
+        && extra_args
+            .iter()
+            .any(|arg| arg == "--runtime-file" || arg.starts_with("--runtime-file="))
+    {
+        return Err(CliError::usage(
+            "cannot pass `--runtime-file` in APPIMAGETOOL_ARGS when an AppImage runtime file is \
+             also configured via --appimage-runtime-file, APPIMAGE_RUNTIME_FILE, or \
+             [bundle].appimage_runtime_file",
+        ));
+    }
+    Ok(AppImageOptions {
+        tool: cfg.appimagetool.clone(),
+        runtime_file: cfg.appimage_runtime_file.clone(),
+        extra_args,
+    })
+}
+
+/// Builds the default `appimagetool` command spec for turning an AppDir into an `.AppImage`.
 pub fn build_appimagetool_command(appdir: &Path, output_appimage: &Path) -> CommandSpec {
-    CommandSpec::new(
-        "appimagetool",
-        vec![
-            appdir.to_string_lossy().into_owned(),
-            output_appimage.to_string_lossy().into_owned(),
-        ],
-    )
+    build_appimagetool_command_with_options(appdir, output_appimage, &AppImageOptions::default())
+}
+
+/// Builds an `appimagetool` command spec with optional tool override, `--runtime-file`, and extra
+/// flags placed before the positional `<AppDir> <out>` arguments (zero shell evaluation).
+pub fn build_appimagetool_command_with_options(
+    appdir: &Path,
+    output_appimage: &Path,
+    opts: &AppImageOptions,
+) -> CommandSpec {
+    let program = opts.tool.as_ref().map_or_else(
+        || "appimagetool".to_string(),
+        |p| p.to_string_lossy().into_owned(),
+    );
+    let mut args = Vec::with_capacity(opts.extra_args.len() + 4);
+    if let Some(runtime) = &opts.runtime_file {
+        args.push("--runtime-file".to_string());
+        args.push(runtime.to_string_lossy().into_owned());
+    }
+    args.extend(opts.extra_args.iter().cloned());
+    args.push(appdir.to_string_lossy().into_owned());
+    args.push(output_appimage.to_string_lossy().into_owned());
+    CommandSpec::new(program, args)
 }
 
 /// Returns the planned output path for a Linux bundle format.
@@ -360,10 +418,20 @@ pub fn package_linux(
                 "building `.AppImage` packages requires a Linux host with `appimagetool`",
             ));
         }
+        let opts = resolve_appimage_options(cfg)?;
+        if let Some(runtime) = &opts.runtime_file
+            && !runtime.is_file()
+        {
+            return Err(error_fmt(format_args!(
+                "AppImage runtime file not found: {}",
+                runtime.display()
+            )));
+        }
         let appdir = cfg.out_dir.join(format!("{}-linux-{}.AppDir", cfg.artifact_stem(), cfg.arch));
         stage_appdir(cfg, &linux_dir, &appdir)?;
         let appimage_path = planned_output_path(cfg, BundleFormat::AppImage);
-        run_command_spec(&build_appimagetool_command(&appdir, &appimage_path), "appimagetool")?;
+        let cmd = build_appimagetool_command_with_options(&appdir, &appimage_path, &opts);
+        run_command_spec(&cmd, "appimagetool")?;
         fs::remove_dir_all(&appdir).ok();
         artifacts.push((BundleFormat::AppImage, appimage_path));
     }

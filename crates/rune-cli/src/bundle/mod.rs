@@ -20,6 +20,8 @@ mod workspace;
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
+mod linux_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod windows_tests;
@@ -297,6 +299,26 @@ impl BundleArtifact {
     }
 }
 
+/// Provenance record for an explicit AppImage runtime file (`--runtime-file`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppImageRuntimeReceipt {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
+}
+
+impl AppImageRuntimeReceipt {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "path": self.path.to_string_lossy(),
+            "bytes": self.bytes,
+            "sha256": self.sha256,
+            "blake3": self.blake3,
+        })
+    }
+}
+
 /// Machine-readable packaging receipt emitted as `<stem>.bundle.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleReceipt {
@@ -310,12 +332,13 @@ pub struct BundleReceipt {
     pub signed: bool,
     pub notarized: bool,
     pub artifacts: Vec<BundleArtifact>,
+    pub appimage_runtime: Option<AppImageRuntimeReceipt>,
 }
 
 impl BundleReceipt {
     pub fn to_json(&self) -> Value {
         let artifacts: Vec<Value> = self.artifacts.iter().map(BundleArtifact::to_json).collect();
-        json!({
+        let mut val = json!({
             "schema": self.schema,
             "app_id": self.app_id,
             "name": self.name,
@@ -326,7 +349,13 @@ impl BundleReceipt {
             "signed": self.signed,
             "notarized": self.notarized,
             "artifacts": artifacts,
-        })
+        });
+        if let Some(runtime) = &self.appimage_runtime
+            && let Some(entries) = val.as_object_mut()
+        {
+            entries.push(("appimage_runtime".to_string(), runtime.to_json()));
+        }
+        val
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CliError> {

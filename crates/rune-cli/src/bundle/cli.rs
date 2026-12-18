@@ -49,6 +49,8 @@ Windows & Linux options:
   --sign                          Sign Windows binaries/setup/MSIX (or require signing on macOS)
   --publisher <dn>                Windows publisher / MSIX DN (e.g. CN=Example Corp)
   --shortcut-basename <name>      Custom Windows Start menu/Desktop shortcut stem (without .lnk)
+  --appimagetool <path>           Path or name of the `appimagetool` executable (default: appimagetool)
+  --appimage-runtime-file <file>  Offline AppImage type-2 runtime passed via `--runtime-file`
 
 Output options:
   --format <fmt>                  Output format (repeatable or comma-separated):
@@ -65,6 +67,9 @@ Environment (credentials are never read from TOML):
   WINDOWS_SIGN_TOOL (signtool|osslsigncode|jsign) / WINDOWS_SIGN_CMD (argv template; {file})
   WINDOWS_SIGN_SHA1 / WINDOWS_SIGN_PFX + WINDOWS_SIGN_PFX_PASS
   WINDOWS_SIGN_DLIB + WINDOWS_SIGN_DMDF + WINDOWS_SIGN_TIMESTAMP_URL
+  APPIMAGETOOL / RUNE_APPIMAGETOOL (path or name of appimagetool)
+  APPIMAGE_RUNTIME_FILE / RUNE_APPIMAGE_RUNTIME_FILE (forwarded as --runtime-file)
+  APPIMAGETOOL_ARGS / RUNE_APPIMAGETOOL_ARGS (extra whitespace/quote-split flags; no shell)
 
 Configuration:
   Defaults can be placed in `Cargo.toml` under `[package.metadata.rune.bundle]` or in
@@ -105,6 +110,8 @@ pub struct BundleArgs {
     pub sign: bool,
     pub publisher: Option<String>,
     pub shortcut_basename: Option<String>,
+    pub appimagetool: Option<PathBuf>,
+    pub appimage_runtime_file: Option<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -280,6 +287,20 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
             "--shortcut-basename" => {
                 let v = value_or_next(args, &mut i, "--shortcut-basename", inline)?;
                 opts.shortcut_basename = Some(v.to_string());
+            }
+            "--appimagetool" => {
+                let v = value_or_next(args, &mut i, "--appimagetool", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appimagetool must not be empty"));
+                }
+                opts.appimagetool = Some(PathBuf::from(v));
+            }
+            "--appimage-runtime-file" => {
+                let v = value_or_next(args, &mut i, "--appimage-runtime-file", inline)?;
+                if v.trim().is_empty() {
+                    return Err(CliError::usage("--appimage-runtime-file must not be empty"));
+                }
+                opts.appimage_runtime_file = Some(PathBuf::from(v));
             }
             "--dry-run" => {
                 reject_inline("--dry-run", inline)?;

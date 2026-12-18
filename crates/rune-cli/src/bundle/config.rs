@@ -64,6 +64,9 @@ pub struct BundleEnv {
     pub windows_sign_tool: Option<String>,
     pub windows_sign_cmd: Option<String>,
     pub windows_publisher: Option<String>,
+    pub appimagetool: Option<PathBuf>,
+    pub appimage_runtime_file: Option<PathBuf>,
+    pub appimagetool_args: Option<String>,
 }
 
 impl BundleEnv {
@@ -83,6 +86,9 @@ impl BundleEnv {
             windows_sign_tool: env_str("WINDOWS_SIGN_TOOL").or_else(|| env_str("RUNE_WINDOWS_SIGN_TOOL")),
             windows_sign_cmd: env_str("WINDOWS_SIGN_CMD").or_else(|| env_str("RUNE_WINDOWS_SIGN_CMD")),
             windows_publisher: env_str("RUNE_WINDOWS_PUBLISHER"),
+            appimagetool: env_path("APPIMAGETOOL").or_else(|| env_path("RUNE_APPIMAGETOOL")),
+            appimage_runtime_file: env_path("APPIMAGE_RUNTIME_FILE").or_else(|| env_path("RUNE_APPIMAGE_RUNTIME_FILE")),
+            appimagetool_args: env_str("APPIMAGETOOL_ARGS").or_else(|| env_str("RUNE_APPIMAGETOOL_ARGS")),
         }
     }
 }
@@ -118,6 +124,7 @@ pub struct FileBundleConfig {
     pub sign: Option<bool>,
     pub publisher: Option<String>,
     pub shortcut_basename: Option<String>,
+    pub appimage_runtime_file: Option<PathBuf>,
 }
 
 /// Fully resolved and validated configuration for one `rune bundle` execution.
@@ -156,6 +163,8 @@ pub struct ResolvedBundleConfig {
     pub sign: bool,
     pub publisher: String,
     pub shortcut_basename: Option<String>,
+    pub appimagetool: Option<PathBuf>,
+    pub appimage_runtime_file: Option<PathBuf>,
     pub env: BundleEnv,
     pub dry_run: bool,
     pub json: bool,
@@ -343,6 +352,8 @@ pub fn resolve_bundle_config_with_env(
         publisher: args.publisher.clone().or_else(|| env.windows_publisher.clone())
             .or(merged.publisher).unwrap_or_else(|| DEFAULT_PUBLISHER.to_string()),
         shortcut_basename: args.shortcut_basename.clone().or(merged.shortcut_basename),
+        appimagetool: args.appimagetool.as_deref().or(env.appimagetool.as_deref()).map(|p| if p.to_string_lossy().contains(['/', '\\']) { resolve_relative(cwd, p) } else { p.to_path_buf() }),
+        appimage_runtime_file: args.appimage_runtime_file.as_deref().or(env.appimage_runtime_file.as_deref()).map(|p| resolve_relative(cwd, p)).or(merged.appimage_runtime_file),
         env: env.clone(),
         dry_run: args.dry_run,
         json: args.json,
@@ -711,6 +722,7 @@ fn parse_bundle_table(table: &Value, path: &Path, base_dir: &Path) -> Result<Fil
     cfg.sign = get_bool("sign")?;
     cfg.publisher = get_str("publisher")?;
     cfg.shortcut_basename = get_str("shortcut_basename")?;
+    cfg.appimage_runtime_file = get_str("appimage_runtime_file")?.map(|s| if s.trim().is_empty() { Err(invalid_field(path, "appimage_runtime_file", "must not be empty")) } else { Ok(resolve_relative(base_dir, Path::new(&s))) }).transpose()?;
     Ok(cfg)
 }
 
@@ -720,7 +732,7 @@ fn apply_overlay(base: &mut FileBundleConfig, o: FileBundleConfig) {
     ov!(out_dir); ov!(name); ov!(id); ov!(version); ov!(build_version); ov!(icon);
     ov!(resources); ov!(schemes); ov!(file_types); ov!(category); ov!(copyright); ov!(min_macos);
     ov!(entitlements); ov!(mic); ov!(camera); ov!(formats); ov!(sign_identity); ov!(notarize);
-    ov!(sign); ov!(publisher); ov!(shortcut_basename);
+    ov!(sign); ov!(publisher); ov!(shortcut_basename); ov!(appimage_runtime_file);
     for (k, v) in o.usage_descriptions { base.usage_descriptions.insert(k, v); }
 }
 
