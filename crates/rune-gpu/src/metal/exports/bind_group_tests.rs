@@ -404,10 +404,32 @@ fn unmappable_buffers_skip_tracker_and_share_layouts_and_sampler_eq() {
             cache: None,
         })
     };
-    let rp_with_pl = make_rp(Some(&pl));
-    assert!(Arc::ptr_eq(&rp_with_pl.0.layouts, &pl.layouts));
-    assert!(Arc::ptr_eq(&rp_with_pl.get_bind_group_layout(0).raw, &bgl.raw));
+    // Precompiled MSL libraries reject layouts with a storage-buffer sizes buffer, so use a
+    // separate uniform-only bind group layout to verify `RenderPipeline` creation and sharing.
+    let rp_bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX_FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let rp_pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&rp_bgl)],
+        immediate_size: 0,
+    });
+    let rp_with_pl = make_rp(Some(&rp_pl));
+    assert!(rp_with_pl.0.raw.is_some());
+    assert!(Arc::ptr_eq(&rp_with_pl.0.layouts, &rp_pl.layouts));
+    assert!(Arc::ptr_eq(&rp_with_pl.get_bind_group_layout(0).raw, &rp_bgl.raw));
     let rp_no_pl = make_rp(None);
+    assert!(rp_no_pl.0.raw.is_some());
     assert!(Arc::ptr_eq(&rp_no_pl.0.layouts, &pl_empty.layouts));
 
     assert!(rune_core::task::block_on(scope.pop()).is_none());
