@@ -1,7 +1,19 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust RFC 9649 lossless WebP (`VP8L`) encoding of in-memory straight-alpha RGBA8 pixels.
 
+#[cfg(feature = "webp")]
+mod huffman;
+#[cfg(feature = "webp")]
+mod lz77;
+#[cfg(feature = "webp")]
+mod transform;
+
 use crate::ImageError;
+
+#[cfg(feature = "webp")]
+use self::huffman::BitWriter;
+#[cfg(feature = "webp")]
+use self::lz77::EncodedStream;
 
 /// Maximum image width or height allowed by the lossless WebP (`VP8L`) bitstream format
 /// (14-bit dimension minus one).
@@ -14,6 +26,10 @@ const MAX_WEBP_LOSSLESS_SIDE: u32 = 16_384;
 /// Rune's `256 MiB` [`crate::MAX_ALLOC`] ceiling.
 #[cfg(feature = "webp")]
 const MAX_WEBP_LOSSLESS_INPUT_BYTES: u64 = crate::MAX_ALLOC / 4;
+
+/// Default VP8L color-cache bits (`64` entries) for non-palette images with `>= 256` pixels.
+#[cfg(feature = "webp")]
+const DEFAULT_COLOR_CACHE_BITS: u32 = 6;
 
 #[cfg(not(feature = "webp"))]
 #[cold]
@@ -52,43 +68,8 @@ fn validate_webp_lossless_dims(
     Ok(())
 }
 
-#[cfg(feature = "webp")]
-struct BitWriter<'a> {
-    out: &'a mut Vec<u8>,
-    buf: u64,
-    bits: u32,
-}
-
-#[cfg(feature = "webp")]
-impl<'a> BitWriter<'a> {
-    #[inline]
-    fn new(out: &'a mut Vec<u8>) -> Self {
-        Self { out, buf: 0, bits: 0 }
-    }
-
-    #[inline]
-    fn write_bits(&mut self, val: u32, n: u32) {
-        debug_assert!(n <= 24);
-        self.buf |= (u64::from(val) & ((1u64 << n) - 1)) << self.bits;
-        self.bits += n;
-        while self.bits >= 8 {
-            self.out.push((self.buf & 0xff) as u8);
-            self.buf >>= 8;
-            self.bits -= 8;
-        }
-    }
-
-    #[inline]
-    fn finish(mut self) {
-        if self.bits > 0 {
-            self.out.push((self.buf & 0xff) as u8);
-            self.buf = 0;
-            self.bits = 0;
-        }
-    }
-}
-
-/// Per-channel VP8L prefix-code representation (RFC 9649 Section 3.4.2).
+/// Per-channel VP8L prefix-code representation for the uncompressed/flat fast path
+/// (RFC 9649 Section 3.4.2).
 #[cfg(feature = "webp")]
 #[derive(Clone, Copy)]
 enum ChannelCode {
@@ -129,6 +110,15 @@ impl ChannelCode {
             Self::Single(_) => 0,
             Self::Two(_, _) => 1,
             Self::Full8Bit => 8,
+        }
+    }
+
+    #[inline]
+    const fn header_bits(self, alphabet_size: usize) -> usize {
+        match self {
+            Self::Single(s0) => 2 + if s0 <= 1 { 2 } else { 9 },
+            Self::Two(s0, _) => 2 + (if s0 <= 1 { 2 } else { 9 }) + 8,
+            Self::Full8Bit => 1 + 4 + 12 * 3 + 1 + 256 + (alphabet_size - 256),
         }
     }
 
@@ -185,27 +175,19 @@ impl ChannelCode {
     }
 }
 
+/// Allocates a RIFF/WEBP/VP8L output buffer pre-sized for `vp8l_bitstream_bytes` payload bytes
+/// (after the 5-byte VP8L header) and writes the 20-byte RIFF header placeholder + 5-byte VP8L
+/// signature/dimensions header.
 #[cfg(feature = "webp")]
-fn encode_vp8l_riff(
+fn begin_vp8l_riff(
     width: u32,
     height: u32,
-    rgba: &[u8],
     alpha_is_used: bool,
+    vp8l_bitstream_bytes: usize,
 ) -> Result<Vec<u8>, ImageError> {
-    validate_webp_lossless_dims(width, height, rgba.len())?;
-
-    let green = ChannelCode::classify(rgba, 1);
-    let red = ChannelCode::classify(rgba, 0);
-    let blue = ChannelCode::classify(rgba, 2);
-    let alpha = ChannelCode::classify(rgba, 3);
-
-    let pixels = (width as usize) * (height as usize);
-    let bits_per_px =
-        green.bits_per_pixel() + red.bits_per_pixel() + blue.bits_per_pixel() + alpha.bits_per_pixel();
-    let data_bytes = (pixels * bits_per_px).div_ceil(8);
-    // 20-byte RIFF/WEBP/VP8L header + 5-byte VP8L signature/dims + <= 180-byte prefix headers + pad.
-    let reserve_len = data_bytes
-        .checked_add(206)
+    // 20-byte RIFF/WEBP/VP8L header + 5-byte VP8L header + payload + optional 1-byte RIFF pad.
+    let reserve_len = vp8l_bitstream_bytes
+        .checked_add(26)
         .ok_or_else(|| ImageError("WebP image exceeds available memory".into()))?;
     let mut out = Vec::new();
     out.try_reserve_exact(reserve_len)
@@ -215,7 +197,43 @@ fn encode_vp8l_riff(
     let header_bits = (width - 1) | ((height - 1) << 14) | (u32::from(alpha_is_used) << 28);
     out.push(0x2f);
     out.extend_from_slice(&header_bits.to_le_bytes());
+    Ok(out)
+}
 
+/// Finalizes the RIFF/WEBP/VP8L chunk header lengths and odd-length padding byte.
+#[cfg(feature = "webp")]
+fn finish_vp8l_riff(mut out: Vec<u8>) -> Result<Vec<u8>, ImageError> {
+    let payload_len = out.len() - 20;
+    let payload_u32 = u32::try_from(payload_len)
+        .map_err(|_| ImageError("WebP image exceeds maximum chunk size".into()))?;
+    if (payload_len & 1) == 1 {
+        out.push(0);
+    }
+    let riff_len = u32::try_from(out.len() - 8)
+        .map_err(|_| ImageError("WebP image exceeds maximum RIFF size".into()))?;
+    out[0..4].copy_from_slice(b"RIFF");
+    out[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    out[8..12].copy_from_slice(b"WEBP");
+    out[12..16].copy_from_slice(b"VP8L");
+    out[16..20].copy_from_slice(&payload_u32.to_le_bytes());
+    Ok(out)
+}
+
+/// Fast literal-only VP8L writer for single-color inputs (0 bpp) and incompressible noise fallback.
+#[cfg(feature = "webp")]
+#[allow(clippy::too_many_arguments)]
+fn encode_uncompressed_vp8l(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha_is_used: bool,
+    green: ChannelCode,
+    red: ChannelCode,
+    blue: ChannelCode,
+    alpha: ChannelCode,
+    bitstream_bytes: usize,
+) -> Result<Vec<u8>, ImageError> {
+    let mut out = begin_vp8l_riff(width, height, alpha_is_used, bitstream_bytes)?;
     let mut bw = BitWriter::new(&mut out);
     bw.write_bits(0, 1); // no transforms
     bw.write_bits(0, 1); // no color cache
@@ -233,21 +251,143 @@ fn encode_vp8l_riff(
         alpha.write_symbol(&mut bw, px[3]);
     }
     bw.finish();
+    finish_vp8l_riff(out)
+}
 
-    let payload_len = out.len() - 20;
-    let payload_u32 = u32::try_from(payload_len)
-        .map_err(|_| ImageError("WebP image exceeds maximum chunk size".into()))?;
-    if (payload_len & 1) == 1 {
-        out.push(0);
+#[cfg(feature = "webp")]
+fn encode_vp8l_riff(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha_is_used: bool,
+) -> Result<Vec<u8>, ImageError> {
+    validate_webp_lossless_dims(width, height, rgba.len())?;
+
+    let green = ChannelCode::classify(rgba, 1);
+    let red = ChannelCode::classify(rgba, 0);
+    let blue = ChannelCode::classify(rgba, 2);
+    let alpha = ChannelCode::classify(rgba, 3);
+
+    let pixels = (width as usize) * (height as usize);
+    let bits_per_px = green.bits_per_pixel()
+        + red.bits_per_pixel()
+        + blue.bits_per_pixel()
+        + alpha.bits_per_pixel();
+    let uncompressed_header_bits = 3
+        + green.header_bits(256 + 24)
+        + red.header_bits(256)
+        + blue.header_bits(256)
+        + alpha.header_bits(256)
+        + ChannelCode::Single(0).header_bits(40);
+    let uncompressed_bitstream_bytes = (uncompressed_header_bits + pixels * bits_per_px).div_ceil(8);
+
+    // Fast path: flat single-color images (0 bpp, e.g. 28 bytes for all-zero 384x384) and tiny
+    // images where transform/Huffman headers cannot pay for themselves.
+    if bits_per_px == 0 || pixels <= 4 {
+        return encode_uncompressed_vp8l(
+            width,
+            height,
+            rgba,
+            alpha_is_used,
+            green,
+            red,
+            blue,
+            alpha,
+            uncompressed_bitstream_bytes,
+        );
     }
-    let riff_len = u32::try_from(out.len() - 8)
-        .map_err(|_| ImageError("WebP image exceeds maximum RIFF size".into()))?;
-    out[0..4].copy_from_slice(b"RIFF");
-    out[4..8].copy_from_slice(&riff_len.to_le_bytes());
-    out[8..12].copy_from_slice(b"WEBP");
-    out[12..16].copy_from_slice(b"VP8L");
-    out[16..20].copy_from_slice(&payload_u32.to_le_bytes());
-    Ok(out)
+
+    // Palette path: images with 2..=256 unique RGBA colors use VP8L ColorIndexing (with 1/2/4/8-bit
+    // pixel bundling) + LZ77 + canonical Huffman coding.
+    if pixels >= 16
+        && let Some(pal) = transform::try_extract_palette(width, height, rgba)?
+    {
+        let table_size = pal.delta_palette.len() as u32;
+        let palette_stream =
+            EncodedStream::build(table_size, &pal.delta_palette, false, false, 0, 2)?;
+        let main_stream =
+            EncodedStream::build(pal.packed_width, &pal.packed_pixels, true, true, 0, 3)?;
+        let total_bits = 1 + 2 + 8 + palette_stream.total_bits + 1 + main_stream.total_bits;
+        let compressed_bytes = total_bits.div_ceil(8);
+        if compressed_bytes < uncompressed_bitstream_bytes {
+            let mut out = begin_vp8l_riff(width, height, alpha_is_used, compressed_bytes)?;
+            let mut bw = BitWriter::new(&mut out);
+            bw.write_bits(1, 1); // transform present
+            bw.write_bits(3, 2); // ColorIndexing transform
+            bw.write_bits(table_size - 1, 8);
+            palette_stream.write(&mut bw, &pal.delta_palette, false);
+            bw.write_bits(0, 1); // no more transforms
+            main_stream.write(&mut bw, &pal.packed_pixels, true);
+            bw.finish();
+            debug_assert_eq!(out.len(), 25 + compressed_bytes);
+            return finish_vp8l_riff(out);
+        }
+        return encode_uncompressed_vp8l(
+            width,
+            height,
+            rgba,
+            alpha_is_used,
+            green,
+            red,
+            blue,
+            alpha,
+            uncompressed_bitstream_bytes,
+        );
+    }
+
+    // General RGBA path: in-place per-tile Predictor + entropy-gated SubtractGreen + bounded LZ77
+    // with 2D distance map + color cache + length-limited canonical Huffman coding.
+    let mut argb = transform::rgba_to_argb(rgba)?;
+    let pred = transform::apply_predictor_in_place(width, height, &mut argb)?;
+    let use_subtract_green = transform::maybe_apply_subtract_green(&mut argb);
+
+    let pred_stream =
+        EncodedStream::build(pred.block_w, &pred.modes, false, pred.modes.len() >= 16, 0, 2)?;
+    let cache_bits = if pixels >= 256 { DEFAULT_COLOR_CACHE_BITS } else { 0 };
+    let main_stream = EncodedStream::build(width, &argb, true, true, cache_bits, 2)?;
+
+    let mut total_bits = 1 + 2 + 3 + pred_stream.total_bits;
+    if use_subtract_green {
+        total_bits += 1 + 2;
+    }
+    total_bits += 1 + main_stream.total_bits;
+    let compressed_bytes = total_bits.div_ceil(8);
+
+    if compressed_bytes < uncompressed_bitstream_bytes {
+        let mut out = begin_vp8l_riff(width, height, alpha_is_used, compressed_bytes)?;
+        let mut bw = BitWriter::new(&mut out);
+        bw.write_bits(1, 1); // transform present
+        bw.write_bits(0, 2); // Predictor transform
+        bw.write_bits(pred.size_bits - 2, 3);
+        pred_stream.write(&mut bw, &pred.modes, false);
+        if use_subtract_green {
+            bw.write_bits(1, 1); // transform present
+            bw.write_bits(2, 2); // SubtractGreen transform
+        }
+        bw.write_bits(0, 1); // no more transforms
+        main_stream.write(&mut bw, &argb, true);
+        bw.finish();
+        debug_assert_eq!(out.len(), 25 + compressed_bytes);
+        return finish_vp8l_riff(out);
+    }
+
+    // Incompressible inputs (such as uniform noise) fall back to the literal 8-bit stream so
+    // encoded size never exceeds the uncompressed baseline.
+    drop(main_stream);
+    drop(pred_stream);
+    drop(pred);
+    drop(argb);
+    encode_uncompressed_vp8l(
+        width,
+        height,
+        rgba,
+        alpha_is_used,
+        green,
+        red,
+        blue,
+        alpha,
+        uncompressed_bitstream_bytes,
+    )
 }
 
 #[cfg(all(test, feature = "webp"))]
