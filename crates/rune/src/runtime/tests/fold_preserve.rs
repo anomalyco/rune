@@ -870,9 +870,9 @@ fn virtual_rows_fold_glide_retry_and_stale_node_index_keep_visible_sibling() {
         .expect("item-17")
         .id;
     assert_ne!(core.tree.nodes[0].id, item16_id);
-    let mut stale_index = core.tree.node_index.clone();
+    let mut stale_index = crate::runtime::node_index::NodeIndex::default();
     stale_index.insert(item16_id, 0);
-    stale_index.insert(item17_id, usize::MAX);
+    stale_index.insert(item17_id, core.tree.nodes.len() + 10);
 
     let mut v = core.commit.virtuals["vp/items"].clone();
     v.select_with(
