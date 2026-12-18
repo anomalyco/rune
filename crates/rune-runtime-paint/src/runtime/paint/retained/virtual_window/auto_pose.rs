@@ -5,9 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Kind;
-use rune_present::bridge::ArmAttemptState;
 
-use super::super::passthrough::LazyArmViewport;
 use crate::present::{
     FallbackReason, LayerTraits, PopulatedRange, PresentBridge, RetainedLayerSpec, ScrollConfig,
 };
@@ -200,9 +198,6 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
     /// Lazily activates an implicit retained scrollport for a single scrolling vertical
     /// `virtual_rows` / `virtual_grid` viewport (keeping stationary frames zero-overhead).
     fn sync_auto_pose_scrollport_for_paint(&mut self) {
-        const RANK_LAZY_ARM: u8 = 1;
-        const RANK_KEEP: u8 = 2;
-        const RANK_ACTIVE: u8 = 3;
         if self.paint.is_snapshot() { return; }
         let h = self.retained_hints();
         let (cg, ng) = (self.commit.commit_gen(), self.tree.nodes_gen());
@@ -233,7 +228,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                 x.auto_pose_commit_gen = cg;
                 x.auto_pose_nodes_gen = ng;
                 if clear_lazy {
-                    x.lazy_arm = LazyArmViewport::Idle;
+                    x.lazy_arm_viewport = None;
                 }
             });
         };
@@ -246,7 +241,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             return;
         }
         let now = self.now_clock();
-        let mut chosen: Option<(NodeId, u8)> = None;
+        let mut chosen: Option<(NodeId, bool)> = None;
         for v in self.commit.virtuals.values() {
             let Some(&vp_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else { continue };
             let Some(&vi) = self.tree.node_index.get(&vp_id) else { continue };
@@ -265,51 +260,16 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                             || self.scroll.wheel_precise_on(vp_id, now)))
             });
             let keep = h.auto_pose_viewport == Some(vp_id)
-                && self.paint.present.as_deref().is_some_and(|b| {
-                    b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
-                });
-            let lazy_arm = self.paint.present.as_deref().is_some_and(|b| {
-                b.wants_lazy_pose_arm()
-                    && matches!(
-                        (h.lazy_arm, b.arm_attempt_state()),
-                        (LazyArmViewport::Requested { viewport }, _)
-                            | (
-                                LazyArmViewport::Captured { viewport },
-                                ArmAttemptState::Deferred { .. },
-                            ) if viewport == vp_id
-                    )
-            });
-            let rank = if st_active {
-                RANK_ACTIVE
-            } else if keep {
-                RANK_KEEP
-            } else if lazy_arm {
-                RANK_LAZY_ARM
-            } else {
-                continue;
-            };
-            if !self.is_auto_pose_virtual_viewport(vi) {
-                continue;
-            }
-            match chosen {
-                None => chosen = Some((vp_id, rank)),
-                Some((_, prev_rank)) if rank > prev_rank => chosen = Some((vp_id, rank)),
-                // Fail closed on equal-rank ties (only possible for multiple active viewports,
-                // since `auto_pose_viewport` and `lazy_arm` are singletons).
-                Some((_, prev_rank)) if rank == prev_rank => {
-                    chosen = None;
-                    break;
-                }
-                Some(_) => {}
-            }
+                && (st_active
+                    || self.paint.present.as_deref().is_some_and(|b| {
+                        b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
+                    }));
+            if !(st_active || keep) || !self.is_auto_pose_virtual_viewport(vi) { continue; }
+            if chosen.is_some() { chosen = None; break; }
+            chosen = Some((vp_id, st_active));
         }
-        let Some((vp_id, rank)) = chosen else {
-            if h.auto_pose_viewport.is_some()
-                || h.auto_pose_set_tree_flag
-                || !matches!(h.lazy_arm, LazyArmViewport::Idle)
-            {
-                clear(self, true);
-            }
+        let Some((vp_id, st_active)) = chosen else {
+            if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
             return;
         };
         self.tree.has_retained_layer = true;
@@ -318,9 +278,9 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             x.auto_pose_set_tree_flag = true;
             x.auto_pose_commit_gen = cg;
             x.auto_pose_nodes_gen = ng;
-            x.lazy_arm = LazyArmViewport::Captured { viewport: vp_id };
         });
-        if rank == RANK_ACTIVE {
+        if st_active {
+            self.note_lazy_pose_arm_viewport(Some(vp_id));
             let bridge = self.ensure_present_bridge_inner(false);
             if bridge.armed_pose_layer().is_none()
                 && !bridge.wants_lazy_pose_arm()
