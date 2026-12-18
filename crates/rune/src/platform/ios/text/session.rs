@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::edit::ImeText;
-use crate::runtime::selection::field_lines::FieldLine;
+use crate::runtime::selection::field_lines::{FieldLine, FieldLinesStamp, FocusedFieldLines};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, RuntimeCore};
 
 use super::doc::{DocKind, TextDoc};
@@ -41,7 +41,18 @@ pub(crate) struct SessionSnapshot {
     pub(crate) secure_nonempty: bool,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_reuse: Option<FieldLinesStamp>,
+    /// Set to `Some(prev.id)` when `sample_runtime_for` verified `prev`'s lines are still exact
+    /// so `SessionManager::sync` retains `cur.lines` in place without cloning or rebuilding.
+    lines_reused_from: Option<SessionId>,
     pub(crate) field_tap: bool,
+}
+
+#[cfg(test)]
+impl SessionSnapshot {
+    pub(crate) fn reused_lines(&self) -> bool {
+        self.lines_reused_from.is_some()
+    }
 }
 
 /// Declarative UIKit side effects emitted by [`SessionManager::sync`] and responder callbacks.
@@ -101,6 +112,7 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
+    lines_reuse: Option<FieldLinesStamp>,
     responder: ResponderState,
 }
 
@@ -110,8 +122,19 @@ pub(crate) struct SessionManager {
     active: Option<ActiveSession>,
 }
 
-/// Samples a [`SessionSnapshot`] from `rt` after a frame.
+/// Samples a [`SessionSnapshot`] from `rt` after a frame, always building fresh line geometry.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
+    sample_runtime_for(rt, None)
+}
+
+/// Samples a [`SessionSnapshot`] from `rt` after a frame, skipping the full `Vec<FieldLine>`
+/// rebuild when `previous` is the same non-secure focused field and its verified
+/// [`FieldLinesStamp`] is unchanged.
+pub(crate) fn sample_runtime_for(
+    rt: &mut RuntimeCore,
+    previous: Option<&ActiveSession>,
+) -> SessionSnapshot {
     let field_tap = rt.take_field_tap();
     let Some(target) = rt.keyboard_target() else {
         return SessionSnapshot {
@@ -122,6 +145,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
             secure_nonempty: false,
             caret_rect: [0.0; 4],
             lines: Vec::new(),
+            lines_reuse: None,
+            lines_reused_from: None,
             field_tap,
         };
     };
@@ -137,6 +162,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                     secure_nonempty: false,
                     caret_rect: [0.0; 4],
                     lines: Vec::new(),
+                    lines_reuse: None,
+                    lines_reused_from: None,
                     field_tap,
                 };
             };
@@ -166,10 +193,22 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 .ime_area
                 .or_else(|| rt.edit.caret_rect())
                 .unwrap_or([0.0, 0.0, 2.0, 18.0]);
-            let lines = if secure {
-                Vec::new()
+            let plain_active = !secure && traits.is_some_and(|t| !t.secure_text_entry);
+            let prev_reuse = previous.filter(|_| plain_active).and_then(|prev| {
+                (prev.target == target && !prev.traits.secure_text_entry)
+                    .then(|| prev.lines_reuse.map(|stamp| (prev.id, stamp)))
+                    .flatten()
+            });
+            let (lines, lines_reuse, lines_reused_from) = if !plain_active {
+                (Vec::new(), None, None)
             } else {
-                rt.focused_field_lines().unwrap_or_default()
+                match rt.focused_field_lines_with_reuse(prev_reuse.map(|(_, stamp)| stamp)) {
+                    FocusedFieldLines::None => (Vec::new(), None, None),
+                    FocusedFieldLines::Reused(stamp) => {
+                        (Vec::new(), Some(stamp), prev_reuse.map(|(id, _)| id))
+                    }
+                    FocusedFieldLines::Fresh { lines, stamp } => (lines, stamp, None),
+                }
             };
             SessionSnapshot {
                 target: traits.map(|_| target),
@@ -179,6 +218,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 secure_nonempty,
                 caret_rect,
                 lines,
+                lines_reuse,
+                lines_reused_from,
                 field_tap,
             }
         }
@@ -197,6 +238,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
                 secure_nonempty: false,
                 caret_rect,
                 lines: Vec::new(),
+                lines_reuse: None,
+                lines_reused_from: None,
                 field_tap,
             }
         }
@@ -271,6 +314,12 @@ impl SessionManager {
                     preedit_ref,
                     snapshot.secure_nonempty,
                 );
+                let (lines, lines_reuse) =
+                    if traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
+                        (Vec::new(), None)
+                    } else {
+                        (snapshot.lines, snapshot.lines_reuse)
+                    };
                 self.active = Some(ActiveSession {
                     id,
                     target,
@@ -278,7 +327,8 @@ impl SessionManager {
                     pending_traits: None,
                     doc,
                     caret_rect: snapshot.caret_rect,
-                    lines: snapshot.lines,
+                    lines,
+                    lines_reuse,
                     responder: ResponderState::Active,
                 });
                 out.effects.push(SessionEffect::OpenResponder { id, traits });
@@ -295,7 +345,21 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
-        cur.lines = snapshot.lines;
+        if snapshot.lines_reused_from == Some(cur.id)
+            && !next_traits.secure_text_entry
+            && cur.lines_reuse.is_some()
+            && cur.lines_reuse == snapshot.lines_reuse
+        {
+            // Verified geometry and display-byte stamp matched: retain `cur.lines` in place.
+        } else {
+            cur.lines = snapshot.lines;
+            cur.lines_reuse =
+                if next_traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
+                    None
+                } else {
+                    snapshot.lines_reuse
+                };
+        }
         let preedit_ref = snapshot
             .preedit
             .as_ref()

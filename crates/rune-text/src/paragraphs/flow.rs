@@ -593,3 +593,27 @@ impl rune_text_types::VisualLineLayout for TextLayout {
         self.view().at_visual_edge(caret, affinity, top)
     }
 }
+
+impl ParagraphLayout {
+    /// Compact, ABA-safe geometry stamp `(id, shaped_epoch, whole, width_bits, scale_bits)` for
+    /// callers reusing derived line geometry (such as iOS `UITextInput` `FieldLine` lists) without
+    /// retaining an `Rc<ParagraphLayout>`. Returns `None` if the layout or any shaped paragraph is
+    /// marked `redacted`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unredacted_geometry_stamp(&self) -> Option<(std::num::NonZeroU64, u64, u64, u32, u32)> {
+        if self.lazy.as_deref().is_some_and(|l| l.redacted)
+            || self.keyed.as_ref().and_then(|k| k.lazy_meta.as_deref()).is_some_and(|m| m.redacted)
+            || self.paragraphs.iter().any(|p| p.is_shaped() && p.layout.redacted.get())
+        {
+            return None;
+        }
+        Some((
+            self.id.get(),
+            self.shaped_epoch.get(),
+            self.whole,
+            self.width.to_bits(),
+            self.scale.to_bits(),
+        ))
+    }
+}

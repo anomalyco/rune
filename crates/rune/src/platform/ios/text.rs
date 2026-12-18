@@ -32,6 +32,8 @@ mod geometry_tests;
 #[cfg(test)]
 mod return_tests;
 #[cfg(test)]
+mod session_reuse_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod undo_tests;

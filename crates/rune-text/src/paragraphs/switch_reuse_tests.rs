@@ -546,3 +546,36 @@ fn undo_rev_bump_reuses_cached_other_and_same_doc_resize_stays_zero_shape() {
     ParagraphLayout::evict_model_edit_hints(ma);
     ParagraphLayout::evict_model_edit_hints(mb);
 }
+
+#[test]
+fn unredacted_geometry_stamp_rejects_any_redacted_paragraph_and_tracks_id() {
+    let style = editor_style();
+    let (doc, _) = build_eager_doc('0', 4);
+    let mut ts = local_text_system();
+    let pl = expect_paragraphs(ts.layout_text(&make_spec(&doc, style, false), true, 1.0, Some(600.0), Alignment::Start, None));
+    let stamp = pl.unredacted_geometry_stamp().expect("unredacted layout produces stamp");
+    assert_eq!(stamp.0, pl.id());
+
+    // Marking the second paragraph redacted (leaving the first unredacted) must reject reuse.
+    assert!(!pl.paragraphs[0].layout.redacted.get());
+    pl.paragraphs[1].layout.redacted.set(true);
+    assert!(pl.unredacted_geometry_stamp().is_none());
+
+    // A redacted layout created directly is also rejected.
+    let mut ts_r = local_text_system();
+    let pl_r = expect_paragraphs(ts_r.layout_text(&make_spec(&doc, style, true), true, 1.0, Some(600.0), Alignment::Start, None));
+    assert!(pl_r.unredacted_geometry_stamp().is_none());
+
+    // A waiting layout keeps its stamp on no-op and bumps id once a fill performs work.
+    let mut ascii = String::new();
+    for i in 0..200usize {
+        ascii.push_str(&format!("row {i:04} plain ascii line for stamp fill check\n"));
+    }
+    let mut ts_w = local_text_system();
+    let mut pl_w = expect_paragraphs(ts_w.layout_text(&make_spec(&ascii, style, false), true, 1.0, Some(600.0), Alignment::Start, None));
+    assert!(pl_w.waiting());
+    let s0 = pl_w.unredacted_geometry_stamp().expect("waiting unredacted layout produces stamp");
+    let _ = ts_w.fill_paragraphs_in_place(&mut pl_w, Duration::MAX, (1000.0, 1200.0), 0.0);
+    let s1 = pl_w.unredacted_geometry_stamp().expect("filled layout produces stamp");
+    assert_ne!(s0.0, s1.0, "filling a deferred band must bump ParagraphLayout::id");
+}

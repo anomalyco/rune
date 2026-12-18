@@ -690,7 +690,7 @@ unsafe fn run_event(
                             }
                         }
                         let dismiss_kb = inner.app.take_keyboard_dismiss_request();
-                        if let Some(snapshot) = inner.app.sample_text_session() {
+                        if let Some(snapshot) = inner.app.sample_text_session(inner.text_sessions.active()) {
                             let sync = inner.text_sessions.sync(snapshot);
                             if let Some(closed) = sync.closed_target {
                                 inner.app.queue_keyboard_closed(closed);

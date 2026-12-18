@@ -494,6 +494,16 @@ macro_rules! stub_voids {
         #[doc(hidden)] pub continues_line: bool,
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[doc(hidden)] pub struct FieldLinesStamp(());
+
+    #[derive(Clone, Debug, PartialEq)]
+    #[doc(hidden)] pub enum FocusedFieldLines {
+        None,
+        Reused(FieldLinesStamp),
+        Fresh { lines: Vec<FieldLine>, stamp: Option<FieldLinesStamp> },
+    }
+
     stub_fns! {
         #[doc(hidden)] pub fn hit_input_geometry(_e: &crate::edit::TextEdit, _l: &[crate::el::TextGeometryLine], _x: f32, _y: f32) -> Option<super::click::Hit> = None;
         #[doc(hidden)] pub fn geometry_glyph_offset(_e: &crate::edit::TextEdit, _l: &[crate::el::TextGeometryLine], _x: f32, _y: f32) -> Option<usize> = None;

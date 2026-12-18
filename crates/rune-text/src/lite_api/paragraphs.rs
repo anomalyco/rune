@@ -208,6 +208,7 @@ impl ParagraphLayout {
         rune_text_types::edit::hints::evict_model_edit_hints(model_id);
     }
     #[inline] pub const fn id(&self) -> NonZeroU64 { self.id }
+    #[inline] #[doc(hidden)] pub fn unredacted_geometry_stamp(&self) -> Option<(NonZeroU64, u64, u64, u32, u32)> { None }
     #[inline] pub fn waiting(&self) -> bool { false }
     #[inline] pub const fn span_proof(&self) -> SpanProof { self.span_proof }
     #[inline] pub fn waiting_ascii(&self) -> Option<&AsciiLine> { None }
