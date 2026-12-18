@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use rune_objc::core_graphics::CGColorSpace;
-use rune_objc::quartz_core::{CAMetalDrawable, CAMetalLayer};
+use rune_objc::quartz_core::{CAMetalDrawable, CAMetalLayer, CATransaction};
 use rune_objc::{CGSize, CfRef, Retained, autoreleasepool};
 use rune_core::sync::Mutex;
 
@@ -92,6 +92,9 @@ pub(crate) struct MetalSurface {
     /// `true` while an exclusive off-main-thread `MetalSurfaceLease` owns drawable acquisition.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) off_main_lease: AtomicBool,
+    /// `true` while drawables are released for a hidden or minimised window; suppresses new
+    /// acquires and skips `presentDrawable:` on any already-acquired `MetalOutput`.
+    present_suppressed: Arc<AtomicBool>,
 }
 
 impl Drop for MetalSurface {
@@ -106,6 +109,7 @@ impl Drop for MetalSurface {
         self.needs_reconfigure.store(false, Ordering::Relaxed);
         self.host_occluded.store(false, Ordering::Relaxed);
         self.off_main_lease.store(false, Ordering::Relaxed);
+        self.present_suppressed.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
             cfg.shared.cancel_pace_wake(self.id);
         }
@@ -122,6 +126,8 @@ pub(crate) struct MetalOutput {
     /// Surface's checked-out drawable counter, decremented on drop after `drawable` is released
     /// (and, on present, after `MetalQueue::present` has pushed the submission to `Shared::frames`).
     acquired_drawables: Option<Arc<AtomicUsize>>,
+    /// Shared with `MetalSurface::present_suppressed`; skips `presentDrawable:` when `true`.
+    pub(super) present_suppressed: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for MetalOutput {
@@ -175,6 +181,7 @@ pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
         needs_reconfigure: AtomicBool::new(false),
         host_occluded: AtomicBool::new(false),
         off_main_lease: AtomicBool::new(false),
+        present_suppressed: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -232,6 +239,84 @@ impl MetalSurface {
     /// and zero presented in-flight GPU frames (after reaping completed submissions) so
     /// `CAMetalLayer.setMaximumDrawableCount:` never runs while a drawable is checked out or in
     /// flight.
+    /// Releases `CAMetalLayer` drawables while the hosting window is hidden or minimised.
+    ///
+    /// Suppresses new acquires and unsubmitted `presentDrawable:` calls, shrinks `drawableSize` to
+    /// `1×1`, clears `layer.contents` to `nil` inside an action-disabled `CATransaction` (and
+    /// flushes it so WindowServer drops the last presented `IOSurface` immediately), reaps
+    /// completed submissions, and lowers `maximumDrawableCount` to `2` once idle. Returns `true`
+    /// when a drawable is still checked out or in flight on the GPU so the caller can re-run after
+    /// retirement drains.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn release_hidden_drawables(&self) -> bool {
+        let _layer_guard = self.layer_lock.lock();
+        self.present_suppressed.store(true, Ordering::Release);
+        let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
+        if let Some(shared) = &shared {
+            shared.reap();
+            shared.cancel_pace_wake(self.id);
+        }
+        self.wake_armed.store(false, Ordering::Release);
+        let still_busy = self.acquired_drawables.load(Ordering::Acquire) != 0
+            || shared.as_ref().is_some_and(|s| s.oldest_in_flight_surface(self.id).is_some());
+        autoreleasepool(|| {
+            struct CommitGuard;
+            impl Drop for CommitGuard {
+                fn drop(&mut self) { CATransaction::commit(); }
+            }
+            {
+                CATransaction::begin();
+                let _commit = CommitGuard;
+                CATransaction::set_disable_actions(true);
+                self.layer.set_drawable_size(CGSize::new(1.0, 1.0));
+                // SAFETY: `self.layer` is a live `CAMetalLayer` (`CALayer` subclass); passing null
+                // clears `contents` so Core Animation releases the last presented drawable.
+                unsafe { self.layer.set_contents(std::ptr::null()); }
+                if !still_busy && shared.is_some() {
+                    // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
+                    // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
+                    self.layer.set_maximum_drawable_count(2);
+                }
+            }
+            CATransaction::flush();
+        });
+        still_busy
+    }
+
+    /// Restores `CAMetalLayer.maximumDrawableCount` and `drawableSize` to the configured dimensions
+    /// and re-enables drawable acquisition and presentation.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(super) fn restore_hidden_drawables(&self, width: u32, height: u32) {
+        let _layer_guard = self.layer_lock.lock();
+        let (shared, target_count) = match self.configured.lock().as_ref() {
+            Some(cfg) => (Some(cfg.shared.clone()), Some((cfg.max_in_flight + 1).clamp(2, 3))),
+            None => (None, None),
+        };
+        let can_lower = target_count == Some(2)
+            && self.acquired_drawables.load(Ordering::Acquire) == 0
+            && shared.as_ref().is_none_or(|s| {
+                s.reap();
+                s.oldest_in_flight_surface(self.id).is_none()
+            });
+        let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
+        autoreleasepool(|| {
+            struct CommitGuard;
+            impl Drop for CommitGuard {
+                fn drop(&mut self) { CATransaction::commit(); }
+            }
+            CATransaction::begin();
+            let _commit = CommitGuard;
+            CATransaction::set_disable_actions(true);
+            if let Some(count) = target_count
+                && (count > 2 || can_lower)
+            {
+                self.layer.set_maximum_drawable_count(count);
+            }
+            self.layer.set_drawable_size(size);
+        });
+        self.present_suppressed.store(false, Ordering::Release);
+    }
+
     pub(super) fn set_frame_latency(&self, max_in_flight: u32) -> bool {
         let clamped = max_in_flight.clamp(1, 2) as usize;
         let _layer_guard = self.layer_lock.lock();
@@ -245,6 +330,12 @@ impl MetalSurface {
             };
             (cfg.shared.clone(), cfg.max_in_flight)
         };
+        if self.present_suppressed.load(Ordering::Acquire) {
+            let mut guard = self.configured.lock();
+            let Some(cfg) = guard.as_mut() else { return false };
+            cfg.max_in_flight = clamped;
+            return true;
+        }
         if clamped == prev {
             return true;
         }
@@ -424,6 +515,7 @@ impl MetalSurface {
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
             self.needs_reconfigure.store(false, Ordering::Release);
+            self.present_suppressed.store(false, Ordering::Release);
 
             layer.set_device(Some(&device.shared.device));
             layer.set_pixel_format(mtl_format);
@@ -472,6 +564,7 @@ impl MetalSurface {
                     surface_id,
                     shared,
                     acquired_drawables: None,
+                    present_suppressed: None,
                 },
             )
         };
@@ -485,7 +578,7 @@ impl MetalSurface {
             None => (None, crate::types::TextureFormat::Bgra8Unorm, crate::types::TextureUsages::RENDER_ATTACHMENT, None, IN_FLIGHT),
         };
         let off_main = self.off_main_lease.load(Ordering::Acquire);
-        if self.is_occluded() {
+        if self.present_suppressed.load(Ordering::Acquire) || self.is_occluded() {
             drop(layer_guard);
             return none(crate::types::SurfaceStatus::Occluded, shared);
         }
@@ -544,6 +637,7 @@ impl MetalSurface {
             surface_id,
             shared: shared.clone(),
             acquired_drawables: Some(Arc::clone(&self.acquired_drawables)),
+            present_suppressed: Some(Arc::clone(&self.present_suppressed)),
         };
         drop(layer_guard);
         if self.wake_armed.swap(false, Ordering::AcqRel)
@@ -560,6 +654,36 @@ impl MetalSurface {
     }
 }
 
+
+/// Releases `CAMetalLayer` drawables while a surface is hidden or minimised, returning
+/// `Some(true)` if a drawable is still checked out or in flight on the GPU, `Some(false)` when
+/// fully cleared, or `None` when the native Metal surface is unavailable (`test-gpu-noop`).
+pub fn release_surface_drawables(surface: &crate::Surface<'_>) -> Option<bool> {
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        Some(surface.raw.release_hidden_drawables())
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let _ = surface;
+        None
+    }
+}
+
+/// Restores `CAMetalLayer` drawables and re-enables presentation after
+/// [`release_surface_drawables`].
+pub fn restore_surface_drawables(surface: &crate::Surface<'_>, width: u32, height: u32) -> bool {
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        surface.raw.restore_hidden_drawables(width, height);
+        true
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let _ = (surface, width, height);
+        false
+    }
+}
 
 /// Fast-path update of `max_in_flight` and `CAMetalLayer.maximumDrawableCount` for a
 /// configured Rune native Metal surface without running a full `Surface::configure`.

@@ -101,3 +101,53 @@ fn unseen_window_policy_requires_configured_non_zero_non_launcher_unseen_surface
     assert!(!HiddenDrawable::should_shrink_unseen_window(false, true, (0, 900), true));
     assert!(!HiddenDrawable::should_shrink_unseen_window(false, true, (1440, 0), true));
 }
+
+#[test]
+fn in_flight_hide_drains_and_repurges_without_stalling_or_blocking_wake() {
+    let mut state = HiddenDrawable::Full;
+    assert!(!state.is_shrunk() && !state.is_draining());
+    // InFlight / Drained while Full are no-ops.
+    assert!(effects(&mut state, HiddenDrawableEvent::InFlight).is_empty());
+    assert!(effects(&mut state, HiddenDrawableEvent::Drained).is_empty());
+
+    // Hide while a frame is in flight transitions Full -> Shrunk -> Draining.
+    assert_eq!(effects(&mut state, HiddenDrawableEvent::Hide), vec![HiddenDrawableEffect::Shrink]);
+    assert!(effects(&mut state, HiddenDrawableEvent::InFlight).is_empty());
+    assert_eq!(state, HiddenDrawable::Draining);
+    assert!(state.is_shrunk() && state.is_draining());
+    // Repeated Hide / Unseen / InFlight while Draining emit nothing.
+    assert!(effects(&mut state, HiddenDrawableEvent::Hide).is_empty());
+    assert!(effects(&mut state, HiddenDrawableEvent::Unseen).is_empty());
+    assert!(effects(&mut state, HiddenDrawableEvent::InFlight).is_empty());
+    assert_eq!(state, HiddenDrawable::Draining);
+
+    // Once GPU drains, emit a second Shrink to clear any late presented drawable.
+    assert_eq!(effects(&mut state, HiddenDrawableEvent::Drained), vec![HiddenDrawableEffect::Shrink]);
+    assert_eq!(state, HiddenDrawable::Shrunk);
+    assert!(state.is_shrunk() && !state.is_draining());
+    // Extra Drained while already Shrunk is a no-op.
+    assert!(effects(&mut state, HiddenDrawableEvent::Drained).is_empty());
+
+    // Multiple in-flight frames can re-enter Draining until the final frame finishes.
+    assert!(effects(&mut state, HiddenDrawableEvent::InFlight).is_empty());
+    assert_eq!(state, HiddenDrawable::Draining);
+    assert_eq!(effects(&mut state, HiddenDrawableEvent::Drained), vec![HiddenDrawableEffect::Shrink]);
+    assert_eq!(state, HiddenDrawable::Shrunk);
+
+    // Waking mid-drain restores immediately and cancels pending drain.
+    let mut mid = HiddenDrawable::Full;
+    let _ = effects(&mut mid, HiddenDrawableEvent::Unseen);
+    let _ = effects(&mut mid, HiddenDrawableEvent::InFlight);
+    assert_eq!(mid, HiddenDrawable::Draining);
+    assert_eq!(effects(&mut mid, HiddenDrawableEvent::Wake), vec![HiddenDrawableEffect::Restore]);
+    assert_eq!(mid, HiddenDrawable::Full);
+    assert!(effects(&mut mid, HiddenDrawableEvent::Drained).is_empty());
+
+    // Reconfiguring mid-drain resets to Full without a redundant Restore.
+    let mut cfg = HiddenDrawable::Full;
+    let _ = effects(&mut cfg, HiddenDrawableEvent::Hide);
+    let _ = effects(&mut cfg, HiddenDrawableEvent::InFlight);
+    assert!(effects(&mut cfg, HiddenDrawableEvent::Configured).is_empty());
+    assert_eq!(cfg, HiddenDrawable::Full);
+    assert!(effects(&mut cfg, HiddenDrawableEvent::Wake).is_empty());
+}

@@ -297,6 +297,8 @@ impl Host {
             });
             // Alpha-zero launcher panels remain renderable on explicit invalidation.
             // Their native occlusion transitions must not settle or redraw a reveal.
+            #[cfg(target_os = "macos")]
+            let was_shrunk = !occluded && self.win.as_ref().is_some_and(|w| w.native.hidden_drawable.is_shrunk());
             if !(self.macos_window.launcher && cfg!(target_os = "macos")) {
                 let was_covered = self.life.covered();
                 let rest_before = self.rest;
@@ -337,7 +339,7 @@ impl Host {
             }
             #[cfg(target_os = "macos")]
             if !occluded && !self.macos_window.launcher {
-                self.on_macos_window_uncovered(event_loop);
+                self.on_macos_window_uncovered(event_loop, was_shrunk);
             }
             return;
         }

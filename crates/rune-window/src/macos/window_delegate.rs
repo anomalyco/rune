@@ -240,6 +240,11 @@ unsafe extern "C-unwind" fn imp_did_change_occlusion(this: *mut AnyObject, _cmd:
     }
 }
 
+unsafe extern "C-unwind" fn imp_did_miniaturize(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
+    // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
+    if let Some(d) = unsafe { del_ref(this) } { d.queue_event(WindowEvent::Occluded(true)); }
+}
+
 unsafe extern "C-unwind" fn imp_did_change_screen(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
@@ -335,6 +340,8 @@ impl RuneWindowDelegate {
                     add_m!(b, sel!(windowDidFailToEnterFullScreen:), imp_did_fail_enter_fs, FnWin, ENC_VOID_1);
                     add_m!(b, sel!(windowDidFailToExitFullScreen:), imp_did_fail_exit_fs, FnWin, ENC_VOID_1);
                     add_m!(b, sel!(windowDidChangeOcclusionState:), imp_did_change_occlusion, FnNotif, ENC_VOID_1);
+                    add_m!(b, sel!(windowDidMiniaturize:), imp_did_miniaturize, FnNotif, ENC_VOID_1);
+                    add_m!(b, sel!(windowDidDeminiaturize:), imp_did_change_occlusion, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(windowDidChangeScreen:), imp_did_change_screen, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(retryInitialFullScreen:), imp_retry_initial_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
                     add_m!(b, sel!(observeValueForKeyPath:ofObject:change:context:), imp_observe_value, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, *const AnyObject, *const NSDictionary, *mut c_void), ENC_VOID_4_KVO);

@@ -474,13 +474,32 @@ impl Host {
             // Its hidden frame delivers the focus loss.
             if launcher { w.request_redraw(); }
             #[cfg(target_os = "macos")]
-            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
-                w.shrink_hidden_drawable();
-            }
+            let hidden_busy = crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu)
+                && w.shrink_hidden_drawable();
             self.reset_frame_presented();
+            #[cfg(target_os = "macos")]
+            if hidden_busy {
+                self.arm_macos_hidden_drawable_retire();
+            }
         }
         if rest_ran {
             self.app.rt_mut().schedule_pending_wakes();
+        }
+    }
+
+    /// Ensures a non-blocking `Retire` poll is armed after hiding while a macOS drawable was
+    /// still checked out or in flight, and runs one immediate purge if the GPU drained inline.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn arm_macos_hidden_drawable_retire(&mut self) {
+        let Some((gpu, _)) = self.gpu.as_ref() else { return };
+        if self.retire.deadline().is_none() {
+            self.retire.retire_now(gpu, crate::time::now());
+        }
+        if self.retire.deadline().is_none()
+            && let Some(l) = self.win.as_mut()
+            && l.native.hidden_drawable.is_draining()
+        {
+            let _ = l.apply_hidden_drawable_shrink(crate::window::surface::HiddenDrawableEvent::Drained);
         }
     }
 

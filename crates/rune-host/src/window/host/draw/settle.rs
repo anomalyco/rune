@@ -569,7 +569,7 @@ impl Host {
         if self.frame_latency.is_some() || !self.life.shown() { return None; }
         let l = self.win.as_mut()?;
         if !l.surface_ok || l.surface.is_none() || self.gpu.is_none() || l.minimized()
-            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
+            || l.native.hidden_drawable.is_shrunk()
             || l.config.width == 0 || l.config.height == 0
         {
             return None;
@@ -602,7 +602,7 @@ impl Host {
             return false;
         }
         l.config.desired_maximum_frame_latency = latency;
-        if l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk {
+        if l.native.hidden_drawable.is_shrunk() {
             return true;
         }
         match configure(surface, gpu, &l.config) {
@@ -687,9 +687,17 @@ impl Host {
         if all { self.shrink_macos_unseen_drawable(); }
     }
 
-    /// Completes a deferred `Three -> Two` demotion once `Retire::poll_due` finishes at rest.
+    /// Completes deferred hidden-drawable purge and `Three -> Two` demotion after `Retire::poll_due`.
     #[doc(hidden)] pub fn on_macos_drawable_retire_due(&mut self) {
         use crate::window::surface::launch_drawables::{DrawableCountEffect, DrawableCountEvent};
+        let shown = self.life.shown();
+        let covered = self.life.covered();
+        let drain_busy = self.win.as_mut().is_some_and(|l| {
+            l.native.hidden_drawable.is_draining()
+                && (!shown || covered || l.is_minimized_native())
+                && l.apply_hidden_drawable_shrink(crate::window::surface::HiddenDrawableEvent::Drained)
+        });
+        if drain_busy { self.arm_macos_hidden_drawable_retire(); }
         if !can_demote_on_rest(self.rest, false) { return; }
         let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
         let demote_to = self.win.as_mut().and_then(|l| {
@@ -699,27 +707,20 @@ impl Host {
         self.finish_macos_demote(demote_to, false, can_demote);
     }
 
-    /// Shrinks `CAMetalLayer.drawableSize` to `1×1` when a shown macOS window is minimized or
-    /// fully occluded, releasing back-buffer IOSurfaces until `restore_hidden_drawable()` runs.
+    /// Releases `CAMetalLayer` drawables when a shown macOS window is minimized or fully occluded.
     #[doc(hidden)] pub fn shrink_macos_unseen_drawable(&mut self) {
         self.revoke_metal_pose_lease();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };
-        let unseen = covered || l.minimized() || (!l.native.prime.presumes() && l.natively_occluded());
+        let unseen = covered || l.minimized() || l.is_minimized_native() || (!l.native.prime.presumes() && l.natively_occluded());
         if !crate::window::surface::HiddenDrawable::should_shrink_unseen_window(
             launcher, l.surface_ok, (l.config.width, l.config.height), unseen,
         ) {
             return;
         }
-        for effect in l.native.hidden_drawable.step(crate::window::surface::HiddenDrawableEvent::Unseen) {
-            if effect == crate::window::surface::HiddenDrawableEffect::Shrink
-                && let Some(surface) = l.surface.as_ref()
-            {
-                crate::platform::macos::set_drawable_size(surface, 1, 1);
-                l.bump_swap_generation();
-                l.damage.reset();
-            }
+        if l.apply_hidden_drawable_shrink(crate::window::surface::HiddenDrawableEvent::Unseen) {
+            self.arm_macos_hidden_drawable_retire();
         }
     }
 }

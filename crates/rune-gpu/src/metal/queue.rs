@@ -156,10 +156,15 @@ impl MetalQueue {
     pub(super) fn present_direct(&self, output: &MetalOutput) {
         let Some(drawable) = &output.drawable else { return };
         let mtl_drawable: &MTLDrawable = drawable;
+        let suppressed = output
+            .present_suppressed
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
         let wait_cb = {
             let mut st = self.0.lock();
             let Held { cb, value, keep, has_external_wait } = match st.held.take() {
                 Some(held) => held,
+                None if suppressed => return,
                 None => {
                     let Some(cb) = self.0.command_buffer() else {
                         let lost = self.0.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
@@ -173,15 +178,15 @@ impl MetalQueue {
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
-            if !output.transaction {
+            if !suppressed && !output.transaction {
                 cb.present_drawable(mtl_drawable);
             }
-            let wait_cb = output.transaction.then(|| cb.clone());
+            let wait_cb = (!suppressed && output.transaction).then(|| cb.clone());
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
             st.frames.push_back(FrameEntry {
                 surface_id: output.surface_id,
                 value,
-                transaction: output.transaction,
+                transaction: !suppressed && output.transaction,
             });
             wait_cb
         };

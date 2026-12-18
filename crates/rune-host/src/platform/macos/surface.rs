@@ -294,6 +294,51 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
     });
 }
 
+/// Shrinks `CAMetalLayer.drawableSize` to `1×1`, clears `contents` to `nil` inside an
+/// action-disabled `CATransaction`, flushes Core Animation, and (on native Metal) suppresses
+/// acquires/presents and lowers `maximumDrawableCount` to `2` once idle. Returns `true` when a
+/// drawable is still checked out or in flight on the GPU and must be purged again after drain.
+#[doc(hidden)] pub fn release_hidden_drawable(surface: &rune_gpu::Surface<'_>) -> bool {
+    #[cfg(feature = "metal-backend")]
+    if let Some(still_busy) = crate::gpu::metal::release_surface_drawables(surface) {
+        return still_busy;
+    }
+    let size = CGSize::new(1.0, 1.0);
+    crate::gpu::with_layer(surface, |layer| {
+        struct CommitGuard;
+        impl Drop for CommitGuard {
+            fn drop(&mut self) { rune_objc::quartz_core::CATransaction::commit(); }
+        }
+        {
+            rune_objc::quartz_core::CATransaction::begin();
+            let _commit = CommitGuard;
+            rune_objc::quartz_core::CATransaction::set_disable_actions(true);
+            // SAFETY: `layer` is a live `CAMetalLayer` on the main thread; null clears `contents`.
+            unsafe {
+                let (): () = msg_send![layer, setDrawableSize: size];
+                let nil: *const AnyObject = ptr::null();
+                let (): () = msg_send![layer, setContents: nil];
+            }
+        }
+        rune_objc::quartz_core::CATransaction::flush();
+    });
+    false
+}
+
+/// Restores `CAMetalLayer` drawables to `(width, height)` (clamped to at least `1×1`) and
+/// re-enables presentation after [`release_hidden_drawable`].
+#[doc(hidden)] pub fn restore_hidden_drawable(
+    surface: &rune_gpu::Surface<'_>,
+    width: u32,
+    height: u32,
+) {
+    #[cfg(feature = "metal-backend")]
+    if crate::gpu::metal::restore_surface_drawables(surface, width, height) {
+        return;
+    }
+    set_drawable_size(surface, width, height);
+}
+
 /// Sets `CAMetalLayer.drawableSize` to `(width, height)` (clamped to at least 1×1) on either
 /// Rune's native Metal backend or wgpu's Metal backend.
 ///

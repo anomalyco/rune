@@ -145,6 +145,10 @@ impl Host {
                 l.apply_cursor_core(self.app.rt(), false);
             }
         }
+        #[cfg(target_os = "macos")]
+        if !focused && !self.life.finished() && self.is_minimized_now() {
+            self.shrink_macos_unseen_drawable();
+        }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {
             if focused && !self.is_minimized_now() {
                 self.note_window_restored();

@@ -576,6 +576,8 @@ impl Host {
                 self.revoke_metal_pose_lease();
             }
             self.rest_step(RestEvent::Unseen);
+            #[cfg(target_os = "macos")]
+            self.shrink_macos_unseen_drawable();
             if !self.launcher() && !rune_image::gpu_budget_active() {
                 self.app.rt_mut().drop_images();
             }
@@ -594,7 +596,11 @@ impl Host {
         if !l.native.mode.cpu_draws() {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
-        if was {
+        #[cfg(target_os = "macos")]
+        let restored = l.restore_hidden_drawable();
+        #[cfg(not(target_os = "macos"))]
+        let restored = false;
+        if was || restored {
             self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
             l.request_redraw(); self.reset_frame_hold();

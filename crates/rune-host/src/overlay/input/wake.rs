@@ -305,10 +305,18 @@ impl OverlayCore {
         self.poll_activation_tokens(now);
         self.tick_frame_hold(now);
         self.rest_step(app, crate::window::RestEvent::Woke { now }, now);
-        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
-            && let Some(renderer) = &self.renderer
-        {
-            renderer.trim_uploads();
+        if self.retire.poll_due(now) {
+            #[cfg(target_os = "macos")]
+            if !self.presence.drawing()
+                && self.apply_hidden_drawable_shrink(crate::window::HiddenDrawableEvent::Drained)
+                && self.retire.deadline().is_none()
+                && let Some(gpu) = self.gpu.as_ref()
+            {
+                self.retire.retire_now(gpu, now);
+            }
+            if self.rest == crate::window::Rest::Rested && let Some(renderer) = &self.renderer {
+                renderer.trim_uploads();
+            }
         }
         // Paced to a frame interval: a hidden or covered overlay's poll that keeps asking for
         // the next frame runs once a frame, however often other events turn the loop.

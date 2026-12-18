@@ -330,23 +330,43 @@ impl Drop for OverlayCore {
 
 impl OverlayCore {
     #[cfg(target_os = "macos")]
-    #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) {
-        let Some(live) = self.surface.live_mut() else { return };
-        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Hide) {
-            if effect == crate::window::HiddenDrawableEffect::Shrink {
-                crate::platform::macos::set_drawable_size(&live.surface, 1, 1);
-            }
-        }
+    #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) -> bool {
+        self.apply_hidden_drawable_shrink(crate::window::HiddenDrawableEvent::Hide)
     }
 
     #[cfg(target_os = "macos")]
-    #[doc(hidden)] pub fn restore_hidden_drawable(&mut self) {
-        let Some(live) = self.surface.live_mut() else { return };
-        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Wake) {
-            if effect == crate::window::HiddenDrawableEffect::Restore {
-                crate::platform::macos::set_drawable_size(&live.surface, live.config.width, live.config.height);
+    #[doc(hidden)] pub fn apply_hidden_drawable_shrink(
+        &mut self,
+        event: crate::window::HiddenDrawableEvent,
+    ) -> bool {
+        let Some(live) = self.surface.live_mut() else { return false };
+        let mut still_busy = live.hidden_drawable.is_draining();
+        for effect in live.hidden_drawable.step(event) {
+            if effect == crate::window::HiddenDrawableEffect::Shrink {
+                still_busy = crate::platform::macos::surface::release_hidden_drawable(&live.surface);
+                if still_busy {
+                    drop(live.hidden_drawable.step(crate::window::HiddenDrawableEvent::InFlight));
+                }
             }
         }
+        still_busy
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)] pub fn restore_hidden_drawable(&mut self) -> bool {
+        let Some(live) = self.surface.live_mut() else { return false };
+        let mut restored = false;
+        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Wake) {
+            if effect == crate::window::HiddenDrawableEffect::Restore {
+                crate::platform::macos::surface::restore_hidden_drawable(
+                    &live.surface,
+                    live.config.width,
+                    live.config.height,
+                );
+                restored = true;
+            }
+        }
+        restored
     }
 
     /// Its surface refused a new configuration: the overlay hides and drops it, so wgpu never

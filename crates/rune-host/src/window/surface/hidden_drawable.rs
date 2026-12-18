@@ -12,7 +12,12 @@ use crate::machine::Effects;
     /// `drawableSize` matches the surface's configured `(width, height)`.
     #[default]
     Full,
-    /// `drawableSize` was shrunk to `1×1` while unseen; must be restored before acquiring.
+    /// `drawableSize` was shrunk to `1×1` and `contents` cleared while a drawable was still
+    /// checked out or in flight on the GPU; re-run release once retirement drains so a late
+    /// `presentDrawable:` cannot leave a full-size drawable pinned.
+    Draining,
+    /// `drawableSize` was shrunk to `1×1` and `contents` cleared while unseen; must be restored
+    /// before acquiring.
     Shrunk,
 }
 
@@ -25,6 +30,10 @@ use crate::machine::Effects;
     /// `NSWindowOcclusionState` lacking `Visible`, or miniaturized) and will not draw until
     /// uncovered or unminimized.
     Unseen,
+    /// Release ran while at least one drawable was still checked out or in flight on the GPU.
+    InFlight,
+    /// Previously in-flight GPU work drained; re-clear the layer if still draining.
+    Drained,
     /// The window or overlay is about to show or acquire a visible drawable.
     Wake,
     /// The surface was configured (or replaced) at its real `(width, height)`.
@@ -34,13 +43,27 @@ use crate::machine::Effects;
 /// Action the caller must apply to the underlying `CAMetalLayer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum HiddenDrawableEffect {
-    /// Set `CAMetalLayer.drawableSize` to `1×1`.
+    /// Suppress presents, set `CAMetalLayer.drawableSize` to `1×1`, clear `contents` to `nil`,
+    /// flush Core Animation, and lower `maximumDrawableCount` to `2` once idle.
     Shrink,
-    /// Restore `CAMetalLayer.drawableSize` to the configured `(width, height)`.
+    /// Restore `CAMetalLayer.drawableSize` and `maximumDrawableCount` to the configured values
+    /// and re-enable drawable acquisition and presentation.
     Restore,
 }
 
 impl HiddenDrawable {
+    /// Whether the layer is currently shrunk (including while draining an in-flight drawable).
+    #[inline]
+    #[doc(hidden)] pub const fn is_shrunk(self) -> bool {
+        !matches!(self, Self::Full)
+    }
+
+    /// Whether a deferred post-drain release pass is pending for an in-flight drawable.
+    #[inline]
+    #[doc(hidden)] pub const fn is_draining(self) -> bool {
+        matches!(self, Self::Draining)
+    }
+
     #[doc(hidden)] pub fn step(&mut self, event: HiddenDrawableEvent) -> Effects<HiddenDrawableEffect> {
         use HiddenDrawable as S;
         use HiddenDrawableEffect as F;
@@ -50,17 +73,25 @@ impl HiddenDrawable {
                 *self = S::Shrunk;
                 Effects::one(F::Shrink)
             }
-            (S::Shrunk, E::Wake) => {
+            (S::Shrunk, E::InFlight) => {
+                *self = S::Draining;
+                Effects::none()
+            }
+            (S::Draining, E::Drained) => {
+                *self = S::Shrunk;
+                Effects::one(F::Shrink)
+            }
+            (S::Shrunk | S::Draining, E::Wake) => {
                 *self = S::Full;
                 Effects::one(F::Restore)
             }
-            (S::Shrunk, E::Configured) => {
+            (S::Shrunk | S::Draining, E::Configured) => {
                 *self = S::Full;
                 Effects::none()
             }
-            (S::Shrunk, E::Hide | E::Unseen) | (S::Full, E::Wake | E::Configured) => {
-                Effects::none()
-            }
+            (S::Shrunk, E::Hide | E::Unseen | E::Drained)
+            | (S::Draining, E::Hide | E::Unseen | E::InFlight)
+            | (S::Full, E::Wake | E::Configured | E::InFlight | E::Drained) => Effects::none(),
         }
     }
 
