@@ -324,9 +324,9 @@ pub(super) fn bind_resize_handle<S: 'static>(
     handle = handle.on_key({
         let cols = Rc::clone(&columns);
         let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
         move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            let left = &cols[left_idx];
-            let right = right_idx.map(|ri| &cols[ri]);
+            let (left, right) = (&cols[left_idx], right_idx.map(|ri| &cols[ri]));
             let no_mods =
                 !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.mods.shift;
             if no_mods && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ")) {
@@ -334,7 +334,7 @@ pub(super) fn bind_resize_handle<S: 'static>(
                     tx.live_only();
                 } else {
                     if let Some(st) = get_mut(s) {
-                        st.clear_key_resize(&left.id, right.map(|r| r.id.as_str()));
+                        st.clear_key_resize(&left.id);
                     }
                     run_fit(s, tx);
                 }
@@ -344,27 +344,28 @@ pub(super) fn bind_resize_handle<S: 'static>(
                 let Some(st) = get_mut(s) else { return false };
                 return st.cancel_key_resize(left, right);
             }
-            let Some(st) = get_mut(s) else { return false };
-            let (current, lo, hi) = st.resize_range(left, right);
-            let dir = DragDirection::from_reversed(tx.key_direction() == Direction::Rtl);
-            let cfg = SplitKeyConfig::horizontal(
-                dir,
-                KEYBOARD_RESIZE_STEP,
-                KEYBOARD_RESIZE_COARSE_STEP,
-                lo,
-                hi,
-            )
-            .home(lo)
-            .end(hi);
-            match step_key(current, ev, &cfg) {
-                SplitKeyOutcome::Unhandled => false,
-                SplitKeyOutcome::Set { value, changed } => {
-                    if !changed || !st.step_key_resize(left, right, value) {
-                        tx.live_only();
+            let (stale, moved) = {
+                let Some(st) = get_mut(s) else { return false };
+                let (current, lo, hi) = st.resize_range(left, right);
+                let dir = DragDirection::from_reversed(tx.key_direction() == Direction::Rtl);
+                let cfg = SplitKeyConfig::horizontal(dir, KEYBOARD_RESIZE_STEP, KEYBOARD_RESIZE_COARSE_STEP, lo, hi)
+                    .home(lo)
+                    .end(hi);
+                match step_key(current, ev, &cfg) {
+                    SplitKeyOutcome::Unhandled => return false,
+                    SplitKeyOutcome::Set { value, changed } => {
+                        let stale = st.flush_mismatched_key_resize(left, right);
+                        let moved = changed && st.step_key_resize(left, right, value);
+                        (stale, moved)
                     }
-                    true
                 }
+            };
+            if !stale.is_empty() {
+                emit_resize_end(&on_resize_end, s, &stale, tx);
+            } else if !moved {
+                tx.live_only();
             }
+            true
         }
     });
     handle = handle.on_key_up({
@@ -394,16 +395,14 @@ pub(super) fn bind_resize_handle<S: 'static>(
         let right = right_idx.map(|ri| &columns[ri]);
         let (end, pin_changed) = {
             let Some(st) = get_mut(s) else { return };
-            let r_id = right.map(|r| r.id.as_str());
             if focused {
-                let pinned = st.set_focused_divider(&left.id, r_id, true);
+                let pinned = st.set_focused_divider(&left.id, true);
+                let stale = st.flush_mismatched_key_resize(left, right);
                 st.begin_key_resize(left, right);
-                if !pinned {
-                    tx.live_only();
-                }
-                return;
+                (stale, pinned)
+            } else {
+                (st.end_key_resize(&left.id), st.set_focused_divider(&left.id, false))
             }
-            (st.end_key_resize(left, right), st.set_focused_divider(&left.id, r_id, false))
         };
         if end.is_empty() && !pin_changed {
             tx.live_only();
@@ -448,21 +447,16 @@ impl TableState {
         }
     }
 
-    pub(super) fn focused_divider_pair(&self) -> [Option<&str>; 2] {
-        match &self.focused_divider {
-            Some((l, r)) => [Some(l.as_str()), r.as_deref()],
-            None => [None, None],
-        }
+    pub(super) fn focused_divider(&self) -> Option<&str> {
+        self.focused_divider.as_deref()
     }
 
-    fn set_focused_divider(&mut self, left: &str, right: Option<&str>, focused: bool) -> bool {
-        if focused {
-            if self.focused_divider.as_ref().is_some_and(|(l, r)| l == left && r.as_deref() == right) {
-                return false;
-            }
-            self.focused_divider = Some((left.to_owned(), right.map(str::to_owned)));
+    fn set_focused_divider(&mut self, left: &str, focused: bool) -> bool {
+        let same = self.focused_divider.as_deref() == Some(left);
+        if focused && !same {
+            self.focused_divider = Some(left.to_owned());
             true
-        } else if self.focused_divider.as_ref().is_some_and(|(l, _)| l == left) {
+        } else if !focused && same {
             self.focused_divider = None;
             true
         } else {
@@ -604,19 +598,12 @@ impl TableState {
         changed
     }
 
-    pub(super) fn commit_key_resize(
-        &mut self,
-        left: &TableColumn,
-        right: Option<&TableColumn>,
-    ) -> ResizeEnd {
-        let Some(session) = self.key_resize.as_mut() else {
-            return ResizeEnd::default();
-        };
-        if !session.dirty || !session_matches(session, left, right) {
+    fn commit_session(widths: &HashMap<String, f32>, session: &mut KeyResizeSession) -> ResizeEnd {
+        if !session.dirty {
             return ResizeEnd::default();
         }
         session.dirty = false;
-        let diff = |widths: &HashMap<String, f32>, col: &mut KeyResizeCol| {
+        let diff = |col: &mut KeyResizeCol| {
             let after = widths.get(&col.id).copied();
             if after != col.committed_restore {
                 col.committed_restore = after;
@@ -625,21 +612,28 @@ impl TableState {
                 None
             }
         };
-        let left_end = diff(&self.widths, &mut session.left);
-        let right_end = session.right.as_mut().and_then(|r| diff(&self.widths, r));
-        ResizeEnd {
-            left: left_end,
-            right: right_end,
+        ResizeEnd { left: diff(&mut session.left), right: session.right.as_mut().and_then(diff) }
+    }
+
+    fn flush_mismatched_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) -> ResizeEnd {
+        let stale = self.key_resize.as_ref().is_some_and(|s| s.left.id == left.id && !session_matches(s, left, right));
+        if stale { self.end_key_resize(&left.id) } else { ResizeEnd::default() }
+    }
+
+    pub(super) fn commit_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) -> ResizeEnd {
+        if self.has_key_session(left, right) {
+            let Some(session) = self.key_resize.as_mut() else { return ResizeEnd::default() };
+            Self::commit_session(&self.widths, session)
+        } else {
+            self.flush_mismatched_key_resize(left, right)
         }
     }
 
-    pub(super) fn end_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) -> ResizeEnd {
-        if !self.has_key_session(left, right) {
+    pub(super) fn end_key_resize(&mut self, left_id: &str) -> ResizeEnd {
+        let Some(mut session) = self.key_resize.take_if(|s| s.left.id == left_id) else {
             return ResizeEnd::default();
-        }
-        let end = self.commit_key_resize(left, right);
-        self.key_resize = None;
-        end
+        };
+        Self::commit_session(&self.widths, &mut session)
     }
 
     pub(super) fn cancel_key_resize(
@@ -675,12 +669,8 @@ impl TableState {
         true
     }
 
-    pub(super) fn clear_key_resize(&mut self, left_id: &str, right_id: Option<&str>) {
-        if self.key_resize.as_ref().is_some_and(|s| {
-            s.left.id == left_id && s.right.as_ref().map(|r| r.id.as_str()) == right_id
-        }) {
-            self.key_resize = None;
-        }
+    pub(super) fn clear_key_resize(&mut self, left_id: &str) {
+        if self.key_resize.as_ref().is_some_and(|s| s.left.id == left_id) { self.key_resize = None; }
     }
 
     pub(super) fn apply_assistive_resize(
@@ -712,7 +702,7 @@ impl TableState {
             right: right_end,
         };
         if !end.is_empty() {
-            self.clear_key_resize(&left.id, right.map(|r| r.id.as_str()));
+            self.clear_key_resize(&left.id);
         }
         end
     }

@@ -570,7 +570,7 @@ impl TableCore {
         // keep all visible columns mounted rather than risking blank unmounted columns on scroll.
         let virtual_columns = virtual_columns && bind.can_mutate_state();
         let pinned = if scroll_wide && virtual_columns {
-            window::pinned_indices(state, &layout.columns)
+            window::pinned_indices(state, &layout.columns, resize_mode)
         } else {
             Vec::new()
         };

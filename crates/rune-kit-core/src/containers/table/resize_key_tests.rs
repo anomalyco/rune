@@ -611,3 +611,98 @@ fn keyboard_resize_virtual_columns_stays_pinned_after_fit_reset_until_blur() {
     );
     assert!(rt.live_only_warnings().is_empty(), "live_only warnings: {:?}", rt.live_only_warnings());
 }
+
+#[test]
+fn keyboard_resize_reconciles_pin_on_reorder_and_mode_switch_and_commits_mismatched_blur() {
+    struct ModeApp {
+        table: TableState,
+        mode: ColumnResizeMode,
+        swap_c1_c2: bool,
+        resize_ends: Vec<Vec<(String, f32)>>,
+    }
+
+    fn view(s: &ModeApp, _: &mut Cx<ModeApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut t = Table::new(
+            |s: &ModeApp| &s.table,
+            |s: &mut ModeApp| &mut s.table,
+            |_| 3,
+            |_, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .virtual_columns(true)
+        .virtual_overscan(0.25, 0.1)
+        .resize_mode(s.mode)
+        .keyboard_resize(true);
+        for c in 0..30 {
+            let idx = if s.swap_c1_c2 && c == 1 {
+                2
+            } else if s.swap_c1_c2 && c == 2 {
+                1
+            } else {
+                c
+            };
+            t = t.column(TableColumn::new(format!("c{idx}"), format!("Col {idx}")).width(120.0));
+        }
+        col().size(480.0, 240.0).child(
+            t.cell(|_, i, c| Cell::text(format!("{c}-{i}")))
+                .on_column_resize_end(|s: &mut ModeApp, cols, _| {
+                    s.resize_ends.push(cols.iter().map(|&(id, w)| (id.to_owned(), w)).collect());
+                })
+                .build(s, &k)
+                .h(240.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        ModeApp {
+            table: TableState::new().key("virt"),
+            mode: ColumnResizeMode::Pair,
+            swap_c1_c2: false,
+            resize_ends: Vec::new(),
+        },
+        view,
+        (480.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let step = |rt: &mut Runtime<ModeApp>| {
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let has_hdr = |rt: &Runtime<ModeApp>, id: &str| {
+        find_el(rt, |e| e.role == "columnheader" && e.key.as_deref() == Some(id)).is_some()
+    };
+    step(&mut rt);
+
+    // Focus c0 in Pair mode, dirty (c0, c1) without key-up, and scroll far right.
+    assert!(rt.accessibility_action_by_role("separator", "Resize Col 0", Action::Focus, None).expect("focus c0"));
+    settle(&mut rt);
+    press(&mut rt, Key::Right, false);
+    assert!(rt.state.resize_ends.is_empty());
+    rt.update(|_, tx| tx.scroll_to_x("virt/viewport", 2000.0));
+    step(&mut rt);
+    assert!(has_hdr(&rt, "c0") && has_hdr(&rt, "c1") && !has_hdr(&rt, "c2"));
+
+    // Reordering c1/c2 updates the pinned neighbor from c1 to c2 dynamically.
+    rt.update(|s, _| s.swap_c1_c2 = true);
+    step(&mut rt);
+    assert!(has_hdr(&rt, "c0") && has_hdr(&rt, "c2") && !has_hdr(&rt, "c1"));
+
+    // Switching Pair -> Single keeps only c0 pinned and drops c2.
+    rt.update(|s, _| s.mode = ColumnResizeMode::Single);
+    step(&mut rt);
+    assert!(has_hdr(&rt, "c0") && !has_hdr(&rt, "c1") && !has_hdr(&rt, "c2"));
+
+    // Blurring c0 still commits the mismatched (c0, c1) session and clears it cleanly.
+    assert!(rt.accessibility_action("virt", Action::Focus, None));
+    step(&mut rt);
+    assert_eq!(rt.state.resize_ends.len(), 1);
+    assert_eq!(rt.state.resize_ends[0][0].0, "c0");
+    assert_close(rt.state.resize_ends[0][0].1, 136.0, "committed c0");
+    assert_eq!(rt.state.resize_ends[0][1].0, "c1");
+    assert_close(rt.state.resize_ends[0][1].1, 104.0, "committed c1");
+    assert!(!has_hdr(&rt, "c0"));
+    assert_eq!(rt.state.table.focused_divider, None);
+    assert_eq!(rt.state.table.key_resize, None);
+}
