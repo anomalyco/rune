@@ -244,9 +244,9 @@ pub(crate) fn page_next_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, pa
     if target > at {
         return target.min(text.len());
     }
-    // Upstream caret pinned to a soft-wrapped line end can map `at` to line `idx` while `idx + 1`
-    // starts at `at`; advance one additional line index before falling back to one char.
-    let after = text.line_in(next_idx.saturating_add(1), state).map_or(text.len(), |(s, _)| s);
+    // Upstream caret pinned to a soft-wrapped line end can map `at` to the previous page's last
+    // line while `next_idx` starts at `at`; advance one full page before falling back to one char.
+    let after = text.line_in(next_idx.saturating_add(page), state).map_or(text.len(), |(s, _)| s);
     if after > at { after.min(text.len()) } else { text.next(at, Unit::Character) }
 }
 

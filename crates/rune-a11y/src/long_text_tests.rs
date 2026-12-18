@@ -442,4 +442,55 @@ fn virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling() 
             assert_eq!(page_start_at(text, &state, 6, 1), 6);
         }
     }
+
+    // 2 lines/page with visual line starts [0, 2, 4, 8, 10] (gap [4, 8)) and upstream caret at 4:
+    // forward from 4 must land on the next page boundary 10 (not line 3 at 8), and backward steps
+    // symmetrically 12 -> 10 -> 4 -> 0.
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value("abcdefghijkl");
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(1), character_index: 4 },
+        focus: TextPosition { node: NodeId(1), character_index: 4 },
+    });
+    field.set_children(vec![NodeId(10)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name(LINES_BOX_CLASS);
+    lbox.set_author_id("11:1");
+    lbox.set_children(vec![NodeId(11), NodeId(12), NodeId(13), NodeId(14)]);
+    let mk = |span: &str| {
+        let mut n = Node::new(Role::GenericContainer);
+        n.set_class_name(LINE_CLASS);
+        n.set_author_id(span);
+        n
+    };
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), field),
+                (NodeId(10), lbox),
+                (NodeId(11), mk("0:2")),
+                (NodeId(12), mk("2:4")),
+                (NodeId(13), mk("8:10")),
+                (NodeId(14), mk("10:12")),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let fnode = tree.node_by_id(NodeId(1)).unwrap();
+    let (text, _) = long_text(&fnode).unwrap();
+    let state = drawn_state(&fnode, text);
+
+    assert_eq!(page_next_at(text, &state, 0, 2), 4);
+    assert_eq!(page_next_at(text, &state, 4, 2), 10);
+    assert_eq!(page_next_at(text, &state, 10, 2), 12);
+    assert_eq!(page_prev_at(text, &state, 12, 2), 10);
+    assert_eq!(page_prev_at(text, &state, 10, 2), 4);
+    assert_eq!(page_prev_at(text, &state, 4, 2), 0);
 }
