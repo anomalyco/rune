@@ -68,7 +68,7 @@ struct BreakPoint {
 }
 
 #[inline]
-fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
+pub(super) fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
     let mut mask = 0_u128;
     for &b in bytes {
         if !(0x20..0x7f).contains(&b) {
@@ -298,6 +298,39 @@ impl FixedWrapCfg {
         }
         group_buf.clear();
         Some((self.measure_validated_bytes(ascii, bytes, has_tab, pairs), false))
+    }
+
+    /// Like [`Self::measure_or_encode_groups`], returning `(metrics, has_groups, exact)` and, when
+    /// `allow_bounded` is `true`, falling back to [`Self::measure_bounded_line`] (`exact = false`)
+    /// for genuinely wrapping proportional ASCII rows whose wrap breaks are certified exact.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::paragraphs) fn measure_for_keying(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        eligible_known: bool,
+        allow_bounded: bool,
+        pairs: Option<&AsciiPairCache>,
+        group_plan: Option<super::BreakGroupPlan>,
+        group_buf: &mut Vec<u16>,
+        mono_sums: &mut super::MonoCellSums,
+    ) -> Option<(FixedWrapMetrics, bool, bool)> {
+        if let Some((m, has_g)) = self.measure_or_encode_groups(
+            ascii,
+            words,
+            eligible_known,
+            pairs,
+            group_plan,
+            group_buf,
+            mono_sums,
+        ) {
+            return Some((m, has_g, true));
+        }
+        group_buf.clear();
+        allow_bounded
+            .then(|| self.measure_bounded_line(ascii, words, pairs))
+            .flatten()
+            .map(|m| (m, false, false))
     }
 
     /// Measures a pre-validated printable-ASCII (plus `\t` when fixed-pitch) source line `bytes`

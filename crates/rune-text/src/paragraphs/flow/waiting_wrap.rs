@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use super::super::lazy::{FixedWrapCfg, Lazy};
 use super::super::{Affinity, Alignment, Flow, Paragraph, ParagraphLayout, Piece};
@@ -51,6 +52,8 @@ fn for_each_line_inner<R>(
             wl.start_col = vl.start_col;
             wl.line_adv = vl.advance;
             wl.hanging = vl.hanging;
+            wl.src_start = src_doc_start;
+            wl.src_end = src_doc_start + line_bytes.len();
             vis_idx += 1;
             y_f64 += h_f64;
             f(wl, &line_bytes[vl.start..vl.end])
@@ -60,10 +63,85 @@ fn for_each_line_inner<R>(
     ControlFlow::Continue(())
 }
 
+/// Single-entry cache sharing one shaped `!can_shape` source row across its wrapped visual lines
+/// inside a single budgeted selection query without consuming extra budget slots.
+pub(super) type ShapedRowCache = Option<(usize, usize, Option<Rc<[f32]>>)>;
+
+fn shaped_row_advances(
+    lazy: &Lazy,
+    cfg: FixedWrapCfg,
+    wl: WaitingLine,
+    partial: bool,
+    budget: Option<&mut usize>,
+    cache: Option<&mut ShapedRowCache>,
+) -> Option<Rc<[f32]>> {
+    if !cfg.proportional || wl.src_end <= wl.src_start {
+        return None;
+    }
+    let key = (wl.src_start, wl.src_end);
+    if let Some(Some((cs, ce, advs))) = cache.as_deref()
+        && (*cs, *ce) == key
+    {
+        return advs.clone();
+    }
+    if let Some(rem) = &budget
+        && !partial
+        && **rem <= 1
+    {
+        return None;
+    }
+    let src = lazy.content.slice(wl.src_start..wl.src_end);
+    let res = lazy
+        .ascii
+        .shaped_ltr_advances(src.as_bytes(), budget)
+        .map(|(a, _)| a);
+    if let Some(slot) = cache {
+        *slot = Some((key.0, key.1, res.clone()));
+    }
+    res
+}
+
+fn shaped_visual_metrics(
+    advs: &[f32],
+    line_bytes: &[u8],
+    soft_wrap_end: bool,
+    avail: f32,
+) -> (f32, f32) {
+    let mut line_adv = 0.0_f32;
+    for &a in advs {
+        line_adv += a;
+    }
+    let mut ws_start = line_bytes.len();
+    while ws_start > 0 && line_bytes[ws_start - 1] == b' ' {
+        ws_start -= 1;
+    }
+    if ws_start >= line_bytes.len() {
+        return (line_adv, 0.0);
+    }
+    let mut raw_hang = 0.0_f32;
+    let mut j = line_bytes.len();
+    while j > ws_start {
+        j -= 1;
+        raw_hang += advs[j];
+    }
+    let hanging = if soft_wrap_end {
+        raw_hang
+    } else {
+        raw_hang - (raw_hang - raw_hang.min(line_adv - avail).max(0.0))
+    };
+    (line_adv, hanging)
+}
+
 #[inline]
-fn line_x_offset(pl: &ParagraphLayout, p: &Piece<'_>, cfg: FixedWrapCfg, wl: WaitingLine) -> f32 {
+fn line_x_offset_with(
+    pl: &ParagraphLayout,
+    p: &Piece<'_>,
+    cfg: FixedWrapCfg,
+    line_adv: f32,
+    hanging: f32,
+) -> f32 {
     let line_width = (cfg.max_width - p.pad[0] - p.pad[1]).max(0.0);
-    let free_space = line_width - wl.line_adv + wl.hanging;
+    let free_space = line_width - line_adv + hanging;
     let offset = if free_space <= 0.0 {
         0.0
     } else {
@@ -74,6 +152,11 @@ fn line_x_offset(pl: &ParagraphLayout, p: &Piece<'_>, cfg: FixedWrapCfg, wl: Wai
         }
     };
     p.x + p.pad[0] + offset
+}
+
+#[inline]
+fn line_x_offset(pl: &ParagraphLayout, p: &Piece<'_>, cfg: FixedWrapCfg, wl: WaitingLine) -> f32 {
+    line_x_offset_with(pl, p, cfg, wl.line_adv, wl.hanging)
 }
 
 pub(super) fn line_at(
@@ -144,15 +227,29 @@ pub(super) fn line_x_at(
 ) -> Option<f32> {
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
-    let x0 = line_x_offset(pl, p, cfg, wl);
     let line_len = wl.end.saturating_sub(wl.start);
     let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
     let bytes = slice.as_bytes();
-    let rel = at.clamp(wl.start, wl.end) - wl.start;
-    let mut cx = x0;
+    let n = line_len.min(bytes.len());
+    let rel = (at.clamp(wl.start, wl.end) - wl.start).min(n);
+    let (rs, re) = (
+        wl.start.saturating_sub(wl.src_start),
+        wl.end.saturating_sub(wl.src_start),
+    );
+    if let Some(row) = shaped_row_advances(lazy, cfg, wl, true, None, None)
+        && let Some(advs) = row.get(rs..re).filter(|s| s.len() == n)
+    {
+        let (la, hg) = shaped_visual_metrics(advs, &bytes[..n], wl.soft_wrap_end, cfg.max_width);
+        let mut cx = line_x_offset_with(pl, p, cfg, la, hg);
+        for &a in &advs[..rel] {
+            cx += a;
+        }
+        return Some(cx);
+    }
+    let mut cx = line_x_offset(pl, p, cfg, wl);
     let mut col = wl.start_col;
-    for i in 0..rel.min(line_len).min(bytes.len()) {
+    for i in 0..rel {
         cx += cfg.byte_advance(&lazy.ascii, bytes[i], bytes.get(i + 1).copied(), &mut col);
     }
     Some(cx)
@@ -166,12 +263,37 @@ pub(super) fn hit_on_line(
 ) -> Option<(usize, Affinity, Option<usize>)> {
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
-    let x0 = line_x_offset(pl, p, cfg, wl);
     let line_len = wl.end.saturating_sub(wl.start);
     let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
     let bytes = slice.as_bytes();
     let n = line_len.min(bytes.len());
+    let (rs, re) = (
+        wl.start.saturating_sub(wl.src_start),
+        wl.end.saturating_sub(wl.src_start),
+    );
+    if let Some(row) = shaped_row_advances(lazy, cfg, wl, true, None, None)
+        && let Some(advs) = row.get(rs..re).filter(|s| s.len() == n)
+    {
+        let (la, hg) = shaped_visual_metrics(advs, &bytes[..n], wl.soft_wrap_end, cfg.max_width);
+        let x0 = line_x_offset_with(pl, p, cfg, la, hg);
+        if n == 0 || x <= x0 {
+            return Some((wl.start, Affinity::Downstream, None));
+        }
+        let mut cx = x0;
+        for (i, &adv) in advs.iter().enumerate() {
+            if x <= cx + adv {
+                return Some(if x - cx <= adv * 0.5 {
+                    (wl.start + i, Affinity::Downstream, None)
+                } else {
+                    (wl.start + i + 1, Affinity::Upstream, Some(wl.start + i))
+                });
+            }
+            cx += adv;
+        }
+        return Some((wl.end, Affinity::Upstream, wl.end.checked_sub(1)));
+    }
+    let x0 = line_x_offset(pl, p, cfg, wl);
     if n == 0 || x <= x0 {
         return Some((wl.start, Affinity::Downstream, None));
     }
@@ -204,6 +326,7 @@ pub(super) fn for_each_line(
     }) {}
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn range_x(
     pl: &ParagraphLayout,
     p: &Piece<'_>,
@@ -211,15 +334,43 @@ pub(super) fn range_x(
     sa: usize,
     sb: usize,
     line_bytes: &[u8],
-) -> Option<(f32, f32, f32)> {
+    budget: &mut usize,
+    cache: &mut ShapedRowCache,
+) -> Option<(f32, f32, f32, f32)> {
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
-    let x0 = line_x_offset(pl, p, cfg, wl);
     let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
     let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
+    let partial = (ra > 0 || rb < line_bytes.len()) && ra < rb;
+    let (rs, re) = (
+        wl.start.saturating_sub(wl.src_start),
+        wl.end.saturating_sub(wl.src_start),
+    );
+    if let Some(row) = shaped_row_advances(lazy, cfg, wl, partial, Some(budget), Some(cache))
+        && let Some(advs) = row.get(rs..re).filter(|s| s.len() == line_bytes.len())
+    {
+        let (la, hg) = shaped_visual_metrics(advs, line_bytes, wl.soft_wrap_end, cfg.max_width);
+        let x0 = line_x_offset_with(pl, p, cfg, la, hg);
+        if ra == 0 && rb == line_bytes.len() {
+            return Some((x0, la, x0, (f64::from(x0) + f64::from(la)) as f32));
+        }
+        let mut cx = f64::from(x0);
+        let mut xa = cx;
+        for (i, &adv) in advs[..rb].iter().enumerate() {
+            if i == ra {
+                xa = cx;
+            }
+            cx += f64::from(adv);
+        }
+        if ra == rb {
+            xa = cx;
+        }
+        return Some((x0, la, xa as f32, cx as f32));
+    }
+    let x0 = line_x_offset(pl, p, cfg, wl);
     // Match `layout::cursor::selection::range_boxes_unclamped` (full-line `f32` advance vs `f64` cluster sum).
     if ra == 0 && rb == line_bytes.len() {
-        return Some((x0, x0, (f64::from(x0) + f64::from(wl.line_adv)) as f32));
+        return Some((x0, wl.line_adv, x0, (f64::from(x0) + f64::from(wl.line_adv)) as f32));
     }
     let after = if wl.soft_wrap_end && rb > 0 && rb == line_bytes.len() && wl.end < lazy.content.len() {
         lazy.content.slice(wl.end..wl.end + 1).as_bytes().first().copied()
@@ -239,7 +390,7 @@ pub(super) fn range_x(
     if ra == rb {
         xa = cx;
     }
-    Some((x0, xa as f32, cx as f32))
+    Some((x0, wl.line_adv, xa as f32, cx as f32))
 }
 
 impl ParagraphLayout {
@@ -258,8 +409,23 @@ impl ParagraphLayout {
         }
         let Some(lazy) = self.lazy.as_deref() else { return false };
         let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align) else { return false };
-        if let ControlFlow::Break(()) = for_each_line_inner(self, p, lazy, cfg, |wl, _| {
-            if f(wl.start, wl.end, [line_x_offset(self, p, cfg, wl), wl.y], wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
+        let needs_align = !matches!(self.align, Alignment::Left | Alignment::Start | Alignment::Justify);
+        let mut cache = None;
+        if let ControlFlow::Break(()) = for_each_line_inner(self, p, lazy, cfg, |wl, vis| {
+            let (rs, re) = (
+        wl.start.saturating_sub(wl.src_start),
+        wl.end.saturating_sub(wl.src_start),
+    );
+            let x = if needs_align
+                && let Some(row) = shaped_row_advances(lazy, cfg, wl, true, None, Some(&mut cache))
+                && let Some(advs) = row.get(rs..re).filter(|s| s.len() == vis.len())
+            {
+                let (la, hg) = shaped_visual_metrics(advs, vis, wl.soft_wrap_end, cfg.max_width);
+                line_x_offset_with(self, p, cfg, la, hg)
+            } else {
+                line_x_offset(self, p, cfg, wl)
+            };
+            if f(wl.start, wl.end, [x, wl.y], wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())

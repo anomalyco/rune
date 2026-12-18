@@ -813,3 +813,117 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
         "wrap-anywhere-negative",
     );
 }
+
+#[test]
+fn pasted_wrapping_arrow_code_lines_defer_and_match_shaped_geometry() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0_f32;
+    let arrow = "x -> y words words more plain words here and";
+    let code = "fn example(x: u32) -> u32 { let y = x * 2 + 1; y } // pasted code line";
+    let (arrow_doc, arrow_ranges) = build_doc_sep(300, "\n", |_| arrow.to_owned());
+    let (code_doc, code_ranges) = build_doc_sep(300, "\n", |_| code.to_owned());
+
+    // 1. Pasting 300 wrapping contextual-rule lines at certified widths (away from wrap-point
+    //    straddling) defers interior rows with exact line counts, exact heights, and no fill drift.
+    for (label, doc, ranges, mw) in [
+        ("arrow-360", &arrow_doc, &arrow_ranges, 360.0_f32),
+        ("code-760", &code_doc, &code_ranges, 760.0_f32),
+    ] {
+        let mut ts = local_text_system();
+        let prev = ts.layout_text(&editor_input("x\ny", &[], style), true, scale, Some(mw), Alignment::Start, None);
+        let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(doc, &[], style), true, scale, Some(mw), Alignment::Start, Some(&prev)) else {
+            panic!("{label}: expected ParagraphLayout");
+        };
+        let shaped = pl.paragraphs.iter().filter(|p| p.is_shaped()).count();
+        assert!(pl.waiting(), "{label}: must remain waiting after paste");
+        assert!(shaped <= EAGER_START + EAGER_END + 2, "{label}: expected <= 30 shaped, got {shaped}");
+        let mid = ranges[150].0;
+        assert!(!pl.piece_at(mid).shaped, "{label}: interior row must be deferred");
+        let drained = drain_isolated(&pl);
+        assert_eq!(drained.paragraphs.len(), 300);
+        assert!(!drained.waiting());
+        assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{label}: exact visual lines");
+        assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{label}: exact height");
+        let mut fill_pl = Rc::clone(&pl);
+        let mut fill_ts = local_text_system();
+        assert_ne!(
+            fill_ts.fill_paragraphs_in_place(&mut fill_pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY),
+            Some(true),
+            "{label}: certified wrap height must not move on fill"
+        );
+    }
+
+    // 2. Ambiguous widths where contextual bounds straddle a wrap point (331 px: 3 vs 2 lines;
+    //    400 px: `plain` shifts from line 2 to line 1) must stay eager with exact vertical metrics.
+    for (label, doc, ranges, mw) in [
+        ("arrow-331", &arrow_doc, &arrow_ranges, 331.0_f32),
+        ("arrow-400", &arrow_doc, &arrow_ranges, 400.0_f32),
+    ] {
+        let mut ts = local_text_system();
+        let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(doc, &[], style), true, scale, Some(mw), Alignment::Start, None) else {
+            panic!("{label}: expected ParagraphLayout");
+        };
+        assert!(pl.piece_at(ranges[150].0).shaped, "{label}: ambiguous wrap width must shape eagerly");
+        let cold = cold_drained(doc, &[], style, scale, Some(mw));
+        assert_eq!(pl.total_visual_lines(), cold.total_visual_lines(), "{label}: visual lines");
+        assert_eq!(pl.height.to_bits(), cold.height.to_bits(), "{label}: height");
+    }
+
+    // 3. Deferred-vs-shaped geometry parity (visual_line, caret, hit-test, range_boxes,
+    //    inline_range_boxes) across Start, Center, and Right alignments, plus local prepare_*.
+    let (ms, me) = arrow_ranges[150];
+    for align in [Alignment::Start, Alignment::Center, Alignment::Right] {
+        let mut ts = local_text_system();
+        let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(&arrow_doc, &[], style), true, scale, Some(360.0), align, None) else {
+            panic!("{align:?}: expected ParagraphLayout");
+        };
+        assert!(pl.waiting() && !pl.piece_at(ms).shaped, "{align:?}: row 150 must be deferred");
+        let drained = drain_isolated(&pl);
+        assert_eq!(pl.total_visual_lines(), drained.total_visual_lines(), "{align:?}: lines");
+        assert_eq!(pl.height.to_bits(), drained.height.to_bits(), "{align:?}: height");
+        let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+        for at in ms..=me {
+            for side in [crate::Affinity::Upstream, crate::Affinity::Downstream] {
+                assert_eq!(wf.visual_line(at, side), df.visual_line(at, side), "{align:?} at={at} {side:?}");
+                let (wc, dc) = (wf.caret(at, side, 2.0), df.caret(at, side, 2.0));
+                assert!((wc.x0 - dc.x0).abs() <= 1e-4, "{align:?} at={at} {side:?}: caret {} vs {}", wc.x0, dc.x0);
+                assert_eq!(wc.y0.to_bits(), dc.y0.to_bits(), "{align:?} at={at} {side:?}: caret y0");
+            }
+        }
+        let (y0, y1) = wf.line_bounds(ms, crate::Affinity::Downstream);
+        let ym = 0.5 * (y0 + y1);
+        for step in 0..=180 {
+            let x = step as f32 * 2.0;
+            let (wh, dh) = (wf.hit(x, ym), df.hit(x, ym));
+            assert_eq!((wh.index, wh.side), (dh.index, dh.side), "{align:?} hit mismatch at x={x}");
+        }
+        for (a, b) in [(ms, me), (ms + 1, ms + 12), (ms + 2, me - 3), (ms, me + 1)] {
+            let (wb, db) = (wf.range_boxes(a, b, false), df.range_boxes(a, b, false));
+            assert_eq!(wb.len(), db.len(), "{align:?} range {a}..{b} len");
+            for (w, d) in wb.iter().zip(&db) {
+                assert!((w.0.x0 - d.0.x0).abs() <= 1e-4 && (w.0.x1 - d.0.x1).abs() <= 1e-4, "{align:?} range {a}..{b}: {:?} vs {:?}", w.0, d.0);
+                assert_eq!((w.0.y0.to_bits(), w.0.y1.to_bits()), (d.0.y0.to_bits(), d.0.y1.to_bits()));
+            }
+        }
+        let (wi, di) = (wf.inline_range_boxes(ms + 1, me - 2), df.inline_range_boxes(ms + 1, me - 2));
+        assert_eq!(wi.len(), di.len(), "{align:?} inline len");
+        for (w, d) in wi.iter().zip(&di) {
+            assert!((w.x0 - d.x0).abs() <= 1e-4 && (w.x1 - d.x1).abs() <= 1e-4, "{align:?} inline: {w:?} vs {d:?}");
+        }
+    }
+
+    let at = ms + 4;
+    let mut ts_b = local_text_system();
+    let TextLayout::Paragraphs(mut pl_b) = ts_b.layout_text(&editor_input(&arrow_doc, &[], style), true, scale, Some(360.0), Alignment::Start, None) else {
+        panic!("expected ParagraphLayout");
+    };
+    ts_b.prepare_byte(&mut pl_b, at);
+    assert!(pl_b.piece_at(at).shaped && pl_b.waiting() && !pl_b.piece_at(arrow_ranges[50].0).shaped && !pl_b.piece_at(arrow_ranges[250].0).shaped);
+
+    let mut ts_h = local_text_system();
+    let TextLayout::Paragraphs(mut pl_h) = ts_h.layout_text(&editor_input(&arrow_doc, &[], style), true, scale, Some(360.0), Alignment::Start, None) else {
+        panic!("expected ParagraphLayout");
+    };
+    ts_h.prepare_highlights(&mut pl_h, &[crate::TextHighlight::new(at..at + 2, rune_core::color::Color::WHITE)]);
+    assert!(pl_h.piece_at(at).shaped && pl_h.waiting() && !pl_h.piece_at(arrow_ranges[50].0).shaped && !pl_h.piece_at(arrow_ranges[250].0).shaped);
+}

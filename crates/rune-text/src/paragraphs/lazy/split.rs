@@ -117,7 +117,10 @@ fn split_fixed_wrap_run(
             at += raw_len + 1;
             let (widths, vlines, wrapped) = if let Some((_, w)) = lazy.ascii.one_line(words, Some(cfg.max_width), 0.0, false) {
                 ([w, w], 1u32, false)
-            } else if let Some(m) = cfg.measure_line(&lazy.ascii, words, true) {
+            } else if let Some(m) = cfg
+                .measure_line(&lazy.ascii, words, true)
+                .or_else(|| cfg.measure_bounded_line(&lazy.ascii, words, None))
+            {
                 (m.widths, m.lines, true)
             } else {
                 ([0.0, 0.0], 1u32, false)

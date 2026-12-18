@@ -12,6 +12,7 @@ mod content;
 mod evict;
 mod fallback;
 mod fixed_wrap;
+mod fixed_wrap_bounds;
 mod split;
 mod wrap_cache;
 #[cfg(test)]
@@ -217,23 +218,23 @@ impl TextSystem {
     pub fn prepare_highlights(&mut self, laid: &mut Rc<ParagraphLayout>, marks: &[crate::TextHighlight]) {
         for m in marks {
             let Some(lazy) = &laid.lazy else { break };
-            let rows = if m.is_caret() {
-                let at = (m.start as usize).min(lazy.content.len());
+            let len = lazy.content.len();
+            let (rows, caret_at) = if m.is_caret() {
+                let at = (m.start as usize).min(len);
                 let p = laid.piece_at(at);
                 if p.shaped { continue; }
                 let y = Self::waiting_row_center(laid, &p, at);
-                (y, y)
+                ((y, y), Some(at))
             } else {
-                let end = (m.end as usize).min(lazy.content.len());
-                let start = m.start as usize;
+                let (start, end) = (m.start as usize, (m.end as usize).min(len));
                 if start >= end { continue; }
                 let mut waiting = laid.paragraph_window(start, end).filter(|p| !p.shaped);
                 let Some(first) = waiting.next() else { continue };
                 let last = waiting.last().unwrap_or(first);
-                (Self::waiting_row_center(laid, &first, start), Self::waiting_row_center(laid, &last, end - 1))
+                ((Self::waiting_row_center(laid, &first, start), Self::waiting_row_center(laid, &last, end - 1)), None)
             };
-            if let Some(moved) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0)
-                && moved
+            if let Some(true) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0)
+                && caret_at.map_or_else(|| laid.paragraph_window(m.start as usize, (m.end as usize).min(len)).any(|p| !p.shaped), |at| !laid.piece_at(at).shaped)
             {
                 let _ = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, f32::INFINITY);
             }
@@ -247,14 +248,10 @@ impl TextSystem {
         let Some(lazy) = laid.lazy.as_deref() else { return };
         let at = byte.min(lazy.content.len());
         let p = laid.piece_at(at);
-        if p.shaped {
-            return;
-        }
+        if p.shaped { return; }
         let y = Self::waiting_row_center(laid, &p, at);
         let rows = (y, y);
-        if let Some(moved) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0)
-            && moved
-        {
+        if let Some(true) = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, 0.0) && !laid.piece_at(at).shaped {
             let _ = self.fill_paragraphs_in_place(laid, std::time::Duration::MAX, rows, f32::INFINITY);
         }
     }

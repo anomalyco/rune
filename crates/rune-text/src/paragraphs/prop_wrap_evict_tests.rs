@@ -258,7 +258,9 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
         }
     }
 
-    // Fail-closed gates: `!can_shape`, `\t`, `> 2,048 B`, negative tracking, and `Justify`.
+    // Fail-closed gates: bounded wrapping `!can_shape` rows with certified exact wrap breaks defer
+    // (while `can_defer_printable` still rejects them), whereas `\t`, `> 2,048 B`, negative
+    // tracking, and `Justify` stay eager.
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let over_cap = "AV ".repeat((lazy::PROP_WRAP_MAX_BYTES / 3) + 8);
     assert!(over_cap.len() > lazy::PROP_WRAP_MAX_BYTES);
@@ -270,10 +272,24 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
         _ => over_cap.clone(),
     });
     let mut ts_gate = local_text_system();
+    let gate_ascii = ts_gate.ascii_line_with(style, 1.0, false, &[]).expect("gate ascii");
+    let gate_fw = lazy::FixedWrapCfg::from_ascii(&gate_ascii, style.family, 1.0, Some(180.0), NonZeroU8::new(4).unwrap(), false).expect("gate fw");
     let pl_gate = unwrap_pl(ts_gate.layout_text(&editor_input(&gate_doc, style, false), true, 1.0, Some(180.0), Alignment::Start, None));
-    assert!(!pl_gate.waiting(), "ineligible wrapped proportional rows must stay eager");
-    assert!(pl_gate.paragraphs.iter().all(|p| p.is_shaped()));
-    assert_eq!(pl_gate.paragraphs.len(), gate_ranges.len());
+    assert!(pl_gate.waiting(), "bounded wrapping !can_shape rows must defer on edit");
+    let gate_flow = TextFlow::Paragraphs(&pl_gate);
+    for (i, &(s, e)) in gate_ranges.iter().enumerate() {
+        let row_bytes = gate_doc[s..e].as_bytes();
+        assert!(!gate_fw.can_defer_printable(&gate_ascii, row_bytes), "exact gate must still reject row {i}");
+        if i % 5 >= 3 {
+            assert!(gate_flow.piece_at(s).shaped, "tab/over-cap row {i} must stay eager");
+        } else if i >= EAGER_START && i + EAGER_END < gate_ranges.len() {
+            assert!(!gate_flow.piece_at(s).shaped, "interior wrapping !can_shape row {i} must defer");
+        }
+    }
+    let drained_gate = drain_clone(&pl_gate);
+    assert_eq!(drained_gate.paragraphs.len(), gate_ranges.len());
+    assert_eq!(pl_gate.total_visual_lines(), drained_gate.total_visual_lines(), "certified wrap lines must match drained");
+    assert_eq!(pl_gate.height.to_bits(), drained_gate.height.to_bits(), "certified wrap height must match drained");
 
     let (clean_doc, _) = make_clean_prop_doc(70, "\n");
     let neg_style = TextStyle::new(14.0, 400.0).lh(20.0).tracking(-3.5);

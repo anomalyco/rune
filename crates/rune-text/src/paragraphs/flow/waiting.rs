@@ -21,6 +21,8 @@ pub(in crate::paragraphs) struct WaitingLine {
     pub start_col: u32,
     pub line_adv: f32,
     pub hanging: f32,
+    pub src_start: usize,
+    pub src_end: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +108,7 @@ pub(super) fn make_waiting_line(
     } else {
         (y, y + height, y, y + height)
     };
-    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0 }
+    WaitingLine { line, start, end, y, height, box_top, box_bottom, caret_top, caret_bottom, soft_wrap_end: false, start_col: 0, line_adv: 0.0, hanging: 0.0, src_start: start, src_end: end }
 }
 
 /// Resolves the waiting line holding document byte `at` (with `side` affinity) inside unshaped piece `p`.
@@ -687,7 +689,7 @@ pub(super) fn push_range_boxes(
     let ascii = &lazy.ascii;
     let base_line = pl.paragraph_line_offset(p.index);
     let n = (pl.paragraphs[p.index].lines as usize).max(1);
-    let rtl = p.flow == Flow::Rtl;
+    let (rtl, mut shaped_row) = (p.flow == Flow::Rtl, None);
     let has_following_para = p.index + 1 < pl.paragraphs.len();
     for_each_waiting_line(pl, p, |wl, line_bytes| {
         if wl.start >= b {
@@ -727,8 +729,8 @@ pub(super) fn push_range_boxes(
             return;
         }
         let (bx0, mut bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((x0, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes) else { return };
-            if sa < sb { (xa, xb) } else { trailing_newline_x(x0, wl.line_adv, pl.newline) }
+            let Some((x0, la, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa.min(sb), sb, line_bytes, shape_budget, &mut shaped_row) else { return };
+            if sa < sb { (xa, xb) } else { trailing_newline_x(x0, la, pl.newline) }
         } else {
             ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb.saturating_sub(wl.start), shape_budget)
         };
@@ -759,7 +761,7 @@ pub(super) fn push_inline_boxes(
     }
     let Some(lazy) = pl.lazy.as_deref() else { return };
     let ascii = &lazy.ascii;
-    let rtl = p.flow == Flow::Rtl;
+    let (rtl, mut shaped_row) = (p.flow == Flow::Rtl, None);
     for_each_waiting_line(pl, p, |wl, line_bytes| {
         if wl.start >= b {
             return;
@@ -782,7 +784,7 @@ pub(super) fn push_inline_boxes(
             return;
         }
         let (bx0, bx1) = if pl.paragraphs[p.index].is_fixed_wrap() {
-            let Some((_, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes) else { return };
+            let Some((_, _, xa, xb)) = super::waiting_wrap::range_x(pl, p, wl, sa, sb, line_bytes, shape_budget, &mut shaped_row) else { return };
             (xa, xb)
         } else {
             ltr_span_x(pl, p, ascii, line_bytes, sa - wl.start, sb - wl.start, shape_budget)

@@ -282,10 +282,10 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g)) = fw.measure_or_encode_groups(r.ascii, words, tab_ok == Some(true), active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), r.edit, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
-                if let Some(ws) = wrap_stage.as_deref_mut() {
+                if exact && let Some(ws) = wrap_stage.as_deref_mut() {
                     if has_g { ws.push_row_with_groups(a, words.len(), m, letter(), words.len() < raw_len, &group_buf); }
                     else { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 }
