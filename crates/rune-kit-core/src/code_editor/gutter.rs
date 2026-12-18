@@ -512,9 +512,8 @@ pub(super) fn build_gutter(
             gutter = gutter.child(btn);
         }
     }
-    let fold_markers = std::mem::take(&mut plan.fold_markers);
-    if !fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &fold_markers, style, pad_y, on_fold_toggle, fold_labels, interactive, disabled) {
+    if !plan.fold_markers.is_empty() {
+        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, fold_labels, interactive, disabled) {
             gutter = gutter.child(btn);
         }
     }

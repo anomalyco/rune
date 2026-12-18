@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use rune::TextStyle;
+use rune_core::FxHashMap;
 
 use super::tokens::{self, Kind, Magnitude};
 use super::wheel::{self, Cascade};
@@ -319,7 +320,7 @@ impl Store {
             .filter(|(k, _)| k.as_str() != keep_key)
             .map(|(k, m)| (m.used, k.clone()))
             .collect();
-        order.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a < b);
         // Down to three quarters, so the sort isn't paid on every new label.
         let (labels, bytes) = (MAX_LABELS * 3 / 4, MAX_BYTES * 3 / 4);
         for (_, k) in order {
@@ -412,7 +413,7 @@ fn change(previous: &Memory, next: &mut Memory, text: &str, font: TextStyle, o: 
     let mut toks = split.tokens;
     // Literal graphemes keep the ids they had in the same segment; a new one that takes a
     // removed one's place crossfades in for it.
-    let mut paired: HashMap<usize, u64> = HashMap::new();
+    let mut paired: FxHashMap<usize, u64> = FxHashMap::default();
     let mut literals = Vec::with_capacity(split.segments.len());
     let lit_total: usize = split.segments.iter().map(Vec::len).sum();
     let mut lit_index: Vec<usize> = Vec::with_capacity(lit_total);
