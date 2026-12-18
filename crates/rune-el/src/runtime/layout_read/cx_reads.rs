@@ -59,7 +59,8 @@ impl<S> Cx<S> {
         self.core.layout_size(key)
     }
 
-    /// [`Self::layout`] where the window shows the element now, after its viewports' scrolling.
+    /// [`Self::layout`] where the window shows the element now, after its viewports' scrolling
+    /// and any sticky positioning on the element or its ancestors.
     /// A view that reads it re-runs the next frame a scroll moves the element past half a
     /// point, so every frame of a scroll: read it only for what has to follow the scroll, and
     /// prefer [`Self::window_layout_with`] for a value that changes less often.
@@ -102,7 +103,7 @@ impl<S> Cx<S> {
     }
 
     /// [`Self::window_layout`] for the first element keyed `key` inside the element keyed
-    /// `scope`, after its viewports' scrolling.
+    /// `scope`, after its viewports' scrolling and sticky positioning.
     #[track_caller]
     #[inline(always)]
     pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {

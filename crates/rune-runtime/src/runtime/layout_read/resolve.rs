@@ -30,19 +30,32 @@ impl types::TreeState {
 }
 
 impl RuntimeCore {
-    /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling.
+    /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling
+    /// and any sticky shift on `i` or its ancestors.
     #[doc(hidden)] pub fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
         self.placed(nodes, i, true)
     }
 
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
-    /// scrolled to its origin, which only a commit moves.
+    /// scrolled to its origin and no sticky shift applied, which only a commit moves.
     #[doc(hidden)] pub fn placed(&self, nodes: &[Node], i: usize, scrolled: bool) -> [f32; 4] {
         let unscrolled;
         let scrolls = if scrolled { &self.scroll.scrolls } else { unscrolled = HashMap::default(); &unscrolled };
         let t = nodes[i].target;
         let [mut sx, mut sy] = if scrolled {
-            scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i)
+            let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, &self.commit.virtuals, i);
+            if self.tree.has_sticky || !std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
+                let [st_dx, st_dy] = sticky::target_shift(
+                    nodes,
+                    &self.tree.tables,
+                    scrolls,
+                    &self.commit.virtuals,
+                    i,
+                );
+                dx += f64::from(st_dx);
+                dy += f64::from(st_dy);
+            }
+            [dx, dy]
         } else {
             [0.0, virtual_layout_origin_between_in(nodes, &self.commit.virtuals, i, None)]
         };
