@@ -304,6 +304,9 @@ pub(crate) struct Control {
     /// Preload was requested on a video clip before live playback was enabled.
     #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test)), allow(dead_code))]
     pub(crate) preloaded: bool,
+    /// Set on web when `HTMLMediaElement.play()` rejects with `NotAllowedError`; cleared on
+    /// `play`, `pause`, `seek`/`seek_fast`, or terminal failure. Always `false` off web.
+    pub(crate) autoplay_blocked: bool,
     /// A seek or frame step not yet carried out, by a player, a poster, a decoder or the headless
     /// clock.
     pub(super) pending: Option<Pending>,
@@ -345,6 +348,7 @@ impl Default for Control {
             output_device: None,
             output_generation: 0,
             preloaded: false,
+            autoplay_blocked: false,
             pending: None,
             time: 0.0,
             presented: None,

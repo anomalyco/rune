@@ -285,12 +285,81 @@ fn classify_and_apply_play_errors() {
     // AbortError leaves playback untouched.
     assert!(!apply_play_error(&mut c, PlayErrorAction::Ignore));
     assert_eq!(c.state(), PlayerState::Playing);
-    // NotAllowedError cleanly pauses so a later user gesture can retry.
+    // NotAllowedError cleanly pauses so a later user gesture can retry, sets autoplay_blocked,
+    // and bumps generation so wakers fire.
+    let gen_before = c.generation;
     assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
     assert_eq!(c.state(), PlayerState::Ready);
-    // NotSupportedError transitions to Failed.
+    assert!(c.autoplay_blocked);
+    assert_eq!(c.generation, gen_before + 1);
+    // Repeated NotAllowedError while already paused is a no-op.
+    assert!(!apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert_eq!(c.generation, gen_before + 1);
+    // NotSupportedError transitions to Failed and clears autoplay_blocked.
     assert!(apply_play_error(&mut c, PlayErrorAction::Fail("unsupported".into())));
     assert_eq!(c.state(), PlayerState::Failed("unsupported".into()));
+    assert!(!c.autoplay_blocked);
+}
+
+#[test]
+fn audio_cross_origin_kind_support_and_autoplay_blocked_clear_on_controls() {
+    assert_eq!(element_cross_origin(Kind::Video), Some("anonymous"));
+    assert_eq!(element_cross_origin(Kind::Audio), None);
+
+    assert!(check_kind_supported(Kind::Audio, false).is_ok());
+    assert!(check_kind_supported(Kind::Audio, true).is_ok());
+    assert!(check_kind_supported(Kind::Video, true).is_ok());
+    let err = check_kind_supported(Kind::Video, false).unwrap_err();
+    assert!(
+        err.contains("web-video") && err.contains("web-audio"),
+        "{err}"
+    );
+
+    let trigger_block = |c: &mut Control| {
+        step(c, Event::Play);
+        assert!(apply_play_error(c, PlayErrorAction::Pause));
+        assert!(c.autoplay_blocked);
+        assert_eq!(c.state(), PlayerState::Ready);
+    };
+
+    let mut c = Control {
+        kind: Kind::Audio,
+        muted: false,
+        ..Control::default()
+    };
+    c.open(Ok(Meta {
+        duration: 10.0,
+        size: None,
+        frame: None,
+        sound: true,
+    }));
+
+    // play() clears autoplay_blocked and bumps generation.
+    trigger_block(&mut c);
+    let g = c.generation;
+    step(&mut c, Event::Play);
+    assert!(!c.autoplay_blocked);
+    assert_eq!(c.generation, g + 1);
+    assert_eq!(c.state(), PlayerState::Playing);
+
+    // pause() clears autoplay_blocked even while already paused, and a second pause does not bump.
+    assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert!(c.autoplay_blocked);
+    let g = c.generation;
+    step(&mut c, Event::Pause);
+    assert!(!c.autoplay_blocked);
+    assert_eq!(c.generation, g + 1);
+    step(&mut c, Event::Pause);
+    assert_eq!(c.generation, g + 1);
+
+    // seek() and seek_fast() clear autoplay_blocked.
+    for exact in [true, false] {
+        trigger_block(&mut c);
+        let g = c.generation;
+        step(&mut c, Event::Seek { to: 2.0, exact });
+        assert!(!c.autoplay_blocked);
+        assert_eq!(c.generation, g + 1);
+    }
 }
 
 #[test]
@@ -783,6 +852,7 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     assert!(!player.pip_native_captions());
     player.set_pip_native_captions(true);
     assert!(!player.pip_native_captions());
+    assert!(!player.autoplay_blocked());
 }
 
 #[test]

@@ -290,6 +290,23 @@ impl Player {
     pub fn is_playing(&self) -> bool {
         lock(&self.shared.ctl).playing()
     }
+    /// Whether the browser rejected the most recent [`play`](Self::play) attempt due to autoplay
+    /// policy (`NotAllowedError`).
+    ///
+    /// On web, playback pauses back into [`PlayerState::Ready`] (keeping the media element alive)
+    /// so a later [`play`](Self::play) inside a user gesture can retry without recreating the
+    /// player. Cleared on [`play`](Self::play), [`pause`](Self::pause), [`seek`](Self::seek),
+    /// [`seek_fast`](Self::seek_fast), or failure. Always `false` off web.
+    pub fn autoplay_blocked(&self) -> bool {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
+        {
+            lock(&self.shared.ctl).autoplay_blocked
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
+        {
+            false
+        }
+    }
     /// Whether a [`seek`](Self::seek), [`seek_fast`](Self::seek_fast) or [`step`](Self::step) is
     /// still waiting for its picture (or position, for audio) to land.
     ///
@@ -401,7 +418,7 @@ impl rune_core::hosted_surface::AsHostedVideo for Player {
 
 impl Player {
 
-    /// On web (`wasm32`, with the `web-video` feature), returns the detached browser
+    /// On web (`wasm32`, with `web-audio` or `web-video`), returns the detached browser
     /// `HTMLVideoElement` (or `HTMLAudioElement` for [`Player::audio`]) backing this clip,
     /// creating it lazily when playback is active and the source is valid.
     ///
@@ -411,7 +428,7 @@ impl Player {
     ///
     /// Returns `None` in headless runs (before a windowed web event loop starts), on failed
     /// clips, or if the browser document is unavailable.
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
     pub fn js_element(&self) -> Option<wasm_bindgen::JsValue> {
         backend::js_element(&self.shared)
     }

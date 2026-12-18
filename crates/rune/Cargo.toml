@@ -220,11 +220,17 @@ woff2 = ["text-full", "rune-text/woff2"]
 # `default-features = false`), those companion crates emit no `wasm-bindgen` JS snippets. No
 # effect on native or WASI targets.
 web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
+# Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
+# elements without enabling `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
+# WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
+# Implied by `web-video`. No effect on native targets.
+web-audio = ["media", "rune-media-av?/web-audio"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
-# example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web media
-# backend are omitted so size-constrained web builds pay zero bytes. No effect on native targets.
-web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]
+# example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web video
+# backend are omitted so size-constrained web builds pay zero bytes (enabling `web-audio` alone
+# keeps `<audio>` playback). No effect on native targets.
+web-video = ["web-audio", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]
 # Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
 # browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG via
 # `rune-image/animated`. On by default and not implied by `png`, `gif`, `webp`, or `web-browser`;
