@@ -16,7 +16,10 @@ use std::any::Any;
 use std::cell::RefCell;
 
 use rune_core::system_prefs::SystemScrollBars;
-#[cfg(feature = "media")]
+#[cfg(all(
+    feature = "media",
+    any(not(target_arch = "wasm32"), feature = "headless", test),
+))]
 use rune_runtime::runtime::host_hooks::MediaHeadlessHooks;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 use rune_runtime::runtime::host_hooks::ShareHostHooks;
@@ -249,20 +252,29 @@ pub(crate) fn ensure_subtree_cpu() -> &'static SubtreeCpuHooks {
     })
 }
 
-#[cfg(feature = "media")]
+#[cfg(all(
+    feature = "media",
+    any(not(target_arch = "wasm32"), feature = "headless", test),
+))]
 fn media_headless_reset() {
     crate::recorder::headless_reset();
     crate::video::headless_reset();
 }
 
-#[cfg(feature = "media")]
+#[cfg(all(
+    feature = "media",
+    any(not(target_arch = "wasm32"), feature = "headless", test),
+))]
 fn media_headless_frame(clock: f64) {
     crate::video::headless_frame(clock);
     // Fake recorders publish this frame's level to bound meters, drawn this frame.
     crate::recorder::headless_frame(clock);
 }
 
-#[cfg(feature = "media")]
+#[cfg(all(
+    feature = "media",
+    any(not(target_arch = "wasm32"), feature = "headless", test),
+))]
 #[cold]
 #[inline(never)]
 pub(crate) fn ensure_media_headless() -> &'static MediaHeadlessHooks {
@@ -313,6 +325,12 @@ pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
     // Publish companion bootstrap pointers before primary app/window bootstraps.
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "desktop-shell",
+        feature = "headless",
+        test,
+    ))]
     crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
     #[cfg(all(
         unix,
@@ -336,11 +354,23 @@ pub(crate) fn register_bootstraps() {
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
     );
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "desktop-shell",
+        feature = "headless",
+        test,
+    ))]
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
     #[cfg(not(target_arch = "wasm32"))]
     crate::app::shell_hooks::register_clipboard_watch_bootstrap(
         crate::clipboard::watch::register_clipboard_watch,
     );
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        feature = "desktop-shell",
+        feature = "headless",
+        test,
+    ))]
     crate::app::shell_hooks::register_native_menu_bootstrap(
         crate::native_menu::register_native_menu,
     );
@@ -397,7 +427,10 @@ pub(crate) fn register_bootstraps() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     host_hooks::register_share_host_bootstrap(ensure_share_host);
     host_hooks::register_subtree_cpu_bootstrap(ensure_subtree_cpu);
-    #[cfg(feature = "media")]
+    #[cfg(all(
+        feature = "media",
+        any(not(target_arch = "wasm32"), feature = "headless", test),
+    ))]
     host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);

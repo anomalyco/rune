@@ -200,7 +200,7 @@ impl WebA11yTreeCoreExt for RuntimeCore {
 trait WebA11yTreeHelpers {
     fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>);
     fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool);
-    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize;
+    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize;
 }
 
 impl WebA11yTreeHelpers for RuntimeCore {
@@ -259,7 +259,8 @@ impl WebA11yTreeHelpers for RuntimeCore {
 
     /// Emits mirror item(s) for node `i` into `sink` and returns the next node index to visit.
     /// Callers must pop closed scopes from `state.open` and `state.scrollers` before calling.
-    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize {
+    #[inline(never)]
+    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize {
         let zoom = state.zoom;
         let parent = state.open.last().map(|&(_, item)| item);
         let n = &self.tree.nodes[i];

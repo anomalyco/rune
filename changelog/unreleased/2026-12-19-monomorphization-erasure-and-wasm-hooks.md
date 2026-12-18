@@ -1,0 +1,1 @@
+- Erased `rune_font::cff::charstring::evaluate` and `rune_runtime_a11y`'s `emit_web_a11y_node` behind single non-generic trait-object bodies, and skipped native-only accessibility, native-menu, session-lock, and headless-media hook registrations in lean `wasm32` builds without `headless`/`devtools`/`desktop-shell` so LTO can dead-strip unused code (Refs #9716, #9713).
