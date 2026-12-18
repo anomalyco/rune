@@ -3,6 +3,7 @@
 //! struct-literal compatible.
 
 use super::{PointerState, PressingGone};
+use crate::runtime::types::NodePath;
 
 impl PointerState {
     #[inline]
@@ -115,7 +116,7 @@ impl PointerState {
     /// Updates the active bounds-tracking observer's `inside` flag and returns `(id, path)` when it changed.
     #[inline]
     #[doc(hidden)]
-    pub fn update_pressing_bounds(&mut self, inside: bool) -> Option<(u64, String)> {
+    pub fn update_pressing_bounds(&mut self, inside: bool) -> Option<(u64, NodePath)> {
         let obs = self.pressing_observer.as_deref()?;
         let (bid, prev) = self.pressing_bounds?;
         if bid != obs.id || prev == inside {
@@ -132,7 +133,7 @@ impl PointerState {
     pub fn take_active_pressing_drag_out(
         &mut self,
         id: u64,
-    ) -> Option<(String, crate::el::WindowFocusFn)> {
+    ) -> Option<(NodePath, crate::el::WindowFocusFn)> {
         if !self.pressing_bounds.is_some_and(|(bid, _)| bid == id) {
             return None;
         }

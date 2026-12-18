@@ -99,13 +99,13 @@ impl RuntimeCore {
     ) -> bool {
         let chain = self.drop_hit_chain(Some(at));
         let next_idx = self.app_drop_target_in_chain(&chain, app.states_ref(), &payload, false);
-        let next_path = next_idx.map(|i| self.tree.nodes[i].path.clone());
+        let next_path = next_idx.map(|i| &self.tree.nodes[i].path);
         let same_target = self
             .pointer
             .app_drag
             .hovered
             .as_ref()
-            .is_some_and(|h| h.id == id && next_path.as_deref() == Some(h.path.as_str()));
+            .is_some_and(|h| h.id == id && next_path == Some(&h.path));
 
         if same_target {
             let Some(ti) = next_idx else { return false };
@@ -133,7 +133,7 @@ impl RuntimeCore {
             .as_ref()
             .and_then(|d| d.on_hover.clone());
         self.pointer.app_drag.hovered = Some(HoveredAppDrop {
-            path: path.to_string(),
+            path,
             id,
             payload: payload.clone(),
             on_hover: on_hover.clone(),
