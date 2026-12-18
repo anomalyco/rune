@@ -136,9 +136,10 @@ fn push_or_merge(rules: &mut Vec<Latin1CondRule>, rule: Latin1CondRule) -> bool 
 
 /// Audits one contextual/chained-contextual `GSUB` rule (with non-empty `seq_lookup_records`).
 ///
-/// Always drains every iterator element so malformed subtables (`FontError` -> `None`) fail closed
-/// and unreachable rules are skipped even when a context slice exceeds [`MAX_COND_BACK`] or
-/// [`MAX_COND_LOOK`].
+/// Returns `Some(CondOutcome::Skip)` immediately when `in0` or any visited slot mask is empty, and
+/// `None` if a visited element yields `FontError`. Past [`MAX_COND_BACK`] or [`MAX_COND_LOOK`], it
+/// keeps scanning remaining non-empty elements rather than dropping early so an unreachable
+/// trailing slot still skips (and a malformed trailing entry still fails closed with `None`).
 fn audit_cond_rule(
     in0: SlotMask,
     back_it: impl Iterator<Item = Result<SlotMask, FontError>>,
@@ -695,6 +696,18 @@ mod tests {
             Some(CondOutcome::Recorded),
         );
         let safe = all_of(" []éàDda");
+        // Isolate the 2-slot backtrack/lookahead rule when testing swapped ` é[` order so the
+        // separate adjacent `é[` rule does not match it.
+        let order_only = Latin1CondRuleSet::from_audited(raw[..1].to_vec(), safe).expect("order");
+        let (oa, ol) = masks_of("é [Dà]");
+        assert!(order_only.matches_row("é [Dà]".as_bytes(), oa, ol));
+        for swapped in [" é[Dà]", "é [àD]"] {
+            let (a, l) = masks_of(swapped);
+            assert!(
+                !order_only.matches_row(swapped.as_bytes(), a, l),
+                "unexpected order match on {swapped:?}"
+            );
+        }
         let set = Latin1CondRuleSet::from_audited(raw, safe).expect("rules");
         for hit in ["é [Dà]", "é[a]", "[a]é"] {
             let (a, l) = masks_of(hit);
@@ -703,7 +716,7 @@ mod tests {
                 "expected match on {hit:?}"
             );
         }
-        for miss in [" é[Dà]", "é [dà]", "é [Da]", "[", "]", "[a]", "é [D"] {
+        for miss in ["éa [Dà]", "é [dà]", "é [Da]", "[", "]", "[a]", "é [D"] {
             let (a, l) = masks_of(miss);
             assert!(
                 !set.matches_row(miss.as_bytes(), a, l),
