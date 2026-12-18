@@ -66,7 +66,10 @@ impl Browser {
         let mut side = match r.draw.fallback_to_cpu(canvas.as_ref(), self.transparent, make_event) {
             CpuFallbackOutcome::Switched { side, clear_last_presented } => {
                 if clear_last_presented { r.last_presented = None; }
-                if let Some(cpu) = r.draw.cpu_mut() { cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent); }
+                if let Some(cpu) = r.draw.cpu_mut() {
+                    cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
+                    cpu.set_wake(&self.proxy);
+                }
                 side
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
