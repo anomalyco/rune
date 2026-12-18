@@ -81,7 +81,7 @@ impl LayersPrepareFxExt for crate::Renderer {
                             && self.try_keep_inline_only_layers(instances, viewport, staging, instances.len()))
                 } else {
                     same_layer_structure
-                        && self.try_keep_inline_only_layers(
+                        && self.try_keep_touched_layers(
                             instances,
                             viewport,
                             staging,

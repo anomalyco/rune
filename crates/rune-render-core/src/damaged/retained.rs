@@ -9,6 +9,7 @@
 
 use super::hazards::RetainedHazards;
 use rune_core::time::Instant;
+#[cfg(test)]
 use std::time::Duration;
 
 mod blit;
@@ -16,49 +17,14 @@ mod policy;
 pub mod purge;
 pub use self::blit::{Blit, Clear, OffsetBlit};
 pub use self::policy::{
-    LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, is_intel_pre_xe_integrated_device_id,
-    is_low_fill_rate_uma,
+    ACTIVE_TRIM_BEHIND_MAX_AGE, ACTIVE_TRIM_CURRENT_MAX_AGE, ACTIVE_TRIM_RELEASE_FRAMES,
+    APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES, APPLE_TBDR_RETAINED_MAX_BYTES,
+    APPLE_TBDR_SMALL_AREA_FRAMES, BEHIND_RELEASE_FRAMES, IS_APPLE_SILICON_TBDR,
+    LOW_FILL_RATE_UMA_GATE_MIN_BYTES, MOBILE_TBDR_RETAINED_MAX_BYTES, RetainedDamagePolicy,
+    UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL, UNFOCUSED_RETAINED_RELEASE_AFTER,
+    USE_TBDR_RETAINED_GATE, is_intel_pre_xe_integrated_device_id, is_low_fill_rate_uma,
 };
 pub use self::purge::{PromoteResult, classify_promotion};
-
-/// Whether this build targets an Apple Silicon TBDR GPU (`aarch64` macOS/iOS, excluding
-/// `x86_64` Intel/AMD Macs).
-pub const IS_APPLE_SILICON_TBDR: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
-
-/// Whether this build enables the Apple Silicon TBDR / `wasm32` retained-damage policy
-/// (`> 8 MiB` bypass and 16-frame `Behind` release).
-pub const USE_TBDR_RETAINED_GATE: bool = cfg!(any(
-    all(target_vendor = "apple", target_arch = "aarch64"),
-    target_arch = "wasm32"
-));
-const _: () = assert!(!IS_APPLE_SILICON_TBDR || USE_TBDR_RETAINED_GATE);
-
-/// Maximum logical byte size (`width * height * bpp`) of the full-window `"last frame"`
-/// partial-damage texture allowed on Apple Silicon TBDR GPUs (`8 MiB`).
-///
-/// Keeps `<= 8 MiB` popups/panels on 2-frame priming while full Retina windows (`> 8 MiB`) draw
-/// whole directly in Apple TBDR tile SRAM with `0 B` retained-damage VRAM.
-pub const APPLE_TBDR_RETAINED_MAX_BYTES: u64 = 8 << 20;
-
-/// Maximum logical byte size allowed on mobile Vulkan/GLES TBDR GPUs (`32 MiB`).
-pub const MOBILE_TBDR_RETAINED_MAX_BYTES: u64 = 32 << 20;
-
-/// Logical byte size floor (`8 MiB`) above which mobile TBDR GPUs gate `"last frame"`
-/// allocation behind [`APPLE_TBDR_SMALL_AREA_FRAMES`] consecutive small-area frames.
-pub const APPLE_TBDR_GATE_MIN_BYTES: u64 = 8 << 20;
-const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES <= APPLE_TBDR_RETAINED_MAX_BYTES);
-const _: () = assert!(APPLE_TBDR_GATE_MIN_BYTES < MOBILE_TBDR_RETAINED_MAX_BYTES);
-
-/// Consecutive small-area (`<= 20%` viewport) armed frames required on Apple Silicon TBDR
-/// viewports above [`APPLE_TBDR_GATE_MIN_BYTES`] before allocating `"last frame"`.
-pub const APPLE_TBDR_SMALL_AREA_FRAMES: u32 = 8;
-const _: () = assert!(APPLE_TBDR_SMALL_AREA_FRAMES >= 2);
-
-/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps a gated
-/// `"last frame"` texture warm on Apple Silicon TBDR / low-fill-rate UMA before releasing it.
-pub const APPLE_TBDR_BEHIND_RELEASE_FRAMES: u32 = 16;
-const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES >= 2);
-const _: () = assert!(APPLE_TBDR_BEHIND_RELEASE_FRAMES <= BEHIND_RELEASE_FRAMES);
 
 /// Tracks the clear-quad `Instance` bytes confirmed resident in `Renderer::clear_quad` via
 /// [`crate::layers_core::descriptor::SlotMeta`] + [`crate::layers_core::descriptor::DescriptorCommit`].
@@ -212,26 +178,6 @@ impl Retained {
     }
 }
 
-/// Consecutive whole/unarmed/failed frames `RetainedState::Behind` keeps the full-window
-/// `"last frame"` texture warm before releasing it and returning to `RetainedState::Cold`
-/// across all target sizes.
-pub const BEHIND_RELEASE_FRAMES: u32 = 16;
-const _: () = assert!(BEHIND_RELEASE_FRAMES >= 2);
-
-/// Drawn frames without a `KeptDraw::Partial` draw before periodic active soft trim
-/// (`Renderer::trim_unused`) releases `RetainedState::Current`/`Behind`.
-pub const ACTIVE_TRIM_RELEASE_FRAMES: u32 = BEHIND_RELEASE_FRAMES;
-const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
-
-/// Maximum monotonic age without a `KeptDraw::Partial` draw before active soft trim releases
-/// `RetainedState::Current` (shortened from `4 s` -> `2 s` to align with idle rest).
-pub const ACTIVE_TRIM_CURRENT_MAX_AGE: Duration = Duration::from_secs(2);
-/// Maximum monotonic age in `RetainedState::Behind` before active soft trim releases it.
-pub const ACTIVE_TRIM_BEHIND_MAX_AGE: Duration = Duration::from_secs(2);
-/// Sustained window unfocus duration after which `retained_damage` is released and suppressed
-/// until focus returns (`2 s`).
-pub const UNFOCUSED_RETAINED_RELEASE_AFTER: Duration = Duration::from_secs(2);
-
 /// Explicit small-area streak gate for mobile TBDR viewports exceeding
 /// [`APPLE_TBDR_GATE_MIN_BYTES`] (`> 8 MiB`, `<= 32 MiB`). Any whole-frame, failed, resized, or
 /// `> 20%` dirty draw resets the gate to [`RetainedState::Cold`].
@@ -269,6 +215,7 @@ pub enum RetainedState {
         behind_since: Instant,
         last_partial_at: Instant,
         unfocused_since: Option<Instant>,
+        cadence_keep_until: Option<Instant>,
         retained: Retained,
         frames: u32,
         frames_since_partial: u32,
@@ -281,6 +228,7 @@ pub enum RetainedState {
     Current {
         last_partial_at: Instant,
         unfocused_since: Option<Instant>,
+        cadence_keep_until: Option<Instant>,
         retained: Retained,
         frames_since_partial: u32,
     },
@@ -475,8 +423,24 @@ impl RetainedState {
         retired
     }
 
+    #[inline]
+    pub(super) fn is_retained_unfocused_expired(&self, now: Instant) -> bool {
+        let keep_until = match self {
+            Self::Behind { cadence_keep_until, .. } | Self::Current { cadence_keep_until, .. } => {
+                *cadence_keep_until
+            }
+            _ => None,
+        };
+        policy::is_unfocused_retained_expired(
+            self.unfocused_since(),
+            keep_until,
+            now,
+            UNFOCUSED_RETAINED_RELEASE_AFTER,
+        )
+    }
+
     fn active_trim_due(&self, now: Instant) -> bool {
-        if self.is_sustained_unfocused(now) {
+        if self.is_retained_unfocused_expired(now) {
             return self.as_allocated().is_some()
                 || matches!(self, Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. });
         }
@@ -501,6 +465,7 @@ impl RetainedState {
                 frames_since_partial,
                 last_partial_at,
                 unfocused_since,
+                cadence_keep_until,
             } => Self::Behind {
                 retained,
                 frames: 0,
@@ -508,6 +473,7 @@ impl RetainedState {
                 behind_since: now(),
                 last_partial_at,
                 unfocused_since,
+                cadence_keep_until,
             },
             other => other,
         };
@@ -526,8 +492,8 @@ impl RetainedState {
                 if self.is_suppressed_unfocused() {
                     return (RetainedEffect::None, None);
                 }
-                if let Some(since) = self.unfocused_since()
-                    && (now().saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER
+                if self.unfocused_since().is_some()
+                    && (self.is_retained_unfocused_expired(now())
                         || !self.as_allocated().is_some_and(|r| r.matches(spec)))
                 {
                     return (RetainedEffect::None, self.release_preserving_focus());
@@ -535,21 +501,19 @@ impl RetainedState {
                 return self.arm(spec, armed_pixels, false, synthetic_present, policy);
             }
             RetainedEvent::ArmScroll { spec } => {
-                if let Some(since) = self.unfocused_since() {
+                if self.unfocused_since().is_some() {
                     if policy.exceeds_cap_for(spec.size, spec.format) {
                         return (RetainedEffect::None, self.release_preserving_focus());
                     }
                     let t = now();
-                    let expired =
-                        t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER;
-                    if expired {
+                    if self.is_retained_unfocused_expired(t) {
                         let retired = self.release();
                         *self = Self::PrimingUnfocused { spec, since: t };
                         return (RetainedEffect::PrimeDirect, retired);
                     }
                     match self {
-                        Self::Behind { retained, unfocused_since, .. }
-                        | Self::Current { retained, unfocused_since, .. }
+                        Self::Behind { retained, unfocused_since, cadence_keep_until, .. }
+                        | Self::Current { retained, unfocused_since, cadence_keep_until, .. }
                             if retained.matches_scroll(spec) =>
                         {
                             if purge::promote_non_volatile(retained) == PromoteResult::Purged {
@@ -558,6 +522,7 @@ impl RetainedState {
                                 return (RetainedEffect::PrimeDirect, retired);
                             }
                             *unfocused_since = Some(t);
+                            *cadence_keep_until = None;
                             return (RetainedEffect::Reuse, None);
                         }
                         Self::Behind { retained, .. } | Self::Current { retained, .. }
@@ -584,9 +549,10 @@ impl RetainedState {
                 Self::ColdUnfocused { .. } => *self = Self::Cold,
                 Self::PrimingUnfocused { spec, .. } => *self = Self::Priming(*spec),
                 Self::PrimedUnfocused { spec, .. } => *self = Self::Primed(*spec),
-                Self::Behind { retained, unfocused_since, .. }
-                | Self::Current { retained, unfocused_since, .. } => {
+                Self::Behind { retained, unfocused_since, cadence_keep_until, .. }
+                | Self::Current { retained, unfocused_since, cadence_keep_until, .. } => {
                     *unfocused_since = None;
+                    *cadence_keep_until = None;
                     if purge::promote_non_volatile(retained) == PromoteResult::Purged {
                         return (RetainedEffect::None, self.release());
                     }
@@ -603,8 +569,8 @@ impl RetainedState {
                     | Self::PrimingUnfocused { .. }
                     | Self::PrimedUnfocused { .. } => {}
                     Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
-                        let since = *unfocused_since.get_or_insert(t);
-                        if t.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER {
+                        unfocused_since.get_or_insert(t);
+                        if self.is_retained_unfocused_expired(t) {
                             return (RetainedEffect::None, self.release_preserving_focus());
                         }
                     }
@@ -632,26 +598,52 @@ impl RetainedState {
                         Self::PrimedUnfocused { spec, since }
                     }
                     Self::Behind {
-                        retained, frames_since_partial, last_partial_at, unfocused_since, ..
+                        retained,
+                        frames_since_partial,
+                        last_partial_at,
+                        unfocused_since,
+                        cadence_keep_until,
+                        ..
                     }
                     | Self::Current {
-                        retained, frames_since_partial, last_partial_at, unfocused_since,
-                    } => Self::Current {
                         retained,
-                        frames_since_partial: if partial {
-                            0
-                        } else {
-                            frames_since_partial.saturating_add(1)
-                        },
-                        last_partial_at: if partial { now() } else { last_partial_at },
+                        frames_since_partial,
+                        last_partial_at,
                         unfocused_since,
-                    },
+                        cadence_keep_until,
+                    } => {
+                        let (fsp, lpa, keep) = if partial {
+                            let t = now();
+                            let keep = policy::refresh_unfocused_cadence_until(
+                                unfocused_since,
+                                cadence_keep_until,
+                                frames_since_partial,
+                                last_partial_at,
+                                t,
+                                UNFOCUSED_RETAINED_RELEASE_AFTER,
+                            );
+                            (0, t, keep)
+                        } else {
+                            (
+                                frames_since_partial.saturating_add(1),
+                                last_partial_at,
+                                cadence_keep_until,
+                            )
+                        };
+                        Self::Current {
+                            retained,
+                            frames_since_partial: fsp,
+                            last_partial_at: lpa,
+                            unfocused_since,
+                            cadence_keep_until: keep,
+                        }
+                    }
                     state => state,
                 };
             }
             RetainedEvent::DrawFailedOrUnarmed => {
                 let t = now();
-                if self.is_sustained_unfocused(t) {
+                if self.is_retained_unfocused_expired(t) {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
                 self.mark_behind(|| t);
@@ -685,6 +677,7 @@ impl RetainedState {
             behind_since: now,
             last_partial_at: now,
             unfocused_since,
+            cadence_keep_until: None,
         };
     }
 

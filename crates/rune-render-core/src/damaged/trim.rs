@@ -398,13 +398,17 @@ impl Renderer {
             let Some(since) = d.retained.unfocused_since() else {
                 return false;
             };
-            if d.retained.as_allocated().is_none() && !self.layers.has_spares() {
+            let has_spares = self.layers.has_spares();
+            if d.retained.as_allocated().is_none() && !has_spares {
                 return false;
             }
             let now = rune_core::time::now();
             if now.saturating_duration_since(since)
                 < super::retained::UNFOCUSED_RETAINED_RELEASE_AFTER
             {
+                return false;
+            }
+            if !has_spares && !d.retained.is_retained_unfocused_expired(now) {
                 return false;
             }
             now
