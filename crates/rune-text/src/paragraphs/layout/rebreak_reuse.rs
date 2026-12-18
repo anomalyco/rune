@@ -102,22 +102,51 @@ pub(in crate::paragraphs) fn without_fresh_row_reuse<R>(f: impl FnOnce() -> R) -
     f()
 }
 
-/// Single-slot pass-local reuse of the immediately preceding identical plain nonempty paragraph
-/// during a fresh layout pass or an eligible multi-row incremental `input` pass.
+const FRESH_RECENT_SLOTS: usize = 7;
+/// Minimum placed candidates on a fresh (`!has_prev`) pass before activating the 7-slot recent
+/// table, keeping small cycling controls (`#9202`) on the single adjacent slot.
+const FRESH_RECENT_MIN_PLACED: u32 = 28;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreshReuseMode {
+    Disabled,
+    Adjacent,
+    Fresh,
+}
+
+/// Pass-local reuse of identical plain nonempty paragraphs during a fresh layout pass or an
+/// eligible multi-row incremental `input` pass.
 ///
-/// Stores the preceding output index in `paragraphs` rather than an `Rc` clone so unique rows keep
+/// Checks the immediately preceding candidate (`slot`) first. On fresh (`!has_prev`) passes, once
+/// `FRESH_RECENT_MIN_PLACED` candidates have been placed, evicted candidates spill into a 7-slot
+/// `recent` array (8 candidates total) so interleaved repeated rows still share one layout.
+///
+/// Stores output indices in `paragraphs` plus metadata rather than `Rc` clones so unique rows keep
 /// `Rc::strong_count == 1` (preserving in-place rebreak and avoiding `has_shaped_blank` when no
-/// adjacent duplicate occurs).
+/// duplicate occurs).
 pub(in crate::paragraphs) struct FreshRowReuse {
-    enabled: bool,
+    mode: FreshReuseMode,
     epoch: u64,
+    placed: u32,
     slot: Option<FreshRowSlot>,
+    recent: [Option<FreshRowSlot>; FRESH_RECENT_SLOTS],
 }
 
 impl FreshRowReuse {
     #[inline]
     pub(in crate::paragraphs) const fn new(enabled: bool, epoch: u64) -> Self {
-        Self { enabled, epoch, slot: None }
+        let mode = if enabled {
+            FreshReuseMode::Fresh
+        } else {
+            FreshReuseMode::Disabled
+        };
+        Self {
+            mode,
+            epoch,
+            placed: 0,
+            slot: None,
+            recent: [None; FRESH_RECENT_SLOTS],
+        }
     }
 
     /// Creates a [`FreshRowReuse`] for a `lay_out_paragraphs` pass. Enables reuse on fresh passes
@@ -134,32 +163,46 @@ impl FreshRowReuse {
         let enabled = can_enable && (!has_prev || (incremental_ok && replaced_len >= 2));
         #[cfg(test)]
         let enabled = enabled && !FRESH_ROW_REUSE_DISABLED.with(std::cell::Cell::get);
-        Self::new(enabled, epoch)
+        let mut reuse = Self::new(enabled, epoch);
+        if enabled && has_prev {
+            reuse.mode = FreshReuseMode::Adjacent;
+        }
+        reuse
+    }
+
+    #[inline]
+    const fn recent_active(&self) -> bool {
+        matches!(self.mode, FreshReuseMode::Fresh) && self.placed >= FRESH_RECENT_MIN_PLACED
     }
 
     #[inline]
     pub(in crate::paragraphs) fn clear(&mut self) {
         self.slot = None;
+        if self.recent_active() {
+            self.recent = [None; FRESH_RECENT_SLOTS];
+        }
     }
 
-    /// Evaluates whether the current row is eligible for fresh adjacent reuse, clearing any armed
-    /// slot whenever the row breaks adjacency (non-plain, blank, non-fresh pass, or epoch change).
+    /// Evaluates whether the current row is eligible for fresh reuse, clearing any armed
+    /// candidates whenever the row breaks eligibility (non-plain, blank, non-fresh row, or epoch
+    /// change).
     #[inline]
     pub(in crate::paragraphs) fn begin_row(
         &mut self,
         eligible_fast: bool,
         check_plain: impl FnOnce() -> bool,
     ) -> bool {
-        if self.enabled && eligible_fast && check_plain() {
+        if self.mode != FreshReuseMode::Disabled && eligible_fast && check_plain() {
             true
         } else {
-            self.slot = None;
+            self.clear();
             false
         }
     }
 
-    /// Returns `(layout, height, widths, base_clean)` from the immediately preceding fresh plain
-    /// paragraph when its key, flow, epoch, exact UTF-8 bytes, and integral-`y` phase match.
+    /// Returns `(layout, height, widths, base_clean)` from the adjacent candidate (or, once the
+    /// fresh-pass window is active, the 7-slot `recent` table) when its key, flow, epoch, exact
+    /// UTF-8 bytes, and integral-`y` phase match.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::paragraphs) fn lookup(
         &self,
@@ -172,33 +215,39 @@ impl FreshRowReuse {
         y: f64,
     ) -> Option<(Rc<BrokenParagraph>, f32, [f32; 2], bool)> {
         let slot = self.slot?;
-        if !self.enabled
-            || epoch != self.epoch
-            || slot.epoch != epoch
-            || slot.key != key
-            || slot.flow != flow
-            || slot.end.saturating_sub(slot.start) != words.len()
-        {
+        if self.mode == FreshReuseMode::Disabled || epoch != self.epoch {
             return None;
         }
-        if content.get(slot.start..slot.end) != Some(words) {
-            return None;
-        }
-        let p = paragraphs.get(slot.idx)?;
-        if !p.is_shaped()
-            || p.key != key
-            || p.flow() != flow
-            || p.y_frac != 0.0
-            || (p.layout.len() > 1 && y.fract() != 0.0)
-        {
-            return None;
-        }
-        Some((Rc::clone(&p.layout), p.height, p.widths, p.is_base_clean()))
+        let matches = |s: &FreshRowSlot| {
+            if s.key != key
+                || s.flow != flow
+                || s.epoch != epoch
+                || s.end.saturating_sub(s.start) != words.len()
+                || content.get(s.start..s.end) != Some(words)
+            {
+                return None;
+            }
+            let p = paragraphs.get(s.idx)?;
+            if !p.is_shaped()
+                || p.key != key
+                || p.flow() != flow
+                || p.y_frac != 0.0
+                || (p.layout.len() > 1 && y.fract() != 0.0)
+            {
+                return None;
+            }
+            Some((Rc::clone(&p.layout), p.height, p.widths, p.is_base_clean()))
+        };
+        matches(&slot).or_else(|| {
+            self.recent_active()
+                .then(|| self.recent.iter().flatten().find_map(matches))
+                .flatten()
+        })
     }
 
     /// Records the newly shaped row as the adjacent candidate when the pass is enabled, the row is
     /// eligible, `epoch` matches pass start, and any wrapped layout sits on an integral `y`
-    /// (`want_frac == 0.0`); otherwise clears the slot.
+    /// (`want_frac == 0.0`); otherwise clears the candidate window.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::paragraphs) fn record(
         &mut self,
@@ -212,15 +261,38 @@ impl FreshRowReuse {
         layout: &BrokenParagraph,
         y: f64,
     ) {
-        if self.enabled
+        if self.mode != FreshReuseMode::Disabled
             && eligible
             && start < end
             && epoch == self.epoch
             && (layout.len() <= 1 || y.fract() == 0.0)
         {
-            self.slot = Some(FreshRowSlot { idx, start, end, key, flow, epoch });
+            let next = FreshRowSlot {
+                idx,
+                start,
+                end,
+                key,
+                flow,
+                epoch,
+            };
+            if let Some(old) = self.slot.replace(next)
+                && self.recent_active()
+            {
+                // Mix the outgoing row index so a 9-label cycle does not defeat FIFO on every row
+                // and stale pre-cycle rows cannot stay pinned in an untouched key bucket.
+                let target = self
+                    .recent
+                    .iter()
+                    .position(|e| e.is_none_or(|s| s.key == old.key && s.flow == old.flow))
+                    .unwrap_or_else(|| {
+                        ((old.idx as u32).wrapping_mul(0x9e37_79b1) >> 16) as usize
+                            % FRESH_RECENT_SLOTS
+                    });
+                self.recent[target] = Some(old);
+            }
+            self.placed = self.placed.saturating_add(1);
         } else {
-            self.slot = None;
+            self.clear();
         }
     }
 }
@@ -738,3 +810,7 @@ pub(super) fn finish_layout_lazy(
         wrap_cache,
     })
 }
+
+#[cfg(test)]
+#[path = "rebreak_reuse_tests.rs"]
+mod tests;
