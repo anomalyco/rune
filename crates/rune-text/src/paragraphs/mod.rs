@@ -46,6 +46,8 @@ mod latin1_defer_tests;
 #[cfg(test)]
 mod lazy_burst_tests;
 #[cfg(test)]
+mod lazy_compact_tests;
+#[cfg(test)]
 mod lazy_splice_tests;
 #[cfg(test)]
 mod nowrap_tests;
