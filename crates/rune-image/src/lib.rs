@@ -313,6 +313,7 @@ mod svg {
 }
 #[cfg(all(test, feature = "png", feature = "jpeg", feature = "gif", feature = "webp"))]
 mod tests;
+mod transform;
 #[cfg(feature = "webp")]
 mod webp;
 #[cfg(not(feature = "webp"))]
@@ -430,6 +431,7 @@ pub use svg::svg_icon_compile_options;
 #[doc(hidden)]
 pub use svg::svg_rgba;
 pub use svg::svg_rgba_cover;
+pub use transform::{CropRect, EncodeFormat, crop_and_encode, decode_rgba_scaled, to_png};
 pub use webp::encode_webp_lossless;
 
 // Sibling modules and the crate's tests still reach these through the crate root.
