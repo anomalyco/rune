@@ -718,14 +718,22 @@ unsafe extern "system" fn range_get_enclosing_element(
 fn write_range_text(range: &Range<'_>, result: &mut WideString<'_>) {
     let root_id = range.node().id();
     let owner_of = |run: &NodeRef<'_>| {
-        core::iter::successors(run.parent(), NodeRef::parent)
-            .find(|n| n.id() == root_id || !matches!(n.role(), Role::Link | Role::TextRun))
-            .map_or(root_id, |n| n.id())
+        use Role::*;
+        core::iter::successors(run.parent(), NodeRef::parent).try_fold(None, |c, n| {
+            let (id, r) = (n.id(), n.role());
+            if id == root_id || !matches!(r, Link | TextRun | Code) {
+                let h = matches!(r, Label | Paragraph | Heading | ListItem | Cell | GridCell)
+                    || matches!(r, ColumnHeader | RowHeader | Definition | Term | Link);
+                return Err(c.filter(|_| !h).unwrap_or(id));
+            }
+            Ok(if r == Code { c.or(Some(id)) } else { c }.filter(|_| r != Link))
+        })
     };
     let (mut prev_owner, mut prev_id, mut prev_next, mut ended_nl) = (None, None, None, false);
     range.traverse_text(|run, s| {
         if s.is_empty() { return None; }
-        let (id, owner) = (run.id(), owner_of(run));
+        let id = run.id();
+        let owner = owner_of(run).map_or_else(core::convert::identity, |c| c.unwrap_or(root_id));
         let same_line = prev_id.is_some_and(|p| prev_next == Some(id) || run.data().previous_on_line() == Some(p));
         if !same_line && prev_owner.is_some_and(|po| po != owner) && !ended_nl { result.write_char('\n').unwrap(); }
         result.write_str(s).unwrap();

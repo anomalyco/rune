@@ -547,3 +547,163 @@ fn live_region_name_strips_trailing_zwsp_while_preserving_repeat_notifications()
         assert_eq!(name_of(&ctx, NodeId(1)).as_deref(), Some("Disk full"));
     }
 }
+
+#[test]
+fn get_text_keeps_inline_code_together_and_separates_code_blocks() {
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            container(
+                Role::Document,
+                "doc",
+                vec![
+                    NodeId(2),
+                    NodeId(7),
+                    NodeId(12),
+                    NodeId(14),
+                    NodeId(16),
+                    NodeId(23),
+                    NodeId(28),
+                    NodeId(34),
+                    NodeId(38),
+                    NodeId(42),
+                    NodeId(46),
+                    NodeId(50),
+                ],
+            ),
+        ),
+        (
+            NodeId(2),
+            container(
+                Role::Paragraph,
+                "p-inline",
+                vec![NodeId(3), NodeId(4), NodeId(6)],
+            ),
+        ),
+        (NodeId(3), text_run("Use ")),
+        (NodeId(4), container(Role::Code, "c-p", vec![NodeId(5)])),
+        (NodeId(5), text_run("foo")),
+        (NodeId(6), text_run(" here")),
+        (
+            NodeId(7),
+            container(
+                Role::Label,
+                "lbl-inline",
+                vec![NodeId(8), NodeId(9), NodeId(11)],
+            ),
+        ),
+        (NodeId(8), text_run("Use ")),
+        (NodeId(9), container(Role::Code, "c-l", vec![NodeId(10)])),
+        (NodeId(10), text_run("foo")),
+        (NodeId(11), text_run(" here")),
+        (
+            NodeId(12),
+            container(Role::Code, "c-block", vec![NodeId(13)]),
+        ),
+        (NodeId(13), text_run("fn main() {}")),
+        (
+            NodeId(14),
+            container(Role::Code, "c-block-2", vec![NodeId(15)]),
+        ),
+        (NodeId(15), text_run("let x = 1;")),
+        (
+            NodeId(16),
+            container(
+                Role::Blockquote,
+                "bq",
+                vec![NodeId(17), NodeId(19), NodeId(21)],
+            ),
+        ),
+        (
+            NodeId(17),
+            container(Role::Paragraph, "bq-p", vec![NodeId(18)]),
+        ),
+        (NodeId(18), text_run("Quote")),
+        (NodeId(19), container(Role::Code, "bq-c1", vec![NodeId(20)])),
+        (NodeId(20), text_run("echo hi")),
+        (NodeId(21), container(Role::Code, "bq-c2", vec![NodeId(22)])),
+        (NodeId(22), text_run("echo bye")),
+        (
+            NodeId(23),
+            container(Role::GenericContainer, "gen", vec![NodeId(24), NodeId(26)]),
+        ),
+        (NodeId(24), container(Role::Code, "g-c1", vec![NodeId(25)])),
+        (NodeId(25), text_run("a = 1")),
+        (NodeId(26), container(Role::Code, "g-c2", vec![NodeId(27)])),
+        (NodeId(27), text_run("b = 2")),
+        (
+            NodeId(28),
+            container(
+                Role::Paragraph,
+                "p-link-code",
+                vec![NodeId(29), NodeId(30), NodeId(33)],
+            ),
+        ),
+        (NodeId(29), text_run("See ")),
+        (NodeId(30), container(Role::Link, "lnk-c", vec![NodeId(31)])),
+        (NodeId(31), container(Role::Code, "c-lnk", vec![NodeId(32)])),
+        (NodeId(32), text_run("bar")),
+        (NodeId(33), text_run(" now")),
+        (
+            NodeId(34),
+            container(Role::Heading, "h-code", vec![NodeId(35), NodeId(36)]),
+        ),
+        (NodeId(35), text_run("Call ")),
+        (NodeId(36), container(Role::Code, "c-h", vec![NodeId(37)])),
+        (NodeId(37), text_run("baz")),
+        (
+            NodeId(38),
+            container(Role::ListItem, "li-code", vec![NodeId(39), NodeId(40)]),
+        ),
+        (NodeId(39), text_run("Run ")),
+        (NodeId(40), container(Role::Code, "c-li", vec![NodeId(41)])),
+        (NodeId(41), text_run("qux")),
+        (
+            NodeId(42),
+            container(Role::Cell, "cell-code", vec![NodeId(43), NodeId(44)]),
+        ),
+        (NodeId(43), text_run("Set ")),
+        (
+            NodeId(44),
+            container(Role::Code, "c-cell", vec![NodeId(45)]),
+        ),
+        (NodeId(45), text_run("ok")),
+        (
+            NodeId(46),
+            container(Role::Link, "doc-lnk", vec![NodeId(47), NodeId(48)]),
+        ),
+        (NodeId(47), text_run("Open ")),
+        (
+            NodeId(48),
+            container(Role::Code, "c-doc-lnk", vec![NodeId(49)]),
+        ),
+        (NodeId(49), text_run("api")),
+        (
+            NodeId(50),
+            container(Role::Code, "c-after-lnk", vec![NodeId(51)]),
+        ),
+        (NodeId(51), text_run("done()")),
+    ]);
+
+    let expected = [
+        "Use foo here",
+        "Use foo here",
+        "fn main() {}",
+        "let x = 1;",
+        "Quote",
+        "echo hi",
+        "echo bye",
+        "a = 1",
+        "b = 2",
+        "See bar now",
+        "Call baz",
+        "Run qux",
+        "Set ok",
+        "Open api",
+        "done()",
+    ]
+    .join("\n");
+    assert_eq!(range_text(&doc_range(&ctx, NodeId(1))), expected);
+    assert_eq!(range_text(&doc_range(&ctx, NodeId(7))), "Use foo here");
+}
