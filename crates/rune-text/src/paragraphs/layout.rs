@@ -454,7 +454,7 @@ impl TextSystem {
 
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
-        let can_defer_shaped_rebreak = defer_rebreak::should_defer_shaped_rebreak(input, rebreak, rebreak_first, prev_poisoned, can_defer, spec, &layout_spans, no_pills_or_blocks, pretty_active, max_width, scale, style_key, forced, start_flow, self.shaped_epoch, bounds, old_len, source.prev()) && defer_rebreak::resolve_defer_ascii(self, &mut ascii, source.prev(), spec, scale, style_key, forced, start_flow);
+        let can_defer_shaped_rebreak = defer_rebreak::should_defer_shaped_rebreak(input, rebreak, rebreak_first, prev_poisoned, can_defer, spec, &layout_spans, no_pills_or_blocks, pretty_active, max_width, scale, style_key, forced, start_flow, self.shaped_epoch, bounds, old_len, source.shaped_record_hint(), source.prev()) && defer_rebreak::resolve_defer_ascii(self, &mut ascii, source.prev(), spec, scale, style_key, forced, start_flow);
         let (mut waiting, mut has_fixed_wrap_runs) = (0usize, false);
         let active_blocks = &spec.blocks[..n.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));

@@ -23,6 +23,12 @@ use super::super::types::{Paragraph, ParagraphLayout, ShiftCursor};
 /// Kept at `2 * RESIZE_PROTECT_MAX_PARAS` (`2,048`) so smaller documents preserve warm shaped
 /// layouts, shared templates, and protected `!can_shape` resize rows while multi-thousand-row
 /// editors stay bounded to the eager edge rows plus on-demand visible/caret fills.
+///
+/// Both owned and borrowed width changes share this threshold so repeated resize frames populate
+/// and hit `FixedWrapCache` rather than re-breaking every row synchronously. On a single isolated
+/// uniquely owned resize, seeding `FixedWrapCache` and retiring old `BrokenParagraph`s can exceed
+/// one in-place re-break pass (and a forced full drain later re-shapes deferred rows); preserving
+/// existing shaped data behind a byte-bounded cache is left to a measured follow-up.
 pub(in crate::paragraphs) const DEFER_SHAPED_REBREAK_MIN: usize = 2_048;
 
 #[cfg(test)]
@@ -150,6 +156,10 @@ pub(super) fn sort_line_widgets(widgets: &[LineWidgetRun]) -> Cow<'_, [LineWidge
 /// Whether this `lay_out_paragraphs` pass is an unchanged-content editable width change over at
 /// least [`DEFER_SHAPED_REBREAK_MIN`] already-shaped paragraphs where eligible interior rows may
 /// be re-deferred into packed waiting runs.
+///
+/// Callers must pass `prev_shaped_hint` captured via `RebreakSource::shaped_record_hint` before
+/// ownership transfer, because `RebreakSource::Owned` replaces `prev.paragraphs` with an empty
+/// `Vec`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn should_defer_shaped_rebreak(
     input: bool,
@@ -169,6 +179,7 @@ pub(super) fn should_defer_shaped_rebreak(
     shaped_epoch: u64,
     bounds: Option<ReuseBounds>,
     old_len: usize,
+    prev_shaped_hint: usize,
     prev: Option<&ParagraphLayout>,
 ) -> bool {
     if !input
@@ -184,6 +195,7 @@ pub(super) fn should_defer_shaped_rebreak(
         || !spec.hanging_indent.is_none()
         || !max_width.is_none_or(|w| w.is_finite() && w > 0.0)
         || old_len < DEFER_SHAPED_REBREAK_MIN
+        || prev_shaped_hint < DEFER_SHAPED_REBREAK_MIN
     {
         return false;
     }
@@ -201,7 +213,6 @@ pub(super) fn should_defer_shaped_rebreak(
             && p.text_indent == 0.0
             && p.line_layouts.is_empty()
             && p.line_widgets.is_empty()
-            && p.shaped_record_hint() >= DEFER_SHAPED_REBREAK_MIN
             && p.lazy
                 .as_deref()
                 .is_none_or(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow))

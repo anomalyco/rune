@@ -386,3 +386,142 @@ fn hebrew_digits_short_english_keeps_rtl_alignment_before_fill() {
         assert_settled_parity(&pl1, &cold, &[500, 501, 502, 503, 504], &label);
     }
 }
+
+#[test]
+fn owned_rebreak_preserves_shaped_hint_at_threshold_and_when_partially_waiting() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let min = layout::DEFER_SHAPED_REBREAK_MIN;
+
+    // 1. Exact threshold (min - 1 stays settled; min defers and matches borrowed parity).
+    for (n, expect_defer) in [(min - 1, false), (min, true)] {
+        let label = format!("owned-n={n}");
+        let (doc, _) = build_doc(n, "\n", |i| format!("row {i:04} amber lantern orchard"));
+        let spec = editor_input(&doc, &[], style);
+
+        let mut ts_own = local_text_system();
+        let mut p0 = expect_pl(
+            ts_own.layout_text_owned(&spec, true, 1.0, Some(760.0), Alignment::Start, None),
+            &label,
+        );
+        settle_in_place(&mut ts_own, &mut p0, &label);
+        ts_own.paragraphs.clear();
+        ts_own.last_paragraphs = None;
+        ts_own.flush_retired_paragraphs();
+        assert_eq!(Rc::strong_count(&p0), 1, "{label}: must be uniquely owned");
+
+        let _ = layout::take_shaped_rebreaks();
+        let p1 = expect_pl(
+            ts_own.layout_text_owned(
+                &spec,
+                true,
+                1.0,
+                Some(300.0),
+                Alignment::Start,
+                Some(TextLayout::Paragraphs(p0)),
+            ),
+            &label,
+        );
+        let rebreaks = layout::take_shaped_rebreaks();
+        assert_eq!(p1.waiting(), expect_defer, "{label}: waiting");
+        if expect_defer {
+            assert!(
+                rebreaks <= EAGER_START + EAGER_END,
+                "{label}: rebreaks={rebreaks}"
+            );
+            assert!(
+                ts_own.has_retired_paragraphs(),
+                "{label}: owned transfer must retire old vec asynchronously"
+            );
+        } else {
+            assert_eq!(p1.paragraphs.len(), n, "{label}: stays settled");
+        }
+
+        let mut ts_bor = local_text_system();
+        let mut b0 = expect_pl(
+            ts_bor.layout_text(&spec, true, 1.0, Some(760.0), Alignment::Start, None),
+            &label,
+        );
+        settle_in_place(&mut ts_bor, &mut b0, &label);
+        let _snap = Rc::clone(&b0);
+        let b1 = expect_pl(
+            ts_bor.layout_text(
+                &spec,
+                true,
+                1.0,
+                Some(300.0),
+                Alignment::Start,
+                Some(&TextLayout::Paragraphs(b0)),
+            ),
+            &label,
+        );
+        assert_eq!(
+            p1.waiting(),
+            b1.waiting(),
+            "{label}: owned/borrowed waiting parity"
+        );
+        assert_eq!(
+            p1.paragraphs.len(),
+            b1.paragraphs.len(),
+            "{label}: owned/borrowed record count parity"
+        );
+        assert_eq!(
+            p1.height.to_bits(),
+            b1.height.to_bits(),
+            "{label}: height parity"
+        );
+        assert_eq!(
+            p1.total_visual_lines(),
+            b1.total_visual_lines(),
+            "{label}: line parity"
+        );
+        ts_own.flush_retired_paragraphs();
+    }
+
+    // 2. Owned partially-waiting layout with old_len >= min but shaped_record_hint() < min
+    //    must preserve the shaped hint rather than conflating it with old_len.
+    let (doc_w, ranges_w) = build_doc(3_000, "\n", |i| {
+        if i % 2 == 0 {
+            format!("note {i:04} alpha beta")
+        } else {
+            String::new()
+        }
+    });
+    let mid_byte = ranges_w[1_000].0;
+    let spec_w = editor_input(&doc_w, &[], style);
+    let mut ts_w = local_text_system();
+    let mut w0 = expect_pl(
+        ts_w.layout_text_owned(&spec_w, true, 1.0, Some(760.0), Alignment::Start, None),
+        "partial-init",
+    );
+    ts_w.prepare_byte(&mut w0, mid_byte);
+    assert!(w0.piece_at(mid_byte).shaped);
+    assert!(w0.paragraphs.len() >= min);
+    assert!(w0.shaped_record_hint() < min);
+    let waiting_before = w0.paragraphs.iter().filter(|p| !p.is_shaped()).count();
+    ts_w.paragraphs.clear();
+    ts_w.last_paragraphs = None;
+    ts_w.flush_retired_paragraphs();
+    assert_eq!(Rc::strong_count(&w0), 1);
+    let w1 = expect_pl(
+        ts_w.layout_text_owned(
+            &spec_w,
+            true,
+            1.0,
+            Some(300.0),
+            Alignment::Start,
+            Some(TextLayout::Paragraphs(w0)),
+        ),
+        "partial-300",
+    );
+    assert!(w1.waiting());
+    assert!(
+        w1.piece_at(mid_byte).shaped,
+        "shaped interior row must stay shaped when shaped_record_hint() < min"
+    );
+    assert_eq!(
+        w1.paragraphs.iter().filter(|p| !p.is_shaped()).count(),
+        waiting_before
+    );
+    assert_eq!(w1.paragraphs.len(), 3_000);
+    ts_w.flush_retired_paragraphs();
+}
