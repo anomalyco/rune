@@ -262,6 +262,7 @@ pub(super) fn push_inline_boxes(
             arena.push(p.range.clone(), Prop::WordSpacing(0.0));
         }
         let bare_bit = if p.bare_icon { PILL_BARE } else { 0 };
+        let glue = !p.bare_icon && p.stands.is_none();
         for (side, index, width) in [(0, p.range.start, p.lead), (1, p.range.end, p.trail)] {
             let (height, baseline) = p
                 .stands
@@ -275,8 +276,8 @@ pub(super) fn push_inline_boxes(
                 height,
                 baseline,
                 vertical_align: VerticalAlign::BASELINE,
-                keep_with_prev: false,
-                keep_with_next: false,
+                keep_with_prev: glue && side == 1,
+                keep_with_next: glue && side == 0,
                 transparent_break: false,
             });
         }

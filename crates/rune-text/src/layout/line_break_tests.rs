@@ -421,3 +421,330 @@ fn no_wrap_range_cache_key_rebreak_pretty_paragraphs_and_layout_cut_rich() {
         "ParagraphLayout must preserve no_wrap_ranges on paragraph 1: {p1_lines:?}",
     );
 }
+
+fn pill_input<'a>(
+    content: &'a str,
+    pills: &'a [PillChip],
+    span_boxes: &'a [SpanBoxRun],
+    style: TextStyle,
+    wrap_anywhere: bool,
+) -> TextInput<'a> {
+    TextInput {
+        content,
+        spans: &[],
+        blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
+        pills,
+        span_boxes,
+        inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[],
+        span_styles: &[],
+        element_features: &[],
+        mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+        line_height_mode: crate::LineHeightMode::Relative,
+        text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
+        style,
+        shape_key: None,
+        wrap_anywhere,
+        pretty: false,
+        total_fit: false,
+        redacted: false,
+        masked_display: false,
+        by_line: false,
+        by_paragraph: false,
+        dir: TextDir::Plaintext(None),
+        language: None,
+    }
+}
+
+#[test]
+fn wrapped_long_pills_and_trailing_caret_stay_within_wrap_anywhere_width() {
+    use crate::layout::cursor::cursor_geometry;
+    use crate::{Affinity, Cursor, Icon};
+
+    const ICON: Icon = Icon {
+        name: "file",
+        view: 16.0,
+        body: "",
+    };
+    let mut ts = TextSystem::default();
+    let style = body();
+    let cases = [
+        "@packages/desktop/crates/session-view/src/composer/attachments/chips.rs ",
+        "@packagesdesktopcratessessionviewsrccomposerattachmentschipsrs ",
+    ];
+
+    let mut widths: Vec<f32> = Vec::new();
+    let mut w = 80.0f32;
+    while w <= 620.0 {
+        widths.push(w);
+        w += if (180.0..=260.0).contains(&w) { 1.0 } else { 7.0 };
+    }
+
+    for content in cases {
+        let pill_end = content.len() - 1;
+        for icon in [None, Some(&ICON)] {
+            let mut pill = plain_pill(0, pill_end);
+            pill.icon = icon;
+            let pills = [pill];
+            let input = TextInput {
+                content,
+                spans: &[],
+                blocks: &[],
+                code_block: crate::CodeBlockLayout::DEFAULT,
+                pills: &pills,
+                span_boxes: &[],
+                inline_boxes: &[],
+                line_widgets: &[],
+                no_wrap_ranges: &[],
+                span_styles: &[],
+                element_features: &[],
+                mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+                line_height_mode: crate::LineHeightMode::Relative,
+                text_indent: 0.0,
+                hanging_indent: crate::HangingIndent::None,
+                line_layouts: &[],
+                style,
+                shape_key: None,
+                wrap_anywhere: true,
+                pretty: false,
+                total_fit: false,
+                redacted: false,
+                masked_display: false,
+                by_line: false,
+                by_paragraph: false,
+                dir: TextDir::Plaintext(None),
+                language: None,
+            };
+            for &width in &widths {
+                let layout = ts.layout_for_spec(&input, 1.0, Some(width), Alignment::Start);
+                assert!(
+                    layout.width() <= width + 0.01,
+                    "content={content:?} icon={} w={width}: width {} exceeded cap",
+                    icon.is_some(),
+                    layout.width(),
+                );
+                let mut lead_line = None;
+                let mut trail_line = None;
+                for (li, line) in layout.lines().enumerate() {
+                    let lr = line.text_range();
+                    assert!(
+                        line.metrics().line_height > 0.0 && !lr.is_empty(),
+                        "content={content:?} icon={} w={width} L{li}: empty/zero-height line",
+                        icon.is_some(),
+                    );
+                    for it in line.items() {
+                        if let PositionedItem::InlineBox(b) = it
+                            && b.id & PILL_BOX != 0
+                        {
+                            assert!(
+                                b.x + b.width <= width + 0.01,
+                                "content={content:?} icon={} w={width} L{li}: box {}..{} overflows",
+                                icon.is_some(),
+                                b.x,
+                                b.x + b.width,
+                            );
+                            if b.id & 1 == 0 {
+                                lead_line = Some(li);
+                            } else {
+                                trail_line = Some(li);
+                            }
+                        }
+                    }
+                }
+                let ll = layout
+                    .get(lead_line.expect("lead pill box present"))
+                    .expect("lead line");
+                let tl = layout
+                    .get(trail_line.expect("trail pill box present"))
+                    .expect("trail line");
+                assert!(
+                    ll.text_range().start < pill_end && !ll.text_range().is_empty(),
+                    "content={content:?} icon={} w={width}: orphaned lead pill box",
+                    icon.is_some(),
+                );
+                assert!(
+                    tl.text_range().start < pill_end && tl.text_range().end > 0,
+                    "content={content:?} icon={} w={width}: orphaned trail pill box",
+                    icon.is_some(),
+                );
+                for at in [pill_end, content.len()] {
+                    let c = Cursor::from_byte_index(&layout, at, Affinity::Downstream);
+                    let bb = cursor_geometry(&c, &layout, 1.0);
+                    assert!(
+                        bb.x0 >= 0.0 && bb.x0 <= width + 0.01,
+                        "content={content:?} icon={} w={width} at={at}: caret x={} outside 0..={width}",
+                        icon.is_some(),
+                        bb.x0,
+                    );
+                }
+            }
+        }
+    }
+
+    // With wrap_anywhere = false, an unbroken pill still stays intact on a single line.
+    let unbroken = "@packagesdesktopcratessessionviewsrccomposerattachmentschipsrs ";
+    let pills = [plain_pill(0, unbroken.len() - 1)];
+    let no_wrap_any = TextInput {
+        content: unbroken,
+        spans: &[],
+        blocks: &[],
+        code_block: crate::CodeBlockLayout::DEFAULT,
+        pills: &pills,
+        span_boxes: &[],
+        inline_boxes: &[],
+        line_widgets: &[],
+        no_wrap_ranges: &[],
+        span_styles: &[],
+        element_features: &[],
+        mono_tab_columns: crate::DEFAULT_MONO_TAB_COLUMNS,
+        line_height_mode: crate::LineHeightMode::Relative,
+        text_indent: 0.0,
+        hanging_indent: crate::HangingIndent::None,
+        line_layouts: &[],
+        style,
+        shape_key: None,
+        wrap_anywhere: false,
+        pretty: false,
+        total_fit: false,
+        redacted: false,
+        masked_display: false,
+        by_line: false,
+        by_paragraph: false,
+        dir: TextDir::Plaintext(None),
+        language: None,
+    };
+    let intact = ts.layout_for_spec(&no_wrap_any, 1.0, Some(160.0), Alignment::Start);
+    assert_eq!(intact.len(), 1);
+    assert_eq!(inline_boxes_on_line(&intact.get(0).expect("line 0"), PILL_BOX), 2);
+}
+
+#[test]
+fn narrow_pill_and_span_box_widths_never_force_oversized_cap_or_loop() {
+    use crate::Icon;
+    use crate::layout::span::BareIcon;
+
+    const ICON: Icon = Icon { name: "file", view: 16.0, body: "" };
+    let mut ts = TextSystem::default();
+    let style = body();
+
+    // 1. Bare inline icon wider than `room - first_glyph`: orphan_line_fix must not emit a
+    // `LineCap::Chars` / `LineCap::Width` that widens past `room`, and must terminate quickly.
+    let content = "@abcdef";
+    let bare_pills = [PillChip {
+        icon: Some(&ICON),
+        bare: Some(Box::new(BareIcon {
+            size: 16.0,
+            gap: 4.0,
+            radius: 0.0,
+            image: None,
+            replace: None,
+            label: None,
+            help: None,
+        })),
+        ..plain_pill(0, content.len())
+    }];
+    let bare_in = pill_input(content, &bare_pills, &[], style, true);
+    let _ = super::take_line_break_passes();
+    let bare_laid = ts.layout_for_spec(&bare_in, 1.0, Some(24.0), Alignment::Start);
+    let bare_passes = super::take_line_break_passes();
+    assert!(bare_passes <= 8, "bare icon tiny width looped: {bare_passes}");
+    assert!(
+        bare_laid.width() <= 24.01,
+        "bare icon tiny width overflowed: {}",
+        bare_laid.width(),
+    );
+
+    // 2. Padded `SpanBoxRun` where `lead + first_glyph + trail > room`: must not widen past `room`.
+    let span_boxes = [SpanBoxRun {
+        start: 0,
+        end: content.len() as u32,
+        style: SpanBox::new().pad_x(16.0, 16.0),
+    }];
+    let sb_in = pill_input(content, &[], &span_boxes, style, true);
+    for room in [18.0f32, 24.0, 30.0] {
+        let _ = super::take_line_break_passes();
+        let laid = ts.layout_for_spec(&sb_in, 1.0, Some(room), Alignment::Start);
+        let passes = super::take_line_break_passes();
+        assert!(passes <= 10, "span box tiny width {room} looped: {passes}");
+        assert!(
+            laid.width() <= room + 0.01,
+            "span box tiny width {room} overflowed: {}",
+            laid.width(),
+        );
+    }
+
+    // 3. Boxed pill at tiny widths (smaller than `lead + first_glyph + trail`) terminates with
+    // forward progress and does not widen to swallow the entire word.
+    let long = "@packagesdesktopcratessessionview ";
+    let mut pill = plain_pill(0, long.len() - 1);
+    pill.icon = Some(&ICON);
+    let boxed_pills = [pill];
+    let boxed_in = pill_input(long, &boxed_pills, &[], style, true);
+    let full_w = measure(long, &[], style, None).0;
+    for room in [12.0f32, 20.0, 30.0, 40.0] {
+        let _ = super::take_line_break_passes();
+        let laid = ts.layout_for_spec(&boxed_in, 1.0, Some(room), Alignment::Start);
+        let passes = super::take_line_break_passes();
+        assert!(passes <= 10, "boxed pill tiny width {room} looped: {passes}");
+        assert!(laid.len() >= 2, "boxed pill tiny width {room} must still wrap");
+        assert!(
+            laid.width() < full_w,
+            "boxed pill tiny width {room} swallowed whole word: {} >= {full_w}",
+            laid.width(),
+        );
+    }
+}
+
+#[test]
+fn plain_text_trailing_spaces_stay_uncollapsed_while_post_pill_caret_stays_strictly_inside_clip() {
+    use crate::layout::cursor::cursor_geometry;
+    use crate::{Affinity, Cursor};
+
+    let mut ts = TextSystem::default();
+    let style = body();
+
+    // (a) Plain text without pills: trailing hanging spaces remain distinct (never collapsed).
+    let plain = "hello     ";
+    let word_w = measure("hello", &[], style, None).0;
+    let tight_w = (word_w + 1.0).ceil();
+    let plain_in = pill_input(plain, &[], &[], style, true);
+    let plain_laid = ts.layout_for_spec(&plain_in, 1.0, Some(tight_w), Alignment::Start);
+    let mut xs = Vec::new();
+    for at in 6..=plain.len() {
+        let c = Cursor::from_byte_index(&plain_laid, at, Affinity::Downstream);
+        xs.push(cursor_geometry(&c, &plain_laid, 1.5).x0);
+    }
+    for pair in xs.windows(2) {
+        assert!(
+            pair[1] > pair[0],
+            "plain-text trailing spaces must stay distinct, got {xs:?} at w={tight_w}",
+        );
+    }
+    assert!(
+        *xs.last().unwrap() > tight_w,
+        "expected last plain-text trailing space past {tight_w}, got {xs:?}",
+    );
+
+    // (b) Post-pill trailing caret stays strictly `< inline_max_coord` even after `.round()`.
+    let content = "@packages/desktop/crates/session-view/src/composer/attachments/chips.rs ";
+    let pill_end = content.len() - 1;
+    let pills = [plain_pill(0, pill_end)];
+    let pill_in = pill_input(content, &pills, &[], style, true);
+    for width_i in 180..=260 {
+        let width = width_i as f32;
+        let laid = ts.layout_for_spec(&pill_in, 1.0, Some(width), Alignment::Start);
+        for caret_w in [0.0f32, 1.5] {
+            let c = Cursor::from_byte_index(&laid, content.len(), Affinity::Downstream);
+            let bb = cursor_geometry(&c, &laid, caret_w);
+            assert!(
+                bb.x0 >= 0.0 && bb.x0 < width && bb.x0.round() < width,
+                "post-pill caret w={width} cw={caret_w}: x0={} not strictly < {width}",
+                bb.x0,
+            );
+        }
+    }
+}
