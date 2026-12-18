@@ -269,18 +269,25 @@ impl AtlasPrepareBefore {
 }
 
 impl<S: 'static> Frame<'_, S> {
-    /// Syncs [`Self::fade_stops`] and uploads this frame's laid-out UI instances and glyph atlas
-    /// into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
+    /// Syncs [`Self::fade_stops`] and `effect_backdrops`, and uploads this frame's laid-out UI
+    /// instances and glyph atlas into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
     ///
-    /// Use this before [`Renderer::draw`](crate::render::Renderer::draw),
-    /// [`Renderer::draw_with`](crate::render::Renderer::draw_with), or
-    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) in custom
-    /// [`Compositor::render`](crate::Compositor::render) implementations instead of splitting
-    /// `&mut f.rt.text.atlas` and `&f.rt.instances` directly.
+    /// Every host (including native, web, overlay, mobile, and headless) syncs the frame's effect
+    /// slices (element shaders, layer masks, layer motion blurs, scroll-fade blurs, drop shadows,
+    /// backdrop filters, presence blur cohort, and effect backdrops) into [`Self::ui`] before
+    /// invoking [`Compositor::render`](crate::Compositor::render). Calling `f.prepare_ui()`
+    /// followed by [`Renderer::draw_with`](crate::render::Renderer::draw_with) (or
+    /// [`Renderer::draw`](crate::render::Renderer::draw) /
+    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop)) is therefore
+    /// the supported way to paint `El::effect` slots while keeping `El::shader` and other layer
+    /// effects active across platforms without reading `#[doc(hidden)]` slices from [`Self::rt`].
     ///
-    /// Unlike [`Self::draw_ui`], this does not sync element shaders, layer masks, or layer motion
-    /// blurs, does not run the default-pass `Renderer::prepare_ui` path, and does not encode a
-    /// render pass; call [`Self::draw_ui`] when you want Rune's full default pass.
+    /// Unlike [`Self::draw_ui`], `prepare_ui` itself does not re-sync element shaders, layer
+    /// masks, or layer motion blurs (preserving any explicit override set on [`Self::ui`] inside
+    /// [`Compositor::render`](crate::Compositor::render)), does not run the default-pass
+    /// `Renderer::prepare_ui` path, and does not encode a render pass. Call [`Self::draw_ui`] when
+    /// you want Rune's full default pass (or after mutating [`Self::rt`] inside
+    /// [`Compositor::render`](crate::Compositor::render) or constructing a [`Frame`] directly).
     ///
     /// When you also need simultaneous access to `f.rt.state`, `marks`, `surfaces`, or `images`
     /// alongside `f.ui` or `f.encoder`, call
