@@ -11,8 +11,9 @@ use super::super::{AsciiLine, FixedWrapCfg, FixedWrapMetrics};
 use super::rows::{CHUNK_MIN_BUDGET, CHUNK_ROWS, take_row_chunk_allocs};
 use super::{
     BreakGroupPlan, FIXED_WRAP_CACHE_MAX_BYTES, FIXED_WRAP_ROW_MAX_BYTES, FixedWrapCache,
-    MonoCellSums, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
-    finish_spliced_wrap_cache, measure_break_groups, take_wrap_cache_merge_peak_bytes,
+    MonoCellSums, WrapCacheCursor, WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups,
+    finish_layout_wrap_cache, finish_spliced_wrap_cache, measure_break_groups,
+    take_wrap_cache_merge_peak_bytes, try_rebreak_fixed_wrap_run,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../../rune/assets/Inter-Regular.ttf");
@@ -417,10 +418,24 @@ fn active_shifts_small_budget_crlf_eof_and_fail_closed_fallbacks() {
     assert_eq!(take_row_chunk_allocs(), 0, "EOF without newline allocs");
     assert_eq!(rc_eof.borrow().row_count(), count);
 
-    // 5. Fail-closed fallbacks remove the edited row(s) instead of fabricating an invalid entry.
+    // 5. Non-ASCII replacement keeps an invalid alignment slot (miss, 0 groups); other
+    //    fail-closed fallbacks still remove the edited row(s).
+    {
+        let (mut d, r, _, base_rc) = make_uniform_cache(&ascii, style, mw, count, line, "\n", true, cap, true);
+        let (a, b) = r[30];
+        let olen = d.len();
+        let rep = "alph\u{00e9} beta";
+        d.replace_range(a..b, rep);
+        let spec = TextInput { by_paragraph: true, dir: TextDir::Plaintext(Some(Flow::Ltr)), ..TextInput::plain(&d, &[], style) };
+        let out = run_splice_edit(base_rc, &ascii, &spec, mw, olen, (a, b + 1, a + rep.len() + 1), cap);
+        let c = out.borrow();
+        assert_eq!(c.row_count(), count, "non-ascii: keeps alignment placeholder slot");
+        assert!(c.lookup_hit(&c.stamp, a, rep.len(), mw).is_none(), "non-ascii: must miss");
+        assert!(!c.row_has_groups_at(30), "non-ascii: must clear stale break groups");
+        assert_eq!(c.gauge_bytes(), c.heap_bytes(), "non-ascii: gauge");
+    }
     let long_row = "a".repeat(FIXED_WRAP_ROW_MAX_BYTES + 1);
-    let cases: [(&str, &str, TextDir); 7] = [
-        ("non-ascii", "alph\u{00e9} beta", TextDir::Plaintext(Some(Flow::Ltr))),
+    let cases: [(&str, &str, TextDir); 6] = [
         ("no-letter", "12345 67890 !@#", TextDir::Plaintext(Some(Flow::Ltr))),
         ("newline-insert", "alpha\nbeta", TextDir::Plaintext(Some(Flow::Ltr))),
         ("bare-cr", "alpha\rbeta", TextDir::Plaintext(Some(Flow::Ltr))),
@@ -669,4 +684,155 @@ fn post_edit_invalidation_persists_when_tight_cap_declines_merge() {
     assert!(c.heap_bytes() <= cap && c.gauge_bytes() == c.heap_bytes());
     assert_eq!(held.borrow().row_count(), 100);
     assert!(held.borrow().lookup_hit(&stamp, 5 * 64, 60, 850.0).is_some());
+}
+#[test]
+fn accented_and_cjk_edits_preserve_chunk_alignment_and_invalidate_row() {
+    let mut ts = local_text_system();
+    let style = prop_style();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("ascii");
+    let cap = FIXED_WRAP_CACHE_MAX_BYTES;
+    let width = 320.0;
+    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+
+    // 1. Editing one ASCII byte to `é` at 1024, 2048, and 3072 of a 4,096-row grouped cache
+    //    must not repack the suffix (0 chunk allocs when unique), must discard the edited row's
+    //    break groups, and must miss every direct/cursor/rebreak lookup while preserving neighbors.
+    for idx in [1024usize, 2048, 3072] {
+        let (mut doc, ranges, fw, cache) =
+            make_uniform_cache(&ascii, style, width, 4096, line, "\n", true, cap, true);
+        let (a, b) = ranges[idx];
+        let old_len = doc.len();
+        doc.replace_range(a + 2..a + 3, "\u{00e9}");
+        let new_byte_len = b - a + 1;
+        let _ = take_row_chunk_allocs();
+        let next = run_splice_edit(
+            cache,
+            &ascii,
+            &editor_input(&doc, style),
+            width,
+            old_len,
+            (a, b + 1, b + 2),
+            cap,
+        );
+        assert_eq!(take_row_chunk_allocs(), 0, "idx={idx}: untouched suffix must not repack");
+        let c = next.borrow();
+        assert_eq!(c.row_count(), 4096);
+        assert!(c.lookup_hit(&c.stamp, a, new_byte_len, width).is_none());
+        assert!(c.lookup_hit(&c.stamp, a, new_byte_len, 0.0).is_none());
+        assert!(c.lookup_hit(&c.stamp, a, new_byte_len, f32::INFINITY).is_none());
+        assert!(!c.row_has_groups_at(idx), "idx={idx}: stale break groups must be dropped");
+        assert!(c.row_has_groups_at(idx + 1), "idx={idx}: neighbor break groups must stay");
+
+        let (next_a, next_b) = (ranges[idx + 1].0 + 1, ranges[idx + 1].1 + 1);
+        assert!(c.lookup_hit(&c.stamp, next_a, next_b - next_a, width).is_some());
+        let mut cursor = WrapCacheCursor::default();
+        cursor.seek_row(&c, a);
+        assert!(cursor.current_row(&c).is_none(), "idx={idx}: cursor must miss invalid slot");
+        let mut mono = MonoCellSums::default();
+        let plan = BreakGroupPlan::from_ascii_cfg(&ascii, fw);
+        let mut lookup = WrapCacheLookup::new(&c, &mut cursor, 0, 0);
+        assert!(lookup.lookup_row(a, new_byte_len, width, ascii.height, plan, &mut mono, None).is_none());
+        assert!(lookup.lookup_row(next_a, next_b - next_a, width, ascii.height, plan, &mut mono, None).is_some());
+
+        let mut collected = Vec::new();
+        assert!(!c.collect_run_rows(a, next_b, width, plan, &mut collected));
+        let mut stage = WrapStage::with_max_bytes(cap);
+        let mut found = Vec::new();
+        let mut rb_cursor = WrapCacheCursor::default();
+        assert!(!try_rebreak_fixed_wrap_run(
+            &c,
+            &c.stamp,
+            &mut rb_cursor,
+            &ascii,
+            fw,
+            &doc,
+            a,
+            next_b,
+            0,
+            2,
+            0,
+            Flow::Ltr,
+            None,
+            STYLE_KEY,
+            None,
+            &mut stage,
+            &mut found,
+        ));
+        assert!(found.is_empty());
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
+    }
+
+    // 2. Shared owner (CoW) allocates only 1 chunk and preserves the prior snapshot's valid row.
+    let (mut doc_s, ranges_s, _, rc_s) =
+        make_uniform_cache(&ascii, style, width, 1024, line, "\n", true, cap, true);
+    let held = Rc::clone(&rc_s);
+    let (sa, sb) = ranges_s[256];
+    let olen_s = doc_s.len();
+    doc_s.replace_range(sa + 2..sa + 3, "\u{00e9}");
+    let _ = take_row_chunk_allocs();
+    let rc_s2 = run_splice_edit(rc_s, &ascii, &editor_input(&doc_s, style), width, olen_s, (sa, sb + 1, sb + 2), cap);
+    assert_eq!(take_row_chunk_allocs(), 1, "shared CoW accented edit must allocate only 1 chunk");
+    assert!(rc_s2.borrow().lookup_hit(&rc_s2.borrow().stamp, sa, sb - sa + 1, width).is_none());
+    assert!(!rc_s2.borrow().row_has_groups_at(256));
+    assert!(held.borrow().lookup_hit(&held.borrow().stamp, sa, sb - sa, width).is_some());
+    assert!(held.borrow().row_has_groups_at(256));
+    assert_eq!(rc_s2.borrow().gauge_bytes(), rc_s2.borrow().heap_bytes());
+    drop(held);
+
+    // 3. Repeated non-ASCII -> CJK -> return-to-ASCII edits and CRLF preserve alignment and 0 allocs.
+    let (mut doc_r, ranges_r, _, mut rc_r) =
+        make_uniform_cache(&ascii, style, width, 1024, line, "\r\n", true, cap, true);
+    let (ra, mut rb) = ranges_r[300];
+    for rep in ["alph\u{00e9} beta", "\u{65e5}\u{672c}\u{8a9e}", line] {
+        let olen = doc_r.len();
+        doc_r.replace_range(ra..rb, rep);
+        let new_rb = ra + rep.len();
+        let _ = take_row_chunk_allocs();
+        rc_r = run_splice_edit(rc_r, &ascii, &editor_input(&doc_r, style), width, olen, (ra, rb + 2, new_rb + 2), cap);
+        assert_eq!(take_row_chunk_allocs(), 0, "rep={rep:?}: unique edit must allocate 0 chunks");
+        let c = rc_r.borrow();
+        assert_eq!(c.row_count(), 1024);
+        assert!(c.rows.get(300).expect("row 300").crlf());
+        let hit = c.lookup_hit(&c.stamp, ra, rep.len(), width);
+        assert_eq!(hit.is_some(), rep.is_ascii(), "rep={rep:?}: hit parity");
+        assert_eq!(c.gauge_bytes(), c.heap_bytes());
+        rb = new_rb;
+    }
+
+    // 4. End-to-end accented edit + reflow + return to ASCII matches cold layout bit-for-bit.
+    let (mut e2e_doc, _) = build_doc(EAGER_START + 600 + EAGER_END, "\n", true, |i| format!("row {i:04} {line}"));
+    let mut pl = unwrap_pl(ts.layout_text_owned(&editor_input(&e2e_doc, style), true, 1.0, Some(width), Alignment::Start, None));
+    let y = pl.height * 0.25;
+    assert!(ts.fill_paragraphs_in_place(&mut pl, Duration::MAX, (y, y + 20.0), 0.0).is_some());
+    ts.last_paragraphs = None;
+    ts.paragraphs.clear();
+    let snap = wc_of(&pl).borrow().row_snapshot();
+    let at = pl
+        .resolved_paragraphs()
+        .find_map(|p| {
+            let s = p.start as usize;
+            (p.is_shaped() && snap.binary_search_by_key(&s, |r| r.0).is_ok()).then_some(s)
+        })
+        .expect("shaped cached row");
+    let orig_byte = e2e_doc.as_bytes()[at + 10] as char;
+    e2e_doc.replace_range(at + 10..at + 11, "\u{00e9}");
+    let _ = take_row_chunk_allocs();
+    pl = unwrap_pl(ts.layout_text_owned(&editor_input(&e2e_doc, style), true, 1.0, Some(width), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
+    assert_eq!(take_row_chunk_allocs(), 0, "e2e accented edit must allocate 0 chunks");
+    let mut cold_ts = local_text_system();
+    let cold_acc = unwrap_pl(cold_ts.layout_text(&editor_input(&e2e_doc, style), true, 1.0, Some(width), Alignment::Start, None));
+    assert_layout_bits_eq(&drain_clone(&pl), &drain_clone(&cold_acc), "accent-e2e");
+
+    ts.last_paragraphs = None;
+    ts.paragraphs.clear();
+    pl = unwrap_pl(ts.layout_text_owned(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
+    let cold_nar = unwrap_pl(cold_ts.layout_text(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, None));
+    assert_layout_bits_eq(&drain_clone(&pl), &drain_clone(&cold_nar), "accent-narrow-e2e");
+
+    ts.last_paragraphs = None;
+    ts.paragraphs.clear();
+    e2e_doc.replace_range(at + 10..at + 10 + "\u{00e9}".len(), &orig_byte.to_string());
+    pl = unwrap_pl(ts.layout_text_owned(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
+    let cold_back = unwrap_pl(cold_ts.layout_text(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, None));
+    assert_layout_bits_eq(&drain_clone(&pl), &drain_clone(&cold_back), "accent-return-ascii-e2e");
 }

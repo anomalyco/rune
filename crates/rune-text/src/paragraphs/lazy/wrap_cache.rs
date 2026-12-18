@@ -116,14 +116,25 @@ impl FixedWrapRow {
         Some(Self { raw_start, packed, w_lo: m.w_lo, w_hi: m.w_hi, width: m.widths[0], full_width: m.widths[1] })
     }
 
+    /// Placeholder slot preserving chunk alignment for a row that became non-ASCII (`lines == 0`,
+    /// empty width interval `[+inf, 0.0)`, no break groups); every lookup/cursor read misses it.
+    #[inline]
+    fn invalid(start: usize, byte_len: usize, crlf: bool) -> Option<Self> {
+        if byte_len == 0 || byte_len > FIXED_WRAP_ROW_MAX_BYTES { return None; }
+        let raw_start = u32::try_from(start).ok()?;
+        let packed = (byte_len as u32) | if crlf { ROW_CRLF } else { 0 };
+        Some(Self { raw_start, packed, w_lo: f32::INFINITY, w_hi: 0.0, width: 0.0, full_width: 0.0 })
+    }
+
     #[inline] const fn byte_len(self) -> usize { (self.packed & ROW_LEN_MASK) as usize }
     #[inline] const fn end_u32(self) -> u32 { self.raw_start.saturating_add(self.byte_len() as u32) }
     #[inline] const fn lines(self) -> u32 { (self.packed >> ROW_LINES_SHIFT) & ROW_LEN_MASK }
+    #[inline] const fn is_valid(self) -> bool { self.lines() != 0 }
     #[inline] const fn has_tab(self) -> bool { self.packed & ROW_HAS_TAB != 0 }
     #[inline] const fn has_letter(self) -> bool { self.packed & ROW_HAS_LETTER != 0 }
     #[inline] const fn crlf(self) -> bool { self.packed & ROW_CRLF != 0 }
     #[inline] const fn sep_len(self) -> usize { if self.crlf() { 2 } else { 1 } }
-    #[inline] fn hits(self, mw: f32) -> bool { self.w_lo <= mw && mw < self.w_hi }
+    #[inline] fn hits(self, mw: f32) -> bool { self.is_valid() && self.w_lo <= mw && mw < self.w_hi }
     #[inline] fn bits_eq(self, o: Self) -> bool {
         self.raw_start == o.raw_start && self.packed == o.packed
             && self.w_lo.to_bits() == o.w_lo.to_bits() && self.w_hi.to_bits() == o.w_hi.to_bits()
@@ -397,6 +408,7 @@ impl WrapCacheCursor {
     #[inline]
     fn current_row(&mut self, cache: &FixedWrapCache) -> Option<(usize, FixedWrapRow)> {
         let row = cache.rows.get(self.row_idx)?;
+        if !row.is_valid() { return None; }
         if !cache.shifts.is_empty() {
             self.sync_shift(&cache.shifts);
         }
