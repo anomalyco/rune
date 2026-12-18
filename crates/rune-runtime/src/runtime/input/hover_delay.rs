@@ -180,7 +180,7 @@ impl capture::PointerState {
         let mut wake = None;
         for effect in self.hover_delays.step(path, event) {
             match effect {
-                Effect::Report(inside) => queue.push(Action::HoverChange(path.to_owned(), inside)),
+                Effect::Report(inside) => queue.push(Action::HoverChange(path.into(), inside)),
                 Effect::WakeAt(due) => wake = Some(due),
             }
         }

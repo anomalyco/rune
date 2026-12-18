@@ -496,7 +496,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
         let Some(&list_idx) = self.tree.node_index.get(&cert.list_node) else {
             return Err((PoseRejectReason::GenerationMismatch, false));
         };
-        let list_path = self.tree.nodes[list_idx].path.to_string();
+        let list_path = self.tree.nodes[list_idx].path.clone();
 
         let dirty0 = self.commit.dirty;
         let relayout0 = self.commit.relayout;

@@ -443,7 +443,7 @@ impl RuntimeCore {
             if let Some(l) = self.pointer.link_hover.as_deref()
                 && self.hover_node(&l.path).is_some_and(|i| !self.node_disabled(i))
             {
-                link = Some((l.path.clone(), l.link_id.clone()));
+                link = Some((l.path.as_str().to_owned(), l.link_id.clone()));
             }
         }
         if paths.is_empty() && link.is_none() { return None; }

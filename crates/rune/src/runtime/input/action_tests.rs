@@ -523,7 +523,7 @@ fn bind_path_merged_pointer_and_hover_handlers_meet_retained_only() {
         .find(|n| n.key.as_deref() == Some("box"))
         .expect("box node")
         .path
-        .to_string();
+        .clone();
 
     for (first, sec, want_retained) in [
         (true, false, false),
@@ -870,4 +870,113 @@ fn tx_took_and_declining_input_handlers_retract_retained_only() {
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.state.inner_touch, rt.state.outer_touch), (1, 1));
     assert_eq!(root_views.get(), views1 + 1, "declined inner on_touch must not suppress root rebuild");
+}
+
+#[test]
+fn continuous_actions_share_node_path_allocation() {
+    use std::borrow::Cow;
+    use std::ops::Range;
+
+    use super::Action;
+    use crate::{ScrollSpec, col};
+
+    #[derive(Default)]
+    struct S {
+        moves: usize,
+        visible: Vec<Range<usize>>,
+        drawns: Vec<[f32; 4]>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .virtual_rows(
+                200,
+                20.0,
+                |_: &S, i| Cow::Owned(format!("r{i}")),
+                |_: &S, _| el().w_full().h(20.0),
+            )
+            .virtual_rows_version(0u32)
+            .on_visible_rows(|s: &mut S, r| {
+                s.visible.push(r);
+                false
+            });
+        let target = el()
+            .key("target")
+            .size(80.0, 20.0)
+            .on_pointer_move_local(|s: &mut S, _, _| s.moves += 1)
+            .on_drawn_layout(|s: &mut S, r| s.drawns.push(r));
+        let spec = ScrollSpec {
+            stick_bottom: false,
+        };
+        let scroll = col()
+            .key("scroll")
+            .size(300.0, 200.0)
+            .scroll(spec)
+            .child(rows);
+        col().size(300.0, 220.0).child(target).child(scroll)
+    }
+
+    let mut rt = Runtime::new(S::default(), view, (300.0, 220.0), Env::new(true, 1.0));
+    assert!((0..240).any(|_| !rt.frame(1.0 / 60.0)));
+    assert_eq!(rt.state.visible, [0..10]);
+    assert_eq!(rt.state.drawns.len(), 1);
+
+    let find = |k| {
+        rt.tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(k))
+            .unwrap()
+    };
+    let (ti, ri, si) = (find("target"), find("rows"), find("scroll"));
+    let tptr = rt.tree.nodes[ti].path.as_str().as_ptr();
+    let rptr = rt.tree.nodes[ri].path.as_str().as_ptr();
+    let sid = rt.tree.nodes[si].id;
+
+    let (tx, ty) = rt.find("target").unwrap();
+    rt.pointer_move(tx, ty);
+    let q = &rt.frame.queue;
+    let mp = q.iter().find_map(|a| match a {
+        Action::PointerMove(p, _) => Some(p.as_str().as_ptr()),
+        _ => None,
+    });
+    assert_eq!(mp, Some(tptr));
+
+    for off in [20.0, 40.0] {
+        rt.scroll.scrolls.get_mut(&sid).unwrap().offset = off;
+        assert!(rt.core_mut().report_visible_rows());
+    }
+    let vq: Vec<_> = rt
+        .frame
+        .queue
+        .iter()
+        .filter_map(|a| match a {
+            Action::VisibleRows(p, r) => Some((p.as_str().as_ptr(), r.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(vq, [(rptr, 2..12)]);
+
+    let (r1, r2) = ([12.0, 16.0, 80.0, 20.0], [24.0, 16.0, 80.0, 20.0]);
+    for rect in [r1, r2] {
+        rt.paint.drawn[ti] = rect;
+        assert!(rt.core_mut().report_drawn());
+    }
+    let dq: Vec<_> = rt
+        .frame
+        .queue
+        .iter()
+        .filter_map(|a| match a {
+            Action::DrawnLayout(p, r, _) => Some((p.as_str().as_ptr(), *r)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dq, [(tptr, r2)]);
+
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.moves, 1);
+    assert_eq!(rt.state.visible.last(), Some(&(2..12)));
+    assert_eq!(rt.state.drawns.last(), Some(&r2));
 }

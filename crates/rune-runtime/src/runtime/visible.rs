@@ -465,7 +465,7 @@ impl RuntimeCore {
             self.frame
                 .queue
                 .retain(|a| !matches!(a, Action::Visible(p, _) if *p == path));
-            self.frame.queue.push(Action::Visible(path.to_string(), on));
+            self.frame.queue.push(Action::Visible(path, on));
             *queued = true;
         }
         if let Some(entry) = queue_int {
@@ -475,7 +475,7 @@ impl RuntimeCore {
                 .retain(|a| !matches!(a, Action::Intersection(p, _) if *p == path));
             self.frame
                 .queue
-                .push(Action::Intersection(path.to_string(), entry));
+                .push(Action::Intersection(path, entry));
             *queued = true;
         }
         Some(next)

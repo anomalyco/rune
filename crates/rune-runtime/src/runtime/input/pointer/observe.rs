@@ -53,8 +53,8 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::DragEnd(p, _)
         | Action::EdgeDrag(p, _)
         | Action::LongPress(p, _)
-        | Action::LongPressDrag(p, _)
-        | Action::PointerMove(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
+        | Action::LongPressDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
+        Action::PointerMove(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
         Action::GestureArena(ev) => (PointerHandled::Handler, false, Some(ev.path.as_str())),
         Action::AppDrag(..) => (PointerHandled::Handler, false, None),
         // Queued wheel actions can be declined by `on_wheel` handlers; classify them after dispatch.

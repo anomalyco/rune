@@ -17,7 +17,7 @@ mod pressing;
 use crate::PointerButton;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::el::Drag;
-use crate::runtime::types::TreeState;
+use crate::runtime::types::{NodePath, TreeState};
 
 #[doc(hidden)] pub mod buttons;
 #[doc(hidden)] pub use buttons::{Secondary, SecondaryLink, Tint};
@@ -91,7 +91,7 @@ impl GestureOwners {
 /// Currently hovered link reported to a text node's [`crate::El::on_link_hover`] handler.
 #[derive(Clone)]
 #[doc(hidden)] pub struct HoveredLink {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: NodePath,
     #[doc(hidden)] pub node_id: crate::NodeId,
     #[doc(hidden)] pub link_index: usize,
     #[doc(hidden)] pub link_id: String,
@@ -149,7 +149,7 @@ impl GestureOwners {
     /// Currently hovered link reported to a text node's `on_link_hover` handler.
     #[doc(hidden)] pub link_hover: Option<Box<HoveredLink>>,
     /// `on_link_hover` handlers of elements whose leave was queued when they left or switched.
-    link_hover_gone: Vec<(String, crate::el::LinkHoverFn)>,
+    link_hover_gone: Vec<(NodePath, crate::el::LinkHoverFn)>,
     #[doc(hidden)] pub text_hover: crate::runtime::hover::TextHoverState,
     /// Monotonic identifier pairing each `PressingChange(_, true, id)` with its `false` transition.
     next_pressing_id: u64,
@@ -579,7 +579,7 @@ impl PointerState {
     #[inline]
     #[doc(hidden)] pub fn push_link_hover_gone(
         &mut self,
-        path: String,
+        path: NodePath,
         f: crate::el::LinkHoverFn,
     ) {
         self.link_hover_gone.push((path, f));

@@ -11,7 +11,7 @@ use super::*;
 /// handler.
 #[derive(Clone)]
 #[doc(hidden)] pub struct HoveredTextOffset {
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: types::NodePath,
     #[doc(hidden)] pub node_id: crate::NodeId,
     #[doc(hidden)] pub offset: usize,
     #[doc(hidden)] pub handler: crate::el::HoverOffsetFn,
@@ -22,7 +22,7 @@ use super::*;
 #[derive(Default)]
 #[doc(hidden)] pub struct TextHoverState {
     #[doc(hidden)] pub active: Option<Box<HoveredTextOffset>>,
-    gone: Vec<(String, crate::el::HoverOffsetFn)>,
+    gone: Vec<(types::NodePath, crate::el::HoverOffsetFn)>,
 }
 
 impl TextHoverState {
@@ -38,7 +38,7 @@ impl TextHoverState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn push_gone(&mut self, path: String, f: crate::el::HoverOffsetFn) {
+    #[doc(hidden)] pub fn push_gone(&mut self, path: types::NodePath, f: crate::el::HoverOffsetFn) {
         self.gone.push((path, f));
     }
 

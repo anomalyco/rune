@@ -225,7 +225,7 @@ impl RuntimeCore {
             .retain(|a| !matches!(a, Action::DrawnLayout(p, ..) if *p == path));
         self.frame
             .queue
-            .push(Action::DrawnLayout(path.to_string(), drawn, external));
+            .push(Action::DrawnLayout(path, drawn, external));
         *queued = true;
         (Some((drawn, laid, scale)), false)
     }
@@ -538,12 +538,12 @@ impl RuntimeCore {
                     .retain(|a| !matches!(a, Action::ScreenLayout(p, _) if *p == path));
                 self.frame
                     .queue
-                    .push(Action::ScreenLayout(path.to_string(), r));
+                    .push(Action::ScreenLayout(path, r));
             } else {
                 self.frame
                     .queue
                     .retain(|a| !matches!(a, Action::Layout(p, _) if *p == path));
-                self.frame.queue.push(Action::Layout(path.to_string(), r));
+                self.frame.queue.push(Action::Layout(path, r));
             }
         } else if let Some(old) = old.filter(|_| !quiet) {
             // Unchanged: keep the rect last reported, so drift below the threshold adds up.
