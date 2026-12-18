@@ -121,9 +121,13 @@ pub struct ProductSpec {
     pub folder: String,
     /// AppUserModelID and `HKCU\...\Uninstall\<app_id>` registry key name.
     pub app_id: String,
-    /// Prefix identifying sibling installs of the same application family.
+    /// Optional opt-in prefix identifying sibling installs of the same application family
+    /// (`<family_prefix>` or `<family_prefix>.*`). Defaults to empty (exact `app_id` only) so
+    /// side-by-side `<app_id>.*` channels stay isolated unless configured via
+    /// [`Self::with_family`].
     pub family_prefix: String,
-    /// Additional exact uninstall key names belonging to the same application family.
+    /// Additional exact uninstall key names belonging to the same application family (for example,
+    /// legacy renamed IDs). Defaults to empty; configure via [`Self::with_family`].
     pub family_ids: Vec<String>,
     /// Primary URL protocol scheme name (lowercased, without `://`).
     pub scheme: String,
@@ -160,7 +164,12 @@ pub struct ProductSpec {
 }
 
 impl ProductSpec {
-    /// Creates a specification with safe defaults derived from `name`, `app_id`, `exe`, and `version`.
+    /// Creates a specification with safe defaults derived from `name`, `app_id`, `exe`, and
+    /// `version`.
+    ///
+    /// The default application family is the exact `app_id` (`family_prefix` and `family_ids` are
+    /// empty) so side-by-side `<app_id>.*` channels (such as `.beta` or `.test`) are not treated
+    /// as siblings. Opt into prefix or extra-ID matching explicitly via [`Self::with_family`].
     pub fn new(
         name: impl Into<String>,
         app_id: impl Into<String>,
@@ -176,7 +185,7 @@ impl ProductSpec {
             name,
             shortcut_basename: None,
             folder,
-            family_prefix: app_id.clone(),
+            family_prefix: String::new(),
             family_ids: Vec::new(),
             app_id,
             scheme: slug.clone(),
@@ -220,6 +229,9 @@ impl ProductSpec {
         self
     }
 
+    /// Opts into sibling-family matching: when `prefix` is non-empty, [`Self::in_family`] also
+    /// matches `<prefix>` and `<prefix>.*` (used for sibling discovery and install-root overlap
+    /// checks, not self-update receipt adoption); `extra_ids` adds exact sibling or legacy IDs.
     pub fn with_family(mut self, prefix: impl Into<String>, extra_ids: Vec<String>) -> Self {
         self.family_prefix = prefix.into();
         self.family_ids = extra_ids;
@@ -321,6 +333,9 @@ impl ProductSpec {
     /// Returns `true` when `key_name` belongs to this application family (exact match, extra
     /// family ID, or `<family_prefix>` / `<family_prefix>.*`).
     pub fn in_family(&self, key_name: &str) -> bool {
+        if key_name.is_empty() {
+            return false;
+        }
         if key_name == self.app_id || self.family_ids.iter().any(|id| id == key_name) {
             return true;
         }
@@ -453,5 +468,44 @@ fn slug_of(name: &str) -> String {
         "rune-app".to_owned()
     } else {
         trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProductSpec;
+
+    #[test]
+    fn default_family_matches_only_exact_app_id() {
+        let spec = ProductSpec::new("App", "com.example.app", "app.exe", "1.0.0");
+        assert!(spec.family_prefix.is_empty());
+        assert!(spec.family_ids.is_empty());
+        assert!(spec.in_family("com.example.app"));
+        assert!(!spec.in_family("com.example.app.test"));
+        assert!(!spec.in_family("com.example.app.beta"));
+        assert!(!spec.in_family("com.example.app.dev"));
+        assert!(!spec.in_family("com.example.app2"));
+        assert!(!spec.in_family("com.example"));
+        assert!(!spec.in_family(""));
+
+        let empty = ProductSpec::new("App", "", "app.exe", "1.0.0");
+        assert!(!empty.in_family(""));
+    }
+
+    #[test]
+    fn with_family_opts_into_prefix_and_explicit_ids() {
+        let explicit = ProductSpec::new("App", "com.example.app", "app.exe", "1.0.0")
+            .with_family("", vec!["com.example.legacy".to_owned()]);
+        assert!(explicit.in_family("com.example.app"));
+        assert!(explicit.in_family("com.example.legacy"));
+        assert!(!explicit.in_family("com.example.app.test"));
+
+        let prefixed = ProductSpec::new("App", "com.example.app", "app.exe", "1.0.0")
+            .with_family("com.example.app", Vec::new());
+        assert!(prefixed.in_family("com.example.app"));
+        assert!(prefixed.in_family("com.example.app.test"));
+        assert!(prefixed.in_family("com.example.app.beta"));
+        assert!(!prefixed.in_family("com.example.app2"));
+        assert!(!prefixed.in_family("com.example"));
     }
 }

@@ -354,15 +354,27 @@ pub(super) fn resolve_owned(root: &Path, config: &UpdaterConfig, opts: &WindowsO
     }
     #[cfg(feature = "win-install")]
     if let Some(ref spec) = opts.product {
-        if crate::win_install::has_receipt(spec, root) {
-            return true;
-        }
-        if crate::win_install::installed_by_setup(spec, root) {
-            return crate::win_install::write_receipt(spec, root).is_ok();
-        }
-        return false;
+        return resolve_owned_under(root, spec, crate::win_install::UNINSTALL_KEY);
     }
     let _ = root;
+    false
+}
+
+#[cfg(feature = "win-install")]
+fn resolve_owned_under(
+    root: &Path,
+    spec: &crate::win_install::ProductSpec,
+    uninstall_base: &str,
+) -> bool {
+    if crate::win_install::has_receipt(spec, root) {
+        return true;
+    }
+    if std::fs::symlink_metadata(root.join(crate::win_install::RECEIPT)).is_ok() {
+        return false;
+    }
+    if crate::win_install::registry::owned_entry_at_under(uninstall_base, spec, root) {
+        return crate::win_install::write_receipt(spec, root).is_ok();
+    }
     false
 }
 
@@ -434,3 +446,74 @@ pub(super) fn validate_and_collect_binaries(root: &Path) -> Result<Vec<PathBuf>,
 #[cfg(all(test, feature = "ed25519-sign"))]
 #[path = "stage_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "win-install"))]
+mod ownership_tests {
+    use std::sync::atomic::Ordering;
+
+    use rune_core::win_reg::CURRENT_USER;
+
+    use super::{DirCleanupGuard, SEQ, resolve_owned_under};
+    use crate::win_install::{ProductSpec, RECEIPT, has_receipt, registry, write_receipt};
+
+    struct RegCleanupGuard(String);
+
+    impl Drop for RegCleanupGuard {
+        fn drop(&mut self) {
+            CURRENT_USER.remove_tree(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn resolve_owned_rejects_suffix_prefix_and_foreign_receipts() {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let sb = std::env::temp_dir().join(format!("rune-update-owned-{pid}-{seq}"));
+        std::fs::remove_dir_all(&sb).ok();
+        let _dir_guard = DirCleanupGuard(sb.clone());
+        let reg_base = format!(r"Software\RuneUpdateTest\StageOwned-{pid}-{seq}");
+        CURRENT_USER.remove_tree(&reg_base).ok();
+        let _reg_guard = RegCleanupGuard(reg_base.clone());
+
+        let stable_root = sb.join("Stable");
+        let test_root = sb.join("Test");
+        let legacy_root = sb.join("Legacy");
+        for dir in [&stable_root, &test_root, &legacy_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let stable = ProductSpec::new("Demo", "com.example.demo", "demo.exe", "1.0.0")
+            .with_channels("stable", "stable");
+        let test_ch = ProductSpec::new("Demo Test", "com.example.demo.test", "demo.exe", "1.0.0")
+            .with_channels("test", "test");
+        let legacy = ProductSpec::new("Demo Legacy", "com.example.legacy", "demo.exe", "0.9.0");
+        registry::write_entry_under(&reg_base, &stable, &stable_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &test_ch, &test_root, 100).unwrap();
+        registry::write_entry_under(&reg_base, &legacy, &legacy_root, 100).unwrap();
+
+        // Default spec and explicit prefix-only family must never adopt a `.test` channel root.
+        assert!(!resolve_owned_under(&test_root, &stable, &reg_base));
+        assert!(!test_root.join(RECEIPT).exists());
+        let prefixed = stable.clone().with_family("com.example.demo", Vec::new());
+        assert!(!resolve_owned_under(&test_root, &prefixed, &reg_base));
+        assert!(!test_root.join(RECEIPT).exists());
+
+        // An existing foreign receipt blocks adoption even when listed explicitly in `family_ids`.
+        write_receipt(&test_ch, &test_root).unwrap();
+        let explicit_test = stable
+            .clone()
+            .with_family("", vec!["com.example.demo.test".to_owned()]);
+        assert!(!resolve_owned_under(&test_root, &explicit_test, &reg_base));
+        assert!(has_receipt(&test_ch, &test_root));
+        assert!(!has_receipt(&stable, &test_root));
+
+        // Exact `app_id` and explicit legacy `family_ids` without a receipt backfill cleanly.
+        let with_legacy = stable
+            .clone()
+            .with_family("", vec!["com.example.legacy".to_owned()]);
+        assert!(resolve_owned_under(&legacy_root, &with_legacy, &reg_base));
+        assert!(has_receipt(&with_legacy, &legacy_root));
+        assert!(resolve_owned_under(&stable_root, &stable, &reg_base));
+        assert!(has_receipt(&stable, &stable_root));
+    }
+}
