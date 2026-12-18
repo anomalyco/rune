@@ -1,15 +1,11 @@
 //! Disabled-digit helpers for driving existing [`DateFieldState`], [`TimeFieldState`], and
-//! [`DateTimeFieldState`] controls with a focus-routed [`super::NumberPad`].
+//! [`DateTimeFieldState`] controls with a focus-routed numeric keypad.
 
-use rune_headless::{
-    DateFieldState, DateSegment, DateTimeFieldState, DateTimeSegment, DateTimeValue, DateValue,
-    HourCycle, SegmentEditPhase, TimeFieldState, TimeSegment, TimeValue,
+use crate::date_time::{
+    DEFAULT_STEP_YEAR, DateFieldState, DateSegment, DateTimeFieldState, DateTimeSegment,
+    DateTimeValue, DateValue, HourCycle, MAX_YEAR, MIN_YEAR, SegmentEditPhase, TimeFieldState,
+    TimeSegment, TimeValue,
 };
-
-use super::date::{MAX_YEAR, MIN_YEAR};
-
-/// Mirrors `rune_headless::date_time::slots::DEFAULT_STEP_YEAR` when the year slot is empty.
-const UNKNOWN_YEAR_REF: i32 = 2026;
 
 #[derive(Clone, Copy)]
 struct DateDraft {
@@ -44,7 +40,7 @@ pub fn time_disabled_digits(
     min: Option<TimeValue>,
     max: Option<TimeValue>,
 ) -> [bool; 10] {
-    let draft = TimeDraft { hour: state.hour(), minute: state.minute(), is_pm: state.is_pm() };
+    let draft = TimeDraft { hour: state.hour(), minute: state.minute(), is_pm: state.explicit_pm() };
     time_phase_disabled_digits(state.phase(), draft, cycle, min, max)
 }
 
@@ -56,10 +52,17 @@ pub fn date_time_disabled_digits(
     min: Option<DateTimeValue>,
     max: Option<DateTimeValue>,
 ) -> [bool; 10] {
+    let phase = state.phase();
+    if matches!(phase, SegmentEditPhase::Idle) {
+        return [false; 10];
+    }
+    if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+        return [true; 10];
+    }
     let date_draft = DateDraft { year: state.year(), month: state.month() };
     let ts = state.time_state();
-    let time_draft = TimeDraft { hour: ts.hour(), minute: ts.minute(), is_pm: ts.is_pm() };
-    match state.phase() {
+    let time_draft = TimeDraft { hour: ts.hour(), minute: ts.minute(), is_pm: ts.explicit_pm() };
+    match phase {
         SegmentEditPhase::Idle => [false; 10],
         SegmentEditPhase::Focused { segment: DateTimeSegment::Date(seg) }
         | SegmentEditPhase::AutoAdvanced { segment: DateTimeSegment::Date(seg) } => {
@@ -149,7 +152,7 @@ fn date_phase_disabled_digits(
             let max_in_month = draft
                 .month
                 .map_or(31, |m| {
-                    DateValue::days_in_month(draft.year.unwrap_or(UNKNOWN_YEAR_REF), m)
+                    DateValue::days_in_month(draft.year.unwrap_or(DEFAULT_STEP_YEAR), m)
                 })
                 .max(28);
             let lo = match (draft.year, draft.month, min) {
@@ -243,18 +246,16 @@ fn h12_hour_disabled_mask(
     }
     let min_h = min.map_or(0, TimeValue::hour);
     let max_h = max.map_or(23, TimeValue::hour);
-    // `TimeFieldState::apply_segment_number` defaults an unset period to AM on the first digit,
-    // so mid-entry falls back to checking both periods when the active period has no valid hour
-    // in `[min_h, max_h]` (e.g. typing `1` then `2` for `12:00..=12:59`).
-    let period_has_valid = |pm: bool| if pm { max_h >= 12 } else { min_h < 12 };
-    let effective_pm = is_pm.filter(|&pm| typed == 0 || period_has_valid(pm));
+    // `is_pm` comes from `TimeFieldState::explicit_pm`, so `None` covers both unset period and
+    // the implicit AM default applied on the first H12 digit (preserving both AM and PM, e.g.
+    // `11 AM` and `12 PM` for `11:00..=12:59`, until the user explicitly chooses a period).
     let allowed = |h: u32| -> bool {
         if !(1..=12).contains(&h) {
             return false;
         }
         let am = (h % 12) as u8;
         let in_range = |h24: u8| h24 >= min_h && h24 <= max_h;
-        match effective_pm {
+        match is_pm {
             Some(false) => in_range(am),
             Some(true) => in_range(am + 12),
             None => in_range(am) || in_range(am + 12),
@@ -276,7 +277,7 @@ fn h12_hour_disabled_mask(
     mask
 }
 
-/// Evaluates [`rune_headless::step_segment_phase`]'s digit reachability for one segment.
+/// Evaluates [`crate::date_time::step_segment_phase`]'s digit reachability for one segment.
 fn segment_disabled_mask(buf: u32, typed: u8, max_digits: u8, lo: u32, hi: u32) -> [bool; 10] {
     let mut mask = [true; 10];
     if lo > hi || typed >= max_digits {

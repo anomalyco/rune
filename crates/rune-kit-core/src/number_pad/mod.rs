@@ -24,13 +24,8 @@
 //!   backings with 1 pt `border_strong` (or `text_base` under forced colours) borders under
 //!   Increase Contrast.
 
-mod date;
 mod dispatch;
-mod entry;
 mod render;
-mod segments;
-mod state;
-mod time;
 
 use std::rc::Rc;
 
@@ -41,17 +36,13 @@ use rune_headless::{
 
 use crate::{ButtonVariant, ControlSize, Kit, State, nonblank};
 
-pub use date::DatePadBuffer;
-pub use entry::{
-    NumericEntryConfig, PadEntryOutcome, PadKey, StringEditOutcome, apply_pad_key_to_string, key_event_to_pad_key,
-    pad_key_to_key_event,
+pub use rune_headless::number_pad::{
+    BackspaceHold, DEFAULT_CLEAR_DELAY, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_INTERVAL,
+    DatePadBuffer, DateTimePadBuffer, NumberPadEffect, NumberPadEvent, NumberPadHoldConfig,
+    NumberPadPhase, NumberPadState, NumericEntryConfig, PadEntryOutcome, PadKey, StringEditOutcome,
+    TimePadBuffer, apply_pad_key_to_string, date_disabled_digits, date_time_disabled_digits,
+    key_event_to_pad_key, pad_key_to_key_event, time_disabled_digits,
 };
-pub use segments::{date_disabled_digits, date_time_disabled_digits, time_disabled_digits};
-pub use state::{
-    BackspaceHold, DEFAULT_CLEAR_DELAY, DEFAULT_REPEAT_DELAY, DEFAULT_REPEAT_INTERVAL, NumberPadEffect, NumberPadEvent,
-    NumberPadHoldConfig, NumberPadPhase, NumberPadState,
-};
-pub use time::{DateTimePadBuffer, TimePadBuffer};
 
 use dispatch::{
     Binding, DateLens, DateTimeLens, DispatchConfig, KeyCallback, StringCallback, StringLens, TimeLens,

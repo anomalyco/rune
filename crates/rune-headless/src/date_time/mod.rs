@@ -54,6 +54,9 @@ pub use value::{
     TimeValue, Weekday,
 };
 
+pub(crate) use slots::DEFAULT_STEP_YEAR;
+pub(crate) use value::{MAX_YEAR, MIN_YEAR, SECONDS_PER_DAY};
+
 #[cfg(test)]
 #[path = "unit_tests.rs"]
 mod unit_tests;
