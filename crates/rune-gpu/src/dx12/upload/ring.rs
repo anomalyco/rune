@@ -743,11 +743,7 @@ impl UploadRing {
     }
 
     #[inline]
-    fn retire_slab(
-        slab: UploadSlab,
-        recycled: &mut Vec<UploadSlab>,
-        dropped: &mut SmallBuf<UploadSlab, 4>,
-    ) {
+    fn retire_slab(slab: UploadSlab, recycled: &mut Vec<UploadSlab>, dropped: &mut SmallBuf<UploadSlab, 4>) {
         if slab.transient || recycled.len() >= 4 { dropped.push(slab); } else { recycled.push(slab); }
     }
 
@@ -756,18 +752,21 @@ impl UploadRing {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let inner = &mut *guard;
+            // Reserve before popping so OOM cannot drop a slab under `self.inner`
+            // (count by `serial` only; `UploadSlice::drop` may zero `active_leases` concurrently).
+            let max_drop = inner.in_flight.iter().filter(|s| s.serial <= completed).count()
+                + inner.active.iter().filter(|s| s.serial > 0 && s.serial <= completed).count();
+            if max_drop > 4 { dropped_transients.reserve(max_drop); }
             for _ in 0..inner.in_flight.len() {
                 let Some(slab) = inner.in_flight.pop_front() else { break };
-                if slab.serial <= completed && slab.inner.active_leases.load(Ordering::Acquire) == 0
-                {
+                if slab.serial <= completed && slab.inner.active_leases.load(Ordering::Acquire) == 0 {
                     Self::retire_slab(slab, &mut inner.recycled, &mut dropped_transients);
                 } else {
                     inner.in_flight.push_back(slab);
                 }
             }
             for slab in inner.active.extract_if(.., |slab| {
-                slab.serial > 0
-                    && slab.serial <= completed
+                slab.serial > 0 && slab.serial <= completed
                     && slab.inner.active_leases.load(Ordering::Acquire) == 0
             }) {
                 Self::retire_slab(slab, &mut inner.recycled, &mut dropped_transients);
