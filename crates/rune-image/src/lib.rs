@@ -338,11 +338,6 @@ pub use app_icon::app_icon_rgba;
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
 pub use cache::{ImageCache, RgbaError};
-pub use persistent::{
-    CacheControl, CacheKey, CachedEntry, CachedMeta, ConditionalRequest, FetchResponse,
-    PersistentCache, PersistentCacheConfig, PersistentCacheError, PersistentCacheStats, cache_key,
-    cache_key_scoped,
-};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
@@ -392,6 +387,7 @@ pub use ktx2::{ktx2_body_decodes, take_fs_ops_on_current_thread};
 #[doc(hidden)]
 pub use mips::take_sub_mip_builds_on_current_thread;
 pub use pdf::{PageImage, PdfPreview, PdfPreviewError};
+pub use persistent::*;
 pub use pixels::Pixels;
 pub use place::{Align, ImageFilter, PixelsWrap, SurfaceFit, SurfacePlace};
 pub use png_encode::encode_png_rgba8;
@@ -800,22 +796,4 @@ impl State {
         }
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    pub(crate) fn set_following(&self, canonical: Option<Arc<State>>) {
-        let old = std::mem::replace(
-            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
-            canonical,
-        );
-        drop(old);
-    }
-}
-
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-impl Drop for State {
-    fn drop(&mut self) {
-        let cancel_id = self.fetch_cancel.swap(0, std::sync::atomic::Ordering::AcqRel);
-        if cancel_id != 0 {
-            from_url::cancel_fetch(cancel_id);
-        }
-    }
 }

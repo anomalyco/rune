@@ -476,18 +476,36 @@ impl Image {
             return (false, matches!(self.0.decoded.get(), Some(Ok(_))));
         }
         let _ = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (slot, has_mips) = match canonical.decoded.get() {
-            Some(Ok(DecodedSlot::Retained(decoded))) => {
-                self.0.pixels.store_mips(Arc::clone(decoded));
-                (Ok(DecodedSlot::Retained(Arc::clone(decoded))), true)
+        let (slot, has_mips) = if let Some(decoded) = canonical.revalidated_decoded() {
+            self.0.pixels.store_mips(Arc::clone(&decoded));
+            (Ok(DecodedSlot::Retained(decoded)), true)
+        } else {
+            match canonical.decoded.get() {
+                Some(Ok(DecodedSlot::Retained(decoded))) => {
+                    self.0.pixels.store_mips(Arc::clone(decoded));
+                    (Ok(DecodedSlot::Retained(Arc::clone(decoded))), true)
+                }
+                Some(Ok(DecodedSlot::GpuOnly(handle))) => {
+                    handle.attach_follower_state(Arc::downgrade(&self.0));
+                    self.0
+                        .pixels
+                        .store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
+                    (Ok(DecodedSlot::GpuOnly(Arc::clone(handle))), true)
+                }
+                Some(Err(f)) => (
+                    Err(DecodeFailure {
+                        error: f.error.clone(),
+                        not_found: f.not_found,
+                    }),
+                    false,
+                ),
+                None => (
+                    Err(DecodeFailure::from(crate::ImageError(
+                        "canonical decode cancelled".into(),
+                    ))),
+                    false,
+                ),
             }
-            Some(Ok(DecodedSlot::GpuOnly(handle))) => {
-                handle.attach_follower_state(Arc::downgrade(&self.0));
-                self.0.pixels.store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
-                (Ok(DecodedSlot::GpuOnly(Arc::clone(handle))), true)
-            }
-            Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
-            None => (Err(DecodeFailure::from(crate::ImageError("canonical decode cancelled".into()))), false),
         };
         let set_ok = self.0.decoded.set(slot).is_ok();
         (set_ok && has_mips, matches!(self.0.decoded.get(), Some(Ok(_))))

@@ -153,7 +153,7 @@ export async function idbPut(dbName, keyHex, bytes, payloadBytes, maxBytes, maxE
 
 export async function idbDelete(dbName, keyHex) {
     const db = await openDb(dbName);
-    if (!db) return false;
+    if (!db) return null;
     return new Promise((resolve) => {
         try {
             const tx = db.transaction(STORE, 'readwrite');
@@ -167,26 +167,26 @@ export async function idbDelete(dbName, keyHex) {
                 }
             };
             tx.oncomplete = () => resolve(existed);
-            tx.onerror = () => resolve(false);
-            tx.onabort = () => resolve(false);
+            tx.onerror = () => resolve(null);
+            tx.onabort = () => resolve(null);
         } catch {
-            resolve(false);
+            resolve(null);
         }
     });
 }
 
 export async function idbClear(dbName) {
     const db = await openDb(dbName);
-    if (!db) return;
-    await new Promise((resolve) => {
+    if (!db) return false;
+    return new Promise((resolve) => {
         try {
             const tx = db.transaction(STORE, 'readwrite');
             tx.objectStore(STORE).clear();
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => resolve();
-            tx.onabort = () => resolve();
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
         } catch {
-            resolve();
+            resolve(false);
         }
     });
 }

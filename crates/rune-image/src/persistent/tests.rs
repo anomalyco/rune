@@ -124,9 +124,15 @@ fn disk_hit_miss_overwrite_reopen_and_eviction() {
     assert!(cache.get(kc).is_some());
     assert!(cache.stats().bytes <= 20 && cache.stats().evictions >= 1);
 
-    // Reopen across restarts preserves verified entries and cleans stale .tmp files.
+    // Reopen across restarts preserves verified entries and cleans only stale .tmp files.
     let stale_tmp = dir.0.join(&key_to_hex(ka)[..2]).join("stale.1.2.tmp");
     fs::write(&stale_tmp, b"partial").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_tmp)
+        .unwrap()
+        .set_modified(rune_core::time::system_now() - Duration::from_secs(120))
+        .unwrap();
     drop(cache);
     let reopened = PersistentCache::open_dir(&dir.0, cfg).unwrap();
     assert_eq!(&*reopened.get(ka).unwrap().bytes, b"1234567890");
@@ -256,7 +262,7 @@ fn image_cache_fetch_persistent_hit_and_stale_while_revalidate() {
 
     // 3. Stale entry with 304 Not Modified keeps pixels and refreshes ETag/TTL.
     assert!(
-        pers.touch_meta(key, Some("\"v1\""), None, Some("no-cache"))
+        pers.touch_meta(key, Some("\"v1\""), None, Some("max-age=0"))
             .unwrap()
     );
     let ic_304 = ImageCache::new(Arc::new(|| {})).with_persistent_cache(pers.clone());
@@ -282,7 +288,7 @@ fn image_cache_fetch_persistent_hit_and_stale_while_revalidate() {
 
     // 4. Stale entry renders 1x1 immediately and hot-swaps to 2x2 once fetcher returns Fresh.
     assert!(
-        pers.touch_meta(key, Some("\"v1b\""), None, Some("no-cache"))
+        pers.touch_meta(key, Some("\"v1b\""), None, Some("max-age=0"))
             .unwrap()
     );
     let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -306,6 +312,10 @@ fn image_cache_fetch_persistent_hit_and_stale_while_revalidate() {
         Ok([1, 1]),
         "stale cached image must render before fetcher finishes"
     );
+    assert_eq!(
+        img3.with_mip(0, |w, h, b| (w, h, b.to_vec())),
+        Some((1, 1, vec![255, 0, 0, 255]))
+    );
     tx.send(()).unwrap();
     done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let deadline = rune_core::time::now() + Duration::from_secs(5);
@@ -318,5 +328,122 @@ fn image_cache_fetch_persistent_hit_and_stale_while_revalidate() {
         "handle must hot-swap to revalidated 2x2 image"
     );
     assert_eq!(img3.wait(), Ok([2, 2]));
+    assert_eq!(
+        img3.with_mip(0, |w, h, b| (w, h, b.to_vec())),
+        Some((2, 2, green2x2.clone())),
+        "with_mip must reflect hot-swapped green pixels"
+    );
+    assert_eq!(img3.to_rgba(), Some((2, 2, green2x2.clone())));
+    assert_eq!(img3.mip_to_rgba(0), Some((2, 2, green2x2.clone())));
+    assert_eq!(img3.mip_count(), 2);
+    assert!(img3.decoded_bytes() >= 16);
+    assert_eq!(img3.pixels().to_rgba(), Some((2, 2, green2x2.clone())));
     assert_eq!(pers.get(key).unwrap().meta.etag.as_deref(), Some("\"v2\""));
+
+    // 5. Expired entry with must-revalidate holds back stale pixels until revalidation completes.
+    assert!(
+        pers.touch_meta(
+            key,
+            Some("\"v2\""),
+            None,
+            Some("max-age=0, must-revalidate")
+        )
+        .unwrap()
+    );
+    let (mr_tx, mr_rx) = std::sync::mpsc::channel::<()>();
+    let (mr_entered_tx, mr_entered_rx) = std::sync::mpsc::channel::<()>();
+    let ic_mr = ImageCache::new(Arc::new(|| {})).with_persistent_cache(pers.clone());
+    let img_mr = ic_mr.fetch_persistent(key, move |req| {
+        assert_eq!(req.etag.as_deref(), Some("\"v2\""));
+        mr_entered_tx.send(()).ok();
+        mr_rx.recv_timeout(Duration::from_secs(5)).ok();
+        Ok(FetchResponse::NotModified {
+            etag: Some("\"v2b\"".into()),
+            last_modified: None,
+            cache_control: Some("max-age=3600".into()),
+        })
+    });
+    mr_entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        !img_mr.is_ready(),
+        "must-revalidate must not serve stale pixels before 304"
+    );
+    mr_tx.send(()).unwrap();
+    assert_eq!(img_mr.wait(), Ok([2, 2]));
+    assert_eq!(img_mr.mip_to_rgba(0), Some((2, 2, green2x2)));
+    assert_eq!(pers.get(key).unwrap().meta.etag.as_deref(), Some("\"v2b\""));
+
+    // 6. Expired must-revalidate entry propagates fetcher error instead of serving stale pixels.
+    assert!(
+        pers.touch_meta(key, Some("\"v2b\""), None, Some("no-cache"))
+            .unwrap()
+    );
+    let ic_err = ImageCache::new(Arc::new(|| {})).with_persistent_cache(pers.clone());
+    let img_err = ic_err.fetch_persistent(key, |_| Err(crate::ImageError("offline".into())));
+    assert!(
+        img_err.wait().is_err(),
+        "must-revalidate must fail when revalidation fails"
+    );
+}
+
+#[test]
+fn disk_preserves_fresh_tmp_cleans_old_tmp_and_coordinates_shared_dir() {
+    let dir = TempDir::new("concurrent-tmp");
+    let cfg = PersistentCacheConfig::new()
+        .with_max_bytes(20)
+        .with_max_entries(2)
+        .with_stale_tmp_age(Duration::from_secs(60));
+    let ka = cache_key("shared-a");
+    let kb = cache_key("shared-b");
+    let kc = cache_key("shared-c");
+
+    let c1 = PersistentCache::open_dir(&dir.0, cfg).unwrap();
+    let c2 = PersistentCache::open_dir(&dir.0, cfg).unwrap();
+    assert!(c1.put(ka, b"aaaaaaaa", CachedMeta::default()).unwrap());
+    // Sibling instance discovers newly written key without reopen.
+    assert_eq!(c2.get(ka).unwrap().bytes.as_ref(), b"aaaaaaaa");
+
+    // Place a fresh .tmp (age ~0s) and an old .tmp (age 120s) in ka's bucket.
+    let bucket = dir.0.join(&key_to_hex(ka)[..2]);
+    let fresh_tmp = bucket.join("active.1.0.tmp");
+    let old_tmp = bucket.join("stale.1.0.tmp");
+    fs::write(&fresh_tmp, b"in-flight").unwrap();
+    fs::write(&old_tmp, b"abandoned").unwrap();
+    let old_time = rune_core::time::system_now() - Duration::from_secs(120);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&old_tmp)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let c3 = PersistentCache::open_dir(&dir.0, cfg).unwrap();
+    assert!(c3.get(ka).is_some());
+    assert!(
+        fresh_tmp.exists(),
+        "fresh .tmp from concurrent writer must not be deleted"
+    );
+    assert!(
+        !old_tmp.exists(),
+        "stale .tmp older than stale_tmp_age must be cleaned"
+    );
+
+    // Simulate external deletion before eviction: removing kb externally must not error or inflate
+    // eviction count when c1 writes kc over capacity.
+    assert!(c1.put(kb, b"bbbbbbbb", CachedMeta::default()).unwrap());
+    let kb_hex = key_to_hex(kb);
+    let kb_path = dir
+        .0
+        .join(&kb_hex[..2])
+        .join(format!("{}.rnic", &kb_hex[2..]));
+    fs::remove_file(&kb_path).unwrap();
+    let ev_before = c1.stats().evictions;
+    assert!(c1.put(kc, b"cccccccc", CachedMeta::default()).unwrap());
+    assert_eq!(
+        c1.stats().evictions,
+        ev_before,
+        "already-deleted entry must not count as evicted"
+    );
+    assert_eq!(c1.get(ka).unwrap().bytes.as_ref(), b"aaaaaaaa");
+    assert_eq!(c1.get(kc).unwrap().bytes.as_ref(), b"cccccccc");
 }

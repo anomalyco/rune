@@ -142,6 +142,9 @@ impl Image {
     /// assert!(!img.is_animated());
     /// ```
     pub fn decoded_bytes(&self) -> usize {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return d.decoded_bytes();
+        }
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.decoded_bytes(),
             Some(DecodedSlot::GpuOnly(h)) => h.decoded_bytes(),
@@ -156,6 +159,9 @@ impl Image {
     /// [`crate::ImageLimits::with_first_frame_only`] enabled, and for animations that fell back to
     /// their first frame still.
     pub fn is_animated(&self) -> bool {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return d.motion.is_some();
+        }
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.motion.is_some(),
             Some(DecodedSlot::GpuOnly(_)) | None => false,
@@ -165,6 +171,13 @@ impl Image {
     /// still images (including single-frame containers, `first_frame_only`, and fallback stills),
     /// and `N >= 2` for multi-frame animations.
     pub fn frame_count(&self) -> usize {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return match &d.motion {
+                Some(motion) => motion.effective_ends().len(),
+                None if d.is_non_empty() => 1,
+                None => 0,
+            };
+        }
         let Some(Ok(slot)) = self.decoded_slot() else { return 0; };
         match slot {
             DecodedSlot::Retained(d) => match &d.motion {
@@ -178,6 +191,9 @@ impl Image {
     /// Total loop duration in seconds for multi-frame animations, or `None` for stills, pending
     /// images, and decode errors.
     pub fn duration(&self) -> Option<f64> {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return d.motion.as_deref()?.effective_ends().last().copied();
+        }
         self.frame_ends()?.last().copied()
     }
     /// Cumulative end timestamps in seconds for each frame of a multi-frame animation (frame 0's
@@ -196,6 +212,9 @@ impl Image {
     /// [`ColorGamut::Srgb`](crate::ColorGamut::Srgb) otherwise (including while pending or on
     /// decode error).
     pub fn gamut(&self) -> crate::ColorGamut {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return d.gamut;
+        }
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.gamut,
             Some(DecodedSlot::GpuOnly(h)) => h.meta.gamut,
@@ -287,7 +306,9 @@ impl Image {
             DecodedSlot::GpuOnly(h) => Ok(h.meta.size),
         }
     }
-    /// Hot-swaps decoded pixels in place after background stale-while-revalidate succeeds.
+    /// Hot-swaps decoded pixels in place after background stale-while-revalidate succeeds,
+    /// replacing the active decoded payload seen by readbacks and GPU uploaders, bumping pixel
+    /// generation, releasing any prior GPU-only CPU snapshot, and dropping stale GPU handles.
     #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
     pub(crate) fn replace_decoded(self, decoded: Arc<Decoded>, waker: &rune_core::Waker) {
         let old = self
@@ -297,12 +318,31 @@ impl Image {
             .unwrap_or_else(|e| e.into_inner())
             .replace(Arc::clone(&decoded));
         drop(old);
+        if let Some(Ok(DecodedSlot::GpuOnly(handle))) = self.0.decoded.get()
+            && let Some(prev) = handle.snapshot()
+        {
+            handle.release_cpu(&prev);
+        }
         self.0.pixels.store_mips(decoded);
         self.0.gpu.clear_all();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if self.0.gpu.warm_requested() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
+        }
         let pending = finish::PendingPixels::from_state(&self.0);
         drop(self);
         pending.notify();
         waker();
+    }
+
+    pub(crate) fn current_decoded_arc(&self) -> Option<Arc<Decoded>> {
+        if let Some(d) = self.0.revalidated_decoded() {
+            return Some(d);
+        }
+        match self.decoded_slot()?.ok()? {
+            DecodedSlot::Retained(d) => Some(Arc::clone(d)),
+            DecodedSlot::GpuOnly(h) => h.snapshot(),
+        }
     }
 
     pub(crate) fn decoded_slot(&self) -> Option<Result<&DecodedSlot, &ImageError>> {
@@ -317,6 +357,37 @@ impl Image {
             }
             Err(f) => Err(&f.error),
         })
+    }
+}
+
+impl crate::State {
+    #[inline]
+    pub(crate) fn revalidated_decoded(&self) -> Option<Arc<Decoded>> {
+        self.revalidated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn set_following(&self, canonical: Option<Arc<crate::State>>) {
+        let old = std::mem::replace(
+            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
+            canonical,
+        );
+        drop(old);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+impl Drop for crate::State {
+    fn drop(&mut self) {
+        let cancel_id = self
+            .fetch_cancel
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if cancel_id != 0 {
+            crate::from_url::cancel_fetch(cancel_id);
+        }
     }
 }
 

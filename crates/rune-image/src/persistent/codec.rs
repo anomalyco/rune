@@ -5,55 +5,34 @@
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use std::collections::HashMap;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use std::sync::Arc;
 
 use super::CacheKey;
 use super::CachedEntry;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use super::PersistentCacheConfig;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use super::{CachedMeta, now_unix_secs};
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) const MAGIC: [u8; 8] = *b"RNICACH1";
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) const VERSION: u16 = 1;
 /// Fixed binary header size (`116` bytes):
 /// `magic(8) + ver(2) + flags(2) + key(32) + stored(8) + accessed(8) + expires(8)
 ///  + etag_len(2) + lm_len(2) + ct_len(2) + reserved(2) + payload_len(8) + hash(32)`.
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) const HEADER_BYTES: usize = 116;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 const FLAG_HAS_EXPIRES: u16 = 1 << 0;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 const FLAG_MUST_REVALIDATE: u16 = 1 << 1;
 
 pub(super) const MAX_ETAG_BYTES: usize = 1_024;
 pub(super) const MAX_LAST_MOD_BYTES: usize = 128;
 pub(super) const MAX_CONTENT_TYPE_BYTES: usize = 256;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) const MAX_META_STRINGS_BYTES: usize =
     MAX_ETAG_BYTES + MAX_LAST_MOD_BYTES + MAX_CONTENT_TYPE_BYTES;
 const MAX_IDENT_BYTES: usize = 64;
@@ -73,10 +52,7 @@ pub(super) fn is_valid_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) fn key_to_hex(key: CacheKey) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -87,20 +63,14 @@ pub(super) fn key_to_hex(key: CacheKey) -> String {
     out
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 fn blake3_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = rune_core::blake3::Hasher::new();
     h.update(data);
     *h.finalize().as_bytes()
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) fn encode_entry(key: CacheKey, bytes: &[u8], meta: &CachedMeta) -> Vec<u8> {
     let etag = meta
         .etag
@@ -184,10 +154,7 @@ pub(super) fn decode_header(hdr: &[u8; HEADER_BYTES]) -> Option<(CacheKey, u64, 
     Some((key, accessed, payload_len))
 }
 
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 pub(super) fn decode_entry(
     raw: &[u8],
     expected_key: CacheKey,
@@ -267,32 +234,46 @@ impl MemCache {
         Some(entry.0.clone())
     }
 
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
     pub(super) fn put(&mut self, key: CacheKey, entry: CachedEntry, config: PersistentCacheConfig) {
+        let _evicted = self.put_evicting(key, entry, config);
+    }
+
+    pub(super) fn put_evicting(
+        &mut self,
+        key: CacheKey,
+        entry: CachedEntry,
+        config: PersistentCacheConfig,
+    ) -> Vec<CacheKey> {
+        let mut evicted = Vec::new();
         let max_bytes = config.max_bytes.min(MAX_MEM_FALLBACK_BYTES);
         let max_entries = config.max_entries.min(MAX_MEM_FALLBACK_ENTRIES);
         let sz = entry.bytes.len() as u64;
         if max_bytes == 0 || max_entries == 0 || sz > max_bytes || sz > config.max_entry_bytes {
-            return;
+            return evicted;
         }
         if let Some((old, _)) = self.map.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len() as u64);
         }
         self.next_lru = self.next_lru.wrapping_add(1);
-        self.map.insert(key, (entry, self.next_lru));
+        let seq = self.next_lru;
+        self.map.insert(key, (entry, seq));
         self.total_bytes = self.total_bytes.saturating_add(sz);
         while self.map.len() > max_entries || self.total_bytes > max_bytes {
             let victim = self
                 .map
                 .iter()
                 .filter(|(k, _)| **k != key)
-                .min_by_key(|(_, (_, seq))| *seq)
+                .min_by_key(|(_, (_, s))| *s)
                 .map(|(k, _)| *k);
             let Some(vk) = victim else { break };
             if let Some((old, _)) = self.map.remove(&vk) {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len() as u64);
                 self.evictions = self.evictions.saturating_add(1);
+                evicted.push(vk);
             }
         }
+        evicted
     }
 
     pub(super) fn remove(&mut self, key: CacheKey) -> bool {

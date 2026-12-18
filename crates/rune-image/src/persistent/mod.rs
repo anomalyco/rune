@@ -17,32 +17,23 @@ mod codec;
 mod disk;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod tests;
-#[cfg(all(
-    all(target_arch = "wasm32", target_os = "unknown"),
-    feature = "web-browser"
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 mod web;
 
 use core::error::Error;
 use core::fmt;
 use core::time::Duration;
 use std::sync::Arc;
-#[cfg(all(
-    all(target_arch = "wasm32", target_os = "unknown"),
-    not(feature = "web-browser")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
 use std::sync::Mutex;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use codec::MemCache;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use codec::{HEADER_BYTES, MAX_META_STRINGS_BYTES, decode_header};
+use codec::decode_header;
 use codec::{MAX_CONTENT_TYPE_BYTES, MAX_ETAG_BYTES, MAX_LAST_MOD_BYTES, is_valid_ident};
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
-use codec::{decode_entry, encode_entry, key_to_hex};
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+use codec::{HEADER_BYTES, MAX_META_STRINGS_BYTES, decode_entry, encode_entry, key_to_hex};
 
 /// 32-byte content/URL digest key shared with [`crate::ImageId`].
 pub type CacheKey = [u8; 32];
@@ -85,6 +76,9 @@ pub struct PersistentCacheConfig {
     pub default_ttl: Option<Duration>,
     /// When `true`, native writes call `File::sync_all` before renaming (default: `false`).
     pub sync_writes: bool,
+    /// Minimum age of a leftover `.tmp` file before a disk scan removes it (default: `60s`),
+    /// avoiding deletion of temporary files being written by concurrent cache instances.
+    pub stale_tmp_age: Duration,
 }
 
 impl Default for PersistentCacheConfig {
@@ -94,6 +88,9 @@ impl Default for PersistentCacheConfig {
 }
 
 impl PersistentCacheConfig {
+    /// Default age threshold before a `.tmp` file is treated as abandoned (`60s`).
+    pub const DEFAULT_STALE_TMP_AGE: Duration = Duration::from_secs(60);
+
     /// Creates a config with conservative defaults (`64 MiB`, `4,096` entries, `16 MiB` per entry).
     #[inline]
     pub const fn new() -> Self {
@@ -103,6 +100,7 @@ impl PersistentCacheConfig {
             max_entry_bytes: 16 * 1024 * 1024,
             default_ttl: None,
             sync_writes: false,
+            stale_tmp_age: Self::DEFAULT_STALE_TMP_AGE,
         }
     }
 
@@ -133,6 +131,12 @@ impl PersistentCacheConfig {
     #[inline]
     pub const fn with_sync_writes(mut self, sync_writes: bool) -> Self {
         self.sync_writes = sync_writes;
+        self
+    }
+
+    #[inline]
+    pub const fn with_stale_tmp_age(mut self, stale_tmp_age: Duration) -> Self {
+        self.stale_tmp_age = stale_tmp_age;
         self
     }
 }
@@ -361,15 +365,9 @@ impl Error for PersistentCacheError {}
 enum Store {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     Disk(disk::DiskStore),
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     Web(web::WebStore),
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        not(feature = "web-browser")
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
     Mem(Arc<Mutex<(MemCache, u64, u64)>>),
 }
 
@@ -406,20 +404,14 @@ impl PersistentCache {
             })?;
             Self::open_dir(dirs.cache().join("rune-image").join(namespace), config)
         }
-        #[cfg(all(
-            all(target_arch = "wasm32", target_os = "unknown"),
-            feature = "web-browser"
-        ))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         {
             Ok(Self {
                 config,
                 store: Store::Web(web::WebStore::open(app_id, namespace, config)),
             })
         }
-        #[cfg(all(
-            all(target_arch = "wasm32", target_os = "unknown"),
-            not(feature = "web-browser")
-        ))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
         {
             Ok(Self {
                 config,
@@ -468,15 +460,9 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.stats(),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => w.stats(),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => {
                 let g = m.lock().unwrap_or_else(|e| e.into_inner());
                 PersistentCacheStats {
@@ -498,15 +484,9 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.get(key),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => w.get_sync(key),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => {
                 let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
                 match g.0.get(key) {
@@ -537,18 +517,12 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.put(key, bytes, &meta),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => {
                 w.put_sync(key, bytes, meta);
                 Ok(true)
             }
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => {
                 let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = CachedEntry {
@@ -572,15 +546,9 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.touch_meta(key, etag, last_modified, cache_control),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => Ok(w.touch_meta_sync(key, etag, last_modified, cache_control)),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => {
                 let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(mut entry) = g.0.get(key) else {
@@ -607,15 +575,9 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.remove(key),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => w.remove_sync(key),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => m.lock().unwrap_or_else(|e| e.into_inner()).0.remove(key),
         }
     }
@@ -625,18 +587,12 @@ impl PersistentCache {
         match &self.store {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Store::Disk(d) => d.clear(),
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                feature = "web-browser"
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
             Store::Web(w) => {
                 w.clear_sync();
                 Ok(())
             }
-            #[cfg(all(
-                all(target_arch = "wasm32", target_os = "unknown"),
-                not(feature = "web-browser")
-            ))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
             Store::Mem(m) => {
                 m.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
                 Ok(())
@@ -645,20 +601,14 @@ impl PersistentCache {
     }
 
     /// Reads a verified entry from IndexedDB on browser `wasm32` (falling back to memory).
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     pub async fn get_async(&self, key: CacheKey) -> Option<CachedEntry> {
         let Store::Web(w) = &self.store;
         w.get_async(key).await
     }
 
     /// Writes `bytes` and `meta` to IndexedDB on browser `wasm32` (falling back to memory).
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     pub async fn put_async(
         &self,
         key: CacheKey,
@@ -673,10 +623,7 @@ impl PersistentCache {
     }
 
     /// Refreshes metadata on an existing IndexedDB entry after `304 Not Modified`.
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     pub async fn touch_meta_async(
         &self,
         key: CacheKey,
@@ -690,20 +637,14 @@ impl PersistentCache {
     }
 
     /// Removes `key` from IndexedDB on browser `wasm32`.
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     pub async fn remove_async(&self, key: CacheKey) -> bool {
         let Store::Web(w) = &self.store;
         w.remove_async(key).await
     }
 
     /// Clears all entries from IndexedDB on browser `wasm32`.
-    #[cfg(all(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        feature = "web-browser"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
     pub async fn clear_async(&self) {
         let Store::Web(w) = &self.store;
         w.clear_async().await;

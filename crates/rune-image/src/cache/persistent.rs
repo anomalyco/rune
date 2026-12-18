@@ -8,18 +8,12 @@ use std::sync::{Arc, Weak};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use super::ReloadSpec;
-#[cfg(all(
-    all(target_arch = "wasm32", target_os = "unknown"),
-    feature = "web-browser"
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 use super::fetch::decode_input_web;
 use super::fetch::{build_fetched_input, keyed_id, keyed_scaled_id};
 use super::{Image, ImageCache, ImageError, ImageId, ImageLimits, Pixels, State};
 use crate::decode::scaled_pixels;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-browser"
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
 use crate::decode::wanted;
 use crate::persistent::{
     CachedMeta, ConditionalRequest, FetchResponse, PersistentCache, now_unix_secs,
@@ -57,9 +51,11 @@ impl ImageCache {
     /// Returns a cached [`Image`] for `key`, or resolves it off the UI thread against the attached
     /// [`PersistentCache`] (if any) and caller-supplied conditional `fetcher`.
     ///
-    /// Fresh persistent hits decode without calling `fetcher`. Stale hits render immediately on
-    /// frame 1 and invoke `fetcher` with cached `ETag` / `Last-Modified` validators, hot-swapping
-    /// decoded pixels in place when `fetcher` returns [`FetchResponse::Fresh`] with new bytes.
+    /// Fresh persistent hits decode without calling `fetcher`. Expired entries without
+    /// `must-revalidate` render immediately on frame 1 and invoke `fetcher` with cached `ETag` /
+    /// `Last-Modified` validators, hot-swapping decoded pixels in place when `fetcher` returns
+    /// [`FetchResponse::Fresh`] with new bytes. Expired entries marked `must-revalidate` (or
+    /// `no-cache`) hold back stale pixels until revalidation completes.
     pub fn fetch_persistent<F>(&self, key: ImageId, fetcher: F) -> Image
     where
         F: FnOnce(ConditionalRequest) -> Result<FetchResponse, ImageError> + Send + 'static,
@@ -145,19 +141,13 @@ impl ImageCache {
                 image.finish(Err(ImageError("image fetch worker stopped".into())));
             }
         }
-        #[cfg(all(
-            all(target_arch = "wasm32", target_os = "unknown"),
-            feature = "web-browser"
-        ))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
         {
             rune_core::web_promise::spawn_local(async move {
                 run_web(weak, key, max_px, limits, persistent, waker, fetcher).await;
             });
         }
-        #[cfg(all(
-            all(target_arch = "wasm32", target_os = "unknown"),
-            not(feature = "web-browser")
-        ))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
         {
             run_sync_no_browser(weak, key, max_px, limits, persistent, waker, fetcher);
         }
@@ -182,19 +172,54 @@ fn store_meta(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn attach_reload(
-    state: &State,
+fn prepare_reload(
     input: &crate::Input,
     limits: ImageLimits,
+) -> Option<crate::gpu_only::ReloadInput> {
+    limits
+        .gpu_only()
+        .then(|| crate::gpu_only::ReloadInput::from_input(input))
+        .flatten()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn store_reload(
+    state: &State,
+    reload_input: Option<crate::gpu_only::ReloadInput>,
     waker: &rune_core::Waker,
 ) {
-    if limits.gpu_only()
-        && let Some(reload_input) = crate::gpu_only::ReloadInput::from_input(input)
-    {
+    if let Some(input) = reload_input {
         *state.reload.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReloadSpec {
-            input: reload_input,
+            input,
             waker: waker.clone(),
         });
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[allow(clippy::too_many_arguments)]
+fn decode_and_finish_native(
+    weak: &Weak<State>,
+    key: ImageId,
+    bytes: Arc<[u8]>,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    persistent: Option<&PersistentCache>,
+    waker: &rune_core::Waker,
+    alive: &impl Fn() -> bool,
+) {
+    let input = build_fetched_input(bytes, max_px, limits);
+    let reload_input = prepare_reload(&input, limits);
+    if let Some(decoded) = input.decode(alive) {
+        if decoded.is_err()
+            && let Some(p) = persistent
+        {
+            p.remove(key);
+        }
+        if let Some(strong) = weak.upgrade() {
+            store_reload(&strong, reload_input, waker);
+            Image::new(strong).finish_from_worker(decoded, waker);
+        }
     }
 }
 
@@ -222,7 +247,7 @@ fn run_native<F>(
         .filter(|e| e.bytes.len() <= max_bytes);
 
     let mut rendered_stale = false;
-    let mut stale_bytes: Option<Arc<[u8]>> = None;
+    let mut cached_bytes: Option<Arc<[u8]>> = None;
     let mut req = ConditionalRequest {
         max_bytes,
         etag: None,
@@ -233,39 +258,46 @@ fn run_native<F>(
         let fresh = entry.meta.is_fresh_at(now_unix_secs());
         if fresh {
             super::fetch::drop_caught(fetcher);
-            let input = build_fetched_input(entry.bytes, max_px, limits);
-            if let Some(strong) = weak.upgrade() {
-                attach_reload(&strong, &input, limits, &waker);
-                if let Some(decoded) = input.decode(&alive) {
-                    if decoded.is_err()
-                        && let Some(p) = &persistent
-                    {
-                        p.remove(key);
-                    }
-                    Image::new(strong).finish_from_worker(decoded, &waker);
-                }
-            }
+            decode_and_finish_native(
+                &weak,
+                key,
+                entry.bytes,
+                max_px,
+                limits,
+                persistent.as_ref(),
+                &waker,
+                &alive,
+            );
             return;
         }
-        let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
-        match input.decode(&alive) {
-            Some(Ok(ok_dec)) => {
-                if let Some(strong) = weak.upgrade() {
-                    attach_reload(&strong, &input, limits, &waker);
-                    Image::new(strong)
-                        .finish_from_worker(Ok::<_, crate::DecodeFailure>(ok_dec), &waker);
-                    req.etag = entry.meta.etag.clone();
-                    req.last_modified = entry.meta.last_modified.clone();
-                    rendered_stale = true;
-                    stale_bytes = Some(entry.bytes);
+        if entry.meta.must_revalidate {
+            // Do not serve expired pixels before revalidation succeeds; keep validators and bytes
+            // so a 304 Not Modified can still render without re-downloading.
+            req.etag = entry.meta.etag.clone();
+            req.last_modified = entry.meta.last_modified.clone();
+            cached_bytes = Some(entry.bytes);
+        } else {
+            let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
+            let reload_input = prepare_reload(&input, limits);
+            match input.decode(&alive) {
+                Some(Ok(ok_dec)) => {
+                    if let Some(strong) = weak.upgrade() {
+                        store_reload(&strong, reload_input, &waker);
+                        Image::new(strong)
+                            .finish_from_worker(Ok::<_, crate::DecodeFailure>(ok_dec), &waker);
+                        req.etag = entry.meta.etag.clone();
+                        req.last_modified = entry.meta.last_modified.clone();
+                        rendered_stale = true;
+                        cached_bytes = Some(entry.bytes);
+                    }
                 }
-            }
-            Some(Err(_)) => {
-                if let Some(p) = &persistent {
-                    p.remove(key);
+                Some(Err(_)) => {
+                    if let Some(p) = &persistent {
+                        p.remove(key);
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
     }
 
@@ -279,7 +311,9 @@ fn run_native<F>(
             last_modified,
             cache_control,
         }) => {
-            if rendered_stale && let Some(p) = &persistent {
+            if cached_bytes.is_some()
+                && let Some(p) = &persistent
+            {
                 p.touch_meta(
                     key,
                     etag.as_deref(),
@@ -287,13 +321,27 @@ fn run_native<F>(
                     cache_control.as_deref(),
                 )
                 .ok();
-            } else if !rendered_stale && let Some(strong) = weak.upgrade() {
-                Image::new(strong).finish_from_worker(
-                    Err(ImageError(
-                        "unexpected 304 Not Modified without cached entry".into(),
-                    )),
-                    &waker,
-                );
+            }
+            if !rendered_stale {
+                if let Some(bytes) = cached_bytes {
+                    decode_and_finish_native(
+                        &weak,
+                        key,
+                        bytes,
+                        max_px,
+                        limits,
+                        persistent.as_ref(),
+                        &waker,
+                        &alive,
+                    );
+                } else if let Some(strong) = weak.upgrade() {
+                    Image::new(strong).finish_from_worker(
+                        Err(ImageError(
+                            "unexpected 304 Not Modified without cached entry".into(),
+                        )),
+                        &waker,
+                    );
+                }
             }
         }
         Ok(FetchResponse::Fresh {
@@ -323,22 +371,24 @@ fn run_native<F>(
                 }
             }
             if rendered_stale
-                && stale_bytes
+                && cached_bytes
                     .as_ref()
                     .is_some_and(|old| old.as_ref() == bytes.as_ref())
             {
                 return;
             }
             let input = build_fetched_input(bytes, max_px, limits);
+            let reload_input = prepare_reload(&input, limits);
             if let Some(decoded) = input.decode(&alive) {
                 if rendered_stale {
                     if let Ok(new_dec) = decoded
                         && let Some(strong) = weak.upgrade()
                     {
+                        store_reload(&strong, reload_input, &waker);
                         Image::new(strong).replace_decoded(Arc::new(new_dec), &waker);
                     }
                 } else if let Some(strong) = weak.upgrade() {
-                    attach_reload(&strong, &input, limits, &waker);
+                    store_reload(&strong, reload_input, &waker);
                     Image::new(strong).finish_from_worker(decoded, &waker);
                 }
             }
@@ -351,10 +401,33 @@ fn run_native<F>(
     }
 }
 
-#[cfg(all(
-    all(target_arch = "wasm32", target_os = "unknown"),
-    feature = "web-browser"
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[allow(clippy::too_many_arguments)]
+async fn decode_and_finish_web(
+    weak: &Weak<State>,
+    key: ImageId,
+    bytes: Arc<[u8]>,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+    persistent: Option<&PersistentCache>,
+    waker: &rune_core::Waker,
+    alive: &impl Fn() -> bool,
+) {
+    let input = build_fetched_input(bytes, max_px, limits);
+    if let Some(decoded) = decode_input_web(input, weak, alive).await {
+        if decoded.is_err()
+            && let Some(p) = persistent
+        {
+            let _ = p.remove_async(key).await;
+        }
+        if let Some(strong) = weak.upgrade() {
+            Image::new(strong).finish(decoded);
+            waker();
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 async fn run_web<F>(
     weak: Weak<State>,
     key: ImageId,
@@ -379,7 +452,7 @@ async fn run_web<F>(
         None => None,
     };
     let mut rendered_stale = false;
-    let mut stale_bytes: Option<Arc<[u8]>> = None;
+    let mut cached_bytes: Option<Arc<[u8]>> = None;
     let mut req = ConditionalRequest {
         max_bytes,
         etag: None,
@@ -388,38 +461,43 @@ async fn run_web<F>(
     if let Some(entry) = cached {
         let fresh = entry.meta.is_fresh_at(now_unix_secs());
         if fresh {
-            let input = build_fetched_input(entry.bytes, max_px, limits);
-            if let Some(decoded) = decode_input_web(input, &weak, &alive).await {
-                if decoded.is_err()
-                    && let Some(p) = &persistent
-                {
-                    let _ = p.remove_async(key).await;
-                }
-                if let Some(strong) = weak.upgrade() {
-                    Image::new(strong).finish(decoded);
-                    waker();
-                }
-            }
+            decode_and_finish_web(
+                &weak,
+                key,
+                entry.bytes,
+                max_px,
+                limits,
+                persistent.as_ref(),
+                &waker,
+                &alive,
+            )
+            .await;
             return;
         }
-        let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
-        match decode_input_web(input, &weak, &alive).await {
-            Some(Ok(ok_dec)) => {
-                if let Some(strong) = weak.upgrade() {
-                    Image::new(strong).finish(Ok::<_, crate::DecodeFailure>(ok_dec));
-                    waker();
-                    req.etag = entry.meta.etag.clone();
-                    req.last_modified = entry.meta.last_modified.clone();
-                    rendered_stale = true;
-                    stale_bytes = Some(entry.bytes);
+        if entry.meta.must_revalidate {
+            req.etag = entry.meta.etag.clone();
+            req.last_modified = entry.meta.last_modified.clone();
+            cached_bytes = Some(entry.bytes);
+        } else {
+            let input = build_fetched_input(Arc::clone(&entry.bytes), max_px, limits);
+            match decode_input_web(input, &weak, &alive).await {
+                Some(Ok(ok_dec)) => {
+                    if let Some(strong) = weak.upgrade() {
+                        Image::new(strong).finish(Ok::<_, crate::DecodeFailure>(ok_dec));
+                        waker();
+                        req.etag = entry.meta.etag.clone();
+                        req.last_modified = entry.meta.last_modified.clone();
+                        rendered_stale = true;
+                        cached_bytes = Some(entry.bytes);
+                    }
                 }
-            }
-            Some(Err(_)) => {
-                if let Some(p) = &persistent {
-                    let _ = p.remove_async(key).await;
+                Some(Err(_)) => {
+                    if let Some(p) = &persistent {
+                        let _ = p.remove_async(key).await;
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
     }
     if !alive() {
@@ -431,7 +509,9 @@ async fn run_web<F>(
             last_modified,
             cache_control,
         }) => {
-            if rendered_stale && let Some(p) = &persistent {
+            if cached_bytes.is_some()
+                && let Some(p) = &persistent
+            {
                 let _ = p
                     .touch_meta_async(
                         key,
@@ -440,11 +520,26 @@ async fn run_web<F>(
                         cache_control.as_deref(),
                     )
                     .await;
-            } else if !rendered_stale && let Some(strong) = weak.upgrade() {
-                Image::new(strong).finish(Err(ImageError(
-                    "unexpected 304 Not Modified without cached entry".into(),
-                )));
-                waker();
+            }
+            if !rendered_stale {
+                if let Some(bytes) = cached_bytes {
+                    decode_and_finish_web(
+                        &weak,
+                        key,
+                        bytes,
+                        max_px,
+                        limits,
+                        persistent.as_ref(),
+                        &waker,
+                        &alive,
+                    )
+                    .await;
+                } else if let Some(strong) = weak.upgrade() {
+                    Image::new(strong).finish(Err(ImageError(
+                        "unexpected 304 Not Modified without cached entry".into(),
+                    )));
+                    waker();
+                }
             }
         }
         Ok(FetchResponse::Fresh {
@@ -475,7 +570,7 @@ async fn run_web<F>(
                 }
             }
             if rendered_stale
-                && stale_bytes
+                && cached_bytes
                     .as_ref()
                     .is_some_and(|old| old.as_ref() == bytes.as_ref())
             {
@@ -504,10 +599,7 @@ async fn run_web<F>(
     }
 }
 
-#[cfg(all(
-    all(target_arch = "wasm32", target_os = "unknown"),
-    not(feature = "web-browser")
-))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-browser")))]
 fn run_sync_no_browser<F>(
     weak: Weak<State>,
     key: ImageId,
