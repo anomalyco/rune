@@ -232,4 +232,21 @@ fn declarative_bound_sanitizes_and_matches_by_value() {
     let ext = Bound::new(&live, Property::Width);
     assert!(!ext.same_identity(&zero));
     assert!(!ext.matches_for_diff(&zero));
+
+    // Struct literal stays unchanged (5 fields) and defaults to MODE_LIVE.
+    let literal = Bound {
+        source: Source::new(0),
+        property: Property::Width,
+        enter: None,
+        leave: None,
+        seen: None,
+    };
+    assert_eq!(literal.mode(), Bound::MODE_LIVE);
+    assert!(!literal.is_declarative());
+
+    // Replacing a declarative target preserves mode stored on Source.
+    let mut open_mut = Bound::declarative_auto(true, anim, Property::Height);
+    open_mut.replace_target_f32(120.0);
+    assert_eq!(open_mut.mode(), Bound::MODE_AUTO_OPEN);
+    assert!(open_mut.is_auto_open());
 }

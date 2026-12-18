@@ -493,7 +493,7 @@ fn enter_node<E: FlattenEl>(
             {
                 let sz = t.taffy.style(old.taffy).size();
                 let cur = if is_height { sz.height } else { sz.width };
-                if b.mode == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
+                if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
                     super::live_size::sanitize_live_size(old.local.h).map(length)
                 } else {
                     Some(cur)

@@ -235,7 +235,7 @@ impl timer_wake::FrameState {
                 {
                     for bound in &mut rare.live {
                         bound.attach(&self.live_clock, clock);
-                        if bound.mode == crate::live::Bound::MODE_AUTO_CLOSED
+                        if bound.mode() == crate::live::Bound::MODE_AUTO_CLOSED
                             || (bound.is_auto_open()
                                 && scene.store().is_animating(node_id, P_LIVE_H))
                         {

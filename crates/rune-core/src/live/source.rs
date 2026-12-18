@@ -111,6 +111,7 @@ pub struct Source {
     id: u64,
     slot: LiveSlot,
     listeners: AtomicPtr<Listener>,
+    mode: u8,
 }
 
 impl Source {
@@ -119,13 +120,23 @@ impl Source {
     }
 
     pub(super) fn new_with_kind(value: u128, initial_kind: u64) -> Arc<Self> {
+        Self::new_with_kind_and_mode(value, initial_kind, super::Bound::MODE_LIVE)
+    }
+
+    pub(super) fn new_with_kind_and_mode(value: u128, initial_kind: u64, mode: u8) -> Arc<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             slot: LiveSlot::new(value, initial_kind),
             listeners: AtomicPtr::new(std::ptr::null_mut()),
             linear: None,
+            mode,
         })
+    }
+
+    #[inline]
+    pub(super) fn mode(&self) -> u8 {
+        self.mode
     }
 
     #[inline]

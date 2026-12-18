@@ -532,3 +532,59 @@ fn animated_height_auto_opens_closes_clips_reverses_and_restores_auto() {
     assert!(node_height_is_auto(&rt, "panel"));
     assert!(!node_is_collapsing(&rt, "panel"));
 }
+
+#[test]
+fn decay_curve_normalizes_to_instant_and_reaches_requested_target_from_rest() {
+    struct State {
+        w: f32,
+        h: f32,
+        open: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let decay = Curve::Decay(crate::Decay::IOS_NORMAL);
+        col()
+            .size(400.0, 400.0)
+            .child(
+                el().key("box")
+                    .fill(ACCENT)
+                    .animated_width(s.w, decay)
+                    .animated_height(s.h, decay),
+            )
+            .child(
+                col()
+                    .key("panel")
+                    .w(200.0)
+                    .fill(PANEL)
+                    .animated_height_auto(s.open, decay)
+                    .child(el().w_full().h(120.0)),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            w: 40.0,
+            h: 20.0,
+            open: false,
+        },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_system_reduced_motion(false);
+    rt.frame(0.0);
+    assert!((rect_of(&rt, "box")[2] - 40.0).abs() < 1e-2);
+    assert!((rect_of(&rt, "box")[3] - 20.0).abs() < 1e-2);
+    assert!(rect_of(&rt, "panel")[3].abs() < 1e-2);
+
+    rt.update(|s, _| {
+        s.w = 180.0;
+        s.h = 90.0;
+        s.open = true;
+    });
+    assert!(!rt.frame(1.0 / 60.0));
+    assert!((rect_of(&rt, "box")[2] - 180.0).abs() < 1e-2);
+    assert!((rect_of(&rt, "box")[3] - 90.0).abs() < 1e-2);
+    assert!((rect_of(&rt, "panel")[3] - 120.0).abs() < 1e-2);
+    assert!(node_height_is_auto(&rt, "panel"));
+    assert!(!node_is_collapsing(&rt, "panel"));
+}

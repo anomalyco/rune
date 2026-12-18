@@ -71,9 +71,9 @@ fn carry_declarative_live(
             bound.mark_pending_set();
             *collapse = Some(true);
         }
-    } else if bound.mode == crate::live::Bound::MODE_AUTO_CLOSED {
+    } else if bound.mode() == crate::live::Bound::MODE_AUTO_CLOSED {
         *collapse = Some(true);
-        let changed = previous.mode != crate::live::Bound::MODE_AUTO_CLOSED;
+        let changed = previous.mode() != crate::live::Bound::MODE_AUTO_CLOSED;
         if lands_all || (snap_change && changed) {
             bound.seen = None;
         } else {
