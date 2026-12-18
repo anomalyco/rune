@@ -50,7 +50,7 @@ impl Queue {
     }
 
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        let Some(raw) = &buffer.raw else { return };
+        let Some(raw) = buffer.raw_vulkan() else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
             resources::report_vk_error(&self.0.shared.error_hub, &err);
         }
@@ -77,7 +77,7 @@ impl Queue {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        let Some(tex) = &texture.texture.raw else { return };
+        let Some(tex) = texture.texture.raw_vulkan() else { return };
         let start = usize::try_from(layout.offset).unwrap_or(data.len());
         let slice = data.get(start..).unwrap_or(&[]);
         if let Err(err) = self.0.write_texture(
@@ -368,7 +368,7 @@ impl SurfaceTexture {
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
         if !st.acquire_consumed && !st.present_signaled { st.submit_failed = true; }
         if !st.present_signaled {
-            if let Some(raw_tex) = &self.texture.raw {
+            if let Some(raw_tex) = self.texture.raw_vulkan() {
                 st.generation.set_image_layout(st.index, raw_tex.committed_layout(0, 0));
             }
             let transition_cb = super::super::command::VulkanCommandEncoder::new(&self.device.shared)
@@ -743,7 +743,7 @@ impl<'window> Surface<'window> {
         drop(prev_live);
         let hub = Arc::clone(&device.shared.error_hub);
         let wrapped = SurfaceTexture {
-            texture: Texture::valid(tex, Arc::clone(&hub)),
+            texture: Texture::valid(tex),
             suboptimal,
             inner: Arc::clone(&self.inner),
             swapchain_gen: generation,
@@ -788,7 +788,7 @@ pub mod util {
                 usage: descriptor.usage,
                 mapped_at_creation: true,
             });
-            if buffer.raw.is_none() {
+            if buffer.raw_vulkan().is_none() {
                 return buffer;
             }
             if padded > 0 {

@@ -162,11 +162,10 @@ pub(crate) struct VulkanBindGroupInner {
     pub(crate) raw: vk::DescriptorSet,
     pool_id: u64,
     pub(crate) layout: Arc<VulkanBindGroupLayout>,
-    pub(crate) bound_buffers: Vec<VulkanBuffer>,
-    pub(crate) bound_views: Vec<VulkanTextureView>,
-    pub(crate) bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)>,
-    pub(crate) bound_samplers: Vec<VulkanSampler>,
-    pub(crate) dynamic_bindings: Vec<DynamicBufferBinding>,
+    pub(crate) bound_buffers: SmallBuf<VulkanBuffer, 4>,
+    pub(crate) bound_view_layouts: SmallBuf<(VulkanTextureView, vk::ImageLayout), 4>,
+    pub(crate) bound_samplers: SmallBuf<VulkanSampler, 2>,
+    pub(crate) dynamic_bindings: SmallVec<DynamicBufferBinding, 2>,
     pub(crate) last_used_serial: AtomicU64,
     _live: VkLive,
 }
@@ -175,7 +174,7 @@ impl VulkanBindGroupInner {
     pub(crate) fn mark_used(&self, serial: u64) {
         self.last_used_serial.fetch_max(serial, Ordering::AcqRel);
         for b in &self.bound_buffers { b.inner.mark_used(serial); }
-        for v in &self.bound_views { v.inner.mark_used(serial); }
+        for (v, _) in &self.bound_view_layouts { v.inner.mark_used(serial); }
         for s in &self.bound_samplers { s.inner.mark_used(serial); }
     }
 }
@@ -217,13 +216,13 @@ impl VulkanBindGroup {
             SmallVec::with_capacity(counts.write_specs);
         let mut seen_bindings: SmallVec<u32, INLINE_BIND_GROUP_SCRATCH> =
             SmallVec::with_capacity(entries.len());
-        let mut bound_buffers: Vec<VulkanBuffer> = Vec::with_capacity(counts.buffers);
-        let mut bound_views: Vec<VulkanTextureView> = Vec::with_capacity(counts.views);
-        let mut bound_view_layouts: Vec<(VulkanTextureView, vk::ImageLayout)> =
-            Vec::with_capacity(counts.views);
-        let mut bound_samplers: Vec<VulkanSampler> = Vec::with_capacity(counts.samplers);
-        let mut dynamic_bindings: Vec<DynamicBufferBinding> =
-            Vec::with_capacity(counts.dynamic_buffers);
+        let mut bound_buffers: SmallBuf<VulkanBuffer, 4> = SmallBuf::with_capacity(counts.buffers);
+        let mut bound_view_layouts: SmallBuf<(VulkanTextureView, vk::ImageLayout), 4> =
+            SmallBuf::with_capacity(counts.views);
+        let mut bound_samplers: SmallBuf<VulkanSampler, 2> =
+            SmallBuf::with_capacity(counts.samplers);
+        let mut dynamic_bindings: SmallVec<DynamicBufferBinding, 2> =
+            SmallVec::with_capacity(counts.dynamic_buffers);
 
         // Validate every binding's variant, array count, range bounds, and device identity BEFORE
         // allocating a descriptor set or issuing `vkUpdateDescriptorSets` (P0-4, P0-5).
@@ -339,7 +338,6 @@ impl VulkanBindGroup {
                         count: 1,
                         is_buf: false,
                     });
-                    bound_views.push((*view).clone());
                     bound_view_layouts.push(((*view).clone(), image_layout));
                 }
                 (
@@ -371,7 +369,6 @@ impl VulkanBindGroup {
                             image_view: view.raw(),
                             image_layout,
                         });
-                        bound_views.push((*view).clone());
                         bound_view_layouts.push(((*view).clone(), image_layout));
                     }
                     write_specs.push(WriteSpec {
@@ -394,7 +391,6 @@ impl VulkanBindGroup {
                             image_view: plane.raw(),
                             image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         });
-                        bound_views.push(plane.clone());
                         bound_view_layouts.push((plane.clone(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                     }
                     write_specs.push(WriteSpec {
@@ -459,7 +455,6 @@ impl VulkanBindGroup {
                 pool_id,
                 layout: Arc::clone(layout),
                 bound_buffers,
-                bound_views,
                 bound_view_layouts,
                 bound_samplers,
                 dynamic_bindings,
@@ -650,14 +645,13 @@ mod tests {
             count: None,
         };
 
-        // 0 bindings: unused persistent vectors stay at capacity 0.
+        // 0 bindings: persistent inline buffers stay empty and do not spill.
         let bgl0 = device.create_bind_group_layout(&[]).expect("bgl0");
         let bg0 = device.create_bind_group(&bgl0, &[]).expect("bg0");
-        assert_eq!(bg0.inner.bound_buffers.capacity(), 0);
-        assert_eq!(bg0.inner.bound_views.capacity(), 0);
-        assert_eq!(bg0.inner.bound_view_layouts.capacity(), 0);
-        assert_eq!(bg0.inner.bound_samplers.capacity(), 0);
-        assert_eq!(bg0.inner.dynamic_bindings.capacity(), 0);
+        assert!(bg0.inner.bound_buffers.is_empty() && !bg0.inner.bound_buffers.spilled());
+        assert!(bg0.inner.bound_view_layouts.is_empty() && !bg0.inner.bound_view_layouts.spilled());
+        assert!(bg0.inner.bound_samplers.is_empty() && !bg0.inner.bound_samplers.spilled());
+        assert!(bg0.inner.dynamic_bindings.is_empty() && !bg0.inner.dynamic_bindings.spilled());
 
         // 7 bindings (uber-like layout) with out-of-order dynamic buffers sorted ascending.
         let bgl7 = device
@@ -707,10 +701,12 @@ mod tests {
             )
             .expect("bg7");
         assert_eq!((bg7.inner.bound_buffers.len(), bg7.inner.bound_buffers.capacity()), (4, 4));
+        assert!(!bg7.inner.bound_buffers.spilled());
         assert_eq!((bg7.inner.bound_samplers.len(), bg7.inner.bound_samplers.capacity()), (3, 3));
-        assert_eq!(bg7.inner.bound_views.capacity(), 0);
-        assert_eq!(bg7.inner.bound_view_layouts.capacity(), 0);
-        assert_eq!(bg7.inner.dynamic_bindings.capacity(), 2);
+        assert!(bg7.inner.bound_samplers.spilled());
+        assert!(bg7.inner.bound_view_layouts.is_empty() && !bg7.inner.bound_view_layouts.spilled());
+        assert_eq!((bg7.inner.dynamic_bindings.len(), bg7.inner.dynamic_bindings.capacity()), (2, 2));
+        assert!(!bg7.inner.dynamic_bindings.spilled());
         let dyn_pairs: Vec<(u32, u64)> =
             bg7.inner.dynamic_bindings.iter().map(|b| (b.binding, b.bound_size)).collect();
         assert_eq!(dyn_pairs, [(1, 128), (5, 64)]);
@@ -728,9 +724,10 @@ mod tests {
         let bgl16_buf = device.create_bind_group_layout(&layout16_buf).expect("bgl16_buf");
         let bg16_buf = device.create_bind_group(&bgl16_buf, &entries16_buf).expect("bg16_buf");
         assert_eq!((bg16_buf.inner.bound_buffers.len(), bg16_buf.inner.bound_buffers.capacity()), (16, 16));
-        assert_eq!(bg16_buf.inner.bound_samplers.capacity(), 0);
-        assert_eq!(bg16_buf.inner.bound_views.capacity(), 0);
-        assert_eq!(bg16_buf.inner.dynamic_bindings.capacity(), 0);
+        assert!(bg16_buf.inner.bound_buffers.spilled());
+        assert!(bg16_buf.inner.bound_samplers.is_empty() && !bg16_buf.inner.bound_samplers.spilled());
+        assert!(bg16_buf.inner.bound_view_layouts.is_empty() && !bg16_buf.inner.bound_view_layouts.spilled());
+        assert!(bg16_buf.inner.dynamic_bindings.is_empty() && !bg16_buf.inner.dynamic_bindings.spilled());
 
         // 16 sampler bindings (> 12 spill for `img_infos`).
         let layout16_smp: Vec<_> = (0..16u32)
@@ -745,7 +742,8 @@ mod tests {
         let bgl16_smp = device.create_bind_group_layout(&layout16_smp).expect("bgl16_smp");
         let bg16_smp = device.create_bind_group(&bgl16_smp, &entries16_smp).expect("bg16_smp");
         assert_eq!((bg16_smp.inner.bound_samplers.len(), bg16_smp.inner.bound_samplers.capacity()), (16, 16));
-        assert_eq!(bg16_smp.inner.bound_buffers.capacity(), 0);
+        assert!(bg16_smp.inner.bound_samplers.spilled());
+        assert!(bg16_smp.inner.bound_buffers.is_empty() && !bg16_smp.inner.bound_buffers.spilled());
 
         // Duplicate binding rejection (inline and spilled).
         let bgl2 = device

@@ -321,7 +321,7 @@ impl Device {
     ) -> Texture {
         // SAFETY: caller upholds `raw_image` validity and lifetime through `drop_callback`.
         let raw = unsafe { self.0.texture_from_raw(raw_image, desc, drop_callback) };
-        Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
+        Texture::valid(raw)
     }
 
     /// Wraps an external `VkImage` with explicit component swizzle and initial `VkImageLayout`.
@@ -347,7 +347,7 @@ impl Device {
                 initial_layout,
             )
         };
-        Texture::valid(raw, Arc::clone(&self.0.shared.error_hub))
+        Texture::valid(raw)
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -367,10 +367,10 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        let hub = Arc::clone(&self.0.shared.error_hub);
         match self.0.create_buffer(desc) {
-            Ok(b) => Buffer::valid(b, hub),
+            Ok(b) => Buffer::valid(b),
             Err(err) => {
+                let hub = Arc::clone(&self.0.shared.error_hub);
                 resources::report_vk_error(&hub, &err);
                 Buffer::invalid(hub, desc.size, desc.usage)
             }
@@ -379,10 +379,10 @@ impl Device {
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        let hub = Arc::clone(&self.0.shared.error_hub);
         match self.0.create_texture(desc) {
-            Ok(t) => Texture::valid(t, hub),
+            Ok(t) => Texture::valid(t),
             Err(err) => {
+                let hub = Arc::clone(&self.0.shared.error_hub);
                 resources::report_vk_error(&hub, &err);
                 Texture::invalid(hub, desc)
             }
@@ -418,7 +418,8 @@ impl Device {
         };
         // Declared before `raw_entries` so LIFO drops `raw_entries` (which borrows `view_arrays`)
         // strictly before `view_arrays`, including on early `None` returns.
-        let mut view_arrays: Vec<Vec<&super::descriptors::VulkanTextureView>> = Vec::new();
+        let mut view_arrays: SmallBuf<Vec<&super::descriptors::VulkanTextureView>, 4> =
+            SmallBuf::new();
         let mut raw_entries: SmallBuf<VulkanBindGroupEntry<'_>, INLINE_BIND_GROUP_ENTRIES> =
             SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
@@ -434,7 +435,7 @@ impl Device {
         let mut array_cursor = 0usize;
         for entry in desc.entries {
             let resource = match &entry.resource {
-                BindingResource::Buffer(b) => match &b.buffer.raw {
+                BindingResource::Buffer(b) => match b.buffer.raw_vulkan() {
                     Some(buf) => VulkanBindResource::Buffer {
                         buffer: buf,
                         offset: b.offset,
@@ -480,7 +481,7 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.cloned())
@@ -575,7 +576,7 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
@@ -658,7 +659,7 @@ impl Device {
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let Some(layout) = desc.layout.and_then(|l| l.raw.as_ref()) else {
             self.0
                 .shared
@@ -762,5 +763,7 @@ const INLINE_PIPELINE_LAYOUTS: usize = 8;
 
 #[cfg(test)]
 mod parity_tests;
+#[cfg(test)]
+mod resources_tests;
 #[cfg(test)]
 mod tests;

@@ -933,7 +933,7 @@ fn vulkan_exports_same_mip_3d_copy_disjoint_z_slices() {
     queue.submit([enc.finish()]);
     device.poll(PollType::wait_indefinitely()).expect("poll 3d copy");
     assert!(rune_core::task::block_on(scope.pop()).is_none());
-    assert_eq!(vol.raw.as_ref().expect("vol").committed_layout(0, 0), super::super::vk_ffi::ImageLayout::GENERAL);
+    assert_eq!(vol.raw_vulkan().expect("vol").committed_layout(0, 0), super::super::vk_ffi::ImageLayout::GENERAL);
     let rb = device.create_buffer(&BufferDescriptor { label: Some("vol_rb"), size: 128, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut enc2 = device.create_command_encoder(&CommandEncoderDescriptor::default());
     enc2.copy_texture_to_buffer(slice(1), TexelCopyBufferInfo { buffer: &rb, layout: layout(0) }, one);

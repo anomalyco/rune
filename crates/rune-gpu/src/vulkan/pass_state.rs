@@ -24,7 +24,7 @@ pub(crate) const MAX_BIND_GROUPS: usize = 8;
 
 /// Metadata for one dynamic uniform/storage buffer binding inside a `VulkanBindGroup`,
 /// sorted by ascending `binding` number to match Vulkan 1.3 §14.2.7 `pDynamicOffsets` order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DynamicBufferBinding {
     pub(crate) binding: u32,
     pub(crate) is_storage: bool,
