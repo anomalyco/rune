@@ -6,13 +6,18 @@
 //!   and audible default channels, checks/requests `POST_NOTIFICATIONS` on API 33+, posts/replaces/
 //!   removes by string `Notification::id` tag, and routes cold-launch and foreground tap `Intent`
 //!   extras to `on_click` (with FIFO buffering via `prepare` or `android::handle_intent`).
-//! - **macOS & iOS:** `UNUserNotificationCenter`. Only a bundled `.app` can post (`available`);
-//!   `permission` reads the current authorization and `request_permission` asks without posting
-//!   (otherwise the first post asks, and posts are dropped until allowed). On iOS, call
-//!   `prepare` (or `on_click`) before `App::run` to install the delegate before
-//!   `application:didFinishLaunchingWithOptions:` returns; early and cold-launch taps buffer until
-//!   `on_click` is installed and then drain in FIFO order. `set_badge` / `clear_badge` set and
-//!   clear the iOS app icon badge count.
+//! - **macOS & iOS:** `UNUserNotificationCenter`. Only a bundled `.app` with a non-null bundle
+//!   identifier reports `available` (otherwise `UNUserNotificationCenter` calls return early so
+//!   `currentNotificationCenter` does not throw); `permission` reads the current authorization and
+//!   `request_permission` asks without posting (otherwise the first post asks, and posts are
+//!   dropped until allowed). On macOS, every call runs directly on the calling thread with no
+//!   internal thread check or main-queue dispatch, completion and click callbacks run on
+//!   `UNUserNotificationCenter`'s own queues, and `prepare` is a no-op with no click buffer—call
+//!   `on_click` on the main thread before `App::run` (before `applicationDidFinishLaunching:`
+//!   returns) to receive launch-triggering clicks. On iOS, call `prepare` (or `on_click`) before
+//!   `App::run` to install the delegate before `application:didFinishLaunchingWithOptions:` returns;
+//!   early and cold-launch taps buffer until `on_click` is installed and then drain in FIFO order.
+//!   `set_badge` / `clear_badge` set and clear the iOS app icon badge count.
 //! - **Windows:** toast notifications (`Windows.UI.Notifications`) under the app's
 //!   `AppUserModelID`. `register` gives the process that identity, with a name and icon for its
 //!   toasts, or `adopt` takes one an installer registered without writing anything; nothing
@@ -174,10 +179,14 @@ fn deliver_permission(permission: Permission) {
     caught("a permission-change handler", (), || f(permission));
 }
 
-/// Whether this process can post: on macOS and iOS it runs from a `.app` bundle with a bundle
-/// identifier; on Windows `register` gave it an identity; on Linux a notification server answers
-/// on the session bus; on web (`wasm32-unknown-unknown`) the page runs in a secure `Window`
+/// Whether this process can post: on macOS and iOS it runs from a `.app` bundle with a non-null
+/// bundle identifier; on Windows `register` gave it an identity; on Linux a notification server
+/// answers on the session bus; on web (`wasm32-unknown-unknown`) the page runs in a secure `Window`
 /// context exposing `Notification`.
+///
+/// On macOS this reads `NSBundle.mainBundle.bundleIdentifier` and `bundlePath` (ending in `.app`)
+/// on the calling thread without touching `UNUserNotificationCenter` or AppKit, so it is safe from
+/// any thread and before `App::run`.
 pub fn available() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -210,6 +219,13 @@ pub fn available() -> bool {
 /// disabled or unavailable per `ToastNotifier::Setting()` (treating `ERROR_NOT_FOUND` for a newly
 /// registered `AppUserModelID` as allowed), when Windows refused the toast, or on web when
 /// `Notification.permission` is not `"granted"` or `new Notification(...)` throws.
+///
+/// On macOS, `requestAuthorizationWithOptions:completionHandler:` is invoked on the calling thread
+/// (with no internal thread check or main-queue dispatch) and `post` returns `true` before
+/// submission; the actual `addNotificationRequest:withCompletionHandler:` runs asynchronously on
+/// `UNUserNotificationCenter`'s completion queue, and any `expires_after` timer triggers
+/// [`remove`] on libdispatch's `QOS_CLASS_UTILITY` global queue. Internal generation and category
+/// tables are mutex-protected.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(unused_variables))]
 pub fn post(n: &Notification) -> bool {
     if !available() {
@@ -246,6 +262,10 @@ pub fn post(n: &Notification) -> bool {
 /// Windows, removes them from toast history and detaches their in-process `Activated` handlers;
 /// on Linux, removes them from the notification server; on web, closes and detaches tracked
 /// `Notification` instances matching `ids`).
+///
+/// On macOS, returns early when `ids` is empty or not [`available`]; otherwise cancels pending
+/// expiry timers and calls `UNUserNotificationCenter` directly on the calling thread (no internal
+/// thread check or main-queue dispatch; also invoked from libdispatch's utility queue on expiry).
 pub fn remove(ids: &[&str]) {
     if ids.is_empty() || !available() {
         return;
@@ -268,7 +288,10 @@ pub fn remove(ids: &[&str]) {
 /// `cb` may run synchronously on the calling thread or asynchronously on a background thread
 /// (wake the app's loop from it). Reports an empty list when not [`available`].
 ///
-/// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`.
+/// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`
+///   directly on the calling thread (no internal thread check or main-queue dispatch). When not
+///   [`available`], `cb(Vec::new())` runs synchronously on the calling thread; otherwise `cb` runs
+///   on `UNUserNotificationCenter`'s completion queue.
 /// - **Windows:** queries `ToastNotificationManager::History()::GetHistoryWithId`.
 /// - **Android:** queries `NotificationManager.getActiveNotifications()` (API 23+).
 /// - **Linux:** returns the active notifications tracked in-process (neither
@@ -301,7 +324,8 @@ pub fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
 /// [`available`].
 ///
 /// - **macOS & iOS:** queries delivered and pending notifications matching `threadIdentifier`
-///   and removes them by identifier.
+///   directly on the calling thread (no internal thread check or main-queue dispatch) and removes
+///   matching identifiers from `UNUserNotificationCenter`'s completion callbacks.
 /// - **Windows:** calls `ToastNotificationHistory::RemoveGroupWithId` and detaches tracked
 ///   in-process `Activated` handlers for that group.
 /// - **Android:** cancels every active notification whose `Notification.getGroup()` matches
@@ -373,6 +397,10 @@ pub fn click_from_url_with_scheme(url: &str, scheme: &str) -> Option<Click> {
 ///   immediately once [`on_click`] is installed. Does nothing when not [`available`].
 /// - **Linux:** spawns the background D-Bus probe and `NameOwnerChanged` observer without blocking
 ///   so notification readiness is resolved before the first [`post`].
+/// - **macOS:** currently a no-op—unlike iOS, it does **not** install
+///   `UNUserNotificationCenter.delegate` or buffer early clicks. Call [`on_click`] on the main
+///   thread before `App::run` (with a lightweight forwarding closure if needed) to receive a click
+///   that launched the app.
 /// - **Elsewhere:** does nothing.
 pub fn prepare() {
     #[cfg(target_os = "android")]
@@ -387,9 +415,20 @@ pub fn prepare() {
     linux::prepare();
 }
 
-/// Calls `f` for every click on one of the app's notifications, from any thread (wake the app's
-/// loop from it). macOS brings the app forward on a click; call `bring_to_front` for the window.
-/// Install it at launch: on macOS a click that launched the app arrives too. On iOS, install it
+/// Calls `f` for every click on one of the app's notifications; `f` may be invoked on any thread
+/// (wake the app's loop from it). macOS brings the app forward on a click; call [`bring_to_front`]
+/// for the window (on the main thread, not directly inside `f`).
+///
+/// On macOS, `on_click` replaces the mutex-protected handler and, when [`available`], installs
+/// `UNUserNotificationCenter.delegate` once via `std::sync::Once` directly on the calling thread
+/// (with no internal thread check or main-queue dispatch; unbundled runs skip delegate
+/// installation). Call it on the main thread before `App::run` (before
+/// `applicationDidFinishLaunching:` returns) to receive a click that launched the app—deferring it
+/// until after the first frame (for example in `on_ready`) still receives later clicks, but may
+/// miss the launching click because [`prepare`] is a no-op on macOS and clicks are not buffered.
+/// To keep startup light, install a tiny forwarding closure before `App::run` and replace it with
+/// a later `on_click` call once ready. `f` runs on `UNUserNotificationCenter`'s delivery queue
+/// inside `catch_unwind`. On iOS, install it
 /// before `App::run` (or call [`prepare`] before `App::run` if `on_click` is installed inside
 /// `on_ready`); taps received before `on_click` drain immediately in FIFO order. On Windows a
 /// click arrives while the process that posted the toast runs, unless the identity has an
@@ -527,6 +566,10 @@ pub fn wait_activation(clsid: &str, timeout: std::time::Duration) -> Option<Clic
 
 /// Whether the app is in front with one of its windows focused, the moment it matters to a
 /// notification: one that would show while the person is looking at the app is noise.
+///
+/// On macOS, reads `NSApplication.sharedApplication`, `isActive`, and `keyWindow` directly on the
+/// calling thread with no internal thread check or main-queue dispatch, and is not gated on
+/// [`available`]. Call it on the main thread after launch / AppKit initialization.
 pub fn app_focused() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -571,7 +614,9 @@ pub fn app_focused() -> bool {
 ///   request (readable via [`take_open_settings_requests`]) and returns `Ok(())` without
 ///   launching system settings.
 ///
-/// Blocks briefly while handing off to the OS; call off the UI thread or from a button action.
+/// Blocks briefly while handing off to the OS; call off the UI thread or from a button action. On
+/// macOS it runs `NSWorkspace.sharedWorkspace.openURL:` directly on the calling thread (no
+/// internal thread check or main-queue dispatch) and is not gated on [`available`].
 pub fn open_settings() -> Result<(), OpenSettingsError> {
     if settings::is_headless() {
         settings::record_open_settings_request();
@@ -601,7 +646,9 @@ fn open_settings_system() -> Result<(), OpenSettingsError> {
 
 /// Brings the app's main window forward and focuses it, restoring it if minimized (on macOS,
 /// out of the Dock; on web, calls `window.focus()`). Call it on the main thread (from `poll`),
-/// say after a click.
+/// say after a click—on macOS it invokes AppKit (`NSApplication.sharedApplication`, `NSWindow`)
+/// directly on the calling thread with no internal thread check or main-queue dispatch, and is not
+/// gated on [`available`] (never call it directly from inside an [`on_click`] callback).
 pub fn bring_to_front() {
     #[cfg(target_os = "macos")]
     mac::bring_to_front();
