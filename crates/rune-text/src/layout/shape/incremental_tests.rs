@@ -30,12 +30,12 @@ use crate::{
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
 const CLEAN_GAP: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift     under a steady coastal breeze. Pebble willow ember tide along the breakwater ";
 
-fn next_test_model_id() -> u64 {
+pub(super) fn next_test_model_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x8115_8116_1000);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn note_test_hint(text: &str, model: u64, rev: u64) {
+pub(super) fn note_test_hint(text: &str, model: u64, rev: u64) {
     ParagraphLayout::note_edit_hint(
         text.as_ptr().addr(),
         text.len(),
@@ -61,7 +61,7 @@ impl XorShift64 {
     }
 }
 
-fn isolated_inter() -> TextSystem {
+pub(super) fn isolated_inter() -> TextSystem {
     TextSystem::with_config(
         FontConfig::new()
             .fonts(&[INTER])
