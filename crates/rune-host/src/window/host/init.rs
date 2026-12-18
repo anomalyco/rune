@@ -101,6 +101,7 @@ impl HostWaker {
     #[doc(hidden)] pub wide_color_depth: crate::WideColorDepth,
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub native_handle: WindowHandle,
     #[doc(hidden)] pub hooks: crate::window::geometry::WindowHooks,
     #[doc(hidden)] pub on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -220,6 +221,7 @@ impl Host {
         let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
         let present_mode = app.present_mode;
+        let retain_large_damage = app.retain_large_damage;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -378,6 +380,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -458,6 +461,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             native_handle,
             hooks,
             on_frame_encoded,
@@ -655,6 +659,7 @@ impl Host {
             wide_color_depth,
             vsync,
             present_mode,
+            retain_large_damage,
             applied_theme: None,
             native_handle,
             hooks,

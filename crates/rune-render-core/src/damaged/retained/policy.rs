@@ -213,6 +213,22 @@ impl RetainedDamagePolicy {
         }
     }
 
+    /// Lifts [`Self::AppleTbdr`]'s `8 MiB` surface-size cap to [`Self::Standard`] when a window
+    /// explicitly opts into retaining partial-damage backing textures on large surfaces.
+    ///
+    /// Returns `self` unchanged when `opt_in` is `false` or for every other policy
+    /// (`Standard`, `MobileTbdr`, `LowFillRateUma`). Adapter correctness guards (Windows 10
+    /// `< 19041`, DX12 WARP, legacy Intel DX12) and `RUNE_WHOLE_FRAMES=1` still take precedence
+    /// during frame preparation.
+    #[inline]
+    pub const fn with_large_damage_opt_in(self, opt_in: bool) -> Self {
+        if opt_in && matches!(self, Self::AppleTbdr) {
+            Self::Standard
+        } else {
+            self
+        }
+    }
+
     /// Whether this policy skips retained-damage allocation completely for `(size, format)`.
     #[inline]
     pub fn exceeds_cap_for(self, size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {

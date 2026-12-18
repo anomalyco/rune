@@ -16,6 +16,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
 #[doc(hidden)] pub struct SharedFrameConfig<S: 'static> {
     #[doc(hidden)] pub vsync: bool,
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub ambient_period: Option<std::time::Duration>,
     #[doc(hidden)] pub unfocused_period: Option<std::time::Duration>,
     #[doc(hidden)] pub rest_after: std::time::Duration,
@@ -41,6 +42,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
         (None, Some(vsync)) => (vsync, None),
         (None, None) => (defaults.vsync, defaults.present_mode),
     };
+    let retain_large_damage = spec.retain_large_damage.unwrap_or(defaults.retain_large_damage);
     let ambient_period = spec.ambient_period.unwrap_or(defaults.ambient_period);
     let unfocused_period = spec.unfocused_period.unwrap_or(defaults.unfocused_period);
     let rest_after = spec
@@ -83,6 +85,7 @@ use crate::window::shell_hooks::{IncomingListeners, ShortcutsGuard};
     SharedFrameConfig {
         vsync,
         present_mode,
+        retain_large_damage,
         ambient_period,
         unfocused_period,
         rest_after,
@@ -123,6 +126,7 @@ impl Host {
         let SharedFrameConfig {
             vsync,
             present_mode,
+            retain_large_damage,
             ambient_period,
             unfocused_period,
             rest_after,
@@ -285,6 +289,7 @@ impl Host {
                 wide_color_depth: crate::WideColorDepth::Float16,
                 vsync,
                 present_mode,
+                retain_large_damage,
                 native_handle,
                 hooks,
                 on_frame_encoded,

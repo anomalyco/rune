@@ -322,6 +322,7 @@ impl Host {
             wide_color_depth: self.wide_color_depth,
             vsync: self.vsync,
             present_mode: self.present_mode,
+            retain_large_damage: self.retain_large_damage,
             frame_latency: crate::window::window_frame_latency(self.frame_latency, &window),
             prewarm_effects: self.prewarm_effects,
             prewarm_shaders: &prewarm_shaders,

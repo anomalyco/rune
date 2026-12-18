@@ -21,6 +21,8 @@ use super::{
     #[doc(hidden)] pub vsync: bool,
     /// Explicit swap-chain presentation mode override (`App::present_mode`, `OverlaySpec::present_mode`).
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    /// Per-surface opt-in lifting Apple Silicon's default `8 MiB` retained-damage cap.
+    #[doc(hidden)] pub retain_large_damage: bool,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     #[doc(hidden)] pub frame_latency: u32,
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
@@ -98,6 +100,12 @@ use super::{
         crate::marks::mark("renderer.ready");
     }
     renderer.attach_gpu(gpu);
+    if params.retain_large_damage {
+        renderer.core.set_retained_damage_policy(
+            rune_render_core::damaged::RetainedDamagePolicy::for_adapter(Some(&gpu.adapter))
+                .with_large_damage_opt_in(true),
+        );
+    }
     renderer.set_srgb_blend(effective_srgb_blend);
     renderer.core.set_prewarm_effects_if_hooked(host_prewarm_effects(
         params.prewarm_effects,

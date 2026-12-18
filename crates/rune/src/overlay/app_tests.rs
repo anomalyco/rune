@@ -556,6 +556,13 @@ fn overlay_present_mode_defaults_none_and_coordinates_with_vsync() {
     assert_eq!((cleared.present_mode, cleared.vsync), (None, true));
     let (cleared_overlay, _) = Overlay::new(cleared, (), &app);
     assert_eq!((cleared_overlay.core.present_mode, cleared_overlay.core.vsync), (None, true));
+    assert!(!cleared_overlay.core.retain_large_damage);
+    let large_cfg = OverlaySpec::new("large", app.size, view)
+        .options(Default::default())
+        .retain_large_damage(true);
+    assert!(large_cfg.retain_large_damage);
+    let (large_host, _) = OverlayHost::new(large_cfg, (), &app, Default::default());
+    assert!(large_host.core.retain_large_damage);
 }
 
 #[test]

@@ -996,3 +996,33 @@ fn purgeable_empty_classification_and_cold_invalidation() {
         assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
     }
 }
+
+#[test]
+fn large_damage_opt_in_lifts_only_apple_tbdr_cap_and_preserves_defaults() {
+    for policy in [
+        RetainedDamagePolicy::Standard,
+        RetainedDamagePolicy::AppleTbdr,
+        RetainedDamagePolicy::MobileTbdr,
+        RetainedDamagePolicy::LowFillRateUma,
+    ] {
+        assert_eq!(policy.with_large_damage_opt_in(false), policy);
+        let expected = if policy == RetainedDamagePolicy::AppleTbdr {
+            RetainedDamagePolicy::Standard
+        } else {
+            policy
+        };
+        assert_eq!(policy.with_large_damage_opt_in(true), expected);
+    }
+
+    let air_2x = spec((2880, 1800), rune_gpu::TextureFormat::Bgra8Unorm, true); // ~19.8 MiB
+    let studio_5k = spec((5120, 2880), rune_gpu::TextureFormat::Bgra8Unorm, true); // ~56.3 MiB
+    let opted_in = RetainedDamagePolicy::AppleTbdr.with_large_damage_opt_in(true);
+    for target in [air_2x, studio_5k] {
+        assert!(RetainedDamagePolicy::AppleTbdr.exceeds_cap_for(target.size, target.format));
+        assert!(!opted_in.exceeds_cap_for(target.size, target.format));
+        let mut st = RetainedState::Cold;
+        assert_eq!(st.step_with_policy(arm_px(target, 64), opted_in).0, RetainedEffect::PrimeDirect);
+        assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, opted_in).0, RetainedEffect::None);
+        assert_eq!(st.step_with_policy(arm_px(target, 64), opted_in).0, RetainedEffect::Allocate);
+    }
+}

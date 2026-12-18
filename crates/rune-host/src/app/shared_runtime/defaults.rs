@@ -12,6 +12,8 @@
     #[doc(hidden)] pub vsync: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[doc(hidden)] pub retain_large_damage: bool,
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
@@ -51,6 +53,7 @@ impl Default for SharedWindowDefaults {
             srgb_blend: true,
             vsync: true,
             present_mode: None,
+            retain_large_damage: false,
             wheel_glide: true,
             wheel_curve: crate::WheelCurve::Chromium,
             wheel_line: None,
@@ -88,6 +91,7 @@ impl SharedWindowDefaults {
             srgb_blend: app.runtime.srgb_blend,
             vsync: app.vsync,
             present_mode: app.present_mode,
+            retain_large_damage: app.retain_large_damage,
             wheel_glide: app.runtime.wheel_glide,
             wheel_curve: app.runtime.wheel_curve,
             wheel_line: app.runtime.wheel_line,

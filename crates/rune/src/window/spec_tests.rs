@@ -995,3 +995,18 @@ fn app_and_window_spec_aspect_ratio_sanitizes_and_retains_across_options() {
     // Replacing WindowOptions keeps portable aspect_ratio intact.
     assert_eq!(via_spec.options(WindowOptions::default()).app.aspect_ratio, Some((9.0, 19.5)));
 }
+
+#[test]
+fn app_and_window_spec_retain_large_damage_defaults_false_and_propagates() {
+    let spec = || AppSpec::new("editor", (1440.0, 900.0), || (), |_, _| crate::el());
+    assert!(!App::new(spec()).retain_large_damage);
+    assert!(App::new(spec()).retain_large_damage(true).retain_large_damage);
+    assert!(!App::new(spec()).retain_large_damage(true).retain_large_damage(false).retain_large_damage);
+
+    let from_app = WindowSpec::from_app("editor", App::new(spec()).retain_large_damage(true));
+    assert!(from_app.app.retain_large_damage);
+
+    let via_spec = WindowSpec::new("editor", spec()).retain_large_damage(true);
+    assert!(via_spec.app.retain_large_damage);
+    assert!(!via_spec.retain_large_damage(false).app.retain_large_damage);
+}

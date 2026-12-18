@@ -48,6 +48,15 @@ impl<S: 'static> App<S> {
         /// backgrounds, as CoreText does. On by default. With a `Compositor`, `Frame::srgb_blend`
         /// says which encoding its passes must match.
         srgb_blend(enabled: bool) => runtime.srgb_blend;
+        /// Opts this window into retaining a full-window `"last frame"` partial-damage texture
+        /// above Apple Silicon's default `8 MiB` cap (default `false`).
+        ///
+        /// Useful for large Retina windows with continuous small-area updates (such as a moving
+        /// playback head) where spending the extra framebuffer memory avoids redrawing the whole
+        /// scene every frame. Leaves other adapter policies unchanged, still releases on idle rest
+        /// and sustained whole-frame bursts, and remains overridden by `RUNE_WHOLE_FRAMES=1` and
+        /// adapter correctness guards (Windows 10 `< 19041`, DX12 WARP, legacy Intel DX12).
+        retain_large_damage(enabled: bool) => retain_large_damage;
         /// Tab and Shift-Tab visit every focusable control, buttons included, whatever the system's
         /// keyboard navigation setting. Off (the default), Tab follows macOS: with Keyboard
         /// navigation off it visits only text fields and lists (and Option-Tab every control, with
