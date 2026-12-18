@@ -86,7 +86,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v != $default || self.vis.cold.$field != $default { self.vis.cold_mut().$field = v; }
+            if self.vis.cold.$field != v { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -94,7 +94,7 @@ macro_rules! el_cold_setters {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $($a: $T),*) -> Self {
             let v = $val;
-            if v.is_some() || self.vis.cold.$field.is_some() { self.vis.cold_mut().$field = v; }
+            if self.vis.cold.$field != v { self.vis.cold_mut().$field = v; }
             self
         }
     };
@@ -120,7 +120,11 @@ macro_rules! el_cold_setters {
     };
     (@one $(#[$m:meta])* [a11y($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.$field = $val; self }
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if self.cold.a11y.$field != v { self.cold_mut().a11y.$field = v; }
+            self
+        }
     };
     (@one $(#[$m:meta])* [a11y_more($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
@@ -135,7 +139,9 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a || self.cold.a11y.more.is_some() { self.cold_mut().a11y.more().$field = $a; }
+            if self.cold.a11y.more.as_deref().is_some_and(|m| m.$field) != $a {
+                self.cold_mut().a11y.more().$field = $a;
+            }
             self
         }
     };

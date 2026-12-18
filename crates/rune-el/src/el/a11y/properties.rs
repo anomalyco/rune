@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::{AutoComplete, Checked, Current, HasPopup, LiveRegion, Orientation, Range};
+use super::{A11yMore, AutoComplete, Checked, Current, HasPopup, LiveRegion, Orientation, Range};
 use crate::El;
 use crate::el::layout::{el_cold_setters, el_setter_pairs};
 
@@ -53,9 +53,13 @@ impl El {
         [a11y_more(described_by)] described_by(key: impl Into<String>) => Some(Cow::Owned(key.into()));
         /// The element is still changing and a reader should wait for it to settle (ARIA
         /// `aria-busy`): a turn while the reply streams, a tool call while it runs.
-        [el(e)] busy(busy: bool) => if busy || e.cold.a11y.more.is_some() { e.cold_mut().a11y.more().set_busy(busy); };
+        [el(e)] busy(busy: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::busy) != busy {
+            e.cold_mut().a11y.more().set_busy(busy);
+        };
         /// Whether the value entered here fails validation (ARIA `aria-invalid`).
-        [el(e)] invalid(invalid: bool) => e.cold_mut().a11y.more().set_invalid(invalid);
+        [el(e)] invalid(invalid: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::invalid) != invalid {
+            e.cold_mut().a11y.more().set_invalid(invalid);
+        };
         /// How a column header sorts its table: `Some(true)` ascending, `Some(false)` descending
         /// (ARIA `aria-sort`).
         [a11y_more(sorted)] sorted(ascending: Option<bool>) => ascending;
@@ -96,7 +100,7 @@ impl El {
         ///     .aria_disabled(true)
         ///     .child(text("Saving…"));
         /// ```
-        [el(e)] aria_disabled(disabled: bool) => if disabled || !e.cold.is_empty() {
+        [el(e)] aria_disabled(disabled: bool) => if e.cold.a11y.disabled != disabled {
             e.cold_mut().a11y.disabled = disabled;
         };
         /// Opt an [`El::aria_disabled`] control into delivering [`El::on_press`] events (pointer
@@ -106,7 +110,7 @@ impl El {
         ///
         /// Has no effect when the control (or an ancestor) is hard-disabled via [`El::disabled`]
         /// or sits inside a non-pressable [`El::aria_disabled`] ancestor.
-        [el(e)] aria_disabled_pressable(pressable: bool) => if pressable || e.cold.a11y.more.is_some() {
+        [el(e)] aria_disabled_pressable(pressable: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::disabled_pressable) != pressable {
             e.cold_mut().a11y.more().set_disabled_pressable(pressable);
         };
         /// Whether users may select more than one item in a `listbox`, `tree`, `grid`, or
@@ -120,7 +124,7 @@ impl El {
         ///     .multiselectable(true)
         ///     .child(el().key("apple").role("option").child(text("Apple")));
         /// ```
-        [el(e)] multiselectable(on: bool) => if on || e.cold.a11y.more.is_some() {
+        [el(e)] multiselectable(on: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::multiselectable) != on {
             e.cold_mut().a11y.more().set_multiselectable(on);
         };
         /// Whether user input or selection is required on this control before submitting (ARIA
@@ -130,7 +134,7 @@ impl El {
         /// # use rune::{el, text};
         /// let picker = el().key("country").role("combobox").required(true).child(text("Country"));
         /// ```
-        [el(e)] required(on: bool) => if on || e.cold.a11y.more.is_some() {
+        [el(e)] required(on: bool) => if e.cold.a11y.more.as_deref().is_some_and(A11yMore::required) != on {
             e.cold_mut().a11y.more().set_required(on);
         };
         /// The kind of interactive popup this element triggers (ARIA `aria-haspopup`).
@@ -362,15 +366,26 @@ impl El {
     ///     .on_edit(|s: &mut App| &mut s.preview);
     /// ```
     pub fn read_only(mut self, read_only: bool) -> Self {
-        if read_only || self.cold.a11y.more.is_some() {
-            self.cold_mut().a11y.more().set_read_only(read_only);
-        }
-        if let Some(input) = self
+        let a11y_diff = self
             .cold
-            .get_mut_if_some()
-            .and_then(|c| c.input.as_deref_mut())
-        {
-            input.read_only = read_only;
+            .a11y
+            .more
+            .as_deref()
+            .is_some_and(A11yMore::read_only)
+            != read_only;
+        let input_diff = self
+            .cold
+            .input
+            .as_deref()
+            .is_some_and(|i| i.read_only != read_only);
+        if a11y_diff || input_diff {
+            let cold = self.cold_mut();
+            if a11y_diff {
+                cold.a11y.more().set_read_only(read_only);
+            }
+            if input_diff && let Some(input) = cold.input.as_deref_mut() {
+                input.read_only = read_only;
+            }
         }
         self
     }
@@ -441,14 +456,22 @@ impl El {
     /// stops it taking focus; leave its press handler off as well. Use [`El::aria_disabled`]
     /// when the element should announce unavailable state while keeping its focusability intact.
     pub fn disabled(mut self, disabled: bool) -> Self {
-        if disabled || !self.cold.is_empty() {
+        let a11y_diff = self.cold.a11y.disabled != disabled;
+        let focus = &*self.cold.focus;
+        let focus_diff =
+            focus.disabled != disabled || (disabled && (focus.enabled || !focus.opt_out));
+        if a11y_diff || focus_diff {
             let cold = self.cold_mut();
-            cold.a11y.disabled = disabled;
-            let f = &mut *cold.focus;
-            f.disabled = disabled;
-            if disabled {
-                f.enabled = false;
-                f.opt_out = true;
+            if a11y_diff {
+                cold.a11y.disabled = disabled;
+            }
+            if focus_diff {
+                let f = &mut *cold.focus;
+                f.disabled = disabled;
+                if disabled {
+                    f.enabled = false;
+                    f.opt_out = true;
+                }
             }
         }
         self

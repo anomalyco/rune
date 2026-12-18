@@ -15,7 +15,7 @@ use super::key_index::Relations;
 use super::roles::{self, RoleCtx};
 use super::text;
 use super::tree::{self, Walk, WalkFlags, element_id, mix, rect};
-use crate::el::Checked;
+use crate::el::{A11yMore, Checked};
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;
 use crate::{AutoComplete, Current, HasPopup, Orientation};
@@ -231,7 +231,9 @@ fn role_with_text(
     (resolved_role as u8, n.role(), &n.key, &n.label, &n.help, n.help_cut, view.node_help_text(i)).hash(&mut h);
     (n.a11y.level, n.a11y.expanded, n.a11y.checked, view.node_disabled(i), view.node_press_disabled(i),
         view.has_image_menu(i), n.a11y.live, n.explicit_group()).hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref() {
+    if let Some(m) = n.a11y.more.as_deref()
+        && *m != A11yMore::default()
+    {
         (&m.description, &m.value, &m.set, &m.shortcut, m.flags, m.sorted,
             m.row_count, m.column_count, m.row_index, m.column_index).hash(&mut h);
         (m.row_span, m.column_span).hash(&mut h);
@@ -451,11 +453,15 @@ fn role_with_text(
     let secure = n.is_secure();
     secure.hash(&mut h);
     n.label.hash(&mut h);
-    if let Some(m) = n.a11y.more.as_deref() {
-        m.value.hash(&mut h);
-        m.labelled_by.as_deref().and_then(|k| rels.keyed(view, i, k)).map(|j| words(view, j)).hash(&mut h);
-        if let Some(r) = m.range { r.value.to_bits().hash(&mut h); }
-    }
+    let more = n.a11y.more.as_deref();
+    more.and_then(|m| m.value.as_deref()).hash(&mut h);
+    more.and_then(|m| m.labelled_by.as_deref())
+        .and_then(|k| rels.keyed(view, i, k))
+        .map(|j| words(view, j))
+        .hash(&mut h);
+    more.and_then(|m| m.range)
+        .map(|r| r.value.to_bits())
+        .hash(&mut h);
     if !secure {
         if let Some(input) = n.input.as_deref() {
             crate::runtime::hooks::a11y_hash_input_text(input, &mut h);

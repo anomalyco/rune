@@ -194,6 +194,50 @@ fn closing_modal_does_not_reannounce_unchanged_live_region() {
 }
 
 #[test]
+fn toggling_invalid_behind_modal_keeps_live_sig_and_stays_muted() {
+    struct S { open: bool, invalid: bool, touched: bool }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let base = text("Synced").key("status").role("status");
+        let status = if s.touched { base.invalid(true).invalid(s.invalid) } else { base.invalid(false) };
+        let mut root = col().size(400.0, 400.0).child(status);
+        if s.open {
+            root = root.child(
+                col().key("sheet").role("dialog").label("Options").size(200.0, 100.0)
+                    .modal(true, |s: &mut S| s.open = false)
+                    .child(row().key("close").role("button").label("Close").size(60.0, 30.0)),
+            );
+        }
+        root
+    }
+    let sig_of = |rt: &Runtime<S>| {
+        let core = rt.core();
+        let i = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("status")).unwrap();
+        let rels = super::key_index::Relations::lazy();
+        (core.tree.nodes[i].a11y.more.is_some(), super::node::live_sig(core.semantic_view(), i, 0, &rels))
+    };
+    let mut rt = Runtime::new(S { open: false, invalid: false, touched: false }, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (before_some, before_sig) = sig_of(&rt);
+    assert!(!before_some && before_sig.is_some());
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    let mut mirror = AdapterMirror::default();
+    mirror.init(link.service(&mut rt, "Window").expect("initial tree"));
+
+    rt.update(|s, _| { s.open = true; s.touched = true; s.invalid = true; });
+    rt.frame(1.0 / 60.0);
+    assert!(mirror.apply(link.service(&mut rt, "Window").expect("modal open")).is_empty());
+    assert_eq!(sig_of(&rt), (true, before_sig));
+
+    rt.update(|s, _| { s.open = false; s.invalid = false; });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(sig_of(&rt), (true, before_sig));
+    let close_heard = mirror.apply(link.service(&mut rt, "Window").expect("modal close"));
+    assert_eq!(mirror.by_key("status").unwrap().1.live(), Some(Live::Off));
+    assert!(close_heard.is_empty(), "toggling invalid must not re-announce: {close_heard:?}");
+}
+
+#[test]
 fn closing_modal_announces_live_region_whose_text_changed_while_modal_open() {
     let mut rt = Runtime::new(
         StatusModal { open: false, status: "Synced".into(), pad: 0.0 },

@@ -7,6 +7,8 @@ mod focus_tests;
 #[cfg(test)]
 mod key_tests;
 #[cfg(test)]
+mod noop_cold_tests;
+#[cfg(test)]
 mod pool_tests;
 #[cfg(test)]
 #[path = "el"]
