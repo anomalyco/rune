@@ -354,6 +354,7 @@ impl<'a> CodeView<'a> {
                 active_bg: self.active_line.map(|_| active_line_bg(k)),
                 row_fills,
                 gutter_line_fills,
+                explicit_gutter_width: self.gutter_width.is_some_and(|w| w.is_finite() && w > 0.0),
                 stretch_body: true,
                 editor_select: None,
                 disabled: false,

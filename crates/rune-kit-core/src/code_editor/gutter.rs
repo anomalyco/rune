@@ -4,6 +4,9 @@ mod caches;
 mod fills;
 #[cfg(test)]
 mod fills_tests;
+mod markers;
+#[cfg(test)]
+mod markers_tests;
 mod plan;
 mod wrap_rows;
 #[cfg(test)]
@@ -30,6 +33,9 @@ use self::fills::{
     build_aligned_gutter_lines, build_gutter_fills, build_gutter_number_spans, resolve_gutter_number_colors,
 };
 pub use self::fills::GutterLineFill;
+pub use self::markers::{GutterMarker, MARKER_LANE_WIDTH, MarkerEvent, MarkerTone};
+pub(super) use self::markers::{GutterMarkersConfig, MarkerPressFn, erase_marker_press, resolve_marker_lanes};
+use self::markers::{MarkerOpts, build_marker_controls, gutter_horizontal_padding, resolve_visible_markers};
 pub(super) use self::fills::{
     ProjectedRowFill, build_code_pane_row_fills, project_display_line_fills, project_line_fills,
 };
@@ -409,10 +415,17 @@ pub(super) fn build_gutter(
     gutter_fills: &[GutterLineFill],
     on_fold_toggle: Option<&FoldToggleFn>,
     fold_labels: Option<&FoldLabelsFn>,
+    markers_cfg: GutterMarkersConfig<'_>,
     on_gutter_press: Option<&GutterPressFn>,
     editor_select: Option<EditorGutterSelect>,
     disabled: bool,
 ) -> El {
+    let marker_lanes = markers_cfg.lane_count();
+    if marker_lanes > 0 && !markers_cfg.explicit_width {
+        plan.gutter_width += (marker_lanes as f32) * MARKER_LANE_WIDTH;
+    }
+    let placed_markers = resolve_visible_markers(&plan, markers_cfg.markers);
+    let has_a11y_children = plan.has_folds || !placed_markers.is_empty();
     let has_aligned = !plan.aligned_lines.is_empty();
     let active_vis = active_bg.is_some().then_some(plan.active_vis).flatten();
     let number_colors = resolve_gutter_number_colors(&plan, active_vis, k.c.text_base, gutter_fills);
@@ -447,24 +460,12 @@ pub(super) fn build_gutter(
         .fill(k.c.layer_01)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
 
-    let (pad_l, pad_r) = if plan.has_folds {
-        let want_r = FOLD_LANE_WIDTH + 4.0;
-        if plan.gutter_width >= GUTTER_PAD_X + want_r + 4.0 {
-            (GUTTER_PAD_X, want_r)
-        } else {
-            let avail = (plan.gutter_width - 4.0).max(0.0);
-            let r = want_r.min(avail);
-            let l = GUTTER_PAD_X.min((avail - r).max(0.0));
-            (l, r)
-        }
-    } else {
-        (GUTTER_PAD_X, GUTTER_PAD_X)
-    };
-    if plan.has_folds {
-        gutter = gutter.pl(pad_l).pr(pad_r);
+    let (pad_l, pad_r) = gutter_horizontal_padding(plan.gutter_width, marker_lanes, plan.has_folds);
+    gutter = gutter.pl(pad_l).pr(pad_r);
+    if has_a11y_children {
         numbers = numbers.a11y_hidden();
     } else {
-        gutter = gutter.px(GUTTER_PAD_X).a11y_hidden();
+        gutter = gutter.a11y_hidden();
     }
 
     if let Some(bg) = active_bg {
@@ -475,7 +476,7 @@ pub(super) fn build_gutter(
             .fill(bg)
             .motion(Spring::NONE)
             .motion_intent(MotionIntent::STEP);
-        if plan.has_folds {
+        if has_a11y_children {
             band = band.a11y_hidden();
         }
         gutter = gutter.child(band);
@@ -506,6 +507,11 @@ pub(super) fn build_gutter(
         }
     }
     let interactive = !disabled && (on_gutter_press.is_some() || editor_select.is_some());
+    if !placed_markers.is_empty() {
+        for btn in build_marker_controls(k, &placed_markers, style, pad_y, plan.first_line, markers_cfg.key_prefix, markers_cfg.on_press, interactive, disabled) {
+            gutter = gutter.child(btn);
+        }
+    }
     let fold_markers = std::mem::take(&mut plan.fold_markers);
     if !fold_markers.is_empty() {
         for btn in build_fold_controls(k, &fold_markers, style, pad_y, on_fold_toggle, fold_labels, interactive, disabled) {
@@ -560,6 +566,7 @@ pub struct LineNumberGutter<'a> {
     gutter_line_fills: Vec<GutterLineFill>,
     on_fold_toggle: Option<FoldToggleFn>,
     fold_labels: Option<FoldLabelsFn>,
+    markers: MarkerOpts,
     on_gutter_press: Option<GutterPressFn>,
 }
 
@@ -582,6 +589,7 @@ impl<'a> LineNumberGutter<'a> {
             gutter_line_fills: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
+            markers: MarkerOpts::default(),
             on_gutter_press: None,
         }
     }
@@ -691,6 +699,32 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Sets an optional key prefix to namespace marker anchor keys across sibling gutters.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.markers.key = (!key.is_empty()).then_some(key);
+        self
+    }
+
+    /// Sets domain-neutral [`GutterMarker`]s rendered in leading gutter lanes.
+    pub fn markers(mut self, markers: impl IntoIterator<Item = GutterMarker>) -> Self {
+        self.markers.markers = markers.into_iter().collect();
+        self
+    }
+
+    /// Reserves at least `lanes` marker slots (`MARKER_LANE_WIDTH` each) to keep chunked widths stable.
+    pub fn gutter_marker_lanes(mut self, lanes: usize) -> Self {
+        self.markers.lanes = lanes;
+        self
+    }
+
+    /// Invoked when an interactive [`GutterMarker`] is activated; without it, markers render as
+    /// non-focusable labeled images.
+    pub fn on_marker_press<S: 'static>(mut self, f: impl Fn(&mut S, MarkerEvent, &mut Tx) + 'static) -> Self {
+        self.markers.on_press = Some(erase_marker_press(f));
+        self
+    }
+
     /// Intercepts primary pointer gestures on the gutter (`Down`, deduplicated `Move`, `Up`, and
     /// `Cancel`).
     ///
@@ -749,6 +783,7 @@ impl<'a> LineNumberGutter<'a> {
             &self.gutter_line_fills,
             self.on_fold_toggle.as_ref(),
             self.fold_labels.as_ref(),
+            self.markers.config(self.width.is_some()),
             self.on_gutter_press.as_ref(),
             None,
             false,

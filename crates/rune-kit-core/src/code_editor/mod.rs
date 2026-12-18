@@ -78,7 +78,8 @@ pub use self::fold::{
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};
 pub use self::gutter::{
-    GutterEvent, GutterLineFill, GutterPhase, LineNumberGutter, gutter_width_for_digits, gutter_width_for_lines,
+    GutterEvent, GutterLineFill, GutterMarker, GutterPhase, LineNumberGutter, MARKER_LANE_WIDTH, MarkerEvent,
+    MarkerTone, gutter_width_for_digits, gutter_width_for_lines,
 };
 pub use self::highlight::HighlightSpanFn;
 pub use self::source::CodeView;

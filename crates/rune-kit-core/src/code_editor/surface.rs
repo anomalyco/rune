@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rune::{Color, HoverOffsetHandler, LineFill, SelectionStyle, Span, TextDecoration, TextHighlight, TextStyle};
 
 use super::fold::{FoldLabelsFn, FoldToggleFn};
-use super::gutter::{GutterCaches, GutterLineFill, GutterPressFn, resolve_gutter_width_with_folds};
+use super::gutter::{GutterCaches, GutterLineFill, GutterMarker, GutterPressFn, MARKER_LANE_WIDTH, MarkerPressFn, resolve_gutter_width_with_folds, resolve_marker_lanes};
 use super::highlight::{HighlightSource, resolve_editor_shared_spans, resolve_shared_spans};
 use super::{CodeLayoutHandle, FoldRange, PAD_X, PAD_Y};
 use crate::syntax::{SyntaxTheme, hash_of};
@@ -65,6 +65,9 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
     pub(crate) fold_labels: Option<FoldLabelsFn>,
+    pub(crate) markers: Vec<GutterMarker>,
+    pub(crate) gutter_marker_lanes: usize,
+    pub(crate) on_marker_press: Option<MarkerPressFn>,
     pub(crate) on_gutter_press: Option<GutterPressFn>,
     pub(crate) on_hover_offset: Option<HoverOffsetHandler>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
@@ -105,6 +108,9 @@ impl CodeSurfaceOpts {
             folds: Vec::new(),
             on_fold_toggle: None,
             fold_labels: None,
+            markers: Vec::new(),
+            gutter_marker_lanes: 0,
+            on_marker_press: None,
             on_gutter_press: None,
             on_hover_offset: None,
             layout_handle: None,
@@ -166,14 +172,18 @@ impl CodeSurfaceOpts {
         has_folds: bool,
     ) -> ResolvedWrapWidth {
         let expected_gutter_w = if self.line_numbers {
-            resolve_gutter_width_with_folds(
+            let mut w = resolve_gutter_width_with_folds(
                 self.first_line,
                 line_count,
                 style,
                 self.gutter_digits,
                 gutter_width,
                 has_folds,
-            )
+            );
+            if !gutter_width.is_some_and(|ew| ew.is_finite() && ew > 0.0) {
+                w += (resolve_marker_lanes(&self.markers, self.gutter_marker_lanes) as f32) * MARKER_LANE_WIDTH;
+            }
+            w
         } else {
             0.0
         };
@@ -611,6 +621,33 @@ macro_rules! impl_code_surface_builders {
             f: impl Fn(crate::code_editor::FoldLabel) -> Option<String> + 'static,
         ) -> Self {
             self.surface.fold_labels = Some(std::rc::Rc::new(f));
+            self
+        }
+
+        /// Sets domain-neutral [`GutterMarker`](crate::code_editor::GutterMarker)s rendered in
+        /// leading gutter lanes (`[marker lanes][line numbers][fold lane]`).
+        pub fn markers(
+            mut self,
+            markers: impl IntoIterator<Item = crate::code_editor::GutterMarker>,
+        ) -> Self {
+            self.surface.markers = markers.into_iter().collect();
+            self
+        }
+
+        /// Reserves at least `lanes` marker slots (`MARKER_LANE_WIDTH` each) when no explicit
+        /// `gutter_width` is set, keeping width stable across virtualized chunks.
+        pub fn gutter_marker_lanes(mut self, lanes: usize) -> Self {
+            self.surface.gutter_marker_lanes = lanes;
+            self
+        }
+
+        /// Invoked when an interactive [`GutterMarker`](crate::code_editor::GutterMarker) is
+        /// activated; without it, markers render as non-focusable labeled images.
+        pub fn on_marker_press<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, crate::code_editor::MarkerEvent, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.surface.on_marker_press = Some(crate::code_editor::gutter::erase_marker_press(f));
             self
         }
 
