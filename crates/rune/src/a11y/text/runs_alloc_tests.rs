@@ -116,12 +116,13 @@ fn multiline_60kib_typing_and_ime_preedit_commit_preserve_runs_and_selection() {
         )
     }
 
-    // ~60 KiB (< RUN_MAX_BYTES) with non-ASCII chars so every paragraph shapes eagerly into TextRuns.
-    let line = "café note line alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
+    // ~60 KiB (< RUN_MAX_BYTES) with a non-Latin-1 char (U+0101, covered by bundled Inter) so
+    // every paragraph shapes eagerly into TextRuns instead of deferring via Latin-1 (#9600).
+    let line = "café\u{0101} note line alpha beta gamma delta epsilon zeta eta theta iota kappa\n";
     let body = line.repeat(840);
     assert!(body.len() >= 60_000 && body.len() < RUN_MAX_BYTES, "len={}", body.len());
 
-    let mid = line.len() * 420 + "café ".len();
+    let mid = line.len() * 420 + "café\u{0101} ".len();
     let mut edit = TextEdit::new(body);
     edit.focused = true;
     edit.set_caret(mid);
