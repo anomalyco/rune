@@ -4772,12 +4772,56 @@ function a11yItemKey(tag, item) {
     return item.ca ? `${tag}:${item.p}\x1f${item.ca}` : `${tag}:${item.p}`;
 }
 
-function ensureA11yNode(h, item, tag, key) {
+function activeMirrorPath(h, activeEl) {
+    return (activeEl && activeEl._a11yPath && !activeEl._a11yAction
+        && h.a11yByPath.get(activeEl._a11yPath) === activeEl
+        && h.a11y.contains(activeEl))
+        ? activeEl._a11yPath
+        : null;
+}
+
+function focusMirrorNode(h, el) {
+    if (!el || activeElementIn(h) === el) return;
+    if (!el._textboxBound && !el.hasAttribute('tabindex') && !/^(INPUT|TEXTAREA|BUTTON|A|SELECT)$/.test(el.tagName)) return;
+    const prevSync = h.syncing;
+    h.syncing = true;
+    try { el.focus?.({ preventScroll: true }); }
+    finally { h.syncing = prevSync; }
+}
+
+function ensureA11yNode(h, item, tag, key, opts = null) {
+    const cursors = opts?.cursors ?? null;
+    const pendingReplace = opts?.pendingReplace ?? null;
+    const keepKeys = opts?.keepKeys ?? null;
     let el = h.a11yNodes.get(key);
+    let replaced = null;
     if (el && el.tagName !== tag.toUpperCase()) {
-        el.remove();
+        replaced = el;
+        if (replaced._path && h.scrollEls.get(replaced._path) === replaced) h.scrollEls.delete(replaced._path);
+        if (replaced._a11yPath && h.a11yByPath.get(replaced._a11yPath) === replaced) h.a11yByPath.delete(replaced._a11yPath);
         h.a11yNodes.delete(key);
         el = null;
+    } else if (!el && !item.ca && item.p) {
+        if (pendingReplace && pendingReplace.has(item.p)) {
+            replaced = pendingReplace.get(item.p);
+            pendingReplace.delete(item.p);
+        } else {
+            const prevByPath = h.a11yByPath.get(item.p);
+            const prevKey = prevByPath?._a11yKey;
+            const canReplace = prevByPath
+                && prevByPath.tagName !== tag.toUpperCase()
+                && prevKey !== key
+                && (keepKeys ? (!prevKey || !keepKeys.has(prevKey)) : (item.k === 'textbox' && !!prevByPath._textboxBound));
+            if (canReplace) {
+                replaced = prevByPath;
+                if (replaced._path && h.scrollEls.get(replaced._path) === replaced) h.scrollEls.delete(replaced._path);
+                if (h.a11yByPath.get(item.p) === replaced) h.a11yByPath.delete(item.p);
+                if (prevKey && h.a11yNodes.get(prevKey) === replaced) {
+                    h.a11yNodes.delete(prevKey);
+                    h.a11yMasked.delete(prevKey);
+                }
+            }
+        }
     }
     if (!el) {
         el = document.createElement(tag);
@@ -4808,6 +4852,22 @@ function ensureA11yNode(h, item, tag, key) {
             });
         }
         h.a11yNodes.set(key, el);
+        if (replaced) {
+            const prevSync = h.syncing;
+            h.syncing = true;
+            try {
+                const parent = replaced.parentNode ?? replaced.parentElement ?? null;
+                if (parent) {
+                    if (typeof parent.replaceChild === 'function') parent.replaceChild(el, replaced);
+                    else { parent.insertBefore(el, replaced); replaced.remove(); }
+                    if (cursors && cursors.get(parent) === replaced) cursors.set(parent, el);
+                } else {
+                    replaced.remove();
+                }
+            } finally {
+                h.syncing = prevSync;
+            }
+        }
     }
     if (item.k === 'textbox' && !el._textboxBound) {
         el._textboxBound = true;
@@ -4936,6 +4996,7 @@ function ensureA11yNode(h, item, tag, key) {
             removeAttrIfPresent(el, 'tabindex');
         }
     }
+    el._a11yKey = key;
     el._a11yPath = item.p;
     el._a11yAction = item.ca || '';
     if (!item.ca) h.a11yByPath.set(item.p, el);
@@ -5019,6 +5080,9 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-colspan', item.cs !== undefined ? String(item.cs) : undefined],
         ['aria-posinset', item.n ? String(item.n[0]) : undefined],
         ['aria-setsize', item.n ? String(item.n[1] ?? -1) : undefined],
+        ['aria-selected', item.se === undefined ? undefined : String(item.se)],
+        ['aria-checked', item.c || undefined],
+        ['aria-pressed', item.pr || undefined],
     ];
     for (const [name, value] of rangeAttrs) {
         if (value === undefined) {
@@ -5069,13 +5133,9 @@ function applyA11yItem(h, el, item, tag, origin) {
         } else if (el.getAttribute('data-rune-a11y-action') !== null) {
             el.removeAttribute('data-rune-a11y-action');
         }
-        // A control's role and states (a palette's option, a tab, a switch, a toggle button, a range control).
-        const states = [['role', item.o], ['aria-selected', item.se === undefined ? undefined : String(item.se)],
-            ['aria-checked', item.c], ['aria-pressed', item.pr]];
-        for (const [name, value] of states) {
-            if (value === undefined) el.removeAttribute(name);
-            else if (el.getAttribute(name) !== value) el.setAttribute(name, value);
-        }
+        // A control's role (a palette's option, a tab, a switch, a toggle button, a range control).
+        if (item.o === undefined) removeAttrIfPresent(el, 'role');
+        else setAttrIfChanged(el, 'role', item.o);
     }
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
@@ -5253,25 +5313,52 @@ function syncA11yPatch(h, patch) {
         }
         syncDocumentLang(h, patch.lang);
     }
+    const activeEl = activeElementIn(h);
+    const prevActivePath = activeMirrorPath(h, activeEl);
+    let upsertPaths = null;
+    if (patch.d?.length && patch.u?.length) {
+        upsertPaths = new Set();
+        for (const item of patch.u) {
+            if (!item.ca && item.p) upsertPaths.add(item.p);
+        }
+    }
+    let pendingReplace = null;
     if (patch.d) {
+        const prevSync = h.syncing;
+        const suppressBlur = Boolean(prevActivePath && upsertPaths?.has(prevActivePath));
         for (const key of patch.d) {
             const el = h.a11yNodes.get(key);
             if (!el) continue;
+            const path = el._a11yPath;
+            const isReplaced = Boolean(upsertPaths && path && !el._a11yAction && upsertPaths.has(path) && !pendingReplace?.has(path));
             if (el._path && h.scrollEls.get(el._path) === el) h.scrollEls.delete(el._path);
-            if (el._a11yPath && h.a11yByPath.get(el._a11yPath) === el) h.a11yByPath.delete(el._a11yPath);
-            el.remove();
+            if (path && h.a11yByPath.get(path) === el) h.a11yByPath.delete(path);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
+            if (isReplaced) {
+                if (!pendingReplace) pendingReplace = new Map();
+                pendingReplace.set(path, el);
+            } else if (suppressBlur && (el === activeEl || el.contains?.(activeEl))) {
+                h.syncing = true;
+                try { el.remove(); }
+                finally { h.syncing = prevSync; }
+            } else {
+                el.remove();
+            }
         }
     }
     if (patch.u) {
+        const ensureOpts = { pendingReplace };
         for (const item of patch.u) {
             const keyTag = itemTag(item);
             const domTag = itemDomTag(h, item);
             const key = a11yItemKey(keyTag, item);
-            const el = ensureA11yNode(h, item, domTag, key);
+            const el = ensureA11yNode(h, item, domTag, key, ensureOpts);
             applyA11yItem(h, el, item, domTag, [0, 0]);
         }
+    }
+    if (pendingReplace) {
+        for (const oldEl of pendingReplace.values()) oldEl.remove();
     }
     if (patch.o) {
         for (const [parentKey, childKeys] of Object.entries(patch.o)) {
@@ -5282,8 +5369,19 @@ function syncA11yPatch(h, patch) {
             for (const childKey of childKeys) {
                 const childEl = h.a11yNodes.get(childKey);
                 if (!childEl) continue;
-                if (cursor !== childEl) container.insertBefore(childEl, cursor);
-                else cursor = cursor.nextElementSibling;
+                if (cursor && (cursor.parentNode ?? cursor.parentElement ?? null) !== container) cursor = null;
+                if (cursor !== childEl) {
+                    if (activeElementIn(h) === childEl) {
+                        const prevSync = h.syncing;
+                        h.syncing = true;
+                        try { container.insertBefore(childEl, cursor); }
+                        finally { h.syncing = prevSync; }
+                    } else {
+                        container.insertBefore(childEl, cursor);
+                    }
+                } else {
+                    cursor = cursor.nextElementSibling;
+                }
             }
         }
     }
@@ -5295,6 +5393,7 @@ function syncA11yPatch(h, patch) {
             if (el && !el._modalMasked) setA11yNodeMasked(el, true);
         }
     }
+    if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
 }
@@ -5333,12 +5432,16 @@ export function syncA11y(h, json) {
     const seen = new Set();
     const els = [];
     const cursors = new Map([[h.a11y, firstItem(h.a11y)]]);
+    const prevActivePath = activeMirrorPath(h, activeElementIn(h));
+    const keepKeys = new Set();
+    for (const item of items) keepKeys.add(a11yItemKey(itemTag(item), item));
+    const ensureOpts = { cursors, keepKeys };
     for (const item of items) {
         const keyTag = itemTag(item);
         const domTag = itemDomTag(h, item);
         const key = a11yItemKey(keyTag, item);
         seen.add(key);
-        const el = ensureA11yNode(h, item, domTag, key);
+        const el = ensureA11yNode(h, item, domTag, key, ensureOpts);
         const parent = item.a === undefined ? null : items[item.a];
         const parentHost = item.a === undefined ? h.a11y : els[item.a];
         const parentEl = item.a === undefined ? h.a11y : contentParent(parentHost);
@@ -5348,9 +5451,27 @@ export function syncA11y(h, json) {
             const target = contentParent(el);
             if (!cursors.has(target)) cursors.set(target, target.firstElementChild);
         }
-        const cursor = cursors.get(parentEl) ?? null;
-        if (cursor !== el) parentEl.insertBefore(el, cursor);
-        else cursors.set(parentEl, cursor.nextElementSibling);
+        let cursor = cursors.get(parentEl) ?? null;
+        if (cursor && (cursor.parentNode ?? cursor.parentElement ?? null) !== parentEl) {
+            cursor = null;
+            cursors.set(parentEl, null);
+        }
+        if (cursor !== el) {
+            const oldParent = el.parentNode ?? el.parentElement ?? null;
+            if (oldParent && oldParent !== parentEl && cursors.get(oldParent) === el) {
+                cursors.set(oldParent, el.nextElementSibling);
+            }
+            if (activeElementIn(h) === el) {
+                const prevSync = h.syncing;
+                h.syncing = true;
+                try { parentEl.insertBefore(el, cursor); }
+                finally { h.syncing = prevSync; }
+            } else {
+                parentEl.insertBefore(el, cursor);
+            }
+        } else {
+            cursors.set(parentEl, cursor.nextElementSibling);
+        }
     }
     for (const [key, el] of h.a11yNodes) {
         if (!seen.has(key)) {
@@ -5362,6 +5483,7 @@ export function syncA11y(h, json) {
         }
     }
     if (h.a11yMasked.size) syncA11yMasked(h, []);
+    if (prevActivePath) focusMirrorNode(h, h.a11yByPath.get(prevActivePath));
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
 }
@@ -5467,10 +5589,14 @@ function setFocusProxyRect(el, rect) {
     el.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${bh}px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;`;
 }
 
+function ownsTokens(el) {
+    const raw = el?.getAttribute('aria-owns') ?? '';
+    return raw.trim() ? raw.trim().split(/\s+/) : [];
+}
+
 function setOwnsToken(el, token, present) {
     if (!el || !token) return;
-    const raw = el.getAttribute('aria-owns') ?? '';
-    const tokens = raw.trim() ? raw.trim().split(/\s+/) : [];
+    const tokens = ownsTokens(el);
     const idx = tokens.indexOf(token);
     if (present) {
         if (idx >= 0) return;
@@ -5536,12 +5662,15 @@ function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.
         ['aria-description', f?.d || undefined],
         ['aria-roledescription', f?.rd || undefined],
         ['aria-disabled', f?.dis ? 'true' : undefined],
+        ['aria-busy', f?.b ? 'true' : undefined],
         ['aria-readonly', f?.ro ? 'true' : undefined],
         ['aria-invalid', f?.inv ? 'true' : undefined],
         ['aria-required', f?.rq ? 'true' : undefined],
         ['aria-placeholder', f?.ph || undefined],
+        ['aria-haspopup', f?.hp || undefined],
         ['aria-autocomplete', ac],
         ['aria-current', f?.cu || undefined],
+        ['aria-controls', f?.ct || undefined],
         ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
         [h.testIdAttr, testId],
@@ -5550,6 +5679,14 @@ function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.
         if (value === undefined) removeAttrIfPresent(field, name);
         else setAttrIfChanged(field, name, value);
     }
+    // Preserve any live `h.focusContainer.id` token owned via `syncFocusOwnership` while replacing
+    // the field's own `f.ow` relation tokens (already resolved by `focus.rs`).
+    const focusCid = h.focusContainer?.id || '';
+    const hadFocusCid = Boolean(focusCid) && ownsTokens(field).includes(focusCid);
+    const nextOwns = f?.ow ? String(f.ow).trim().split(/\s+/).filter(Boolean) : [];
+    if (hadFocusCid && !nextOwns.includes(focusCid)) nextOwns.push(focusCid);
+    if (nextOwns.length > 0) setAttrIfChanged(field, 'aria-owns', nextOwns.join(' '));
+    else removeAttrIfPresent(field, 'aria-owns');
 }
 
 export function focusA11y(h, json) {

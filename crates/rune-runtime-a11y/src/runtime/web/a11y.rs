@@ -105,6 +105,7 @@ struct FrameStamp {
     /// generation, text-fill generation, label epoch, focus path, inline-link index, caret
     /// selection digest, and quantized CSS-pixel bounds bits it was read at.
     #[doc(hidden)] pub focus_at: (u64, u64, u64, u64, u64, Option<String>, Option<usize>, u64, [u32; 4]),
+    #[doc(hidden)] pub focus_owner: Option<(u64, String, bool)>,
     #[doc(hidden)] pub focus_json: String,
 }
 

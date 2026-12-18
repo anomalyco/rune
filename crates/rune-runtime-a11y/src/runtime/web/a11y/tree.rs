@@ -199,6 +199,7 @@ impl WebA11yTreeCoreExt for RuntimeCore {
 
 trait WebA11yTreeHelpers {
     fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>);
+    fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool);
     fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut impl MirrorSink) -> usize;
 }
 
@@ -226,6 +227,34 @@ impl WebA11yTreeHelpers for RuntimeCore {
             }
         }
         for done in open.drain(..) { ends[done] = self.tree.nodes.len(); }
+    }
+
+    /// Maps `focus.selected` and `a11y.checked` onto role-permitted `selected`/`checked`/`pressed`
+    /// fields. `default_pressed` is `true` only for native `<button>` controls (where `item.role`
+    /// is `None` for plain buttons), so unroled containers/text (such as `<li>` or `<div>`) never
+    /// emit `aria-pressed` or disallowed `aria-selected`.
+    fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool) {
+        let n = &self.tree.nodes[i];
+        if item.role.is_some() && self.a11y_role(i).is_some_and(roles::selectable_item) {
+            item.selected = Some(n.focus.selected);
+        }
+        let checked = n.a11y.checked.or_else(|| {
+            (default_pressed && n.role() == "radio").then_some(if n.focus.selected {
+                crate::el::Checked::True
+            } else {
+                crate::el::Checked::False
+            })
+        });
+        if let Some(c) = checked
+            && (item.role.is_some() || default_pressed)
+        {
+            match checked_attr(item.role) {
+                Some(CheckedAttr::Pressed) => item.pressed = Some(checked_str(c)),
+                Some(CheckedAttr::Checked) => item.checked = Some(checked_str(c)),
+                Some(CheckedAttr::Selected) => item.selected = Some(c == crate::el::Checked::True),
+                None => {}
+            }
+        }
     }
 
     /// Emits mirror item(s) for node `i` into `sink` and returns the next node index to visit.
@@ -373,6 +402,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             item.expanded = n.a11y.expanded;
             item.id = self.mirror_node_id_with(i, state.id_counts);
             item.set = self.mirror_set_pos(i);
+            self.stamp_mirror_state(i, &mut item, false);
             let pres_text = keep_pres_group
                 .then(|| n.text_spec().filter(|t| !t.redacted).map(|t| clean_slice(t, 0, t.content_str().len())))
                 .flatten();
@@ -467,19 +497,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.disabled_pressable = item.disabled && !self.node_press_disabled(i) && n.handlers.on_press.is_some();
                 if let Some(role) = control_role {
                     item.role = Some(role);
-                    if self.a11y_role(i).is_some_and(roles::selectable_item) { item.selected = Some(n.focus.selected); }
                     item.set = self.mirror_set_pos(i);
                 }
-                let checked = n.a11y.checked
-                    .or_else(|| (n.role() == "radio").then_some(if n.focus.selected { crate::el::Checked::True } else { crate::el::Checked::False }));
-                if let Some(c) = checked {
-                    match checked_attr(item.role) {
-                        Some(CheckedAttr::Pressed) => item.pressed = Some(checked_str(c)),
-                        Some(CheckedAttr::Checked) => item.checked = Some(checked_str(c)),
-                        Some(CheckedAttr::Selected) => item.selected = Some(c == crate::el::Checked::True),
-                        None => {}
-                    }
-                }
+                self.stamp_mirror_state(i, &mut item, true);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
                 state.last_flow_parent = None;
@@ -569,6 +589,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 item.test_id = test_id;
                 item.text = plain;
                 item.runs = rich_runs;
+                if item.role.is_some() { self.stamp_mirror_state(i, &mut item, false); }
                 item.id = if is_heading || item.role.is_some() { self.mirror_node_id_with(i, state.id_counts) } else { None };
                 // Laid out in the drawn text's font, so the browser's Find highlight (and, in a
                 // page, its selection) lands on the glyphs.
