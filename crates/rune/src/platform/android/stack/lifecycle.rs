@@ -9,7 +9,7 @@ use crate::app::{Activation, CloseResponse, WindowRequest};
 use crate::window::WakeEvent;
 use crate::windows::AnyWindowSpec;
 
-use super::{PageEntry, PageShellAction, PageStack};
+use super::{AndroidPage, PageEntry, PageShellAction, PageStack};
 
 /// Maximum nested pump iterations per host turn (guards against re-entrant open/close loops).
 const MAX_PUMP_ROUNDS: usize = 16;
@@ -194,12 +194,42 @@ impl PageStack {
         }
     }
 
-    fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
+    /// Effective [`ColorScheme`] of the topmost visible page (defaults to [`ColorScheme::System`]),
+    /// resolving [`ColorScheme::System`] against the app-wide override.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn top_color_scheme(&self) -> ColorScheme {
+        self.top_page()
+            .map_or(ColorScheme::System, AndroidPage::color_scheme)
+            .effective_for_window(self.env.app_color_scheme)
+    }
+
+    /// Drains any pending `Tx::set_color_scheme` override from every live slot immediately.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn sync_tx_color_scheme(&mut self) -> bool {
+        let mut changed = false;
+        for slot in 0..self.slots.len() {
+            if let Some(scheme) = self.slots[slot].as_mut().and_then(|p| p.take_tx_color_scheme()) {
+                changed |= self.set_slot_color_scheme(slot, scheme);
+            }
+        }
+        changed
+    }
+
+    pub(super) fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
         let Some(Some(page)) = self.slots.get_mut(slot) else {
             return false;
         };
-        page.set_color_scheme(scheme, self.env.dark);
+        page.set_color_scheme(scheme, self.env.app_color_scheme.is_dark(self.env.dark));
         self.visible_stack.last().copied() == Some(slot)
+    }
+
+    fn set_app_color_scheme(&mut self, scheme: ColorScheme) -> bool {
+        if self.env.app_color_scheme == scheme {
+            return false;
+        }
+        self.env.app_color_scheme = scheme;
+        self.sync_top_env();
+        true
     }
 
     fn set_slot_exclude_from_capture(&mut self, slot: usize, exclude: bool) -> bool {
@@ -289,7 +319,7 @@ impl PageStack {
                 changed = true;
             }
             if let Some(scheme) = batch.color_scheme {
-                changed |= self.set_slot_color_scheme(slot, scheme);
+                changed |= self.set_app_color_scheme(scheme);
             }
             match batch.window {
                 Some(WindowRequest::Open(_) | WindowRequest::Show) => {
@@ -315,13 +345,16 @@ impl PageStack {
         let mut changed = false;
         let mut slot = 0;
         while slot < self.slots.len() {
-            let action = match self.slots[slot].as_mut() {
-                Some(page) => page.take_shell_action(),
+            let (tx_scheme, action) = match self.slots[slot].as_mut() {
+                Some(page) => (page.take_tx_color_scheme(), page.take_shell_action()),
                 None => {
                     slot += 1;
                     continue;
                 }
             };
+            if let Some(scheme) = tx_scheme {
+                changed |= self.set_slot_color_scheme(slot, scheme);
+            }
             match action {
                 PageShellAction::Close => changed |= self.close_slot(slot),
                 PageShellAction::UserCloseRequest => changed |= self.request_close_slot(slot),

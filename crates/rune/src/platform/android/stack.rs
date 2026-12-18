@@ -418,7 +418,7 @@ impl PageStack {
     }
 
     #[cfg(any(target_os = "android", test))]
-    fn top_page(&self) -> Option<&dyn AndroidPage> {
+    pub(super) fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
         self.slots.get(slot)?.as_deref()
     }

@@ -38,6 +38,7 @@ open class RuneActivity : Activity() {
         val hostToken: Long,
         val pendingPickRequestId: Long?,
         val pendingCredentialId: Long?,
+        val colorScheme: Int,
     )
 
     private var lastDark: Boolean = false
@@ -117,6 +118,11 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
+        RuneView.applySystemBarAppearance(
+            window,
+            retained?.colorScheme ?: RuneView.COLOR_SCHEME_SYSTEM,
+            lastDark,
+        )
         RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
         runeView = RuneView(this, nativeLibraryName(), hostToken)
         runeView.autoRegisterMemoryCallbacks = false
@@ -419,6 +425,11 @@ open class RuneActivity : Activity() {
     @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Android framework; used to keep dev.rune free of AndroidX dependencies.")
     override fun onRetainNonConfigurationInstance(): Any? {
+        val retainedScheme = if (::runeView.isInitialized) {
+            runeView.colorScheme
+        } else {
+            RuneView.COLOR_SCHEME_SYSTEM
+        }
         val hostToken = if (::runeView.isInitialized) {
             runeView.detachForConfigChange()
         } else {
@@ -439,6 +450,7 @@ open class RuneActivity : Activity() {
             hostToken = hostToken,
             pendingPickRequestId = pickId,
             pendingCredentialId = credId,
+            colorScheme = retainedScheme,
         )
     }
 

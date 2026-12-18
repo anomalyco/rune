@@ -42,10 +42,13 @@ import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewStructure
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
@@ -95,6 +98,8 @@ open class RuneView @JvmOverloads constructor(
     private var surfaceAttached = false
     private var firstFramePresented = false
     private var backGestureInterceptEnabled = false
+    private var currentColorScheme: Int = COLOR_SCHEME_SYSTEM
+    private var colorSchemeApplied = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
     private var votedRefreshHz: Float = 0f
@@ -272,6 +277,10 @@ open class RuneView @JvmOverloads constructor(
             }
         }
 
+    /** Active color scheme raw value (`0 = System`, `1 = Light`, `2 = Dark`). */
+    val colorScheme: Int
+        get() = currentColorScheme
+
     /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
     val isBackGestureInterceptEnabled: Boolean
         get() = backGestureInterceptEnabled
@@ -401,6 +410,7 @@ open class RuneView @JvmOverloads constructor(
         if (excludeFromCaptureRequested) {
             applyExcludeFromCapture()
         }
+        colorSchemeApplied = applySystemBarAppearance()
         registerCrossWindowBlurListener()
         registerAccessibilityObservers()
         registerNetworkCallback()
@@ -434,6 +444,7 @@ open class RuneView @JvmOverloads constructor(
         super.onConfigurationChanged(newConfig)
         if (detached) return
         syncTouchControls(newConfig)
+        colorSchemeApplied = applySystemBarAppearance(isDarkMode(newConfig))
         syncSystemAppearance()
         syncSystemAccessibility()
         syncHourCycle()
@@ -964,8 +975,8 @@ open class RuneView @JvmOverloads constructor(
         return if (d.isFinite() && d > 0f) d else 1f
     }
 
-    private fun isDarkMode(): Boolean {
-        val mask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    private fun isDarkMode(config: Configuration = resources.configuration): Boolean {
+        val mask = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
         return mask == Configuration.UI_MODE_NIGHT_YES
     }
 
@@ -2603,6 +2614,9 @@ open class RuneView @JvmOverloads constructor(
     fun onDarkModeChanged(dark: Boolean) {
         if (detached) return
         nativeDarkMode(dark)
+        if (currentColorScheme == COLOR_SCHEME_SYSTEM) {
+            colorSchemeApplied = applySystemBarAppearance(dark)
+        }
         syncSystemAppearance()
         syncSystemAccessibility()
     }
@@ -2658,6 +2672,30 @@ open class RuneView @JvmOverloads constructor(
         if (detached || backGestureInterceptEnabled == enabled) return
         backGestureInterceptEnabled = enabled
         onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /**
+     * Called by Rust (UI thread) when the top page's color scheme (`App::color_scheme`,
+     * `WindowSpec::color_scheme`, `Tx::set_color_scheme`, `WindowHandle::set_color_scheme`, or
+     * `AppHandle::set_color_scheme`) changes, updating status and navigation bar icon appearance.
+     */
+    fun setColorScheme(scheme: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setColorScheme(scheme) }
+            return
+        }
+        val normalized = when (scheme) {
+            COLOR_SCHEME_LIGHT, COLOR_SCHEME_DARK -> scheme
+            else -> COLOR_SCHEME_SYSTEM
+        }
+        if (detached || (colorSchemeApplied && currentColorScheme == normalized)) return
+        currentColorScheme = normalized
+        colorSchemeApplied = applySystemBarAppearance()
+    }
+
+    private fun applySystemBarAppearance(systemDark: Boolean = isDarkMode()): Boolean {
+        val window = hostActivity()?.window ?: return false
+        return Companion.applySystemBarAppearance(window, currentColorScheme, systemDark)
     }
 
     /**
@@ -2785,6 +2823,8 @@ open class RuneView @JvmOverloads constructor(
         onUserPresence = null
         onBackGestureInterceptChanged = null
         backGestureInterceptEnabled = false
+        currentColorScheme = COLOR_SCHEME_SYSTEM
+        colorSchemeApplied = false
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
         clearPreparedImeAnimation()
@@ -3035,7 +3075,54 @@ open class RuneView @JvmOverloads constructor(
         flatSuggestions: Array<String>,
     )
 
+    /** Isolated API 30+ helper so ART on API 26–29 never verifies `WindowInsetsController`. */
+    private object Api30SystemBars {
+        fun apply(window: Window, lightBars: Boolean): Boolean {
+            val controller = window.insetsController ?: return false
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val appearance = if (lightBars) mask else 0
+            controller.setSystemBarsAppearance(appearance, mask)
+            return true
+        }
+    }
+
     companion object {
+        const val COLOR_SCHEME_SYSTEM: Int = 0
+        const val COLOR_SCHEME_LIGHT: Int = 1
+        const val COLOR_SCHEME_DARK: Int = 2
+
+        /**
+         * Applies status and navigation bar icon contrast on [window] for [scheme] (`0 = System`,
+         * `1 = Light` -> dark icons, `2 = Dark` -> light icons). Uses [WindowInsetsController] on
+         * API 30+ and preserves existing layout flags while toggling `SYSTEM_UI_FLAG_LIGHT_*` on
+         * API 26–29. Returns `true` when applied to a controller or decor view.
+         */
+        @Suppress("DEPRECATION")
+        internal fun applySystemBarAppearance(
+            window: Window,
+            scheme: Int,
+            systemDark: Boolean,
+        ): Boolean {
+            val lightBars = when (scheme) {
+                COLOR_SCHEME_LIGHT -> true
+                COLOR_SCHEME_DARK -> false
+                else -> !systemDark
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                return Api30SystemBars.apply(window, lightBars)
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            val decor = window.decorView
+            val flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            val current = decor.systemUiVisibility
+            val updated = if (lightBars) current or flags else current and flags.inv()
+            if (updated != current) {
+                decor.systemUiVisibility = updated
+            }
+            return true
+        }
         /** Maximum saved-state payload written to an Android [Bundle] (`256 KiB`). */
         const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024
         private const val TAG: String = "RuneView"

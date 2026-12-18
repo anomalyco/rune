@@ -185,9 +185,7 @@ impl MobileInspectTarget for PageStackInspect<'_> {
             return false;
         };
         if let Some(color_scheme) = patch.scheme {
-            if let Some(page) = self.stack.slots.get_mut(slot).and_then(Option::as_mut) {
-                page.set_color_scheme(color_scheme, self.stack.env.dark);
-            }
+            let _ = self.stack.set_slot_color_scheme(slot, color_scheme);
         }
         if let Some(reduced) = patch.prefer.reduce_motion {
             self.stack.set_reduced_motion(reduced);
