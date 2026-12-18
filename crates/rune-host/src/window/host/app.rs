@@ -213,6 +213,8 @@ pub(super) fn memory_warning_app_with_drop(
     fn run_on_close_request(&mut self) -> Option<crate::CloseResponse>;
     fn has_quit_request(&self) -> bool;
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse>;
+    fn has_quit_key(&self) -> bool { false }
+    fn run_on_quit_key(&mut self, _event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> { None }
     fn run_on_open_failed(&mut self, reason: &str);
     fn run_on_close(&mut self);
     fn run_on_quit(&mut self) -> bool;
@@ -367,6 +369,7 @@ impl dyn WindowApp + '_ {
         on_frame_drawn: None,
         on_close_request,
         on_quit_request: on_quit_request.map(crate::app::QuitRequestHook::Simple),
+        on_quit_key: None,
         on_open_failed: None,
         on_close,
         on_rest: None,

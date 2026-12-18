@@ -253,6 +253,10 @@ impl AnyHost for Host {
     fn quit_request_hook(&mut self, event_loop: &ActiveEventLoop, reason: crate::QuitReason) -> Option<crate::QuitResponse> {
         self.in_turn(|h| h.quit_request_in_turn(event_loop, reason))
     }
+    fn has_quit_key(&self) -> bool { !self.life.finished() && self.app.has_quit_key() }
+    fn quit_key_hook(&mut self, event_loop: &ActiveEventLoop, event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> {
+        self.in_turn(|h| h.quit_key_in_turn(event_loop, event))
+    }
     fn quit_hook(&mut self) { self.in_turn(Self::quit_hook_in_turn) }
     fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.app.quit_cleanup_timeout() }
     fn keep_visible_during_quit_cleanup(&self) -> bool { self.app.keep_visible_during_quit_cleanup() }

@@ -9,7 +9,8 @@ use std::time::Duration;
 use crate::el::Shell;
 use crate::{
     App, AppSpec, CloseResponse, Cx, El, Env, PanicPhase, QuitCleanup, QuitCleanupStatus,
-    QuitReason, QuitResponse, Runtime, SharedWindowSpec, Tx, col, el, text,
+    QuitKeyEvent, QuitKeyResponse, QuitReason, QuitResponse, Runtime, SharedWindowSpec, Tx, col,
+    el, text,
 };
 
 #[test]
@@ -746,4 +747,96 @@ fn standalone_runtime_and_app_without_cleanup_report_idle() {
     assert_eq!(plain.quit_cleanup_status(), QuitCleanupStatus::Idle);
     assert_eq!(plain.request_quit(QuitReason::User), QuitResponse::Quit);
     assert_eq!(plain.quit_cleanup_status(), QuitCleanupStatus::Idle);
+}
+#[test]
+fn headless_runtime_quit_key_dispatches_and_respects_boundaries() {
+    let mut standalone = Runtime::new((), |_, _| el(), (120.0, 80.0), Env::default());
+    assert_eq!(
+        standalone.quit_key(QuitKeyEvent::Pressed),
+        QuitKeyResponse::PassThrough
+    );
+
+    let mut plain = App::new(AppSpec::new("Plain", (120.0, 80.0), || (), |_, _| el()))
+        .headless_runtime((120.0, 80.0), Env::default());
+    assert_eq!(
+        plain.quit_key(QuitKeyEvent::Pressed),
+        QuitKeyResponse::PassThrough
+    );
+
+    #[derive(Default)]
+    struct HoldState {
+        hold_enabled: bool,
+        events: Vec<QuitKeyEvent>,
+    }
+
+    let mut app = App::new(AppSpec::new(
+        "HoldQuit",
+        (160.0, 100.0),
+        || HoldState {
+            hold_enabled: true,
+            events: Vec::new(),
+        },
+        |_, _| el(),
+    ))
+    .on_quit_key(|s, ev, tx| {
+        s.events.push(ev);
+        if ev == QuitKeyEvent::Pressed && s.hold_enabled {
+            tx.wake_at(tx.clock() + 0.5);
+            QuitKeyResponse::Consume
+        } else {
+            QuitKeyResponse::PassThrough
+        }
+    });
+    let _peer = app.shared_window(SharedWindowSpec::new(
+        "peer",
+        "Peer",
+        (100.0, 60.0),
+        |_: &HoldState, _| el(),
+    ));
+    let mut rt = app.headless_runtime((160.0, 100.0), Env::default());
+    rt.frame(0.0);
+    rt.frame(0.25);
+
+    assert_eq!(rt.quit_key(QuitKeyEvent::Pressed), QuitKeyResponse::Consume);
+    let due = rt.wake_deadline().expect("wake scheduled from on_quit_key");
+    assert!((due - 0.75).abs() < 1e-9);
+    assert_eq!(
+        rt.quit_key(QuitKeyEvent::Released),
+        QuitKeyResponse::PassThrough
+    );
+    assert_eq!(
+        rt.quit_key(QuitKeyEvent::Cancelled),
+        QuitKeyResponse::PassThrough
+    );
+
+    // Runtime toggle off passes through immediately.
+    rt.state.hold_enabled = false;
+    assert_eq!(
+        rt.quit_key(QuitKeyEvent::Pressed),
+        QuitKeyResponse::PassThrough
+    );
+    assert_eq!(
+        rt.state.events,
+        vec![
+            QuitKeyEvent::Pressed,
+            QuitKeyEvent::Released,
+            QuitKeyEvent::Cancelled,
+            QuitKeyEvent::Pressed,
+        ]
+    );
+
+    // Lent secondary windows and already-quitted runtimes return PassThrough without invoking hook.
+    rt.state.hold_enabled = true;
+    assert_eq!(
+        rt.with_window("peer", |w| w.quit_key(QuitKeyEvent::Pressed)),
+        Some(QuitKeyResponse::PassThrough)
+    );
+    assert_eq!(rt.state.events.len(), 4);
+
+    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Quit);
+    assert_eq!(
+        rt.quit_key(QuitKeyEvent::Pressed),
+        QuitKeyResponse::PassThrough
+    );
+    assert_eq!(rt.state.events.len(), 4);
 }

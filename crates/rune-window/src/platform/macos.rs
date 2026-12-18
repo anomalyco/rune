@@ -673,3 +673,8 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+#[doc(hidden)]
+pub use super::macos_quit_key::{
+    QuitKeyAction, QuitKeyInput, QuitKeyTracker, is_command_only, is_quit_key_chars,
+};
+pub use super::macos_quit_key::{QuitKeyPhase, set_quit_key_interception};

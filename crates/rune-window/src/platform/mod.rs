@@ -4,6 +4,7 @@
 //! and unit tests can build and verify every platform contract on any host OS.
 
 pub mod macos;
+mod macos_quit_key;
 pub mod wayland;
 pub mod web;
 pub mod windows;

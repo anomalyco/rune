@@ -102,6 +102,14 @@ unsafe extern "C-unwind" fn imp_did_finish(
     }
 }
 
+unsafe extern "C-unwind" fn imp_did_resign_active(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _n: *mut NSNotification,
+) {
+    super::quit_key::cancel_active();
+}
+
 unsafe extern "C-unwind" fn imp_will_terminate(
     this: *mut AnyObject,
     _cmd: Sel,
@@ -189,6 +197,13 @@ impl RuneApplicationDelegate {
                             b,
                             sel!(applicationDidFinishLaunching:),
                             imp_did_finish,
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
+                            ENC_VOID_1
+                        );
+                        add_m!(
+                            b,
+                            sel!(applicationDidResignActive:),
+                            imp_did_resign_active,
                             unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSNotification),
                             ENC_VOID_1
                         );
@@ -383,6 +398,7 @@ impl RuneApplicationDelegate {
         if !self.ivars().panic_info.is_panicking() {
             self.handle_event(Event::LoopExiting);
         }
+        super::quit_key::teardown();
         self.set_is_running(false);
     }
 
@@ -502,7 +518,11 @@ impl RuneApplicationDelegate {
         self.ivars().run_loop.wakeup();
     }
 
-    fn maybe_queue_event(&self, event: Event<()>) {
+    pub(crate) fn event_handler_in_use(&self) -> bool {
+        self.ivars().event_handler.in_use()
+    }
+
+    pub(crate) fn maybe_queue_event(&self, event: Event<()>) {
         if !self.ivars().event_handler.in_use() {
             self.handle_event(event);
         } else {
@@ -511,7 +531,7 @@ impl RuneApplicationDelegate {
         }
     }
 
-    fn handle_event(&self, event: Event<()>) {
+    pub(crate) fn handle_event(&self, event: Event<()>) {
         if self.ivars().panic_info.is_panicking() {
             return;
         }
@@ -718,6 +738,11 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
             && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
         {
             rune_view.record_fn_flags_changed(event);
+        }
+
+        // Opt-in pre-menu Command-Q interception (runs before Cmd+keyUp forwarding and NSMenu).
+        if super::quit_key::handle_send_event(mtm, app, event) {
+            return;
         }
 
         // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.

@@ -7,7 +7,10 @@ use crate::{QuitCleanup, QuitReason};
 use crate::el::Tx;
 use super::App;
 
-pub use rune_el::runtime_pods::quit::QuitResponse;
+pub use rune_el::runtime_pods::quit::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
+
+/// Stored callback for [`App::on_quit_key`].
+#[doc(hidden)] pub type QuitKeyHook<S> = fn(&mut S, QuitKeyEvent, &mut Tx) -> QuitKeyResponse;
 
 /// Stored callback for [`App::on_quit_request`] or [`App::on_quit_request_with_reason`].
 #[doc(hidden)] pub enum QuitRequestHook<S> {
@@ -124,6 +127,23 @@ impl<S: 'static> App<S> {
     /// ```
     pub fn on_quit_request_with_reason(mut self, f: fn(&mut S, QuitReason, &mut Tx) -> QuitResponse) -> Self {
         self.on_quit_request = Some(QuitRequestHook::WithReason(f));
+        self
+    }
+
+    /// Intercepts macOS `⌘Q` key events before AppKit invokes the Quit menu item
+    /// (`terminate:` / [`App::on_quit_request`]) while a Rune window is key and no native modal
+    /// or menu tracking session is active (for example to implement a "Hold ⌘Q to Quit" HUD).
+    ///
+    /// Returning [`QuitKeyResponse::Consume`] on [`QuitKeyEvent::Pressed`] swallows the press and
+    /// subsequent repeats without flashing the app menu, then delivers
+    /// [`QuitKeyEvent::Released`] on `Q` key-up while `⌘` is held and [`QuitKeyEvent::Cancelled`]
+    /// when `⌘` lifts before `Q`, on focus loss, app deactivation, modal/menu tracking, or another
+    /// key press (suppressing subsequent `⌘Q` repeats until physical `Q` key-up). Returning
+    /// [`QuitKeyResponse::PassThrough`] lets AppKit proceed directly to normal quit handling.
+    /// Built-in Quit keeps its `⌘Q` label, and app-menu Quit, Dock Quit, and
+    /// `QuitReason::SessionEnd` stay immediate. No-op on non-macOS targets.
+    pub fn on_quit_key(mut self, f: fn(&mut S, QuitKeyEvent, &mut Tx) -> QuitKeyResponse) -> Self {
+        self.on_quit_key = Some(f);
         self
     }
 

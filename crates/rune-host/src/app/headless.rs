@@ -71,6 +71,7 @@ impl<S: 'static> App<S> {
         let mut lifecycle = crate::app::shared_runtime::HeadlessLifecycle {
             on_close_request: self.on_close_request,
             on_quit_request: self.on_quit_request,
+            on_quit_key: self.on_quit_key,
             on_close: self.on_close,
             on_quit: self.on_quit,
             on_quit_cleanup: self.on_quit_cleanup,
