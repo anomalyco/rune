@@ -334,12 +334,12 @@ impl FrameHost for WebFrameHost<'_> {
                 return RenderPrep::Abort;
             };
             if pose_only {
-                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, fid)));
+                return RenderPrep::Ready(PreparedWeb::Gpu(gpu::prepare_gpu_pose_frame(side, frame, self.r.whole_frames, fid)));
             }
             let (dirty, comp_own) = (self.r.in_canvas.manager.needs_composite_redraw(), self.r.app.compositor_draws_own());
             if dirty { side.damage.reset(); }
             let looped = if dirty { None } else { self.looped.take() };
-            let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, looped, comp_own, fid,
+            let prepared = gpu::prepare_gpu_frame(side, self.r.app.rt_mut(), frame, false, looped, comp_own, self.r.whole_frames, fid,
                 |s, rt, sz, img, lp| Running::maybe_stage_arm_retained_pose_on(s, rt, comp_own, sz, img, lp));
             return RenderPrep::Ready(PreparedWeb::Gpu(prepared));
         }
@@ -385,7 +385,7 @@ impl FrameHost for WebFrameHost<'_> {
                             let cpu_size = web_math::cpu_canvas::cpu_backing_size(paint_native, rt.env.scale, backing_scale);
                             let readback = !flipping && gpu::drift_wanted()
                                 && web_math::cpu_canvas::should_count_handover_drift_for_size(true, false, cpu_size, (side.config.width, side.config.height));
-                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, None, |_, _, _, _, _| false))
+                            Some(gpu::prepare_gpu_frame(side, rt, frame, readback, None, compositor_draws_own, self.r.whole_frames, None, |_, _, _, _, _| false))
                         }
                         Err(missed) => {
                             let msg = format!("the GPU's hand-over frame wasn't drawn ({missed:?})");

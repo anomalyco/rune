@@ -590,3 +590,14 @@ impl PresentDamage {
 #[doc(hidden)] pub fn whole_frames() -> bool {
     true
 }
+
+#[inline(always)]
+#[doc(hidden)] pub const fn resolve_whole_frames(_js_override: Option<bool>, _configured: bool) -> bool {
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+#[doc(hidden)] pub fn web_whole_frames_override() -> Option<bool> {
+    None
+}

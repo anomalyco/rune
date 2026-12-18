@@ -261,3 +261,20 @@ fn idle_surface_builder_defaults_normalization_and_handle_release_queues() {
     failing.inner.fail("failed");
     assert!(!failing.inner.take_release_surface_buffers());
 }
+
+#[test]
+fn app_whole_frames_stored_in_window_options_extra_and_survives_window_options() {
+    let app_default = crate::App::new(crate::AppSpec::new("A", (100.0, 100.0), || (), |_, _| crate::el()));
+    assert!(!app_default.window_options.is_whole_frames());
+    assert!(app_default.window_options.extra.is_none());
+
+    let app_enabled = crate::App::new(crate::AppSpec::new("A", (100.0, 100.0), || (), |_, _| crate::el()))
+        .whole_frames(true)
+        .window_options(crate::WindowOptions::default());
+    assert!(app_enabled.window_options.is_whole_frames());
+    assert!(!app_enabled.whole_frames(false).window_options.is_whole_frames());
+
+    // False on a fresh app avoids allocating `Box<WindowOptionsExtra>`.
+    let app_false = crate::App::new(crate::AppSpec::new("A", (100.0, 100.0), || (), |_, _| crate::el())).whole_frames(false);
+    assert!(app_false.window_options.extra.is_none());
+}

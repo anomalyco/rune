@@ -326,6 +326,13 @@ fn compositor_draws_own_resets_damage_instead_of_noting_whole_baseline() {
     );
     damage.reset();
     assert!(!damage.current(size, clear, swap));
+
+    // Runtime `RUNE_WHOLE_FRAMES` opt-out releases resident retained damage before pose-only and
+    // pose-arming branches (and is a no-op when disabled or when nothing is retained).
+    assert!(!should_release_retained_for_whole_frames(false, false));
+    assert!(!should_release_retained_for_whole_frames(false, true));
+    assert!(!should_release_retained_for_whole_frames(true, false));
+    assert!(should_release_retained_for_whole_frames(true, true));
     assert_eq!(
         damage.plan_with_prefix(Some(&frame_b), &frame_b, size, clear, swap, atlas, fade_stops, true, 0, false),
         Plan::All("new size, colour or swap chain"),

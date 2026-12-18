@@ -690,12 +690,67 @@ mod dx12_copy_ring {
     copy_ring_target_with_pacing(surface, swap_generation, present_mode, eligible, false)
 }
 
-/// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
+/// `RUNE_WHOLE_FRAMES=1` (or `globalThis.RUNE_WHOLE_FRAMES` on web): every frame draws and
+/// presents whole, to check partial frames against or opt out of the retained-damage texture.
 #[doc(hidden)] pub fn whole_frames() -> bool {
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WHOLE.get_or_init(|| parse_whole_frames(std::env::var_os("RUNE_WHOLE_FRAMES").as_deref()))
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_whole_frames_override().unwrap_or(false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *WHOLE.get_or_init(|| parse_whole_frames(std::env::var_os("RUNE_WHOLE_FRAMES").as_deref()))
+    }
 }
 
 #[doc(hidden)] pub fn parse_whole_frames(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
+}
+
+/// Parses a `globalThis.RUNE_WHOLE_FRAMES` string override (`"1"`/`"true"`/`"on"`/`"yes"` ->
+/// `Some(true)`; `"0"`/`"false"`/`"off"`/`"no"` -> `Some(false)`; empty or unknown -> `None`).
+#[doc(hidden)] pub fn parse_web_whole_frames_str(raw: &str) -> Option<bool> {
+    let trimmed = raw.trim();
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves the effective web `whole_frames` flag, preferring a runtime `globalThis.RUNE_WHOLE_FRAMES`
+/// override over the per-app or per-island `configured` default.
+#[inline]
+#[doc(hidden)] pub const fn resolve_whole_frames(js_override: Option<bool>, configured: bool) -> bool {
+    match js_override {
+        Some(value) => value,
+        None => configured,
+    }
+}
+
+/// Reads `globalThis.RUNE_WHOLE_FRAMES` at call time (supporting booleans, `0`/`1`, and strings).
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub fn web_whole_frames_override() -> Option<bool> {
+    let val = js_sys::Reflect::get(&js_sys::global(), &"RUNE_WHOLE_FRAMES".into()).ok()?;
+    if val.is_undefined() || val.is_null() {
+        return None;
+    }
+    if let Some(b) = val.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = val.as_f64() {
+        return if n == 1.0 { Some(true) } else if n == 0.0 { Some(false) } else { None };
+    }
+    val.as_string().as_deref().and_then(parse_web_whole_frames_str)
 }

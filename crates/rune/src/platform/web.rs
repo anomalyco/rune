@@ -430,6 +430,7 @@ struct Running {
     rest: crate::window::Rest,
     rest_after: std::time::Duration,
     idle_surface_after: Option<std::time::Duration>,
+    whole_frames: bool,
     idle_surface_config: web_math::idle_surface::WebIdleSurfaceConfig,
     idle_surface: web_math::idle_surface::IdleSurfaceState,
     suspended: bool,

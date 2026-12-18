@@ -36,6 +36,7 @@ mod state;
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub cpu_first: crate::CpuFirst,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub web_idle_surface_reconfigure: Option<std::time::Duration>,
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] #[doc(hidden)] pub whole_frames: bool,
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)] pub prewarm_effects: crate::PrewarmEffects,
 }

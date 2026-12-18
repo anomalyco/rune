@@ -524,4 +524,17 @@ impl<S: 'static> App<S> {
         self.web_idle_surface_reconfigure = after.filter(|d| !d.is_zero());
         self
     }
+
+    /// On the web, disables retained partial-redraw tracking so every GPU frame draws whole
+    /// directly without allocating the full-canvas `"last frame"` texture.
+    ///
+    /// Defaults to `false`. Sibling shared-state [`WebIsland`] canvases inherit this setting
+    /// (independent islands mounted with `rune::web::mount_island` configure their own [`App`]).
+    /// Setting `globalThis.RUNE_WHOLE_FRAMES` (`true`/`1`/`"on"`/`"yes"` or `false`/`0`/`"off"`/
+    /// `"no"`) overrides it at runtime without a rebuild. Ignored on native platforms (use
+    /// `RUNE_WHOLE_FRAMES=1` there).
+    pub fn whole_frames(mut self, enabled: bool) -> Self {
+        self.window_options.set_whole_frames(enabled);
+        self
+    }
 }

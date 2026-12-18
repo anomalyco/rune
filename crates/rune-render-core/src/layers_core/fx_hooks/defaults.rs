@@ -596,19 +596,10 @@ fn release_pipeline_cache(r: &mut Renderer) {
 }
 
 fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &ImageAtlas) -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
     let released_damage = if all {
         r.release_damage_retained()
     } else {
         r.trim_damage_idle()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let released_damage = if all {
-        let had = r.retained_damage_residency().is_some();
-        r.release_damage_copy();
-        had
-    } else {
-        false
     };
     r.release_gpu_timer();
     if all {

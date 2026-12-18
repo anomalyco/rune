@@ -394,7 +394,7 @@ fn shared_sibling_island_inherits_panic_recovery_and_isolates_view_panic_from_pr
         keep_awake: false,
         inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(
@@ -529,7 +529,7 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
         keep_awake: false,
         inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut island = SharedIslandRuntime::from_primary(
@@ -582,7 +582,7 @@ fn shared_island_try_invoke_on_panic_runs_when_unborrowed_and_skips_when_borrowe
         keep_awake: false,
         inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut plain_island = SharedIslandRuntime::from_primary(

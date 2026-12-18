@@ -15,6 +15,7 @@ use super::shared::spec_setters;
     #[doc(hidden)] pub resize_edges: Option<super::ResizeEdges>,
     #[doc(hidden)] pub transient: super::TransientSpec,
     #[doc(hidden)] pub inspect_deny_input: bool,
+    #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
 }
 
@@ -140,6 +141,10 @@ impl WindowOptions {
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
     /// Whether `--inspect-socket` synthetic input and semantic actions are refused for this window.
     pub fn is_inspect_input_denied(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.inspect_deny_input) }
+    #[doc(hidden)] pub fn set_whole_frames(&mut self, enabled: bool) {
+        if enabled { self.extra_mut().whole_frames = true; } else if let Some(extra) = self.extra.as_mut() { extra.whole_frames = false; }
+    }
+    #[doc(hidden)] pub fn is_whole_frames(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.whole_frames) }
     #[doc(hidden)] pub fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     #[doc(hidden)] pub fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
@@ -149,8 +154,10 @@ impl WindowOptions {
         *mac = MacWindowOptions::default();
         *win = WindowsWindowOptions::default();
         *linux = LinuxWindowOptions::default();
+        let prev_whole = target.is_whole_frames();
         let rest_after = self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
+        if prev_whole && !target.is_whole_frames() { target.set_whole_frames(true); }
         rest_after
     }
     #[doc(hidden)] pub fn apply_pending_extra(
@@ -164,7 +171,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames { self.extra = None; }
         rest_after
     }
 
