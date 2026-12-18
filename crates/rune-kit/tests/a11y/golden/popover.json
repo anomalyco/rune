@@ -10,6 +10,10 @@
                 "focus",
                 "collapse"
               ],
+              "controls": [
+                "share-content"
+              ],
+              "hasPopup": "dialog",
               "key": "share-button",
               "name": "Share",
               "role": "button",

@@ -207,6 +207,13 @@ impl TextInput {
     field_hook_forwarders!("TextInput::new(&s.edit)");
     rich_forwarders!();
 
+    /// Applies editable combobox popup ARIA attributes (`role="combobox"`, `aria-expanded`, and
+    /// `aria-controls`) directly onto the inner editable node.
+    pub(crate) fn combobox_popup(mut self, expanded: bool, controls_key: String) -> Self {
+        self.edits.visual(move |e| e.role("combobox").expanded(expanded).controls(controls_key));
+        self
+    }
+
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
         let disabled = self.state == State::Disabled;

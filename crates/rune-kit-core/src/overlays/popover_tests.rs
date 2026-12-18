@@ -396,11 +396,11 @@ fn styled_popover_delegates_dismiss_trigger_a11y_and_focus_return() {
     );
     settle_rt(&mut rt);
 
-    // Closed: collapsed state, no hasPopup/controls added (preserves golden a11y trees).
+    // Closed: collapsed state with hasPopup="dialog" and no dangling controls reference.
     let closed_tree = rt.accessibility_json();
     let opener = find_a11y(&closed_tree, "opener").unwrap();
     assert!(has_state(opener, "collapsed"));
-    assert!(opener["hasPopup"].is_null());
+    assert_eq!(opener["hasPopup"], "dialog");
     assert!(opener["controls"].is_null());
     assert!(find_a11y(&closed_tree, "pop-content").is_none());
 
@@ -410,8 +410,8 @@ fn styled_popover_delegates_dismiss_trigger_a11y_and_focus_return() {
     let open_tree = rt.accessibility_json();
     let opener = find_a11y(&open_tree, "opener").unwrap();
     assert!(has_state(opener, "expanded"));
-    assert!(opener["hasPopup"].is_null());
-    assert!(opener["controls"].is_null());
+    assert_eq!(opener["hasPopup"], "dialog");
+    assert_eq!(opener["controls"], rune::rune_json::json!(["pop-content"]));
     let panel = find_a11y(&open_tree, "pop-content").unwrap();
     assert_eq!(panel["role"], "dialog");
     assert_eq!(panel["name"], "Details");
@@ -918,4 +918,37 @@ fn nested_popovers_inside_modal_dialog_and_background_popover_isolation() {
         click(&mut rt, 10.0, 10.0);
         assert!(!rt.state.dialog_open && rt.state.bg_pop_open, "shared={shared_layer}: outside click closes dialog, not background popover");
     }
+}
+
+#[test]
+fn styled_popover_supports_custom_content_key_and_aria_opt_out() {
+    struct S {
+        opt_out: bool,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let mut pop = crate::Popover::new("p")
+            .content_key("custom-panel")
+            .trigger(crate::Button::new("Open").build(&k).key("btn"))
+            .title("Info")
+            .open(true);
+        if s.opt_out {
+            pop = pop.has_popup(None).controls(false);
+        }
+        let trig = pop.build(&k, &mut layer);
+        crate::root(col().w_full().h_full().child(trig), layer)
+    }
+    let mut rt = Runtime::new(S { opt_out: false }, view, (320.0, 240.0), Env::new(true, 1.0));
+    settle_rt(&mut rt);
+    let tree = rt.accessibility_json();
+    let btn = find_a11y(&tree, "btn").unwrap();
+    assert_eq!(btn["hasPopup"], "dialog");
+    assert_eq!(btn["controls"], rune::rune_json::json!(["custom-panel"]));
+    rt.update(|s, _| s.opt_out = true);
+    settle_rt(&mut rt);
+    let tree = rt.accessibility_json();
+    let btn = find_a11y(&tree, "btn").unwrap();
+    assert!(btn["hasPopup"].is_null());
+    assert!(btn["controls"].is_null());
 }

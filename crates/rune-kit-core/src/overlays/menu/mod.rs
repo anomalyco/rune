@@ -578,8 +578,9 @@ impl Menu {
         let open_closers: Rc<[(usize, String, SetOpen)]> = open_closers_vec.into();
         let show_cues = self.show_access_keys.unwrap_or_else(rune::runtime::keyboard_cues_visible);
         let mut mnemonics = Vec::new();
+        let mut group: Option<El> = None;
         for (i, entry) in self.entries.into_iter().enumerate() {
-            list = list.child(match entry {
+            match entry {
                 MenuEntry::Item(item) => {
                     if let Some(target) = item.mnemonic_target(&self.key, i, tree, menu_closer) {
                         mnemonics.push(target);
@@ -587,42 +588,36 @@ impl Menu {
                     let hover = has_controlled_sub
                         .then_some(aim.as_ref())
                         .flatten()
-                        .map(|aim| RowHover {
-                            index: i,
-                            close: open_closers.clone(),
-                            menu_key: self.key.clone(),
-                            aim: aim.clone(),
-                        });
-                    item.build(
-                        k,
-                        MenuStyle { standard, look, leading_check, trailing_slots, show_cues },
-                        &self.key,
-                        i,
-                        hover,
-                        tree,
-                        menu_closer,
-                        layer,
-                    )
-                }
-                MenuEntry::Separator => {
-                    let color = if standard { c.border_weak } else { c.border_muted };
-                    let key = match self.sep_keys.iter().find(|(at, _)| *at == i) {
-                        Some((_, key)) => key.clone(),
-                        None => format!("sep{i}"),
-                    };
-                    el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).a11y_hidden()
-                }
-                MenuEntry::Label(l) => {
-                    let e = row().key(format!("label{i}")).center_y();
-                    if standard {
-                        e.px(8.0).py(4.0).child(text(l).font(k.ty.text_xsmall_medium).color(c.text_weak))
-                    } else {
-                        e.h(row_m.height).px(12.0).child(text(l).font(k.ty.small_medium).color(c.text_faint))
+                        .map(|aim| RowHover { index: i, close: open_closers.clone(), menu_key: self.key.clone(), aim: aim.clone() });
+                    let built = item.build(k, MenuStyle { standard, look, leading_check, trailing_slots, show_cues }, &self.key, i, hover, tree, menu_closer, layer);
+                    match group.take() {
+                        Some(g) => group = Some(g.child(built)),
+                        None => list = list.child(built),
                     }
                 }
-                MenuEntry::Custom(e) => e,
-            });
+                MenuEntry::Separator => {
+                    if let Some(g) = group.take() { list = list.child(g); }
+                    let color = if standard { c.border_weak } else { c.border_muted };
+                    let key = self.sep_keys.iter().find(|(at, _)| *at == i).map_or_else(|| format!("sep{i}"), |(_, key)| key.clone());
+                    list = list.child(el().key(key).h(1.0).mt(sep_above).mb(sep_below).ml(-pad).mr(-pad).fill(color).role("separator"));
+                }
+                MenuEntry::Label(l) => {
+                    if let Some(g) = group.take() { list = list.child(g); }
+                    let e = row().key(format!("label{i}")).center_y();
+                    let label_row = if standard {
+                        e.px(8.0).py(4.0).child(text(l.clone()).font(k.ty.text_xsmall_medium).color(c.text_weak))
+                    } else {
+                        e.h(row_m.height).px(12.0).child(text(l.clone()).font(k.ty.small_medium).color(c.text_faint))
+                    }.a11y_hidden();
+                    group = Some(col().key(format!("group{i}")).items_stretch().role("group").label(l).child(label_row));
+                }
+                MenuEntry::Custom(e) => {
+                    if let Some(g) = group.take() { list = list.child(g); }
+                    list = list.child(e);
+                }
+            }
         }
+        if let Some(g) = group { list = list.child(g); }
         let mut frame = frame.child(fit_scroll_bar(k, &self.key, list));
         if let Some(aim) = aim {
             let layout_aim = aim.clone();

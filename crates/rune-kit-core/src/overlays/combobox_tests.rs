@@ -678,3 +678,72 @@ fn multi_select_chips_wrap_preserve_filter_and_remove_by_button_and_backspace() 
         "Remove Custom Alpha"
     );
 }
+
+#[test]
+fn combobox_trigger_and_search_expose_aria_popup_and_controls_including_empty() {
+    struct App {
+        combo: ComboboxState,
+        split: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let opts = [ComboboxOption::new("a", "Alpha"), ComboboxOption::new("b", "Beta")];
+        let trigger = if s.split {
+            let t = Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build_trigger(&k);
+            Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build_overlay(&k, &mut layer);
+            t
+        } else {
+            Combobox::new("model", &s.combo, &opts, |s: &mut App| &mut s.combo)
+                .label("Model")
+                .current(Some("a"))
+                .build(&k, &mut layer)
+        };
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    let has_state = |n: &rune::rune_json::Value, st: &str| {
+        n["states"].as_array().is_some_and(|arr| arr.iter().any(|v| v == st))
+    };
+    for split in [false, true] {
+        let mut rt = Runtime::new(App { combo: ComboboxState::default(), split }, view, (480.0, 360.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let closed = rt.accessibility_json();
+        let trig = find_a11y(&closed, "model-value-trigger").expect("closed trigger");
+        assert_eq!(trig["hasPopup"], "listbox");
+        assert!(trig["controls"].is_null());
+
+        let (tx, ty) = rt.find("model-value-trigger").expect("trigger");
+        rt.pointer_down(tx, ty);
+        rt.pointer_up(tx, ty);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.combo.is_open());
+        let open = rt.accessibility_json();
+        let trig = find_a11y(&open, "model-value-trigger").expect("open trigger");
+        assert_eq!(trig["hasPopup"], "listbox");
+        assert_eq!(trig["controls"], rune::rune_json::json!(["model-content"]));
+        let search = find_a11y(find_a11y(&open, "search").expect("search"), "input").expect("input");
+        assert_eq!(search["role"], "editable-combo-box");
+        assert!(has_state(search, "expanded"));
+        assert_eq!(search["autoComplete"], "list");
+        assert_eq!(search["controls"], rune::rune_json::json!(["viewport"]));
+        assert_eq!(search["activeDescendant"], "model-option-a");
+
+        // Zero filtered matches keeps live listbox controls wired and clears activeDescendant.
+        send_key(&mut rt, Key::Text("zzz".into()));
+        rt.settle_all();
+        rt.frame(0.0);
+        let empty = rt.accessibility_json();
+        let search = find_a11y(find_a11y(&empty, "search").expect("search"), "input").expect("input");
+        assert!(has_state(search, "expanded"));
+        assert_eq!(search["controls"], rune::rune_json::json!(["viewport"]));
+        assert!(search["activeDescendant"].is_null());
+        assert_eq!(find_a11y(&empty, "viewport").expect("empty listbox")["role"], "list-box");
+    }
+}

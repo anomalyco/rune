@@ -743,3 +743,48 @@ fn boundary_keeps_open_menu_inside_keyed_area_and_empty_clears_it() {
     let missing = menu_rect(State { boundary: Some("no-such-area"), clear_after: false, split: false });
     assert_eq!(missing, unbounded, "missing boundary key should fall back to window clamping");
 }
+
+#[test]
+fn menu_exposes_separators_and_groups_labeled_items() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("m")
+            .trigger(text("Open"))
+            .item(MenuItem::new("Cut").key("cut"))
+            .separator()
+            .group_label("Share")
+            .item(MenuItem::new("Copy").key("copy"))
+            .item(MenuItem::new("Email").key("email"))
+            .separator()
+            .group_label("Danger")
+            .item(MenuItem::new("Delete").key("delete"))
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    fn find<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if v.get("key").and_then(|k| k.as_str()) == Some(key) { return Some(v); }
+        v.get("children")?.as_array()?.iter().find_map(|c| find(c, key))
+    }
+    let rt = settled((), view, (320.0, 320.0));
+    assert_eq!(find_key(&rt, "sep1").role, "separator");
+    assert_eq!(find_key(&rt, "sep5").role, "separator");
+    let lbl = find_key(&rt, "label2").rect;
+    let copy = find_key(&rt, "copy").rect;
+    assert!((copy[1] - (lbl[1] + lbl[3])).abs() < 0.5, "grouping preserves exact vertical layout");
+
+    let tree = rt.accessibility_json();
+    assert_eq!(find(&tree, "sep1").expect("sep1")["role"], "splitter");
+    assert_eq!(find(&tree, "sep5").expect("sep5")["role"], "splitter");
+    assert!(find(&tree, "label2").is_none(), "group label row is hidden from a11y tree");
+    assert!(find(&tree, "label6").is_none(), "group label row is hidden from a11y tree");
+    let share = find(&tree, "group2").expect("group2");
+    assert_eq!((share["role"].as_str(), share["name"].as_str()), (Some("group"), Some("Share")));
+    assert!(find(share, "copy").is_some() && find(share, "email").is_some());
+    let danger = find(&tree, "group6").expect("group6");
+    assert_eq!((danger["role"].as_str(), danger["name"].as_str()), (Some("group"), Some("Danger")));
+    assert!(find(danger, "delete").is_some());
+    let rows = find(&tree, "rows").expect("rows");
+    assert!(rows["children"].as_array().unwrap().iter().all(|c| c["role"] != "label"));
+}

@@ -10,6 +10,10 @@
                 "focus",
                 "collapse"
               ],
+              "controls": [
+                "model-content"
+              ],
+              "hasPopup": "listbox",
               "key": "model-value-trigger",
               "name": "Model",
               "role": "combo-box",
@@ -42,12 +46,16 @@
                               ],
                               "activeDescendant": "model-option-fast",
                               "autoComplete": "list",
+                              "controls": [
+                                "viewport"
+                              ],
                               "key": "input",
                               "name": "Search Model",
                               "placeholder": "Search",
-                              "role": "text-input",
+                              "role": "editable-combo-box",
                               "states": [
-                                "focused"
+                                "focused",
+                                "expanded"
                               ],
                               "value": ""
                             }
