@@ -297,9 +297,9 @@ impl RasterState {
 
     /// The colour image of `icon` at `px` device pixels square when its body names its own
     /// colours, its `currentColor` parts in `color`; None for a monochrome icon, which draws
-    /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature native builds
-    /// draw every icon monochrome, while browser `wasm32` rasterizes restricted colour icons
-    /// synchronously via Canvas 2D.
+    /// from the alpha atlas ([`Self::icon_quad`]). Without `svg`, native and lean browser builds
+    /// draw every icon monochrome; browser `wasm32` rasterizes restricted colour icons
+    /// synchronously via Canvas 2D only when `web-color-icons` is enabled.
     ///
     /// With `one` (`El::icon_one_color`) the image is the icon's silhouette in `color`: its own
     /// colours drawn as their coverage only, as an SVG mask filled with `currentColor` draws it.
@@ -431,7 +431,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Col
     Some(pixels)
 }
 
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-color-icons", not(feature = "svg")))]
 fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
     let mut rgba = super::color_canvas::rasterize_web(icon, px, current_rgba, stroke_scale)?;
     // One colour: the drawing's coverage in it; its alpha comes from the instance.
@@ -444,7 +444,7 @@ fn rasterize(icon: IconData<'_>, px: u32, current_rgba: [u8; 4], one: Option<Col
     Some(pixels)
 }
 
-#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))))]
+#[cfg(all(not(feature = "svg"), not(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-color-icons"))))]
 fn rasterize(_: IconData<'_>, _: u32, _: [u8; 4], _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }

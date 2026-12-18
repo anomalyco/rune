@@ -9,7 +9,7 @@ pub mod anim;
 pub mod area;
 pub mod clip;
 pub mod color;
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser", not(feature = "svg")))]
+#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-color-icons", not(feature = "svg")))]
 #[path = "icon/color_canvas/web.rs"]
 mod color_canvas;
 #[cfg(all(test, feature = "svg"))]

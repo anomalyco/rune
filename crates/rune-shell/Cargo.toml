@@ -79,8 +79,10 @@ rune-dbus = { workspace = true, optional = true }
 
 [dev-dependencies]
 rune-el = { workspace = true, features = ["test-helpers"] }
-rune-host = { workspace = true, features = ["test-hooks"] }
 rune-json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rune-host = { workspace = true, features = ["test-hooks"] }
 
 [lints]
 workspace = true
